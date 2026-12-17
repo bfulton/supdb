@@ -17,13 +17,6 @@ use supdb::{Db, Options, SyncPolicy};
 mod common;
 use common::{kv, vf, Watchdog};
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-share-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
 /// The held log with no frames, which is where a store shares, and
 /// everything else as the engine ships it: the block cache, the upkeep
 /// thread and ordered ingest, each of which a shared table stands down.
@@ -109,7 +102,7 @@ fn hold(db: &Db, model: &Model, when: &str) {
 
 /// A handle's write made, the writer's commit asked wherever it was
 /// refused, as a caller's remedy for a full table is.
-fn write(db: &mut Db, mut once: impl FnMut() -> std::io::Result<bool>) {
+fn write(db: &mut Db, mut once: impl FnMut() -> supdb::Result<bool>) {
     for _ in 0..8 {
         if once().unwrap() {
             return;
@@ -122,7 +115,7 @@ fn write(db: &mut Db, mut once: impl FnMut() -> std::io::Result<bool>) {
 /// A store loaded in key order and written out of it, scanned so that its
 /// block cache holds forms, and with writes unsealed in its live table.
 fn loaded(name: &str, o: Options) -> (PathBuf, Db, Model) {
-    let d = scratch(name);
+    let d = common::scratch(name);
     let mut db = Db::create(&d, o).unwrap();
     let mut model = Model::new();
     for i in 0..3000 {
@@ -188,7 +181,7 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
     // more than its one entry: they closed the table, and the handle's
     // next write is refused until a commit shares again.
     assert_eq!(
-        r.share_idle_counts(),
+        [r.stats().share_closed, r.stats().share_settled],
         [1, 1],
         "scans beside a handle alive and idle left the table shared"
     );
@@ -276,7 +269,7 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
 
 /// A handle's write of a key, asking the writer behind `db` wherever it
 /// is refused, from a thread that shares the writer with others.
-fn write_locked(db: &Mutex<Db>, mut once: impl FnMut() -> std::io::Result<bool>) {
+fn write_locked(db: &Mutex<Db>, mut once: impl FnMut() -> supdb::Result<bool>) {
     for _ in 0..1000 {
         if once().unwrap() {
             return;
@@ -717,7 +710,7 @@ fn a_seal_with_no_handle_writing_makes_the_next_table_the_writers() {
 #[test]
 fn a_run_of_ordered_ingest_closes_for_a_handle_that_asks() {
     let _w = Watchdog::arm("the open run's test waited a minute");
-    let d = scratch("run");
+    let d = common::scratch("run");
     let mut db = Db::create(&d, options()).unwrap();
     let mut model = Model::new();
     for i in 0..500 {
@@ -736,7 +729,7 @@ fn a_run_of_ordered_ingest_closes_for_a_handle_that_asks() {
     model.insert(b"handle".to_vec(), b"first".to_vec());
     hold(&db, &model, "the run closed");
     assert_eq!(
-        r.share_idle_counts()[0],
+        r.stats().share_closed,
         1,
         "the hold's scans beside a handle idle through them left the table open"
     );
@@ -796,7 +789,7 @@ fn a_store_that_logs_its_writes_shares_nothing() {
             },
         ),
     ] {
-        let d = scratch(name);
+        let d = common::scratch(name);
         let mut db = Db::create(&d, o).unwrap();
         let r = db.reader().unwrap();
         assert!(
@@ -1161,7 +1154,7 @@ fn a_write_refused_for_its_size_is_no_write_the_handle_asked() {
     assert!(db.live_shared());
     let s = db.reader().unwrap();
     let mut scans = 0;
-    while s.share_idle_counts()[0] == 0 {
+    while s.stats().share_closed == 0 {
         assert!(
             scans < 50,
             "refused writes held the table against the scans"
@@ -1307,7 +1300,7 @@ fn the_rent_is_the_writers_work_beside_no_handle() {
 fn a_shared_tables_piece_reads_newer_than_the_piece_before_it() {
     let _w = Watchdog::arm("the pieces' order waited a minute");
     for flushed in [false, true] {
-        let d = scratch(if flushed { "order-flushed" } else { "order" });
+        let d = common::scratch(if flushed { "order-flushed" } else { "order" });
         let o = Options {
             // Pieces that stay pieces: nothing merges them before the read.
             l0_trigger: 64,
@@ -1528,7 +1521,7 @@ fn the_option_stands_down_beside_what_it_cannot_share_under() {
             },
         ),
     ] {
-        let d = scratch(name);
+        let d = common::scratch(name);
         let mut db = Db::create(&d, o).unwrap_or_else(|e| panic!("{name}: {e}"));
         let r = db.reader().unwrap();
         assert!(
@@ -1543,7 +1536,7 @@ fn the_option_stands_down_beside_what_it_cannot_share_under() {
     }
     // Every table shared by option: the choice is not the writer's to take
     // back, with no handle writing or with nothing in the table.
-    let d = scratch("always");
+    let d = common::scratch("always");
     let mut db = Db::create(
         &d,
         Options {
@@ -1667,7 +1660,7 @@ fn a_claim_to_write_commits_what_is_staged() {
 /// no slot for it after.
 #[test]
 fn a_claim_to_write_is_refused_where_no_handle_may_write() {
-    let d = scratch("writer-refused");
+    let d = common::scratch("writer-refused");
     let mut db = Db::create(
         &d,
         Options {
@@ -1679,23 +1672,22 @@ fn a_claim_to_write_is_refused_where_no_handle_may_write() {
     assert!(!db.shares());
     db.put(b"k", b"v");
     assert!(db.writer().is_err(), "a claim to write a logged store");
-    // A refused claim's handle goes back: after more refusals than the
-    // reader table has slots, as many handles are to be had as before.
-    let room = |db: &Db| {
-        std::iter::from_fn(|| db.reader().ok())
-            .take(1 << 16)
-            .collect::<Vec<_>>()
-            .len()
-    };
-    let before = room(&db);
+    // A refused claim's handle goes back: after twice as many refusals as
+    // the reader table's first array has slots, the table has made no
+    // slot past it, which it makes only where every slot is taken.
+    let before = db.reader_slots_made();
     assert!(
-        before > 0 && before < 1 << 16,
-        "the table's slots: {before}"
+        (256..512).contains(&before),
+        "premise: the first array alone, {before}"
     );
     for _ in 0..2 * before {
         assert!(db.writer().is_err());
     }
-    assert_eq!(room(&db), before, "a refused claim kept its slot");
+    assert_eq!(
+        db.reader_slots_made(),
+        before,
+        "a refused claim kept its slot"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1892,7 +1884,7 @@ fn idle_leave(name: &str, o: Options) {
         }
     }
     assert_eq!(
-        r.share_idle_counts(),
+        [r.stats().share_closed, r.stats().share_settled],
         [0, 0],
         "a scan beside a handle that writes closed the table"
     );
@@ -1923,7 +1915,7 @@ fn idle_leave(name: &str, o: Options) {
     // settling it.
     let blocks = db.reader_scans().1;
     let mut scans = 0;
-    while r.share_idle_counts()[0] == 0 {
+    while r.stats().share_closed == 0 {
         assert!(scans < 100, "the scans never closed the table");
         r.scan(&key(0), 50, kv(&mut |_, _| {})).unwrap();
         scans += 1;
@@ -1938,7 +1930,7 @@ fn idle_leave(name: &str, o: Options) {
     }
     assert_eq!(scans, 13, "the rent of a table of 600 entries");
     assert_eq!(
-        r.share_idle_counts(),
+        [r.stats().share_closed, r.stats().share_settled],
         [1, 1],
         "the close found a write in the table with none to be in it"
     );
@@ -2016,7 +2008,7 @@ fn idle_leave(name: &str, o: Options) {
             std::thread::yield_now();
         }
         let mut scans = 0;
-        while r.share_idle_counts()[0] == 1 {
+        while r.stats().share_closed == 1 {
             assert!(scans < 100, "the scans never closed the table");
             r.scan(&key(0), 50, kv(&mut |_, _| {})).unwrap();
             scans += 1;
@@ -2026,7 +2018,7 @@ fn idle_leave(name: &str, o: Options) {
             "the held write ended before the close: the window is not open"
         );
         assert_eq!(
-            r.share_idle_counts(),
+            [r.stats().share_closed, r.stats().share_settled],
             [2, 1],
             "a scan settled the table with a write in it"
         );
@@ -2075,7 +2067,10 @@ fn idle_leave(name: &str, o: Options) {
     drop(w2);
     // The third table closed and settled by the scans; the second was
     // settled by the freeze, which a scan's count does not hold.
-    assert!(scan_until(&r, &model, || r.share_idle_counts() == [3, 2]));
+    assert!(scan_until(&r, &model, || [
+        r.stats().share_closed,
+        r.stats().share_settled
+    ] == [3, 2]));
     assert!(!db.sharing());
 
     // The writer's own write meets the closed table as a full one: sealed,
@@ -2129,13 +2124,13 @@ fn a_closed_table_settles_only_past_the_writers_pin() {
                 std::thread::yield_now();
             }
             assert!(
-                scan_until(&r, model, || r.share_idle_counts()[0] == 1),
+                scan_until(&r, model, || r.stats().share_closed == 1),
                 "the handle's scans never closed the table"
             );
             for _ in 0..50 {
                 assert!(scan_until(&r, model, || true));
             }
-            let held = r.share_idle_counts();
+            let held = [r.stats().share_closed, r.stats().share_settled];
             out.store(true, Ordering::Release);
             (r, held)
         });
@@ -2159,7 +2154,10 @@ fn a_closed_table_settles_only_past_the_writers_pin() {
             [1, 0],
             "the table settled while the writer was pinned below its close"
         );
-        assert!(scan_until(&r, model, || r.share_idle_counts() == [1, 1]));
+        assert!(scan_until(&r, model, || [
+            r.stats().share_closed,
+            r.stats().share_settled
+        ] == [1, 1]));
         assert!(!db.sharing());
         hold(&db, model, "settled past the writer's pin");
     });
@@ -2170,7 +2168,10 @@ fn a_closed_table_settles_only_past_the_writers_pin() {
     drop(w);
     let r = db.reader().unwrap();
     assert!(db.live_shared() && db.sharing());
-    assert!(scan_until(&r, &model, || r.share_idle_counts() == [2, 2]));
+    assert!(scan_until(&r, &model, || [
+        r.stats().share_closed,
+        r.stats().share_settled
+    ] == [2, 2]));
     let (k, v) = (key(5), b"over-the-empty".to_vec());
     db.put(&k, &v);
     model.insert(k, v);
@@ -2197,7 +2198,10 @@ fn a_conditional_write_meets_a_closed_table_as_a_full_one() {
     model.insert(held.clone(), v);
     drop(w);
     let r = db.reader().unwrap();
-    assert!(scan_until(&r, &model, || r.share_idle_counts() == [1, 1]));
+    assert!(scan_until(&r, &model, || [
+        r.stats().share_closed,
+        r.stats().share_settled
+    ] == [1, 1]));
     assert!(db.live_shared() && !db.sharing());
     let h = db.reader().unwrap();
     for (k, expect) in [
@@ -2248,7 +2252,7 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
     let mut files: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
     let mut laid = Vec::new();
     for lays in [true, false] {
-        let d = scratch(if lays { "lays" } else { "lays-off" });
+        let d = common::scratch(if lays { "lays" } else { "lays-off" });
         let o = Options {
             seal_lays_runs: lays,
             // Every seal builds the copy the lay reads.
@@ -2258,6 +2262,9 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
             // plan could start one before the hold is set, and its output
             // would land among the files compared.
             merge_plan_idle: false,
+            // One seed for both stores, whose pieces are compared byte for
+            // byte.
+            hash_seed: Some([1, 2]),
             ..common::files(options())
         };
         let mut db = Db::create(&d, o).unwrap();
@@ -2318,7 +2325,10 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
         }
         let s = db.reader().unwrap();
         assert!(
-            scan_until(&s, &model, || s.share_idle_counts() == [1, 1]),
+            scan_until(&s, &model, || [
+                s.stats().share_closed,
+                s.stats().share_settled
+            ] == [1, 1]),
             "lays {lays}: the scans never settled the table"
         );
         let (k, v) = (key(3), b"the-writers".to_vec());

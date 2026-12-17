@@ -40,7 +40,7 @@ fn main() {
         .collect();
     names.sort();
     for name in names {
-        let b = Blob::open(MmapBytes::open(&dir.join(&name)).unwrap()).unwrap();
+        let b = Blob::open(unsafe { MmapBytes::open(&dir.join(&name)) }.unwrap()).unwrap();
         let k = b.keys();
         let lossy = |x: Option<&[u8]>| {
             x.map(|k| String::from_utf8_lossy(k).to_string())

@@ -40,15 +40,50 @@ libc = "0.2.189"
 # (`examples/crypt_cost.rs` prints the rate of the one linked).
 [dev-dependencies]
 ring = "0.17"
+# The crate itself with its tests' seams (`testing`, below): every test,
+# example and benchmark of this package links the library with them, and a
+# build of the library alone (`cargo build --lib`, a dependant, the wasm
+# module) links it without.
+supdb = { path = ".", features = ["testing"] }
+
+# `testing` compiles in what the tests reach the engine through and a caller
+# never should: failures to inject, holds, counters only a test reads, and
+# the environment's switches (traces, the fence target). Off for every build
+# of the library as it ships; the tests turn it on through the
+# dev-dependency above, and the suite's tests through its own `testing`.
+[features]
+testing = []
+# A store under a cipher of the caller's (`Encryption::Cipher`): the cipher's
+# whole mechanism, its plaintext cache, its sealed files and their names.
+# Off, the library has none of it, a store in the clear pays nothing for
+# it by construction, and an open of a store under a cipher is refused,
+# naming this feature.
+cipher = []
+
+# The examples of a store under a cipher, built where the library has one.
+[[example]]
+name = "cipher_store"
+required-features = ["cipher"]
+
+# The model checker the `loom` group of scripts/check.sh runs the lock-free
+# protocols under (`src/sync.rs`, `db::loom_models`): a dependency only of a
+# build with `--cfg loom`, which nothing else makes.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7.3"
 
 # `supdb_emulated` is set by the CI job that runs the unit tests under
 # qemu-user (`.github/workflows/ci.yml`, cross-arm), which takes `madvise`
 # advice as a no-op: the tests that read the kernel's answer to that advice
 # are compiled out there and run on the native legs. `supdb_tsan` is set by
 # scripts/tsan.sh, which builds the shared table's copies in atomics the
-# sanitizer sees in place of the x86-64 copy in assembly.
+# sanitizer sees in place of the x86-64 copy in assembly. `loom` is set by
+# the `loom` group of scripts/check.sh, under which the lock-free protocols'
+# atomics are the model checker's (`src/sync.rs`). `supdb_cover` is set by
+# scripts/cover.sh for its instrumented build, whose profiler runtime writes
+# the profile through libc and whose counters stand between the litmus
+# tests' stores and loads.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_emulated)', 'cfg(supdb_tsan)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(supdb_emulated)', 'cfg(supdb_tsan)', 'cfg(supdb_cover)', 'cfg(loom)'] }
 unsafe_op_in_unsafe_fn = "deny"
 
 [profile.release]

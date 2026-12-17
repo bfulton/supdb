@@ -47,12 +47,6 @@ fn small() -> Options {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-dirkey-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
-}
-
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -116,12 +110,21 @@ fn holds(db: &Db, n: u32) {
 // ------------------------------------------------------------- anywhere --
 
 /// A store given a key is encrypted or is not made: where the directory
-/// cannot be encrypted, nothing is written into it.
+/// cannot be encrypted, nothing is written into it, and the creation
+/// leaves it as it found it -- here not there, so it takes back the
+/// directory it made -- and an empty one empty and in the clear.
 #[test]
 fn a_store_given_a_key_where_none_can_be_set_writes_nothing() {
-    let dir = scratch("nowhere");
+    let dir = common::scratch_name("nowhere");
+    assert!(!dir.exists(), "the premise: no directory");
     match Db::create(&dir, under(&key(1))) {
         Err(e) => {
+            assert!(e.to_string().contains("the store at"), "{e}");
+            assert!(!dir.exists(), "a refused create left the directory it made");
+            std::fs::create_dir(&dir).unwrap();
+            let e = Db::create(&dir, under(&key(1)))
+                .err()
+                .expect("a key set on one directory and refused on the next");
             assert!(e.to_string().contains("the store at"), "{e}");
             assert_eq!(names(&dir), Vec::<String>::new(), "a refused create wrote");
             assert_eq!(dirkey::state(&dir).unwrap(), DirState::Plain);
@@ -141,7 +144,7 @@ fn a_store_given_a_key_where_none_can_be_set_writes_nothing() {
 /// believes otherwise.
 #[test]
 fn a_key_given_to_a_store_in_the_clear_is_refused_and_changes_nothing() {
-    let dir = scratch("clear");
+    let dir = common::scratch_name("clear");
     let mut db = Db::create(&dir, small()).unwrap();
     fill(&mut db, 2_000);
     db.close().unwrap();
@@ -330,7 +333,35 @@ fn a_locked_store_is_refused_by_name_and_opens_under_its_key() {
     assert_eq!(names(&dir), locked, "a refused open changed the directory");
 
     let mut db = Db::open(&dir, under(&key)).expect("open under its key");
-    assert_eq!(names(&dir), unlocked);
+    // The next run's file (`Options::run_spare`) is the segment work's to
+    // make at its first turn, which no step of the open waits for: waited
+    // for by its state, past 1 (its id reserved, its file not made), and
+    // set aside -- one empty `direct-` file at most -- before the names
+    // are held to the ones the store had in the clear.
+    let t = std::time::Instant::now();
+    while db.run_spare_state() == 1 {
+        assert!(
+            t.elapsed().as_secs() < 60,
+            "the next run's file never settled"
+        );
+        std::thread::yield_now();
+    }
+    let opened = names(&dir);
+    let spares: Vec<&String> = opened
+        .iter()
+        .filter(|n| {
+            n.starts_with("direct-")
+                && n.ends_with(".tmp")
+                && std::fs::metadata(dir.join(n)).unwrap().len() == 0
+        })
+        .collect();
+    assert!(spares.len() <= 1, "{opened:?}");
+    let opened: Vec<String> = opened
+        .iter()
+        .filter(|n| !spares.contains(n))
+        .cloned()
+        .collect();
+    assert_eq!(opened, unlocked);
     holds(&db, n);
     // And it goes on as a store: more writes, another seal, another open.
     for i in n..n + 2_000 {
@@ -360,14 +391,14 @@ fn a_directory_under_one_key_refuses_a_store_under_another() {
     drop(db);
 
     let inner = outer.join("inner");
+    assert!(!inner.exists(), "the premise: no directory");
     let e = Db::create(&inner, under(&other))
         .err()
         .expect("made under another key");
     assert!(e.to_string().contains("another policy"), "{e}");
-    assert_eq!(
-        names(&inner),
-        Vec::<String>::new(),
-        "a refused create wrote"
+    assert!(
+        !inner.exists(),
+        "a refused create left the directory it made"
     );
     // The other key was handed to the kernel to be told apart, and was
     // given back: it unlocks nothing here and is not left held.
@@ -388,6 +419,7 @@ fn a_directory_under_one_key_refuses_a_store_under_another() {
 /// kernel's key or by nothing: it is the cipher's.
 #[test]
 #[ignore = "needs a filesystem that can encrypt: scripts/check.sh fscrypt"]
+#[cfg(feature = "cipher")]
 fn a_store_kept_one_way_is_refused_the_other() {
     let (outer, key) = (on_the_filesystem("ways"), key(16));
     let sealed = || Options {
@@ -492,4 +524,70 @@ fn a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit() 
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Every file of `dir`: its name, its length, and its bytes where they
+/// can be read (a locked directory's files cannot be, without the key).
+fn listing(dir: &Path) -> Vec<(String, u64, Option<Vec<u8>>)> {
+    names(dir)
+        .into_iter()
+        .map(|n| {
+            let p = dir.join(&n);
+            let len = std::fs::symlink_metadata(&p).unwrap().len();
+            (n, len, std::fs::read(&p).ok())
+        })
+        .collect()
+}
+
+/// A store is created only in an empty directory or over a creation that
+/// never finished, under the kernel's key as in the clear: over a finished
+/// store under its key -- unlocked, locked, and given another key -- the
+/// creation is refused by its words, `AlreadyExists`, with the directory as
+/// found, name for name and byte for byte, and the key's state as it was;
+/// the store then opens under its key whole.
+#[test]
+#[ignore = "needs a filesystem that can encrypt: scripts/check.sh fscrypt"]
+fn a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing() {
+    let (dir, key, other) = (on_the_filesystem("create-over"), key(17), key(18));
+    let n = 2_000;
+    let mut db = Db::create(&dir, under(&key)).unwrap();
+    fill(&mut db, n);
+    db.close().unwrap();
+    let refused = |opts: Options, what: &str| {
+        let before = listing(&dir);
+        let state = dirkey::state(&dir).unwrap();
+        let e = Db::create(&dir, opts).err().expect(what);
+        assert_eq!(e.kind(), supdb::ErrorKind::Exists, "{what}: {e}");
+        assert!(
+            e.to_string()
+                .contains("a store is created only in an empty directory"),
+            "{what}: {e}"
+        );
+        assert_eq!(listing(&dir), before, "{what}: the directory changed");
+        assert!(
+            before.iter().any(|(_, _, b)| b.is_some()) == (state == DirState::Unlocked),
+            "{what}: premise: the bytes compared where the directory is unlocked"
+        );
+        assert_eq!(
+            dirkey::state(&dir).unwrap(),
+            state,
+            "{what}: the key's state"
+        );
+    };
+    refused(under(&key), "its own key, unlocked");
+    refused(under(&other), "another key, unlocked");
+    refused(small(), "no key, unlocked");
+    // Locked, the names are the kernel's ciphertext: a directory of files
+    // of another to the listing, refused as such before any key is asked.
+    assert!(dirkey::lock(&dir, &key).unwrap());
+    assert_eq!(dirkey::state(&dir).unwrap(), DirState::Locked);
+    refused(under(&key), "its own key, locked");
+    refused(under(&other), "another key, locked");
+    // The other key was never handed to the kernel, or was given back.
+    assert!(dirkey::lock(&dir, &other).unwrap());
+    let db = Db::open(&dir, under(&key)).expect("open under its key");
+    holds(&db, n);
+    drop(db);
+    assert!(dirkey::lock(&dir, &key).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }

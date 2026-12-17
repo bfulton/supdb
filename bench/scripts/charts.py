@@ -8,8 +8,8 @@ cell's samples in OUT/cells.csv, and OUT/index.html with every figure and a
 table view of each.
 
 The statistic is the suite's own (`bench/src/stats.rs`): the median, and a
-95% bootstrap interval of it from 2000 resamples seeded from the samples'
-bits, ported here bit for bit so that a cell prints what `bench` would.
+order statistics' interval of it, the range under six samples, ported
+here so that a cell prints what `bench` would.
 
 Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-ingest,
 lmdb-nosync, rocksdb-tuned-nosync the buffered three (a row whose buffered
@@ -35,7 +35,6 @@ import json
 import math
 import os
 import re
-import struct
 import textwrap
 
 import matplotlib
@@ -49,13 +48,6 @@ from matplotlib.ticker import MaxNLocator, NullLocator  # noqa: E402
 
 # ---------------------------------------------------------------- statistic
 
-MASK = (1 << 64) - 1
-
-
-def _bits(v):
-    return struct.unpack("<Q", struct.pack("<d", v))[0]
-
-
 def quantile(vals, q):
     v = sorted(vals)
     if not v:
@@ -65,29 +57,30 @@ def quantile(vals, q):
     return v[lo] + (v[hi] - v[lo]) * (pos - lo)
 
 
-def median_ci(vals, conf=0.95, resamples=2000):
-    """`Samples::median_ci`, bit for bit."""
+def order_k(n, conf=0.95):
+    """`stats::order_k`: the largest k whose order statistics (k, n+1-k)
+    cover the median of n samples at `conf`, or None."""
+    tail = (1 - conf) / 2
+    k, cdf = 0, 0.0
+    for j in range(n + 1):
+        p = math.comb(n, j) / 2**n
+        if cdf + p > tail + 1e-12:
+            break
+        cdf += p
+        k = j + 1
+    return k if 1 <= k <= (n + 1) // 2 else None
+
+
+def median_ci(vals, conf=0.95):
+    """`Samples::median_ci`: the order statistics' interval of the median,
+    the range where no k reaches `conf`."""
     n = len(vals)
     if n < 2:
         m = quantile(vals, 0.5)
         return m, m
-    seed = 0x9E3779B97F4A7C15
-    for v in vals:
-        seed ^= _bits(v)
-        seed = (seed * 0x100000001B3) & MASK
-        seed = ((seed << 27) | (seed >> 37)) & MASK
-    meds = []
-    buf = [0.0] * n
-    for _ in range(resamples):
-        for i in range(n):
-            seed ^= (seed << 13) & MASK
-            seed ^= seed >> 7
-            seed ^= (seed << 17) & MASK
-            buf[i] = vals[seed % n]
-        s = sorted(buf)
-        meds.append(s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2)
-    tail = (1 - conf) / 2
-    return quantile(meds, tail), quantile(meds, 1 - tail)
+    v = sorted(vals)
+    k = order_k(n, conf) or 1
+    return v[k - 1], v[n - k]
 
 
 # ---------------------------------------------------------------- the row
@@ -484,12 +477,12 @@ SUMMARY_ROWS = [
     ("Scans after a 10% burst", "scan-lag", "entries_per_s_lag10pct"),
     ("Scans after a 100% burst", "scan-lag", "entries_per_s_lag100pct"),
     ("The 100% burst itself", "scan-lag", "updates_per_s_lag100pct"),
-    ("YCSB-A", "ycsb-A", "ops_per_s"),
-    ("YCSB-B", "ycsb-B", "ops_per_s"),
-    ("YCSB-C", "ycsb-C", "ops_per_s"),
-    ("YCSB-D", "ycsb-D", "ops_per_s"),
-    ("YCSB-E", "ycsb-E", "ops_per_s"),
-    ("YCSB-F", "ycsb-F", "ops_per_s"),
+    ("Mix A, not YCSB's keys", "ycsb-A", "ops_per_s"),
+    ("Mix B, not YCSB's keys", "ycsb-B", "ops_per_s"),
+    ("Mix C, not YCSB's keys", "ycsb-C", "ops_per_s"),
+    ("Mix D, not YCSB's keys", "ycsb-D", "ops_per_s"),
+    ("Mix E, not YCSB's keys", "ycsb-E", "ops_per_s"),
+    ("Mix F, not YCSB's keys", "ycsb-F", "ops_per_s"),
     ("Bytes on disk per byte", "load", "bytes_on_disk_per_byte"),
     ("Device bytes per byte", "load", "device_bytes_per_byte"),
 ]
@@ -593,12 +586,12 @@ OOC_ROWS = [
     ("Scans", "scan", "entries_per_s"),
     ("Scans, 2 threads", "scan", "entries_per_s_2t"),
     ("Scans, 3 threads", "scan", "entries_per_s_3t"),
-    ("YCSB-A", "ycsb-A", "ops_per_s"),
-    ("YCSB-B", "ycsb-B", "ops_per_s"),
-    ("YCSB-C", "ycsb-C", "ops_per_s"),
-    ("YCSB-D", "ycsb-D", "ops_per_s"),
-    ("YCSB-E", "ycsb-E", "ops_per_s"),
-    ("YCSB-F", "ycsb-F", "ops_per_s"),
+    ("Mix A, not YCSB's keys", "ycsb-A", "ops_per_s"),
+    ("Mix B, not YCSB's keys", "ycsb-B", "ops_per_s"),
+    ("Mix C, not YCSB's keys", "ycsb-C", "ops_per_s"),
+    ("Mix D, not YCSB's keys", "ycsb-D", "ops_per_s"),
+    ("Mix E, not YCSB's keys", "ycsb-E", "ops_per_s"),
+    ("Mix F, not YCSB's keys", "ycsb-F", "ops_per_s"),
 ]
 
 
@@ -810,12 +803,12 @@ def two_rows(cols, ylabel):
 
 
 YCSB_SUB = {
-    "A": "50/50 read/update, zipfian",
-    "B": "95/5 read/update, zipfian",
-    "C": "read-only, zipfian",
-    "D": "95/5 read/insert, read latest",
+    "A": "50/50 read/update, key-space zipfian",
+    "B": "95/5 read/update, key-space zipfian",
+    "C": "read-only, key-space zipfian",
+    "D": "95/5 read/insert, uniform reads",
     "E": "95/5 scan/insert, scans of 50",
-    "F": "read-modify-write, zipfian",
+    "F": "read-modify-write, key-space zipfian",
 }
 
 
@@ -828,7 +821,7 @@ def ycsb_grid(g):
                     workload=f"ycsb-{x}",
                     quantity="ops_per_s",
                     guarantee=g,
-                    title=f"YCSB-{x}",
+                    title=f"Mix {x}",
                     sub=YCSB_SUB[x],
                     ylabel="operations / s",
                 )
@@ -877,7 +870,7 @@ FIGURES = [
     ),
     dict(
         name="fig3b-scans-after-mixes",
-        title="Scans on the store the YCSB mixes leave",
+        title="Scans on the store the six mixes leave",
         grid=two_rows(
             [
                 dict(workload="scan-mixed", quantity="entries_per_s_2t", title="2 threads", sub="after the six mixes"),
@@ -911,8 +904,8 @@ FIGURES = [
             "updates / s",
         ),
     ),
-    dict(name="fig5a-ycsb-durable", title="YCSB mixes, durable commits", grid=ycsb_grid("durable")),
-    dict(name="fig5b-ycsb-buffered", title="YCSB mixes, buffered commits", grid=ycsb_grid("buffered")),
+    dict(name="fig5a-ycsb-durable", title="Mixes in YCSB's proportions, not its keys, durable commits", grid=ycsb_grid("durable")),
+    dict(name="fig5b-ycsb-buffered", title="Mixes in YCSB's proportions, not its keys, buffered commits", grid=ycsb_grid("buffered")),
     dict(
         name="fig6-space",
         title="Space",
@@ -984,7 +977,7 @@ def captions(cells, top, groups):
     for g, name in (("durable", "fig5a-ycsb-durable"), ("buffered", "fig5b-ycsb-buffered")):
         parts = [f"{x} {vs(f'ycsb-{x}', 'ops_per_s', g)}" for x in "ABCDEF"]
         cap[name] = (
-            f"The six YCSB mixes with {g} commits (zipfian keys except D, which reads the latest inserts), operations per second. "
+            f"The six mixes in YCSB's core proportions with {g} commits, operations per second: not YCSB's distributions, a Zipfian over the key space itself whose hot keys lie together, and D's reads uniform (the ycsbs family is YCSB's). "
             f"At {T} keys: " + ", ".join(parts) + "."
         )
     cap["fig6-space"] = (
@@ -1107,7 +1100,7 @@ def meta_of(row, cells):
     reps = max(len(c["samples"]) for c in cells.values())
     date = f"{row['utc'][0:4]}-{row['utc'][4:6]}-{row['utc'][6:8]}"
     return (
-        f"One run, every arm interleaved rep by rep · {reps} reps per cell · median with 95% bootstrap CI of the median "
+        f"One run, every arm interleaved rep by rep · {reps} reps per cell · median with the order statistics' interval of the median "
         f"(the suite's statistic) · supdb {row['sha'][:7]} · {date} · {m['cpu_model']}, {m['cpus']} vCPU, "
         f"{m['mem_total_kb'] / 1048576:.1f} GiB, {m['virtualised']} · 16-byte keys, 100-byte values"
     )

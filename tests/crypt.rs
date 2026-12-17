@@ -19,13 +19,6 @@ use common::{kv, vf, Gcm};
 
 const KEY: [u8; 32] = [7; 32];
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-crypttest-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("scratch dir");
-    d
-}
-
 type Written = Vec<(Vec<u8>, Vec<Vec<u8>>)>;
 
 /// A segment whose runs straddle the inline bound: values in the index
@@ -53,7 +46,7 @@ fn build(path: &Path, keys: usize, compress: bool) -> Written {
 fn encrypt_file(plain: &Path, key: &[u8; 32], opts: &EncryptOptions) -> (PathBuf, Header) {
     let out = plain.with_extension("enc");
     let mut f = std::fs::File::create(&out).unwrap();
-    let src = MmapBytes::open(plain).unwrap();
+    let src = unsafe { MmapBytes::open(plain) }.unwrap();
     let hdr = crypt::encrypt(&src, &mut f, &Gcm::new(key), opts).unwrap();
     (out, hdr)
 }
@@ -106,10 +99,10 @@ fn answers<B: Bytes>(blob: &Blob<B>, want: &Written) -> Walked {
 #[test]
 fn an_encrypted_segment_answers_as_the_plain_one_does() {
     for compress in [false, true] {
-        let dir = scratch(if compress { "agree-lz4" } else { "agree" });
+        let dir = common::scratch(if compress { "agree-lz4" } else { "agree" });
         let path = dir.join("segment.supdb");
         let want = build(&path, 400, compress);
-        let plain = Blob::open(MmapBytes::open(&path).unwrap()).expect("plain open");
+        let plain = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("plain open");
         assert!(
             plain.zero_copy(),
             "the plain native path still copies nothing"
@@ -131,7 +124,8 @@ fn an_encrypted_segment_answers_as_the_plain_one_does() {
 
             // A reader that keeps what it decrypts lends it, and the index
             // is borrowed out of it as it is out of a mapping.
-            let kept = Encrypted::open(MmapBytes::open(&enc).unwrap(), Gcm::new(&KEY)).unwrap();
+            let kept =
+                Encrypted::open(unsafe { MmapBytes::open(&enc) }.unwrap(), Gcm::new(&KEY)).unwrap();
             let blob = Blob::open(kept).expect("open through a mapping");
             assert!(blob.zero_copy(), "a kept envelope lends its index");
             assert_eq!(answers(&blob, &want), truth, "kept, shift {shift}");
@@ -146,7 +140,7 @@ fn an_encrypted_segment_answers_as_the_plain_one_does() {
             // One that keeps nothing lends nothing, through a mapping and
             // through a source that cannot lend either.
             let nothing = ReadOptions { keep_bytes: 0 };
-            let stored_map = MmapBytes::open(&enc).unwrap();
+            let stored_map = unsafe { MmapBytes::open(&enc) }.unwrap();
             let bounded = Encrypted::open_with(stored_map, Gcm::new(&KEY), &nothing).unwrap();
             let blob = Blob::open(bounded).expect("open keeping nothing");
             assert!(!blob.zero_copy(), "nothing kept is nothing to lend");
@@ -173,13 +167,14 @@ fn an_encrypted_segment_answers_as_the_plain_one_does() {
 
 #[test]
 fn the_sparse_reader_walks_an_encrypted_dictionary() {
-    let dir = scratch("sparse");
+    let dir = common::scratch("sparse");
     let path = dir.join("segment.supdb");
     let want = build(&path, 600, false);
     let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
-    let sparse =
-        SparseBlob::open(Encrypted::open(MmapBytes::open(&enc).unwrap(), Gcm::new(&KEY)).unwrap())
-            .expect("sparse open");
+    let sparse = SparseBlob::open(
+        Encrypted::open(unsafe { MmapBytes::open(&enc) }.unwrap(), Gcm::new(&KEY)).unwrap(),
+    )
+    .expect("sparse open");
     assert_eq!(sparse.keys(), want.len());
     for (lo, hi) in [
         (0usize, None),
@@ -208,12 +203,14 @@ fn the_sparse_reader_walks_an_encrypted_dictionary() {
 /// One reader, four threads: the remembered chunk is each thread's own.
 #[test]
 fn threads_share_one_encrypted_reader() {
-    let dir = scratch("threads");
+    let dir = common::scratch("threads");
     let path = dir.join("segment.supdb");
     let want = build(&path, 300, false);
     let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
-    let blob = Blob::open(Encrypted::open(MmapBytes::open(&enc).unwrap(), Gcm::new(&KEY)).unwrap())
-        .unwrap();
+    let blob = Blob::open(
+        Encrypted::open(unsafe { MmapBytes::open(&enc) }.unwrap(), Gcm::new(&KEY)).unwrap(),
+    )
+    .unwrap();
     std::thread::scope(|s| {
         for t in 0..4 {
             let (blob, want) = (&blob, &want);
@@ -234,18 +231,18 @@ fn threads_share_one_encrypted_reader() {
 /// a segment, a segment is not an envelope, and each says so at open.
 #[test]
 fn an_envelope_and_a_segment_are_not_mistaken_for_each_other() {
-    let dir = scratch("mistaken");
+    let dir = common::scratch("mistaken");
     let path = dir.join("segment.supdb");
     build(&path, 50, false);
     let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
-    assert!(Blob::open(MmapBytes::open(&enc).unwrap()).is_err());
-    assert!(Encrypted::open(MmapBytes::open(&path).unwrap(), Gcm::new(&KEY)).is_err());
+    assert!(Blob::open(unsafe { MmapBytes::open(&enc) }.unwrap()).is_err());
+    assert!(Encrypted::open(unsafe { MmapBytes::open(&path) }.unwrap(), Gcm::new(&KEY)).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn the_wrong_key_opens_nothing_and_the_header_reads_without_one() {
-    let dir = scratch("wrongkey");
+    let dir = common::scratch("wrongkey");
     let path = dir.join("segment.supdb");
     build(&path, 50, false);
     let opts = EncryptOptions {
@@ -253,7 +250,7 @@ fn the_wrong_key_opens_nothing_and_the_header_reads_without_one() {
         ..EncryptOptions::default()
     };
     let (enc, hdr) = encrypt_file(&path, &KEY, &opts);
-    let stored = || MmapBytes::open(&enc).unwrap();
+    let stored = || unsafe { MmapBytes::open(&enc) }.unwrap();
     // Which key, asked of the object before any key is tried.
     assert_eq!(Header::read(&stored()).unwrap(), hdr);
     assert_eq!(hdr.key_id(), 0xfeed);
@@ -272,7 +269,7 @@ fn the_wrong_key_opens_nothing_and_the_header_reads_without_one() {
 /// answer.
 #[test]
 fn a_changed_byte_is_an_error_and_never_another_answer() {
-    let dir = scratch("changed");
+    let dir = common::scratch("changed");
     let path = dir.join("segment.supdb");
     let want = build(&path, 120, false);
     let (enc, _) = encrypt_file(&path, &KEY, &EncryptOptions::default());
@@ -355,7 +352,7 @@ fn envelope_now() -> Vec<u8> {
 }
 
 /// What a reader makes of a recorded envelope under `context`.
-fn read_record(recorded: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+fn read_record(recorded: &[u8], context: &[u8]) -> supdb::Result<Vec<u8>> {
     let (_, key, ..) = on_record();
     let e = Encrypted::open_for(
         VecBytes(recorded.to_vec()),

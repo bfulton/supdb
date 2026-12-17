@@ -77,6 +77,28 @@ checkpoint.
   the next seal's landing. Sealing is off the commit path; a durability point never publishes index
   structure, which is what removes the checkpoint's mechanism rather than
   its cost.
+- **A failure the store keeps** = a failed sync or barrier of any of the
+  store's files -- the log's, a run's, a seal's data or directory fsync, a
+  manifest slot's, a merge's -- a seal that fails at any step, and a
+  write that cannot be put back. A failed directory barrier for a new log
+  or run name is first answered by a `.guard` link to each name it was
+  for and the directory synced again (`Db::guard_names`); it is kept only
+  where that fails too. Linux reports a writeback error once and
+  marks the pages clean, so nothing is tried again: the seal queue stops,
+  no manifest is written, and from then on every commit, `sync`, `flush`
+  and `settle` answers the first such failure, of its kind and in its own
+  words, until the store is reopened. A slot a drain wrote before the
+  failure and left unsynced is still synced, once, and the logs it covers
+  retired behind it (`Maint::sync_owed_slot`): it names segments that were
+  durable when it was written. A commit is refused before anything
+  of its batch reaches the log, so nothing is put back; one made before
+  the failure stays as its policy made it, and one whose sync returned is
+  durable in the log, which no manifest after the failure covers. Readers
+  go on reading what was published. The reopen replays every log the
+  manifest does not cover and sweeps the segments it does not name. One
+  failure, one answer: the segment work's failure reaches the writer
+  through the one error slot every commit already reads, and the writer
+  keeps it where its own failures are kept (`Db::lost`).
 - **Read** = probe segments, newest first. Both halves of this were
   measured: segmentation itself is free (sixteen perfectly-routed segments
   indistinguishable from one store), and unrouted probes cost 90ns each,
@@ -146,7 +168,11 @@ checkpoint.
   which the first test written against the contract found. `Txn` stages
   puts and deletes and commits them as one batch behind one barrier, reads
   through it see its own staged writes, and drop is abort with nothing to
-  undo. The engine is single-writer and a read borrows it, so no read
+  undo. A commit that answers `Err` has committed none of its batch and
+  left none of it staged (`Db::commit`), and `Db::rollback` drops what is
+  staged: the live table is left for one that holds what its last commit
+  covered, since a table is never written again below what a reader may
+  hold of it. The engine is single-writer and a read borrows it, so no read
   observes a batch half-applied. That is the transactions axis of the
   matched comparison, which LMDB held over every Supdb arm until now.
   Measured, all of it costs this: the commit frame is free (a tie on the
@@ -193,10 +219,69 @@ checkpoint.
   time, where one core sums the same bytes a word at a time at 9.8-10.2
   (`cargo run --release --example verify_rate -- 3000000 9`, over the
   engine at `b3a043d` and with the change, two rounds each alternated).
-  `Options::verify_at_open` off skips it, and its doc says what is then
-  unchecked. The sparse reader rounds its
-  plans to the same pages and verifies each on first use. A store's
-  in-place-editable index carries no row. `tests/segwriter.rs` flips every
+  `Options::key_check` says when (`KeyCheck`): at the open, the default;
+  at a piece's first read, where the open then reads a section's header
+  alone and a read that meets a piece that fails its word answers the
+  damage; or never, and its doc says what each leaves unchecked. The sparse reader rounds its
+  plans to the same pages and verifies each on first use. Checked at
+  first read, a segment is opened with its section unverified and its
+  mapping is then lent as a paged mapping lends, each range held first to
+  the pieces under it (`MmapBytes::checked`, `Blob::check_as_read`,
+  `PieceChecks`, `Seg::open_first_read`), so its reader reads by the piece
+  as a reader under a cipher does, out of line of the reader that
+  verified at its open, testing a bit a piece and hashing a piece the
+  first time it is touched, the piece asked of the kernel first where it
+  is not resident, since a mapping advised for point reads read its pages
+  a fault each; what the open had read of the section, its
+  header and its first key, is verified as the checks are made. A piece
+  that fails stays failed and is lent to nothing, so it reads as bytes the
+  section does not hold, and a store whose open left pieces to its reads
+  ends every read where a store under a cipher ends its own (`ATTN_LAZY`,
+  `Reader::end_slow`), which answers a failed piece with its segment's
+  damage, so a damaged piece is never an absent key. A store that
+  verified at its open, or was created, pays no instruction for it: the
+  open at the open is the one it was, and the first-read open wraps it. A
+  merge's outputs are verified at their landing as before, and a form
+  file's build verifies its source where the open did not.
+- **An open's walks of a key section are read around a fault.** A level-0
+  piece's walk for its facts, an ordered index's rebuild, a piece's index
+  written again with its facts and an older store's partitions walked for
+  a record with no value read the section in order, so a segment opened in
+  a phase of point reads is advised random only once they are done
+  (`Seg::open_full`, `Seg::walk_bare`); `Db::in_order_walks` counts each
+  with the walks made under random advice, which `tests/walks.rs` holds at
+  none.
+- **Checked at first read, a segment returns to the plain mapping once
+  every piece is verified.** The upkeep verifies the pieces no read has
+  touched, a batch at a time within a turn's budget, asking the kernel
+  for each batch's span where it is not resident
+  (`Maint::key_check_step`); a segment
+  whose every piece holds is opened again on its file's mapping with the
+  Bloom and tombstone flags its first open found, and published in its
+  place, found by its identity in the list as it stands
+  (`Maint::key_check_return`). A read pinned to the state before keeps
+  the checked reader it took. Once no segment is left to its reads the
+  store clears `ATTN_LAZY`, and a handle drops the route at its next read,
+  so its reads are a store's that verified at its open. A segment with a
+  failed piece is never returned, and the store keeps the route.
+- **Checked at first read, an open takes a level-0 piece's facts from its
+  ordered index.** A level-0 piece's ordered index carries the Bloom and
+  the tombstone flags its writer composed (`piece_facts`: the Bloom's
+  signature and block count, the flags, the CRC of the piece's key-section
+  checksum row, the blocks, under a CRC of their own, between the heads
+  and the file's checksum), written where the store checks at first read,
+  and its open takes them from there (`ordindex::read_facts`) instead of
+  walking the piece's records for them, a walk that would read every key
+  unverified. A piece whose index carries none that check out is opened
+  verifying its keys, walked, and its index written again with its facts
+  (`Db::level0_facts_walked`); one whose facts name another piece's row
+  has another piece's index, its heads too, and is walked and its index
+  written again and taken again, counted as rebuilt. The
+  ordered indexes themselves are opened and checked at the open, as every
+  open checks them. An older release finds such a file's heads short of
+  its length, refuses it and rebuilds it, so the index's magic stays. A
+  store's in-place-editable index carries no row. `tests/segwriter.rs`
+  flips every
   seventh byte of a segment's key section and requires the open to fail.
 - **Write scaling** = one active memtable+WAL per shard or per writer;
   segments make the shared-appender mutex unnecessary rather than cheaper.
@@ -836,6 +921,11 @@ ten and a hundred percent of the store. What FASTER keeps is the update
 beside a get of the same keys -- F and the scrambled D and F -- and the
 bursts, which update the whole store at the rate its log appends.
 
+With no frames a commit is in no log. Once a failure is kept (a merge's
+failed manifest slot as much as a seal's step), every flush and sync
+answers it, and the commits after the last flush that answered `Ok` are
+lost when the store is dropped.
+
 #### A record asked for at its slot
 
 The segment read is three loads, each waiting on the one before: the hash
@@ -1026,6 +1116,51 @@ faster with the fold in both sittings bar one at 1.01, D's 0.97x in both,
 and the commits of A, B and F 5-25% faster; by both orders' mean the rates
 of A, B and F read 0.90-0.93x for FNV, the load 0.93x, D 1.02x, and the
 scan passes, which hash nothing, 0.99-1.01x.
+
+#### Hashes keyed against chosen keys
+
+Neither structure that probes linearly was keyed: the live table's index
+took a sixteen-byte key by the fold above, against two fixed constants,
+and a segment's key index took FNV-1a's low bits. So a key's slot was
+anyone's to compute, and keys chosen to share one laid a single run that
+every insert and every read of them walked whole: 60,000 sixteen-byte
+keys whose first word was the fold's first constant took 13.8 s to put,
+and 80,000 twelve-byte keys sharing FNV-1a's low sixteen bits 4.8 s to
+flush and 60 µs a read, against 0.013 s, 0.07 s and 0.2 µs for random
+keys of the same shape.
+
+Every hash of a key is keyed now (`flatindex::Seed`). A live table draws
+its seed when it is made and is never written while it takes keys, and
+each segment draws its own as it is written -- a seal's, a merge's and a
+run's alike -- and carries it in its key section's header, its index
+version 4 under the superblock's magic 0008. A seed is public once a file
+holds it, so the one a table hashes under is never a file's: a seal hashes
+every key again, which it did before (the table keeps only the high half
+of a key's word, and a segment's index takes the low bits and the top
+byte). A read takes the key's word once under the live table's seed and
+each other source hashes the key under its own, which a segment from
+before seeds does by FNV-1a; the compact form's filter and the memo's key
+table take the segment's word (`BLOOM_SIG` 2). A segment's word is taken
+once a read, where the read asks for the segment's first lines, and handed
+to its filter and its lookup (`SegWord`), and with the word in hand a
+piece's filter is asked before its fences are compared (`PieceWords::held`).
+
+A segment's hash folds the key's words, each moved by a secret, and folds
+the result again under the other two, so that its spread is a random
+function's at every draw. A table's sixteen-byte key takes one fold,
+spread by two rotations of itself into the bits a slot is cut from: the
+fold alone follows the draw over a run of numbers, its longest walk over a
+big-endian counter at 100,000 keys 1,014 slots, and multiply-shift over
+the two words walks hundreds of slots a key on numbered keys, the shape
+linear probing is known to fail for it. Over 128 draws at 10,000 and
+100,000 keys, numbered and a big-endian counter, the walk past a key's own
+slot is held to a reference family of a splitmix word a key by the mean
+and by the Kolmogorov-Smirnov statistic of the draws' mean and longest
+walks, and the reference to linear probing's (1/(1-a) - 1)/2 at load a:
+0.2196 and 0.3084 by the model, the table 0.2194 and 0.3085 on numbered
+keys (`put_index::the_walk_over_numbered_keys_is_a_random_functions`).
+Chosen keys walk as random keys do through a load, a flush and a read
+(`tests/hashes.rs`).
 
 #### Updates in place
 
@@ -1514,6 +1649,18 @@ sittings. Three changes to that read:
   same way as the bytes do, so a step of the search is two integer
   compares; and the placed partition's fences are not compared again, the
   partitions tiling the key space.
+- **A fence past a word.** A boundary between two partitions is a prefix
+  of the first key above it that sorts above the last key below it:
+  sixteen bytes where the two keys part within them, and otherwise one
+  byte past what they share (`db::fence_above`), as long as a key can be.
+  The slicer holds each key as that fence, so a cut lands between any two
+  keys a fence parts. A state with such a fence holds no words and is
+  searched by its fences' bytes, as one always was, so the search by
+  words and the read around it are the source they were. A segment's
+  name carries its fences whole; the manifest writes a partition's name
+  by its fields, each fence once and front-coded against the one before
+  it (`db::manifest_names_v4`), and a directory holds a name too long for
+  it under a short form (`vault::fitted`).
 - **The partition asked for ahead.** The read waits on three lines in
   turn, the table's slot, the partition's slot and its record, where
   FASTER's waits on two, and the partition's slot is a function of the key
@@ -7122,7 +7269,14 @@ and renamed into place unsynced now, and an open that finds it missing,
 torn, or describing another segment composes it again from the
 segment's keys, writes it synced and counts the rebuild
 (`Options::ord_durable`, `Db::ord_rebuilt`; the fsync is `supdb-oidxsync`
-and `supdb-ingestoidxsync`). The contract test flips a byte in every
+and `supdb-ingestoidxsync`). An index describes its segment by the key
+count and by what it is bound to: the CRC-32C of the segment's key-section
+checksum row, in its header (`ordindex::SOURCE_AT`). Segment ids are
+handed out again after a crash, so an index a swept orphan left can stand
+under the name a later segment takes. Bound to the content, the outcome
+does not hang on the order a filesystem lands the renames inside one
+directory sync's window: a cut that keeps a segment's name and the
+orphan's index, its own index's rename lost, opens to a rebuild. The contract test flips a byte in every
 index of a store with a tombstone piece and deletes one, and requires the
 rebuilt files to equal the written ones byte for byte. Priced by the
 load's own phase print, the drain's median moved 0.4 ms in every cell
@@ -9995,6 +10149,26 @@ The test's check on itself is four of those rounds torn below the synced
 length of the newest log file: in one of them at least the oracle must
 see an acknowledged, synced commit lost, which is how it is known to be
 able to see one.
+
+Both read what a test chose to tear. The file layer of the tests
+(`tests/cutfs`) reads what the engine synced instead, whatever path made
+the call: the binary that names it defines the libc calls that write,
+sync or change a directory, and the static link binds every call in the
+binary to them, the library's included, so a store pays nothing for it and
+a sync no one thought to route anywhere is seen as well. Each `fsync` or
+`fdatasync` records what it covered -- a file's bytes, by inode and birth
+time, or a directory's names -- and a cut before any step lays in the
+store's directory only what those covered: dropped, or torn by 512-byte
+sector, each directory at one of the states its renames, links and unlinks
+passed through since its last sync. It fails a call as a device does too:
+a failed sync loses the pages dirty at it for good, and the error is owed
+to each other description open on the file. `tests/power.rs` cuts a
+store's history at every step from its creation's first, under each sync
+policy, in the clear, under a cipher and in one file, and holds each
+reopen to a prefix of what was committed that holds every commit a
+returned call promised; with the log's fdatasync or the directory's fsync
+taken out, the same histories fail. The fuzz's crash is such a cut, at a
+drawn step (`tests/fuzz.rs`, `ZFUZZ_POWER`).
 
 The crash-injection test these replaced, a child that aborted at a chosen operation and a parent that tore the live log's unsynced tail, found one thing before it held. A seal then rotated to a fresh WAL (seals keep the WAL now and the log rotates by size; `Options::seal_rotates_wal` is the arm that rotates at every seal) whose
 eight-byte header is written and not synced until the first commit into

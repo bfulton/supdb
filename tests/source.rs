@@ -34,6 +34,7 @@
 //! count silent. `SUPDB_WALL_ROOT` reads another tree than this crate's, for
 //! a red input made by a script.
 
+mod common;
 mod lex;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,69 @@ const ENC: &[&str] = &[
 /// cipher-named predicate there is growth.
 const SEAM: &[&str] = &["src/bytes.rs", "src/db/onefile.rs"];
 
+/// The crate's error vocabulary, which both sides name as they name std's
+/// `io::Error`: the error every public function answers with, its kinds,
+/// its `Result`, and the module that holds them, whose constructors the
+/// encryption side calls to mark a kind (`error::marked`). A path to one of
+/// these items counts on neither side. A list of the items, not a pattern:
+/// any other path from either side is judged as it was.
+const NEUTRAL: &[&str] = &[
+    "crate::Error",
+    "crate::ErrorKind",
+    "crate::Result",
+    "crate::error",
+];
+
+/// The files of that vocabulary, held the other way: they name nothing of
+/// either side, so that neither reaches the other through them.
+const NEUTRAL_FILES: &[&str] = &["src/error.rs"];
+
+/// `NEUTRAL` as module paths, for the walk of a path (`paths_out`).
+fn neutral_paths() -> Vec<Vec<String>> {
+    NEUTRAL
+        .iter()
+        .map(|p| {
+            p.strip_prefix("crate::")
+                .expect("a crate path")
+                .split("::")
+                .map(String::from)
+                .collect()
+        })
+        .collect()
+}
+
+/// The paths out of a file of the error vocabulary: every path from
+/// `crate` or `super` that leaves it, each a hit at its first word.
+fn neutral_paths_out(file: &str, s: &[char]) -> Vec<usize> {
+    let mut hits = Vec::new();
+    let mut seen = BTreeSet::new();
+    let own = vec![module_of(file)];
+    for (at, w) in words(s) {
+        if w != "super" && w != "crate" || seen.contains(&at) {
+            continue;
+        }
+        let b = back_ws(s, at);
+        if b >= 2 && s[b - 1] == ':' && s[b - 2] == ':' {
+            continue;
+        }
+        let p = if w == "crate" {
+            Vec::new()
+        } else {
+            let m = module_of(file);
+            m[..m.len().saturating_sub(1)].to_vec()
+        };
+        let k = skip_ws(s, at + w.len());
+        if starts(s, k, "::") {
+            walk_path(s, k, p, at, &own, &mut hits, &mut seen);
+        } else if word_at(s, k).as_deref() == Some("as") {
+            hits.push(at);
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
 /// The crate root: the modules and the re-exports of both sides. Counted
 /// against the cipher's tokens with every line staged `stays`, since a
 /// re-export is an alias: an encryption item re-exported under a neutral
@@ -73,6 +137,7 @@ const FORM: &[&str] = &[
     "src/block.rs",
     "src/db.rs",
     "src/db/blocks.rs",
+    "src/db/loom_models.rs",
     "src/db/zfile.rs",
     "src/db/zlz4.rs",
     "src/db/zpages.rs",
@@ -82,6 +147,7 @@ const FORM: &[&str] = &[
     "src/index.rs",
     "src/ordindex.rs",
     "src/reserve.rs",
+    "src/sync.rs",
     "src/wasmapi.rs",
 ];
 
@@ -93,7 +159,12 @@ const FORM: &[&str] = &[
 /// sync on one, the table of a store kept in one file by
 /// its directory -- a plain store's (`one_under`) or whichever store's
 /// (`one_of`), whose callers do with it what they do for a plain store --
-/// and the I/O trace the tests read. Any other
+/// and the I/O trace the tests read, and the mark a failed sync or
+/// barrier answers with (`SyncFailed`: `sync_failed`, `is_sync_failure`,
+/// `context`, `damaged`, `reworded` and `copied`, which keep it or the
+/// raw code under it, and `unmarked`, which takes it
+/// off a failure of files the store does not keep), which says of a sync's answer what a
+/// party that hears it keeps. Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
 /// cipher. `File` is the type every one of those opens and creates answers,
@@ -111,6 +182,7 @@ const DOOR: &[&str] = &[
     "rename",
     "hard_link",
     "remove_file",
+    "remove_dir",
     "names",
     "len",
     "exists",
@@ -121,6 +193,7 @@ const DOOR: &[&str] = &[
     "dir_exists",
     "open_rw",
     "open_lock",
+    "is_at",
     "sync_file",
     "sync_slot",
     "hold_one",
@@ -146,6 +219,13 @@ const DOOR: &[&str] = &[
     "watch",
     "mark_failed",
     "mark_failed_dir",
+    "sync_failed",
+    "is_sync_failure",
+    "context",
+    "damaged",
+    "reworded",
+    "copied",
+    "unmarked",
 ];
 
 /// The stages a line may name (forms.md section 4, design.md section 10).
@@ -397,7 +477,12 @@ fn inline_mods(s: &[char]) -> Vec<(usize, usize, String)> {
 /// -- a module, an item, a glob, an element of a group -- or ends above
 /// them; `use crate as x` and `extern crate`.
 fn paths_out(file: &str, s: &[char]) -> Vec<usize> {
-    let allowed: Vec<Vec<String>> = ENC.iter().chain(SEAM).map(|f| module_of(f)).collect();
+    let allowed: Vec<Vec<String>> = ENC
+        .iter()
+        .chain(SEAM)
+        .map(|f| module_of(f))
+        .chain(neutral_paths())
+        .collect();
     let mods = inline_mods(s);
     let here = |p: usize| {
         let mut m = module_of(file);
@@ -769,7 +854,20 @@ fn impls(s: &[char]) -> Vec<(usize, String, BTreeSet<String>)> {
             }
             e += 1;
         }
-        // The self type is the header's last path, after any `for`.
+        // The self type is the header's last path, after any `for`; one
+        // written from `std`, `core` or `alloc` is the standard library's,
+        // whatever its last word, which a type of the crate's may share
+        // (`impl From<ZError> for std::io::Error` beside `crate::Error`).
+        let self_path = match top.iter().rposition(|w| w == "for") {
+            Some(i) => &top[i + 1..],
+            None => &top[..],
+        };
+        if self_path
+            .first()
+            .is_some_and(|w| matches!(w.as_str(), "std" | "core" | "alloc"))
+        {
+            continue;
+        }
         let name = top
             .iter()
             .rev()
@@ -867,6 +965,10 @@ fn cipher_tokens_in(code: &str, aliases: &[String]) -> Vec<(String, usize)> {
             out.push((name.to_string(), n));
         }
     };
+    // The build's feature named in a `cfg` is the build's word, not the
+    // cipher's: a form compiled out of a build without it names nothing of
+    // the encryption by saying so.
+    let code = &code.replace("feature = \"cipher\"", "");
     add("cipher", count_ci(code, "cipher"));
     add("crypt", count_ci(code, "crypt"));
     add("envelope", count_ci(code, "envelope"));
@@ -1267,16 +1369,32 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
         ));
     }
     for f in src.keys().filter(|f| f.ends_with(".rs")) {
-        let listed = [ENC, SEAM, ROOT, FORM]
+        let listed = [ENC, SEAM, ROOT, FORM, NEUTRAL_FILES]
             .iter()
             .any(|l| l.contains(&f.as_str()));
         if !listed {
             errs.push(format!(
-                "{f} is on neither side of the wall: name it in tests/source.rs (ENC, FORM, SEAM or ROOT)"
+                "{f} is on neither side of the wall: name it in tests/source.rs (ENC, FORM, SEAM, ROOT or NEUTRAL_FILES)"
             ));
         }
     }
-    for f in ENC.iter().chain(SEAM).chain(ROOT).chain(FORM) {
+    for f in NEUTRAL_FILES.iter().filter(|f| src.contains_key(**f)) {
+        let lines = regions(&src[*f]);
+        let (flat, line_flat) = joined(&lines, true);
+        for at in neutral_paths_out(f, &flat) {
+            errs.push(format!(
+                "{f}:{}: the error vocabulary names an item of the crate's outside it",
+                line_flat[at] + 1
+            ));
+        }
+    }
+    for f in ENC
+        .iter()
+        .chain(SEAM)
+        .chain(ROOT)
+        .chain(FORM)
+        .chain(NEUTRAL_FILES)
+    {
         if !src.contains_key(*f) {
             errs.push(format!(
                 "{f} is listed in tests/source.rs and is not in src/"
@@ -1295,6 +1413,7 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
     let enc_types: BTreeSet<String> = ENC
         .iter()
         .chain(SEAM)
+        .chain(NEUTRAL_FILES)
         .flat_map(|f| {
             let lines = regions(&src[*f]);
             types_defined(&joined(&lines, true).0)
@@ -1760,8 +1879,8 @@ fn a_renamed_re_export_at_the_crate_root_fails() {
     // The same name added inside the braces of a re-export the root has.
     let braced = |t: &str| {
         t.replacen(
-            "CipherCounts, PagerCounts,",
-            "kept as keep_named, CipherCounts, PagerCounts,",
+            "CipherMark, PagerCounts,",
+            "kept as keep_named, CipherMark, PagerCounts,",
             1,
         )
     };
@@ -1773,7 +1892,7 @@ fn a_renamed_re_export_at_the_crate_root_fails() {
     );
     let e = check(&src, &listed).expect_err("one more item re-exported from the vault");
     assert!(
-        e.contains("src/lib.rs item used from an encryption module code: 9 > 8"),
+        e.contains("src/lib.rs item used from an encryption module code: 11 > 10"),
         "{e}"
     );
 }
@@ -2650,15 +2769,18 @@ fn foreign_blocks(lines: &[lex::Line]) -> Vec<usize> {
     out
 }
 
-/// Whether `name` (or `name = "value"`) holds in the door's build: the
-/// library under the `checked` profile on Linux x86_64 with glibc, which is
-/// what `scripts/door/run.sh` lints. `None` for a name the door's build does
-/// not decide here (a feature, a `--cfg` of somebody's), which is read as
+/// Whether `name` (or `name = "value"`) holds in a door's build: the
+/// library under the `checked` profile on Linux x86_64 with glibc, with
+/// every feature (the tests' seams, `testing`, and the cipher, `cipher`)
+/// where `testing` says and with none where not, the two builds
+/// `scripts/door/run.sh` lints. `None` for a name the door's builds do not
+/// decide here (another feature, a `--cfg` of somebody's), which is read as
 /// compiled out.
-fn door_cfg(name: &str, value: Option<&str>) -> Option<bool> {
+fn door_cfg(name: &str, value: Option<&str>, testing: bool) -> Option<bool> {
     match (name, value) {
+        ("feature", Some("testing" | "cipher")) => Some(testing),
         ("debug_assertions" | "unix", None) => Some(true),
-        ("test" | "windows" | "doc" | "miri" | "supdb_emulated" | "supdb_tsan", None) => {
+        ("test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan", None) => {
             Some(false)
         }
         (k, Some(v)) => {
@@ -2700,13 +2822,27 @@ fn cfg_args(p: &str) -> Vec<String> {
     out
 }
 
-/// A `cfg` predicate's value in the door's build, `None` where it is not
-/// decided there.
+/// A `cfg` predicate's value in the door's builds, `None` where it is not
+/// decided there: true where either build compiles what it guards, since
+/// the door lints both, and false where neither does.
 fn cfg_eval(p: &str) -> Option<bool> {
+    match (cfg_eval_in(p, true), cfg_eval_in(p, false)) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// A `cfg` predicate's value in one of the door's builds, with or without
+/// the tests' seams.
+fn cfg_eval_in(p: &str, testing: bool) -> Option<bool> {
     let p: String = p.chars().filter(|c| !c.is_whitespace()).collect();
     for op in ["all(", "any(", "not("] {
         if let Some(inner) = p.strip_prefix(op).and_then(|r| r.strip_suffix(')')) {
-            let vals: Vec<Option<bool>> = cfg_args(inner).iter().map(|a| cfg_eval(a)).collect();
+            let vals: Vec<Option<bool>> = cfg_args(inner)
+                .iter()
+                .map(|a| cfg_eval_in(a, testing))
+                .collect();
             return match op {
                 "all(" if vals.contains(&Some(false)) => Some(false),
                 "all(" if vals.iter().all(|v| *v == Some(true)) => Some(true),
@@ -2718,8 +2854,8 @@ fn cfg_eval(p: &str) -> Option<bool> {
         }
     }
     match p.split_once('=') {
-        Some((k, v)) => door_cfg(k, Some(v.trim_matches('"'))),
-        None => door_cfg(&p, None),
+        Some((k, v)) => door_cfg(k, Some(v.trim_matches('"')), testing),
+        None => door_cfg(&p, None, testing),
     }
 }
 
@@ -3947,6 +4083,7 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("miri", Some(false)),
         ("supdb_emulated", Some(false)),
         ("supdb_tsan", Some(false)),
+        ("loom", Some(false)),
         ("all(target_arch = \"x86_64\", not(supdb_tsan))", Some(true)),
         ("target_family = \"unix\"", Some(true)),
         ("target_family = \"windows\"", Some(false)),
@@ -3960,6 +4097,22 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("target_vendor = \"apple\"", Some(false)),
         ("panic = \"unwind\"", Some(true)),
         ("panic = \"abort\"", Some(false)),
+        // The tests' seams, compiled in one of the door's two builds either
+        // way, and in neither where a predicate asks for both.
+        ("feature = \"testing\"", Some(true)),
+        ("not(feature = \"testing\")", Some(true)),
+        (
+            "all(feature = \"testing\", not(feature = \"testing\"))",
+            Some(false),
+        ),
+        ("all(feature = \"testing\", windows)", Some(false)),
+        // The cipher, as the tests' seams: in the build of every feature.
+        ("feature = \"cipher\"", Some(true)),
+        ("not(feature = \"cipher\")", Some(true)),
+        (
+            "all(feature = \"cipher\", not(feature = \"testing\"))",
+            Some(false),
+        ),
     ] {
         assert_eq!(cfg_eval(p), want, "{p}");
     }
@@ -4720,7 +4873,8 @@ fn the_cost_job_names_its_probes_as_the_test_reads_them() {
 // scripts/check.sh's groups or set-up on the short lists below, every group
 // the script knows is run by some job or says here why not, every other
 // file under .github/workflows is listed as checking no change (CI_OTHER)
-// and runs on no change's event, and set-up writes to the job's environment
+// and runs on no change's event, or, where it deletes, is held line for
+// line besides (CI_HELD), and set-up writes to the job's environment
 // only what it lists. A cargo, a python or a script of scripts/ called from
 // the YAML, or shell there that decides a base or a verdict, is a second
 // definition of the checks.
@@ -4734,6 +4888,11 @@ const CI_SETUP: &[(&str, &str)] = &[
     (
         "sh scripts/toolchain.sh aarch64-unknown-linux-gnu",
         "the pinned toolchain and the target the cross-arm group builds for",
+    ),
+    (
+        "sh scripts/deps.sh oldest",
+        "installs the toolchain the manifests' rust-version names, beside the pinned one, for \
+         the msrv group; checks nothing and writes nothing to the job's environment",
     ),
     (
         "sh scripts/tsan.sh --install",
@@ -4752,6 +4911,17 @@ const CI_SETUP: &[(&str, &str)] = &[
     (
         "sudo sh scripts/fscrypt.sh up /mnt/supdb-fscrypt \"$(id -u):$(id -g)\" >> \"$GITHUB_ENV\"",
         "makes the filesystem the fscrypt group runs on, and names it in the job's environment",
+    ),
+    (
+        "git for-each-ref --format='%(refname)' refs/remotes/pull/ | xargs -r -n1 git update-ref -d",
+        "removes the refs a pull request's checkout left under refs/remotes/pull/, on which the \
+         fetch of the pull requests' refs below fails; checks nothing and writes nothing to the \
+         job's environment",
+    ),
+    (
+        "git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'",
+        "fetches the pull requests' refs, by which the lists group reads the commits notes are \
+         cited at (scripts/cited.py); checks nothing and writes nothing to the job's environment",
     ),
     (
         "./bench/target/release/bench machine | tee -a \"$GITHUB_STEP_SUMMARY\"",
@@ -4775,7 +4945,11 @@ const CI_ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-        "publishes the quick row",
+        "publishes the quick row, and hands the quick gate's binaries and sittings between its jobs",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "fetches what the quick gate's jobs before handed on",
     ),
 ];
 
@@ -4817,6 +4991,26 @@ const CI_WITH: &[(&str, &str, &str)] = &[
         "path",
         "what is published",
     ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "name",
+        "the artifact fetched",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "pattern",
+        "the artifacts fetched, every slice's sittings",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "merge-multiple",
+        "the slices' sittings in one directory, each under its own name",
+    ),
+    (
+        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "path",
+        "where the fetched files go",
+    ),
 ];
 
 /// The environment a workflow, a job or a step may set, matched whole,
@@ -4840,6 +5034,41 @@ const CI_ENV: &[(&str, &str, &str)] = &[
         "the quick group's keys, numbered or ids, as the person who dispatched the run named them",
     ),
     (
+        "SUPDB_BASE",
+        "${{ inputs.base }}",
+        "the commit the quick gate pairs the head against and the lists are read against, as the person who dispatched the run named it; empty on a tag's push, where scripts/base.sh takes the push's before",
+    ),
+    (
+        "QUICK_PHASE",
+        "build",
+        "the quick group's phase this job runs, its share of the one group: the two builds",
+    ),
+    (
+        "QUICK_PHASE",
+        "slice",
+        "the quick group's phase this job runs, its share of the one group: one sitting of a slice",
+    ),
+    (
+        "QUICK_PHASE",
+        "read",
+        "the quick group's phase this job runs, its share of the one group: the verdict over every slice",
+    ),
+    (
+        "QUICK_PHASE",
+        "row",
+        "the quick group's phase this job runs: one row of every arm, the series' measurement, apart from the pairing",
+    ),
+    (
+        "QUICK_SLICE",
+        "${{ matrix.slice }}",
+        "the slice of bench/scripts/quick-slices.txt this job of the matrix runs",
+    ),
+    (
+        "QUICK_SITTING",
+        "${{ matrix.sitting }}",
+        "the sitting of the slice this job of the matrix runs, base or head first",
+    ),
+    (
         "SUPDB_PUSH_BEFORE",
         "${{ github.event.before }}",
         "the event's value scripts/base.sh decides the base from",
@@ -4854,6 +5083,15 @@ const CI_IF: &[(&str, &str, &str)] = &[(
     "always()",
     "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
     "the quick row is published whether or not the run passed: it decides nothing",
+)];
+
+/// The one condition a job may carry, matched whole with its job: a job
+/// that `needs` others is skipped where one of them did not pass, and a
+/// verdict skipped is a verdict nobody gave.
+const CI_JOB_IF: &[(&str, &str, &str)] = &[(
+    "quick",
+    "${{ !cancelled() }}",
+    "the verdict runs where the build or a slice did not pass, and refuses for want of what they were to hand it",
 )];
 
 /// The workflow's triggers, by path under `on:` and value, matched whole
@@ -4876,10 +5114,24 @@ const CI_ON: &[(&str, &str, &str)] = &[
 ];
 
 /// Groups of scripts/check.sh no CI job runs, each with why.
-const CI_NOT_RUN: &[(&str, &str)] = &[(
-    "cost",
-    "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
-)];
+const CI_NOT_RUN: &[(&str, &str)] = &[
+    (
+        "cost",
+        "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
+    ),
+    (
+        "pair",
+        "two builds of the suite alternated for hours, and a verdict a hosted runner's moving speed may leave unresolved: run by hand, pair.yml",
+    ),
+    (
+        "cover",
+        "its rows of kind race are branches only some schedules reach, so a run is red on a tree nothing changed until each is held by a seam: by hand, cover.yml",
+    ),
+    (
+        "fuzz",
+        "hours of seeds past the gate's, a finding about the engine and not about a change: on a schedule and by hand, fuzz.yml",
+    ),
+];
 
 /// The groups scripts/check.sh's loop knows, by its case's labels (`a)` or
 /// `a | b)`, at the first label's indent, a case inside a group read past
@@ -4989,11 +5241,21 @@ type CiRead = (Vec<CiStep>, BTreeSet<String>, Vec<String>);
 /// A run's block is one command a line, a line ending in `\` going on in
 /// the next.
 fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
-    const TOP: &[&str] = &["name", "on", "permissions", "env", "jobs"];
+    const TOP: &[&str] = &["name", "on", "permissions", "concurrency", "env", "jobs"];
     const ON: &[&str] = &["push", "pull_request", "workflow_dispatch"];
-    const JOB: &[&str] = &["strategy", "runs-on", "steps", "timeout-minutes", "env"];
+    // `needs`: a job that reads what the jobs before it handed on (the
+    // quick gate's slices, its read), and runs on no verdict but theirs.
+    // `if`: on the one job CI_JOB_IF names, with the condition it names.
+    const JOB: &[&str] = &[
+        "strategy",
+        "runs-on",
+        "steps",
+        "timeout-minutes",
+        "env",
+        "needs",
+    ];
     const STEP: &[&str] = &["name", "uses", "run", "with", "env"];
-    const FLOW: &[&str] = &["branches", "tags", "runner"];
+    const FLOW: &[&str] = &["branches", "tags", "runner", "slice", "sitting", "needs"];
     let lines: Vec<&str> = yaml.lines().collect();
     let (mut steps, mut cond_jobs, mut errs) = (Vec::<CiStep>::new(), BTreeSet::new(), Vec::new());
     let mut stack: Vec<(usize, String)> = Vec::new();
@@ -5092,7 +5354,10 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
                 true
             }
             ["jobs", _] => {
-                if key == "if" {
+                if key == "if" && CI_JOB_IF.iter().any(|(j, c, _)| *j == job && *c == v) {
+                    // Runs unless the run was cancelled: its checks run.
+                    true
+                } else if key == "if" {
                     cond_jobs.insert(job.clone());
                     errs.push(format!(
                         "line {ln}: a job's `if:` decides in the YAML whether its checks run: {l}"
@@ -5103,7 +5368,17 @@ fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
                 }
             }
             ["jobs", _, "strategy"] => ["fail-fast", "matrix"].contains(&key),
-            ["jobs", _, "strategy", "matrix"] => key == "runner",
+            ["jobs", _, "strategy", "matrix"] => {
+                key == "runner" || key == "slice" || key == "sitting"
+            }
+            // A pull request's run superseded by its next push is cancelled
+            // whole, and every other run is a group of its own by its id: the
+            // group and the cancel are held to these, which decide no check.
+            ["concurrency"] => (key == "group"
+                && v
+                    == "ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}")
+                || (key == "cancel-in-progress"
+                    && v == "${{ github.event_name == 'pull_request' }}"),
             ["env"] | ["jobs", _, "env"] | ["jobs", _, "steps", "env"] => {
                 if !CI_ENV.iter().any(|(n, x, _)| *n == key && *x == v) {
                     errs.push(format!(
@@ -5248,6 +5523,7 @@ const CI_CHECKS: &[(&str, CiOn)] = &[(CI_YML, CI_ON)];
 /// starts nothing, since the branch's run measured what it merged, where a
 /// workflow that measured again after each merge proposed its rows as a
 /// request of their own, which was checked and measured again in turn.
+/// One that deletes is held whole (CI_HELD).
 const CI_OTHER: &[(&str, &str)] = &[
     (
         ".github/workflows/cost.yml",
@@ -5256,6 +5532,22 @@ const CI_OTHER: &[(&str, &str)] = &[
     (
         ".github/workflows/comparators.yml",
         "a measurement of the comparators against their own tools, by hand and weekly: a finding about an arm, not about a change",
+    ),
+    (
+        ".github/workflows/pair.yml",
+        "the suite at a head paired against the suite at a base for a tenth, by hand: hours of alternated builds, a verdict a person reads",
+    ),
+    (
+        ".github/workflows/kernel.yml",
+        "the tests' file layer beside a kernel's answer on a failing device, by hand: a finding about the layer, not about a change",
+    ),
+    (
+        ".github/workflows/cover.yml",
+        "the engine's lines no test reaches held to their list, by hand: red on an unchanged tree where a run meets a branch a schedule reaches, until the list's race rows are closed",
+    ),
+    (
+        ".github/workflows/fuzz.yml",
+        "the fuzz past the gate's seeds for hours under each set of its switches, weekly and by hand: a failing seed is a finding about the engine, banked as an artifact",
     ),
     (
         ".github/workflows/ooc-hosted.yml",
@@ -5278,6 +5570,73 @@ const CI_OTHER: &[(&str, &str)] = &[
         "prints which runner claimed a job, by hand",
     ),
 ];
+
+/// The workflows that delete and check nothing, each with why and with its
+/// text: every line of the file but its comments and blank lines, matched
+/// whole. Their triggers are held as CI_OTHER's are, and the rest besides:
+/// what such a workflow deletes, with which token and on whose say, is
+/// this text and changes only here.
+const CI_HELD: &[(&str, &str, &str)] = &[(
+    ".github/workflows/prune.yml",
+    "by hand alone, lists the remote's stale branches (scripts/prune.sh's rules) and, with its `delete` input set, deletes them: names removed, nothing decided about a change",
+    "name: prune
+on:
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: Delete the branches (false only lists them)
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  pull-requests: read
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: sh scripts/prune.sh origin \"$GITHUB_REPOSITORY\" \"$PRUNE_DELETE\"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_DELETE: ${{ inputs.delete }}
+",
+)];
+
+/// A workflow on CI_HELD against its text: its lines but comments and
+/// blank ones, each matched whole, none more and none fewer.
+fn held_whole(name: &str, yaml: &str, held: &str) -> Vec<String> {
+    let got: Vec<(usize, &str)> = yaml
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.trim_end()))
+        .filter(|(_, l)| !l.trim_start().is_empty() && !l.trim_start().starts_with('#'))
+        .collect();
+    let want: Vec<&str> = held.lines().collect();
+    for (k, w) in want.iter().enumerate() {
+        match got.get(k) {
+            Some((_, g)) if g == w => {}
+            Some((ln, g)) => {
+                return vec![format!(
+                    "{name} line {ln}: a workflow held whole (CI_HELD) reads `{g}` where the test holds `{w}`"
+                )]
+            }
+            None => {
+                return vec![format!(
+                    "{name}: a workflow held whole (CI_HELD) ends before the test's `{w}`"
+                )]
+            }
+        }
+    }
+    match got.get(want.len()) {
+        Some((ln, g)) => vec![format!(
+            "{name} line {ln}: a workflow held whole (CI_HELD) goes on past the test's text: `{g}`"
+        )],
+        None => Vec::new(),
+    }
+}
 
 /// The triggers a workflow on CI_OTHER may have: none is a change's event.
 fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
@@ -5396,9 +5755,12 @@ fn ci_check_files(
             }
         } else if CI_OTHER.iter().any(|(n, _)| n == name) {
             errs.extend(other_triggers(name, yaml));
+        } else if let Some((_, _, held)) = CI_HELD.iter().find(|(n, _, _)| n == name) {
+            errs.extend(other_triggers(name, yaml));
+            errs.extend(held_whole(name, yaml, held));
         } else {
             errs.push(format!(
-                "{name}: a workflow the test does not list: one that checks a change is held as ci.yml is (CI_CHECKS), one that does not says why (CI_OTHER)"
+                "{name}: a workflow the test does not list: one that checks a change is held as ci.yml is (CI_CHECKS), one that does not says why (CI_OTHER), and one that deletes is held whole (CI_HELD)"
             ));
         }
     }
@@ -5406,6 +5768,7 @@ fn ci_check_files(
         .iter()
         .map(|(n, _)| *n)
         .chain(CI_OTHER.iter().map(|(n, _)| *n))
+        .chain(CI_HELD.iter().map(|(n, _, _)| *n))
     {
         if !files.iter().any(|(f, _)| f == n) {
             errs.push(format!("{n}: listed by the test and not in the tree"));
@@ -5434,10 +5797,310 @@ fn ci_check_files(
             ));
         }
     }
+    for (name, yaml) in files {
+        errs.extend(ci_jobs_check(name, yaml));
+    }
     if errs.is_empty() {
         Ok(())
     } else {
         Err(errs.join("\n"))
+    }
+}
+
+/// The jobs that wait on others, with whom and why: a job's `needs` is a
+/// job that runs only once those it names passed, and nothing else may
+/// carry one.
+const CI_NEEDS: &[(&str, &str, &[&str], &str)] = &[
+    (
+        CI_YML,
+        "quick-slice",
+        &["quick-build"],
+        "a slice pairs the two binaries the build job made",
+    ),
+    (
+        CI_YML,
+        "quick",
+        &["quick-build", "quick-slice"],
+        "the verdict reads the build's binaries and every slice's sittings",
+    ),
+    (
+        ".github/workflows/fuzz.yml",
+        "fuzz",
+        &["sets"],
+        "the matrix is the sets scripts/fuzz.sh defines, which the first job lists",
+    ),
+    (
+        ".github/workflows/quiet-bench.yml",
+        "pickup-watchdog",
+        &["check"],
+        "the watchdog runs where the check resolved a self-hosted runner",
+    ),
+    (
+        ".github/workflows/quiet-bench.yml",
+        "require-quiet-machine",
+        &["check"],
+        "the refusal runs where the check resolved a hosted runner",
+    ),
+    (
+        ".github/workflows/quiet-bench.yml",
+        "full",
+        &["check"],
+        "the sweep runs on the runner the check resolved",
+    ),
+    (
+        ".github/workflows/runner-smoke.yml",
+        "smoke",
+        &["check"],
+        "the smoke runs on the runner the check resolved",
+    ),
+];
+
+/// A workflow's jobs as the test reads them: by name, whether each has a
+/// `timeout-minutes`, its `needs`, its matrix's slices and sittings, and the values of
+/// `QUICK_PHASE` and the run commands its steps carry.
+#[derive(Default, Debug)]
+struct CiJob {
+    timeout: bool,
+    /// A call of a reusable workflow (`uses:` at the job), which GitHub
+    /// gives no `timeout-minutes`: its limit is the called jobs' own.
+    calls: bool,
+    needs: Vec<String>,
+    /// The job's own `if:`, as written.
+    cond: Option<String>,
+    slices: Option<Vec<String>>,
+    sittings: Option<Vec<String>>,
+    phases: Vec<String>,
+    runs: Vec<String>,
+}
+
+fn ci_jobs(yaml: &str) -> BTreeMap<String, CiJob> {
+    let mut jobs = BTreeMap::new();
+    let mut in_jobs = false;
+    let mut job: Option<String> = None;
+    let list = |v: &str| -> Vec<String> {
+        v.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect()
+    };
+    for l in yaml.lines() {
+        let t = l.trim_start();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = l.len() - t.len();
+        if indent == 0 {
+            in_jobs = t == "jobs:";
+            job = None;
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if indent == 2 {
+            if let Some(n) = t.strip_suffix(':') {
+                job = Some(n.to_string());
+                jobs.insert(n.to_string(), CiJob::default());
+            }
+            continue;
+        }
+        let Some(j) = job.as_ref().and_then(|n| jobs.get_mut(n)) else {
+            continue;
+        };
+        let t = t.strip_prefix("- ").unwrap_or(t);
+        if indent == 4 {
+            if t.starts_with("timeout-minutes:") {
+                j.timeout = true;
+            }
+            if t.starts_with("uses:") {
+                j.calls = true;
+            }
+            if let Some(v) = t.strip_prefix("needs:") {
+                j.needs = list(v);
+            }
+            if let Some(v) = t.strip_prefix("if:") {
+                j.cond = Some(v.trim().to_string());
+            }
+        }
+        if let Some(v) = t.strip_prefix("slice:") {
+            j.slices = Some(list(v));
+        }
+        if let Some(v) = t.strip_prefix("sitting:") {
+            j.sittings = Some(list(v));
+        }
+        if let Some(v) = t.strip_prefix("QUICK_PHASE:") {
+            j.phases.push(v.trim().to_string());
+        }
+        if let Some(v) = t.strip_prefix("run:") {
+            j.runs.push(v.trim().to_string());
+        }
+    }
+    jobs
+}
+
+/// Every job of a workflow has a limit (the repository's rule: a job with
+/// none runs to GitHub's six hours), a `needs` only where CI_NEEDS names
+/// it, and ci.yml's quick jobs have the shape the gate is: a `quick` job
+/// that runs the group's read after the build and every slice, and a
+/// matrix of exactly the slices bench/scripts/quick-slices.txt names.
+fn ci_jobs_check(name: &str, yaml: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    let jobs = ci_jobs(yaml);
+    for (j, job) in &jobs {
+        if !job.timeout && !job.calls {
+            errs.push(format!("{name}: the job `{j}` has no timeout-minutes"));
+        }
+        let want: Vec<String> = CI_NEEDS
+            .iter()
+            .find(|(f, n, _, _)| *f == name && n == j)
+            .map(|(_, _, ns, _)| ns.iter().map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        let mut got = job.needs.clone();
+        got.sort();
+        let mut w = want.clone();
+        w.sort();
+        if got != w {
+            errs.push(format!(
+                "{name}: the job `{j}` needs {:?} where CI_NEEDS says {:?}",
+                job.needs, want
+            ));
+        }
+    }
+    for (f, n, _, why) in CI_NEEDS {
+        if *f == name && !jobs.contains_key(*n) {
+            errs.push(format!("{name}: no job `{n}`, which CI_NEEDS names: {why}"));
+        }
+    }
+    if name == CI_YML {
+        match jobs.get("quick") {
+            None => errs.push(format!("{name}: no `quick` job, the quick gate's verdict")),
+            Some(q) => {
+                if q.phases != ["read"] || !q.runs.iter().any(|r| r == "sh scripts/check.sh quick")
+                {
+                    errs.push(format!(
+                        "{name}: the `quick` job runs {:?} under QUICK_PHASE {:?}, not the group's read",
+                        q.runs, q.phases
+                    ));
+                }
+                // Skipped where a slice failed or ran out its limit, the
+                // verdict job was no verdict and read as no failure.
+                if q.cond.as_deref() != Some("${{ !cancelled() }}") {
+                    errs.push(format!(
+                        "{name}: the `quick` job is skipped where a job it needs did not pass (its `if:` is {:?}): a verdict skipped is none",
+                        q.cond
+                    ));
+                }
+            }
+        }
+        let file = std::fs::read_to_string(root().join("bench/scripts/quick-slices.txt"))
+            .expect("bench/scripts/quick-slices.txt");
+        let want: Vec<String> = file
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+            .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+            .collect();
+        match jobs.get("quick-slice").and_then(|j| j.slices.clone()) {
+            Some(got) if got == want => {}
+            got => errs.push(format!(
+                "{name}: the quick-slice matrix is {got:?}, where bench/scripts/quick-slices.txt names {want:?}"
+            )),
+        }
+        // Each slice's two sittings, a job each: one missing is a read
+        // refused for want of it, after hours of the others.
+        match jobs.get("quick-slice").and_then(|j| j.sittings.clone()) {
+            Some(got) if got == ["base", "head"] => {}
+            got => errs.push(format!(
+                "{name}: the quick-slice matrix's sittings are {got:?}, where the gate reads base first and head first"
+            )),
+        }
+    }
+    errs
+}
+
+/// The quick jobs' shape and every job's limit and `needs`, each held red
+/// by an edit of ci.yml that breaks it.
+#[test]
+fn ci_jobs_have_limits_and_the_quick_gates_shape() {
+    let (yaml, sh) = ci_texts();
+    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
+    // The `quick` job's text: from its name to the next job's.
+    let start = yaml.find("\n  quick:\n").expect("a quick job") + 1;
+    let rest = &yaml[start..];
+    let end = rest
+        .match_indices("\n  ")
+        .map(|(i, _)| i)
+        .find(|&i| {
+            rest.as_bytes()
+                .get(i + 3)
+                .is_some_and(|c| *c != b' ' && *c != b'#')
+        })
+        .unwrap_or(rest.len());
+    let quick_job = &rest[..end + 1];
+    assert!(quick_job.contains("QUICK_PHASE: read"), "{quick_job}");
+    for (to, words) in [
+        (yaml.replacen(quick_job, "", 1), "no `quick` job"),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("    timeout-minutes: 15\n", "", 1),
+                1,
+            ),
+            "the job `quick` has no timeout-minutes",
+        ),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("QUICK_PHASE: read", "QUICK_PHASE: slice", 1),
+                1,
+            ),
+            "not the group's read",
+        ),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("    if: ${{ !cancelled() }}\n", "", 1),
+                1,
+            ),
+            "the `quick` job is skipped where a job it needs did not pass",
+        ),
+        (
+            yaml.replacen(
+                quick_job,
+                &quick_job.replacen("    if: ${{ !cancelled() }}\n", "    if: always()\n", 1),
+                1,
+            ),
+            "a job's `if:` decides in the YAML whether its checks run",
+        ),
+        (
+            ci_edit(&yaml, "  lists:\n", "  lists:\n    if: ${{ !cancelled() }}\n"),
+            "a job's `if:` decides in the YAML whether its checks run",
+        ),
+        (
+            ci_edit(&yaml, "  lists:\n", "  lists:\n    needs: quick-build\n"),
+            "the job `lists` needs",
+        ),
+        (
+            ci_edit(&yaml, "    needs: [quick-build, quick-slice]\n", "    needs: quick-build\n"),
+            "the job `quick` needs",
+        ),
+        (
+            ci_edit(
+                &yaml,
+                "        slice: [low-lmdb, low-rocksdb, low-buffered, top-lmdb, top-rocksdb, top-buffered]\n",
+                "        slice: [low-lmdb]\n",
+            ),
+            "the quick-slice matrix",
+        ),
+        (
+            ci_edit(&yaml, "        sitting: [base, head]\n", "        sitting: [base]\n"),
+            "the quick-slice matrix's sittings",
+        ),
+    ] {
+        let e = ci_check(&to, &sh).expect_err(words);
+        assert!(e.contains(words), "{words}: {e}");
     }
 }
 
@@ -5766,9 +6429,7 @@ fn a_set_up_step_that_writes_the_environment_unlisted_fails() {
 
 #[test]
 fn every_file_under_the_workflows_is_read() {
-    let r = PathBuf::from(std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into()))
-        .join(format!("supdb-next-workflows-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&r);
+    let r = common::scratch_name("workflows");
     let w = r.join(".github/workflows");
     std::fs::create_dir_all(w.join("nested/deeper")).expect("dirs");
     for (f, t) in [
@@ -5930,6 +6591,114 @@ fn a_workflow_the_test_does_not_hold_fails() {
             "{to}: {e}"
         );
     }
+    // The workflow that deletes stale branches, held whole: a check among
+    // its steps, a change's event, a default that deletes, a wider token,
+    // another remote or mode, the test's seam set, a job's condition, and a
+    // line gone.
+    let prune = ".github/workflows/prune.yml";
+    let pt = text(prune);
+    assert!(
+        CI_HELD.iter().all(|(_, why, _)| !why.trim().is_empty()),
+        "CI_HELD gives each workflow its reason"
+    );
+    for (from, to) in [
+        (
+            "      - run: sh scripts/prune.sh",
+            "      - run: cargo test\n      - run: sh scripts/prune.sh",
+        ),
+        (
+            "          PRUNE_DELETE: ${{ inputs.delete }}\n",
+            "          PRUNE_DELETE: ${{ inputs.delete }}\n      - run: cargo test\n",
+        ),
+        (
+            "on:\n  workflow_dispatch:\n",
+            "on:\n  push:\n  workflow_dispatch:\n",
+        ),
+        (
+            "on:\n  workflow_dispatch:\n",
+            "on:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_dispatch:\n",
+        ),
+        ("        default: false\n", "        default: true\n"),
+        ("        type: boolean\n", "        type: string\n"),
+        (
+            "  contents: write\n",
+            "  contents: write\n  actions: write\n",
+        ),
+        ("  pull-requests: read\n", "  pull-requests: write\n"),
+        ("contents: write", "contents: write # and more"),
+        (
+            "origin \"$GITHUB_REPOSITORY\"",
+            "upstream \"$GITHUB_REPOSITORY\"",
+        ),
+        ("\"$PRUNE_DELETE\"\n", "true\n"),
+        ("PRUNE_DELETE: ${{ inputs.delete }}", "PRUNE_DELETE: true"),
+        (
+            "          PRUNE_DELETE: ${{ inputs.delete }}\n",
+            "          PRUNE_DELETE: ${{ inputs.delete }}\n          PRUNE_RED_PULLS: /tmp\n",
+        ),
+        (
+            "GH_TOKEN: ${{ github.token }}",
+            "GH_TOKEN: ${{ secrets.ADMIN }}",
+        ),
+        (
+            "    runs-on: ubuntu-24.04\n",
+            "    if: always()\n    runs-on: ubuntu-24.04\n",
+        ),
+        ("    timeout-minutes: 10\n", ""),
+        ("          fetch-depth: 0\n", ""),
+        // A key at another depth is another key: the checkout's input
+        // made the step's own, and the token's scope made the workflow's.
+        ("          fetch-depth: 0\n", "        fetch-depth: 0\n"),
+        ("  contents: write\n", "contents: write\n"),
+        (
+            "      - run: sh scripts/prune.sh origin \"$GITHUB_REPOSITORY\" \"$PRUNE_DELETE\"\n",
+            "",
+        ),
+        (
+            "        with:\n          fetch-depth: 0\n",
+            "        continue-on-error: true\n        with:\n          fetch-depth: 0\n",
+        ),
+    ] {
+        let e =
+            ci_check_files(&with(prune, &ci_edit(&pt, from, to)), &sh, CI_NOT_RUN).expect_err(to);
+        assert!(
+            e.contains(prune) && e.contains("held whole (CI_HELD)"),
+            "{to}: {e}"
+        );
+    }
+    // Its comments and its blank lines are its own.
+    let ok = ci_edit(&pt, "\non:\n", "\n# a note\n\non:\n");
+    ci_check_files(&with(prune, &ok), &sh, CI_NOT_RUN).expect("a comment");
+    // Held whole, it is on neither other list; its triggers are ones
+    // CI_OTHER takes, and a change's event among them is refused as there.
+    assert!(
+        !CI_CHECKS.iter().any(|(n, _)| *n == prune) && !CI_OTHER.iter().any(|(n, _)| *n == prune),
+        "{prune} is on one list"
+    );
+    assert!(other_triggers(prune, &pt).is_empty(), "{prune}'s triggers");
+    let e = ci_check_files(
+        &with(
+            prune,
+            &ci_edit(
+                &pt,
+                "on:\n  workflow_dispatch:\n",
+                "on:\n  pull_request:\n  workflow_dispatch:\n",
+            ),
+        ),
+        &sh,
+        CI_NOT_RUN,
+    )
+    .expect_err("a pull request");
+    assert!(
+        e.contains("is a change's event") || e.contains("a pull request's every event"),
+        "{e}"
+    );
+    let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != prune).cloned().collect();
+    let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("prune gone");
+    assert!(
+        e.contains(&format!("{prune}: listed by the test and not in the tree")),
+        "{e}"
+    );
     // A listed workflow gone.
     let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != other).cloned().collect();
     let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("gone");
@@ -5949,6 +6718,30 @@ fn a_workflow_the_test_does_not_hold_fails() {
 fn ci_edit(yaml: &str, from: &str, to: &str) -> String {
     assert!(yaml.contains(from), "the workflow has `{from}`");
     yaml.replacen(from, to, 1)
+}
+
+/// The run's concurrency is held to its group and its cancel: a group by
+/// the ref alone would queue a push to main behind the push before it and
+/// drop the one between, a group by the commit would put a tag and a
+/// dispatch on main's head in its push's group, and a cancel of every run
+/// would cancel main's.
+#[test]
+fn ci_concurrency_is_held_to_its_group_and_its_cancel() {
+    let (yaml, sh) = ci_texts();
+    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
+    for (from, to) in [
+        (
+            "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
+            "  cancel-in-progress: true\n",
+        ),
+        (
+            "  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n",
+            "  group: ci-${{ github.ref }}\n",
+        ),
+    ] {
+        let e = ci_check(&ci_edit(&yaml, from, to), &sh).expect_err(to);
+        assert!(e.contains("is on no list of the test"), "{to}: {e}");
+    }
 }
 
 #[test]
@@ -6118,12 +6911,12 @@ fn a_ci_step_that_checks_outside_check_sh_fails() {
             &ci_edit(
                 &yaml,
                 "  lists:\n",
-                &format!("  {name}:\n    needs: test\n"),
+                &format!("  {name}:\n    environment: test\n"),
             ),
             &sh,
         )
         .expect_err(name);
-        assert!(e.contains("the key `needs`"), "{name}: {e}");
+        assert!(e.contains("the key `environment`"), "{name}: {e}");
     }
     // An environment is read where an environment stands, and nowhere
     // else: under a strategy it is a key the test does not know.
@@ -6368,6 +7161,7 @@ src/bytes.rs    | mod whole_map_readers     | whole_map_readers
 src/bytes.rs    | Bytes::lend_at            | lend_at LendToken
 src/bytes.rs    | MmapBytes::lend_at        | lend_at LendToken
 src/bytes.rs    | Paging::base_address      | base_address BaseAddressToken
+src/bytes.rs    | CheckedMap::base_address  | base_address BaseAddressToken
 src/bytes.rs    | Paging::<item>            | base_address BaseAddressToken
 src/bytes.rs    | struct BaseAddressToken   | BaseAddressToken
 src/bytes.rs    | MmapBytes::lend_whole_map | lend_whole_map whole_map_readers
@@ -7177,7 +7971,7 @@ fn a_seals_token_made_another_way_fails() {
         &edit(
             "src/db/zfile.rs",
             "use std::sync::Arc;\n",
-            "use std::sync::Arc;\n#[allow(dead_code)]\nstruct Fake;\nimpl crate::bytes::Bytes for Fake {\n    fn len(&self) -> u64 {\n        0\n    }\n    fn read_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {\n        Ok(())\n    }\n    fn lend_at(&self, _: u64, _: usize, t: T) -> Option<&[u8]> {\n        None\n    }\n}\n",
+            "use std::sync::Arc;\n#[allow(dead_code)]\nstruct Fake;\nimpl crate::bytes::Bytes for Fake {\n    fn len(&self) -> u64 {\n        0\n    }\n    fn read_at(&self, _: u64, _: &mut [u8]) -> supdb::Result<()> {\n        Ok(())\n    }\n    fn lend_at(&self, _: u64, _: usize, t: T) -> Option<&[u8]> {\n        None\n    }\n}\n",
         ),
         &["src/db/zfile.rs (Fake::lend_at): `fn lend_at(&self, _: u64, _: usize, t: T) -> Option<&[u8]> {` names `lend_at`"],
     );
@@ -7718,6 +8512,146 @@ fn the_sequence_locks_copies_are_atomic_on_both_sides() {
     }
 }
 
+/// The store-buffering pair a snapshot's release and the quiet sweep's
+/// look make (src/db.rs, `Readers::unpin_snapshot`): each side's publish
+/// and then its read, all four sequentially consistent. The release half
+/// has a processor test that fails without it (`db::quiet_litmus`); the
+/// look half has none, nor a model, so its orderings are held here by
+/// their text: each site's one ordering, by name.
+const SB_RELEASE_SITES: &[&str] = &[
+    "Readers::unpin_snapshot",
+    "RetireList::len_quiet",
+    "RetireList::push",
+    "Readers::read_in_flight",
+];
+
+/// Where a site of the pair names an ordering other than `SeqCst`, or
+/// none, or is no longer there.
+fn sb_release_check(db_rs: &str) -> Result<(), String> {
+    let lines = lex::regions(db_rs);
+    let mut bad = Vec::new();
+    for scope in SB_RELEASE_SITES {
+        let body: String = lines
+            .iter()
+            .filter(|l| !l.test && l.scope == *scope)
+            .map(|l| format!("{}\n", l.code))
+            .collect();
+        if body.is_empty() {
+            bad.push(format!("{scope}: no such scope in src/db.rs"));
+            continue;
+        }
+        if !body.contains("AtomicOrdering::SeqCst") {
+            bad.push(format!("{scope}: no sequentially consistent access"));
+        }
+        for weak in ["Relaxed", "Release", "Acquire", "AcqRel"] {
+            if body.contains(&format!("AtomicOrdering::{weak}")) {
+                bad.push(format!("{scope}: an access weakened to {weak}"));
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn a_snapshots_release_and_the_quiet_sweeps_look_stay_sequentially_consistent() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = sb_release_check(&text) {
+        panic!("{e}\nThe release's unpin and read and the look's push and read are a store-buffering pair, each access sequentially consistent.");
+    }
+}
+
+/// The quiet sweep's look issues its own barrier before it reads the pins
+/// (src/db.rs, `sweep_quiet_lists`): under fenced pins a read's pin is a
+/// plain store the barrier makes seen, and the sweeps before the look may
+/// issue none. `db::quiet_litmus` shows the pair missing without the
+/// barrier on the processors and never with it; this holds the engine's
+/// own look to calling it, before its read of the pins.
+fn quiet_look_barrier_check(db_rs: &str) -> Result<(), String> {
+    let start = db_rs
+        .find("\nfn sweep_quiet_lists(")
+        .ok_or("sweep_quiet_lists: no such function in src/db.rs")?;
+    let body = &db_rs[start..];
+    let body = &body[..body.find("\n}\n").ok_or("sweep_quiet_lists: no end")?];
+    let look = body
+        .find("rd.read_in_flight(")
+        .ok_or("sweep_quiet_lists: no look at the pins")?;
+    match body.find("rd.sync_pins();") {
+        Some(at) if at < look => Ok(()),
+        Some(_) => Err("sweep_quiet_lists: the barrier after the look at the pins".into()),
+        None => Err("sweep_quiet_lists: no barrier before the look at the pins".into()),
+    }
+}
+
+#[test]
+fn the_quiet_sweeps_look_fences_for_the_pins_it_reads() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    if let Err(e) = quiet_look_barrier_check(&text) {
+        panic!("{e}\nUnder fenced pins the look's barrier is what makes a read's pin seen (db::quiet_litmus).");
+    }
+}
+
+/// The check's red input: the look's barrier taken away.
+#[test]
+fn a_quiet_look_without_its_barrier_fails() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let from = "    rd.sync_pins();\n    if rd.read_in_flight(below, snapshot) {";
+    assert_eq!(text.matches(from).count(), 1, "the red input's text, once");
+    let e = quiet_look_barrier_check(&text.replacen(
+        from,
+        "    if rd.read_in_flight(below, snapshot) {",
+        1,
+    ))
+    .expect_err("the look without its barrier passed");
+    assert!(e.contains("no barrier before the look"), "{e}");
+}
+
+/// The check's red inputs: each of the four sites weakened in turn, the
+/// failure naming that site.
+#[test]
+fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
+    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let swaps = [
+        (
+            "Readers::unpin_snapshot",
+            "        s.epoch.store(u64::MAX, AtomicOrdering::SeqCst);",
+            "        s.epoch.store(u64::MAX, AtomicOrdering::Release);",
+        ),
+        (
+            "RetireList::len_quiet",
+            "        self.len.load(AtomicOrdering::SeqCst)",
+            "        self.len.load(AtomicOrdering::Relaxed)",
+        ),
+        (
+            "RetireList::push",
+            "        self.len.fetch_add(1, AtomicOrdering::SeqCst);",
+            "        self.len.fetch_add(1, AtomicOrdering::Relaxed);",
+        ),
+        (
+            "Readers::read_in_flight",
+            "            let e = s.epoch.load(AtomicOrdering::SeqCst);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
+            "            let e = s.epoch.load(AtomicOrdering::Relaxed);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
+        ),
+    ];
+    for (scope, from, to) in swaps {
+        assert_eq!(
+            text.matches(from).count(),
+            1,
+            "{scope}: the red input's text, once"
+        );
+        let e = sb_release_check(&text.replacen(from, to, 1))
+            .expect_err(&format!("{scope} weakened passed"));
+        assert!(
+            e.lines().all(|l| l.starts_with(scope)),
+            "{scope} weakened: the failure names another site: {e}"
+        );
+        assert!(e.contains("weakened"), "{scope}: {e}");
+    }
+}
+
 /// The check's red inputs: each site with its atomic copy swapped for the
 /// plain one it replaced, and a plain copy added beside one.
 #[test]
@@ -7823,7 +8757,7 @@ fn the_writers_key_is_made_where_a_store_is_and_nowhere_else() {
 #[test]
 fn a_writers_key_made_elsewhere_fails() {
     let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
-    let at = "    pub fn shared_lean_ops(&self) -> u64 {\n";
+    let at = "    pub fn stats(&self) -> ReaderStats {\n";
     assert_eq!(text.matches(at).count(), 1, "the red input's anchor");
     let elsewhere = text.replacen(
         at,
@@ -7831,10 +8765,7 @@ fn a_writers_key_made_elsewhere_fails() {
         1,
     );
     let e = writer_keys_check(&elsewhere).expect_err("a key in a reader's method");
-    assert!(
-        e.contains("a writer's key made in Reader::shared_lean_ops"),
-        "{e}"
-    );
+    assert!(e.contains("a writer's key made in Reader::stats"), "{e}");
     let proof = text.replacen(
         at,
         &format!("{at}        let _w = unsafe {{ Writing::for_test() }};\n"),
@@ -7842,7 +8773,7 @@ fn a_writers_key_made_elsewhere_fails() {
     );
     let e = writer_keys_check(&proof).expect_err("a test's proof in the library");
     assert!(
-        e.contains("a test's proof made outside test code, in Reader::shared_lean_ops"),
+        e.contains("a test's proof made outside test code, in Reader::stats"),
         "{e}"
     );
     let open = "        let mut wkey = unsafe { WriterKey::new() };\n";
@@ -7870,7 +8801,8 @@ fn a_writers_key_made_elsewhere_fails() {
 //   names a read's end, or is on `READS_THROUGH` with the read it reads
 //   through;
 // - the ends are what they are taken for: `Reader::end_slow` asks the
-//   cache's check, and `Entered::finish` goes to it.
+//   cache's check, and `Entered::finish` goes to it through the end's
+//   look (`Entered::look`), as the cursor's `Entered::finish_apart` does.
 //
 // What it cannot see: a read written with none of the listed functions,
 // one that walks the segments itself and hands nothing to a callback, and
@@ -8063,8 +8995,15 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
     if !has("Reader::end_slow", ".check()") {
         bad.push("Reader::end_slow does not ask the cache's check".to_string());
     }
-    if !has("Entered::finish", ".end_slow(") {
-        bad.push("Entered::finish does not go to Reader::end_slow".to_string());
+    // `Entered::finish` and the cursor's `Entered::finish_apart` share
+    // the end's look (`Entered::look`), which goes to it.
+    if !has("Entered::look", ".end_slow(") {
+        bad.push("Entered::look does not go to Reader::end_slow".to_string());
+    }
+    for end in ["Entered::finish", "Entered::finish_apart"] {
+        if !has(end, ".look(") {
+            bad.push(format!("{end} does not go to Reader::end_slow"));
+        }
     }
     if bad.is_empty() {
         Ok(())
@@ -8100,13 +9039,13 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
             "Reader::read_values: line ",
         ),
         (
-            "        let r = self.scan_in(from, limit, f);\n        entered.finish(r)\n",
-            "        let r = self.scan_in(from, limit, f);\n        drop(entered);\n        r\n",
+            "        let r = self.scan_in(from, limit, f);\n        entered.finish(r).map_err(crate::Error::from)\n",
+            "        let r = self.scan_in(from, limit, f);\n        drop(entered);\n        r.map_err(crate::Error::from)\n",
             "Reader::scan: line ",
         ),
         (
-            "        let r = self.count_in(key);\n        entered.finish(r)\n",
-            "        let r = self.count_in(key);\n        drop(entered);\n        r\n",
+            "        let r = self.count_in(key);\n        entered.finish(r).map_err(crate::Error::from)\n",
+            "        let r = self.count_in(key);\n        drop(entered);\n        r.map_err(crate::Error::from)\n",
             "Reader::count: line ",
         ),
         (
@@ -8139,7 +9078,7 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         let e = read_ends_check(&text.replacen(from, to, 1)).expect_err(says);
         assert!(e.contains(says), "{says}: {e}");
     }
-    let at = "    pub fn scan<F: FnMut(&[u8], &[u8])>(&self, from: &[u8], limit: usize, f: F) -> Result<usize> {\n";
+    let at = "    pub fn scan<F: FnMut(&[u8], &[u8])>(\n";
     assert_eq!(text.matches(at).count(), 1, "the red input's anchor");
     let new = "    pub fn read_first<F: FnMut(&[u8])>(&self, key: &[u8], mut f: F) -> Result<u64> {\n        \
                let _e = self.enter();\n        let st = self.state();\n        \
@@ -8163,4 +9102,1278 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         e.contains("Reader::read_newest: a pub fn that hands records to a callback"),
         "{e}"
     );
+}
+
+/// The names `code` binds a caught error to: the argument of a closure
+/// handed to `map_err`, `map`, `or_else`, `unwrap_or_else` or
+/// `inspect_err`, an `Err(e)` pattern, and a binding typed an `Error`
+/// (`e: std::io::Error`, `e: &Error`). `rewordings` adds the name whose
+/// kind an `Error::new` takes (`e.kind()`), however it was bound.
+fn error_bindings(code: &[char]) -> BTreeSet<String> {
+    let word_at = |mut k: usize| {
+        let from = k;
+        while k < code.len() && is_word(code[k]) {
+            k += 1;
+        }
+        (code[from..k].iter().collect::<String>(), k)
+    };
+    let mut out = BTreeSet::new();
+    for i in 0..code.len() {
+        let handed = |m: &str| {
+            let end = back_ws(code, i);
+            end >= m.len() && starts(code, end - m.len(), m)
+        };
+        if code[i] == '|'
+            && [
+                "map_err(",
+                "map(",
+                "or_else(",
+                "unwrap_or_else(",
+                "inspect_err(",
+            ]
+            .into_iter()
+            .any(handed)
+        {
+            let mut k = skip_ws(code, i + 1);
+            if starts(code, k, "mut ") {
+                k = skip_ws(code, k + 4);
+            }
+            let (w, end) = word_at(k);
+            let after = skip_ws(code, end);
+            if !w.is_empty() && matches!(code.get(after), Some('|' | ':')) {
+                out.insert(w);
+            }
+        } else if starts(code, i, "Err(") && boundary_before(code, i) {
+            let mut k = skip_ws(code, i + 4);
+            for lead in ["ref ", "mut "] {
+                if starts(code, k, lead) {
+                    k = skip_ws(code, k + lead.len());
+                }
+            }
+            let (w, end) = word_at(k);
+            if !w.is_empty() && code.get(skip_ws(code, end)) == Some(&')') {
+                out.insert(w);
+            }
+        } else if code[i] == ':' && code.get(i + 1) != Some(&':') && i > 0 && code[i - 1] != ':' {
+            // `name: Type`, the type a path that ends in `Error`.
+            let end = back_ws(code, i);
+            let mut from = end;
+            while from > 0 && is_word(code[from - 1]) {
+                from -= 1;
+            }
+            let mut k = skip_ws(code, i + 1);
+            if code.get(k) == Some(&'&') {
+                k = skip_ws(code, k + 1);
+            }
+            let ty_from = k;
+            while k < code.len() && (is_word(code[k]) || code[k] == ':') {
+                k += 1;
+            }
+            let ty: String = code[ty_from..k].iter().collect();
+            if from < end && (ty == "Error" || ty.ends_with("::Error")) {
+                out.insert(code[from..end].iter().collect());
+            }
+        }
+    }
+    out
+}
+
+/// The arguments of the call whose `(` is just before `open`, split at
+/// its own commas, and the index past its `)`: brackets counted and
+/// string literals passed over.
+fn call_args(s: &[char], open: usize) -> (Vec<(usize, usize)>, usize) {
+    let (mut depth, mut from, mut k) = (0usize, open, open);
+    let mut args = Vec::new();
+    while k < s.len() {
+        match s[k] {
+            '"' => {
+                k += 1;
+                while k < s.len() && s[k] != '"' {
+                    k += usize::from(s[k] == '\\') + 1;
+                }
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => {
+                if skip_ws(s, from) < k {
+                    args.push((from, k));
+                }
+                return (args, k + 1);
+            }
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push((from, k));
+                from = k + 1;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    (args, k)
+}
+
+/// A site of the library that words a new `io::Error` from a caught one's
+/// words, in code outside the tests, by (file, line, words, function): the
+/// crate's `err`, `Error::other` or `Error::new`, whatever its kind
+/// argument, whose message is a `format!` that shows a caught error --
+/// inline (`{e}`, `{e:?}`) or as an argument (`{}` with `e`, or with
+/// `e.to_string()`) -- or the caught error's `to_string()` itself, the
+/// caught error under any name the function binds one to
+/// (`error_bindings`). The words are the `format!`'s literal, or the
+/// message as written. Such a site drops the mark a failed sync carries
+/// (`vault::SyncFailed`), and with it the store's keeping of the failure:
+/// every one goes through `vault::context`, `vault::damaged` or
+/// `vault::reworded`, which keep the mark, the caught error's kind (but
+/// for `damaged`'s) and the caught error as the source, or is named in
+/// `REWORDED_EXEMPT` with its reason.
+fn rewordings(src: &BTreeMap<String, String>) -> Vec<(String, usize, String, String)> {
+    let mut out = Vec::new();
+    for (file, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let lines = regions(text);
+        let mut s: Vec<char> = Vec::new();
+        let mut line_of: Vec<usize> = Vec::new();
+        for (ln, l) in lines.iter().enumerate() {
+            let code = if l.test { "" } else { l.code.as_str() };
+            for c in code.chars().chain(std::iter::once('\n')) {
+                s.push(c);
+                line_of.push(ln);
+            }
+        }
+        // The function a site is in, and what it binds a caught error to,
+        // read from the function's start to the site.
+        let mut fn_at = 0usize;
+        let mut fn_name = String::new();
+        for i in 0..s.len() {
+            if starts(&s, i, "fn ") && boundary_before(&s, i) {
+                let k = skip_ws(&s, i + 3);
+                let mut end = k;
+                while end < s.len() && is_word(s[end]) {
+                    end += 1;
+                }
+                if end > k {
+                    fn_at = i;
+                    fn_name = s[k..end].iter().collect();
+                }
+                continue;
+            }
+            let ctor = ["Error::new(", "Error::other(", "err("]
+                .into_iter()
+                .find(|c| starts(&s, i, c));
+            let Some(ctor) = ctor else { continue };
+            if ctor == "err(" && i > 0 && (is_word(s[i - 1]) || s[i - 1] == '.') {
+                continue;
+            }
+            let (args, _) = call_args(&s, i + ctor.len());
+            if args.len() != if ctor == "Error::new(" { 2 } else { 1 } {
+                continue;
+            }
+            let (mut from, to) = *args.last().expect("counted");
+            from = skip_ws(&s, from);
+            if s.get(from) == Some(&'&') {
+                from = skip_ws(&s, from + 1);
+            }
+            let mut caught = error_bindings(&s[fn_at..i]);
+            // An error of a caught one's kind, whatever its words: a new
+            // error in the caught one's place, which leaves the caught one
+            // and the payload it carried behind.
+            let mut kinded = false;
+            if ctor == "Error::new(" {
+                let kind: String = s[args[0].0..args[0].1]
+                    .iter()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if let Some(name) = kind.strip_suffix(".kind()") {
+                    caught.insert(name.to_string());
+                    kinded = true;
+                }
+            }
+            let words_of = |from: usize, to: usize| {
+                let mut words = Vec::new();
+                let mut k = from;
+                while k < to {
+                    if is_word(s[k]) {
+                        let w0 = k;
+                        while k < to && is_word(s[k]) {
+                            k += 1;
+                        }
+                        words.push(s[w0..k].iter().collect::<String>());
+                    } else {
+                        k += 1;
+                    }
+                }
+                words
+            };
+            if starts(&s, from, "format!(") {
+                let (fargs, _) = call_args(&s, from + "format!(".len());
+                let Some(&(lit_from, lit_to)) = fargs.first() else {
+                    continue;
+                };
+                let lit_from = skip_ws(&s, lit_from);
+                if s.get(lit_from) != Some(&'"') {
+                    continue;
+                }
+                let lit_to = back_ws(&s, lit_to);
+                let literal: String = s[lit_from + 1..lit_to.saturating_sub(1)].iter().collect();
+                // Shown inline: `{name}` or `{name:..}`.
+                let lc: Vec<char> = literal.chars().collect();
+                let mut shown: Vec<String> = Vec::new();
+                for (k, _) in lc.iter().enumerate().filter(|(_, c)| **c == '{') {
+                    let mut end = k + 1;
+                    while end < lc.len() && is_word(lc[end]) {
+                        end += 1;
+                    }
+                    if end > k + 1 && matches!(lc.get(end), Some('}' | ':')) {
+                        shown.push(lc[k + 1..end].iter().collect());
+                    }
+                }
+                // Or handed in: any argument that names it.
+                for &(a, b) in &fargs[1..] {
+                    shown.extend(words_of(a, b));
+                }
+                if kinded || shown.iter().any(|w| caught.contains(w)) {
+                    out.push((file.clone(), line_of[i] + 1, literal, fn_name.clone()));
+                }
+            } else {
+                let msg: String = s[from..back_ws(&s, to)].iter().collect();
+                let named = msg
+                    .strip_suffix(".to_string()")
+                    .is_some_and(|name| caught.contains(name));
+                if kinded || named {
+                    out.push((file.clone(), line_of[i] + 1, msg, fn_name.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The sites that word a new error from a caught one and are not to keep
+/// its mark, by file, function and the start of the words, with how many
+/// sites of the function carry those words and the reason. A site is
+/// exempt by its name and its count: a second site under a name is red
+/// until it is counted here with the first.
+const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
+    (
+        "src/db/vault.rs",
+        "master",
+        "the caller's cipher could not be placed in memory kept out of a core file: {e}",
+        1,
+        "the placement of the caller's key in locked memory, kept as its words: no error to carry",
+    ),
+    (
+        "src/error.rs",
+        "marked",
+        "Marked(kind, e)",
+        1,
+        "the library's mark of a kind, which carries the caught error whole",
+    ),
+    (
+        "src/db/vault.rs",
+        "sync_failed",
+        "SyncFailed(e)",
+        1,
+        "the mark itself, which carries the caught error whole",
+    ),
+    (
+        "src/db/vault.rs",
+        "copied",
+        "e.to_string()",
+        1,
+        "`copied` itself, a copy of an error with no raw code under it: its kind and its words, the mark left to whoever rewords it",
+    ),
+    (
+        "src/db/zfile.rs",
+        "write_pages",
+        "z build: a page fails the reader's checks: {e}",
+        1,
+        "a page's check: the caught error is a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "write_stride",
+        "z build: the stride trailer: {e}",
+        1,
+        "the trailer's encoding: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "sample_of",
+        "z sample: a page fails its own parse: {e}",
+        1,
+        "a page's parse: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "sample_of",
+        "z sample: a page fails its own decode: {e}",
+        1,
+        "a group's decode: a ZError, never a sync's",
+    ),
+    (
+        "src/db/zfile.rs",
+        "sample_of",
+        "z sample: a group fails its own walk: {e}",
+        1,
+        "a group's walk: a ZError, never a sync's",
+    ),];
+
+/// What is wrong with `hits` against `REWORDED_EXEMPT`: each site under no
+/// exemption, and each exemption that does not name as many sites as it
+/// says.
+fn rewording_faults(hits: &[(String, usize, String, String)]) -> Vec<String> {
+    let under = |f: &str, func: &str, lit: &str| {
+        REWORDED_EXEMPT
+            .iter()
+            .position(|(ef, efn, el, _, _)| *ef == f && *efn == func && lit.starts_with(el))
+    };
+    let mut out: Vec<String> = hits
+        .iter()
+        .filter(|(f, _, lit, func)| under(f, func, lit).is_none())
+        .map(|(f, ln, lit, func)| {
+            format!("{f}:{ln}: {func}: \"{lit}\": outside vault's rewordings")
+        })
+        .collect();
+    for (i, (ef, efn, el, n, why)) in REWORDED_EXEMPT.iter().enumerate() {
+        let got = hits
+            .iter()
+            .filter(|(f, _, lit, func)| under(f, func, lit) == Some(i))
+            .count();
+        if got != *n {
+            out.push(format!(
+                "{ef}: {efn}: \"{el}\": the exemption counts {n} sites and names {got} ({why})"
+            ));
+        }
+    }
+    out
+}
+
+/// Every error the library words from a caught one keeps the mark a
+/// failed sync carries: through `vault::context` or `vault::reworded`, or
+/// named exempt with its count and its reason. A site written straight
+/// with `err(&format!(".. {e}"))` would answer a failed sync once, as a
+/// plain error, where the store keeps it.
+#[test]
+fn every_error_the_library_rewords_keeps_the_sync_mark() {
+    let src = sources(&root());
+    let faults = rewording_faults(&rewordings(&src));
+    assert!(
+        faults.is_empty(),
+        "an error worded from a caught one, which drops a failed sync's mark:\n  {}",
+        faults.join("\n  ")
+    );
+}
+
+/// An exemption covers the sites it counts and no more: a second read in
+/// an exempt function, worded as the first, is red, and so is a site in a
+/// function no exemption names, a read's or not.
+#[test]
+fn a_site_planted_beside_an_exempt_one_is_red() {
+    let src = sources(&root());
+    let mut hits = rewordings(&src);
+    assert!(
+        rewording_faults(&hits).is_empty(),
+        "premise: the tree is green"
+    );
+    hits.push((
+        "src/db/zfile.rs".to_string(),
+        1,
+        "z build: the stride trailer: {e}".to_string(),
+        "write_stride".to_string(),
+    ));
+    let faults = rewording_faults(&hits);
+    assert!(
+        faults.len() == 1 && faults[0].contains("write_stride") && faults[0].contains("names 2"),
+        "a second site under an exempt name: {faults:?}"
+    );
+    hits.pop();
+    hits.push((
+        "src/db.rs".to_string(),
+        1,
+        "segment read: {e}".to_string(),
+        "read_newest".to_string(),
+    ));
+    let faults = rewording_faults(&hits);
+    assert!(
+        faults.len() == 1 && faults[0].contains("read_newest: \"segment read: {e}\""),
+        "a read's site in a function no exemption names: {faults:?}"
+    );
+}
+
+/// The check finds a site planted in each of the shapes it reads, on one
+/// line and across lines -- the caught error shown inline, under another
+/// name, by position and through `to_string`, under a kind that is the
+/// caught error's own, the caught error's words alone, and an error of its kind in words of its own -- and none in a
+/// test module, through `context` or `reworded`, or that shows no error.
+#[test]
+fn a_planted_rewording_is_found() {
+    let planted = r#"
+fn a(e: std::io::Error) -> supdb::Error {
+    err(&format!("segment read: {e}"))
+}
+fn b(r: supdb::Result<()>) -> supdb::Result<()> {
+    r.map_err(|e| {
+        std::io::Error::other(format!(
+            "seal finish: {e:?}"
+        ))
+    })
+}
+fn c(e: std::io::Error) -> supdb::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("x: {e}"))
+}
+fn d(e: std::io::Error) -> supdb::Error {
+    vault::context(e, "segment read")
+}
+fn h(e: std::io::Error) -> supdb::Error {
+    std::io::Error::new(e.kind(), format!("of its kind: {e}"))
+}
+fn i(r: supdb::Result<()>) -> supdb::Result<()> {
+    r.map_err(|failed| err(&format!("another name: {failed}")))
+}
+fn j(e: std::io::Error) -> supdb::Error {
+    std::io::Error::other(format!("by position: {}", e))
+}
+fn k(e: &std::io::Error) -> supdb::Error {
+    err(&format!("its words: {}", e.to_string()))
+}
+fn l(held: &Option<std::io::Error>) -> supdb::Error {
+    let kept = held.as_ref().expect("one");
+    std::io::Error::new(kept.kind(), kept.to_string())
+}
+fn m(e: std::io::Error) -> supdb::Error {
+    vault::reworded(&e, format!("of its kind: {e}"))
+}
+fn n(count: u64) -> supdb::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, format!("{} keys", count))
+}
+fn f(n: u64) -> supdb::Error {
+    err(&format!("{n} keys: {e_count}"))
+}
+fn m(e: std::io::Error) -> supdb::Error {
+    std::io::Error::new(e.kind(), "of its kind, in words of its own")
+}
+#[cfg(test)]
+mod tests {
+    fn g(e: std::io::Error) -> supdb::Error {
+        err(&format!("in a test: {e}"))
+    }
+}
+"#;
+    let src: BTreeMap<String, String> =
+        [("src/planted.rs".to_string(), planted.to_string())].into();
+    let hits = rewordings(&src);
+    let lits: Vec<&str> = hits.iter().map(|(_, _, l, _)| l.as_str()).collect();
+    assert_eq!(
+        lits,
+        vec![
+            "segment read: {e}",
+            "seal finish: {e:?}",
+            "x: {e}",
+            "of its kind: {e}",
+            "another name: {failed}",
+            "by position: {}",
+            "its words: {}",
+            "kept.to_string()",
+            "\"of its kind, in words of its own\""
+        ],
+        "{hits:?}"
+    );
+}
+
+// ---- the hidden set ------------------------------------------------------
+//
+// What the library as it ships carries hidden from its docs, held by
+// `tests/data/hidden.txt`: an item marked `#[doc(hidden)]` that no
+// `cfg(feature = "testing")` takes out of a build without the tests' seams.
+// Every such item is a row, and every row such an item; a row's class says
+// why it stands, and an arm's row names the suite's arms that set it, each
+// of which the suite defines and the field each sets. Across a change,
+// `sh scripts/check.sh lists` holds the list to going down
+// (scripts/ratchet.py): a new hidden item is growth, declared or refused.
+
+/// The classes a row of `tests/data/hidden.txt` may give.
+/// A count the suite reads has none: it is a field of `Stats` or
+/// `ReaderStats`, documented, or a test's under the feature.
+const HIDDEN_CLASSES: [&str; 3] = ["arm", "suite", "internal"];
+
+/// The module path of a file under `src/` (`src/db/zfile.rs` is
+/// `db::zfile`, `src/lib.rs` the crate's root, `crate`).
+fn hidden_module(file: &str) -> String {
+    let p = file.trim_start_matches("src/").trim_end_matches(".rs");
+    match p {
+        "lib" => "crate".to_string(),
+        _ => p.replace('/', "::"),
+    }
+}
+
+/// The type an `impl`'s header names as its self type (`Blob` of
+/// `impl<B: Bytes> Blob<B> {`, `Db` of `impl Drop for Db {`).
+fn impl_self(header: &str) -> String {
+    let mut h = header
+        .trim()
+        .trim_start_matches("impl")
+        .trim_end_matches('{');
+    // The impl's own generics.
+    if h.starts_with('<') {
+        let mut depth = 0i32;
+        for (i, c) in h.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        h = &h[i + 1..];
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let h = h.split(" for ").last().unwrap_or(h).trim();
+    let name: String = h
+        .split(|c: char| c == '<' || c.is_whitespace())
+        .next()
+        .unwrap_or("")
+        .rsplit("::")
+        .next()
+        .unwrap_or("")
+        .to_string();
+    name
+}
+
+/// The hidden items of the library as it ships, by name (`Options::compact`,
+/// `Db::crash`, `db::ZStride`), each with where it stands.
+fn hidden_items(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (file, text) in src {
+        if !file.ends_with(".rs") {
+            continue;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if l.trim() != "#[doc(hidden)]" {
+                continue;
+            }
+            // The item's whole attribute block, above and below the mark.
+            let mut top = i;
+            while top > 0 {
+                let t = lines[top - 1].trim();
+                if t.starts_with("#[") || t.starts_with("///") {
+                    top -= 1;
+                } else {
+                    break;
+                }
+            }
+            let mut at = i + 1;
+            while at < lines.len() {
+                let t = lines[at].trim();
+                if t.starts_with("#[") || t.starts_with("//") {
+                    at += 1;
+                } else {
+                    break;
+                }
+            }
+            if lines[top..at]
+                .iter()
+                .any(|a| a.trim() == "#[cfg(feature = \"testing\")]")
+            {
+                continue;
+            }
+            let item = lines[at].trim();
+            let ind = lines[at].len() - lines[at].trim_start().len();
+            let rest = item
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub ")
+                .trim_start_matches("unsafe ")
+                .trim_start_matches("const fn ");
+            let name = if let Some(r) = rest.strip_prefix("fn ") {
+                r.split(['(', '<']).next().unwrap_or("").to_string()
+            } else if let Some(r) = [
+                "struct ", "enum ", "type ", "const ", "static ", "mod ", "trait ",
+            ]
+            .iter()
+            .find_map(|k| rest.strip_prefix(k))
+            {
+                r.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            } else if let Some(r) = rest.strip_prefix("use ") {
+                r.trim_end_matches(';').to_string()
+            } else {
+                rest.split(':').next().unwrap_or("").to_string()
+            };
+            // What the item is a member of: the nearest line above it, less
+            // indented, that opens an impl, a struct or an enum.
+            let mut owner = hidden_module(file);
+            if ind > 0 {
+                for j in (0..i).rev() {
+                    let t = lines[j];
+                    let tind = t.len() - t.trim_start().len();
+                    if t.trim().is_empty() || tind >= ind {
+                        continue;
+                    }
+                    let tt = t.trim().trim_start_matches("pub ");
+                    if tt.starts_with("impl") {
+                        owner = impl_self(tt);
+                    } else if let Some(r) = ["struct ", "enum ", "trait "]
+                        .iter()
+                        .find_map(|k| tt.strip_prefix(k))
+                    {
+                        owner = r
+                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or("")
+                            .to_string();
+                    } else {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            out.insert(format!("{owner}::{name}"), format!("{file}:{}", at + 1));
+        }
+    }
+    out
+}
+
+/// `tests/data/hidden.txt`'s rows: item, class, note.
+fn hidden_rows(listed: &str) -> Result<BTreeMap<String, (String, String)>, String> {
+    let mut out = BTreeMap::new();
+    for (n, l) in listed.lines().enumerate() {
+        if l.trim().is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let c: Vec<&str> = l.split('\t').collect();
+        let bad = |why: &str| format!("tests/data/hidden.txt line {}: {why}: {l}", n + 1);
+        if c.len() != 3 || c[2].trim().is_empty() {
+            return Err(bad("not three columns, the third a note"));
+        }
+        if !HIDDEN_CLASSES.contains(&c[1]) {
+            return Err(bad("a class the list does not have"));
+        }
+        if out
+            .insert(c[0].to_string(), (c[1].to_string(), c[2].to_string()))
+            .is_some()
+        {
+            return Err(bad("an item listed twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// The hidden set against the list, both ways, and every arm's row against
+/// the suite (`engines`, the text of `bench/src/engines.rs`): each arm it
+/// names defined there by its name, and the field set there.
+fn check_hidden(src: &BTreeMap<String, String>, listed: &str, engines: &str) -> Result<(), String> {
+    let rows = hidden_rows(listed)?;
+    let have = hidden_items(src);
+    let mut bad = Vec::new();
+    for (item, at) in &have {
+        if !rows.contains_key(item) {
+            bad.push(format!(
+                "{at}: {item} is hidden in the library as it ships and is on no row of \
+                 tests/data/hidden.txt: put it under `cfg(feature = \"testing\")`, or list it \
+                 with its class"
+            ));
+        }
+    }
+    for (item, (class, note)) in &rows {
+        if !have.contains_key(item) {
+            bad.push(format!(
+                "tests/data/hidden.txt: {item} is listed and no hidden item of the library as \
+                 it ships: take its row out"
+            ));
+            continue;
+        }
+        if class == "arm" {
+            let field = item.rsplit("::").next().unwrap_or("");
+            // A field set in a literal or by assignment, or a builder's
+            // method called with the arm's value.
+            let set = [
+                format!("{field}:"),
+                format!(".{field} ="),
+                format!(".{field}("),
+            ];
+            if !set.iter().any(|s| engines.contains(s.as_str())) {
+                bad.push(format!(
+                    "tests/data/hidden.txt: {item} is an arm's and the suite sets no `{field}`"
+                ));
+            }
+            for arm in note.split(',').map(str::trim) {
+                if !engines.contains(&format!("\"{arm}\"")) {
+                    bad.push(format!(
+                        "tests/data/hidden.txt: {item} names the arm `{arm}`, which the suite \
+                         does not define"
+                    ));
+                }
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+fn hidden_listed(root: &Path) -> String {
+    std::fs::read_to_string(root.join("tests/data/hidden.txt"))
+        .expect("tests/data/hidden.txt reads")
+}
+
+fn engines_text(root: &Path) -> String {
+    std::fs::read_to_string(root.join("bench/src/engines.rs")).expect("bench/src/engines.rs reads")
+}
+
+#[test]
+fn the_hidden_set_is_the_list() {
+    let root = root();
+    if std::env::var_os("SUPDB_HIDDEN_PRINT").is_some() {
+        for (item, at) in hidden_items(&sources(&root)) {
+            println!("{item}\t{at}");
+        }
+    }
+    if let Err(e) = check_hidden(&sources(&root), &hidden_listed(&root), &engines_text(&root)) {
+        panic!("the hidden set of the library as it ships:\n{e}");
+    }
+}
+
+#[test]
+fn a_hidden_item_the_list_does_not_name_fails_and_one_under_the_feature_does_not() {
+    let root = root();
+    let (listed, engines) = (hidden_listed(&root), engines_text(&root));
+    let planted = |cfg: &str| {
+        edited("src/db.rs", |t| {
+            t.replacen(
+                "impl Default for Options {",
+                &format!(
+                    "impl Options {{\n    {cfg}#[doc(hidden)]\n    pub fn planted_seam(&self) {{}}\n}}\n\nimpl Default for Options {{"
+                ),
+                1,
+            )
+        })
+    };
+    let e = check_hidden(&planted(""), &listed, &engines).expect_err("a new hidden item");
+    assert!(e.contains("Options::planted_seam is hidden"), "{e}");
+    check_hidden(
+        &planted("#[cfg(feature = \"testing\")]\n    "),
+        &listed,
+        &engines,
+    )
+    .expect("an item under the feature is not in the library as it ships");
+}
+
+#[test]
+fn a_row_with_no_item_fails_and_so_does_an_arm_the_suite_does_not_have() {
+    let root = root();
+    let (listed, engines) = (hidden_listed(&root), engines_text(&root));
+    let src = sources(&root);
+    let gone = format!("{listed}Options::planted_gone\tinternal\ta row of nothing\n");
+    let e = check_hidden(&src, &gone, &engines).expect_err("a row of nothing");
+    assert!(
+        e.contains("Options::planted_gone is listed and no hidden item"),
+        "{e}"
+    );
+    // An arm's row whose arm the suite does not define, and one whose field
+    // the suite does not set.
+    let (item, arms) = hidden_rows(&listed)
+        .unwrap()
+        .into_iter()
+        .find(|(_, (c, _))| c == "arm")
+        .map(|(i, (_, n))| (i, n))
+        .expect("the list has an arm's row");
+    let renamed = listed.replace(
+        &format!("{item}\tarm\t{arms}"),
+        &format!("{item}\tarm\tsupdb-planted"),
+    );
+    let e = check_hidden(&src, &renamed, &engines).expect_err("an arm the suite lacks");
+    assert!(e.contains("names the arm `supdb-planted`"), "{e}");
+    let field = item.rsplit("::").next().unwrap();
+    let unset = engines
+        .replace(&format!("{field}:"), "planted_field:")
+        .replace(&format!(".{field} ="), ".planted_field =");
+    let e = check_hidden(&src, &listed, &unset).expect_err("a field the suite never sets");
+    assert!(e.contains(&format!("the suite sets no `{field}`")), "{e}");
+    // An arm's builder method, set by its call: held while the suite calls
+    // it and refused where it does not.
+    let method = "StoreCipher::merges_beside_cache";
+    assert_eq!(
+        hidden_rows(&listed)
+            .unwrap()
+            .get(method)
+            .map(|(c, _)| c.as_str()),
+        Some("arm"),
+        "premise: the list has a builder method's arm row"
+    );
+    let uncalled = engines.replace(".merges_beside_cache(", ".planted_method(");
+    let e = check_hidden(&src, &listed, &uncalled).expect_err("a method the suite never calls");
+    assert!(e.contains("the suite sets no `merges_beside_cache`"), "{e}");
+    // And a row of a class the list does not have, a statistic's among
+    // them -- a count the suite reads is a field of the stats -- and an
+    // experiment's, every one of which is gone or an arm.
+    for class in ["seam", "statistic", "experiment"] {
+        let classed = listed.replacen("\tinternal\t", &format!("\t{class}\t"), 1);
+        let e = check_hidden(&src, &classed, &engines).expect_err("a class the list lacks");
+        assert!(e.contains("a class the list does not have"), "{e}");
+    }
+}
+
+/// The `io::ErrorKind`s the library names outside its tests, each with the
+/// line it is named on, and the kinds `error.rs`'s map (`kind_of`) gives an
+/// arm of their own.
+fn io_kinds_named(
+    src: &BTreeMap<String, String>,
+) -> (Vec<(String, usize, String)>, BTreeSet<String>) {
+    const OURS: &[&str] = &[
+        "Io", "Damaged", "Exists", "NoStore", "Locked", "Refused", "WrongKey", "Kept", "Internal",
+    ];
+    let mut named = Vec::new();
+    for (file, text) in src
+        .iter()
+        .filter(|(f, _)| f.ends_with(".rs") && *f != "src/error.rs")
+    {
+        for (ln, l) in regions(text).iter().enumerate() {
+            if l.test {
+                continue;
+            }
+            let code = l.code.as_str();
+            let mut at = 0;
+            while let Some(i) = code[at..].find("ErrorKind::") {
+                let start = at + i;
+                let name: String = code[start + "ErrorKind::".len()..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                // The library's own kind, named as `crate::ErrorKind` or
+                // `supdb::ErrorKind`, is not one of the system's.
+                let ours = code[..start].ends_with("crate::") || code[..start].ends_with("supdb::");
+                if !(ours || name.is_empty() || OURS.contains(&name.as_str())) {
+                    named.push((file.clone(), ln + 1, name));
+                }
+                at = start + "ErrorKind::".len();
+            }
+        }
+    }
+    let map = &src["src/error.rs"];
+    let body = &map[map.find("fn kind_of").expect("the map")..];
+    let body = &body[..body.find("\n}\n").expect("the map's end")];
+    let mut arms = BTreeSet::new();
+    let mut at = 0;
+    while let Some(i) = body[at..].find("K::") {
+        let s = at + i + 3;
+        let name: String = body[s..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        arms.insert(name);
+        at = s;
+    }
+    (named, arms)
+}
+
+/// No error becomes the system's (`ErrorKind::Io`) by falling through the
+/// map: every `io::ErrorKind` the library makes an error of, or matches
+/// one by, has an arm of its own in `kind_of`, which reads the library's
+/// kind from it.
+#[test]
+fn every_io_kind_the_library_names_has_its_arm_in_the_map() {
+    let (named, arms) = io_kinds_named(&sources(&root()));
+    assert!(
+        named.len() > 50,
+        "premise: the library's kinds found: {}",
+        named.len()
+    );
+    let missing: Vec<String> = named
+        .iter()
+        .filter(|(_, _, k)| !arms.contains(k))
+        .map(|(f, ln, k)| format!("{f}:{ln}: ErrorKind::{k}"))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "kinds the library names with no arm of their own in error.rs's map:\n  {}",
+        missing.join("\n  ")
+    );
+}
+
+/// A kind named in the library and taken out of the map is found.
+#[test]
+fn a_kind_the_map_has_no_arm_for_is_found() {
+    let mut src = sources(&root());
+    let map = src["src/error.rs"].replace("K::Deadlock", "K::Other");
+    src.insert("src/error.rs".to_string(), map);
+    let (named, arms) = io_kinds_named(&src);
+    assert!(
+        named.iter().any(|(_, _, k)| k == "Deadlock") && !arms.contains("Deadlock"),
+        "the planted gap is found"
+    );
+}
+
+/// The error vocabulary names nothing of either side: a path to the
+/// cipher's module planted in `error.rs` is refused.
+#[test]
+fn the_error_vocabulary_naming_a_side_fails() {
+    let listed = couplings(&root());
+    let src = edited("src/error.rs", |t| {
+        format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
+    });
+    let e = check(&src, &listed).expect_err("a path to the cipher from the error module");
+    assert!(
+        e.contains("src/error.rs:") && e.contains("names an item of the crate's outside it"),
+        "{e}"
+    );
+}
+
+/// The error vocabulary is named by the encryption side as std's is, and
+/// nothing else of the crate is: a path from the cipher's module to the
+/// segment reader stays a path out, beside every `crate::Result` there.
+#[test]
+fn the_encryption_side_naming_the_crate_beyond_its_error_fails() {
+    let listed = couplings(&root());
+    let src = edited("src/crypt.rs", |t| {
+        format!("{t}\npub fn probe() -> crate::Result<usize> {{ Ok(crate::blob::Blob::<crate::bytes::VecBytes>::probe_len()) }}\n")
+    });
+    let e = check(&src, &listed).expect_err("a path to the reader from the cipher");
+    assert!(
+        e.contains("src/crypt.rs path out of the encryption modules code: 1 > 0"),
+        "{e}"
+    );
+}
+
+/// A form's method given to the crate's `Error`, named bare, is counted
+/// as a method of a type both sides name; one given to std's `io::Error`,
+/// written from `std`, is std's and not counted, though its last word is
+/// the same.
+#[test]
+fn a_forms_impl_of_the_crates_error_is_counted_and_of_stds_is_not() {
+    let listed = couplings(&root());
+    let src = edited("src/db/zpages.rs", |t| {
+        format!("{t}\nuse crate::Error;\ntrait WallProbe {{}}\nimpl WallProbe for Error {{}}\n")
+    });
+    let e = check(&src, &listed).expect_err("a form's impl of the crate's error");
+    assert!(
+        e.contains("src/db/zpages.rs impl of a seam or encryption type code: 1 > 0"),
+        "{e}"
+    );
+    let src = edited("src/db/zpages.rs", |t| {
+        format!("{t}\ntrait WallProbe {{}}\nimpl WallProbe for std::io::Error {{}}\n")
+    });
+    check(&src, &listed).expect("an impl of std's io::Error is std's");
+}
+
+// ---------------------------------------------------------------------------
+// The sleeps: a sleep in a test is an item with its reason.
+//
+// Every `sleep` in `tests/` and in the library's test code (`cfg(test)`)
+// is counted by (file, scope) and held exactly to `tests/data/sleeps.txt`,
+// where each kept one says why no count can stand in for it; across a
+// change, `sh scripts/check.sh lists` holds the file to going down
+// (scripts/ratchet.py). A test waits for the count an event leaves
+// (`tests/common`'s `wait_for`), never for time to pass. The count reads
+// the code: a call (`thread::sleep(..)`, `sleep(..)`), and the function
+// handed over as a value (`.unlent(thread::sleep)`), but not a method of
+// that name (`.sleep()`) or its definition (`fn sleep`). A `use` that
+// brings a sleep in is refused, since a call through a rename holds no
+// `sleep` the count sees. `SUPDB_SLEEPS_PRINT=1` prints the measured table
+// in the file's format.
+// ---------------------------------------------------------------------------
+
+type SleepKey = (String, String);
+
+/// Every `.rs` file under `tests/`, by path from the root.
+fn test_sources(root: &Path) -> BTreeMap<String, String> {
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("tests/ lists")
+            .map(|e| e.expect("an entry").path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = std::fs::read(&p).expect("a file under tests/ reads");
+                out.insert(rel, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&root.join("tests"), root, &mut out);
+    out
+}
+
+/// The library's sources and the tests', together.
+fn all_sources(root: &Path) -> BTreeMap<String, String> {
+    let mut out = sources(root);
+    out.extend(test_sources(root));
+    out
+}
+
+/// The sleeps of `src`, by (file, scope), with the lines of each; or the
+/// lines that bring a sleep in by a `use`.
+#[allow(clippy::type_complexity)]
+fn sleeps_measure(
+    src: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<SleepKey, usize>, BTreeMap<SleepKey, Vec<usize>>), String> {
+    let mut counts: BTreeMap<SleepKey, usize> = BTreeMap::new();
+    let mut at: BTreeMap<SleepKey, Vec<usize>> = BTreeMap::new();
+    let mut errs = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let all = f.starts_with("tests/");
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            if w != "sleep" {
+                continue;
+            }
+            let l = &lines[line_of[*i]];
+            if !all && !l.test {
+                continue;
+            }
+            if k > 0 && ws[k - 1].1 == "fn" {
+                continue;
+            }
+            let before = back_ws(&s, *i);
+            if before > 0 && s[before - 1] == '.' {
+                continue;
+            }
+            // Inside a `use`: the last `use` before it with no `;` between.
+            let in_use = ws[..k]
+                .iter()
+                .rev()
+                .find(|(_, w)| w == "use")
+                .is_some_and(|(u, _)| !s[*u..*i].contains(&';'));
+            let ln = line_of[*i] + 1;
+            if in_use {
+                errs.push(format!(
+                    "{f}:{ln}: a use that brings a sleep in, which the sleep count cannot follow through a rename: call it as thread::sleep"
+                ));
+                continue;
+            }
+            let key = (f.clone(), l.scope.clone());
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            at.entry(key).or_default().push(ln);
+        }
+    }
+    if errs.is_empty() {
+        Ok((counts, at))
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+/// `tests/data/sleeps.txt`: file, scope, count, reason.
+fn sleeps_parse(text: &str) -> Result<BTreeMap<SleepKey, usize>, String> {
+    let mut out = BTreeMap::new();
+    for (i, l) in text.lines().enumerate() {
+        if l.starts_with('#') || l.trim().is_empty() {
+            continue;
+        }
+        let c: Vec<&str> = l.split('\t').collect();
+        let bad = |why: &str| format!("tests/data/sleeps.txt line {}: {why}: {l}", i + 1);
+        if c.len() < 4 || c[3].trim().is_empty() {
+            return Err(bad("four columns, the last a reason"));
+        }
+        let n: usize = c[2]
+            .parse()
+            .map_err(|_| bad("a count that is not a number"))?;
+        if n == 0 {
+            return Err(bad("a count of zero"));
+        }
+        if out.insert((c[0].into(), c[1].into()), n).is_some() {
+            return Err(bad("a key listed twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// The sleeps' verdict over `src` against the listed table.
+fn sleeps_check(src: &BTreeMap<String, String>, listed: &str) -> Result<(), String> {
+    let want = sleeps_parse(listed)?;
+    let (have, at) = sleeps_measure(src)?;
+    if std::env::var_os("SUPDB_SLEEPS_PRINT").is_some() {
+        for ((file, scope), n) in &have {
+            let lines: Vec<String> = at[&(file.clone(), scope.clone())]
+                .iter()
+                .map(|l| l.to_string())
+                .collect();
+            println!("{file}\t{scope}\t{n}\t? {}", lines.join(","));
+        }
+    }
+    let keys: BTreeSet<&SleepKey> = have.keys().chain(want.keys()).collect();
+    let mut errs = Vec::new();
+    for k in keys {
+        let (h, w) = (
+            have.get(k).copied().unwrap_or(0),
+            want.get(k).copied().unwrap_or(0),
+        );
+        if h == w {
+            continue;
+        }
+        let (file, scope) = k;
+        let lines = at
+            .get(k)
+            .map(|v| {
+                v.iter()
+                    .map(|l| l.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        errs.push(if h > w {
+            format!("{file} {scope}: {h} > {w} listed: a sleep with no reason (lines {lines}); wait for the count the event leaves, or list it with why none can")
+        } else {
+            format!("{file} {scope}: {h} < {w} listed: lower tests/data/sleeps.txt")
+        });
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+fn sleeps_listed(root: &Path) -> String {
+    std::fs::read_to_string(root.join("tests/data/sleeps.txt"))
+        .expect("tests/data/sleeps.txt reads")
+}
+
+#[test]
+fn every_sleep_in_a_test_is_listed_with_its_reason() {
+    let root = root();
+    if let Err(e) = sleeps_check(&all_sources(&root), &sleeps_listed(&root)) {
+        panic!("the sleeps:\n{e}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The scratch directory: one helper (`tests/common`'s `scratch`), unique by
+// construction. No other file under `tests/` names the temp directory or
+// spells a store's scratch name by hand, so no file keeps a copy of its own.
+// ---------------------------------------------------------------------------
+
+/// The lines of `src` (the tests' files) that make a scratch place by hand.
+fn scratch_copies(src: &BTreeMap<String, String>) -> Vec<String> {
+    let home = "tests/common/mod.rs";
+    // Spelled in two pieces, so this file's own text is not a hit.
+    let prefix = ["supdb", "next-"].join("-");
+    let mut out = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs") && *f != home) {
+        for (i, l) in regions(text).iter().enumerate() {
+            let c: Vec<char> = l.flat.chars().collect();
+            if words(&c).iter().any(|(_, w)| w == "temp_dir") {
+                out.push(format!(
+                    "{f}:{}: the temp directory named outside tests/common: make a scratch place with common::scratch",
+                    i + 1
+                ));
+            } else if l.code.contains(&prefix) {
+                out.push(format!(
+                    "{f}:{}: a scratch name spelled by hand: make it with common::scratch",
+                    i + 1
+                ));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_tests_make_scratch_places_through_the_one_helper() {
+    let copies = scratch_copies(&test_sources(&root()));
+    assert!(copies.is_empty(), "{}", copies.join("\n"));
+}
+
+#[test]
+fn a_helper_of_a_files_own_fails_the_scratch_check() {
+    let helper = "fn dir(name: &str) -> PathBuf {\n    let d = std::env::temp_dir().join(name);\n    let _ = std::fs::remove_dir_all(&d);\n    d\n}\n";
+    for (f, planted) in [
+        ("tests/planted.rs", helper.to_string()),
+        (
+            "tests/planted.rs",
+            format!(
+                "fn d() -> String {{ format!(\"{}x-{{}}\", std::process::id()) }}\n",
+                ["supdb", "next-"].join("-")
+            ),
+        ),
+        (
+            "tests/common/other.rs",
+            "use std::env::temp_dir;\nfn d() { let _ = temp_dir(); }\n".to_string(),
+        ),
+    ] {
+        let mut src = test_sources(&root());
+        src.insert(f.to_string(), planted.clone());
+        let e = scratch_copies(&src);
+        assert!(
+            e.iter().any(|l| l.starts_with(&format!("{f}:"))),
+            "{planted}: {e:?}"
+        );
+    }
+    // The helper's own file is the one place the temp directory is named.
+    assert!(test_sources(&root())["tests/common/mod.rs"].contains("temp_dir"));
+}
+
+#[test]
+fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
+    let root = root();
+    let listed = sleeps_listed(&root);
+    // A sleep put first in a test of tests/db.rs, which lists none for it.
+    let probe = "a_sleep_planted_for_the_check";
+    let planted = |body: &str| {
+        let mut src = all_sources(&root);
+        let t = src["tests/db.rs"].clone();
+        src.insert(
+            "tests/db.rs".into(),
+            format!("{t}\n#[test]\nfn {probe}() {{\n{body}\n}}\n"),
+        );
+        src
+    };
+    for body in [
+        "    std::thread::sleep(std::time::Duration::from_millis(1));",
+        "    thread::sleep(D);",
+        "    let f = std::thread::sleep;\n    f(D);",
+        "    [D].into_iter().for_each(std::thread::sleep);",
+    ] {
+        let e = sleeps_check(&planted(body), &listed).expect_err(body);
+        assert!(
+            e.contains(&format!("tests/db.rs {probe}: 1 > 0 listed")),
+            "{body}: {e}"
+        );
+    }
+    // Brought in by a use: refused, whatever it is called by.
+    for body in [
+        "    use std::thread::sleep;\n    sleep(D);",
+        "    use std::thread::{sleep as nap};\n    nap(D);",
+        "    use std::thread::{\n        self,\n        sleep,\n    };\n    sleep(D);",
+    ] {
+        let e = sleeps_check(&planted(body), &listed).expect_err(body);
+        assert!(e.contains("a use that brings a sleep in"), "{body}: {e}");
+    }
+    // Listed, it passes; a method or a definition of the name is no sleep.
+    let src = planted("    std::thread::sleep(D);");
+    let more = format!("{listed}tests/db.rs\t{probe}\t1\ta reason\n");
+    sleeps_check(&src, &more).expect("listed");
+    let src = planted("    gate.sleep();\n    fn sleep() {}");
+    sleeps_check(&src, &listed).expect("a method and a definition");
+    // In the library, test code counts and the engine's does not.
+    let mut src = all_sources(&root);
+    let t = src["src/db/zselect.rs"].clone();
+    src.insert(
+        "src/db/zselect.rs".into(),
+        format!("{t}\nfn engine_pause() {{ std::thread::sleep(D); }}\n#[cfg(test)]\nmod planted_sleeps {{\n    fn {probe}() {{\n        std::thread::sleep(D);\n    }}\n}}\n"),
+    );
+    let e = sleeps_check(&src, &listed).expect_err("a unit test's sleep");
+    assert!(
+        e.contains(&format!("src/db/zselect.rs {probe}: 1 > 0 listed"))
+            && !e.contains("engine_pause"),
+        "{e}"
+    );
+    // A listed one gone: the file is lowered.
+    let more = format!("{listed}tests/db.rs\t{probe}\t1\ta reason\n");
+    let e = sleeps_check(&all_sources(&root), &more).expect_err("lowered");
+    assert!(e.contains("lower tests/data/sleeps.txt"), "{e}");
 }

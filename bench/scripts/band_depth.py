@@ -14,10 +14,11 @@ counts a depth, each a count of rows:
                short of it
 
     python3 scripts/band_depth.py [--runs runs] [--scale quick]
-        [--depths 3,5,10] [--bench target/release/bench]
+        [--depths 3,5,10] [--bench BIN]
 
 The defaults are the suite's own `runs/` and release binary, wherever the
-script is called from.
+script is called from, the binary under the target directory cargo names
+(`scripts/target.sh`).
 
 The class of a row is the gate's own reading of it, never recomputed here.
 """
@@ -87,13 +88,20 @@ def main():
     ap.add_argument("--runs", default=os.path.join(suite, "runs"))
     ap.add_argument("--scale", default="quick")
     ap.add_argument("--depths", default="3,5,10")
-    ap.add_argument(
-        "--bench", default=os.path.join(suite, "target", "release", "bench")
-    )
+    ap.add_argument("--bench", default=None)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         return self_test()
+    if args.bench is None:
+        target = subprocess.run(
+            ["sh", os.path.join(suite, "scripts", "target.sh")],
+            capture_output=True,
+            text=True,
+        )
+        if target.returncode != 0:
+            sys.exit(f"band_depth: no target directory: {target.stderr.strip()}")
+        args.bench = os.path.join(target.stdout.strip(), "release", "bench")
     depths = sorted(int(d) for d in args.depths.split(","))
     rows_dir = os.path.join(args.runs, args.scale)
     rows = sorted(f for f in os.listdir(rows_dir) if f.endswith(".json"))

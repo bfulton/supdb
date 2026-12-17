@@ -10,8 +10,9 @@
 # `sh scripts/check.sh <group>`, its other steps install or prepare, and
 # tests/source.rs holds it to that and to running every group below or
 # saying why not; every other workflow under .github/workflows is one it
-# lists as checking no change, held to triggers that are no change's, and a
-# file it does not list is red. It reads every key of such a workflow by the whole
+# lists as checking no change, held to triggers that are no change's (and
+# one that deletes, prune.yml, held line for line besides to the text the
+# test keeps), and a file it does not list is red. It reads every key of such a workflow by the whole
 # path to it, not the commands alone (a job named
 # `inputs` is a job): the triggers are the ones it lists, by value, so no
 # change goes unchecked for want of an event; an environment entry is one it
@@ -29,12 +30,24 @@
 #
 # Groups:
 #   build    the crate, release
-#   test     cargo test (unit and integration, every target), optimized
+#   test     cargo test (unit and integration, every target) on the library
+#            as it ships, its cipher off, optimized
 #            with overflow and invariant checks on, and a bounded seed
 #            range of the differential fuzz with handles that write
 #            (ZFUZZ_SHARE), failing a range whose stores never went to the
-#            shared table and back
-#   stride   the tests again with the stride form forced (an EXPERIMENT,
+#            shared table and back, and one with batches dropped by a
+#            rollback, a failed commit and a refused write, and steps of
+#            the segment work failed and answered (ZFUZZ_ROLLBACK), in the
+#            clear and under a cipher, failing a range that dropped none
+#            out of a table or failed no step of a kind (the cipher's range
+#            on the build with it, `cipher`), and one with the
+#            `z` store's key sections checked as they are read
+#            (ZFUZZ_KEYCHECK), failing a range whose reopens left no
+#            segment on its checks or returned none to the plain mapping
+#   stride   on the library built with its cipher (`cipher`), where with
+#            onefile the tests of a store under a cipher run, each group
+#            held to having run three of tests/cipher.rs's by name: the
+#            tests again with the stride form forced (an EXPERIMENT,
 #            `Options::zpages_stride`): every test that forces the compact
 #            form or names no form, under SUPDB_TEST_STRIDE (tests/common),
 #            and bounded seed ranges of the differential fuzz and of its
@@ -48,7 +61,8 @@
 #            between two hand runs: the adaptations it made of other tests,
 #            and the stride form under threads and under a checkpoint, ran
 #            in no gate
-#   onefile  the tests again with their stores kept in one file (an
+#   onefile  on the library built with its cipher, as stride is: the
+#            tests again with their stores kept in one file (an
 #            EXPERIMENT, `Options::one_file`): every test that takes its
 #            options from tests/common, under SUPDB_TEST_ONEFILE, so that
 #            its seals, merges, form builds and opens go through the
@@ -56,33 +70,72 @@
 #            which say so (`common::files`); and bounded seed ranges of
 #            the differential fuzz and of its readers on threads with the
 #            `z` store in one file beside `r` in files (ZFUZZ_ONEFILE),
-#            in the clear, with the block cache's paths, and with the
-#            compact form forced, each failing a range in which no store
-#            kept a file in its data file. The test group's binaries. Its
+#            in the clear, with the block cache's paths, with the compact
+#            form forced, and with the key sections checked as they are
+#            read (ZFUZZ_KEYCHECK), each failing a range in which no store
+#            kept a file in its data file, the last also one that left no
+#            segment on its checks. The test group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
-#   lint     clippy at -D warnings, for this host and for the macOS target
-#            (the library alone from a host that is not a Mac), the format
+#   lint     clippy at -D warnings, for this host and for the macOS target,
+#            each with the cipher and without, and for the library as it
+#            ships, without the tests' seams and reading no environment
+#            (scripts/shipped/clippy.toml), with its cipher and without;
+#            rustdoc both ways; the format
 #            gate, on Linux the door (scripts/door: the
 #            library's file, mapping and advice calls by symbol) with its
 #            red input, and the seal's red input (scripts/seal-red.sh: the
 #            whole borrows of the read path refused by the compiler outside
 #            their readers)
 #   wasm     the browser reader and its floor, built for wasm32-unknown-unknown
-#            by web/build.sh, and the browser's decrypter held under Node to
-#            the envelope the Rust tests hold the writer to
+#            by web/build.sh, the browser's decrypter held under Node to
+#            the envelope the Rust tests hold the writer to, and the browser
+#            reader held to the segments of tests/data/v4
+#   ships    what ships is tested: ships/, a crate of its own that links the
+#            library as a dependant does -- its default features, none of
+#            the tests' seams, which the engine's own targets all link
+#            through its self dev-dependency -- held to that by the feature
+#            graph (`cargo tree`, red on the graph with `testing` asked
+#            for), and a workload through the public API alone, batches
+#            committed and rolled back, read through the writer, a handle
+#            and a snapshot, flushed, checkpointed, closed and opened,
+#            against a model, over a fixed range of seeds, failing a range
+#            that never partitioned or left a piece at level 0; on Linux
+#            again with the library's cipher, the store under a cipher of
+#            the workload's own. Its red input first: a model that loses an
+#            append in fifty fails the run
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
-#   quick    one quick-scale measurement of every arm, the gate against
-#            bench/runs/, and the figures. Not in the default set: it is a
-#            timing run and needs the machine to itself
+#   quick    the suite at HEAD against the suite at the base scripts/base.sh
+#            decides, QUICK_BASE the explicit override: every arm of the
+#            quick row, a row of one rep from each build a round, alternated
+#            a process at a time in two sittings with the order flipped, the
+#            row split into slices that CI runs on runners of their own and
+#            reads as one family (bench/scripts/quick-gate.sh); then the
+#            head's rounds as one row against bench/runs/, a report of
+#            drift, and the figures from it. Not in the default set: it is
+#            a timing run and needs the machine to itself
 #   lists    the lists that only go down (tests/data's, registered in
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
 #            scratch repositories), then scripts/ratchet.sh, which fails a
-#            list grown past what scripts/raises.txt declares. Needs the
-#            history back to the base (no shallow clone) and python3
+#            list grown past what scripts/raises.txt declares; then
+#            scripts/signed.sh, its red input first (every commit after the
+#            base carries a signature), and the red input of scripts/prune.sh,
+#            which the prune workflow runs by hand: on a remote made for it,
+#            a branch for each of its rules and refusals, and exactly the
+#            branches its rules name deleted; every note cited under
+#            release/findings/ or scratch/ in the tree of the commit it is
+#            cited at (scripts/cited.py); every link in the tracked Markdown
+#            resolving to a file of the tree, and to a heading where it
+#            names one (scripts/links.py); and the glossary's and the
+#            design's names held to the source (scripts/named.py); and the
+#            stores of tests/data/v4 read by a second reader written from
+#            docs/layout.md alone (scripts/layout.py). Needs the
+#            history back to the base (no shallow clone), the pull
+#            requests' refs (git fetch origin
+#            '+refs/pull/*/head:refs/remotes/pull/*') and python3
 #   cost     what a store in the clear pays an operation, by function:
 #            scripts/cost-red.sh (the count shown red on a known-red input,
 #            green on the tree against itself and on a probe-only change),
@@ -100,6 +153,21 @@
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
 #            them under callgrind, most of an hour, and needs valgrind
+#   pair     the suite at HEAD against the suite at the base scripts/base.sh
+#            decides, PAIR_BASE the explicit override: two builds of the
+#            bench alternated a process at a time, two sittings with the
+#            order flipped, PAIR_ROUNDS rounds a sitting read once, the
+#            engine arms' cells one family (bench/scripts/pair-gate.sh,
+#            bench/scripts/alternate.py): exit 1 for a cell whose interval
+#            lies wholly on the worse side, every cell printed with its
+#            interval, its rounds and its half-width, and 2 for a sitting
+#            that did not run. Its red input first: a build that reports its engine
+#            arms a tenth slower (feature `liar`) fails, and the head
+#            against itself passes. What it pairs is PAIR_AB (`bench ab`'s
+#            options: arms, passes, --bound), PAIR_SIZES and PAIR_SETS
+#            (variables given to both builds). Not in the default set: it is
+#            a timing run and needs the machine to itself, and the series'
+#            own gate (`bench gate`) catches drift
 #   fscrypt  a store under a key, on a filesystem that can encrypt: the
 #            ignored half of tests/dirkey.rs, each test named and required
 #            to have run. Not in the default set: it needs that filesystem,
@@ -144,10 +212,70 @@
 #            toolchain with rust-src, where alone the sanitizer is, and
 #            builds the standard library twice over (5 min 38 s from cold
 #            on the four-core host that first ran it)
+#   loom     the lock-free protocols under the model checker
+#            (scripts/loom.sh): the lib built with `--cfg loom`, under which
+#            the atomics of the reader table's pins, the retire lists, the
+#            state pointer's publish and a shared table's stripes are
+#            loom's (src/sync.rs), and the models of src/db/loom_models.rs
+#            -- the pin, the publish, a stripe's hold, the store-buffering
+#            pairs of the quiet thread, the retire lists' sweeps, a close
+#            and the upkeep's look -- and the cache's two pairs of
+#            src/db/pager.rs, each required by name to pass; then each
+#            model's red input, a copy of the tree with the mutant that
+#            breaks what it holds, in which the model has to fail with its
+#            words. Not in the default set: it builds the lib once for the
+#            tree and once for each red input
 #   machine  the suite's machine capture on an Apple Silicon host: `bench
 #            machine` read its line size and read 128. Not in the default
 #            set: it is that host's alone, and refuses any other. `ci`'s
 #            `machine` job runs it on a macOS runner
+#   cipher   every test on the library built with its cipher: the test
+#            group's whole run on the other build, then three of
+#            tests/cipher.rs's asked for by name. Not in the default set:
+#            the default set's stride and onefile groups run on that build
+#            already, and this is the plain run beside them, which CI runs
+#            as a job of its own on each Linux architecture
+#   msrv     the crates built with the oldest toolchain they say they
+#            support, the manifests' `rust-version`: the library with its
+#            binaries, tests and examples, the library for the browser
+#            (wasm32-unknown-unknown), and the suite with its tests and
+#            examples, each from the lock file as it stands (`--locked`).
+#            Clippy holds the code to that floor by the standard library's
+#            own record of what each version has (`incompatible_msrv`),
+#            which is no build: it reads no dependency and no build script.
+#            The group installs the toolchain it builds with, through
+#            scripts/toolchain.sh (`--oldest`), beside the pinned one, and
+#            builds into target directories of its own. Not in the default
+#            set: it is a second toolchain and a second build of the
+#            comparators, ten minutes of C++ the first time
+#   cover    the engine's lines no test reaches (scripts/cover.sh): the test
+#            group's cargo lines, but tests/source.rs, built with rustc's
+#            coverage instrumentation in a target directory of its own, the
+#            counts every process left merged and read against every test
+#            binary, and the lines counted zero written by file and function
+#            to target/cover/unreached.txt and held to
+#            tests/data/unreached.txt: a function with more lines unreached
+#            than its row, or with some and no row, fails. Its verdict tells
+#            a run that did not run (a failed test, a binary cargo did not
+#            start) and counts it could not read (none left, one that does
+#            not merge, a binary's missing, counts of another build) from
+#            lines unreached, and each fails by its own words. Not in the
+#            default set: it is the test group again, built a second time
+#            and run at the instrumentation's price, and needs the
+#            toolchain's llvm-tools (`sh scripts/deps.sh cover`).
+#            .github/workflows/cover.yml runs it by hand, and no change's
+#            job does: its rows of kind `race` are branches only some
+#            schedules reach, and a run that meets a new one is red on a
+#            tree nothing changed (the list's head says what brings it back)
+#   fuzz     the differential fuzz past the gate's seeds (scripts/fuzz.sh):
+#            range after range of one set of the fuzz's switches (FUZZ_SET,
+#            or every set in turn) from the seed FUZZ_FROM names for
+#            FUZZ_MINUTES, each range a process in a TMPDIR of its own under
+#            a timeout, held by the fuzz's own counts that the switch's
+#            mechanism fired; a failing range's seeds, switches, commit, log
+#            and stores are kept under target/fuzz and the group is red. Not
+#            in the default set: it runs for as long as it is given.
+#            .github/workflows/fuzz.yml runs it on a schedule, a job a set
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -159,7 +287,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-ALL="build test stride onefile lint wasm bench lists"
+ALL="build test stride onefile lint wasm ships bench lists"
 # Lowercase because `GROUPS` is a built-in bash variable holding the current
 # user's group ids. Assigning to it does not take, so on any host where
 # /bin/sh is bash -- macOS ships bash 3.2 as /bin/sh -- this loop would have
@@ -168,6 +296,31 @@ ALL="build test stride onefile lint wasm bench lists"
 groups="${*:-$ALL}"
 
 say() { printf '\n=== %s ===\n' "$1"; }
+
+# The count that a group on the library built with its cipher ran the
+# tests of a store under one, under the group's own switches (its second
+# argument, as `env` takes them): three of tests/cipher.rs's, which make a
+# store under a cipher and read it back, each asked for by name, since a
+# test renamed is a test the group stopped running and a run of none is
+# green. Off Linux no store under a cipher is made, and none is asked for.
+CIPHER_NAMED="a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory
+a_store_under_a_cipher_opens_under_no_other
+a_snapshot_under_a_cipher_holds_its_state_and_none_of_the_cache"
+cipher_ran() {
+  [ "$(uname -s)" = Linux ] || return 0
+  # shellcheck disable=SC2086
+  out=$(env $2 cargo test --profile checked --features cipher --test cipher -- --exact \
+    $CIPHER_NAMED 2>&1) || {
+    printf '%s\n' "$out"
+    exit 1
+  }
+  for t in $CIPHER_NAMED; do
+    printf '%s\n' "$out" | grep -q "^test $t \.\.\. ok" || {
+      echo "$1: the cipher's test $t did not run" >&2
+      exit 1
+    }
+  done
+}
 
 for g in $groups; do
   case "$g" in
@@ -188,21 +341,57 @@ for g in $groups; do
       # fails.
       ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --test fuzz fuzz_range -- --exact
+      # The differential fuzz with batches dropped: by a rollback, by a
+      # commit whose log write fails, and by a commit of a batch with a
+      # write refused for its size, under every sync policy, with the
+      # block cache on and the log held in the seeds that hold it; and
+      # with a step of the segment work failed, answered and the stores
+      # reopened. A range that dropped no batch out of a table, never came
+      # one of the three ways, or failed no step of a kind, fails.
+      ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
+      # The same, the store under a cipher: its sealed log and runs fail
+      # and put back as a store in the clear does, each way counted. On
+      # Linux, the one platform a store under a cipher is made on (its
+      # plaintext is in memory files), as the fuzz's own ranges under a
+      # cipher are.
+      # The library built with its cipher (`cipher`), the stride and
+      # onefile groups' build, so that the gate builds the fuzz once more
+      # and no more.
+      if [ "$(uname -s)" = Linux ]; then
+        ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+          ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+          cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+      fi
+      # The differential fuzz with the `z` store's key sections checked as
+      # they are read (`KeyCheck::AtFirstRead`) against `r` checking them
+      # at its open, with the block cache on and the options varied. A
+      # range whose reopens left no segment on its checks, or returned
+      # none to the plain mapping, fails.
+      ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --test fuzz fuzz_range -- --exact
       ;;
     stride)
       say "stride"
-      SUPDB_TEST_STRIDE=1 cargo test --profile checked --no-fail-fast
+      # On the library built with its cipher (`cipher`): the test group runs
+      # every test on the library as it ships, and this group and onefile
+      # are where the tests of a store under a cipher run, each held to
+      # having run (`cipher_ran`).
+      SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
-        cargo test --profile checked --test fuzz concurrent_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
-        cargo test --profile checked --test fuzz concurrent_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
+      cipher_ran stride SUPDB_TEST_STRIDE=1
       ;;
     onefile)
       say "onefile"
+      # On the library built with its cipher, as the stride group is.
       # The group's stores in a temp directory of its own, removed where
       # the group passes. A store in one file reserves its data file's
       # growth from the device, so a test's store of a few hundred
@@ -215,12 +404,12 @@ for g in $groups; do
       one_tmp=$(mktemp -d "${TMPDIR:-/tmp}/supdb-onefile.XXXXXX")
       one_tmp=$(cd "$one_tmp" && pwd -P)
       TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 \
-        cargo test --profile checked --no-fail-fast
+        cargo test --profile checked --features cipher --no-fail-fast
       # The fault binary builds on a helper of its own (tests/durable.rs,
       # `base`), its one link to the switch: its count that a store it
       # builds is in one file, asked for by name, so a helper gone back to
       # the default fails here and not by holding nothing.
-      out=$(TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 cargo test --profile checked \
+      out=$(TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 cargo test --profile checked --features cipher \
         --test durable the_stores_here_are_kept_in_one_file_under_the_switch -- --exact 2>&1) || {
         printf '%s\n' "$out"
         exit 1
@@ -231,19 +420,37 @@ for g in $groups; do
         exit 1
       }
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
-        cargo test --profile checked --test fuzz concurrent_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz concurrent_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_ZPAGES=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+      TMPDIR="$one_tmp" ZFUZZ_ONEFILE=1 ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+      cipher_ran onefile "TMPDIR=$one_tmp SUPDB_TEST_ONEFILE=1"
       rm -rf "$one_tmp"
       ;;
     lint)
       say "lint"
       cargo clippy --release --all-targets -- -D warnings
+      # And built with its cipher (`cipher`), every target: the stand-ins of
+      # the build without it are the other side of every guard.
+      cargo clippy --release --all-targets --features cipher -- -D warnings
+      # The library as it ships: no tests' seams (the `testing` feature,
+      # which every target above turns on through the crate's dev-dependency
+      # on itself), and no read of its environment, by clippy's disallowed
+      # methods under a configuration of its own (scripts/shipped).
+      say "lint: the library as it ships"
+      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib -- -D warnings
+      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib --features cipher -- -D warnings
+      # The workload that links it so (ships/, the ships group), both ways.
+      say "lint: ships/"
+      cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships -- -D warnings
+      cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships-cipher \
+        --features cipher -- -D warnings
       # The macOS side of the tree's cfg guards, type-checked: every target
       # -- the library, its binaries, its unit and integration tests, its
       # examples -- as the macOS leg of CI lints them, which no Linux lint
@@ -270,6 +477,9 @@ for g in $groups; do
         CC_aarch64_apple_darwin="$cc_mac" \
           CFLAGS_aarch64_apple_darwin="-ffreestanding -I$PWD/scripts/macos-headers" \
           cargo clippy --release --all-targets --target "$mac" -- -D warnings
+        CC_aarch64_apple_darwin="$cc_mac" \
+          CFLAGS_aarch64_apple_darwin="-ffreestanding -I$PWD/scripts/macos-headers" \
+          cargo clippy --release --all-targets --features cipher --target "$mac" -- -D warnings
       fi
       sh scripts/fmt.sh --check
       # The crate's docs, built with rustdoc's warnings denied: a link from
@@ -277,6 +487,7 @@ for g in $groups; do
       # is refused here. Clippy and the format read no doc link.
       say "rustdoc"
       RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+      RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features cipher
       # The door, by symbol, and its red input (scripts/door/run.sh).
       say "door"
       sh scripts/door/run.sh || exit 1
@@ -304,6 +515,10 @@ for g in $groups; do
       # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one
       # answer, and this is the half of that the test group does not run.
       node web/crypt.test.mjs
+      # The range cache held to its own contract over an OPFS whose worker
+      # is killed at every storage call: a read answers with the object's
+      # bytes or throws.
+      node web/cache.test.mjs
       # The browser reader held to the hostile-input cases the segment
       # readers are held to (tests/hostile.rs writes them, the module reads
       # them): a trap, a misread or an open of a case every reader refuses
@@ -316,6 +531,59 @@ for g in $groups; do
       }
       node web/hostile.test.mjs web/supdb.wasm "$hd" || exit 1
       rm -rf "$hd"
+      # The browser reader held to the stores of this release's formats
+      # checked in under tests/data/v4: every segment of a store of files
+      # read against the list the engine's reader made of it.
+      node web/fixture.test.mjs web/supdb.wasm || exit 1
+      ;;
+    ships)
+      say "ships"
+      # The library's builds in target directories of their own, one for
+      # each set of its features: the red model's build changes the
+      # workload's crate alone, and shares the plain build's.
+      ships() { # target-dir [cargo option...]
+        d=$1
+        shift
+        cargo build --release --manifest-path ships/Cargo.toml --target-dir "target/$d" "$@" ||
+          exit 1
+      }
+      # The library as ships/ links it has no `testing`: the feature graph,
+      # its red input (the graph with `testing` asked for) first.
+      seams() { # cargo option...: whether the graph turns `testing` on
+        cargo tree --manifest-path ships/Cargo.toml -e features -i supdb "$@" |
+          grep -q 'supdb feature "testing"'
+      }
+      seams --features red-testing || {
+        echo "ships: the feature graph's check did not see \`testing\` asked for" >&2
+        exit 1
+      }
+      for f in "" "--features cipher"; do
+        # shellcheck disable=SC2086
+        if seams $f; then
+          echo "ships: the library ships/ links has its tests' seams ($f)" >&2
+          exit 1
+        fi
+      done
+      st=$(mkdir -p target/ships-tmp && cd target/ships-tmp && pwd -P)
+      # The red input: a model that loses an append in fifty, which the
+      # run answers with the read that disagreed.
+      ships ships --features red-model
+      if TMPDIR=$st target/ships/release/supdb-ships 0 4 600 2>"$st/red.err"; then
+        echo "ships: a model that loses appends was not refused" >&2
+        exit 1
+      fi
+      grep -q '^ships: seed ' "$st/red.err" || {
+        cat "$st/red.err" >&2
+        echo "ships: the red run failed without naming a seed" >&2
+        exit 1
+      }
+      ships ships
+      TMPDIR=$st target/ships/release/supdb-ships 0 16 600 || exit 1
+      if [ "$(uname -s)" = Linux ]; then
+        ships ships-cipher --features cipher
+        TMPDIR=$st target/ships-cipher/release/supdb-ships 0 16 600 || exit 1
+      fi
+      rm -rf "$st"
       ;;
     bench)
       say "bench"
@@ -323,7 +591,16 @@ for g in $groups; do
       ;;
     quick)
       say "quick"
-      sh bench/scripts/check.sh quick
+      # The base the head is paired against, decided here as the cost and
+      # pair groups' is; only the phases that build need it.
+      case "${QUICK_PHASE:-all}" in
+        all | build)
+          QUICK_BASE=$(SUPDB_BASE="${QUICK_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+          echo "quick: the base is $QUICK_BASE"
+          export QUICK_BASE
+          ;;
+      esac
+      sh bench/scripts/check.sh quick || exit $?
       ;;
     enc)
       say "enc"
@@ -339,6 +616,17 @@ for g in $groups; do
       # shellcheck disable=SC2086
       sh scripts/cost.sh "$base" ${COST_PROBES:-} || exit 1
       ;;
+    pair)
+      say "pair"
+      # The red input first, as the cost group's: a gate that has not
+      # failed a tenth made by hand has earned no verdict on the head.
+      # Worse (1) and did-not-run (2) are told apart here too.
+      sh bench/scripts/pair-gate.sh --red || exit $?
+      base=$(SUPDB_BASE="${PAIR_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
+      echo "pair: the base is $base"
+      # Worse (1) and did-not-run (2) are told apart.
+      sh bench/scripts/pair-gate.sh "$base" || exit $?
+      ;;
     lists)
       say "lists"
       # The red input first, as the cost group's: a check that has not
@@ -349,10 +637,92 @@ for g in $groups; do
       # (scripts/signed.sh), its red input first.
       sh scripts/signed.sh --red || exit 1
       sh scripts/signed.sh || exit 1
+      # Every note cited under release/findings/ or scratch/ is in the
+      # tree of the commit it is cited at (scripts/cited.py), its red
+      # inputs first. Needs the pull requests' refs, and exits 2 without.
+      python3 scripts/cited.py --red || exit $?
+      python3 scripts/cited.py || exit $?
+      # Every link in the tracked Markdown names a file of the tree, and
+      # a heading of it where it names one (scripts/links.py).
+      python3 scripts/links.py --red || exit 1
+      python3 scripts/links.py || exit 1
+      # The glossary and the design name what the source holds, by path
+      # and by item, and the design keeps its length and its table of the
+      # source (scripts/named.py).
+      python3 scripts/named.py --red || exit 1
+      python3 scripts/named.py || exit 1
+      # The second reader, written from docs/layout.md alone, reads every
+      # store of tests/data/v4 to what its expected.txt says, its red input
+      # (a byte of a key section flipped) first (scripts/layout.py).
+      for f in files-clean files-crashed onefile-clean onefile-crashed; do
+        python3 scripts/layout.py --red "tests/data/v4/$f" || exit 1
+        python3 scripts/layout.py "tests/data/v4/$f" || exit 1
+      done
+      # The script the prune workflow runs (.github/workflows/prune.yml)
+      # deletes branches, and no change's check runs it: its red input, a
+      # remote with a branch for each rule and each refusal, is its only
+      # run before a person's.
+      sh scripts/prune.sh --red || exit 1
+      ;;
+    cover)
+      say "cover"
+      sh scripts/cover.sh || exit 1
+      ;;
+    fuzz)
+      say "fuzz"
+      sh scripts/fuzz.sh || exit 1
+      ;;
+    cipher)
+      say "cipher"
+      # Every test on the library built with its cipher (`cipher`): the
+      # test group's whole run on the other build, so that a test the
+      # feature reaches into, a store in the clear's among them, is run on
+      # both. Then the count that the build's own tests ran.
+      cargo test --profile checked --features cipher --no-fail-fast
+      cipher_ran cipher ""
+      ;;
+    msrv)
+      say "msrv"
+      # The manifests' `rust-version`, installed beside the pinned toolchain
+      # by `sh scripts/deps.sh oldest` and never here, as the tsan group's
+      # nightly is by its own install: a group that installs what it checks
+      # with has checked the install. Where it is missing, the group did not
+      # run (exit 2), which is no pass. The script refuses manifests that
+      # name two versions or none.
+      old=$(sh scripts/toolchain.sh --oldest-name) || exit 1
+      RUSTUP_AUTO_INSTALL=0 rustc +"$old" --version >/dev/null 2>&1 || {
+        echo "msrv: no toolchain $old, the manifests' rust-version: sh scripts/deps.sh oldest" >&2
+        exit 2
+      }
+      # `cargo +NAME` and not the environment: a `+` rustup has no
+      # toolchain for installs one unasked, so the builds below would be
+      # of whatever that fetched, and this is the one the script held to
+      # its version.
+      have=$(RUSTUP_AUTO_INSTALL=0 cargo +"$old" --version) || exit 1
+      case "$have" in
+        "cargo $old."* | "cargo $old "*) ;;
+        *)
+          echo "msrv: the manifests name $old and cargo +$old is: $have" >&2
+          exit 1
+          ;;
+      esac
+      echo "msrv: building with $have"
+      RUSTUP_AUTO_INSTALL=0 cargo +"$old" build --locked --all-targets \
+        --target-dir target/msrv
+      RUSTUP_AUTO_INSTALL=0 cargo +"$old" build --locked --lib \
+        --target wasm32-unknown-unknown --target-dir target/msrv
+      # The suite's tests need the engine's seams (`testing`), as its own
+      # check builds them.
+      (cd bench && RUSTUP_AUTO_INSTALL=0 cargo +"$old" build --locked \
+        --features testing --all-targets --target-dir target/msrv)
       ;;
     tsan)
       say "tsan"
       sh scripts/tsan.sh || exit 1
+      ;;
+    loom)
+      say "loom"
+      sh scripts/loom.sh || exit 1
       ;;
     cross-arm)
       say "cross-arm"
@@ -391,7 +761,8 @@ for g in $groups; do
         exit 2
       }
       (cd bench && cargo build --release --bin bench) || exit 1
-      m=$(./bench/target/release/bench machine) || {
+      t=$(sh bench/scripts/target.sh bench) || exit 2
+      m=$("$t/release/bench" machine) || {
         printf '%s\n' "$m"
         exit 1
       }
@@ -411,7 +782,8 @@ for g in $groups; do
         echo "and export the two lines it prints." >&2
         exit 2
       fi
-      out=$(cargo test --profile checked --test dirkey -- --ignored 2>&1) || {
+      # The build with the cipher: one of the tests is of a store under it.
+      out=$(cargo test --profile checked --features cipher --test dirkey -- --ignored 2>&1) || {
         printf '%s\n' "$out"
         exit 1
       }
@@ -423,7 +795,8 @@ for g in $groups; do
         a_locked_store_is_refused_by_name_and_opens_under_its_key \
         a_directory_under_one_key_refuses_a_store_under_another \
         a_store_kept_one_way_is_refused_the_other \
-        a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit; do
+        a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit \
+        a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing; do
         printf '%s\n' "$out" | grep -q "^test $t \.\.\. ok" || {
           echo "fscrypt: $t did not run" >&2
           exit 1
@@ -432,7 +805,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan machine enc" >&2
+      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

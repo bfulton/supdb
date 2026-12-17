@@ -106,6 +106,9 @@ place() {
 }
 
 cp "$root/Cargo.toml" "$root/Cargo.lock" "$copy/" || fail "copy"
+# The manifest names its examples (`cipher_store`), which cargo reads
+# whatever it builds.
+cp -R "$root/examples" "$copy/examples" || fail "copy"
 
 # 1. At home: every line compiles.
 place 1

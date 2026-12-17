@@ -253,7 +253,7 @@ fn main() {
         println!("cipher: AES-256-GCM in {n}-byte pieces, {mb_s:.0} MB/s");
     }
     for &shift in &shifts {
-        let src = MmapBytes::open(&plain).unwrap();
+        let src = unsafe { MmapBytes::open(&plain) }.unwrap();
         let mut out = std::fs::File::create(enc(shift)).unwrap();
         let opts = EncryptOptions {
             chunk_shift: shift,
@@ -284,20 +284,20 @@ fn main() {
     for _ in 0..reps {
         let mut results = vec![
             arm(
-                &|| Blob::open(MmapBytes::open(&plain).unwrap()).unwrap(),
+                &|| Blob::open(unsafe { MmapBytes::open(&plain) }.unwrap()).unwrap(),
                 &sets,
                 keys,
                 passes,
             ),
             arm(
-                &|| Blob::open(Copying(MmapBytes::open(&plain).unwrap())).unwrap(),
+                &|| Blob::open(Copying(unsafe { MmapBytes::open(&plain) }.unwrap())).unwrap(),
                 &sets,
                 keys,
                 passes,
             ),
         ];
         for s in shifts {
-            let stored = || MmapBytes::open(&enc(s)).unwrap();
+            let stored = || unsafe { MmapBytes::open(&enc(s)) }.unwrap();
             let nothing = ReadOptions { keep_bytes: 0 };
             results.push(arm(
                 &|| Blob::open(Encrypted::open_with(stored(), gcm(), &nothing).unwrap()).unwrap(),
@@ -362,12 +362,12 @@ fn main() {
             "plain-mmap",
             cold(
                 &plain,
-                &|| Blob::open(MmapBytes::open(&plain).unwrap()).unwrap(),
+                &|| Blob::open(unsafe { MmapBytes::open(&plain) }.unwrap()).unwrap(),
                 &once,
             ),
         );
         for s in shifts {
-            let (path, stored) = (enc(s), || MmapBytes::open(&enc(s)).unwrap());
+            let (path, stored) = (enc(s), || unsafe { MmapBytes::open(&enc(s)) }.unwrap());
             row(
                 &format!("enc-copy@{s}"),
                 cold(

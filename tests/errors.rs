@@ -1,0 +1,322 @@
+//! The kinds a caller is answered with where a step of the store fails:
+//! each way the library words an error from a caught one keeps the caught
+//! one's kind and carries it as the source, and only bytes the store
+//! refuses read as `InvalidData`. One test a class of the sites that word
+//! an error (`vault::context`, `vault::damaged`, `vault::reworded`,
+//! `vault::copied`), each with the failure made; the class whose failure
+//! is the system's own, a step that cannot open a file, has a binary of
+//! its own (`tests/nofile.rs`), since what it changes is the process's.
+
+use std::error::Error as _;
+use std::path::PathBuf;
+use supdb::{Db, ErrorKind, Options};
+
+mod common;
+use common::{kv, scratch, vf};
+
+fn k(i: u32) -> Vec<u8> {
+    format!("key {i:08}").into_bytes()
+}
+
+/// The errors under `e`, by `source()`, outermost first.
+fn chain(e: &supdb::Error) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut at = e.source();
+    while let Some(s) = at {
+        out.push(s.to_string());
+        at = s.source();
+    }
+    out
+}
+
+/// The store's segment files in `dir`, largest first.
+fn segments(dir: &std::path::Path) -> Vec<(u64, String)> {
+    let mut v: Vec<(u64, String)> = common::store_names(dir)
+        .into_iter()
+        .filter(|n| n.ends_with(".sup"))
+        .map(|n| (common::store_len(dir.join(&n)), n))
+        .collect();
+    v.sort();
+    v.reverse();
+    v
+}
+
+/// A read of a segment whose bytes the reader refuses: the answer is the
+/// refusal's kind, `InvalidData`, in the step's words, with the segment's
+/// own refusal as its source. Made by a changed byte in a segment's value
+/// blocks, values long enough to lie outside the key section the open
+/// checks, so that the read that reaches the block refuses it.
+#[test]
+fn a_read_of_a_changed_byte_is_damage_with_the_refusal_under_it() {
+    let dir = scratch("read");
+    let opts = || Options {
+        one_file: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for i in 0..2_000u32 {
+        db.append(&k(i), &vec![(i % 251) as u8; 5_000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let (len, name) = segments(&dir).into_iter().next().expect("a segment");
+    let path = dir.join(&name);
+    let pristine = std::fs::read(&path).unwrap();
+    // A byte the open does not check and a read does: the first, of a
+    // walk through the file, whose store opens and refuses a read.
+    let mut found = None;
+    for at in (64..len as usize).step_by(len as usize / 64) {
+        let mut bytes = pristine.clone();
+        bytes[at] ^= 0x5a;
+        std::fs::write(&path, &bytes).unwrap();
+        let Ok(db) = Db::open(&dir, opts()) else {
+            continue;
+        };
+        let mut failed = None;
+        for i in 0..2_000u32 {
+            if let Err(e) = db.read_all(&k(i), vf(&mut |_| {})) {
+                failed = Some(e);
+                break;
+            }
+        }
+        if failed.is_none() {
+            failed = db.scan(b"", usize::MAX, kv(&mut |_, _| {})).err();
+        }
+        drop(db);
+        if let Some(e) = failed {
+            found = Some(e);
+            break;
+        }
+    }
+    let e = found.expect("the premise: a changed byte a read refuses and the open does not");
+    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
+    let words = e.to_string();
+    assert!(
+        words.starts_with("segment ") || words.starts_with("block cache read"),
+        "the step's words: {words}"
+    );
+    let under = chain(&e);
+    assert!(
+        under.first().is_some_and(|s| words.ends_with(s.as_str())),
+        "the segment's refusal is the source, as the words show it: {words} / {under:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A settled store of one partition, closed: its directory and the
+/// partition's file name.
+fn settled(name: &str) -> (PathBuf, String) {
+    let dir = scratch(name);
+    let mut db = Db::create(&dir, plain()).unwrap();
+    for i in 0..2_000u32 {
+        db.append(&k(i), &[(i % 251) as u8; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let (_, seg) = segments(&dir).into_iter().next().expect("a segment");
+    (dir, seg)
+}
+
+/// A store of files, whatever the tests' switch, since these tests change
+/// a file of the directory by its name.
+fn plain() -> Options {
+    Options {
+        one_file: false,
+        ..common::options()
+    }
+}
+
+/// A segment the open cannot map for any reason but its absence -- a
+/// directory where the file was, which the system refuses to map -- is
+/// that failure, of its own kind and with the system's code under it, in
+/// the segment's words, and is not called missing from the store. (A
+/// segment the directory does not hold is refused by the open's look at
+/// its manifest slot before any segment is mapped.)
+#[test]
+fn a_segment_the_open_cannot_map_is_that_failure_and_not_a_missing_one() {
+    let (dir, seg) = settled("notafile");
+    std::fs::remove_file(dir.join(&seg)).unwrap();
+    std::fs::create_dir(dir.join(&seg)).unwrap();
+    let e = Db::open(&dir, plain())
+        .err()
+        .expect("an open of a directory for a segment");
+    assert_eq!(
+        e.kind(),
+        supdb::ErrorKind::Io,
+        "the system's refusal to map: {e}"
+    );
+    assert!(!e.to_string().contains("not in the store"), "{e}");
+    assert!(e.to_string().contains(&seg), "the segment named: {e}");
+    let under = e.source().and_then(|s| s.downcast_ref::<std::io::Error>());
+    assert_eq!(
+        under.map(std::io::Error::kind),
+        Some(e.as_io().kind()),
+        "{e}"
+    );
+    // The system's own code for a mapping of a directory: Linux answers
+    // no such device, macOS an invalid argument.
+    let refused = if cfg!(target_os = "macos") {
+        libc::EINVAL
+    } else {
+        libc::ENODEV
+    };
+    assert_eq!(
+        under.and_then(std::io::Error::raw_os_error),
+        Some(refused),
+        "{e}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open that refuses a segment's bytes answers the refusal's kind in
+/// the segment's words, with the refusal under them.
+#[test]
+fn an_open_refusing_a_segment_carries_the_refusal() {
+    let (dir, seg) = settled("refused");
+    let path = dir.join(&seg);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes.len() / 2;
+    bytes[at] ^= 0x5a;
+    std::fs::write(&path, &bytes).unwrap();
+    let e = Db::open(&dir, plain())
+        .err()
+        .expect("the premise: the open refuses the byte");
+    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
+    let words = e.to_string();
+    assert!(words.starts_with(&format!("segment {seg}: ")), "{words}");
+    let under = chain(&e);
+    assert!(
+        under.first().is_some_and(|s| words.ends_with(s.as_str())),
+        "the refusal under the words: {words} / {under:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each kind a caller matches on, answered where its failure is made: an
+/// open where there is no store, a creation over one, a second open of
+/// one, a write the store cannot hold. (`Damaged`, `Io` and `Kept` are the
+/// tests above and `tests/nofile.rs`; the cipher's kinds the test below.)
+#[test]
+fn each_kind_is_answered_where_its_failure_is_made() {
+    let dir = scratch("kinds");
+    let _ = std::fs::remove_dir_all(&dir);
+    let e = Db::open(&dir, plain()).err().expect("no directory");
+    assert_eq!(e.kind(), ErrorKind::NoStore, "{e}");
+    assert!(
+        e.to_string()
+            .starts_with(&format!("no store at {}", dir.display())),
+        "{e}"
+    );
+    assert_eq!(
+        e.raw_os_error(),
+        Some(libc::ENOENT),
+        "the missing directory under it: {e}"
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = Db::open(&dir, plain()).err().expect("an empty directory");
+    assert_eq!(e.kind(), ErrorKind::NoStore, "{e}");
+    assert!(
+        e.to_string()
+            .starts_with(&format!("no store at {}", dir.display())),
+        "{e}"
+    );
+    assert!(dir_is_empty(&dir), "nothing made");
+
+    let mut db = Db::create(&dir, plain()).unwrap();
+    let e = Db::open(&dir, plain()).err().expect("a second open");
+    assert_eq!(
+        e.kind(),
+        ErrorKind::Locked,
+        "the LOCK held under flock: {e}"
+    );
+    assert!(e.to_string().contains("LOCK"), "{e}");
+    let mut tx = db.begin();
+    tx.append(&vec![7u8; supdb::MAX_KEY_LEN + 1], b"v");
+    let e = tx.commit().expect_err("a key past the longest");
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    drop(db);
+    let e = Db::create(&dir, plain())
+        .err()
+        .expect("a creation over a store");
+    assert_eq!(e.kind(), ErrorKind::Exists, "{e}");
+    assert!(e.to_string().contains("holds a store"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn dir_is_empty(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).unwrap().next().is_none()
+}
+
+/// A store under a cipher opened with another answers `WrongKey`, a
+/// checkpoint of it, which would write it out in the clear, `Unsupported`,
+/// and a second open of it in this process `Locked`.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg(feature = "cipher")]
+fn the_ciphers_kinds_are_answered_where_their_failures_are_made() {
+    use supdb::{Encryption, StoreCipher};
+    let under = |n: u8| Options {
+        encryption: Encryption::Cipher(
+            StoreCipher::new(common::Gcm::new(&[n; 32]), common::Gcm::new).key_id(u64::from(n)),
+        ),
+        ..plain()
+    };
+    let dir = scratch("cipherkinds");
+    let mut db = Db::create(&dir, under(1)).unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    let dest = scratch("cipherkinds-dest");
+    let _ = std::fs::remove_dir_all(&dest);
+    let e = db
+        .checkpoint(&dest)
+        .expect_err("a checkpoint under a cipher");
+    assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
+    // Open in this process already: told by the process's own registry,
+    // before the open reaches the lock that a store in the clear is told by
+    // (`each_kind_is_answered_where_its_failure_is_made`).
+    let e = Db::open(&dir, under(1))
+        .err()
+        .expect("a second open in this process");
+    assert_eq!(e.kind(), ErrorKind::Locked, "{e}");
+    assert!(
+        e.to_string().contains("open in this process already"),
+        "{e}"
+    );
+    drop(db);
+    let e = Db::open(&dir, under(2)).err().expect("another cipher");
+    assert_eq!(e.kind(), ErrorKind::WrongKey, "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The error is `io::Error`'s size and converts to it and back by a move:
+/// a caller on `io::Result` takes it with `?` and keeps its words, its
+/// source and, converted back, its kind.
+#[test]
+fn the_error_is_an_io_error_both_ways() {
+    assert_eq!(
+        std::mem::size_of::<supdb::Error>(),
+        std::mem::size_of::<std::io::Error>()
+    );
+    let dir = scratch("convert");
+    let _ = std::fs::remove_dir_all(&dir);
+    fn on_io(dir: &std::path::Path) -> std::io::Result<Db> {
+        Ok(Db::open(dir, plain())?)
+    }
+    let io = on_io(&dir).err().expect("no directory");
+    let words = io.to_string();
+    assert!(words.starts_with("no store at "), "{words}");
+    assert!(
+        std::error::Error::source(&io).is_some(),
+        "the source kept: {words}"
+    );
+    let back = supdb::Error::from(io);
+    assert_eq!(back.kind(), ErrorKind::NoStore, "the kind kept: {back}");
+    assert_eq!(back.to_string(), words);
+    assert_eq!(back.raw_os_error(), Some(libc::ENOENT));
+}

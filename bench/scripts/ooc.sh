@@ -39,7 +39,8 @@
 # a gate is trusted only once it has fired on an input known to be red.
 cd "$(dirname "$0")/.." || exit 2
 
-bin=./target/release/bench
+t=$(sh scripts/target.sh) || exit 2
+bin=$t/release/bench
 if [ ! -x "$bin" ]; then
   echo "ooc.sh: $bin is not built; cargo build --release --bin bench first" >&2
   exit 2

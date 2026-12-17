@@ -18,8 +18,7 @@
 //!
 //!     land_probe [KEYS] [ROUNDS] [PIECES]
 use std::path::PathBuf;
-use std::sync::Arc;
-use supdb::{Db, Options, Upkeep, ZInject, ZPages};
+use supdb::{Db, Options, Upkeep, ZPages};
 
 fn key(i: u64) -> [u8; 16] {
     let mut k = [0u8; 16];
@@ -28,12 +27,6 @@ fn key(i: u64) -> [u8; 16] {
 }
 
 fn opts(pieces: usize) -> Options {
-    // The platform's readings through the store's seam, the budget and
-    // the group's refaults: read from the cgroup's files on a period,
-    // they are counted by where the period falls.
-    let inject = Arc::new(ZInject::new());
-    inject.set_budget(1 << 40);
-    inject.set_refault_rate(0.0);
     Options {
         // One partition of the whole store, and seals only where a round
         // asks for one.
@@ -44,8 +37,7 @@ fn opts(pieces: usize) -> Options {
         upkeep: Upkeep::Inline,
         // In core: no form file and no controller on a clock.
         zpages: ZPages::Off,
-        zpages_inject: Some(inject),
-        ..Options::default()
+        ..budget_stated()
     }
 }
 
@@ -78,6 +70,66 @@ fn rounds(db: &mut Db, order: &[u64], per: usize, val: &[u8]) -> u64 {
     db.settle().expect("the store settles");
     std::hint::black_box(seen);
     n
+}
+
+/// The engine's defaults with the count's pins (scripts/cost.sh) where the
+/// engine takes them as options (`cfg(supdb_testing)`): every seed the
+/// store draws (`SUPDB_HASH_SEED`) and its threads kept from sleeping
+/// (`SUPDB_IDLE_SLEEP=off`), read by the suite. A tree before it reads
+/// both from the environment in the library.
+#[cfg(supdb_testing)]
+fn pinned() -> Options {
+    Options {
+        hash_seed: supdb_bench::engines::hash_seed_env(),
+        idle_sleep: supdb_bench::engines::idle_sleep_env(),
+        ..Options::default()
+    }
+}
+#[cfg(not(supdb_testing))]
+fn pinned() -> Options {
+    Options::default()
+}
+
+/// The process's sleeps said at its end, where the engine takes the count's
+/// pins as options (`cfg(supdb_testing)`, which scripts/cost.sh sets on a
+/// tree whose library has the `testing` feature): its stores' threads kept
+/// from sleeping by the suite (`engines::idle_sleep_env`), and the count
+/// held to none. A tree before it reads the switch in the library, which
+/// says so at each close.
+#[cfg(supdb_testing)]
+fn idle_said() {
+    if !supdb_bench::engines::idle_sleep_env() {
+        eprintln!(
+            "supdb-idle off=1 sleeps={}",
+            supdb::db::idle_process_sleeps()
+        );
+    }
+}
+#[cfg(not(supdb_testing))]
+fn idle_said() {}
+
+/// The platform's memory stated rather than read (`Options::memory_budget`):
+/// read from the cgroup's files on a period, the budget and the group's
+/// refaults are counted by where the period falls. Sixteen gibibytes, about
+/// the memory of the hosts the count runs on, since what the store sizes by
+/// the memory is sized by this. A tree before the option states the budget
+/// through its tests' seam, with no refaults.
+#[cfg(supdb_testing)]
+fn budget_stated() -> Options {
+    Options {
+        memory_budget: Some(16 << 30),
+        ..pinned()
+    }
+}
+#[cfg(not(supdb_testing))]
+fn budget_stated() -> Options {
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_budget(1 << 40);
+    inject.set_refault_rate(0.0);
+    Options {
+        zpages_inject: Some(inject),
+        ..pinned()
+    }
 }
 
 fn main() {
@@ -116,4 +168,5 @@ fn main() {
     println!("rounds {rounds_n} keys {n} levels {:?}", db.levels());
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+    idle_said();
 }

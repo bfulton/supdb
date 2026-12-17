@@ -11,14 +11,7 @@ use std::sync::{Arc, Mutex};
 use supdb::{Db, Options, SyncPolicy, Upkeep};
 
 mod common;
-use common::{kv, vf, Watchdog};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-shared-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
+use common::{kv, scratch, vf, wait_for, Watchdog};
 
 /// A store whose live table every handle writes, with a table small enough
 /// that a test's writes fill it many times over.
@@ -64,6 +57,16 @@ impl<F: FnMut()> Drop for OnDrop<F> {
 }
 
 /// Every value of `k`, oldest first, through the handle `r`.
+/// Until `count` is past nothing, a minute at most: a state a test waits
+/// for by the count it leaves.
+fn wait_for_count(count: &std::sync::atomic::AtomicU64, what: &str) {
+    let t = std::time::Instant::now();
+    while count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        assert!(t.elapsed() < std::time::Duration::from_secs(60), "{what}");
+        std::thread::yield_now();
+    }
+}
+
 fn handle_values(r: &supdb::Reader, k: &[u8]) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
     r.read_all(k, vf(&mut |v| got.push(v.to_vec())))
@@ -86,7 +89,7 @@ fn own_want(t: usize, i: usize) -> Vec<Vec<u8>> {
 
 /// A handle's write made, the table frozen by the writer's commit and the
 /// write made again wherever a full table refused it.
-fn write(db: &Mutex<Db>, mut once: impl FnMut() -> std::io::Result<bool>) {
+fn write(db: &Mutex<Db>, mut once: impl FnMut() -> supdb::Result<bool>) {
     loop {
         if once().unwrap() {
             return;
@@ -681,12 +684,12 @@ fn a_handles_lean_path_answers_as_the_store_was_written() {
     db.seal().unwrap();
     assert_eq!(db.frozen_tables(), 1, "the frozen table");
     let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
-    let ops0 = r.shared_lean_ops();
+    let ops0 = r.stats().shared_lean_ops;
     let probes0 = r.placed_live_probes();
     got.push(handle_values(&r, b"frozen"));
     got.push(handle_values(&r, b"part"));
     assert_eq!(
-        r.shared_lean_ops(),
+        r.stats().shared_lean_ops,
         ops0,
         "reads the live table does not end"
     );
@@ -717,7 +720,7 @@ fn a_handles_lean_path_answers_as_the_store_was_written() {
     got.push(handle_values(&r, b"base"));
     // The reads of `k` and of `part` after its put, the put of `k`'s
     // length and its read-modify-write.
-    assert_eq!(r.shared_lean_ops() - ops0, 7, "the lean operations");
+    assert_eq!(r.stats().shared_lean_ops - ops0, 7, "the lean operations");
     got.push(vec![r.rewrites_made().to_be_bytes().to_vec()]);
     drop(r);
     db.hold_seal_landing(false);
@@ -829,10 +832,10 @@ fn a_key_the_live_table_lacks_is_read_from_its_partition_alone() {
     }
     // A key the table holds, and then a store with a frozen table.
     assert!(r.put(&keys[5], b"live").unwrap());
-    let ops0 = r.shared_lean_ops();
+    let ops0 = r.stats().shared_lean_ops;
     got.push(handle_values(&r, &keys[5]));
     assert_eq!(
-        r.shared_lean_ops() - ops0,
+        r.stats().shared_lean_ops - ops0,
         1,
         "the table's key is the lean probe's"
     );
@@ -892,7 +895,7 @@ fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() 
             // whose slots the read does not ask for
             // (`common::stride_switch`).
             if !common::stride_switch() {
-                assert_eq!(r.shared_fall_asks(), want, "always {always}: {what}");
+                assert_eq!(r.stats().shared_fall_asks, want, "always {always}: {what}");
             }
         };
         got.push(handle_values(&r, b"hot"));
@@ -956,7 +959,7 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
     // slots the read does not ask for (`common::stride_switch`).
     let asks = |want: u64, what: &str| {
         if !common::stride_switch() {
-            assert_eq!(r.shared_fall_asks(), want, "{what}");
+            assert_eq!(r.stats().shared_fall_asks, want, "{what}");
         }
     };
     let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
@@ -971,7 +974,7 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
         assert_eq!(r.point_lean_reads().0 - lone0, n, "the reads below");
     }
     assert_eq!(
-        r.shared_rmw_below(),
+        r.stats().shared_rmw_below,
         n,
         "the first touches read below in their pin"
     );
@@ -982,7 +985,7 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
     // ahead itself, so the first second touch after a first touch asks,
     // and its overwrite ends the run of reads below: the get after it asks
     // nothing.
-    let ops0 = r.shared_lean_ops();
+    let ops0 = r.stats().shared_lean_ops;
     got.push(rmw(&keys[0], &[8u8; 16]));
     asks(n, "a second touch after a first");
     let mut fresh = b"pk-0000".to_vec();
@@ -993,7 +996,7 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
         got.push(rmw(k, &[8u8; 16]));
     }
     assert_eq!(
-        r.shared_lean_ops() - ops0,
+        r.stats().shared_lean_ops - ops0,
         20,
         "a second touch is the lean overwrite's"
     );
@@ -1085,6 +1088,94 @@ fn a_handles_rmw_reads_what_the_key_held_and_puts_its_value() {
     db.flush().unwrap();
     assert_eq!(values(&db, b"loaded"), vec![b"two".to_vec()]);
     assert_eq!(values(&db, b"appended"), vec![b"replaced".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A closure that panics inside a read-modify-write leaves its key as it
+/// was and free: the panic passes through `rmw`, nothing is put, and the
+/// next read and the next writes of the key, by this handle and by
+/// another, are made. Both holds a closure runs inside: the lean
+/// overwrite's, which a value of the length the key holds takes, and the
+/// layered path's, which a value of another length takes.
+#[test]
+fn a_closure_that_panics_inside_an_rmw_leaves_its_key_free() {
+    let _w = Watchdog::arm("a key was still held a minute after its rmw's closure panicked");
+    let d = scratch("rmw-panic");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let r = db.reader().unwrap();
+    let other = db.reader().unwrap();
+    for (key, first, second, lean) in [
+        (&b"the same length"[..], &b"aaaa"[..], &b"bbbb"[..], 1),
+        (b"another length", b"aaaa", b"longer", 0),
+    ] {
+        let what = String::from_utf8_lossy(key);
+        assert!(r.put(key, first).unwrap());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.rmw(key, second, |old| {
+                assert_eq!(old, first, "{what}");
+                std::panic::panic_any("the closure's")
+            })
+        }));
+        assert_eq!(
+            caught.unwrap_err().downcast_ref::<&str>().copied(),
+            Some("the closure's"),
+            "{what}: the closure's own panic comes out of the rmw"
+        );
+        assert_eq!(
+            handle_values(&r, key),
+            vec![first.to_vec()],
+            "{what}: nothing was put"
+        );
+        // The premise: the same rmw, with a closure that returns, is made
+        // inside the hold this case is for.
+        let ops0 = r.stats().shared_lean_ops;
+        let mut got = Vec::new();
+        assert!(r.rmw(key, second, |x| got.push(x.to_vec())).unwrap());
+        assert_eq!(
+            r.stats().shared_lean_ops - ops0,
+            lean,
+            "{what}: the lean overwrites"
+        );
+        assert_eq!(got, vec![first.to_vec()], "{what}");
+        assert!(other.put(key, b"last").unwrap(), "{what}");
+        assert_eq!(handle_values(&other, key), vec![b"last".to_vec()], "{what}");
+    }
+    drop((r, other));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A closure that panics in a read-modify-write of a key the table has no
+/// record of, whose read is made below the table and whose put is made
+/// before the closure is given the values: the panic passes through, the
+/// put stands and the key is free.
+#[test]
+fn a_closure_that_panics_past_an_rmws_put_leaves_the_put_and_its_key_free() {
+    let _w = Watchdog::arm("a key was still held a minute after its rmw's closure panicked");
+    let (d, db, keys, _) = partitioned("rmw-panic-below", options(1 << 20));
+    let r = db.reader().unwrap();
+    let other = db.reader().unwrap();
+    let key = &keys[0][..];
+    let below0 = r.stats().shared_rmw_below;
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.rmw(key, b"second", |old| {
+            assert_eq!(old, key);
+            std::panic::panic_any("the closure's")
+        })
+    }));
+    assert_eq!(
+        caught.unwrap_err().downcast_ref::<&str>().copied(),
+        Some("the closure's")
+    );
+    assert_eq!(r.stats().shared_rmw_below - below0, 1, "the read was below");
+    assert_eq!(handle_values(&r, key), vec![b"second".to_vec()]);
+    let mut got = Vec::new();
+    assert!(r.rmw(key, b"third", |x| got.push(x.to_vec())).unwrap());
+    assert_eq!(got, vec![b"second".to_vec()]);
+    assert!(other.put(key, b"last").unwrap());
+    assert_eq!(handle_values(&other, key), vec![b"last".to_vec()]);
+    drop((r, other));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1204,7 +1295,7 @@ fn rmws_on_threads_over_keys_a_fresh_table_lacks_each_replace_the_value_they_rea
                         assert_eq!(read.len(), 1, "one value read: {read:?}");
                         mine.push((k, read.pop().unwrap(), v));
                     }
-                    (mine, (r.shared_rmw_below(), r.cond_again()))
+                    (mine, (r.stats().shared_rmw_below, r.stats().cond_again))
                 })
             })
             .collect();
@@ -1299,9 +1390,7 @@ fn a_handles_rmw_that_another_write_comes_between_reads_again() {
                     .unwrap());
                 (got, a)
             });
-            while !b.cond_insert_held() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            wait_for("the first's insert held", || b.cond_insert_held());
             assert!(b.put(key, b"from b").unwrap(), "{what}: the other's put");
             hold(false);
             h.join().unwrap()
@@ -1312,7 +1401,11 @@ fn a_handles_rmw_that_another_write_comes_between_reads_again() {
             vec![b"from b".to_vec()],
             "{what}: the value the put replaced"
         );
-        assert_eq!(a.cond_again() as usize, n + 1, "{what}: read again once");
+        assert_eq!(
+            a.stats().cond_again as usize,
+            n + 1,
+            "{what}: read again once"
+        );
         assert_eq!(
             handle_values(&a, key),
             vec![b"from a".to_vec()],
@@ -1392,7 +1485,7 @@ fn threads_incrementing_hot_keys_on_condition_lose_no_update() {
                             }
                         }
                     }
-                    (refused, r.cond_again())
+                    (refused, r.stats().cond_again)
                 })
             })
             .collect();
@@ -1771,9 +1864,7 @@ fn a_conditional_insert_that_loses_its_slot_is_checked_again() {
                 };
                 (r, a)
             });
-            while !b.cond_insert_held() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            wait_for("the first's insert held", || b.cond_insert_held());
             assert_eq!(
                 b.put_if(key, expect, b"from b").unwrap(),
                 supdb::CondWrite::Applied,
@@ -1789,7 +1880,7 @@ fn a_conditional_insert_that_loses_its_slot_is_checked_again() {
             "{what}: checked again and refused"
         );
         assert_eq!(
-            a.cond_again(),
+            a.stats().cond_again,
             if delete { 2 } else { 1 },
             "{what}: the insert lost its slot"
         );
@@ -1978,6 +2069,202 @@ fn a_log_written_by_one_writer_replays_into_a_store_opened_shared() {
         vec![b"v8".to_vec()],
         "after a second open"
     );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read-modify-write's closure that reads and writes the store. Inside
+/// the hold the closure runs in, on the lean path (a value of the length
+/// the key holds) and on the layered (another length): a read of the key,
+/// through the handle making the rmw and through another, is served the
+/// values the closure is given; a handle's write of the key is refused
+/// with `Deadlock` and the words a test holds; a write through the handle
+/// making the rmw is refused, whatever its key; a write of another key
+/// through another handle is made; and the writer's own put of the key is
+/// refused and answered by its next commit, the key reading the rmw's
+/// value and nothing of the refused put. With the match taken out of the
+/// odd word's branches, the read and the writes wait for good, and the
+/// watchdog ends the test.
+#[test]
+fn an_rmws_closure_is_served_its_reads_and_refused_its_writes_of_its_key() {
+    let _w = Watchdog::arm("a write or a read inside an rmw's closure waited on its own hold");
+    let d = scratch("rmw-inside");
+    let mut db = Db::create(&d, options(1 << 20)).unwrap();
+    let r = db.reader().unwrap();
+    let other = db.reader().unwrap();
+    for (key, first, second, lean) in [
+        (&b"the same length"[..], &b"aaaa"[..], &b"bbbb"[..], 1),
+        (b"another length", b"aaaa", b"longer", 0),
+    ] {
+        let what = String::from_utf8_lossy(key);
+        assert!(r.put(key, first).unwrap());
+        let ops0 = r.stats().shared_lean_ops;
+        let mut inside = 0;
+        let db_put_key = key.to_vec();
+        let db_ref = &mut db;
+        assert!(r
+            .rmw(key, second, |old| {
+                inside += 1;
+                assert_eq!(old, first, "{what}");
+                assert_eq!(handle_values(&other, key), vec![first.to_vec()], "{what}");
+                assert_eq!(handle_values(&r, key), vec![first.to_vec()], "{what}");
+                let e = other.put(key, b"inside").unwrap_err();
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
+                assert_eq!(
+                    e.to_string(),
+                    "the closure wrote a key whose stripe it holds",
+                    "{what}"
+                );
+                let e = other.put(key, b"another length inside").unwrap_err();
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
+                let e = other.delete(key).unwrap_err();
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
+                let e = other.put_if(key, Some(first), b"cond").unwrap_err();
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
+                let e = other.rmw(key, b"nested", |_| ()).unwrap_err();
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
+                let e = r.put(b"some other key", b"x").unwrap_err();
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
+                assert_eq!(
+                    e.to_string(),
+                    "the closure wrote through the handle whose read-modify-write it runs in",
+                    "{what}"
+                );
+                assert!(other.put(b"some other key", b"y").unwrap(), "{what}");
+                db_ref.put(&db_put_key, b"from the writer");
+            })
+            .unwrap());
+        assert_eq!(inside, 1, "{what}");
+        // The rmw's own, and the read through `r` inside it.
+        assert_eq!(
+            r.stats().shared_lean_ops - ops0,
+            lean + 1,
+            "{what}: premise, the path this case is for"
+        );
+        let e = db.commit().unwrap_err();
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
+        assert_eq!(
+            e.to_string(),
+            "the closure wrote a key whose stripe it holds",
+            "{what}"
+        );
+        assert_eq!(handle_values(&other, key), vec![second.to_vec()], "{what}");
+        assert_eq!(values(&db, key), vec![second.to_vec()], "{what}");
+        assert_eq!(
+            handle_values(&other, b"some other key"),
+            vec![b"y".to_vec()]
+        );
+        // And free once the rmw is through.
+        assert!(other.put(key, b"last").unwrap(), "{what}");
+        assert_eq!(handle_values(&r, key), vec![b"last".to_vec()], "{what}");
+    }
+    drop((r, other));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Another thread's read of the key a read-modify-write's closure is
+/// inside the hold of waits for the hold, and reads the rmw's put: the
+/// served read is the holding thread's alone. The closure is held open
+/// until the other thread has asked, and a while past it; a read that did
+/// not wait would read the value the rmw replaces.
+#[test]
+fn another_threads_read_of_a_held_key_waits_for_the_rmw() {
+    let _w = Watchdog::arm("a read of a key an rmw held waited past the rmw");
+    let d = scratch("rmw-inside-other");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let r = db.reader().unwrap();
+    let key = b"the held key";
+    assert!(r.put(key, b"aaaa").unwrap());
+    for second in [&b"bbbb"[..], b"a longer value"] {
+        let other = db.reader().unwrap();
+        let (go_tx, go) = std::sync::mpsc::channel::<()>();
+        let waits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = waits.clone();
+        let reader = std::thread::spawn(move || {
+            go.recv().unwrap();
+            supdb::db::count_stripe_waits(Some(seen));
+            let got = handle_values(&other, key);
+            supdb::db::count_stripe_waits(None);
+            got
+        });
+        let mut before = Vec::new();
+        assert!(r
+            .rmw(key, second, |old| {
+                before = old.to_vec();
+                go_tx.send(()).unwrap();
+                // Held until the other thread's read waits at the stripe.
+                wait_for_count(&waits, "the other thread's read waiting at the hold");
+            })
+            .unwrap());
+        assert_eq!(reader.join().unwrap(), vec![second.to_vec()]);
+        assert_ne!(before, second, "premise: the rmw changed the value");
+    }
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle past the reader table's first 256 slots writes the shared
+/// table as any handle does: its slot's count of shared writes is in the
+/// chunk the table made beside its slot (`Grown::reach`).
+#[test]
+fn a_handle_past_the_tables_first_slots_writes_the_shared_table() {
+    let d = scratch("past-writes");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let held: Vec<supdb::Reader> = (0..300).map(|_| db.reader().unwrap()).collect();
+    let last = held.last().unwrap();
+    assert!(last.put(b"past", b"v").unwrap());
+    assert!(last.append(b"past", b"w").unwrap());
+    assert_eq!(
+        handle_values(&held[0], b"past"),
+        vec![b"v".to_vec(), b"w".to_vec()]
+    );
+    drop(held);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A closure that panics inside a read-modify-write leaves no mark of its
+/// stripe on its thread (`Unwound`): another thread's rmw of the key then
+/// holds the same stripe, and a read of the key on the first thread waits
+/// for it and reads its put, where a mark left standing would serve the
+/// read the value the hold is replacing. On the lean path and the layered.
+#[test]
+fn a_closure_that_panics_leaves_no_mark_of_its_hold_on_its_thread() {
+    let _w = Watchdog::arm("a read waited a minute on another thread's rmw");
+    let d = scratch("rmw-panic-mark");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let r = db.reader().unwrap();
+    for (key, second) in [
+        (&b"the same length"[..], &b"bbbb"[..]),
+        (b"another length", b"longer"),
+    ] {
+        assert!(r.put(key, b"aaaa").unwrap());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.rmw(key, b"cccc", |_| std::panic::panic_any("the closure's"))
+        }));
+        assert!(caught.is_err());
+        let holder = db.reader().unwrap();
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let waits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = waits.clone();
+        let t = std::thread::spawn(move || {
+            assert!(holder
+                .rmw(key, second, |_| {
+                    held_tx.send(()).unwrap();
+                    // Held until this thread's read waits at the stripe.
+                    wait_for_count(&seen, "the first thread's read waiting at the hold");
+                })
+                .unwrap());
+        });
+        held.recv().unwrap();
+        supdb::db::count_stripe_waits(Some(waits));
+        assert_eq!(handle_values(&r, key), vec![second.to_vec()]);
+        supdb::db::count_stripe_waits(None);
+        t.join().unwrap();
+    }
+    drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

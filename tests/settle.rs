@@ -7,18 +7,10 @@
 //! scan through the block cache answers without, while the point read
 //! beside it, through the memtable, is right.
 
-use std::path::PathBuf;
 use supdb::{Db, Options, Upkeep};
 
 mod common;
-use common::{kv, partition_fences, vf};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-settle-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
+use common::{kv, partition_fences, scratch, vf, wait_for, wait_for_with, wait_past};
 
 /// A scan through the writer, as the model it answers.
 fn scan_model(db: &Db) -> std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>> {
@@ -344,7 +336,7 @@ fn a_copys_identity_is_its_partitions_and_not_the_one_a_rewrite_left() {
         k.push(b'x');
         k
     };
-    let rebased_before = db.forms_rebased();
+    let rebased_before = db.stats().forms_rebased;
     let merges_before = db.seal_waits().merges;
     let kept_before = db.seal_waits().keyseqs_kept;
     db.hold_upkeep_pass(true);
@@ -356,19 +348,17 @@ fn a_copys_identity_is_its_partitions_and_not_the_one_a_rewrite_left() {
         db.seal().unwrap();
     }
     db.hold_seal_durable(false);
-    let t = std::time::Instant::now();
-    while db.seal_waits().merges == merges_before {
-        assert!(t.elapsed().as_secs() < 60, "the merge never landed");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    wait_past("the merge to land", merges_before, || {
+        db.seal_waits().merges
+    });
     db.hold_upkeep_pass(false);
     db.settle().unwrap();
     db.settle().unwrap();
     assert!(
-        db.forms_rebased() > rebased_before,
+        db.stats().forms_rebased > rebased_before,
         "the rewrite kept the partition's layout: {} before, {} after",
         rebased_before,
-        db.forms_rebased()
+        db.stats().forms_rebased
     );
     // The output holds a key its partition did not, as many keys as it
     // and between the same fences: not that partition's key sequence
@@ -479,7 +469,7 @@ fn a_filed_keys_cut_is_resolved_again_across_its_partitions_rewrite() {
     // The block path stands once a scan has built its tables.
     let before = scan_model(&db);
     assert_eq!(before.len(), 300);
-    let rebased_before = db.forms_rebased();
+    let rebased_before = db.stats().forms_rebased;
     // Two pieces over the range, each dropping and folding the same keys,
     // held between their phases so the merge they trigger lands only
     // once the hold lifts.
@@ -515,10 +505,10 @@ fn a_filed_keys_cut_is_resolved_again_across_its_partitions_rewrite() {
     db.settle().unwrap();
     db.settle().unwrap();
     assert!(
-        db.forms_rebased() > rebased_before,
+        db.stats().forms_rebased > rebased_before,
         "the rewrite kept the partition's layout: {} before, {} after",
         rebased_before,
-        db.forms_rebased()
+        db.stats().forms_rebased
     );
     let mut order: Vec<Vec<u8>> = Vec::new();
     let got = {
@@ -664,8 +654,8 @@ fn a_sparse_forms_cuts_are_resolved_again_across_its_partitions_rewrite() {
         assert_eq!(mid.get(&inserted), Some(&vec![b"inserted".to_vec()]));
         assert_eq!(mid.get(&folded), Some(&vec![b"folded".to_vec()]));
         assert!(!mid.contains_key(&dropped));
-        let rebased0 = db.forms_rebased();
-        let (recut0, _) = db.forms_recut();
+        let rebased0 = db.stats().forms_rebased;
+        let (recut0, _) = (db.stats().forms_recut, db.stats().deltas_recut);
         let (kinds0, _, _) = db.build_kinds();
         db.hold_seal_durable(false);
         db.settle().unwrap();
@@ -689,10 +679,10 @@ fn a_sparse_forms_cuts_are_resolved_again_across_its_partitions_rewrite() {
             m
         };
         assert!(
-            db.forms_rebased() > rebased0,
+            db.stats().forms_rebased > rebased0,
             "the rewrite kept the partition's layout ({recut})"
         );
-        let (forms, deltas) = db.forms_recut();
+        let (forms, deltas) = (db.stats().forms_recut, db.stats().deltas_recut);
         let (kinds1, _, _) = db.build_kinds();
         if recut {
             assert!(forms > recut0, "the block's sparse form was kept");
@@ -1256,7 +1246,7 @@ fn the_fills_forms_are_not_shed_for_a_fill_that_builds_them_again() {
     let shed = db.settle_shed();
     assert_eq!(shed, 0, "no shed for a fill that builds the forms again");
     assert!(
-        db.settle_sheds_declined() > 0,
+        db.stats().settle_sheds_declined > 0,
         "the room went and was seen to"
     );
     // Quiet again, and the first stretch's keys written once more: the
@@ -1657,7 +1647,7 @@ fn claim_across_rewrite(name: &str, part: usize, key: impl Fn(usize) -> Vec<u8>)
     db.delete(&dropped);
     want.remove(&dropped);
     db.commit().unwrap();
-    let rebased_before = db.forms_rebased();
+    let rebased_before = db.stats().forms_rebased;
     db.seal().unwrap();
     db.settle().unwrap();
     // The scan files the folded key's write into the copy it was carried
@@ -1668,10 +1658,10 @@ fn claim_across_rewrite(name: &str, part: usize, key: impl Fn(usize) -> Vec<u8>)
     db.commit().unwrap();
     let got = scan_model(&db);
     assert!(
-        db.forms_rebased() > rebased_before,
+        db.stats().forms_rebased > rebased_before,
         "the rewrite kept the partition's layout: {} before, {} after, kinds {:?}, fences {} then {}",
         rebased_before,
-        db.forms_rebased(),
+        db.stats().forms_rebased,
         db.block_cache_kinds(),
         fences.len(),
         partition_fences(&dir).len()
@@ -2089,11 +2079,7 @@ fn copies_of_records(
 /// The store's merges landed past `before`, and the writer's look across
 /// them made.
 fn merged_past(db: &mut Db, before: u64) {
-    let t = std::time::Instant::now();
-    while db.seal_waits().merges == before {
-        assert!(t.elapsed().as_secs() < 60, "the merge never landed");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    wait_past("the merge to land", before, || db.seal_waits().merges);
     db.settle().unwrap();
     db.settle().unwrap();
 }
@@ -2105,24 +2091,22 @@ fn merged_past(db: &mut Db, before: u64) {
 /// the file its build read, the claim was lost at every merge of the
 /// partition for the copy's life, and every scan's start in the block and
 /// every patch of it searched from then on (`Options::identity_by_keys`;
-/// off is that shape, and reads the same answers by the search). Under
-/// either way a merge finds its keys (`Options::cursor_merge`).
+/// off is that shape, and reads the same answers by the search).
 #[test]
 fn a_copys_identity_outlives_a_merge_that_kept_its_partitions_keys() {
-    for (by_keys, cursors) in [(true, true), (true, false), (false, true)] {
-        let dir = scratch(&format!("copy-identity-kept-{by_keys}-{cursors}"));
+    for by_keys in [true, false] {
+        let dir = scratch(&format!("copy-identity-kept-{by_keys}"));
         let (mut db, keys, mut want, inside) = copies_of_records(
             &dir,
             Options {
                 identity_by_keys: by_keys,
-                cursor_merge: cursors,
                 ..common::options()
             },
         );
         let partitions = partition_fences(&dir).len();
         // Updates alone in every partition, sealed twice: every range is
         // due, and each merge writes its partition's keys and no others.
-        let rebased_before = db.forms_rebased();
+        let rebased_before = db.stats().forms_rebased;
         let merges_before = db.seal_waits().merges;
         let kept_before = db.seal_waits().keyseqs_kept;
         db.hold_seal_durable(true);
@@ -2152,10 +2136,10 @@ fn a_copys_identity_outlives_a_merge_that_kept_its_partitions_keys() {
         // scan.
         assert_eq!(scan_model(&db), want, "the writer's scan across the merges");
         assert!(
-            db.forms_rebased() > rebased_before,
+            db.stats().forms_rebased > rebased_before,
             "the rewrites kept the partitions' layouts: {} before, {} after",
             rebased_before,
-            db.forms_rebased()
+            db.stats().forms_rebased
         );
         let kept = db.seal_waits().keyseqs_kept - kept_before;
         let (claimed, holds) = db.block_cache_identity();
@@ -2180,7 +2164,7 @@ fn a_copys_identity_outlives_a_merge_that_kept_its_partitions_keys() {
         // stands, by a search of the copy where it does not, and the same
         // answer either way.
         let patches_before = db.copy_patches();
-        let placed_before = db.settle_lean().0;
+        let placed_before = db.stats().settle_placed;
         let asks_before = db.patch_asks();
         for k in [&inside[7], &inside[9]] {
             db.put(k, b"after");
@@ -2214,7 +2198,7 @@ fn a_copys_identity_outlives_a_merge_that_kept_its_partitions_keys() {
         // patch where it does not takes its entry at its rank all the
         // same where one compare proves that entry the key in hand
         // (`key_eq`), which every key a merge kept in place passes.
-        let placed = db.settle_lean().0 - placed_before;
+        let placed = db.stats().settle_placed - placed_before;
         assert_eq!(
             [
                 patches[0] - patches_before[0] + placed,
@@ -2367,19 +2351,12 @@ fn a_merge_that_drops_a_key_writes_a_key_sequence_of_its_own() {
 /// key folded in -- as many keys as before -- in the first partition and
 /// in the last, the last's folded key the store's greatest, the last the
 /// merge writes. Those two outputs are key sequences of their own and
-/// every output between them is its partition's. Under either way a merge
-/// finds its keys (`Options::cursor_merge`).
+/// every output between them is its partition's.
 #[test]
 fn a_key_folded_in_is_its_own_outputs_and_no_other_outputs() {
-    for cursors in [true, false] {
-        let dir = scratch(&format!("copy-identity-folded-{cursors}"));
-        let (mut db, keys, mut want, _) = copies_of_records(
-            &dir,
-            Options {
-                cursor_merge: cursors,
-                ..common::options()
-            },
-        );
+    {
+        let dir = scratch("copy-identity-folded");
+        let (mut db, keys, mut want, _) = copies_of_records(&dir, common::options());
         let partitions = partition_fences(&dir).len() as u64;
         let merges_before = db.seal_waits().merges;
         let kept_before = db.seal_waits().keyseqs_kept;
@@ -2681,7 +2658,7 @@ fn a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take() {
         // written where it lies.
         let unpacked = db.copy_packs()[1];
         let patches = db.copy_patches();
-        let placed = db.settle_lean().0;
+        let placed = db.stats().settle_placed;
         let asks = db.patch_asks();
         for part in &by_part {
             db.put(&part[3], &[b'p'; 100]);
@@ -2706,7 +2683,7 @@ fn a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take() {
             [
                 now[0] - patches[0],
                 now[1] - patches[1],
-                db.settle_lean().0 - placed
+                db.stats().settle_placed - placed
             ],
             [parts as u64, 0, 1],
             "{packed}: each patch at its rank, the block's second in place"
@@ -2739,7 +2716,7 @@ fn a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take() {
             db.seal().unwrap();
         }
         answers(&db, &want, &from, "before the landings");
-        let drops_before = db.forms_drop_reasons();
+        let drops_before = (db.stats().forms_drops, db.stats().rebase_refusals);
         db.hold_seal_durable(false);
         merged_past(&mut db, merges_before);
         answers(&db, &want, &from, "across the merges");
@@ -2749,7 +2726,7 @@ fn a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take() {
             "{packed}: carried as they were; drops by site and refusals before {:?}, after {:?}, \
              merges {}",
             drops_before,
-            db.forms_drop_reasons(),
+            (db.stats().forms_drops, db.stats().rebase_refusals),
             db.seal_waits().merges - merges_before
         );
         let (claimed, holds) = db.block_cache_identity();
@@ -2815,7 +2792,7 @@ fn a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take() {
         // block's first patch leaves the form the table's own, so the
         // second is the in-place patch's to decline.
         assert!(parts > 6, "a seventh partition: {parts}");
-        let placed = db.settle_lean().0;
+        let placed = db.stats().settle_placed;
         db.put(&by_part[6][3], &[b'z'; 100]);
         want.insert(by_part[6][3].clone(), vec![vec![b'z'; 100]]);
         db.put(&by_part[6][7], b"other");
@@ -2827,7 +2804,7 @@ fn a_copy_of_fixed_size_records_is_one_stream_until_a_write_it_cannot_take() {
         );
         // In the three buffers the shorter value goes over its run.
         assert_eq!(
-            db.settle_lean().0 - placed,
+            db.stats().settle_placed - placed,
             u64::from(!packed),
             "{packed}: a stream takes no value of another length in place"
         );
@@ -2873,7 +2850,7 @@ fn a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up() {
         let (mut db, keys, mut want, by_part) = copies_of_fixed_records(&dir, common::options());
         let (p0, n0) = db.block_cache_packed();
         assert_eq!(n0, by_part.len(), "every partition's block a copy");
-        let abandons = db.upkeep_abandons();
+        let abandons = db.stats().upkeep_abandons;
         let merges_before = db.seal_waits().merges;
         db.hold_seal_durable(true);
         // The upkeep is home after the fixture's scan: the passes counted
@@ -2885,14 +2862,11 @@ fn a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up() {
                 // pass is in flight or posted: a sixty-write pass is never
                 // cut short and re-posted, so the hold below holds the
                 // second round's pass and no other.
-                let t = std::time::Instant::now();
-                while db.upkeep_counts()[0] == passes {
-                    assert!(
-                        t.elapsed().as_secs() < 60,
-                        "{between_the_reads}: the first round's pass"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                wait_past(
+                    &format!("{between_the_reads}: the first round's pass"),
+                    passes,
+                    || db.upkeep_counts()[0],
+                );
                 db.look_inside_a_freeze(between_the_reads);
                 db.hold_upkeep_pinned(true);
             }
@@ -2908,14 +2882,10 @@ fn a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up() {
                 // thread's next poll, and one that pinned after the freeze
                 // found another table live and was skipped: no look came,
                 // and the writer waited out the hold's minute.
-                let t = std::time::Instant::now();
-                while !db.upkeep_holding() {
-                    assert!(
-                        t.elapsed().as_secs() < 60,
-                        "{between_the_reads}: the second round's pass pinned"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                wait_for_with(
+                    || db.upkeep_holding(),
+                    || format!("{between_the_reads}: the second round's pass pinned"),
+                );
                 db.hold_upkeep_pinned(false);
             }
             db.seal().unwrap();
@@ -2941,12 +2911,16 @@ fn a_look_that_lands_inside_a_freeze_asks_the_upkeep_to_give_nothing_up() {
         );
         db.hold_seal_durable(false);
         merged_past(&mut db, merges_before);
-        assert_eq!(db.upkeep_abandons(), abandons, "{at}: nothing given up");
+        assert_eq!(
+            db.stats().upkeep_abandons,
+            abandons,
+            "{at}: nothing given up"
+        );
         assert_eq!(
             db.block_cache_packed(),
             (p0, n0),
             "{at}: the copies carried across the merge; drops by site and refusals {:?}",
-            db.forms_drop_reasons()
+            (db.stats().forms_drops, db.stats().rebase_refusals)
         );
         assert!(scan_model(&db) == want);
         drop(db);
@@ -3124,9 +3098,9 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         // only for a put written over the run it replaces, and a
         // conversion the settle makes counts in `.1` alone, so a settle
         // that converts and writes nothing in place leaves it where it was.
-        let before = db.settle_lean().0;
+        let before = db.stats().settle_placed;
         puts(&mut db, &mut want, 1, &[b'b'; 200]);
-        let placed = db.settle_lean().0 - before;
+        let placed = db.stats().settle_placed - before;
         assert!(
             placed >= 3600,
             "the puts over the copies in place: {placed}"
@@ -3152,7 +3126,7 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         // from its first patch, which clones it, and the puts after that
         // go in place; what they patched is published afresh for the next
         // handle, which reads no run from before the patch.
-        let before = db.settle_lean().0;
+        let before = db.stats().settle_placed;
         near(&mut db);
         for i in (1..keys.len()).step_by(5) {
             db.put(&keys[i], &[b'z'; 200]);
@@ -3160,9 +3134,9 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         }
         db.commit().unwrap();
         assert!(
-            db.settle_lean().0 - before >= 500,
+            db.stats().settle_placed - before >= 500,
             "puts in place once the handle is gone: {}",
-            db.settle_lean().0 - before
+            db.stats().settle_placed - before
         );
         let r = db.reader().unwrap();
         assert!(
@@ -3183,7 +3157,7 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
             claimed >= 50 && holds == claimed,
             "the copies are their partitions' records across the seal: {claimed}, {holds}"
         );
-        let before = db.settle_lean().0;
+        let before = db.stats().settle_placed;
         near(&mut db);
         for i in (0..keys.len()).step_by(9) {
             db.append(&keys[i], b"+");
@@ -3196,7 +3170,7 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         }
         db.commit().unwrap();
         assert_eq!(
-            db.settle_lean().0,
+            db.stats().settle_placed,
             before,
             "an append over a sealed value and a second delete are staged"
         );
@@ -3212,12 +3186,12 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         // bytes until the dead ones outweigh the live, and those blocks
         // are then dropped and built again at what they hold.
         let built = db.blocks_built().1;
-        let before = db.settle_lean().0;
+        let before = db.stats().settle_placed;
         puts(&mut db, &mut want, 1, &[b'c'; 20]);
         // In place until a copy's dead bytes outweigh its live ones,
         // some forty keys into a block of sixty-four; the rest of the
         // block's keys find no form.
-        let placed = db.settle_lean().0 - before;
+        let placed = db.stats().settle_placed - before;
         assert!(
             (1500..3000).contains(&placed),
             "the shorter puts in place until their copies are dropped: {placed}"
@@ -3231,7 +3205,7 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         );
         // A longer value than the run it would replace is staged, and so
         // is each of these: none is written in place.
-        let before = db.settle_lean().0;
+        let before = db.stats().settle_placed;
         near(&mut db);
         for i in (0..keys.len()).step_by(4) {
             let k = &keys[i];
@@ -3265,7 +3239,7 @@ fn a_put_over_a_copys_own_record_is_written_where_it_lies() {
         }
         db.commit().unwrap();
         assert_eq!(
-            db.settle_lean().0,
+            db.stats().settle_placed,
             before,
             "a longer value, an append, a delete, two values and an insert are staged"
         );
@@ -3346,13 +3320,13 @@ fn a_settle_converts_the_form_its_batch_makes_dense() {
             sparse >= 50 && copies == 0,
             "the forms are sparse: {sparse} sparse, {copies} copies"
         );
-        assert_eq!(db.settle_lean().1, 0, "nothing dense yet");
+        assert_eq!(db.stats().settle_converted, 0, "nothing dense yet");
         assert!(scan_model(&db) == want, "the sparse forms");
         // Twenty more a block in one batch: with the five it holds each
         // form is past the dense count.
-        let placed = db.settle_lean().0;
+        let placed = db.stats().settle_placed;
         batch(&mut db, &mut want, &|i| i % 64 >= 8 && i % 64 < 28, b'd');
-        let (settled, converted) = db.settle_lean();
+        let (settled, converted) = (db.stats().settle_placed, db.stats().settle_converted);
         let (_, sparse, copies, _) = db.block_cache_kinds();
         assert!(
             converted >= 50,
@@ -3464,7 +3438,7 @@ fn a_settles_conversions_keep_to_the_caches_budget() {
             "a budget given binds from the start, the store's own not yet"
         );
         batch(&mut db, &mut want, &|i| i % 64 >= 8 && i % 64 < 28, b'd');
-        let converted = db.settle_lean().1;
+        let converted = db.stats().settle_converted;
         if given {
             assert_eq!(
                 converted, 0,
@@ -3498,7 +3472,7 @@ fn a_settles_conversions_keep_to_the_caches_budget() {
         batch(&mut db, &mut want, &|i| i % 3 == 0, b'e');
         assert!(scan_model(&db) == want, "{given}: puts over what stands");
         assert_eq!(
-            db.settle_lean().1,
+            db.stats().settle_converted,
             converted,
             "{given}: and a bound cache converts nothing more"
         );
@@ -3663,7 +3637,7 @@ fn a_patch_in_place_writes_the_value_its_commit_holds() {
     }
     let _ = scan_model(&db);
     assert!(scan_model_of(&r) == want, "the handle before the batch");
-    let (placed, converted) = db.settle_lean();
+    let (placed, converted) = (db.stats().settle_placed, db.stats().settle_converted);
     // The batch that makes the forms dense, lent to a thread held before
     // its pass; and behind it, staged and not committed, a newer value of
     // every fourth of its keys.
@@ -3680,19 +3654,15 @@ fn a_patch_in_place_writes_the_value_its_commit_holds() {
         db.put(&keys[i], &[b'S'; 100]);
     }
     db.hold_upkeep_pass(false);
-    let t = std::time::Instant::now();
-    while db.settle_lean().0 == placed {
-        assert!(
-            t.elapsed().as_secs() < 60,
-            "the upkeep thread never filed the batch in place"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    while db.upkeep_behind_writes() > 0 {
-        assert!(t.elapsed().as_secs() < 60, "the pass never reported");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    let (placed_now, converted_now) = db.settle_lean();
+    wait_past(
+        "the upkeep thread to file the batch in place",
+        placed,
+        || db.stats().settle_placed,
+    );
+    wait_for("the pass to report", || {
+        db.stats().upkeep_behind_writes == 0
+    });
+    let (placed_now, converted_now) = (db.stats().settle_placed, db.stats().settle_converted);
     assert!(
         converted_now > converted && placed_now - placed >= batch.len() as u64 / 2,
         "the pass converted the forms and patched the batch in place: {} converted, {} placed of {}",

@@ -94,8 +94,14 @@ const AHEAD_MOST: u64 = 1024 * BIG;
 fn ahead(end: u64) -> u64 {
     (end / 8).clamp(STEP, AHEAD_MOST)
 }
-/// The magic of the section a manifest carries behind its own bytes.
+/// The magic of the section a manifest carries behind its own bytes, as a
+/// version-3 manifest's was: each name under a two-byte length. Read, and
+/// never written.
 const SECTION: &[u8; 8] = b"SUPDBEXT";
+/// The section as a version-4 manifest's: each name under a four-byte
+/// length, since a partition's name carries fences as long as a key can be
+/// and a key of 65,535 bytes makes a name of four times that.
+const SECTION_WIDE: &[u8; 8] = b"SUPDBEX4";
 
 /// A row of the table a manifest lists: a file's name, its offset in the
 /// data file, its length, and the checksum of its first page.
@@ -103,6 +109,45 @@ pub(crate) type Row = (String, u64, u64, u32);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Under debug assertions, that the calling thread, about to take `what`,
+/// is not in the idle scheduling class (`SCHED_IDLE`), nor in the idle
+/// I/O class, whose requests a block layer serves behind everyone else's,
+/// under BFQ with no bound: a lock a thread of
+/// the normal class waits on, held by a thread the kernel runs only when
+/// nothing else wants its core, is a wait as long as the busiest core's
+/// work, and a thread cannot leave the class again without a privilege the
+/// store does not ask for. The cache's hold (`pager::idle_class_holds_nothing`),
+/// a store's table of files in one data file (`One::s`), the door's
+/// registries and a vault's table of files (`vault`) each ask at their
+/// taking: here, in a module of the door that the forms' side and the
+/// cipher's side may both name.
+#[inline]
+pub(crate) fn idle_class_refused(what: &str) {
+    #[cfg(all(debug_assertions, target_os = "linux"))]
+    {
+        // SAFETY: a call that takes no pointer and reads the calling
+        // thread's policy.
+        let policy = unsafe { libc::sched_getscheduler(0) };
+        assert_ne!(
+            policy,
+            libc::SCHED_IDLE,
+            "a thread of the idle scheduling class holds {what}"
+        );
+        // SAFETY: as above, a read of the calling thread's own I/O
+        // priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread): the
+        // class in bits 13 and up, 3 the idle one.
+        let io = unsafe { libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int) };
+        assert_ne!(
+            io >> 13,
+            3,
+            "a thread of the idle I/O class holds {what}: the block layer serves its requests \
+             behind everything else, and whoever waits on the lock waits for them too"
+        );
+    }
+    #[cfg(not(all(debug_assertions, target_os = "linux")))]
+    let _ = what;
 }
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -332,7 +377,7 @@ impl Ext {
     }
 }
 
-/// A test's counts of what a store in one file did.
+/// What a store kept in one file has done with its data file (`Stats::one`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OneCounts {
     /// The data file's length as reserved.
@@ -387,14 +432,51 @@ struct Inner {
     dropping: Vec<(u64, u64, u64)>,
 }
 
+/// A descriptor a store owns and a crash closes: the data file of a
+/// store kept in one file (`One`), or a file every party holding it holds
+/// as this one description. A crash (`One::kill`) takes the descriptor
+/// out, as a dead process's is closed, and anything asked of the file
+/// after answers an error. A mapping made of it before reads on: a mapping
+/// keeps its file, not the descriptor it was made through.
+pub(crate) struct Descriptor(std::sync::RwLock<Option<OsFile>>);
+
+impl Descriptor {
+    pub(crate) fn new(f: OsFile) -> Descriptor {
+        Descriptor(std::sync::RwLock::new(Some(f)))
+    }
+
+    /// `f` over the descriptor, which stands while it runs; an error where
+    /// a crash has closed it. Not called within itself: a close waiting
+    /// between the two would hold the inner one.
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&OsFile) -> Result<T>) -> Result<T> {
+        match &*self.0.read().unwrap_or_else(|e| e.into_inner()) {
+            Some(file) => f(file),
+            None => Err(Error::other(
+                "a file of a store that was crashed: its descriptor is closed",
+            )),
+        }
+    }
+
+    #[cfg(feature = "cipher")]
+    pub(crate) fn metadata(&self) -> Result<std::fs::Metadata> {
+        self.with(|f| f.metadata())
+    }
+
+    /// The descriptor closed, once whatever reads through it has done.
+    pub(crate) fn close(&self) {
+        drop(self.0.write().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
+
 /// A store's data file and the table of the files in it.
 pub(crate) struct One {
     /// The store's directory, as its engine names it.
     pub(crate) dir: PathBuf,
     path: PathBuf,
     /// A description of the data file of the table's own: its growth and
-    /// the copies of a file moved.
-    file: OsFile,
+    /// the copies of a file moved. Closed by a kill (`kill`), after which
+    /// each of those answers an error.
+    file: Descriptor,
     s: Mutex<Inner>,
     /// The data file's syncs begun, and the newest of them that has
     /// returned, by the count it began at.
@@ -458,6 +540,7 @@ const FAIL_TABLE: u8 = 2;
 
 /// `One::no_room`'s values: the data file grown by nothing, and no room
 /// given at all.
+#[cfg(feature = "testing")]
 const NO_GROWTH: u8 = 1;
 const NO_ROOM: u8 = 2;
 
@@ -473,6 +556,15 @@ pub(crate) fn takes(name: &str) -> bool {
 }
 
 impl One {
+    /// The table, taken by a thread of the normal scheduling class
+    /// (`idle_class_refused`): the writer, the segment work and every
+    /// file operation of the store wait on it, and a growth holds it across
+    /// an `fallocate` and a copy of the data file (`ExtFile::grow`).
+    fn s(&self) -> MutexGuard<'_, Inner> {
+        idle_class_refused("a store's table of files in one data file");
+        lock(&self.s)
+    }
+
     /// The head page of a data file.
     fn head_page() -> Vec<u8> {
         let mut h = vec![0u8; GRAIN as usize];
@@ -522,7 +614,7 @@ impl One {
         Arc::new(One {
             dir: dir.to_path_buf(),
             path,
-            file,
+            file: Descriptor::new(file),
             s: Mutex::new(Inner {
                 names: HashMap::new(),
                 space,
@@ -556,7 +648,7 @@ impl One {
     }
 
     pub(crate) fn counts(&self) -> OneCounts {
-        let s = lock(&self.s);
+        let s = self.s();
         let mut seen: Vec<*const Ext> = Vec::new();
         let (mut held, mut listed) = (0, 0);
         for e in s.names.values() {
@@ -650,16 +742,18 @@ impl One {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: a reservation over a descriptor this owns; no memory
-            // of ours is read or written.
-            let rc = unsafe {
-                libc::fallocate(
-                    self.file.as_raw_fd(),
-                    0,
-                    from as libc::off_t,
-                    (to - from) as libc::off_t,
-                )
-            };
+            // SAFETY: a reservation over a descriptor this owns, which
+            // stands while it runs; no memory of ours is read or written.
+            let rc = self.file.with(|f| {
+                Ok(unsafe {
+                    libc::fallocate(
+                        f.as_raw_fd(),
+                        0,
+                        from as libc::off_t,
+                        (to - from) as libc::off_t,
+                    )
+                })
+            })?;
             if rc == 0 {
                 return Ok(());
             }
@@ -672,7 +766,7 @@ impl One {
             }
         }
         let _ = from;
-        self.file.set_len(to)
+        self.file.with(|f| f.set_len(to))
     }
 
     /// A range a file held given back. Free at once where no manifest
@@ -714,7 +808,7 @@ impl One {
         for &(_, at, len) in &gone {
             self.forget(at, len);
         }
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         for (named, at, len) in gone {
             if named != 0 && named >= s.durable {
                 s.waiting.push((named, at, len));
@@ -730,16 +824,20 @@ impl One {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            // SAFETY: an advice over a descriptor this owns; no memory of
-            // ours is read or written.
-            unsafe {
-                libc::posix_fadvise(
-                    self.file.as_raw_fd(),
-                    at as libc::off_t,
-                    len as libc::off_t,
-                    libc::POSIX_FADV_DONTNEED,
-                );
-            }
+            // An advice over a descriptor this owns, which stands while it
+            // runs, and none where a kill has closed it.
+            let _ = self.file.with(|f| {
+                // SAFETY: no memory of ours is read or written.
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        at as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+                Ok(())
+            });
         }
         let _ = at;
         self.forgotten.fetch_add(len, Ordering::Relaxed);
@@ -749,7 +847,7 @@ impl One {
     /// one before it is replaced: the ranges that only those listed are
     /// free.
     pub(crate) fn durable(&self, seq: u64) {
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         if seq <= s.durable {
             return;
         }
@@ -775,12 +873,16 @@ impl One {
     /// given to something else.
     pub(crate) fn kill(&self) {
         self.dead.store(true, Ordering::Release);
-        let files: Vec<Arc<Ext>> = lock(&self.s).names.values().cloned().collect();
+        let files: Vec<Arc<Ext>> = self.s().names.values().cloned().collect();
         for e in files {
             // A write holds its file's lock for reading across the call:
             // taken for writing, none is in flight.
             drop(e.loc.write().unwrap_or_else(|e| e.into_inner()));
         }
+        // And the table's own description of the data file closed, as a
+        // dead process's is: the crash returns only once nothing of its
+        // store runs, and nothing reads through a killed table after it.
+        self.file.close();
     }
 
     // ------------------------------------------------------ the names --
@@ -788,7 +890,7 @@ impl One {
     /// The file under `name`, counted as in use before the table's lock is
     /// let go: its room cannot be given back between the look and the use.
     fn using(self: &Arc<One>, name: &str) -> Option<Using> {
-        let s = lock(&self.s);
+        let s = self.s();
         let e = s.names.get(name)?.clone();
         e.users.fetch_add(1, Ordering::AcqRel);
         Some(Using {
@@ -799,34 +901,38 @@ impl One {
 
     /// Whether `name` is a file of the table.
     pub(crate) fn holds(&self, name: &str) -> bool {
-        lock(&self.s).names.contains_key(name)
+        self.s().names.contains_key(name)
     }
 
     /// The table's names.
     pub(crate) fn names(&self) -> Vec<String> {
-        lock(&self.s).names.keys().cloned().collect()
+        self.s().names.keys().cloned().collect()
     }
 
     /// A file's length, where the table has it.
     pub(crate) fn len(&self, name: &str) -> Option<u64> {
-        lock(&self.s).names.get(name).map(|e| e.len())
+        self.s().names.get(name).map(|e| e.len())
     }
 
     /// The bytes of the file under `name`, read from the data file: a
     /// test's, which reads a store's files by their names (`Db::one_read`).
     /// Under the table's lock, so no move of the file is in flight.
+    #[cfg(feature = "testing")]
     pub(crate) fn bytes(&self, name: &str) -> Option<Vec<u8>> {
-        let s = lock(&self.s);
+        let s = self.s();
         let e = s.names.get(name)?;
         let mut out = vec![0u8; e.len() as usize];
-        self.file.read_exact_at(&mut out, e.loc().base).ok()?;
+        self.file
+            .with(|f| f.read_exact_at(&mut out, e.loc().base))
+            .ok()?;
         Some(out)
     }
 
     /// Where the file under `name` stands in the data file and how long
     /// it is: a test's, to cut or change its bytes as a crash would.
+    #[cfg(feature = "testing")]
     pub(crate) fn place(&self, name: &str) -> Option<(u64, u64)> {
-        let s = lock(&self.s);
+        let s = self.s();
         let e = s.names.get(name)?;
         Some((e.loc().base, e.len()))
     }
@@ -862,7 +968,7 @@ impl One {
             ext: e.clone(),
         };
         let gone = {
-            let mut s = lock(&self.s);
+            let mut s = self.s();
             if let Some(old) = s.names.insert(name.to_string(), e) {
                 self.unname(&mut s, &old);
             }
@@ -882,7 +988,7 @@ impl One {
     /// The bytes the file under `name` is to hold, said before its first
     /// write, for its room (`vault::expect`).
     pub(crate) fn expect(&self, name: &str, bytes: u64) {
-        if let Some(e) = lock(&self.s).names.get(name) {
+        if let Some(e) = self.s().names.get(name) {
             e.expect.store(bytes, Ordering::Release);
         }
     }
@@ -896,9 +1002,13 @@ impl One {
         self.news.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// A count that moves whenever a file of the table rides or is
-    /// synced: what the segment work reads to know whether a file a
-    /// manifest could list has come since it last looked (`owed`).
+    /// A count that moves whenever a file of the table rides, is synced
+    /// or is given a name (`rename`, `link`): what the segment work reads
+    /// to know whether a file a manifest could list has come since it last
+    /// looked (`owed`). A name counts because the look asks after files by
+    /// the names their segments give them, and an index rides under its
+    /// temp name: one that looked between the ride and the rename found no
+    /// file under the name it asked after.
     pub(crate) fn news(&self) -> u64 {
         self.news.load(Ordering::Acquire)
     }
@@ -907,7 +1017,7 @@ impl One {
     /// has listed: whether any is covered by a sync, which the next
     /// manifest lists, and whether any rode and waits for one.
     pub(crate) fn owed(&self, with: &[String]) -> (bool, bool) {
-        let s = lock(&self.s);
+        let s = self.s();
         let (mut list, mut sync) = (false, false);
         for name in with {
             let Some(e) = s.names.get(name) else {
@@ -934,7 +1044,7 @@ impl One {
     pub(crate) fn sync(&self) -> Result<()> {
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         self.failed_sync(FAIL_TABLE)?;
-        self.file.sync_data()?;
+        self.file.with(|f| f.sync_data())?;
         self.sync_done.fetch_max(b, Ordering::AcqRel);
         self.news.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -974,18 +1084,21 @@ impl One {
 
     /// A test's: the next sync of the data file through a file's own handle
     /// (`own`) or through the table's fails (`fail_sync`).
+    #[cfg(feature = "testing")]
     pub(crate) fn fail_next_sync(&self, own: bool) {
         let how = if own { FAIL_OWN } else { FAIL_TABLE };
         self.fail_sync.store(how, Ordering::Release);
     }
 
     /// A test's: whether the failed sync asked for is still to be taken.
+    #[cfg(feature = "testing")]
     pub(crate) fn sync_fault_pending(&self) -> bool {
         self.fail_sync.load(Ordering::Acquire) != 0
     }
 
     /// A test's: the data file is made longer by nothing while `on`
     /// (`no_room`), and with `all` no file is given room at all.
+    #[cfg(feature = "testing")]
     pub(crate) fn refuse_growth(&self, on: bool, all: bool) {
         let v = match (on, all) {
             (false, _) => 0,
@@ -1007,7 +1120,7 @@ impl One {
     /// `ExtFile::ride` for the file under `name`, by a caller that has
     /// closed it.
     pub(crate) fn ride(&self, name: &str) {
-        if let Some(e) = lock(&self.s).names.get(name) {
+        if let Some(e) = self.s().names.get(name) {
             self.rides(e);
         }
     }
@@ -1017,7 +1130,7 @@ impl One {
     /// of the table.
     pub(crate) fn rename(&self, a: &str, b: &str) -> Option<()> {
         let gone = {
-            let mut s = lock(&self.s);
+            let mut s = self.s();
             let e = s.names.remove(a)?;
             if let Some(old) = s.names.insert(b.to_string(), e) {
                 self.unname(&mut s, &old);
@@ -1025,6 +1138,7 @@ impl One {
             std::mem::take(&mut s.dropping)
         };
         self.dropped(gone);
+        self.news.fetch_add(1, Ordering::AcqRel);
         Some(())
     }
 
@@ -1032,7 +1146,7 @@ impl One {
     /// as one is where `b` is a name already. `None` where `a` is no file
     /// of the table.
     pub(crate) fn link(&self, a: &str, b: &str) -> Option<Result<()>> {
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         let e = s.names.get(a)?.clone();
         if s.names.contains_key(b) {
             return Some(Err(Error::new(
@@ -1042,6 +1156,7 @@ impl One {
         }
         e.names.fetch_add(1, Ordering::AcqRel);
         s.names.insert(b.to_string(), e);
+        self.news.fetch_add(1, Ordering::AcqRel);
         Some(Ok(()))
     }
 
@@ -1049,7 +1164,7 @@ impl One {
     /// nothing else holds it. `None` where it is no file of the table.
     pub(crate) fn remove(&self, name: &str) -> Option<()> {
         let gone = {
-            let mut s = lock(&self.s);
+            let mut s = self.s();
             let e = s.names.remove(name)?;
             self.unname(&mut s, &e);
             std::mem::take(&mut s.dropping)
@@ -1073,6 +1188,7 @@ impl One {
     /// (`pager::Back`): the mapping, what holds the file's room for as long
     /// as the reader keeps it, and where in the data file the file begins.
     /// `None` where it is no file of the table.
+    #[cfg(feature = "cipher")]
     #[allow(clippy::type_complexity)]
     pub(crate) fn map_held(
         self: &Arc<One>,
@@ -1087,6 +1203,7 @@ impl One {
 
     /// The data file's path, for an advice by a descriptor of the caller's
     /// own over a range of it.
+    #[cfg(feature = "cipher")]
     pub(crate) fn data_path(&self) -> &Path {
         &self.path
     }
@@ -1095,7 +1212,7 @@ impl One {
     /// page under the checksum the manifest carried. `None` where it is no
     /// file of the table.
     pub(crate) fn on_device(&self, name: &str) -> Option<bool> {
-        let e = lock(&self.s).names.get(name)?.clone();
+        let e = self.s().names.get(name)?.clone();
         let want = match *lock(&e.head) {
             Head::Sum(want) => Some(want),
             Head::Page(_) | Head::Unread => None,
@@ -1116,7 +1233,7 @@ impl One {
         let loc = e.loc();
         let n = e.len().min(GRAIN) as usize;
         let mut page = vec![0u8; n];
-        self.file.read_exact_at(&mut page, loc.base)?;
+        self.file.with(|f| f.read_exact_at(&mut page, loc.base))?;
         Ok(One::head_sum(&page))
     }
 
@@ -1139,7 +1256,7 @@ impl One {
     /// has covered. A segment the table holds and no sync has covered is
     /// refused: a manifest names only what the device holds.
     pub(crate) fn image(&self, seq: u64, segs: &[String], with: &[String]) -> Result<Vec<u8>> {
-        let s = lock(&self.s);
+        let s = self.s();
         let mut rows: Vec<(&str, Arc<Ext>)> = Vec::new();
         for name in segs {
             if let Some(e) = s.names.get(name) {
@@ -1184,7 +1301,7 @@ impl One {
                 *h = Head::Sum(c);
                 c
             };
-            body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            body.extend_from_slice(&(name.len() as u32).to_le_bytes());
             body.extend_from_slice(name.as_bytes());
             body.extend_from_slice(&loc.base.to_le_bytes());
             body.extend_from_slice(&e.len().to_le_bytes());
@@ -1192,7 +1309,7 @@ impl One {
             e.named.fetch_max(seq, Ordering::AcqRel);
         }
         let mut out = Vec::with_capacity(body.len() + 16);
-        out.extend_from_slice(SECTION);
+        out.extend_from_slice(SECTION_WIDE);
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(&One::section_crc(seq, &body).to_le_bytes());
         out.extend_from_slice(&body);
@@ -1213,9 +1330,10 @@ impl One {
     /// page's checksum.
     pub(crate) fn parse(seq: u64, section: &[u8]) -> Result<Vec<Row>> {
         let torn = || bad("a manifest's table of extents is torn");
-        if section.len() < 16 || &section[..8] != SECTION {
+        if section.len() < 16 || (&section[..8] != SECTION && &section[..8] != SECTION_WIDE) {
             return Err(torn());
         }
+        let wide = &section[..8] == SECTION_WIDE;
         let n = u32::from_le_bytes(section[8..12].try_into().unwrap()) as usize;
         let crc = u32::from_le_bytes(section[12..16].try_into().unwrap());
         let body = section.get(16..16 + n).ok_or_else(torn)?;
@@ -1226,9 +1344,15 @@ impl One {
         let count = u32::from_le_bytes(body.get(8..12).ok_or_else(torn)?.try_into().unwrap());
         let mut rows = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let l = u16::from_le_bytes(body.get(at..at + 2).ok_or_else(torn)?.try_into().unwrap())
-                as usize;
-            at += 2;
+            let l = if wide {
+                let w = body.get(at..at + 4).ok_or_else(torn)?;
+                at += 4;
+                u32::from_le_bytes(w.try_into().unwrap()) as usize
+            } else {
+                let w = body.get(at..at + 2).ok_or_else(torn)?;
+                at += 2;
+                u16::from_le_bytes(w.try_into().unwrap()) as usize
+            };
             let name = std::str::from_utf8(body.get(at..at + l).ok_or_else(torn)?)
                 .map_err(|_| torn())?
                 .to_string();
@@ -1245,10 +1369,34 @@ impl One {
         Ok(rows)
     }
 
+    /// A test's: the section `wide` of the manifest of sequence `seq` as a
+    /// version-3 manifest's was written, each name under a two-byte length
+    /// (`SECTION`), to make the store a release before this one left.
+    #[cfg(test)]
+    pub(crate) fn narrowed(seq: u64, wide: &[u8]) -> Vec<u8> {
+        assert_eq!(&wide[..8], SECTION_WIDE);
+        let n = u32::from_le_bytes(wide[8..12].try_into().unwrap()) as usize;
+        let body = &wide[16..16 + n];
+        let count = u32::from_le_bytes(body[8..12].try_into().unwrap());
+        let mut out_body = body[..12].to_vec();
+        let mut at = 12;
+        for _ in 0..count {
+            let l = u32::from_le_bytes(body[at..at + 4].try_into().unwrap()) as usize;
+            out_body.extend_from_slice(&u16::try_from(l).unwrap().to_le_bytes());
+            out_body.extend_from_slice(&body[at + 4..at + 4 + l + 20]);
+            at += 4 + l + 20;
+        }
+        let mut out = SECTION.to_vec();
+        out.extend_from_slice(&(out_body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&One::section_crc(seq, &out_body).to_le_bytes());
+        out.extend_from_slice(&out_body);
+        out
+    }
+
     /// The bytes of a section at the front of `buf`, for a reader that
     /// finds it behind a manifest.
     pub(crate) fn section_len(buf: &[u8]) -> Option<usize> {
-        if buf.len() < 16 || &buf[..8] != SECTION {
+        if buf.len() < 16 || (&buf[..8] != SECTION && &buf[..8] != SECTION_WIDE) {
             return None;
         }
         let n = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
@@ -1261,7 +1409,7 @@ impl One {
     /// row holds free. Refused where two rows overlap or one lies outside
     /// the data file, which is a manifest that is not this file's.
     pub(crate) fn adopt(&self, seq: u64, rows: &[Row]) -> Result<()> {
-        let mut s = lock(&self.s);
+        let mut s = self.s();
         if s.names
             .values()
             .any(|e| e.users.load(Ordering::Acquire) != 0)
@@ -1397,7 +1545,7 @@ impl Using {
 impl Drop for Using {
     fn drop(&mut self) {
         let gone = {
-            let mut s = lock(&self.one.s);
+            let mut s = self.one.s();
             self.ext.users.fetch_sub(1, Ordering::AcqRel);
             self.one.let_go(&mut s, &self.ext);
             std::mem::take(&mut s.dropping)
@@ -1436,7 +1584,7 @@ impl Drop for ExtFile {
             return;
         }
         let (one, e) = (&self.u.one, &self.u.ext);
-        let mut s = lock(&one.s);
+        let mut s = one.s();
         if e.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The last writer: what it did not use goes back.
             let mut loc = e.loc.write().unwrap_or_else(|e| e.into_inner());
@@ -1601,7 +1749,7 @@ impl ExtFile {
     #[cold]
     fn grow(&self, end: u64) -> Result<()> {
         let (one, e) = (&self.u.one, &self.u.ext);
-        let mut s = lock(&one.s);
+        let mut s = one.s();
         // Under the table's lock, which a kill takes: a dead store is
         // given no room and moves nothing.
         if one.dead.load(Ordering::Acquire) {
@@ -1676,8 +1824,10 @@ impl ExtFile {
         let mut done = 0u64;
         while done < len {
             let n = ((len - done) as usize).min(buf.len());
-            one.file.read_exact_at(&mut buf[..n], loc.base + done)?;
-            one.file.write_all_at(&buf[..n], at + done)?;
+            one.file.with(|f| {
+                f.read_exact_at(&mut buf[..n], loc.base + done)?;
+                f.write_all_at(&buf[..n], at + done)
+            })?;
             done += n as u64;
         }
         // The old room goes back as any file's does: free at once for a
@@ -2063,10 +2213,14 @@ mod tests {
         // SAFETY: a read-only mapping nothing is read through, and a
         // vector with a byte for every page of the range asked of.
         unsafe {
-            let m = memmap2::MmapOptions::new()
-                .offset(at)
-                .len(len as usize)
-                .map(&one.file)
+            let m = one
+                .file
+                .with(|f| {
+                    memmap2::MmapOptions::new()
+                        .offset(at)
+                        .len(len as usize)
+                        .map(f)
+                })
                 .unwrap();
             let mut v = vec![0u8; (len as usize).div_ceil(4096)];
             let rc = libc::mincore(
@@ -2448,6 +2602,38 @@ mod tests {
         assert_eq!(one.counts().head_reads, 2);
     }
 
+    /// A file given a name is news, as one that rides or is synced is: the
+    /// segment work asks the table after files by name, and an index rides
+    /// under its temp name. A name taken off is not, nor a link or a
+    /// rename the table refuses.
+    #[test]
+    fn a_file_given_a_name_is_news() {
+        let d = scratch("news");
+        let one = One::create(&d).unwrap();
+        let f = one.make("ord-1.oidx.tmp").unwrap();
+        f.write_all_at(&bytes(5000, 3), 0).unwrap();
+        let written = one.news();
+        f.ride();
+        let rode = one.news();
+        assert!(rode > written, "a ride is news");
+        // Asked after under its name, the file is not there yet.
+        let with = ["ord-1.oidx".to_string()];
+        assert_eq!(one.owed(&with), (false, false));
+        one.rename("ord-1.oidx.tmp", "ord-1.oidx").unwrap();
+        let named = one.news();
+        assert!(named > rode, "a rename left the count where it stood");
+        assert_eq!(one.owed(&with), (false, true), "and it waits for a sync");
+        one.link("ord-1.oidx", "ord-2.oidx").unwrap().unwrap();
+        let linked = one.news();
+        assert!(linked > named, "a link left the count where it stood");
+        // Neither refused, nor a name taken off.
+        assert!(one.rename("nothing", "ord-3.oidx").is_none());
+        assert!(one.link("nothing", "ord-3.oidx").is_none());
+        assert!(one.link("ord-1.oidx", "ord-2.oidx").unwrap().is_err());
+        one.remove("ord-2.oidx").unwrap();
+        assert_eq!(one.news(), linked);
+    }
+
     #[test]
     fn a_manifest_lists_what_a_sync_covered_and_nothing_else() {
         let d = scratch("image");
@@ -2521,8 +2707,9 @@ mod tests {
         assert_eq!(read(&one, "par-2.sup"), a);
         // The file written over, as the room's next file would write it:
         // the manifest's checksum of its first page says it is not there.
+        let at = one.place("par-2.sup").unwrap().0;
         one.file
-            .write_all_at(&[0x55u8; 64], one.place("par-2.sup").unwrap().0)
+            .with(|f| f.write_all_at(&[0x55u8; 64], at))
             .unwrap();
         assert_eq!(one.on_device("par-2.sup"), Some(false));
         // Rows that overlap, or lie outside the file, are another file's.

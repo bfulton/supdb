@@ -34,7 +34,10 @@ esac
 cmd=${1:-}
 [ $# -gt 0 ] && shift
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${BIN:-$HERE/target/release/bench}
+if [ -z "${BIN:-}" ]; then
+  t=$(sh "$HERE/scripts/target.sh" "$HERE") || exit 2
+  BIN=$t/release/bench
+fi
 DEV=${ZRAM_DEV:-zram0}
 usage() {
   echo "usage: zram.sh [-s SIZE] -- ab [bench ab options] | pair.sh A B SIZE [bench ab options]" >&2

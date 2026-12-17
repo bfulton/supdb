@@ -104,6 +104,18 @@ cc = "1"
 
 [features]
 default = ["lmdb"]
+# The engine with its tests' seams (`supdb`'s `testing`): for this
+# workspace's tests and its lint alone (scripts/check.sh), never for a
+# binary the suite times or a probe the count builds, which link the
+# library as it ships. Its tests refuse a build without it (`src/lib.rs`).
+testing = ["supdb/testing"]
+# The engine with its cipher (`supdb`'s `cipher`), off as the engine ships
+# it: the default binary times every clear row and comparator cell against
+# the library a user gets. The rosters and rows that hold cipher arms run on
+# a binary built with it, and one built without refuses such an arm by
+# name (`engines::CIPHER_REFUSED`). The binary's stamp says which it
+# linked (`build.rs`, `bench stamp`), and every row carries it.
+cipher = ["supdb/cipher"]
 # LMDB as released, through `heed`: the `lmdb` arms.
 lmdb = ["dep:heed"]
 # The encrypted comparators, in LMDB's place: `lmdb3` and `lmdb3-enc` (LMDB
@@ -111,11 +123,17 @@ lmdb = ["dep:heed"]
 # twins. A build of its own, since LMDB's two lines cannot be linked
 # together, and one that needs OpenSSL's headers on the host:
 #
-#   cargo build --release --no-default-features --features enc --bin bench
+#   cargo build --release --no-default-features --features enc,cipher --bin bench
 #
 # Every other arm is in that binary as it is in the default one, so a
 # pairing against `supdb-cipher`, or against the plain arms, is one process.
 enc = ["dep:lmdb-master3-sys", "dep:librocksdb-sys"]
+# The pairing gate's red input: a build whose `ab` reports every engine
+# arm's rates a tenth slower and its latencies a tenth longer, the
+# comparators' as measured (`run::LIAR_SCALE`). Built by
+# `scripts/pair-gate.sh --red` into a target of its own, and by nothing
+# else.
+liar = []
 # `zsize` built with the crate's safe encoder and decoder, to be run beside
 # the build without it: the pages come out byte for byte the same, and the
 # decode is what moves. Off for everything the suite measures.
@@ -134,6 +152,10 @@ codecs = ["lz4-c", "dep:zstd", "dep:snap"]
 # an arena left free and resident was (`src/alloc_census.rs`). A count on
 # every allocation of every arm, so off for everything the suite measures.
 alloc-census = []
+
+[[example]]
+name = "merge_cipher"
+required-features = ["cipher"]
 
 [[example]]
 name = "zdecode"

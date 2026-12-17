@@ -15,11 +15,13 @@ static ALLOC: supdb_bench::alloc_census::Counting = supdb_bench::alloc_census::C
 const USAGE: &str = "\
 usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
-            [--keys numbered|ids] [--fresh-process|--one-process] [--passes a,b,...]
+            [--keys numbered|ids|long] [--value-size BYTES] [--compress FRACTION]
+            [--fresh-process|--one-process] [--passes a,b,...|--without a,b,...] [--release]
+            [--print-plan]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
-           [--ops-div N] [--compress FRACTION] [--keys numbered|ids] [--fresh-process|--one-process]
+           [--ops-div N] [--compress FRACTION] [--keys numbered|ids|long] [--fresh-process|--one-process]
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench machine
@@ -37,9 +39,19 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
        --bottom the ladder's bottom rung in keys (default: the whole ladder from 10000; ooc 3000000)
        --reps  repetitions per size and arm (default: quick 5, full 7, ooc 3)
        --keys  what the stores' keys are (default numbered: sixteen digits of the key's index,
-               a dense run of numbers; ids: sixteen hex digits of a random 64-bit id). A row
-               of ids is a series of its own: its class ends in /kids, and the gate and the
-               figures read it beside the numbered rows of the same machine, never with them
+               a dense run of numbers; ids: sixteen hex digits of a random 64-bit id; long:
+               a namespace of 48 bytes every key shares, then the sixteen digits). A row of
+               ids or long keys is a series of its own: its class ends in /kids or /klong,
+               and the gate and the figures read it beside the numbered rows of the same
+               machine, never with them
+       --value-size the bytes of each value (default 100); a row of another length is a series
+               of its own, its class ending in /v<BYTES>
+       --compress the fraction of each value that compresses (default 0.5); a row of another is
+               a series of its own, its class ending in /c<hundredths>
+       --release a release's row: every pass and the held-out workload, which no pairing and
+               no other row reads, so a default chosen on the rest is read on a shape it was
+               not chosen on
+       --print-plan print the arms and the rungs the run would measure, and measure nothing
        --bound the memory the run may use, in bytes, enforced by a cgroup: required at ooc,
                refused at quick and full. Under cgroup v1 the run makes a group of its own
                and moves into it before anything is measured; under v2 alone it attaches to
@@ -52,6 +64,8 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                whole row; it is then written under <out>/passes/<scale>/, which neither the
                gate nor the figures read. mixes-threaded, the gets and puts from several
                threads at once, is in no row unless named here
+       --without the row's passes less the ones named, for a pairing against a build that does
+               not name them; written under <out>/passes/<scale>/ as a row of some passes is
        --resume DIR  take up the run whose ledger is DIR (<out>/inflight/<utc>-<sha7>, what a run
                that was cut leaves): the same binary, class and bound, the plan the ledger's,
                every whole rep kept and a cut rep taken again whole, its kills kept. --reps may raise the
@@ -81,7 +95,9 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        --keys  what the stores' keys are: numbered, db_bench's sixteen decimal digits of the
                key's index and every row's (the default), or ids, sixteen hex digits of a
                random 64-bit id that ascends with the index, so no key is the next number
-               after another and a key inserted later falls among the loaded ones.
+               after another and a key inserted later falls among the loaded ones, or long,
+               a namespace of 48 bytes every key shares and then the sixteen digits, so
+               neighbouring keys agree past sixteen bytes.
        --fresh-process each pass in a process of its own, --one-process both arms in this one
                (default: fresh under a bound, one in core); a pass killed under the bound
                loses its rep's pair, the pairing goes on, and the command exits 137.
@@ -91,7 +107,9 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
        verdict looks like when nothing differs.
 gate   compares ROW to the last ten rows of its class and scale under runs/ (--runs, default runs);
        exits 1 if any quantity is worse than every one of them, or if the row carries a pass
-       killed under its bound
+       killed under its bound; 3, not judged, where no engine cell had ten prior rows of its
+       class or a control withheld an engine cell's verdict, which is no pass; 2 where the
+       row could not be read
 figures draws every figure for the latest row of each class at --scale (default full) into
        --out (default figures), from --runs (default runs)
 machine prints the machine fields as a row records them, and its derived class";
@@ -261,9 +279,13 @@ fn cmd_machine() -> i32 {
         scale: Scale::Quick,
         machine: m,
         killed: vec![],
+        cold_refused: vec![],
         resumptions: vec![],
         keys: Default::default(),
+        value_size: run::VALUE_SIZE,
+        compress: run::COMPRESS,
         build: String::new(),
+        left_out: Vec::new(),
         measurements: vec![],
     };
     println!("class: {}", probe.class());
@@ -319,7 +341,7 @@ fn cmd_gate(a: Args) -> i32 {
     match gate::gate(&row, &runs) {
         Ok(rep) => {
             print!("{}", rep.render());
-            i32::from(rep.failed())
+            rep.exit_code()
         }
         Err(e) => {
             eprintln!("gate: {e}");
@@ -349,6 +371,14 @@ const RAM_BACKED_LINE: &str =
     "a RAM-backed block device: the counts are the disk's own, the rates are not; quote none";
 
 fn cmd_ab(a: Args) -> i32 {
+    // The engine this binary links, its features first, at the head of
+    // every run: a row of the build with the cipher is no row of the
+    // build without it, and the row's `build` carries the same.
+    eprintln!(
+        "bench: supdb {} with features: {}",
+        run::sha(),
+        run::features()
+    );
     let arms: Vec<String> = a
         .get("--arms")
         .unwrap_or_default()
@@ -443,10 +473,21 @@ fn cmd_ab(a: Args) -> i32 {
         match supdb_bench::workload::KeyShape::parse(text) {
             Some(k) => plan.keys = k,
             None => {
-                eprintln!("--keys takes numbered or ids\n\n{USAGE}");
+                eprintln!("--keys takes numbered, ids or long\n\n{USAGE}");
                 return 2;
             }
         }
+    }
+    if let Some(arm) = [&a0, &b0]
+        .into_iter()
+        .find(|a| !engines::takes_record(a, plan.keys.key_len(), plan.value_size))
+    {
+        eprintln!(
+            "bench ab: {arm} cannot take the {} keys: {}",
+            plan.keys.name(),
+            engines::why_not(plan.keys.key_len(), plan.value_size)
+        );
+        return 2;
     }
     eprintln!(
         "bench ab: {a0} against {b0} at {size} keys{}, scans of {}, {reps} pairs{}{}{}{}{}",
@@ -610,6 +651,9 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
         "--bottom",
         "--ops-div",
         "--keys",
+        "--value-size",
+        "--compress",
+        "--release",
         "--fresh-process",
         "--one-process",
     ] {
@@ -676,7 +720,10 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
         }
     };
     if bound_bytes.is_some() {
-        let bytes = run::scan_floor_bytes(head.plan.top, head.plan.value_size);
+        let bytes = run::scan_floor_bytes(
+            head.plan.top,
+            head.plan.keys.key_len() + head.plan.value_size,
+        );
         let path = match run::write_scan_floor(&root, bytes) {
             Ok(p) => p,
             Err(e) => {
@@ -742,6 +789,14 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
 }
 
 fn cmd_run(a: Args) -> i32 {
+    // The engine this binary links, its features first, at the head of
+    // every run: a row of the build with the cipher is no row of the
+    // build without it, and the row's `build` carries the same.
+    eprintln!(
+        "bench: supdb {} with features: {}",
+        run::sha(),
+        run::features()
+    );
     if let Some(dir) = a.get("--resume").map(PathBuf::from) {
         return cmd_resume(&dir, a);
     }
@@ -793,7 +848,7 @@ fn cmd_run(a: Args) -> i32 {
         Some(text) => match supdb_bench::workload::KeyShape::parse(text) {
             Some(k) => k,
             None => {
-                eprintln!("--keys takes numbered or ids\n\n{USAGE}");
+                eprintln!("--keys takes numbered, ids or long\n\n{USAGE}");
                 return 2;
             }
         },
@@ -825,11 +880,40 @@ fn cmd_run(a: Args) -> i32 {
             .map(str::to_string)
             .collect(),
         None if bounded => engines::OOC_ARMS.iter().map(|s| s.to_string()).collect(),
-        None => engines::ARMS.iter().map(|s| s.to_string()).collect(),
+        // The roster, less an arm that cannot take the keys' shape: a row
+        // of that shape is a series of its own, without it.
+        None => engines::ARMS
+            .iter()
+            .filter(|a| engines::takes_record(a, keys.key_len(), run::VALUE_SIZE))
+            .map(|s| s.to_string())
+            .collect(),
     };
     if arms.is_empty() {
         eprintln!("--arms names no arm\n\n{USAGE}");
         return 2;
+    }
+    if let Some(a) = arms
+        .iter()
+        .find(|a| !engines::takes_record(a, keys.key_len(), run::VALUE_SIZE))
+    {
+        eprintln!(
+            "bench run: {a} cannot take the {} keys: {}",
+            keys.name(),
+            engines::why_not(keys.key_len(), run::VALUE_SIZE)
+        );
+        return 2;
+    }
+    let mut value_size = run::VALUE_SIZE;
+    if let Some(text) = a.get("--value-size") {
+        match a.num("--value-size") {
+            Some(v) if (1..=1 << 20).contains(&v) => value_size = v as usize,
+            _ => {
+                eprintln!(
+                    "--value-size takes a length in bytes from 1 to 1 MiB, not {text:?}\n\n{USAGE}"
+                );
+                return 2;
+            }
+        }
     }
     // The top before the bound, since the scan floor's file is sized by
     // it and written before the bound is entered; the full scale's top is
@@ -840,7 +924,7 @@ fn cmd_run(a: Args) -> i32 {
         // the floors and five reps on a 4-core VM; about three minutes on a
         // GitHub runner.
         Scale::Quick => 300_000,
-        Scale::Full => run::full_top(env::capture().mem_total_kb, 100),
+        Scale::Full => run::full_top(env::capture().mem_total_kb, keys.key_len() + value_size),
         // The two rungs either side of a bound of a gigabyte or two at
         // the suite's hundred-and-sixteen bytes a record.
         Scale::Ooc => 10_000_000,
@@ -870,6 +954,122 @@ fn cmd_run(a: Args) -> i32 {
         }
         r => r,
     };
+    // The values' length and compressibility, the passes and the process a
+    // pass runs in, each refused here, before anything is made: a refusal
+    // leaves no root and no group behind, and the plan printed below is
+    // the run's under every option. The suite's 100 bytes, half of each a
+    // phrase that compresses, unless named; a row of either named is a
+    // series of its own (`Row::class`).
+    let mut arms = arms;
+    let mut compress = run::COMPRESS;
+    if let Some(text) = a.get("--compress") {
+        match text.parse::<f64>() {
+            Ok(c) if (0.0..=1.0).contains(&c) => compress = c,
+            _ => {
+                eprintln!("--compress takes a fraction from 0 to 1, not {text:?}\n\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    // A row of other values leaves out the arms that take only the
+    // suite's records, and refuses one named.
+    if value_size != run::VALUE_SIZE {
+        if a.get("--arms").is_some() {
+            if let Some(arm) = arms
+                .iter()
+                .find(|arm| !engines::takes_record(arm, keys.key_len(), value_size))
+            {
+                eprintln!(
+                    "--arms names {arm}, which takes {}-byte values alone, not {value_size}\n\n{USAGE}",
+                    run::VALUE_SIZE,
+                );
+                return 2;
+            }
+        }
+        arms.retain(|arm| engines::takes_record(arm, keys.key_len(), value_size));
+    }
+    // A release's row: every pass of the series and the held-out workload,
+    // which no pairing and no other row reads (`Passes::heldout`).
+    let mut passes = None;
+    if a.has("--release") {
+        if a.get("--passes").is_some() {
+            eprintln!("--release is a row of every pass, and takes no --passes\n\n{USAGE}");
+            return 2;
+        }
+        passes = Some(run::Passes::release());
+    }
+    // A row of some passes is not a row of the series: the gate's window
+    // and the figures read `<out>/<scale>/`, and a row there that lacks most
+    // of its quantities would stand in both as one of the last ten. It is
+    // written under `<out>/passes/<scale>/`, its ledger beside it.
+    let some_passes = a.get("--passes").is_some() || a.get("--without").is_some();
+    if let Some(list) = a.get("--passes") {
+        match run::Passes::parse(list) {
+            Ok(p) => passes = Some(p),
+            Err(e) => {
+                eprintln!("{e}\n\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    // The row's passes less some: what a pairing's head runs where its
+    // base does not name them (`Passes::without`).
+    if let Some(list) = a.get("--without") {
+        if a.get("--passes").is_some() || a.has("--release") {
+            eprintln!("--without takes passes out of the row, and goes with neither --passes nor --release\n\n{USAGE}");
+            return 2;
+        }
+        match run::Passes::of(scale).without(list) {
+            Ok(p) => passes = Some(p),
+            Err(e) => {
+                eprintln!("{e}\n\n{USAGE}");
+                return 2;
+            }
+        }
+    }
+    let fresh = if a.has("--fresh-process") {
+        Some(true)
+    } else if a.has("--one-process") {
+        Some(false)
+    } else {
+        None
+    };
+    if bounded && fresh == Some(false) {
+        eprintln!("bench run: {ONE_PROCESS_BOUND}");
+        return 2;
+    }
+    if arms.is_empty() {
+        eprintln!("bench run: no arm of the roster takes these records\n\n{USAGE}");
+        return 2;
+    }
+    // What the run would measure, and nothing measured: the arms and the
+    // rungs as this run chose them, for a pairing that splits a row into
+    // slices and is held to covering it (`scripts/quick-gate.sh`).
+    // The scan floor's file: the top rung's records as this run writes
+    // them, the one figure the plan prints and the file is written to.
+    let floor_bytes = run::scan_floor_bytes(top, keys.key_len() + value_size);
+    if a.has("--print-plan") {
+        let rungs: Vec<String> = supdb_bench::ladder_from(bottom.unwrap_or(0), top)
+            .iter()
+            .map(u64::to_string)
+            .collect();
+        println!("arms {}", arms.join(","));
+        println!("rungs {}", rungs.join(","));
+        // The top the scale chose and the bytes of the scan floor's file,
+        // each from the records this run writes.
+        println!("top {top}");
+        println!("floor {floor_bytes}");
+        // The passes the run would take, `threads-held` among them where
+        // the row's threaded mixes are on.
+        println!(
+            "passes {}",
+            passes
+                .unwrap_or_else(|| run::Passes::of(scale))
+                .on()
+                .join(",")
+        );
+        return 0;
+    }
     let out = PathBuf::from(a.get("--out").unwrap_or("runs"));
 
     // The root and, under a bound, the scan floor's file first: the file
@@ -885,8 +1085,7 @@ fn cmd_run(a: Args) -> i32 {
         }
     };
     if bounded {
-        let bytes = run::scan_floor_bytes(top, run::VALUE_SIZE);
-        let path = match run::write_scan_floor(&root, bytes) {
+        let path = match run::write_scan_floor(&root, floor_bytes) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("bench run: the scan floor's file: {e}");
@@ -918,6 +1117,9 @@ fn cmd_run(a: Args) -> i32 {
     let mut plan = run::Plan::new(scale, arms, top, machine.cpus);
     plan.bound = bound;
     plan.ops_div = if bounded { ops_div } else { 1 };
+    // Bounded, and no divisor named: each rung's follows its store's ratio
+    // to the bound, from the default as the base (`Plan::at_rung`).
+    plan.ratio_div = bounded && a.get("--ops-div").is_none();
     if let Some(b) = bottom {
         plan.bottom = b;
     }
@@ -925,30 +1127,14 @@ fn cmd_run(a: Args) -> i32 {
         plan.reps = r as usize;
     }
     plan.keys = keys;
-    // A row of some passes is not a row of the series: the gate's window
-    // and the figures read `<out>/<scale>/`, and a row there that lacks most
-    // of its quantities would stand in both as one of the last ten. It is
-    // written under `<out>/passes/<scale>/`, its ledger beside it.
-    let out = if let Some(list) = a.get("--passes") {
-        match run::Passes::parse(list) {
-            Ok(p) => plan.passes = p,
-            Err(e) => {
-                eprintln!("{e}\n\n{USAGE}");
-                return 2;
-            }
-        }
-        out.join("passes")
-    } else {
-        out
-    };
-    if a.has("--fresh-process") {
-        plan.fresh_process = true;
-    } else if a.has("--one-process") {
-        plan.fresh_process = false;
+    plan.value_size = value_size;
+    plan.compress = compress;
+    if let Some(p) = passes {
+        plan.passes = p;
     }
-    if plan.bound.is_some() && !plan.fresh_process {
-        eprintln!("bench run: {ONE_PROCESS_BOUND}");
-        return 2;
+    let out = if some_passes { out.join("passes") } else { out };
+    if let Some(f) = fresh {
+        plan.fresh_process = f;
     }
 
     // The rungs, not just the top: with a bottom set, the top alone does not
@@ -956,7 +1142,7 @@ fn cmd_run(a: Args) -> i32 {
     // run that never finishes leaves behind.
     let rungs = supdb_bench::ladder_from(plan.bottom, top);
     eprintln!(
-        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{})",
+        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{}{})",
         scale.as_str(),
         machine.cpu_model,
         plan.reps,
@@ -973,7 +1159,11 @@ fn cmd_run(a: Args) -> i32 {
         match plan.keys {
             supdb_bench::workload::KeyShape::Numbered => String::new(),
             k => format!(", {} for keys", k.name()),
-        }
+        },
+        run::left_out(&plan)
+            .iter()
+            .map(|(a, why)| format!("; {a} left out: {why}"))
+            .collect::<String>()
     );
     let mut log = |s: &str| eprintln!("{s}");
     match run::run(&plan, machine, &mut log, Some(&out), &root, None) {

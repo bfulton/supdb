@@ -10,8 +10,8 @@ name: ooc-hosted
 # (bench/src/bound.rs). The row's
 # class is this runner's with the bound in it: it is compared to its own
 # class's history alone and never to a cell from any other machine
-# (bench/CLAUDE.md), and until three rows of the class exist the gate can
-# only say "no band yet". The row, the gate's verdict and the figures are
+# (bench/CLAUDE.md), and until the class has a window of ten rows the gate
+# can only say "not judged". The row, the gate's verdict and the figures are
 # artifacts; committing a row is a person's decision.
 #
 # The defaults keep a run inside the six hours a hosted job has: the

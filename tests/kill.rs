@@ -2,8 +2,9 @@
 //! acknowledged is in the store it left, the one batch it may have been
 //! inside is whole or absent, and nothing beyond it exists. This is what
 //! "durable" is held to -- process death, with the device's word taken for
-//! what it synced; power loss, where a device may lie about its sync, needs
-//! a rig that pulls the plug and is out of scope here (`docs/engine.md`).
+//! what it synced. Power loss, where what no sync covered is lost or torn,
+//! is held by `tests/power.rs` through the tests' file layer
+//! (`tests/cutfs`, `docs/engine.md`, "Crash injection").
 //!
 //! The test runs itself as the child: the test binary, told through the
 //! environment where the store is, opens it durable (`SyncPolicy::Always`,
@@ -20,7 +21,7 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use supdb::{Db, Options, SyncPolicy};
@@ -32,13 +33,6 @@ const ENV: &str = "SUPDB_KILL_CHILD";
 const BATCH: u32 = 100;
 const ROUNDS: u32 = 10;
 const TEST: &str = "a_killed_writers_acknowledged_batches_are_all_there";
-
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-kill-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 fn key(batch: u32, j: u32) -> Vec<u8> {
     format!("b{batch:08}-{j:04}").into_bytes()
@@ -78,7 +72,7 @@ fn a_killed_writers_acknowledged_batches_are_all_there() {
     let exe = std::env::current_exe().unwrap();
     let mut seed = 0x5EED_u64;
     for round in 0..ROUNDS {
-        let d = dir(&format!("{round}"));
+        let d = common::scratch(&format!("{round}"));
         let mut c = Command::new(&exe)
             .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
             .env(ENV, &d)
@@ -219,7 +213,7 @@ fn a_killed_buffered_writer_loses_nothing_it_acknowledged() {
         buffered_child(Path::new(&d));
     }
     let exe = std::env::current_exe().unwrap();
-    let d = dir("buffered");
+    let d = common::scratch("buffered");
     let mut c = Command::new(&exe)
         .args(["--exact", BUFFERED_TEST, "--nocapture", "--test-threads=1"])
         .env(BUFFERED_ENV, &d)

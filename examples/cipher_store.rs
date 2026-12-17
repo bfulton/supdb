@@ -74,7 +74,7 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
-fn fill(mut db: Db, keys: u32) -> std::io::Result<()> {
+fn fill(mut db: Db, keys: u32) -> supdb::Result<()> {
     let value = [0x61u8; 100];
     for i in 0..keys {
         db.put(format!("{i:016}").as_bytes(), &value);
@@ -98,7 +98,7 @@ fn dir_bytes(dir: &Path) -> u64 {
 
 /// The store opened and one key read, in milliseconds, the least of
 /// `reps`.
-fn open_ms(dir: &Path, opts: impl Fn() -> Options, reps: usize) -> std::io::Result<f64> {
+fn open_ms(dir: &Path, opts: impl Fn() -> Options, reps: usize) -> supdb::Result<f64> {
     let mut best = f64::MAX;
     for _ in 0..reps {
         let t = Instant::now();
@@ -111,7 +111,7 @@ fn open_ms(dir: &Path, opts: impl Fn() -> Options, reps: usize) -> std::io::Resu
     Ok(best)
 }
 
-fn main() -> std::io::Result<()> {
+fn main() -> supdb::Result<()> {
     let mut args = std::env::args().skip(1);
     let keys: u32 = args
         .next()

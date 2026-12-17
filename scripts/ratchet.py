@@ -119,6 +119,18 @@ def door_libc(text, path):
     return out
 
 
+def hidden(text, path):
+    # item class note: each item the library as it ships carries hidden from
+    # its docs. A key is the item; a new one is growth, whatever its class.
+    out = {}
+    for n, c in rows(text, path, 3):
+        k = c[0]
+        if k in out:
+            raise ValueError(f"{path} line {n}: {c[0]} listed twice")
+        out[k] = 1
+    return out
+
+
 def cost_entries(text, path):
     # Type::fn probes | Type::fn - reason: an entry point counted by a probe
     # is held by the cost job; one with a reason in place of a probe is an
@@ -135,6 +147,53 @@ def cost_entries(text, path):
             out[c[0]] = 1
         else:
             out[c[0]] = 0
+    return out
+
+
+UNREACHED_KINDS = (
+    "untested",
+    "failure",
+    "defect",
+    "platform",
+    "switch",
+    "arm",
+    "diagnostic",
+    "compiler",
+    "race",
+)
+
+
+def unreached(text, path):
+    # file function count kind reason: a function's lines the test group's
+    # run reaches none of. A key is (file, function), so lines moved to
+    # another function are lines unreached where there were none; a kind is
+    # one the list's head names, and every kind but "untested" gives its
+    # reason.
+    out = {}
+    for n, c in rows(text, path, 4):
+        k = f"{c[0]} {c[1]}"
+        if k in out:
+            raise ValueError(f"{path} line {n}: a function listed twice: {k}")
+        if c[3] not in UNREACHED_KINDS:
+            raise ValueError(f"{path} line {n}: a kind the list does not have: {c[3]}")
+        if c[3] != "untested" and (len(c) < 5 or not c[4].strip()):
+            raise ValueError(f"{path} line {n}: {k} is {c[3]} and gives no reason")
+        out[k] = number(path, n, c[2])
+    return out
+
+
+def sleeps(text, path):
+    # file scope count reason: the sleeps a test keeps, by the scope they
+    # lie in, each with why no count can stand in for it. A key is (file,
+    # scope), so a sleep moved to another function is a new one.
+    out = {}
+    for n, c in rows(text, path, 4):
+        k = f"{c[0]} {c[1]}"
+        if k in out:
+            raise ValueError(f"{path} line {n}: a scope listed twice: {k}")
+        if not c[3].strip():
+            raise ValueError(f"{path} line {n}: {k} gives no reason")
+        out[k] = number(path, n, c[2])
     return out
 
 
@@ -157,10 +216,46 @@ REGISTRY = {
         cost_entries,
         "the cost job (tests/source.rs, scripts/cost.sh): each entry point with a reason in place of a probe is uncounted",
     ),
+    "tests/data/hidden.txt": (
+        hidden,
+        "the hidden set (tests/source.rs): each item the library as it ships carries hidden from its docs",
+    ),
+    "tests/data/sleeps.txt": (
+        sleeps,
+        "the sleeps (tests/source.rs): each sleep a test keeps is a wait no count stands in for",
+    ),
+    "tests/data/unreached.txt": (
+        unreached,
+        "the cover group (scripts/cover.sh): each line of the engine's no test reaches is one a test is owed",
+    ),
 }
 
 # Text files under tests/data that are no list held here, each with why.
-NOT_HELD = {}
+NOT_HELD = {
+    "tests/data/v0.1.0/files-cipher/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/files-cipher/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/files-clear/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/files-clear/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/gen.rs": "the program that wrote the v0.1.0 stores (tests/v010.rs); no list",
+    "tests/data/v0.1.0/make.sh": "the script that rebuilds the v0.1.0 stores (tests/v010.rs); no list",
+    "tests/data/v0.1.0/onefile-cipher/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/onefile-cipher/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/onefile-clear/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/onefile-clear/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v4/COMMIT": "the commit whose engine wrote the format-4 and 5 stores (tests/v4.rs); no list",
+    "tests/data/v4/files-clean/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/files-clean/segments.txt": "what each segment of a store of format 4 holds, read by tests/v4.rs, web/fixture.test.mjs and scripts/layout.py; no list",
+    "tests/data/v4/files-clean/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
+    "tests/data/v4/files-crashed/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/files-crashed/segments.txt": "what each segment of a store of format 4 holds, read by tests/v4.rs, web/fixture.test.mjs and scripts/layout.py; no list",
+    "tests/data/v4/files-crashed/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
+    "tests/data/v4/gen.rs": "the program that writes the format-4 and 5 stores (tests/v4.rs); no list",
+    "tests/data/v4/make.sh": "the script that rebuilds the format-4 and 5 stores (tests/v4.rs); no list",
+    "tests/data/v4/onefile-clean/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/onefile-clean/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
+    "tests/data/v4/onefile-crashed/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
+    "tests/data/v4/onefile-crashed/store/LOCK": "a store of format 4 or 5, read by tests/v4.rs; no list",
+}
 
 
 def git(root, *args):

@@ -31,6 +31,21 @@ fn scans(blob: &Blob<MmapBytes>, starts: &[[u8; 16]], len: usize) -> (usize, u64
     (seen, std::hint::black_box(sum))
 }
 
+/// The segment's seed pinned for the count (scripts/cost.sh) where the
+/// engine takes it as an option (`cfg(supdb_testing)`), from
+/// `SUPDB_HASH_SEED`; a tree before it reads that in the library.
+#[cfg(supdb_testing)]
+fn seg_opts() -> SegmentOptions {
+    SegmentOptions {
+        seed: supdb_bench::engines::hash_seed_env().map(supdb::flatindex::Seed::from_words),
+        ..SegmentOptions::default()
+    }
+}
+#[cfg(not(supdb_testing))]
+fn seg_opts() -> SegmentOptions {
+    SegmentOptions::default()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let n: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
@@ -50,8 +65,8 @@ fn main() {
         inline_max: Options::default().inline_bytes,
         ..SegmentWrite::default()
     };
-    let mut w = SegmentWriter::create_with(&path, &SegmentOptions::default(), &write, 0)
-        .expect("the writer opens");
+    let mut w =
+        SegmentWriter::create_with(&path, &seg_opts(), &write, 0).expect("the writer opens");
     let mut kb = [0u8; 16];
     for i in 0..n {
         db_key_into(i, &mut kb);
@@ -60,7 +75,8 @@ fn main() {
         w.end().expect("the record ends");
     }
     w.finish(1).expect("the segment finishes");
-    let blob = Blob::open(MmapBytes::open(&path).expect("the segment maps")).expect("it opens");
+    let blob =
+        Blob::open(unsafe { MmapBytes::open(&path) }.expect("the segment maps")).expect("it opens");
     let mut g = KeyGen::new(KeyDist::Uniform, n, 0x1A7);
     let starts: Vec<[u8; 16]> = (0..count)
         .map(|_| {

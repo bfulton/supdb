@@ -95,6 +95,46 @@ pub struct Measurement {
     pub samples: Vec<f64>,
 }
 
+/// A cold cell whose premise failed in both its attempts
+/// (`run::ColdCell::Refused`): left out of the row's samples and named
+/// here, with both attempts' rounds slower against the rounds, their
+/// prices a get in nanoseconds, and the refusal's words. One rep's is the
+/// host's placement; every rep's at an arm's rung, the store's or the
+/// churn's, fails the gate (`gate::Report::cold_refused`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColdRefused {
+    pub arm: String,
+    pub size: u64,
+    pub rep: usize,
+    pub rounds: usize,
+    pub first_slower: usize,
+    pub first_cold_ns: f64,
+    pub first_unchurned_ns: f64,
+    pub slower: usize,
+    pub cold_ns: f64,
+    pub unchurned_ns: f64,
+    pub words: String,
+}
+
+impl ColdRefused {
+    pub fn describe(&self) -> String {
+        format!(
+            "{} at rep {} of {} keys, cold slower in {} and {} of {}, {:.0} ns a get against \
+             {:.0} and {:.0} against {:.0}",
+            self.arm,
+            self.rep,
+            self.size,
+            self.first_slower,
+            self.slower,
+            self.rounds,
+            self.first_cold_ns,
+            self.first_unchurned_ns,
+            self.cold_ns,
+            self.unchurned_ns
+        )
+    }
+}
+
 /// A pass the kernel killed under the run's bound (`run::PassOutcome`):
 /// the arm, the rung and the rep it was, the last phase it finished and
 /// what the group held at that phase's end. A row that carries one is
@@ -184,6 +224,9 @@ pub struct Row {
     /// the file, for a row every pass of which ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub killed: Vec<Kill>,
+    /// The cold cells the premise refused (`ColdRefused`), each no sample.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold_refused: Vec<ColdRefused>,
     /// The sittings after the first of a resumed run (`Resumption`):
     /// empty, and absent, for a run in one sitting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -193,6 +236,21 @@ pub struct Row {
     /// those rows' bytes stand as they were written.
     #[serde(default, skip_serializing_if = "KeyShape::is_numbered")]
     pub keys: KeyShape,
+    /// The bytes of each value (`Plan::value_size`): absent from the file
+    /// at the suite's hundred, which every row before the field was of.
+    #[serde(
+        default = "default_value_size",
+        skip_serializing_if = "is_default_value_size"
+    )]
+    pub value_size: usize,
+    /// The fraction of each value that compresses (`Plan::compress`):
+    /// absent from the file at the suite's half, which every row before
+    /// the field was of.
+    #[serde(
+        default = "default_compress",
+        skip_serializing_if = "is_default_compress"
+    )]
+    pub compress: f64,
     /// The flags every engine was compiled with (`run::build`): absent from
     /// the file for the rows before it, whose C and C++ comparators had
     /// `cc`'s frame pointers and the host compiler's protections that the
@@ -200,6 +258,27 @@ pub struct Row {
     /// (`bench/.cargo/config.toml`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub build: String,
+    /// The roster's arms the row runs without, each with why: an arm that
+    /// cannot take the keys' shape (`engines::left_out`). Absent from the
+    /// file where none is, every row before the field among them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<(String, String)>,
+}
+
+fn default_value_size() -> usize {
+    crate::run::VALUE_SIZE
+}
+
+fn is_default_value_size(v: &usize) -> bool {
+    *v == crate::run::VALUE_SIZE
+}
+
+fn default_compress() -> f64 {
+    crate::run::COMPRESS
+}
+
+fn is_default_compress(c: &f64) -> bool {
+    *c == crate::run::COMPRESS
 }
 
 impl Row {
@@ -256,13 +335,51 @@ impl Row {
     /// the numbered ones appends their shape last (`/kids`): the shape
     /// decides which form of a partition an engine can serve its reads
     /// from, so two shapes are two series, and a row of numbered keys
-    /// keeps the class it had before the shape was a parameter.
+    /// keeps the class it had before the shape was a parameter. A row of
+    /// values of another length (`/v1024`) or another compressibility
+    /// (`/c0`, the fraction as given) is a series of its own the same way, and the
+    /// suite's own values add nothing.
     pub fn class(&self) -> String {
-        let class = self.machine.class();
+        self.shape_of(self.machine.class())
+    }
+
+    /// The class without the bound: the rows of one machine and one shape
+    /// of keys and values under several bounds, which the figure of a
+    /// bounded read against the store's ratio to its bound reads together
+    /// (`figures::render_ratios`).
+    pub fn class_unbounded(&self) -> String {
+        let mut m = self.machine.clone();
+        m.mem_limit_bytes = None;
+        self.shape_of(m.class())
+    }
+
+    fn shape_of(&self, machine: String) -> String {
+        let mut class = machine;
+        // Every shape but the numbered keys is a series of its own, named
+        // by its suffix; a shape added to the enum does not compile here
+        // until it is classed.
         match self.keys {
-            KeyShape::Numbered => class,
-            k => format!("{class}/k{}", k.name()),
+            KeyShape::Numbered => {}
+            k @ (KeyShape::Ids | KeyShape::Long) => class = format!("{class}/k{}", k.name()),
         }
+        if !is_default_value_size(&self.value_size) {
+            class = format!("{class}/v{}", self.value_size);
+        }
+        if !is_default_compress(&self.compress) {
+            // As given: a fraction rounded to hundredths would put two
+            // compressibilities in one series.
+            class = format!("{class}/c{}", self.compress);
+        }
+        class
+    }
+
+    /// Whether the row is of the suite's own shape: numbered keys and
+    /// values of its length and compressibility, the series the
+    /// documents' figures are of.
+    pub fn suite_shape(&self) -> bool {
+        self.keys.is_numbered()
+            && is_default_value_size(&self.value_size)
+            && is_default_compress(&self.compress)
     }
 }
 
@@ -382,9 +499,13 @@ mod tests {
                 device: Some("vda".into()),
             },
             killed: vec![],
+            cold_refused: vec![],
             resumptions: vec![],
             keys: KeyShape::Numbered,
+            value_size: crate::run::VALUE_SIZE,
+            compress: crate::run::COMPRESS,
             build: "rustflags: -Ctarget-cpu=x86-64-v3".into(),
+            left_out: Vec::new(),
             measurements: vec![Measurement {
                 workload: "read".into(),
                 arm: "supdb".into(),
@@ -417,6 +538,17 @@ mod tests {
     fn a_key_shape_is_its_own_class() {
         let mut row = Row::read(&first_banked_row()).unwrap();
         assert_eq!(row.keys, KeyShape::Numbered, "a row from before the field");
+        assert_eq!(
+            row.value_size,
+            crate::run::VALUE_SIZE,
+            "a row from before the field"
+        );
+        assert_eq!(
+            row.compress,
+            crate::run::COMPRESS,
+            "a row from before the field"
+        );
+        assert!(row.suite_shape());
         let base = row.class();
         assert_eq!(base, row.machine.class());
         let text = serde_json::to_string(&row).unwrap();
@@ -433,6 +565,37 @@ mod tests {
         assert_eq!(row.class(), format!("{base}/b1536m/kids"));
         row.keys = KeyShape::Numbered;
         assert_eq!(row.class(), format!("{base}/b1536m"));
+        // A value's length and compressibility, after the keys, and only
+        // where they are not the suite's.
+        row.keys = KeyShape::Ids;
+        row.value_size = 1024;
+        assert_eq!(row.class(), format!("{base}/b1536m/kids/v1024"));
+        row.compress = 0.0;
+        assert_eq!(row.class(), format!("{base}/b1536m/kids/v1024/c0"));
+        assert!(!row.suite_shape());
+        let text = serde_json::to_string(&row).unwrap();
+        let back: Row = serde_json::from_str(&text).unwrap();
+        assert_eq!((back.value_size, back.compress), (1024, 0.0));
+        row.keys = KeyShape::Numbered;
+        row.value_size = crate::run::VALUE_SIZE;
+        assert_eq!(row.class(), format!("{base}/b1536m/c0"));
+        row.compress = 0.333;
+        assert_eq!(row.class(), format!("{base}/b1536m/c0.333"));
+        row.compress = 0.334;
+        assert_eq!(row.class(), format!("{base}/b1536m/c0.334"));
+        // Every shape of the enum, numbered or not: a shape the match below
+        // does not name does not compile, and every one but the numbered
+        // keys is a class of its own, never the numbered series'.
+        row.compress = crate::run::COMPRESS;
+        for k in [KeyShape::Numbered, KeyShape::Ids, KeyShape::Long] {
+            row.keys = k;
+            let want = match k {
+                KeyShape::Numbered => format!("{base}/b1536m"),
+                KeyShape::Ids => format!("{base}/b1536m/kids"),
+                KeyShape::Long => format!("{base}/b1536m/klong"),
+            };
+            assert_eq!(row.class(), want, "{k:?}");
+        }
     }
 
     /// A row from before the build was recorded reads with none and writes

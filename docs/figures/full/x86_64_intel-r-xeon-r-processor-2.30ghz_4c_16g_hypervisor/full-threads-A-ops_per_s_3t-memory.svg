@@ -2,7 +2,7 @@
 <rect width="760" height="420" fill="white"/>
 <text x="72" y="28" font-size="15" font-weight="600">At 3×10⁶ keys supdb is 1.3× ahead of FASTER</text>
 <text x="72" y="47" font-size="12">Reads and updates from several threads (50/50, scrambled zipfian), aggregate throughput on 3 threads, in memory until a checkpoint, to 3×10⁶ keys</text>
-<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor · acf1c2a · 2026-12-04 · median with 95% CI over 7 reps</text>
+<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor · acf1c2a · 2026-12-04 · median and its 98% interval over 7 reps</text>
 <line x1="72" y1="372" x2="610" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="72" y1="88" x2="72" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="88.3" y1="372" x2="88.3" y2="378" stroke="#c8c8c8" stroke-width="1"/>
@@ -24,8 +24,8 @@
 <line x1="67" y1="88.0" x2="72" y2="88.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">15M</text>
 <text x="10" y="80" font-size="11" text-anchor="start" fill="#6b6b6b">ops/s</text>
-<path d="M88.3,220.0 L185.7,192.9 L292.3,167.7 L389.7,188.1 L496.3,222.2 L593.7,238.8 L593.7,260.2 L496.3,245.1 L389.7,221.1 L292.3,270.8 L185.7,227.0 L88.3,279.3 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M88.3,214.2 L185.7,177.4 L292.3,187.8 L389.7,150.3 L496.3,180.9 L593.7,219.3 L593.7,248.2 L496.3,225.4 L389.7,220.3 L292.3,256.4 L185.7,248.2 L88.3,243.4 Z" fill="#1b1b1b" fill-opacity="0.10"/>
+<path d="M88.3,196.7 L185.7,141.9 L292.3,149.6 L389.7,187.3 L496.3,218.1 L593.7,212.7 L593.7,265.9 L496.3,251.3 L389.7,255.5 L292.3,277.5 L185.7,247.4 L88.3,304.8 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M88.3,192.4 L185.7,120.7 L292.3,113.3 L389.7,136.1 L496.3,174.7 L593.7,203.7 L593.7,258.4 L496.3,240.5 L389.7,267.6 L292.3,263.6 L185.7,269.1 L88.3,244.5 Z" fill="#1b1b1b" fill-opacity="0.10"/>
 <path d="M88.3,242.2 L185.7,206.4 L292.3,231.9 L389.7,207.1 L496.3,232.8 L593.7,257.0 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
 <path d="M88.3,230.6 L185.7,229.1 L292.3,242.3 L389.7,192.1 L496.3,201.9 L593.7,228.3 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
 <text x="618.0" y="232.3" font-size="11" fill="#1b1b1b">supdb (in memory until a sync)</text>

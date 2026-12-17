@@ -8,19 +8,13 @@
 //! the records-first one the writer streams). Then the browser's contract is run literally: a source that
 //! serves only what was ensured, and nothing else, is enough.
 
+mod common;
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use supdb::blob::{open_probe, open_sparse_fence_ranges, open_sparse_ranges};
 use supdb::SegmentWriter;
 use supdb::{Blob, Bytes, MmapBytes, SegmentOptions, SparseBlob};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-dicttest-{name}"));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("scratch dir");
-    d.join("index.supdb")
-}
 
 /// A byte source that cannot lend and remembers every read.
 struct Recording {
@@ -233,8 +227,9 @@ fn expected(whole: &Blob<MmapBytes>, lo: &[u8], hi: Option<&[u8]>) -> Vec<(Vec<u
 }
 
 fn check_shape(path: &Path, all: &[(Vec<u8>, Vec<Vec<u8>>)], shape: &str) {
-    let whole = Blob::open(MmapBytes::open(path).unwrap()).expect("whole open");
-    let lending = SparseBlob::open(MmapBytes::open(path).unwrap()).expect("sparse open, lending");
+    let whole = Blob::open(unsafe { MmapBytes::open(path) }.unwrap()).expect("whole open");
+    let lending =
+        SparseBlob::open(unsafe { MmapBytes::open(path) }.unwrap()).expect("sparse open, lending");
     let log = Rc::new(RefCell::new(Vec::new()));
     let sparse = SparseBlob::open(Recording {
         data: std::fs::read(path).unwrap(),
@@ -380,13 +375,13 @@ fn check_shape(path: &Path, all: &[(Vec<u8>, Vec<Vec<u8>>)], shape: &str) {
 #[test]
 fn sparse_ranges_agree_with_the_whole_reader_and_read_exactly_their_plans() {
     let all = keys_and_values(700);
-    let blocks = scratch("blocks");
+    let blocks = common::scratch("blocks").join("index.supdb");
     build_blocks(&blocks, &all);
     check_shape(&blocks, &all, "blocks");
-    let seg = scratch("segment");
+    let seg = common::scratch("segment").join("index.supdb");
     build_segment(&seg, &all);
     check_shape(&seg, &all, "segment");
-    let compact = scratch("segment-compact");
+    let compact = common::scratch("segment-compact").join("index.supdb");
     build_segment_opts(&compact, &all, 256, true);
     check_shape(&compact, &all, "compact records");
 }
@@ -401,7 +396,7 @@ fn the_sparse_open_reads_header_fence_and_block_table_only() {
         ),
         ("segment", build_segment),
     ] {
-        let path = scratch(&format!("open-{shape}"));
+        let path = common::scratch(&format!("open-{shape}")).join("index.supdb");
         build(&path, &all);
         let data = std::fs::read(&path).unwrap();
         let object_len = data.len() as u64;
@@ -469,11 +464,11 @@ fn a_source_that_serves_only_what_was_ensured_is_enough() {
     // ensure phase one, plan phase two, ensure it, walk; then ensure a key's
     // blocks and read its values. No read may land outside an ensured range.
     let all = keys_and_values(1500);
-    let path = scratch("ensured");
+    let path = common::scratch("ensured").join("index.supdb");
     build_segment(&path, &all);
     let data = std::fs::read(&path).unwrap();
     let object_len = data.len() as u64;
-    let whole = Blob::open(MmapBytes::open(&path).unwrap()).unwrap();
+    let whole = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap();
 
     let src = Ensured {
         data: data.clone(),
@@ -595,8 +590,14 @@ fn a_source_that_serves_only_what_was_ensured_is_enough() {
 fn a_resident_directory_plans_no_first_phase_and_agrees() {
     let all = keys_and_values(700);
     for (shape, path) in [
-        ("blocks", scratch("resident-blocks")),
-        ("segment", scratch("resident-seg")),
+        (
+            "blocks",
+            common::scratch("resident-blocks").join("index.supdb"),
+        ),
+        (
+            "segment",
+            common::scratch("resident-seg").join("index.supdb"),
+        ),
     ] {
         if shape == "blocks" {
             build_blocks(&path, &all);
@@ -605,7 +606,7 @@ fn a_resident_directory_plans_no_first_phase_and_agrees() {
         }
         let data = std::fs::read(&path).unwrap();
         let object_len = data.len() as u64;
-        let whole = Blob::open(MmapBytes::open(&path).unwrap()).unwrap();
+        let whole = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap();
         let head = data[..open_probe() as usize].to_vec();
         let src = Ensured {
             data: data.clone(),

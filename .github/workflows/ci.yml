@@ -3,10 +3,13 @@ name: ci
 # Two questions are answered here. The engine's jobs -- build, test, lint,
 # the wasm module, the ARM cross-build -- say whether the code is sound. The
 # `bench` group in the same matrix says whether the suite in bench/ still
-# builds and passes its own tests against this engine, and the `quick` job
-# measures: one quick-scale run of every arm on each hosted platform, gated
-# against the committed series in bench/runs/, with the figures drawn from
-# the row it wrote.
+# builds and passes its own tests against this engine, and the `quick` jobs
+# measure: the suite at the run's head against the suite at its base, every
+# arm of a quick row alternated a process at a time on runners a sitting
+# of a slice of the row each, read as one family (bench/scripts/quick-gate.sh); the head's
+# rounds then read against the committed series in bench/runs/ as a report
+# of drift, with the figures drawn from them. The `quick-row` legs take the
+# series' rows: one quick-scale run of every arm on each hosted platform.
 #
 # A change is checked and measured once: by the run started on its branch,
 # with main brought in, before its request is opened. Nothing here runs on
@@ -34,9 +37,22 @@ on:
         description: 'Keys for the quick job: numbered (the default) or ids, random 64-bit ids'
         required: false
         default: ''
+      base:
+        description: 'The commit the quick gate pairs the head against (scripts/base.sh takes its merge-base with the head); main by default'
+        required: false
+        default: 'origin/main'
 
 permissions:
   contents: read
+
+# A pull request's run would be superseded by the next push's, and its jobs
+# cancelled: the quick gate's slices are hours of runners a run. No pull
+# request starts one now, and every run, a tag and a dispatch, is a group
+# of its own by its own id and runs whole: a group by the commit would put
+# a tag on a branch's head and a dispatch on it in one group.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -73,11 +89,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # Every job here has a limit, since one without runs to GitHub's six
     # hours: `cross-arm` sat that long in its `apt-get` once, and the run
-    # stayed open until the limit cancelled it. Each is a few times its
-    # job's longest run on a hosted runner: this one takes twenty-five to
-    # thirty-five minutes, and fifty-five on a macOS runner three times
-    # slower than usual at RocksDB's build.
-    timeout-minutes: 120
+    # stayed open until the limit cancelled it. Each is drawn from its
+    # job's longest run on a hosted runner. This one is the Linux leg's: it
+    # passed in 61 to 109 minutes on ubuntu-24.04 (runs 48961136427 and
+    # 48835100437), and twice ran out at 120, once at 01d893a0 (run
+    # 48933121749) and once at 7e233541 (run 48991082521), whose groups ran
+    # 1.0 to 1.8 times their passing run's, binary by binary, the
+    # fsync-heavy ones the most, and the same binaries timed alike at both
+    # commits on one machine; that run would have ended near 145 minutes,
+    # and the limit holds it with a fifth to spare.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,20 +134,171 @@ jobs:
       # `scripts/check.sh` is the single definition of what this project
       # checks, so a contributor running it locally runs exactly this.
       - name: Build, test and lint the engine and the suite
-        run: sh scripts/check.sh build test stride onefile lint bench
+        run: sh scripts/check.sh build test stride onefile lint ships bench
       - name: The machine, as a row records it
         run: ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
 
+  quick-build:
+    # The quick gate's two builds (bench/scripts/quick-gate.sh): the suite
+    # at the run's head and at its base, built once here and handed to the
+    # slices, which pair them on runners of their own; the base is the one
+    # scripts/base.sh decides from the dispatch's `base` (main by default)
+    # or a tag's push, as the lists' and the cost job's is, and the step
+    # prints it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: libclang, for bindgen
+        run: sh bench/scripts/libclang.sh
+      # FASTER is a comparator too, and not a crate: the script fetches its
+      # sources at the pinned commit and installs the libraries they link.
+      # It does nothing off Linux x86-64, where there is no `faster` arm.
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      # `workspace -> target`, the target a path inside its workspace: see
+      # the `test` job. The key is shared.
+      # Every job that builds the suite's release binary and nothing else
+      # builds the same dependencies, and under the action's default, a key
+      # by the job's name, each kept a copy of them: one round of the
+      # workflows that run by hand saved that build four times, the
+      # repository passed GitHub's ten gigabytes, and what GitHub evicted,
+      # by last read, included two caches a pull request was using. Under
+      # one key the first of those jobs to run saves the cache and the rest
+      # restore it. A job that restores a key whole saves nothing, so a job
+      # that builds anything beside the binary keeps a key of its own, as
+      # `rocksdb-alloc` does, or what it alone builds would never be
+      # cached. `bench/scripts/workflows.sh` holds both.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bench -> target
+          shared-key: bench
+      - name: The head's and the base's binaries
+        env:
+          QUICK_PHASE: build
+          SUPDB_BASE: ${{ inputs.base }}
+          SUPDB_PUSH_BEFORE: ${{ github.event.before }}
+        run: sh scripts/check.sh quick
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quick-bin
+          path: bench/quick-gate/bin/
+
+  quick-slice:
+    # One sitting of one slice of the quick row, the two builds alternated
+    # a process at a time on this runner; the slice's other sitting, the
+    # order flipped, on a runner of its own, so that a sitting fits a job.
+    # Within a sitting both builds run on one host, so the host's speed is
+    # common to both sides of every round's ratio, and the read holds the
+    # two sittings to lean the same way.
+    needs: quick-build
+    runs-on: ubuntu-24.04
+    # Measured on run 48835100437, both builds running the threaded
+    # passes: a round took 1.8 minutes (low-buffered) to 8.3 (top-lmdb), and
+    # a sitting is about 21 rounds. The durable LMDB arm at 300,000 keys is
+    # about 200 s a process there, inferred as the slice's time less its
+    # supdb arms', not timed alone; its forty rounds would not fit one job.
+    # Expected minutes a job: top-lmdb 165, top-rocksdb 140, top-buffered
+    # 122, low-rocksdb 64, low-lmdb 42, low-buffered 38, as measured with
+    # supdb-forms in top-rocksdb and low-lmdb; with it out of the roster,
+    # top-rocksdb is inferred at about 128 (a supdb arm's 14-20 s a process,
+    # two processes a round, 21 rounds) and low-lmdb at under 42, not timed. A job past four fifths of the limit is a finding
+    # before it is a timeout.
+    timeout-minutes: 250
+    strategy:
+      fail-fast: false
+      matrix:
+        # bench/scripts/quick-slices.txt's names: a name it lacks is refused
+        # by the slice, and a slice or a sitting of it missing here is a
+        # read refused for want of its sittings.
+        slice: [low-lmdb, low-rocksdb, low-buffered, top-lmdb, top-rocksdb, top-buffered]
+        sitting: [base, head]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The libraries FASTER's arm links, which the binaries need here.
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quick-bin
+          path: bench/quick-gate/bin
+      - name: The slice's sitting
+        env:
+          QUICK_PHASE: slice
+          QUICK_SLICE: ${{ matrix.slice }}
+          QUICK_SITTING: ${{ matrix.sitting }}
+          ARMS: ${{ inputs.arms }}
+          KEYS: ${{ inputs.keys }}
+        run: sh scripts/check.sh quick
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: quick-slice-${{ matrix.slice }}-${{ matrix.sitting }}
+          if-no-files-found: ignore
+          path: bench/quick-gate/slices/
+
   quick:
-    # One quick-scale measurement on each hosted platform. It gates the
-    # change on the gate's terms -- worse than every one of the last ten
-    # rows of this runner's class in bench/runs/ -- and until that class has
-    # ten rows it fails on a kill alone, prints what it read against the
-    # rows the class has, and proves the runner, the gate and the renderer
-    # work end to end. Each leg's row and figures are published as an
-    # artifact, which is where the series takes the row from once the
-    # change is merged; a run of some arms says so beside its row
-    # (`partial`), and that row is a look and never the series'.
+    # The quick gate's verdict: every slice's sittings read as one family
+    # (bench/scripts/quick-gate.sh), the slices first held to being the
+    # whole row; then the head's rounds as one row against the banked rows,
+    # a report of drift, and the figures drawn from it, published as
+    # artifacts. Committing a row is a person's decision. It runs where the
+    # build or a slice did not pass, and refuses there for want of their
+    # binaries or sittings: skipped, the verdict would be none and read as
+    # no failure.
+    needs: [quick-build, quick-slice]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quick-bin
+          path: bench/quick-gate/bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: quick-slice-*
+          merge-multiple: true
+          path: bench/quick-gate/slices
+      - name: The verdict, the drift and the figures
+        env:
+          QUICK_PHASE: read
+          ARMS: ${{ inputs.arms }}
+          KEYS: ${{ inputs.keys }}
+        run: sh scripts/check.sh quick
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: quick-drift
+          if-no-files-found: ignore
+          path: |
+            bench/quick-gate/drift/
+            bench/quick-gate/figures/
+
+  quick-row:
+    # One quick-scale row on each hosted platform, the series'
+    # measurement beside the quick gate's pairing: read against the rows of
+    # this runner's class in bench/runs/ as a report of drift, failed on a
+    # gate that could not read (a kill leaves no row to read), and proving
+    # the runner, the gate and the renderer work end to end. Each leg's row
+    # and figures are published as an artifact, which is where the series
+    # takes the row from once the change is merged
+    # (bench/scripts/hosted_rows.py); a run of some arms says so beside its
+    # row (`partial`), and that row is a look and never the series'.
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +341,7 @@ jobs:
           shared-key: bench
       - name: One quick-scale run of every arm
         env:
+          QUICK_PHASE: row
           ARMS: ${{ inputs.arms }}
           KEYS: ${{ inputs.keys }}
         run: sh scripts/check.sh quick
@@ -206,7 +379,7 @@ jobs:
         run: sh bench/scripts/faster.sh
       # `workspace -> target`, the target a path inside its workspace: see
       # the `test` job. The key is the one every job that builds the
-      # suite's binary alone shares: see the `quick` job.
+      # suite's binary alone shares: see the `quick-row` job.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: bench -> target
@@ -219,9 +392,11 @@ jobs:
     # scripts/ratchet.py) against the commit the change is made on: a list
     # grown past what scripts/raises.txt declares fails. The tests in the
     # test job see one tree; this job sees the base as well, so it needs
-    # the whole history. A run started on a branch has no event's value to
-    # pass, and its base is where the branch left main (scripts/base.sh); a
-    # tag's push names its before.
+    # the whole history, and the pull requests' refs for the notes cited at
+    # commits no tree of main holds (scripts/cited.py). A run started on a
+    # branch has no event's value to pass, and its base is where the branch
+    # left main (scripts/base.sh), or the dispatch's `base` where it names
+    # one, as the quick gate reads it; a tag's push names its before.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -229,8 +404,16 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: The pull requests' refs
+        # A pull request's checkout leaves refs/remotes/pull/<n>/merge, on
+        # which the fetch of refs/remotes/pull/<n> fails: the checkout's
+        # refs there go first, its HEAD standing detached.
+        run: |
+          git for-each-ref --format='%(refname)' refs/remotes/pull/ | xargs -r -n1 git update-ref -d
+          git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'
       - name: The lists, against the base
         env:
+          SUPDB_BASE: ${{ inputs.base }}
           SUPDB_PUSH_BEFORE: ${{ github.event.before }}
         run: sh scripts/check.sh lists
 
@@ -281,6 +464,24 @@ jobs:
         run: sh scripts/tsan.sh --install
       - name: The concurrency tests under the sanitizer
         run: sh scripts/check.sh tsan
+
+  loom:
+    # The reader table's pins, the state pointer's publish and a shared
+    # table's stripes under the model checker, over the engine's own code
+    # (src/sync.rs), each model's red input -- the mutant that breaks what
+    # it holds -- required to fail first.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: The lock-free protocols under the model checker
+        run: sh scripts/check.sh loom
 
   enc:
     # The encrypted comparators: LMDB's 1.0 line behind its page hook and
@@ -361,3 +562,58 @@ jobs:
       # writer to.
       - name: Build the reader and the floor, and test the decrypter
         run: sh scripts/check.sh wasm
+
+  cipher:
+    # Every test on the library built with its cipher (`cipher`), the
+    # feature off as the library ships: the `test` job's whole run on the
+    # other build, on each Linux architecture, where alone a store under a
+    # cipher is made. The `test` job's stride and onefile groups run on
+    # this build already; this is the plain run beside them.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    # The test group took 17.5 minutes of the x86 leg's run at 261404f,
+    # with its build before it; this group runs the same binaries on the
+    # other build, and a build from no cache of its own.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: Every test on the library built with its cipher
+        run: sh scripts/check.sh cipher
+
+  msrv:
+    # The crates built with the oldest toolchain the manifests say they
+    # support (`rust-version`): the library with its tests and examples,
+    # the library for the browser, and the suite. Every other job compiles
+    # with the toolchain rust-toolchain.toml names, and clippy's reading of
+    # the floor is of the standard library's record, not a build: it reads
+    # no dependency and no build script.
+    runs-on: ubuntu-24.04
+    # A build of the comparators with no cache to start from, since no
+    # other job builds with this toolchain or in this profile.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, which the group's own
+      # scripts run under, and the oldest one beside it, through
+      # scripts/deps.sh, so that no workflow names a version.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: The oldest supported toolchain
+        run: sh scripts/deps.sh oldest
+      - name: libclang, for bindgen
+        run: sh bench/scripts/libclang.sh
+      # FASTER is a comparator too, and not a crate: the suite's build needs
+      # its sources, which the script fetches at the pinned commit.
+      - name: FASTER, for the `faster` arm
+        run: sh bench/scripts/faster.sh
+      - name: The crates, built at their rust-version
+        run: sh scripts/check.sh msrv

@@ -10,40 +10,10 @@
 use std::path::PathBuf;
 use supdb::{Db, Options};
 
+mod capped;
 mod common;
-use common::{kv, partition_fences, seg_names, vf};
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-fences-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-/// Every key reads back its one value through the writer, and a scan of
-/// the whole store lists the keys in order, once each.
-fn hold_to(db: &Db, keys: &[Vec<u8>]) {
-    for k in keys {
-        let mut n = 0;
-        db.read_all(k, vf(&mut |_| n += 1))
-            .unwrap_or_else(|e| panic!("read of {:?}: {e}", String::from_utf8_lossy(k)));
-        assert_eq!(n, 1, "key {:?}", String::from_utf8_lossy(k));
-    }
-    let mut seen: Vec<Vec<u8>> = Vec::new();
-    db.scan(
-        b"",
-        usize::MAX,
-        kv(&mut |k, _| {
-            if seen.last().map(|l| l.as_slice()) != Some(k) {
-                seen.push(k.to_vec());
-            }
-        }),
-    )
-    .unwrap();
-    let mut want = keys.to_vec();
-    want.sort();
-    assert_eq!(seen, want, "the scan's keys");
-}
+use capped::{capped_store, hold_to, merging, piece_in, until, Fences, Held};
+use common::{kv, partition_fences, scratch, seg_names, vf, wait_for, wait_for_with, wait_past};
 
 /// A merge planned with fences a landing old. The planner takes the
 /// ranges due from the partitions standing, and the merge it starts
@@ -91,7 +61,10 @@ fn a_merge_planned_with_fences_a_landing_old_takes_the_partitions_standing_after
     // second piece's landing starts the merge, which is held before its
     // landing; the third's landing finds the range due again, its pieces
     // the merge's inputs, and plans a merge it must wait for.
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
     db.hold_merge_landing(true);
+    let mut joins_from = None;
     for round in 0..3u32 {
         for i in 0..400u32 {
             let k = format!("key-00000-{round}{i:04}").into_bytes();
@@ -103,18 +76,33 @@ fn a_merge_planned_with_fences_a_landing_old_takes_the_partitions_standing_after
         if round == 1 {
             db.plan_joins_merge(true);
         }
+        if round == 2 {
+            // The join's one way out its wake (`Reader::set_wait_floor`).
+            db.set_wait_floor(std::time::Duration::from_secs(30));
+            joins_from = Some(db.wake_counts().merge);
+        }
         db.seal().unwrap();
     }
-    let t = std::time::Instant::now();
-    while !db.merge_plan_joining() {
-        assert!(
-            t.elapsed().as_secs() < 30,
-            "the planner never waited to join the merge in flight"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    // Lifted once the join has parked: its flag is set before its first
+    // look, so a merge let go on the flag alone could end before the
+    // join's second look, which then never parked. The parks are counted
+    // from before the seal whose landing plans the join.
+    let from = joins_from.expect("the third seal's baseline");
+    wait_for(
+        "the planner never waited to join the merge in flight",
+        || db.merge_plan_joining() && db.wake_counts().merge.0 > from.0,
+    );
     db.hold_merge_landing(false);
     db.settle().unwrap();
+    // The join waited for the held merge's end, and the end woke it, as
+    // it wakes whoever waits for it rather than leave the wait to its
+    // clock (`Db::wake_counts`).
+    let (parks, woken) = db.wake_counts().merge;
+    let (parks, woken) = (parks - from.0, woken - from.1);
+    assert!(
+        parks > 0 && woken >= 1,
+        "the merge's end woke the join: {parks} parks, {woken} wakes"
+    );
     db.plan_joins_merge(false);
     db.settle().unwrap();
     let after = partition_fences(&d);
@@ -394,15 +382,10 @@ fn a_merge_writes_an_empty_partition_for_a_fence_no_input_key_lies_in() {
     db.seal().unwrap();
     // The three seals' files, written off the writer's thread; no
     // partition among them, since none can land under the hold.
-    let t = std::time::Instant::now();
-    while seg_names(&dir).len() < 3 {
-        assert!(
-            t.elapsed().as_secs() < 60,
-            "the seals' files: {:?}",
-            seg_names(&dir)
-        );
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    wait_for_with(
+        || seg_names(&dir).len() >= 3,
+        || format!("the seals' files: {:?}", seg_names(&dir)),
+    );
     let before: Vec<String> = seg_names(&dir);
     assert!(
         before.iter().all(|n| n.starts_with("seg-")),
@@ -615,6 +598,8 @@ fn a_store_read_with_no_merge_in_flight_plans_one_in_its_loop() {
             let (lo, _) = &fences[r];
             [lo.as_slice(), format!("-{round}{i:03}").as_bytes()].concat()
         };
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         let rounds = [1usize, 1, 2, 2];
         for (round, &r) in rounds.iter().enumerate() {
@@ -626,21 +611,17 @@ fn a_store_read_with_no_merge_in_flight_plans_one_in_its_loop() {
             db.commit().unwrap();
             db.seal().unwrap();
         }
-        let t = std::time::Instant::now();
-        while db.seal_waits().plans < plans0 + rounds.len() as u64 {
-            assert!(
-                t.elapsed().as_secs() < 30,
-                "the seals' landings never planned"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_for("the seals' landings never planned", || {
+            db.seal_waits().plans >= plans0 + rounds.len() as u64
+        });
         // Released with no scan: the held merge lands and plans nothing.
         db.hold_merge_landing(false);
-        let t = std::time::Instant::now();
-        while db.seal_waits().merges < merges0 + 1 {
-            assert!(t.elapsed().as_secs() < 30, "the held merge never landed");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_past("the held merge's landing", merges0, || {
+            db.seal_waits().merges
+        });
+        // Kept (tests/data/sleeps.txt): an absence over a window: no further
+        // merge before a scan; the loop's only mark of a look that planned
+        // nothing is its once-a-second quiet look.
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(
             db.seal_waits().merges,
@@ -651,15 +632,18 @@ fn a_store_read_with_no_merge_in_flight_plans_one_in_its_loop() {
         db.scan(b"", 5, kv(&mut |_, _| seen += 1)).unwrap();
         assert_eq!(seen, 5);
         let want = if idle { 2 } else { 1 };
-        let t = std::time::Instant::now();
-        while db.seal_waits().merges < merges0 + want {
-            assert!(
-                t.elapsed().as_secs() < 30,
-                "idle {idle}: {} merges landed, {want} expected",
-                db.seal_waits().merges - merges0
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_for_with(
+            || db.seal_waits().merges >= merges0 + want,
+            || {
+                format!(
+                    "idle {idle}: {} merges landed, {want} expected",
+                    db.seal_waits().merges - merges0
+                )
+            },
+        );
+        // Kept (tests/data/sleeps.txt): an absence over a window: no merge past
+        // the ones counted; the loop's only mark of a look that planned nothing
+        // is its once-a-second quiet look.
         std::thread::sleep(std::time::Duration::from_millis(50));
         let pieces = seg_names(&d)
             .iter()
@@ -762,6 +746,8 @@ fn a_merges_landing_plans_the_next_and_a_cap_lands_a_range_at_a_time() {
         // The merge's thread waits before returning while held, so the merge
         // the second seal's landing plans is in flight through the seals
         // after it, whose landings find it running and plan nothing.
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         let rounds: Vec<Vec<usize>> = if at_once {
             vec![vec![1, 2], vec![1, 2]]
@@ -781,14 +767,9 @@ fn a_merges_landing_plans_the_next_and_a_cap_lands_a_range_at_a_time() {
         }
         // Every seal landed durable and made its plan: the planner's count,
         // never the clock.
-        let t = std::time::Instant::now();
-        while db.seal_waits().plans < plans0 + rounds.len() as u64 {
-            assert!(
-                t.elapsed().as_secs() < 30,
-                "the seals' landings never planned"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_for("the seals' landings never planned", || {
+            db.seal_waits().plans >= plans0 + rounds.len() as u64
+        });
         assert_eq!(db.seal_waits().merges, merges0, "nothing landed while held");
         // Reads around: a landing plans the next merge only where the
         // store's scan life moved since the last landing.
@@ -801,15 +782,12 @@ fn a_merges_landing_plans_the_next_and_a_cap_lands_a_range_at_a_time() {
         // The segment work's own loop lands the merge and, with the chain,
         // plans and lands the next; a settle would join the merge itself and
         // plan nothing, so the loop is waited for by the merges it lands.
-        let t = std::time::Instant::now();
-        while db.seal_waits().merges < merges0 + merges {
-            assert!(
-                t.elapsed().as_secs() < 30,
-                "chain {chain} cap {cap} at once {at_once} scan {scan} writes {writes} gate {gate}: {} merges landed, {merges} expected",
-                db.seal_waits().merges - merges0
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_for_with(
+            || db.seal_waits().merges >= merges0 + merges,
+            || {
+                format!("chain {chain} cap {cap} at once {at_once} scan {scan} writes {writes} gate {gate}: {} merges landed, {merges} expected", db.seal_waits().merges - merges0)
+            },
+        );
         db.settle().unwrap();
         let pieces = seg_names(&d)
             .iter()
@@ -828,6 +806,147 @@ fn a_merges_landing_plans_the_next_and_a_cap_lands_a_range_at_a_time() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// The pieces on disk cut at range `r`'s fences, by their names.
+fn pieces_of(d: &std::path::Path, fences: &Fences, r: usize) -> usize {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let (lo, hi) = &fences[r];
+    let tail = format!(
+        "-{}-{}.sup",
+        hex(lo),
+        hi.as_deref().map(hex).unwrap_or_default()
+    );
+    seg_names(d)
+        .iter()
+        .filter(|n| n.starts_with("pcs-") && n.ends_with(&tail))
+        .count()
+}
+
+/// The capped run of due ranges a merge takes starts at the range that
+/// holds the most pieces (`Maint::cap_due`), not at the lowest key: of two
+/// ranges due at one plan, the higher, with four pieces, is merged before
+/// the lower, with two. A third range's merge is held in flight while the
+/// two are made due, and its landing's plan is the one read.
+#[test]
+fn a_capped_merge_takes_the_range_that_holds_the_most_pieces() {
+    let (d, db, keys, fences) = capped_store("cap-most");
+    let merges0 = db.seal_waits().merges;
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
+    db.hold_merge_landing(true);
+    let piece = |db: &mut Db, ranges: &[usize], keys: &[Vec<u8>]| {
+        piece_in(db, &fences, ranges, keys);
+        until("the seal's landing", &|| !db.in_flight().0);
+    };
+    for _ in 0..2 {
+        piece(&mut db, &[1], &keys);
+    }
+    until("the first range's merge", &|| {
+        db.stats().merges_in_flight == 1
+    });
+    for _ in 0..2 {
+        piece(&mut db, &[2, 3], &keys);
+    }
+    for _ in 0..2 {
+        piece(&mut db, &[3], &keys);
+    }
+    assert_eq!(
+        (pieces_of(&d, &fences, 2), pieces_of(&d, &fences, 3)),
+        (2, 4),
+        "the premise: both due, the higher holding more"
+    );
+    // A scan, so the landing plans the next merge (`merge_chains`); the
+    // merge it plans held before its landing, and nothing plans after it.
+    let mut seen = 0usize;
+    db.scan(b"", 5, kv(&mut |_, _| seen += 1)).unwrap();
+    db.hold_merge_plan(true);
+    db.hold_merge_landing(false);
+    until("the plan after the first merge", &|| db.merge_plan_waits());
+    assert_eq!(db.seal_waits().merges, merges0 + 1);
+    db.hold_merge_landing(true);
+    db.hold_merge_plan(false);
+    until("the second merge", &|| db.stats().merges_in_flight == 1);
+    db.hold_merge_plan(true);
+    db.hold_merge_landing(false);
+    until("the second merge's landing", &|| {
+        db.seal_waits().merges == merges0 + 2
+    });
+    until("its inputs gone", &|| {
+        pieces_of(&d, &fences, 2) == 0 || pieces_of(&d, &fences, 3) == 0
+    });
+    let left = (pieces_of(&d, &fences, 2), pieces_of(&d, &fences, 3));
+    // The segment work let go before the verdict, so that a test that
+    // fails ends.
+    db.hold_merge_plan(false);
+    assert_eq!(
+        left,
+        (2, 0),
+        "the range of four pieces was merged, the range of two left for the next plan"
+    );
+    db.flush().unwrap();
+    db.settle().unwrap();
+    hold_to(&db, &keys);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A writer that outruns the merges does not starve a range: three ranges
+/// take a piece each from every seal, merges land one at a time and slower
+/// than the seals, and each of the three is merged once before any is
+/// merged twice. Taken from the lowest key, the run merged the first
+/// range each time it reached the trigger and never reached the others.
+#[test]
+fn due_ranges_are_each_merged_once_before_any_is_merged_twice() {
+    let (d, db, keys, fences) = capped_store("cap-starve");
+    let all = [1usize, 2, 3];
+    let merges0 = db.seal_waits().merges;
+    let mut seen: std::collections::HashSet<String> = seg_names(&d).into_iter().collect();
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
+    db.hold_merge_landing(true);
+    let piece = |db: &mut Db, keys: &[Vec<u8>]| piece_in(db, &fences, &all, keys);
+    // Two seals make all three due, and the first merge is held in flight
+    // through two more.
+    for _ in 0..4 {
+        piece(&mut db, &keys);
+        until("the seal's landing", &|| !db.in_flight().0);
+    }
+    assert_eq!(db.stats().merges_in_flight, 1);
+    let mut merged: Vec<usize> = Vec::new();
+    for step in 0..4u64 {
+        // The merge in flight, held before its landing with its
+        // partition written: which range it took.
+        merged.push(merging(&d, &fences, &all, &mut seen));
+        // It lands, and the plan after it waits (a scan since the last
+        // landing, so that there is one: `merge_chains`).
+        let mut n = 0usize;
+        db.scan(b"", 5, kv(&mut |_, _| n += 1)).unwrap();
+        db.hold_merge_plan(true);
+        db.hold_merge_landing(false);
+        until("the plan after a merge", &|| db.merge_plan_waits());
+        assert_eq!(db.seal_waits().merges, merges0 + step + 1);
+        // The writer goes on: a piece more in every range, handed while
+        // the plan waits and landed beside the merge the plan starts.
+        piece(&mut db, &keys);
+        db.hold_merge_landing(true);
+        db.hold_merge_plan(false);
+        until("the next merge", &|| db.stats().merges_in_flight == 1);
+        until("the seal's landing", &|| !db.in_flight().0);
+    }
+    let mut first = merged[..3].to_vec();
+    first.sort_unstable();
+    assert_eq!(
+        first,
+        all.to_vec(),
+        "merged in turn {merged:?}: a range merged twice before another once"
+    );
+    db.hold_merge_landing(false);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    hold_to(&db, &keys);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The chain through a write-only stretch runs only where the writer's
@@ -975,6 +1094,8 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
             }
             k
         };
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         let rounds = [1usize, 1, 2, 2];
         for (round, &r) in rounds.iter().enumerate() {
@@ -1006,19 +1127,14 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
             }
             db.seal().unwrap();
         }
-        let t = std::time::Instant::now();
-        while db.seal_waits().plans < plans0 + rounds.len() as u64 {
-            assert!(
-                t.elapsed().as_secs() < 30,
-                "the seals' landings never planned"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_for("the seals' landings never planned", || {
+            db.seal_waits().plans >= plans0 + rounds.len() as u64
+        });
         assert_eq!(db.seal_waits().merges, merges0, "nothing landed while held");
         // The premise of the cases a state of the cache makes.
         match store {
             Store::BudgetBound => assert!(
-                db.cache_bindings() > 0,
+                db.stats().reader.cache_bindings > 0,
                 "{store:?}: the writer's budget bound"
             ),
             Store::FormsOff => assert!(
@@ -1027,22 +1143,22 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
                 db.forms_off_counts()
             ),
             Store::Covered => assert_eq!(
-                (db.cache_bindings(), db.forms_off_counts()[0]),
+                (db.stats().reader.cache_bindings, db.forms_off_counts()[0]),
                 (0, 0),
                 "{store:?}: nothing bound and no forms given up"
             ),
             _ => {}
         }
         db.hold_merge_landing(false);
-        let t = std::time::Instant::now();
-        while db.seal_waits().merges < merges0 + merges {
-            assert!(
-                t.elapsed().as_secs() < 30,
-                "{store:?}: {} merges landed, {merges} expected",
-                db.seal_waits().merges - merges0
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_for_with(
+            || db.seal_waits().merges >= merges0 + merges,
+            || {
+                format!(
+                    "{store:?}: {} merges landed, {merges} expected",
+                    db.seal_waits().merges - merges0
+                )
+            },
+        );
         db.settle().unwrap();
         let pieces = seg_names(&d)
             .iter()
@@ -1131,6 +1247,8 @@ fn a_third_merge_runs_only_in_a_stretch_of_writes_nobody_reads() {
             k
         };
         let handle = db.reader().unwrap();
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         // Ranges 1, 2 and 3 twice each: each second seal makes one due.
         let rounds = [1usize, 1, 2, 2, 3, 3];
@@ -1162,17 +1280,13 @@ fn a_third_merge_runs_only_in_a_stretch_of_writes_nobody_reads() {
             }
             db.seal().unwrap();
         }
-        let t = std::time::Instant::now();
-        while db.seal_waits().plans < plans0 + rounds.len() as u64 {
-            assert!(
-                t.elapsed().as_secs() < 30,
-                "{case:?}: the seals' landings never planned"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_for_with(
+            || db.seal_waits().plans >= plans0 + rounds.len() as u64,
+            || format!("{case:?}: the seals' landings never planned"),
+        );
         let want = if case == Reads::None { 3 } else { 2 };
         assert_eq!(
-            db.merges_in_flight(),
+            db.stats().merges_in_flight,
             want,
             "{case:?}: merges in flight while held"
         );
@@ -1189,7 +1303,7 @@ fn a_third_merge_runs_only_in_a_stretch_of_writes_nobody_reads() {
         db.hold_merge_landing(false);
         drop(handle);
         db.settle().unwrap();
-        assert_eq!(db.merges_in_flight(), 0, "{case:?}: settled");
+        assert_eq!(db.stats().merges_in_flight, 0, "{case:?}: settled");
         db.flush().unwrap();
         db.settle().unwrap();
         let after = partition_fences(&d);
@@ -1258,6 +1372,8 @@ fn a_second_merge_runs_beside_the_first_over_ranges_it_does_not_hold() {
         };
         // Range 1 twice, which starts the first merge, held; range 2 twice,
         // due beside it; range 1 twice more, due again under the first.
+        // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+        let mut db = Held::new(db);
         db.hold_merge_landing(true);
         let rounds = [1usize, 1, 2, 2, 1, 1];
         for (round, &r) in rounds.iter().enumerate() {
@@ -1269,17 +1385,13 @@ fn a_second_merge_runs_beside_the_first_over_ranges_it_does_not_hold() {
             db.commit().unwrap();
             db.seal().unwrap();
         }
-        let t = std::time::Instant::now();
-        while db.seal_waits().plans < plans0 + rounds.len() as u64 {
-            assert!(
-                t.elapsed().as_secs() < 30,
-                "par {par}: the seals' landings never planned"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        wait_for_with(
+            || db.seal_waits().plans >= plans0 + rounds.len() as u64,
+            || format!("par {par}: the seals' landings never planned"),
+        );
         let want = par.min(2);
         assert_eq!(
-            db.merges_in_flight(),
+            db.stats().merges_in_flight,
             want,
             "par {par}: merges in flight while held"
         );
@@ -1295,7 +1407,7 @@ fn a_second_merge_runs_beside_the_first_over_ranges_it_does_not_hold() {
         );
         db.hold_merge_landing(false);
         db.settle().unwrap();
-        assert_eq!(db.merges_in_flight(), 0, "par {par}: settled");
+        assert_eq!(db.stats().merges_in_flight, 0, "par {par}: settled");
         assert_eq!(
             db.seal_waits().merges - merges0,
             want as u64,
@@ -1326,15 +1438,6 @@ fn values_of(db: &Db, k: &[u8]) -> Vec<Vec<u8>> {
     db.read_all(k, vf(&mut |v| got.push(v.to_vec())))
         .unwrap_or_else(|e| panic!("read of {:?}: {e}", String::from_utf8_lossy(k)));
     got
-}
-
-/// Waits for `done` or fails the test with `what` after a minute.
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let t = std::time::Instant::now();
-    while !done() {
-        assert!(t.elapsed().as_secs() < 60, "never came: {what}");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
 }
 
 /// A piece cut at fences a re-cut replaced, beside a newer piece cut at
@@ -1378,12 +1481,14 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
         direct_ingest: false,
         ..common::options()
     };
-    let mut db = Db::create(&d, opts()).unwrap();
+    let db = Db::create(&d, opts()).unwrap();
     let n = 4000u32;
     let key = |k: u32| format!("key-{k:05}").into_bytes();
     let val = |tag: &str| format!("{tag:-<64}").into_bytes();
     // Two pieces of every key, a scrambled order, and the second piece's
     // landing starts the first partitioning, held before its landing.
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
     db.hold_merge_landing(true);
     for tag in ["a", "b"] {
         for i in 0..n {
@@ -1392,7 +1497,13 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
         db.commit().unwrap();
         db.seal().unwrap();
     }
-    wait_for("the first partitioning", || db.merges_in_flight() == 1);
+    // At its landing's hold, and so past the hold at its start that the
+    // re-cut sets below: counted in flight, a merge's thread may not yet
+    // have reached that hold, and one that had not was held at its start
+    // for good, the planner's join waiting on it.
+    wait_for("the first partitioning, at its landing", || {
+        db.stats().merges_in_flight == 1 && db.merge_waits_at_landing()
+    });
     // A third piece, sealed with the store unpartitioned: its landing plans
     // the first partitioning again and joins the one in flight first.
     for i in (0..n).step_by(97) {
@@ -1405,7 +1516,7 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
     db.hold_merge_start(true);
     db.hold_merge_landing(false);
     wait_for("the re-cut started after the first landed", || {
-        !db.merge_plan_joining() && db.merges_in_flight() == 1
+        !db.merge_plan_joining() && db.stats().merges_in_flight == 1
     });
     db.plan_joins_merge(false);
     let old = partition_fences(&d);
@@ -1424,11 +1535,11 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
     }
     db.commit().unwrap();
     db.seal().unwrap();
-    wait_for("the old piece's landing", || db.seal_waits().plans > plans);
+    wait_past("the old piece's landing", plans, || db.seal_waits().plans);
     // Counted once the landing has published and retired its inputs.
     let merges = db.seal_waits().merges;
     db.hold_merge_start(false);
-    wait_for("the re-cut's landing", || db.seal_waits().merges > merges);
+    wait_past("the re-cut's landing", merges, || db.seal_waits().merges);
     let new = partition_fences(&d);
     let straddled: Vec<&Vec<u8>> = probes
         .iter()
@@ -1447,7 +1558,7 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
     }
     db.commit().unwrap();
     db.seal().unwrap();
-    wait_for("the new piece's landing", || db.seal_waits().plans > plans);
+    wait_past("the new piece's landing", plans, || db.seal_waits().plans);
     let want = vec![val("new")];
     let read_back = |db: &Db, when: &str| {
         let h = db.reader().unwrap();
@@ -1484,5 +1595,991 @@ fn a_piece_cut_at_fences_a_re_cut_replaced_reads_older_than_the_pieces_after_it(
     let db = Db::open(&d, opts()).unwrap();
     read_back(&db, "reopened");
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Keys that agree in their first sixteen bytes are cut between as keys
+/// that part within them are. A fence was a key's first sixteen bytes, so
+/// a store of URLs, of paths or of ids behind a tenant's prefix had no
+/// fence its cuts could land on and stayed one partition whatever it
+/// grew to: every merge rewrote the store, and nothing merged beside
+/// another. Four hundred thousand keys of each shape, loaded, flushed and
+/// settled, come to a dozen partitions or more, none past twice
+/// `partition_bytes`; the numbered keys are the control, which partitioned
+/// before a fence could be longer than a word.
+#[test]
+fn keys_sharing_a_long_prefix_partition_as_keys_that_part_early_do() {
+    type Shape = (&'static str, fn(u32) -> String);
+    let shapes: [Shape; 3] = [
+        ("numbered", |i| format!("{i:016}")),
+        ("urls", |i| format!("https://example.com/u/{i:016}")),
+        ("tenant", |i| format!("tenant-00000042/{i:016}")),
+    ];
+    const PARTITION: usize = 4 << 20;
+    for (name, key) in shapes {
+        let d = scratch(&format!("long-prefix-{name}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                sync: supdb::SyncPolicy::EveryN(1_000_000),
+                seal_bytes: 2 << 20,
+                partition_bytes: Some(PARTITION),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let n = 400_000u32;
+        let value = [b'v'; 100];
+        // In an order that is not the keys', so that the load seals
+        // pieces over every range and the merges cut them.
+        for j in 0..n {
+            let i = (j as u64 * 2_654_435_761 % n as u64) as u32;
+            db.put(key(i).as_bytes(), &value);
+            if j % 1000 == 999 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let parts = db.partition_ranges();
+        let largest = parts.iter().map(|p| p.bytes).max().unwrap_or(0);
+        assert!(
+            parts.len() >= 12 && largest <= 2 * PARTITION as u64,
+            "{name}: {} partitions, the largest of {largest} bytes",
+            parts.len()
+        );
+        assert_eq!(
+            parts.iter().map(|p| p.keys).sum::<usize>(),
+            n as usize,
+            "{name}: the partitions' keys"
+        );
+        // The partitions tile the key space, each fence above the last.
+        assert!(parts[0].lo.is_empty() && parts[parts.len() - 1].hi.is_none());
+        for w in parts.windows(2) {
+            assert_eq!(
+                w[0].hi.as_ref(),
+                Some(&w[1].lo),
+                "{name}: a boundary is one value"
+            );
+            assert!(w[0].lo < w[1].lo, "{name}: fences in order");
+        }
+        // Every key reads at its partition, and a scan crosses every
+        // boundary once.
+        for i in (0..n).step_by(997) {
+            let mut seen = 0;
+            db.read_all(key(i).as_bytes(), vf(&mut |_| seen += 1))
+                .unwrap();
+            assert_eq!(seen, 1, "{name}: key {i}");
+        }
+        let mut count = 0u32;
+        let mut last: Vec<u8> = Vec::new();
+        db.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, _| {
+                assert!(last.as_slice() < k, "{name}: the scan's order");
+                last = k.to_vec();
+                count += 1;
+            }),
+        )
+        .unwrap();
+        assert_eq!(count, n, "{name}: the scan's keys");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Keys that agree for more than two kilobytes, past the 1,024 bytes a
+/// fence was once held to, are cut into partitions as any keys are: the
+/// fences are as long as the keys need, each boundary one value, every key
+/// read at its partition and the scan crossing each boundary once, and all
+/// of it again after a reopen, whose manifest carries those fences.
+#[test]
+fn keys_that_agree_past_two_kilobytes_partition_and_reopen() {
+    let prefix = "k".repeat(2100);
+    let key = |i: u32| format!("{prefix}/{i:08}");
+    let d = scratch("past-two-kib");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::EveryN(1_000_000),
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(1 << 20),
+        ..common::options()
+    };
+    let n = 4_000u32;
+    let value = [b'v'; 100];
+    let mut db = Db::create(&d, opts()).unwrap();
+    for j in 0..n {
+        let i = (j as u64 * 2_654_435_761 % n as u64) as u32;
+        db.put(key(i).as_bytes(), &value);
+        if j % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let hold = |db: &Db, when: &str| {
+        let parts = db.partition_ranges();
+        assert!(parts.len() >= 3, "{when}: {} partitions", parts.len());
+        assert!(
+            parts[1..].iter().all(|p| p.lo.len() > 2100),
+            "{when}: fences past the shared bytes"
+        );
+        for w in parts.windows(2) {
+            assert_eq!(
+                w[0].hi.as_ref(),
+                Some(&w[1].lo),
+                "{when}: a boundary is one value"
+            );
+        }
+        assert_eq!(
+            parts.iter().map(|p| p.keys).sum::<usize>(),
+            n as usize,
+            "{when}"
+        );
+        for i in (0..n).step_by(37) {
+            let mut seen = 0;
+            db.read_all(key(i).as_bytes(), vf(&mut |_| seen += 1))
+                .unwrap();
+            assert_eq!(seen, 1, "{when}: key {i}");
+        }
+        let mut count = 0u32;
+        db.scan(b"", usize::MAX, kv(&mut |_, _| count += 1))
+            .unwrap();
+        assert_eq!(count, n, "{when}: the scan's keys");
+        parts
+    };
+    let before = hold(&db, "loaded");
+    drop(db);
+    let db = Db::open(&d, opts()).unwrap();
+    assert_eq!(
+        hold(&db, "reopened"),
+        before,
+        "the partitions the manifest names"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+type Model = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// Keys with their values, as a scan hands them over.
+type Entries = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// A store's answers held to `model` around every fence in `fences` and
+/// over the whole: `read` a key's values, `count` its count, and `scan`
+/// the keys and values from a key on, up to a limit. Around a fence the
+/// keys asked are the fence, the fence cut one byte short and cut to a
+/// word, the fence with a zero and with `0xff` after it, and the keys of
+/// the model on either side of it; each is read and counted, and scanned
+/// from across the boundary.
+fn hold_around(
+    what: &str,
+    model: &Model,
+    fences: &[Vec<u8>],
+    read: &dyn Fn(&[u8]) -> Vec<Vec<u8>>,
+    count: &dyn Fn(&[u8]) -> u64,
+    scan: &dyn Fn(&[u8], usize) -> Entries,
+) {
+    let want_scan = |from: &[u8], limit: usize| -> Entries {
+        model
+            .range(from.to_vec()..)
+            .take(limit)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
+    let show = |k: &[u8]| {
+        format!(
+            "{} bytes ending {:?}",
+            k.len(),
+            &k[k.len().saturating_sub(8)..]
+        )
+    };
+    assert_eq!(
+        scan(b"", usize::MAX),
+        want_scan(b"", usize::MAX),
+        "{what}: the whole scan"
+    );
+    let ask = |k: &[u8]| {
+        let want: Vec<Vec<u8>> = model.get(k).into_iter().cloned().collect();
+        assert_eq!(read(k), want, "{what}: key of {}", show(k));
+        assert_eq!(count(k), want.len() as u64, "{what}: count of {}", show(k));
+        assert_eq!(scan(k, 5), want_scan(k, 5), "{what}: scan from {}", show(k));
+    };
+    for (i, k) in model.keys().enumerate() {
+        if i % 13 == 0 {
+            ask(k);
+        }
+    }
+    for f in fences {
+        let mut probes: Vec<Vec<u8>> = vec![
+            f.clone(),
+            f[..f.len() - 1].to_vec(),
+            f[..f.len().min(16)].to_vec(),
+            [f.as_slice(), &[0]].concat(),
+            [f.as_slice(), &[0xff]].concat(),
+        ];
+        probes.extend(
+            model
+                .range(..f.clone())
+                .rev()
+                .take(2)
+                .map(|(k, _)| k.clone()),
+        );
+        probes.extend(model.range(f.clone()..).take(2).map(|(k, _)| k.clone()));
+        for p in &probes {
+            ask(p);
+        }
+    }
+}
+
+/// `hold_around` through the writer and through a handle of its own.
+fn hold_store(what: &str, db: &Db, model: &Model) {
+    let fences: Vec<Vec<u8>> = db
+        .partition_ranges()
+        .into_iter()
+        .filter(|p| !p.lo.is_empty())
+        .map(|p| p.lo)
+        .collect();
+    hold_around(
+        &format!("{what}, the writer"),
+        model,
+        &fences,
+        &|k| values_of(db, k),
+        &|k| db.count(k).unwrap(),
+        &|from, limit| {
+            let mut out = Vec::new();
+            db.scan(
+                from,
+                limit,
+                kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))),
+            )
+            .unwrap();
+            out
+        },
+    );
+    let r = db.reader().unwrap();
+    hold_reader(&format!("{what}, a handle"), &r, model, &fences);
+}
+
+fn hold_reader(what: &str, r: &supdb::Reader, model: &Model, fences: &[Vec<u8>]) {
+    hold_around(
+        what,
+        model,
+        fences,
+        &|k| {
+            let mut out = Vec::new();
+            r.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+            out
+        },
+        &|k| r.count(k).unwrap(),
+        &|from, limit| {
+            let mut out = Vec::new();
+            r.scan(
+                from,
+                limit,
+                kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))),
+            )
+            .unwrap();
+            out
+        },
+    );
+}
+
+/// The key sets whose every cut falls between two keys that tie in their
+/// first sixteen bytes: keys behind one prefix of sixteen bytes, of
+/// seventeen, of sixty-four and of three hundred; keys each a prefix of
+/// the next, for longer than a fence may be; and the ends of the key
+/// space, the empty key and runs of `0xff` among keys behind `0xff`
+/// prefixes of a word and of forty bytes.
+fn tied_shapes() -> Vec<(&'static str, Vec<Vec<u8>>)> {
+    let behind = |prefix: &[u8], n: u32| -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| [prefix, format!("{i:05}").as_bytes()].concat())
+            .collect()
+    };
+    let p300 = b"tenant-00000042/".repeat(19)[..300].to_vec();
+    let mut ends: Vec<Vec<u8>> = vec![Vec::new()];
+    ends.extend((1..=60).map(|n| vec![0xffu8; n]));
+    ends.extend(behind(&[0xff; 16], 2500));
+    ends.extend(behind(&[0xff; 40], 2500));
+    ends.extend((0..500u32).map(|i| format!("{i:03}").into_bytes()));
+    let mut mixed: Vec<Vec<u8>> = vec![Vec::new()];
+    mixed.extend(behind(b"sixteen bytes../", 1500));
+    mixed.extend(behind(b"seventeen bytes./", 1500));
+    mixed.extend(behind(&p300, 1500));
+    mixed.extend((0..1100usize).map(|i| [&b"chain/"[..], &vec![0u8; i]].concat()));
+    mixed.extend((0..700u32).map(|i| format!("short{i:04}").into_bytes()));
+    vec![
+        ("tie-16", behind(b"sixteen bytes../", 5000)),
+        ("tie-17", behind(b"seventeen bytes./", 5000)),
+        (
+            "tie-64",
+            behind(
+                b"https://example.com/a/path/of/sixty-four/bytes/shared/by/all/of/",
+                5000,
+            ),
+        ),
+        ("tie-300", behind(&p300, 5000)),
+        (
+            "prefix-of-next",
+            (0..2500usize)
+                .map(|i| [&b"chain/"[..], &vec![0u8; i]].concat())
+                .collect(),
+        ),
+        ("ends", ends),
+        ("mixed", mixed),
+    ]
+}
+
+/// A store of one of `tied_shapes`' key sets through its life, held to a
+/// model at each stage: loaded out of order and merged into partitions;
+/// overwritten and deleted at its boundaries, sealed into pieces cut at
+/// the fences and merged again, with a handle's snapshot from before
+/// held to the store as it was; closed and opened; written to again and
+/// killed with the writes in its log, and opened.
+fn tied_keys_through_a_stores_life(arm: &str, opts: &dyn Fn() -> Options, expect_fitted: bool) {
+    let mut any_fitted = false;
+    for (shape, keys) in tied_shapes() {
+        let what = format!("{arm} {shape}");
+        let d = scratch(&format!("tied-{arm}-{shape}"));
+        let mut db = Db::create(&d, opts()).unwrap();
+        let mut model = Model::new();
+        let n = keys.len();
+        for j in 0..n {
+            let k = &keys[(j * 7919) % n];
+            let v = format!("v0-{j}").into_bytes();
+            db.put(k, &v);
+            model.insert(k.clone(), v);
+            if j % 500 == 499 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        // The premise: the store is cut, and where the shape is one prefix
+        // every cut is a fence longer than a word; where each key is a
+        // prefix of the next, to past the 1,024 bytes a fence was once
+        // held to.
+        let parts = db.partition_ranges();
+        assert!(parts.len() >= 3, "{what}: {} partitions", parts.len());
+        let long = parts.iter().filter(|p| p.lo.len() > 16).count();
+        if shape.starts_with("tie-") {
+            assert_eq!(long, parts.len() - 1, "{what}: fences past a word");
+        }
+        assert!(long > 0, "{what}: no fence past a word");
+        if shape == "prefix-of-next" {
+            assert!(
+                parts.iter().any(|p| p.lo.len() > 1024),
+                "{what}: no fence past a kibibyte"
+            );
+        }
+        any_fitted |= !short_names(&d).is_empty();
+        hold_store(&format!("{what}, loaded"), &db, &model);
+
+        // A snapshot of the store as it stands, then writes on either
+        // side of every boundary: the key that opens each partition
+        // deleted, the key before it overwritten, a key new to the store
+        // put just above and just below each fence, and a third of the
+        // rest overwritten, sealed and merged.
+        let snap = db.reader().unwrap();
+        snap.snapshot();
+        let before = model.clone();
+        let fences: Vec<Vec<u8>> = parts.iter().skip(1).map(|p| p.lo.clone()).collect();
+        for (i, f) in fences.iter().enumerate() {
+            if let Some(first) = model.range(f.clone()..).next().map(|(k, _)| k.clone()) {
+                db.delete(&first);
+                model.remove(&first);
+            }
+            if let Some(last) = model.range(..f.clone()).next_back().map(|(k, _)| k.clone()) {
+                db.put(&last, b"below-a-fence");
+                model.insert(last, b"below-a-fence".to_vec());
+            }
+            for k in [[f.as_slice(), &[0]].concat(), f[..f.len() - 1].to_vec()] {
+                let v = format!("new-{i}").into_bytes();
+                db.put(&k, &v);
+                model.insert(k, v);
+            }
+        }
+        for j in (0..n).step_by(3) {
+            let k = &keys[j];
+            if model.contains_key(k) {
+                let v = format!("v1-{j}").into_bytes();
+                db.put(k, &v);
+                model.insert(k.clone(), v);
+            }
+            if j % 900 == 0 {
+                db.commit().unwrap();
+                db.seal().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        hold_store(&format!("{what}, pieces over the partitions"), &db, &model);
+        hold_reader(
+            &format!("{what}, the snapshot before the pieces"),
+            &snap,
+            &before,
+            &fences,
+        );
+        db.settle().unwrap();
+        hold_store(&format!("{what}, merged again"), &db, &model);
+        hold_reader(
+            &format!("{what}, the snapshot after the merges"),
+            &snap,
+            &before,
+            &fences,
+        );
+        snap.release();
+        drop(snap);
+        let parts = db.partition_ranges();
+        any_fitted |= !short_names(&d).is_empty();
+        assert!(parts[0].lo.is_empty() && parts[parts.len() - 1].hi.is_none());
+        for w in parts.windows(2) {
+            assert_eq!(
+                w[0].hi.as_ref(),
+                Some(&w[1].lo),
+                "{what}: the partitions tile"
+            );
+        }
+
+        db.close().unwrap();
+        let mut db = Db::open(&d, opts()).unwrap();
+        // The close may have merged; what the open finds tiles, with
+        // fences past a word, as what the store held did.
+        let parts = db.partition_ranges();
+        assert!(parts.iter().any(|p| p.lo.len() > 16), "{what}: reopened");
+        for w in parts.windows(2) {
+            assert_eq!(
+                w[0].hi.as_ref(),
+                Some(&w[1].lo),
+                "{what}: the partitions tile, reopened"
+            );
+        }
+        any_fitted |= !short_names(&d).is_empty();
+        hold_store(&format!("{what}, opened"), &db, &model);
+
+        // Writes the log alone holds, over every boundary, and a kill.
+        for (i, f) in parts.iter().skip(1).map(|p| &p.lo).enumerate() {
+            let k = [f.as_slice(), &[1]].concat();
+            let v = format!("logged-{i}").into_bytes();
+            db.put(&k, &v);
+            model.insert(k, v);
+        }
+        db.commit().unwrap();
+        db.sync().unwrap();
+        // A store under a cipher is dropped, with its log as the sync left
+        // it: its registration in the process outlives a kill of it.
+        if arm == "cipher" {
+            drop(db);
+        } else {
+            db.crash();
+        }
+        let mut db = Db::open(&d, opts()).unwrap();
+        hold_store(&format!("{what}, opened after a kill"), &db, &model);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        hold_store(&format!("{what}, settled after a kill"), &db, &model);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert_eq!(
+        any_fitted, expect_fitted,
+        "{arm}: whether a directory held a partition under a name shorter than its own"
+    );
+}
+
+fn tied_options() -> Options {
+    Options {
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(1024),
+        l0_trigger: 2,
+        ..common::options()
+    }
+}
+
+/// Keys that tie in their first sixteen bytes on either side of a
+/// partition's boundary read, count and scan as the model says, through
+/// the store's life (`tied_keys_through_a_stores_life`), in a store in
+/// the clear: of files, where the directory holds the partitions whose
+/// names are past its length under shorter ones, or in one file under
+/// that switch.
+#[test]
+fn keys_that_tie_past_a_word_read_right_on_either_side_of_a_fence() {
+    tied_keys_through_a_stores_life("clear", &tied_options, !common::one_file_switch());
+}
+
+/// The same under a cipher, where the store's names are the manifest's
+/// alone and no directory holds one.
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg(feature = "cipher")]
+fn keys_that_tie_past_a_word_read_right_under_a_cipher() {
+    let opts = || Options {
+        encryption: supdb::Encryption::Cipher(
+            supdb::StoreCipher::new(common::Gcm::new(&[7; 32]), common::Gcm::new).key_id(7),
+        ),
+        ..tied_options()
+    };
+    tied_keys_through_a_stores_life("cipher", &opts, false);
+}
+
+/// The files of a store's directory copied as they stand, the store's
+/// segment work paused for the copy: what a kill there leaves.
+fn copy_as_killed(db: &Db, from: &std::path::Path, to: &std::path::Path) {
+    let paused = db.pause_segment_work();
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        if e.file_type().unwrap().is_file() {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+    drop(paused);
+}
+
+/// The names a directory holds partitions under that are shorter than the
+/// partitions' own: `par-<id>-<sequence>-=<hash>.sup`.
+fn short_names(d: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("par-") && n.contains("-="))
+        .collect();
+    v.sort();
+    v
+}
+
+/// A store of files whose partitions' names are past what a directory
+/// takes, at each state a kill leaves that the short names are part of.
+///
+/// Its keys agree for three hundred bytes, so every fence is longer than
+/// that and every partition but the first and the last stands in the
+/// directory under a short name, the whole one in the slot.
+///
+/// - A merge held at its landing: its outputs stand under short names no
+///   slot knows, beside the inputs the slot names. The open sweeps them
+///   by the names the directory gives them, and the store reads as the
+///   model says.
+/// - A promotion's two windows, made by hand as a link leaves them: a
+///   second short name on a partition's file that the slot does not name,
+///   which is the new name before its publish and the old one after. The
+///   open removes it and keeps the file under the name the slot holds.
+/// - A partition the slot names gone from the directory: refused, by its
+///   words, with every file left as it was found.
+#[test]
+fn a_kill_leaves_partitions_under_short_names_that_the_open_sweeps_or_keeps_by_the_slot() {
+    let d = scratch("short-names");
+    let c = scratch("short-names-kill");
+    let opts = || Options {
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(1024),
+        l0_trigger: 2,
+        ..common::files(common::options())
+    };
+    let prefix = b"tenant-00000042/".repeat(19)[..300].to_vec();
+    let key = |i: u32| [prefix.as_slice(), format!("{i:05}").as_bytes()].concat();
+    let mut db = Db::create(&d, opts()).unwrap();
+    let mut model = Model::new();
+    for j in 0..3000u32 {
+        let k = key(j * 7 % 3000);
+        db.put(&k, b"v0");
+        model.insert(k, b"v0".to_vec());
+        if j % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = db.partition_ranges();
+    assert!(
+        parts.len() >= 4 && parts.iter().skip(1).all(|p| p.lo.len() > 300),
+        "premise: {} partitions fenced past the keys' prefix",
+        parts.len()
+    );
+    let standing = short_names(&d);
+    assert!(standing.len() >= parts.len() - 2, "premise: {standing:?}");
+    assert!(standing.iter().all(|n| n.len() < 64), "{standing:?}");
+
+    // A merge over every range, held at its landing, and the kill there.
+    // Every hold let go on any way out of the test, a failed assertion's unwind included (`Held`).
+    let mut db = Held::new(db);
+    db.hold_merge_landing(true);
+    for j in (0..3000u32).step_by(2) {
+        let k = key(j);
+        db.put(&k, b"v1");
+        model.insert(k, b"v1".to_vec());
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    for j in (1..3000u32).step_by(2) {
+        let k = key(j);
+        db.put(&k, b"v2");
+        model.insert(k, b"v2".to_vec());
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    wait_for("a merge at its landing hold", || {
+        db.merge_waits_at_landing()
+    });
+    copy_as_killed(&db, &d, &c);
+    db.hold_merge_landing(false);
+    db.settle().unwrap();
+    hold_store("the store that went on", &db, &model);
+    drop(db);
+    let unnamed: Vec<String> = short_names(&c)
+        .into_iter()
+        .filter(|n| !standing.contains(n))
+        .collect();
+    assert!(
+        !unnamed.is_empty(),
+        "premise: the merge's outputs stand under short names no slot holds"
+    );
+    let db = Db::open(&c, opts()).expect("the kill at a merge's landing opens");
+    hold_store("opened at a merge's landing", &db, &model);
+    let left = short_names(&c);
+    assert!(
+        unnamed.iter().all(|n| !left.contains(n)),
+        "the open left a merge's unnamed outputs: {unnamed:?} in {left:?}"
+    );
+    drop(db);
+
+    // A second short name on a partition's file, as a promotion's link
+    // leaves one on either side of its publish.
+    let db = Db::open(&c, opts()).unwrap();
+    db.close().unwrap();
+    let named = short_names(&c);
+    let victim = named
+        .first()
+        .expect("premise: a partition under a short name")
+        .clone();
+    let (stem, _) = victim.split_once("-=").unwrap();
+    let other = format!("{stem}-=00000000deadbeef.sup");
+    assert!(!named.contains(&other));
+    std::fs::hard_link(c.join(&victim), c.join(&other)).unwrap();
+    let db = Db::open(&c, opts()).expect("a store with a promotion's second link opens");
+    hold_store("opened with a second link", &db, &model);
+    assert!(
+        !c.join(&other).exists(),
+        "the open left the link no slot names"
+    );
+    assert!(
+        c.join(&victim).exists(),
+        "the open removed the name the slot holds"
+    );
+    db.close().unwrap();
+
+    // A partition the slot names, gone: refused, and nothing touched.
+    let listing = |d: &std::path::Path| -> Vec<(String, u64)> {
+        let mut v: Vec<(String, u64)> = std::fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().unwrap().len(),
+                )
+            })
+            .filter(|(n, _)| n != "LOCK")
+            .collect();
+        v.sort();
+        v
+    };
+    let victim = short_names(&c)[0].clone();
+    std::fs::remove_file(c.join(&victim)).unwrap();
+    let before = listing(&c);
+    let e = Db::open(&c, opts())
+        .err()
+        .expect("a store missing a partition is refused");
+    assert!(
+        e.to_string()
+            .contains("which is missing from the directory"),
+        "refused otherwise: {e}"
+    );
+    assert_eq!(listing(&c), before, "the refusal changed the directory");
+    let _ = std::fs::remove_dir_all(&c);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store a build from before a fence could pass a word left: keys that
+/// agree past sixteen bytes in one partition under the open fences,
+/// whatever its size. It opens and reads as it did, and its next merge
+/// cuts it. Made here by a partition size no store of the test's reaches,
+/// which leaves what that build's cuts left, one partition named `--`.
+#[test]
+fn one_partition_of_tied_keys_from_before_opens_and_is_cut_at_its_next_merge() {
+    let d = scratch("from-before");
+    let wide = || Options {
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(1 << 30),
+        l0_trigger: 2,
+        ..common::options()
+    };
+    let key = |i: u32| format!("https://example.com/u/{i:016}").into_bytes();
+    let mut db = Db::create(&d, wide()).unwrap();
+    let mut model = Model::new();
+    for j in 0..6000u32 {
+        let k = key(j * 11 % 6000);
+        db.put(&k, b"v0");
+        model.insert(k, b"v0".to_vec());
+    }
+    db.commit().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&d, wide()).unwrap();
+    let parts = db.partition_ranges();
+    assert!(
+        parts.len() == 1 && parts[0].lo.is_empty() && parts[0].hi.is_none(),
+        "premise: one partition under the open fences: {parts:?}"
+    );
+    hold_store("as it was left", &db, &model);
+    db.close().unwrap();
+    let mut db = Db::open(
+        &d,
+        Options {
+            partition_bytes: Some(1024),
+            ..wide()
+        },
+    )
+    .unwrap();
+    hold_store("opened", &db, &model);
+    for round in 0..2u8 {
+        for j in (0..6000u32).step_by(5) {
+            let k = key(j);
+            db.put(&k, &[b'a' + round]);
+            model.insert(k, vec![b'a' + round]);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = db.partition_ranges();
+    assert!(
+        parts.len() >= 4 && parts.iter().skip(1).all(|p| p.lo.len() > 16),
+        "the next merge left {} partitions",
+        parts.len()
+    );
+    hold_store("cut by its next merge", &db, &model);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An ordered load of keys that agree for three hundred bytes is promoted
+/// piece by piece, as one of keys that part early is: each piece's first
+/// key is above the last key before it, and the fence between them is the
+/// first key cut one byte past what the two share. Cut to its first
+/// sixteen bytes it was at or below the key before, every promotion was
+/// refused, and each seal's landing merged the range it fell in.
+#[test]
+fn an_ordered_load_of_keys_tied_past_a_word_is_promoted_by_link() {
+    let d = scratch("promote-tied");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(64 << 10),
+            l0_trigger: 2,
+            promote: true,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let prefix = b"tenant-00000042/".repeat(19)[..300].to_vec();
+    let mut model = Model::new();
+    for round in 0..6u32 {
+        for i in 0..400u32 {
+            let k = [
+                prefix.as_slice(),
+                format!("{:08}", round * 400 + i).as_bytes(),
+            ]
+            .concat();
+            db.put(&k, b"v");
+            model.insert(k, b"v".to_vec());
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let promoted = db.promotions().0;
+    let parts = db.partition_ranges();
+    assert!(
+        promoted >= 3 && parts.iter().skip(1).all(|p| p.lo.len() > 300),
+        "{promoted} pieces promoted into {} partitions",
+        parts.len()
+    );
+    hold_store("promoted", &db, &model);
+    // And through a close and an open, which finds each promoted segment
+    // by the name the slot holds, wherever the store keeps it.
+    db.close().unwrap();
+    let db = Db::open(
+        &d,
+        Options {
+            promote: true,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    assert!(
+        db.partition_ranges()
+            .iter()
+            .skip(1)
+            .all(|p| p.lo.len() > 300),
+        "reopened"
+    );
+    hold_store("promoted, reopened", &db, &model);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store kept in one file holds a run of ordered ingest's segment in
+/// its directory, not in its data file's table, and under the name the
+/// engine gives it: one past what a directory takes stands there under
+/// its short form, as a store of files' does, and the slot's name finds
+/// it at the open. Whole, the name went to the directory as it was and
+/// the run's landing failed with "File name too long", which the fuzz's
+/// range in one file found. Keys that agree for three hundred bytes,
+/// appended in order so that they go to runs, then read through a
+/// reopen.
+#[test]
+fn a_run_of_tied_keys_in_a_store_kept_in_one_file_lands_under_a_short_name() {
+    let d = scratch("one-file-run");
+    let opts = || Options {
+        seal_bytes: 64 << 10,
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 2,
+        one_file: true,
+        ..common::options()
+    };
+    let prefix = b"tenant-00000042/".repeat(19)[..300].to_vec();
+    let mut db = Db::create(&d, opts()).unwrap();
+    assert!(
+        db.stats().one.is_some(),
+        "premise: a store kept in one file"
+    );
+    let mut model = Model::new();
+    for round in 0..6u32 {
+        for i in 0..400u32 {
+            let k = [
+                prefix.as_slice(),
+                format!("{:08}", round * 400 + i).as_bytes(),
+            ]
+            .concat();
+            db.append(&k, b"v");
+            model.insert(k, b"v".to_vec());
+            if i % 50 == 49 {
+                db.commit().unwrap();
+            }
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert!(
+        !short_names(&d).is_empty(),
+        "premise: a partition the directory holds, under a short name"
+    );
+    hold_store("runs landed", &db, &model);
+    db.close().unwrap();
+    let db = Db::open(&d, opts()).unwrap();
+    hold_store("opened", &db, &model);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a build from before a fence could pass a word finds of a store
+/// this one wrote, which is why the store's format did not move: it reads
+/// such a store's fences whole or refuses the store, and never routes by
+/// a fence cut short. That build takes a partition's fences from its name
+/// by the hex of the two fields (`common::partition_fences` reads a name
+/// as it did) and holds every name its slot lists to the directory.
+///
+/// - Keys behind a prefix of twenty-two bytes: the names fit a directory,
+///   stand there as the slot has them, and read by that build's parse as
+///   the fences the store routes by, every byte.
+/// - Keys behind a prefix of three hundred: every partition past the
+///   first stands under a short form, which is not a name of two fences
+///   to that build's parse, and the slot's own name for it is in no
+///   directory entry -- a name no directory can hold -- so that build
+///   refuses the store where it holds the slot to the directory ("names
+///   …, which is missing from the directory; nothing was removed").
+#[test]
+fn a_build_from_before_reads_a_long_fence_whole_or_finds_its_name_missing() {
+    type Fences = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+    let load = |name: &str, prefix: &[u8]| -> (PathBuf, Fences) {
+        let d = scratch(name);
+        let mut db = Db::create(
+            &d,
+            Options {
+                seal_bytes: 64 << 10,
+                partition_bytes: Some(1024),
+                l0_trigger: 2,
+                ..common::files(common::options())
+            },
+        )
+        .unwrap();
+        for j in 0..3000u32 {
+            let k = [prefix, format!("{:05}", j * 7 % 3000).as_bytes()].concat();
+            db.put(&k, b"v");
+            if j % 500 == 499 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.close().unwrap();
+        let db = Db::open(&d, common::files(common::options())).unwrap();
+        let fences = db
+            .partition_ranges()
+            .into_iter()
+            .map(|p| (p.lo, p.hi))
+            .collect();
+        drop(db);
+        (d, fences)
+    };
+    let (d, fences) = load("before-reads-whole", b"https://example.com/u/");
+    assert!(
+        fences.len() >= 3 && fences.iter().skip(1).all(|f| f.0.len() > 22),
+        "premise: fences past the keys' prefix"
+    );
+    assert!(
+        short_names(&d).is_empty(),
+        "premise: every name fits the directory"
+    );
+    assert_eq!(
+        partition_fences(&d),
+        fences,
+        "the names' fences, read as hex"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+
+    let (d, fences) = load(
+        "before-finds-missing",
+        &b"tenant-00000042/".repeat(19)[..300],
+    );
+    let short = short_names(&d);
+    assert!(
+        fences.len() >= 3 && short.len() >= fences.len() - 2,
+        "premise: partitions under short names: {} of {}",
+        short.len(),
+        fences.len()
+    );
+    for n in &short {
+        let fields: Vec<&str> = n.trim_end_matches(".sup").split('-').collect();
+        assert!(
+            fields.len() != 5,
+            "{n} reads as a name of two fences to a build from before"
+        );
+    }
+    // The slot's names for them are past what any directory entry is.
+    let longest = seg_names(&d).iter().map(String::len).max().unwrap_or(0);
+    assert!(longest < 255, "a directory entry of {longest} bytes");
+    assert!(
+        fences.iter().skip(1).all(|f| 35 + 2 * f.0.len() > 255),
+        "premise: the names the slot holds fit no directory"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

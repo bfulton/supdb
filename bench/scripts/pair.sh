@@ -43,7 +43,10 @@ done
 [ $# -ge 3 ] || { echo "usage: pair.sh [VAR=VALUE ...] A B SIZE [bench ab options]" >&2; exit 2; }
 A=$1; B=$2; SIZE=$3; shift 3
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${BIN:-$HERE/target/release/bench}
+if [ -z "${BIN:-}" ]; then
+  t=$(sh "$HERE/scripts/target.sh" "$HERE") || exit 2
+  BIN=$t/release/bench
+fi
 OUT=${OUT:-pairs}
 NAME=${NAME:-$A-vs-$B}
 [ -x "$BIN" ] || { echo "pair.sh: no bench binary at $BIN (cargo build --release)" >&2; exit 2; }

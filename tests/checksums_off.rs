@@ -19,14 +19,7 @@ use supdb::{Blob, Db, Options, SegmentOptions, SegmentWriter};
 mod common;
 use common::{kv, vf};
 
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-fn read_vec(db: &Db, key: &[u8]) -> std::io::Result<Vec<Vec<u8>>> {
+fn read_vec(db: &Db, key: &[u8]) -> supdb::Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     db.read_all(key, vf(&mut |v| out.push(v.to_vec())))?;
     Ok(out)
@@ -84,7 +77,7 @@ fn a_byte_of_the_run(bytes: &[u8], key: &[u8]) -> Option<usize> {
 /// against; the runs here all spill.
 #[test]
 fn a_store_written_without_checksums_reads_back_under_any_setting() {
-    let quiet = dir("ck-off");
+    let quiet = common::scratch("ck-off");
     let mut db = Db::create(&quiet, unchecked()).unwrap();
     for k in 0u32..4_000 {
         for v in 0u32..8 {
@@ -103,7 +96,7 @@ fn a_store_written_without_checksums_reads_back_under_any_setting() {
     assert!(!segs.is_empty(), "the store sealed nothing");
     let mut in_blocks = 0;
     for s in &segs {
-        let b = Blob::open(MmapBytes::open(s).unwrap()).unwrap();
+        let b = Blob::open(unsafe { MmapBytes::open(s) }.unwrap()).unwrap();
         assert!(
             !b.block_checksums(),
             "{} says it carries checksums",
@@ -137,7 +130,7 @@ fn a_store_written_without_checksums_reads_back_under_any_setting() {
 /// none and reads.
 #[test]
 fn a_writer_without_checksums_leaves_another_writers_blocks_checksummed() {
-    let d = dir("ck-writers");
+    let d = common::scratch("ck-writers");
     let (on_path, off_path) = (d.join("on.sup"), d.join("off.sup"));
     let mut on = SegmentWriter::create(&on_path, &SegmentOptions::default()).unwrap();
     let mut off = SegmentWriter::create(
@@ -179,7 +172,7 @@ fn a_writer_without_checksums_leaves_another_writers_blocks_checksummed() {
         .expect_err("a flipped byte in a checksummed block must fail the read");
     assert!(e.to_string().contains("checksum"), "unhelpful error: {e}");
 
-    let b = Blob::open(MmapBytes::open(&off_path).unwrap()).unwrap();
+    let b = Blob::open(unsafe { MmapBytes::open(&off_path) }.unwrap()).unwrap();
     assert!(
         !b.block_checksums(),
         "the unchecked writer's file says it has checksums"
@@ -196,7 +189,7 @@ fn a_writer_without_checksums_leaves_another_writers_blocks_checksummed() {
 /// no valid file at all.
 #[test]
 fn a_superblock_flag_this_reader_does_not_know_is_refused() {
-    let d = dir("ck-flags");
+    let d = common::scratch("ck-flags");
     let p = d.join("s.sup");
     let mut w = SegmentWriter::create(&p, &SegmentOptions::default()).unwrap();
     for k in 0u32..50 {
@@ -231,7 +224,7 @@ fn a_superblock_flag_this_reader_does_not_know_is_refused() {
         let e = Blob::open(VecBytes(b))
             .err()
             .expect("an unknown flag must be refused");
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
         assert!(e.to_string().contains("flags"), "unhelpful error: {e}");
     }
     let mut b = clean.clone();
@@ -255,7 +248,10 @@ fn a_superblock_flag_this_reader_does_not_know_is_refused() {
 /// says it has none.
 #[test]
 fn two_stores_one_without_checksums_seal_and_merge_side_by_side() {
-    let (loud, quiet) = (dir("ck-side-on"), dir("ck-side-off"));
+    let (loud, quiet) = (
+        common::scratch("ck-side-on"),
+        common::scratch("ck-side-off"),
+    );
     const ROUNDS: u32 = 40;
     const KEYS: u32 = 200;
     // Each store's writer says it is at work, so each counts the rounds the
@@ -341,7 +337,7 @@ fn two_stores_one_without_checksums_seal_and_merge_side_by_side() {
         }
     }
     for s in segments(&quiet) {
-        let b = Blob::open(MmapBytes::open(&s).unwrap()).unwrap();
+        let b = Blob::open(unsafe { MmapBytes::open(&s) }.unwrap()).unwrap();
         assert!(
             !b.block_checksums(),
             "{} says it has checksums",

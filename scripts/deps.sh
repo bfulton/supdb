@@ -8,6 +8,8 @@
 #
 #   sh scripts/deps.sh              # what every group of scripts/check.sh needs
 #   sh scripts/deps.sh profile      # the profilers CLAUDE.md's recipes use
+#   sh scripts/deps.sh cover        # what scripts/check.sh cover reads counts with
+#   sh scripts/deps.sh oldest       # the toolchain scripts/check.sh msrv builds with
 #
 # rust      the toolchain rust-toolchain.toml names, with rustfmt, clippy
 #           and the wasm32 and macOS targets (every group); the one
@@ -23,6 +25,13 @@
 # profile   perf and valgrind; not in the default set
 # openssl   OpenSSL's headers, for the encrypted comparators' ciphers (enc);
 #           not in the default set
+# cover     the pinned toolchain's llvm-tools, which merge and read the
+#           counts of an instrumented run (cover); not in the default set
+# oldest    the oldest toolchain the manifests say they support (their
+#           `rust-version`), beside the pinned one, with the wasm32 target:
+#           what the msrv group builds with and refuses to run without; the
+#           one definition is scripts/toolchain.sh's `--oldest`, which CI
+#           calls through this; not in the default set
 #
 # It ends with one line, `all deps ready: <groups>`, which is the verdict a
 # caller gates on.
@@ -98,9 +107,26 @@ for g in $groups; do
       echo '#include <openssl/evp.h>' | cc -E -x c - >/dev/null
       echo "openssl headers found"
       ;;
+    cover)
+      say cover
+      # llvm-profdata and llvm-cov as the pinned rustc's own component: a
+      # profile's format is the compiler's LLVM's, and a tool of another
+      # version refuses it. rustup adds a component to the toolchain
+      # rust-toolchain.toml names, which scripts/toolchain.sh holds active.
+      sh scripts/toolchain.sh >/dev/null
+      tools="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
+      [ -x "$tools/llvm-cov" ] && [ -x "$tools/llvm-profdata" ] || rustup component add llvm-tools
+      "$tools/llvm-profdata" --version | sed -n 2p
+      "$tools/llvm-cov" --version | sed -n 2p
+      python3 --version
+      ;;
+    oldest)
+      say oldest
+      sh scripts/toolchain.sh --oldest
+      ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: rust node libclang faster profile openssl" >&2
+      echo "groups: rust node libclang faster profile openssl cover" >&2
       exit 2
       ;;
   esac

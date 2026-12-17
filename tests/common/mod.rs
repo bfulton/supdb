@@ -5,6 +5,88 @@
 //! that and nothing else.
 #![allow(dead_code)]
 
+/// A scratch directory of the caller's own, emptied and made:
+/// `$TMPDIR/supdb-next-<name>.<n>-<pid>`, where `n` counts the asks of the
+/// process, so no two asks share one, whatever names they give, and no two
+/// processes do. The one helper of the tests: no test file makes its own
+/// (tests/source.rs holds it).
+pub fn scratch(name: &str) -> std::path::PathBuf {
+    let d = scratch_name(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("a scratch directory");
+    d
+}
+
+/// A scratch place's path, unique as `scratch`'s, with nothing made there:
+/// for a test that hands the path to what makes it.
+pub fn scratch_name(name: &str) -> std::path::PathBuf {
+    scratch_name_in(&std::env::temp_dir(), name)
+}
+
+/// `scratch` under another root than the temp directory (`/dev/shm`, for
+/// a tmpfs): emptied and made.
+pub fn scratch_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let d = scratch_name_in(root, name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("a scratch directory");
+    d
+}
+
+/// `scratch_name` under another root than the temp directory.
+pub fn scratch_name_in(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    static ASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = ASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    root.join(format!("supdb-next-{name}.{n}-{}", std::process::id()))
+}
+
+/// How long a wait waits before it fails: an event a test causes comes in
+/// well under it, whatever the load beside it.
+pub const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits until `count` stands past `base`, and returns the count it read;
+/// fails the test with `what` if it does not within `WAIT`. `base` is the
+/// count read before the event was caused, and is passed, so that the wait
+/// is for the event's own mark: a count read only after the event stands
+/// where the event left it, and a wait past it never ends.
+pub fn wait_past(what: &str, base: u64, mut count: impl FnMut() -> u64) -> u64 {
+    let seen = std::cell::Cell::new(base);
+    wait_for_with(
+        || {
+            seen.set(count());
+            seen.get() > base
+        },
+        || {
+            format!(
+                "{what}: the count stands at {}, not past {base}",
+                seen.get()
+            )
+        },
+    );
+    seen.get()
+}
+
+/// Waits until `done` holds, and fails the test with `what` if it does not
+/// within `WAIT`: for a state a seam holds, or a count reaching a mark the
+/// test fixed before it caused the event. An event's count that moves from
+/// wherever it stood is waited for by `wait_past`, with its baseline.
+pub fn wait_for(what: &str, done: impl FnMut() -> bool) {
+    wait_for_with(done, || what.to_string());
+}
+
+/// `wait_for`, with the failure's words made at the failure: for a wait
+/// that says what it saw.
+pub fn wait_for_with(mut done: impl FnMut() -> bool, what: impl FnOnce() -> String) {
+    let t = std::time::Instant::now();
+    while !done() {
+        if t.elapsed() > WAIT {
+            panic!("waited {WAIT:?} for: {}", what());
+        }
+        // The one sleep of a wait (tests/data/sleeps.txt): it paces the
+        // reads of the count, and decides nothing.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// A scan's callback as a trait object. `scan` and `read_all` are generic
 /// over the callback, so every closure handed to one compiles its own copy
 /// of the engine's whole read path into the test binary: `tests/db.rs` held
@@ -86,6 +168,19 @@ pub fn one_file_switch() -> bool {
 /// `o` as a store of files, whatever the switch says: for a test of the
 /// directory's own files.
 #[allow(dead_code)]
+/// Whether `o` is a store under a cipher (`Encryption::Cipher`): never,
+/// in a build of the library without the `cipher` feature, which has no
+/// such variant.
+pub fn is_cipher(o: &supdb::Options) -> bool {
+    #[cfg(feature = "cipher")]
+    return matches!(o.encryption, supdb::Encryption::Cipher(_));
+    #[cfg(not(feature = "cipher"))]
+    {
+        let _ = o;
+        false
+    }
+}
+
 pub fn files(o: supdb::Options) -> supdb::Options {
     supdb::Options {
         one_file: false,
@@ -115,6 +210,29 @@ pub fn without_the_clock(bytes: &[u8]) -> Vec<u8> {
     for slot in [0, SLOT] {
         for at in [slot + TS, slot + FNV] {
             out[at..at + 8].fill(0);
+        }
+    }
+    out
+}
+
+/// `without_the_clock`, and what a run's writer draws as well: the seed
+/// its note carries (both copies, at 2048 and 3072, and their CRCs) and
+/// the CRC each of its markers takes from it. Two runs of the same writes
+/// in two lives are the same bytes but those.
+pub fn without_the_draws(bytes: &[u8]) -> Vec<u8> {
+    let mut out = without_the_clock(bytes);
+    for at in [2048usize, 3072] {
+        if out.len() >= at + 32 {
+            out[at + 16..at + 32].fill(0);
+        }
+    }
+    let mut q = 4096;
+    while q + 24 <= out.len() {
+        if out[q..q + 4] == [0, 0, 0, 0] && &out[q + 4..q + 8] == b"SUPE" {
+            out[q + 8..q + 12].fill(0);
+            q += 24;
+        } else {
+            q += 1;
         }
     }
     out
@@ -485,33 +603,149 @@ pub fn crc32c_from(seed: u32, data: &[u8]) -> u32 {
     !crc
 }
 
-/// A plain version-3 manifest's covered sequence and names as the
-/// version-2 manifest of `seq` a writer before the pending flags would have
-/// written: the 25-byte header (magic, sequence, body length, CRC over the
-/// sequence and the body), then the covered sequence, a count, and per name
-/// a u16 length and the bytes.
-pub fn manifest_v2_of(v3: &[u8], seq: u64) -> Vec<u8> {
-    assert_eq!(&v3[..9], b"SUPDBMAN\x03", "a plain version-3 manifest");
-    let body3 = &v3[25..];
-    let n = u32::from_le_bytes(body3[8..12].try_into().unwrap()) as usize;
-    let mut body = Vec::new();
-    body.extend_from_slice(&body3[..8]);
-    body.extend_from_slice(&(n as u32).to_le_bytes());
-    let mut p = 12;
-    for _ in 0..n {
-        let l = u16::from_le_bytes(body3[p..p + 2].try_into().unwrap()) as usize;
-        body.extend_from_slice(&body3[p..p + 2 + l]);
-        // The version-3 flag byte after the name has no version-2 place.
-        p += 2 + l + 1;
+/// A plain manifest slot as a test reads it: its version (2, 3 or 4),
+/// publish sequence, covered sequence, its names with their pending flags,
+/// and the body's bytes behind the names (the format word and what follows
+/// it), as they are.
+pub struct PlainSlot {
+    pub version: u8,
+    pub seq: u64,
+    pub covered: u64,
+    pub names: Vec<(String, bool)>,
+    pub tail: Vec<u8>,
+}
+
+/// `bytes` as a plain slot of version 2, 3 or 4, read as far as its body
+/// holds; `None` for anything else -- an empty slot, a sealed one, a body
+/// cut short, which a slot read while the engine writes it may be. The
+/// header: an eight-byte magic, the version byte, the sequence, the
+/// body's length and its CRC; the body: the covered sequence, a count, and
+/// the names -- in version 2 a u16 length and the bytes, in version 3 a
+/// flag byte after those, and in version 4 a kind byte (the pending flag
+/// its high bit) and either a u32 length and the bytes (kind 0) or a
+/// partition's or a piece's fields (kinds 1 and 2): id, sequence and its
+/// fences, each the u16 bytes it shares with the fence before, a u32 count
+/// and the rest, the upper fence behind a byte that says whether it is
+/// there.
+pub fn plain_slot(bytes: &[u8]) -> Option<PlainSlot> {
+    if bytes.len() < 25 || &bytes[..8] != b"SUPDBMAN" || !matches!(bytes[8], 2..=4) {
+        return None;
     }
+    let version = bytes[8];
+    let seq = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
+    let len = u32::from_le_bytes(bytes[17..21].try_into().unwrap()) as usize;
+    let body = bytes.get(25..25 + len)?;
+    let covered = u64::from_le_bytes(body.get(..8)?.try_into().unwrap());
+    let n = u32::from_le_bytes(body.get(8..12)?.try_into().unwrap()) as usize;
+    let mut p = 12usize;
+    let mut take = |k: usize| -> Option<&[u8]> {
+        let b = body.get(p..p + k)?;
+        p += k;
+        Some(b)
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut names = Vec::new();
+    let mut prev: Vec<u8> = Vec::new();
+    for _ in 0..n {
+        if version < 4 {
+            let l = u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;
+            let name = String::from_utf8(take(l)?.to_vec()).ok()?;
+            let pending = version == 3 && take(1)?[0] & 1 != 0;
+            names.push((name, pending));
+            continue;
+        }
+        let k = take(1)?[0];
+        let name = match k & 0x7f {
+            0 => {
+                let l = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+                String::from_utf8(take(l)?.to_vec()).ok()?
+            }
+            kind @ (1 | 2) => {
+                let id = u64::from_le_bytes(take(8)?.try_into().unwrap());
+                let fseq = u64::from_le_bytes(take(8)?.try_into().unwrap());
+                let mut fence =
+                    |take: &mut dyn FnMut(usize) -> Option<Vec<u8>>| -> Option<Vec<u8>> {
+                        let shared = u16::from_le_bytes(take(2)?.try_into().unwrap()) as usize;
+                        let rest = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+                        let mut f = prev.get(..shared)?.to_vec();
+                        f.extend_from_slice(&take(rest)?);
+                        prev.clone_from(&f);
+                        Some(f)
+                    };
+                let mut owned = |k: usize| take(k).map(<[u8]>::to_vec);
+                let lo = fence(&mut owned)?;
+                let hi = match owned(1)?[0] {
+                    0 => None,
+                    1 => Some(fence(&mut owned)?),
+                    _ => return None,
+                };
+                let head = if kind == 2 { "pcs" } else { "par" };
+                format!(
+                    "{head}-{id:08}-{fseq:016}-{}-{}.sup",
+                    hex(&lo),
+                    hi.as_deref().map(hex).unwrap_or_default()
+                )
+            }
+            _ => return None,
+        };
+        names.push((name, k & 0x80 != 0));
+    }
+    let tail = body[p..].to_vec();
+    Some(PlainSlot {
+        version,
+        seq,
+        covered,
+        names,
+        tail,
+    })
+}
+
+/// A plain slot's bytes: `slot` in a version-4 body, each name written
+/// whole (kind 0), which a release reads as it reads any, under `slot`'s
+/// sequence and a checksum made again.
+pub fn plain_slot_bytes(slot: &PlainSlot) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&slot.covered.to_le_bytes());
+    body.extend_from_slice(&(slot.names.len() as u32).to_le_bytes());
+    for (name, pending) in &slot.names {
+        body.push(if *pending { 0x80 } else { 0 });
+        body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        body.extend_from_slice(name.as_bytes());
+    }
+    body.extend_from_slice(&slot.tail);
+    let crc = crc32c_from(crc32c_from(0, &slot.seq.to_le_bytes()), &body);
+    let mut out = b"SUPDBMAN\x04".to_vec();
+    out.extend_from_slice(&slot.seq.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// A plain manifest's covered sequence and names as the slot of `seq` a
+/// writer of store format 2 (v0.1.0) would have written: the layout-3
+/// header (magic `SUPDBMAN\x03`, sequence, body length, CRC over the
+/// sequence and the body), then the covered sequence, a count, per name a
+/// u16 length, the bytes and a flags byte, and the format word, 2.
+pub fn manifest_v3_of(slot: &[u8], seq: u64) -> Vec<u8> {
+    let read = plain_slot(slot).expect("a plain manifest");
+    let mut body = Vec::new();
+    body.extend_from_slice(&read.covered.to_le_bytes());
+    body.extend_from_slice(&(read.names.len() as u32).to_le_bytes());
+    for (name, pending) in &read.names {
+        body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        body.extend_from_slice(name.as_bytes());
+        body.push(u8::from(*pending));
+    }
+    body.extend_from_slice(&2u32.to_le_bytes());
     let crc = crc32c_from(crc32c_from(0, &seq.to_le_bytes()), &body);
-    let mut v2 = Vec::new();
-    v2.extend_from_slice(b"SUPDBMAN\x02");
-    v2.extend_from_slice(&seq.to_le_bytes());
-    v2.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    v2.extend_from_slice(&crc.to_le_bytes());
-    v2.extend_from_slice(&body);
-    v2
+    let mut v3 = Vec::new();
+    v3.extend_from_slice(b"SUPDBMAN\x03");
+    v3.extend_from_slice(&seq.to_le_bytes());
+    v3.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    v3.extend_from_slice(&crc.to_le_bytes());
+    v3.extend_from_slice(&body);
+    v3
 }
 
 /// Whether `name` in `d` is a run's temp file: `direct-*.tmp` with
@@ -549,27 +783,24 @@ pub fn watchdog_exit(what: &str) -> ! {
 /// than hanging. Dropped as the waits end, or by the unwind of a failure
 /// in them, so an assertion reports itself and not the watchdog.
 pub struct Watchdog {
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    done: Option<std::sync::mpsc::Sender<()>>,
     watch: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watchdog {
     pub fn arm(what: &'static str) -> Watchdog {
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watch = {
-            let done = done.clone();
-            std::thread::spawn(move || {
-                let t = std::time::Instant::now();
-                while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    if t.elapsed() > std::time::Duration::from_secs(60) {
-                        watchdog_exit(what);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-            })
-        };
+        let (done, rx) = std::sync::mpsc::channel::<()>();
+        let watch = std::thread::spawn(move || {
+            // The drop's hang-up ends the wait; a minute with neither ends
+            // the process.
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                rx.recv_timeout(std::time::Duration::from_secs(60))
+            {
+                watchdog_exit(what);
+            }
+        });
         Watchdog {
-            done,
+            done: Some(done),
             watch: Some(watch),
         }
     }
@@ -577,7 +808,7 @@ impl Watchdog {
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(self.done.take());
         if let Some(w) = self.watch.take() {
             let _ = w.join();
         }
@@ -598,7 +829,15 @@ pub fn log_stream(file: &[u8]) -> (Vec<u8>, Vec<usize>) {
     if !paged {
         return (file.to_vec(), (0..file.len()).collect());
     }
-    let head = if file.starts_with(b"SUPDBWE") { 76 } else { 8 };
+    // A sealed header of this layout, with its link, of v0.1.0's, or a
+    // plain one.
+    let head = if file.starts_with(b"SUPDBWF") {
+        108
+    } else if file.starts_with(b"SUPDBWE") {
+        76
+    } else {
+        8
+    };
     let mut out = file[..head.min(file.len())].to_vec();
     let mut at: Vec<usize> = (0..out.len()).collect();
     let mut f = head + PAGE_HEAD;
@@ -651,8 +890,7 @@ impl Witness {
     pub fn new(name: &str) -> Witness {
         use std::io::{Read, Write};
         let pages = 64usize;
-        let path =
-            std::env::temp_dir().join(format!("supdb-next-witness-{name}-{}", std::process::id()));
+        let path = scratch_name(&format!("witness-{name}"));
         let mut f = std::fs::File::create(&path).unwrap();
         let bytes: Vec<u8> = (0..pages * 4096).map(|i| (i % 251) as u8).collect();
         f.write_all(&bytes).unwrap();
@@ -798,4 +1036,52 @@ pub fn witness_here(name: &str) {
 #[cfg(target_os = "linux")]
 pub fn with_witness_here<R>(f: impl FnOnce(&Witness) -> R) -> R {
     TEST_WITNESS.with(|w| f(w.borrow().as_ref().expect("a witness made on this thread")))
+}
+
+/// The store's key out of a marker of this layout, unwrapped by the
+/// cipher `master` was made with: what a test writes a marker of v0.1.0's
+/// form around.
+#[allow(dead_code)]
+pub fn store_key_of(dir: &std::path::Path, master: &Gcm) -> [u8; 32] {
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    assert_eq!(u32::from_le_bytes(m[8..12].try_into().unwrap()), 3);
+    let len = u32::from_le_bytes(m[48..52].try_into().unwrap()) as usize;
+    let mut key = [0u8; 32];
+    assert!(supdb::crypt::KeyWrap::unwrap(master, &m[52..52 + len], &m[..48], &mut key).unwrap());
+    key
+}
+
+/// The store's marker written as v0.1.0 wrote one, version 2, its key
+/// wrapped under `master` with the first forty bytes as the context.
+#[allow(dead_code)]
+pub fn marker_as_v2(dir: &std::path::Path, master: &Gcm) {
+    let key = store_key_of(dir, master);
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    let mut head = m[..40].to_vec();
+    head[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let wrap = supdb::crypt::KeyWrap::wrap(master, &key, &head).unwrap();
+    assert_eq!(wrap.len(), 60, "v0.1.0's wrap");
+    std::fs::write(dir.join("supdb.cipher"), [head, wrap].concat()).unwrap();
+}
+
+/// A source that cannot lend (`supdb::Bytes::read_at` alone): the
+/// browser's shape, the second of the three readers a test holds against
+/// one another (`Blob` mapped, `Blob` over this, `SparseBlob`).
+pub struct Copying(pub Vec<u8>);
+
+impl supdb::Bytes for Copying {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let end = off as usize + dst.len();
+        if end > self.0.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short",
+            ));
+        }
+        dst.copy_from_slice(&self.0[off as usize..end]);
+        Ok(())
+    }
 }

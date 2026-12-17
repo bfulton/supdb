@@ -7,7 +7,7 @@
         [--repo OWNER/NAME] [--runs runs]
 
 `ci` checks and measures a change once, by the run started on its branch
-before its request is opened, and each leg of its `quick` job publishes the
+before its request is opened, and each leg of its `quick-row` job publishes the
 row it took as the artifact `quick-row-<runner>`. Once the request is
 merged, the run at its head commit is the measurement of what main holds,
 and its rows belong in `runs/quick/`. Nothing runs after a merge to put them
@@ -280,7 +280,7 @@ def bank(hub, runs, named, say=print):
         say(f"{len(new)} row{'' if len(new) == 1 else 's'} written under {runs}/quick/.")
         say("Read each against the series, redraw the figures, and commit both:")
         for name in new:
-            say(f"  ./target/release/bench gate runs/quick/{name} --runs runs")
+            say(f'  "$(sh scripts/target.sh)/release/bench" gate runs/quick/{name} --runs runs')
         say("  sh scripts/figures.sh")
         say(f"A row that is not to be history is removed and named in runs/{LEFT_OUT}, with why.")
     else:

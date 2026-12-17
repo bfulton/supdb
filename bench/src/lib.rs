@@ -13,6 +13,11 @@ compile_error!(
      build with --no-default-features --features enc"
 );
 
+// The tests reach the engine through its seams (`supdb`'s `testing`),
+// which a build of the suite takes only by asking (scripts/check.sh): a
+// test build without them is refused here rather than run short.
+#[cfg(all(test, not(feature = "testing")))]
+compile_error!("the suite's tests need the engine's seams: build them with `--features testing`");
 #[cfg(feature = "alloc-census")]
 pub mod alloc_census;
 pub mod bound;
@@ -23,6 +28,7 @@ pub mod gate;
 pub mod hist;
 pub mod ledger;
 pub mod machine;
+pub mod multi;
 pub mod proto;
 pub mod row;
 pub mod run;
@@ -69,10 +75,11 @@ impl Scale {
     }
     /// Repetitions per (size, arm). Five at quick, seven at full, three
     /// at ooc, where a rep reads its store off the device and the bound
-    /// makes every rep cost what the first does. With this few samples a
-    /// bootstrap CI of the median is essentially the sample range --
-    /// coarse, true, and conservative in the direction a gate on a noisy
-    /// machine should be.
+    /// makes every rep cost what the first does. With this few samples the
+    /// interval of the median is the sample range (`Samples::median_ci`),
+    /// three quarters sure at three reps, fifteen sixteenths at five and
+    /// sixty-three sixty-fourths at seven: coarse, and too coarse to see a
+    /// tenth, which is the pairing's (`scripts/check.sh quick` and `pair`).
     pub fn reps(&self) -> usize {
         match self {
             Scale::Quick => 5,

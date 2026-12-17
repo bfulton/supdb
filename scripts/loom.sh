@@ -1,0 +1,389 @@
+#!/bin/sh
+# The lock-free protocols under the model checker, run by the `loom` group
+# of scripts/check.sh: the lib built with `--cfg loom`, under which the
+# atomics of the pins, the retire lists, the state pointer's publish and a
+# shared table's stripes are loom's (src/sync.rs), and the models of
+# src/db/loom_models.rs and the cache's of src/db/pager.rs explored, each
+# required by name to pass.
+#
+#   sh scripts/loom.sh           # prints `loom: ok (...)`
+#
+# Then each model's red input: a copy of the tree with the mutant that
+# breaks the protocol it holds, in which that model has to fail with the
+# words its assertion or loom's check gives. A model that passes over its
+# mutant has shown nothing about the tree:
+#   the pin           its store a release (`Readers::pin_at`): a reader whose
+#                     pin the sweep reads past reads a state the sweep
+#                     frees, a read beside the free that nothing orders
+#                     (loom's check of the state's cell);
+#   the look at reads a quiet sweep's look at the pins gone, or its sweep
+#                     after the look (`sweep_quiet_lists`): a handle's read,
+#                     whose leave sweeps nothing, holds a state past the
+#                     sweep and leaves it behind as the thread sleeps;
+#   the wake          a retirement's read of the quiet thread's flag
+#                     answering no (`asleep_seen`): a state retired after
+#                     the quiet sweep read the list empty, which the
+#                     reader's leave read past too, waits for a sweep that
+#                     never comes;
+#   the publish       the compare-and-swap an unconditional swap
+#                     (`publish_over`): two publishers both replace the
+#                     state one of them read, which is retired twice;
+#   a stripe's hold   the reader's second reading of the lock gone
+#                     (`seq_kept`), and the writer's test for a hold taken
+#                     gone (`shared_lock`): a torn copy kept, two holds at
+#                     once.
+#   the flag raised   the quiet side's flag a release (`raise_asleep`): the
+#                     wake's pair with no fence on the quiet side, whose
+#                     sweep reads the list empty while the retirement reads
+#                     the flag down;
+#   the pin in a chunk the pin's store a release (`Readers::pin_at`), against
+#                     the grown table's model: what orders a pin in a chunk
+#                     made beside a sweep is the pin's own store and its
+#                     read of the epoch again, and the sweep's bump; the
+#                     chunk's publish and the walk's read of `grew` are
+#                     each passed by a mutant that weakens them alone
+#                     (below);
+#   a later sweep     its count relaxed and its take of the list an acquire
+#                     (`RetireList::sweep`): the sweep that found the list
+#                     taken leaves its part to the holder without a count
+#                     the holder reads after its put back, and the item
+#                     stands. The count read after the put back weakened
+#                     alone passes: the holder's splice reads the later
+#                     sweep's take of the head, a release while the take
+#                     is sequentially consistent, and the count before it;
+#   a close           the flag relaxed and the bump relaxed at a scan's close
+#                     (`close_to_writes`): a write that read the table open
+#                     beside a close that read its pin out. The flag
+#                     weakened alone passes: the bump is the close's fence;
+#   the look          the upkeep's look's store a release (`look_stands`):
+#                     the look reads the state before a publish's swap
+#                     while the publish reads the position before the look;
+#   the telling       the fence before a fill's telling gone
+#                     (`pager::tell`): the fill reads the flag still set
+#                     while the evictor's look reads the count without it;
+#   the set           the fence after an envelope's set gone
+#                     (`pager::back_then_around`): the set reads the advice
+#                     word unwritten while the advice reads no envelope.
+#                     The advice's side keeps its own fence: the pair
+#                     fenced on one side only, which the memory model does
+#                     not order.
+# Two mutants of the wake's pair survive and are not red inputs: the
+# push's count weakened to relaxed (`RetireList::push`) and the
+# retirement's read of the flag weakened (`asleep_seen`). The sweep that
+# follows every push makes sequentially consistent read-modify-writes,
+# each followed by a fence under the mapping below, and the quiet side's
+# store of the flag fences, so the pair is fenced whatever those two
+# accesses' own orderings; so it is on x86-64 (locked instructions) and
+# on ARM (a store-release no later load-acquire passes). The language
+# model needs both, and both stay sequentially consistent; the wake taken
+# away is the mutant that holds the pair. So it is with the pair a
+# snapshot's release (its unpin, then its read of the lists) and the
+# quiet sweep's look (the push, then its read of the pins) make: the
+# release's unpin weakened to a release, and the look's reads and the
+# push weakened to relaxed, each survive the snapshot model, since the
+# release clears its flag with a sequentially consistent store just
+# before the unpin, a fence under the mapping and on x86-64. The pair is
+# held on the processors by db::quiet_litmus, whose release case the
+# test group's native ARM legs run, where neither fence is there.
+# A third survives the grown table's model and is no red input either:
+# `Grown::grew`'s read weakened to an acquire. The chunk's publish is a
+# sequentially consistent store and the walk reads `grew` after its bump's
+# read-modify-write, and under the mapping below each of those is followed
+# by a sequentially consistent fence, so the acquire reads the chunk
+# whatever its own ordering; on x86-64 a load is the same instruction, and
+# on ARMv8 an acquire load is not moved before an earlier release (RCsc).
+# The language model needs the read sequentially consistent, and it stays
+# so; the walk past the array taken away is the mutant that holds the
+# model (`walk`).
+# The copies stand under target/loom-red, so cargo reads the configuration
+# the tree's builds read, and are removed at the end.
+#
+# Under loom a `SeqCst` store or read-modify-write is followed by a `SeqCst`
+# fence (src/sync.rs says why, and what that can hide). The reader table's
+# `asym_pins` arm is not modelled: the table is made with the pins
+# fencing.
+#
+# Every warning is an error: the build's RUSTFLAGS carry `-D warnings`.
+set -u
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+fail() {
+  echo "loom: $*" >&2
+  exit 1
+}
+command -v cargo >/dev/null 2>&1 || fail "did not run: no cargo"
+export RUSTFLAGS="--cfg loom -D warnings"
+unset RUSTUP_TOOLCHAIN
+work="$root/target/loom-red"
+mkdir -p "$work" || fail "no target/loom-red"
+copy=""
+trap '[ -z "$copy" ] || rm -rf "$copy"' EXIT
+trap 'exit 130' INT TERM
+
+MODELS="
+db::loom_models::a_pin_holds_what_it_read_past_a_publish
+db::loom_models::a_pin_holds_what_it_read_beside_another_reader
+db::loom_models::two_publishers_retire_each_replaced_state_once
+db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
+db::loom_models::a_stripe_hold_excludes_another
+db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind
+db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind
+db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
+db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind
+db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
+db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
+db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
+db::loom_models::a_look_beside_a_publish_trims_what_it_read
+db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
+db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
+"
+
+# run DIR TARGET LOG [FILTER...]: the models of DIR, the log to LOG; the
+# exit of the test run. Built with the cipher, which the cache's models are
+# compiled under.
+run() {
+  d=$1; t=$2; log=$3; shift 3
+  (cd "$d" && CARGO_TARGET_DIR="$t" cargo test --profile checked --lib --features cipher "$@" \
+    -- --test-threads=1 > "$log" 2>&1)
+}
+
+# 1. The tree: every model, by name.
+log="$work/tree.log"
+run "$root" "$root/target/loom" "$log" loom_models::
+tree=$?
+for m in $MODELS; do
+  grep -q "^test $m \.\.\. ok$" "$log" || {
+    tail -n 60 "$log" >&2
+    fail "$m did not pass on the tree ($log)"
+  }
+done
+[ "$tree" = 0 ] || fail "the models' run failed ($log)"
+n=$(printf '%s\n' $MODELS | grep -c .)
+ran=$(grep -c '^test db::\(pager::\)\{0,1\}loom_models::.* \.\.\. ok$' "$log")
+[ "$ran" = "$n" ] || fail "$ran models passed and the list names $n: a model not listed here ($log)"
+
+# 2. The red inputs: NAME FILE MODEL WORDS, then the text and its mutant on
+# stdin, read by red() below.
+red() {
+  name=$1; file=$2; model=$3; words=$4
+  copy="$(mktemp -d "$work/red.XXXXXX")" || fail "no temporary directory"
+  cp -R "$root/src" "$root/tests" "$root/examples" "$root/Cargo.toml" "$root/Cargo.lock" "$copy/" ||
+    fail "copy"
+  python3 -c '
+import sys
+p, name = sys.argv[1], sys.argv[2]
+a, b = sys.stdin.read().split("\n=>\n")
+s = open(p).read()
+if s.count(a) != 1:
+    sys.exit("loom: the red input %s finds its text %d times" % (name, s.count(a)))
+open(p, "w").write(s.replace(a, b.rstrip("\n")))
+' "$copy/$file" "$name" || fail "the red input $name did not apply"
+  rlog="$work/red-$name.log"
+  # A target directory of its own: one shared with the tree's took the
+  # tree's build of the crate for the copy's.
+  run "$copy" "$work/target-red" "$rlog" "$model" -- --exact
+  [ $? != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
+  grep -q "^test $model \.\.\. FAILED$" "$rlog" ||
+    fail "the red input $name: $model did not run ($rlog)"
+  grep -qF "$words" "$rlog" ||
+    fail "the red input $name: $model failed, but not with \"$words\" ($rlog)"
+  rm -rf "$copy"
+  copy=""
+  echo "loom: the red input $name fails $model"
+}
+
+red pin src/db.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
+  "Causality violation: Concurrent read and write accesses" <<'EOF'
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::SeqCst);
+=>
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::Release);
+EOF
+
+red publish src/db.rs db::loom_models::two_publishers_retire_each_replaced_state_once \
+  "a state freed twice" <<'EOF'
+    at.compare_exchange(cur, p, AtomicOrdering::SeqCst, AtomicOrdering::Acquire)
+        .is_ok()
+=>
+    let _ = cur;
+    at.swap(p, AtomicOrdering::SeqCst);
+    true
+EOF
+
+red stripe-read src/db.rs db::loom_models::a_stripe_reader_never_keeps_a_torn_copy \
+  "a kept copy that a hold overlapped" <<'EOF'
+fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
+    crate::sync::fence(AtomicOrdering::Acquire);
+    lock.load(AtomicOrdering::Relaxed) == v
+}
+=>
+fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
+    let _ = (lock, v);
+    true
+}
+EOF
+
+red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
+  "Causality violation" <<'EOF'
+        if v & 1 == 0 {
+            if lock
+                .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+=>
+        if v & 1 == 0 || v & 1 == 1 {
+            if lock
+                .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+EOF
+
+red owe src/db.rs db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
+    flag.load(AtomicOrdering::SeqCst)
+}
+=>
+fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
+    let _ = flag.load(AtomicOrdering::SeqCst);
+    false
+}
+EOF
+
+red bumped src/db.rs db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+    let tag = readers.bump();
+    list.push(tag, item);
+}
+=>
+fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+    let tag = readers.epoch.load(AtomicOrdering::SeqCst) + 1;
+    list.push(tag, item);
+}
+EOF
+
+red oldest src/db.rs db::loom_models::a_pin_holds_what_it_read_beside_another_reader \
+  "Causality violation" <<'EOF'
+        for (i, s) in self.slots.first().iter().enumerate() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && v < low.0 {
+=>
+        for (i, s) in self.slots.first().iter().enumerate() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && low.0 == u64::MAX {
+EOF
+
+red release src/db.rs db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+    rd.unpin_snapshot(s);
+    for l in lists {
+        if l.len_quiet() > 0 {
+            l.sweep_past(rd);
+        }
+    }
+=>
+    rd.unpin_snapshot(s);
+    let _ = lists;
+EOF
+
+red walk src/db.rs db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read \
+  "Causality violation" <<'EOF'
+        if self.slots.grew() {
+            let past = self.walk_past();
+=>
+        if !self.slots.grew() && self.slots.grew() {
+            let past = self.walk_past();
+EOF
+
+red relook src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+    if rd.read_in_flight(below, snapshot) {
+        return QuietEnd::Floor;
+    }
+=>
+    if rd.read_in_flight(below, snapshot) && false {
+        return QuietEnd::Floor;
+    }
+EOF
+
+red resweep src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+    if rd.read_in_flight(below, snapshot) {
+        return QuietEnd::Floor;
+    }
+    for l in lists {
+        l.sweep_past(rd);
+    }
+    QuietEnd::Sleep
+=>
+    if rd.read_in_flight(below, snapshot) {
+        return QuietEnd::Floor;
+    }
+    QuietEnd::Sleep
+EOF
+
+red asleep src/db.rs db::loom_models::a_retirement_beside_a_thread_going_quiet_leaves_nothing_behind \
+  "a retired state left behind past every pin" <<'EOF'
+fn raise_asleep(flag: &crate::sync::AtomicBool) {
+    flag.store(true, AtomicOrdering::SeqCst);
+=>
+fn raise_asleep(flag: &crate::sync::AtomicBool) {
+    flag.store(true, AtomicOrdering::Release);
+EOF
+
+red pin-grown src/db.rs db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read \
+  "Causality violation" <<'EOF'
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::SeqCst);
+=>
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::Release);
+EOF
+
+red later-sweep src/db.rs db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind \
+  "an item left behind past every pin" <<'EOF'
+        let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        loop {
+            let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
+=>
+        let mut said = self.asks.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        loop {
+            let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
+EOF
+
+red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for \
+  "a write read the table open while the close found its pin out" <<'EOF'
+    closed.store(true, AtomicOrdering::SeqCst);
+    let tag = rd.bump();
+=>
+    closed.store(true, AtomicOrdering::Relaxed);
+    let tag = rd.epoch.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+EOF
+
+red look src/db.rs db::loom_models::a_look_beside_a_publish_trims_what_it_read \
+  "a look and a publish that missed each other" <<'EOF'
+    at.store(lives, AtomicOrdering::SeqCst);
+    between();
+=>
+    at.store(lives, AtomicOrdering::Release);
+    between();
+EOF
+
+red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \
+  "the telling and the look missed each other" <<'EOF'
+fn tell<const FENCED: bool, W: PairWord>(told: &W) -> bool {
+    pair_fence::<FENCED, W>();
+=>
+fn tell<const FENCED: bool, W: PairWord>(told: &W) -> bool {
+EOF
+
+red set src/db/pager.rs db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other \
+  "the set and the advice missed each other" <<'EOF'
+    let set = set();
+    pair_fence::<FENCED, W>();
+=>
+    let set = set();
+EOF
+
+echo "loom: ok ($n models)"

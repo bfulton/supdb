@@ -12,6 +12,7 @@
 //! Linux only, as the store under a cipher is: elsewhere the binary holds
 //! no test.
 
+#![cfg(feature = "cipher")]
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 use supdb::{Db, Encryption, Options, StoreCipher, Upkeep};
 
 mod common;
-use common::{kv, log_stream, log_unstream, vf, Gcm};
+use common::{kv, log_stream, log_unstream, marker_as_v2, store_key_of, vf, Gcm};
 
 fn cipher(n: u8) -> StoreCipher {
     StoreCipher::new(Gcm::new(&[n; 32]), Gcm::new).key_id(u64::from(n))
@@ -65,12 +66,6 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     QUIET
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-cipher-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
 }
 
 /// The names in `dir` itself: what a search of the device reads, and what
@@ -189,6 +184,45 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Checked as it is read (`KeyCheck::AtFirstRead`), a store under a cipher
+/// opens as one checked at its open does: every chunk it decrypts is held
+/// to its tag (`Bytes::authenticated`), so the open leaves no section's
+/// checks to its reads and decrypts no more than the open at the open,
+/// where taking the checks would have read every key section whole.
+#[test]
+fn a_store_under_a_cipher_checked_at_first_read_decrypts_no_more_at_its_open() {
+    let n = 30_000;
+    let dir = common::scratch_name("keycheck");
+    {
+        let mut db = Db::create(&dir, under(1)).unwrap();
+        fill(&mut db, n);
+        db.close().unwrap();
+    }
+    let open = |check: supdb::KeyCheck| {
+        let db = Db::open(
+            &dir,
+            Options {
+                key_check: check,
+                ..under(1)
+            },
+        )
+        .unwrap();
+        let fills = db.cipher_counts().unwrap().cache.fills;
+        let lazy = db.segments_checked_as_read();
+        holds(&db, n);
+        db.close().unwrap();
+        (fills, lazy)
+    };
+    let (at_open, _) = open(supdb::KeyCheck::AtOpen);
+    let (first, lazy) = open(supdb::KeyCheck::AtFirstRead);
+    assert_eq!(lazy, 0, "no section's checks left to the reads");
+    assert!(
+        first <= at_open,
+        "the open checked at first read decrypted {first} chunks, the one at the open {at_open}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store under a cipher reads as itself, before and after it is
 /// reopened, and nothing it was given is in its directory: not a key, not a
 /// value, and not in a file's name, where a plain store's partitions carry
@@ -197,7 +231,7 @@ fn files_holding(dir: &Path, needle: &[u8]) -> Vec<String> {
 #[test]
 fn a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory() {
     let n = 30_000;
-    let dir = scratch("reads");
+    let dir = common::scratch_name("reads");
     {
         let mut db = Db::create(&dir, under(1)).unwrap();
         fill(&mut db, n);
@@ -207,10 +241,10 @@ fn a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory() {
         // Kept as the tests' switch says: in the store's data file, with
         // envelopes there to count, or as files of the directory.
         assert_eq!(
-            db.one_counts().is_some_and(|c| c.files > 2),
+            db.stats().one.is_some_and(|c| c.files > 2),
             common::one_file_switch(),
             "{:?}",
-            db.one_counts()
+            db.stats().one
         );
         assert_eq!(
             c.cache.fills, 0,
@@ -256,7 +290,7 @@ fn a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory() {
     }
     // The control: in the clear, the same search finds the keys and the
     // values in the files and a fence in a name.
-    let plain = scratch("reads-plain");
+    let plain = common::scratch_name("reads-plain");
     {
         // A store of files, whose partitions' names are the directory's.
         let mut db = Db::create(&plain, common::files(small())).unwrap();
@@ -293,6 +327,127 @@ fn restore(dir: &Path, files: &[(String, Vec<u8>)]) {
     }
 }
 
+/// What an open removes or writes between its walk of the log and its
+/// replay, each of which is planted alone before an open that the log or
+/// the caller's mark refuses: nothing; the marker's temp name, an envelope
+/// no slot names, an envelope's temp name and a stray data file, which the
+/// vault sweeps; and a slot's file gone, which the open makes. A seal's
+/// or a merge's temp name and a segment no slot names are files of the
+/// directory in a store in the clear alone: under a cipher they are
+/// memory files, and what a crash leaves of them is the envelope here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Due {
+    Nothing,
+    MarkerTemp,
+    Envelope,
+    EnvelopeTemp,
+    DataFile,
+    Slot,
+}
+
+const DUES: [Due; 6] = [
+    Due::Nothing,
+    Due::MarkerTemp,
+    Due::Envelope,
+    Due::EnvelopeTemp,
+    Due::DataFile,
+    Due::Slot,
+];
+
+/// `due` planted in `dir`, by the name the open is to act on: none where
+/// nothing is planted, or where a store kept in one file has no such file
+/// in its directory.
+fn plant(dir: &Path, due: Due) -> Option<&'static str> {
+    let files = !common::one_file_switch();
+    let put = |name: &'static str, bytes: &[u8]| {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        Some(name)
+    };
+    match due {
+        Due::Nothing => None,
+        Due::MarkerTemp => put(
+            "supdb.cipher.tmp",
+            &std::fs::read(dir.join("supdb.cipher")).unwrap(),
+        ),
+        Due::Envelope if files => put("x-000102030405060708090a0b0c0d0e0f", &[7; 300]),
+        Due::EnvelopeTemp if files => put("x-000102030405060708090a0b0c0d0e0f.tmp", &[7; 300]),
+        Due::DataFile if files => put("store.one", b""),
+        Due::Envelope | Due::EnvelopeTemp | Due::DataFile => None,
+        Due::Slot => {
+            // The slot the open does not take: the older, or the empty one.
+            let seq = |n: &str| {
+                let b = std::fs::read(dir.join(n)).unwrap();
+                (b.len() >= 17).then(|| u64::from_le_bytes(b[9..17].try_into().unwrap()))
+            };
+            let name = if seq("manifest") < seq("manifest.alt") {
+                "manifest"
+            } else {
+                "manifest.alt"
+            };
+            std::fs::remove_file(dir.join(name)).unwrap();
+            Some(name)
+        }
+    }
+}
+
+/// An open the log or the caller's mark refuses leaves the directory as
+/// found -- every name, every length, every byte -- whatever the open had
+/// to remove or to write before its replay. `bad` is the store refused,
+/// by `refused`, in `words`; `good` is the store it was made from, which
+/// `opens`. Each of `DUES` is planted alone in both: in `good`, where the
+/// open must act on it, which is the premise; and in `bad`, where the
+/// refused open must not.
+fn refused_as_found(
+    what: &str,
+    dir: &Path,
+    good: &[(String, Vec<u8>)],
+    bad: &[(String, Vec<u8>)],
+    opens: &dyn Fn() -> supdb::Result<Db>,
+    refused: &dyn Fn() -> supdb::Result<Db>,
+    words: &str,
+) {
+    let list = |s: &[(String, Vec<u8>)]| {
+        s.iter()
+            .map(|(n, b)| format!("{n} {}", b.len()))
+            .collect::<Vec<_>>()
+    };
+    let mut planted = 0;
+    for due in DUES {
+        restore(dir, good);
+        let name = plant(dir, due);
+        if let Some(name) = name {
+            planted += 1;
+            drop(opens().unwrap_or_else(|e| panic!("{what}, {due:?}: the premise's open: {e}")));
+            assert_eq!(
+                dir.join(name).exists(),
+                due == Due::Slot,
+                "{what}, {due:?}: the premise: an open acts on {name}"
+            );
+        } else if due != Due::Nothing {
+            continue;
+        }
+        restore(dir, bad);
+        assert_eq!(plant(dir, due), name);
+        let before = snapshot(dir);
+        let e = match refused() {
+            Ok(_) => panic!("{what}, {due:?}: opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains(words), "{what}, {due:?}: refused as {e}");
+        let after = snapshot(dir);
+        assert!(
+            after == before,
+            "{what}, {due:?}: the refused open changed the directory\nbefore {:#?}\nafter {:#?}",
+            list(&before),
+            list(&after)
+        );
+    }
+    // Every one that has a file in this store's directory.
+    let all = if common::one_file_switch() { 2 } else { 5 };
+    assert_eq!(planted, all, "{what}: the cases planted");
+    restore(dir, bad);
+}
+
 /// A store under a cipher opens under that cipher and no other way, and a
 /// cipher opens no store that is not under it; each refusal leaves the
 /// directory as it found it, byte for byte, and the store opens after
@@ -300,13 +455,13 @@ fn restore(dir: &Path, files: &[(String, Vec<u8>)]) {
 #[test]
 fn a_store_under_a_cipher_opens_under_no_other() {
     let n = 4_000;
-    let dir = scratch("refusals");
+    let dir = common::scratch_name("refusals");
     {
         let mut db = Db::create(&dir, under(1)).unwrap();
         fill(&mut db, n);
     }
     let before = snapshot(&dir);
-    let refused = |r: std::io::Result<Db>, what: &str| {
+    let refused = |r: supdb::Result<Db>, what: &str| {
         let e = r.err().unwrap_or_else(|| panic!("{what} was not refused"));
         assert_eq!(snapshot(&dir), before, "{what} changed the directory");
         e.to_string()
@@ -321,7 +476,7 @@ fn a_store_under_a_cipher_opens_under_no_other() {
     holds(&Db::open(&dir, under(1)).unwrap(), n);
 
     // And the other way: a cipher given to a store in the clear.
-    let plain = scratch("refusals-plain");
+    let plain = common::scratch_name("refusals-plain");
     {
         let mut db = Db::create(&plain, small()).unwrap();
         fill(&mut db, n);
@@ -346,7 +501,7 @@ fn a_store_under_a_cipher_opens_under_no_other() {
 #[test]
 fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
     let n = 2_000;
-    let dir = scratch("sealed-slot-newer");
+    let dir = common::scratch_name("sealed-slot-newer");
     {
         let mut db = Db::create(&dir, under(1)).unwrap();
         fill(&mut db, n);
@@ -356,23 +511,23 @@ fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
         .filter(|name| {
             std::fs::read(dir.join(name))
                 .unwrap()
-                .starts_with(b"SUPDBMAE\x01")
+                .starts_with(b"SUPDBMAE\x02")
         })
         .collect();
     assert_eq!(slots.len(), 2, "premise: two sealed slots, {slots:?}");
     let found = snapshot(&dir);
     for slot in &slots {
         let mut bytes = std::fs::read(dir.join(slot)).unwrap();
-        bytes[8] = 2;
+        bytes[8] = 3;
         std::fs::write(dir.join(slot), &bytes).unwrap();
         let newer = snapshot(&dir);
         let e = Db::open(&dir, under(1))
             .err()
             .unwrap_or_else(|| panic!("{slot}: opened"));
-        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{slot}: {e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{slot}: {e}");
         assert!(
             e.to_string().contains(
-                "sealed manifest version 2 is a newer release's; this release reads up to 1"
+                "sealed manifest version 3 is a newer release's; this release reads up to 2"
             ),
             "{slot}: in words: {e}"
         );
@@ -398,34 +553,25 @@ fn a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn() {
 #[test]
 fn a_stores_close_and_its_crash_each_end_its_caches_evictor() {
     let evictor = |db: &Db| {
-        let t = std::time::Instant::now();
-        loop {
-            let tid = db.cipher_counts().unwrap().cache.evictor_tid;
-            if tid != 0 {
-                let task = PathBuf::from(format!("/proc/self/task/{tid}"));
-                assert!(task.exists(), "the premise: the evictor {tid} runs");
-                return task;
-            }
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(60),
-                "the evictor never made its first look"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        common::wait_for("the evictor's first look", || {
+            db.cipher_counts().unwrap().cache.evictor_tid != 0
+        });
+        let tid = db.cipher_counts().unwrap().cache.evictor_tid;
+        let task = PathBuf::from(format!("/proc/self/task/{tid}"));
+        assert!(task.exists(), "the premise: the evictor {tid} runs");
+        task
     };
     let gone = |task: &Path, how: &str| {
-        let t = std::time::Instant::now();
-        while task.exists() {
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(10),
-                "the evictor ({}) runs on past the store's {how}",
+        common::wait_for(
+            &format!(
+                "the evictor ({}) to end with the store's {how}",
                 task.display()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+            ),
+            || !task.exists(),
+        );
     };
     for how in ["close", "crash"] {
-        let dir = scratch(&format!("evictor-{how}"));
+        let dir = common::scratch_name(&format!("evictor-{how}"));
         let mut db = Db::create(&dir, under(1)).unwrap();
         fill(&mut db, 200);
         let task = evictor(&db);
@@ -457,7 +603,7 @@ fn digest_of(db: &Db) -> u64 {
 }
 
 /// `digest_of` for a store whose files may not read.
-fn read_digest(db: &Db) -> std::io::Result<u64> {
+fn read_digest(db: &Db) -> supdb::Result<u64> {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     db.scan(
         b"",
@@ -529,6 +675,293 @@ fn stored_bytes(dir: &Path) -> u64 {
         .sum()
 }
 
+/// A cursor left standing between two of its pages holds its state and
+/// none of the cache: what it hands over are its own copies, so it says at
+/// each page's end that it holds nothing of a file (`Slot::page`), and the
+/// writer's scan of a store several times the cache turns the cache over
+/// within its budget meanwhile. Its values, to its end, are the state it
+/// was made in, whatever the writer committed and published between them.
+#[test]
+fn a_cursor_under_a_cipher_holds_its_state_and_none_of_the_cache() {
+    let _quiet = one_at_a_time();
+    let n = 100_000;
+    let cache: u64 = 2 << 20;
+    let slack: u64 = 8 << 20;
+    let dir = common::scratch_name("cursor-cache");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+            ..small()
+        },
+    )
+    .unwrap();
+    fill(&mut db, n);
+    let size = stored_bytes(&dir);
+    assert!(
+        size > 4 * cache,
+        "the store is {size} bytes, not several times its cache of {cache}"
+    );
+    let h = db.reader().unwrap();
+    let mut want = Vec::new();
+    h.scan(
+        b"",
+        3000,
+        kv(&mut |k, v| want.push((k.to_vec(), v.to_vec()))),
+    )
+    .unwrap();
+    let mut c = h.cursor(b"", 3000);
+    let mut got = Vec::new();
+    let (k0, v0) = c.next_value().unwrap().expect("a first value");
+    got.push((k0.to_vec(), v0.to_vec()));
+    // The cursor stands between its first page and its second while the
+    // writer rewrites the keys it has yet to hand over and reads the store.
+    for i in 0..3000 {
+        db.put(&k(i), b"rewritten");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let before = db.cipher_counts().unwrap().cache.evicted_units;
+    let mut seen = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+        .unwrap();
+    assert_eq!(seen, n);
+    common::wait_for_with(
+        || {
+            let c = db.cipher_counts().unwrap().cache;
+            c.held <= c.budget
+        },
+        || {
+            format!(
+                "the cache over its budget beside a standing cursor to come under it: {:?}",
+                db.cipher_counts().unwrap().cache
+            )
+        },
+    );
+    // Taken after the wait: what is read of it below, the units given back
+    // and the peak, only grows.
+    let c2 = db.cipher_counts().unwrap().cache;
+    assert!(c2.evicted_units > before, "nothing was given back: {c2:?}");
+    assert!(
+        c2.peak < cache + slack,
+        "the cache held {} bytes of a budget of {cache}: {c2:?}",
+        c2.peak
+    );
+    while let Some((k, v)) = c.next_value().unwrap() {
+        got.push((k.to_vec(), v.to_vec()));
+    }
+    assert!(got.len() > 2048, "premise: the cursor walked several pages");
+    assert!(
+        got == want,
+        "the cursor handed over the state it was made in"
+    );
+}
+
+/// A snapshot taken inside a read of its handle's, in the read's callback,
+/// says at the read's end what a snapshot taken outside one says at once:
+/// that it holds nothing of the cache until its next read. Until then its
+/// pin is the read's, which is lent what the read is; left so, the pin
+/// held the cache to the epoch it stood at for the snapshot's life, and the
+/// writer's read through a store several times the cache could not turn it
+/// over within its budget.
+#[test]
+fn a_snapshot_taken_inside_a_read_under_a_cipher_holds_none_of_the_cache() {
+    let _quiet = one_at_a_time();
+    let n = 100_000;
+    let cache: u64 = 2 << 20;
+    let slack: u64 = 8 << 20;
+    let dir = common::scratch_name("snapshot-inside");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(cipher(11).cache_bytes(cache)),
+            ..small()
+        },
+    )
+    .unwrap();
+    fill(&mut db, n);
+    let size = stored_bytes(&dir);
+    assert!(
+        size > 4 * cache,
+        "the store is {size} bytes, not several times its cache of {cache}"
+    );
+    let snap = db.reader().unwrap();
+    let mut called = 0u32;
+    snap.read_all(
+        &k(7),
+        vf(&mut |_| {
+            if called == 0 {
+                snap.snapshot();
+            }
+            called += 1;
+        }),
+    )
+    .unwrap();
+    assert!(called > 0, "premise: the snapshot taken inside the read");
+    for i in (0..n).step_by(2) {
+        db.put(&k(i), &v(i, 5));
+        if i % 1000 == 0 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let before = db.cipher_counts().unwrap().cache.evicted_units;
+    let mut seen = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+        .unwrap();
+    assert_eq!(seen, n);
+    common::wait_for_with(
+        || {
+            let c = db.cipher_counts().unwrap().cache;
+            c.held <= c.budget
+        },
+        || {
+            format!(
+                "the cache back within its budget with nothing reading: {:?}",
+                db.cipher_counts().unwrap().cache
+            )
+        },
+    );
+    let c = db.cipher_counts().unwrap().cache;
+    assert!(c.evicted_units > before, "nothing was given back: {c:?}");
+    assert!(
+        c.peak < cache + slack,
+        "the cache held {} bytes of a budget of {cache}: {c:?}",
+        c.peak
+    );
+    snap.release();
+    drop(snap);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A writer parked for the merges under a cipher holds nothing of the
+/// cache: it waits unpinned (`Reader::unpinned`), and the cache of
+/// plaintext, which gives nothing back that a pinned reader could have
+/// been lent, turns over within its budget while a handle reads the
+/// store through beside it. The writer waits on a merge held in flight,
+/// over the pieces' allowance of a room with nothing to spare; the store
+/// is several times its cache.
+#[test]
+fn a_writer_parked_for_the_merges_holds_none_of_the_cache() {
+    let _quiet = one_at_a_time();
+    let mb = |x: u64| x << 20;
+    let cache: u64 = 2 << 20;
+    let slack: u64 = 8 << 20;
+    let dir = common::scratch_name("parked-writer");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(mb(32), mb(18), mb(6));
+    inject.set_room_piece(mb(4));
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(cipher(17).cache_bytes(cache)),
+            publish_in_background: true,
+            seal_bytes: 1 << 30,
+            seal_max_pct: 0,
+            l0_trigger: 4,
+            merge_parallel: 1,
+            merge_parallel_quiet: 1,
+            merge_bytes_cap: 1,
+            zpages_inject: Some(inject),
+            ..small()
+        },
+    )
+    .unwrap();
+    let watch =
+        common::Watchdog::arm("a writer parked for the merges under a cipher never returned");
+    let val = vec![b'v'; 400];
+    let next = std::cell::Cell::new(0u32);
+    let piece = |db: &mut Db, n: u32| {
+        for _ in 0..n {
+            let key = next.get().wrapping_mul(2_654_435_761);
+            db.append(format!("key-{key:010}").as_bytes(), &val);
+            next.set(next.get() + 1);
+        }
+        db.commit().unwrap();
+        db.seal()
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| common::wait_for(what, f);
+    // The store, partitioned; three seals' pieces under the trigger and a
+    // fourth that makes every range due, the first range's merge held.
+    for _ in 0..7 {
+        piece(&mut db, 8000).unwrap();
+        db.settle().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let size = stored_bytes(&dir);
+    assert!(
+        size > 2 * (cache + slack),
+        "the store is {size} bytes, not several times its cache of {cache} and the slack"
+    );
+    for _ in 0..3 {
+        piece(&mut db, 1000).unwrap();
+        db.settle().unwrap();
+    }
+    db.hold_merge_landing(true);
+    piece(&mut db, 1000).unwrap();
+    until("the first range's merge", &|| {
+        db.stats().merges_in_flight == 1
+    });
+    until("the fourth seal's landing", &|| !db.in_flight().0);
+
+    let parks = db.wake_counts().room.0;
+    let keys = next.get();
+    let h = db.reader().unwrap();
+    let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let back = returned.clone();
+    let beside = std::thread::spawn(move || {
+        // A wait that runs out reads as no park, and the thread goes on to
+        // lift the merges' hold, so that the writer it would park has an
+        // end: the premise is asserted after the join.
+        let parked_at = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            common::wait_past("the writer parked for room", parks, || {
+                h.wake_counts().room.0
+            })
+        }))
+        .is_ok();
+        // The store read through twice beside the parked writer: several
+        // times the cache, which gives back as the scans go or holds them
+        // at its second line.
+        let mut seen = 0u32;
+        for _ in 0..2 {
+            h.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+                .unwrap();
+        }
+        let parked = parked_at && !back.load(std::sync::atomic::Ordering::SeqCst);
+        h.hold_merges_from_handle(false, false);
+        (seen, parked)
+    });
+    // The cache's counts from here: what it gives back and the most it
+    // holds are the scans', made while the writer is parked.
+    db.restart_cipher_peak();
+    let before = db.cipher_counts().unwrap().cache.evicted_units;
+    piece(&mut db, 1000).unwrap();
+    returned.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (seen, parked) = beside.join().unwrap();
+    let c = db.cipher_counts().unwrap().cache;
+    drop(watch);
+    assert!(parked, "the premise: the writer waited through the reads");
+    assert!(
+        seen >= 2 * (keys - 1000),
+        "the scans read the store: {seen} of {keys} keys twice"
+    );
+    assert!(c.evicted_units > before, "nothing was given back: {c:?}");
+    assert!(
+        c.peak < cache + slack,
+        "the cache held {} bytes of a budget of {cache}: {c:?}",
+        c.peak
+    );
+    db.flush().unwrap();
+    db.settle().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A snapshot under a cipher holds a state and nothing of the cache. Its
 /// handle is pinned for the snapshot's life, and the cache of plaintext
 /// gives nothing back that a pinned reader could have been lent, so the
@@ -544,7 +977,7 @@ fn a_snapshot_under_a_cipher_holds_its_state_and_none_of_the_cache() {
     let n = 100_000;
     let cache: u64 = 2 << 20;
     let slack: u64 = 8 << 20;
-    let dir = scratch("snapshot");
+    let dir = common::scratch_name("snapshot");
     let mut db = Db::create(
         &dir,
         Options {
@@ -568,18 +1001,19 @@ fn a_snapshot_under_a_cipher_holds_its_state_and_none_of_the_cache() {
         db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
             .unwrap();
         assert_eq!(seen, n, "{what}");
-        let t = std::time::Instant::now();
-        let c = loop {
-            let c = db.cipher_counts().unwrap().cache;
-            if c.held <= c.budget {
-                break c;
-            }
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "{what}: the cache stayed over its budget with nothing reading: {c:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
+        common::wait_for_with(
+            || {
+                let c = db.cipher_counts().unwrap().cache;
+                c.held <= c.budget
+            },
+            || {
+                format!(
+                    "{what}: the cache back within its budget with nothing reading: {:?}",
+                    db.cipher_counts().unwrap().cache
+                )
+            },
+        );
+        let c = db.cipher_counts().unwrap().cache;
         assert!(
             c.evicted_units > before,
             "{what}: nothing was given back: {c:?}"
@@ -662,7 +1096,7 @@ fn a_read_waits_a_breath_for_a_cache_far_past_its_budget() {
     let _quiet = one_at_a_time();
     let n = 150_000;
     let cache: u64 = 2 << 20;
-    let dir = scratch("swamped");
+    let dir = common::scratch_name("swamped");
     let mut db = Db::create(
         &dir,
         Options {
@@ -721,18 +1155,18 @@ fn a_read_waits_a_breath_for_a_cache_far_past_its_budget() {
         );
         release.send(()).unwrap();
     });
-    let t = std::time::Instant::now();
-    loop {
-        let c = db.cipher_counts().unwrap().cache;
-        if c.held <= c.budget {
-            break;
-        }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(20),
-            "the cache stayed over its budget with nothing reading: {c:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    common::wait_for_with(
+        || {
+            let c = db.cipher_counts().unwrap().cache;
+            c.held <= c.budget
+        },
+        || {
+            format!(
+                "the cache back within its budget with nothing reading: {:?}",
+                db.cipher_counts().unwrap().cache
+            )
+        },
+    );
 }
 
 /// The block cache's builders build through a cache the store does not
@@ -825,7 +1259,7 @@ fn builders_build_through_a_small_cache(
     let _quiet = one_at_a_time();
     let inline = matches!(upkeep, Upkeep::Inline);
     let cache: u64 = 2 << 20;
-    let dir = scratch(name);
+    let dir = common::scratch_name(name);
     let v = |i: u32, round: u32| {
         let mut x = v(i, round);
         x.resize(x.len() + pad, b'w');
@@ -950,6 +1384,52 @@ fn builders_build_through_a_small_cache(
     assert_eq!(seen, n);
 }
 
+/// Whether an open's failure is the store's refusal of what its files
+/// hold -- a changed byte's -- and not the process's or the device's: the
+/// kinds the engine refuses a file's bytes by, and none of the system's
+/// own errors under them. A walk of changed bytes that took every failed
+/// open for the byte's read a process out of descriptors, whose every open
+/// failed, as "no changed byte left the store open and unread".
+fn refused_for_its_bytes(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, PermissionDenied};
+    matches!(e.kind(), InvalidData | PermissionDenied)
+        && e.raw_os_error().is_none()
+        && !e.to_string().contains("os error")
+}
+
+/// `refused_for_its_bytes` takes the cipher's refusals and none of the
+/// system's, bare or carried in a refusal's words.
+#[test]
+fn a_walk_of_changed_bytes_takes_no_failure_of_the_process_for_a_refusal() {
+    use std::io::{Error, ErrorKind};
+    for words in [
+        "a file of the store under its cipher did not read, and nothing read from the store since",
+        "refused: the log's history ends at sequence 5, and a page of the log says",
+        "not the marker of a store under a cipher",
+    ] {
+        assert!(refused_for_its_bytes(&Error::new(
+            ErrorKind::InvalidData,
+            words
+        )));
+    }
+    assert!(refused_for_its_bytes(&Error::new(
+        ErrorKind::PermissionDenied,
+        "the cipher given does not open the store: the key is wrong, or the marker was changed"
+    )));
+    // Out of descriptors, and out of room: the system's, as the open
+    // answers them and as a step of the engine's carries them.
+    for os in [libc::EMFILE, libc::ENOSPC, libc::ENOMEM, libc::EACCES] {
+        let e = Error::from_raw_os_error(os);
+        assert!(!refused_for_its_bytes(&e), "{e}");
+        let carried = Error::new(ErrorKind::InvalidData, format!("seal create: {e}"));
+        assert!(!refused_for_its_bytes(&carried), "{carried}");
+    }
+    assert!(!refused_for_its_bytes(&Error::new(
+        ErrorKind::AlreadyExists,
+        "the store under a cipher is open in this process already"
+    )));
+}
+
 /// A byte changed anywhere in the directory is refused, or is where the
 /// log ends: what the store answers afterwards is a state it
 /// acknowledged, the last or one before it, and never anything else.
@@ -964,7 +1444,7 @@ fn builders_build_through_a_small_cache(
 /// rests on.
 #[test]
 fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
-    let dir = scratch("tamper");
+    let dir = common::scratch_name("tamper");
     let history = with_a_history(&dir, 3);
     let pristine = snapshot(&dir);
     let (mut refused, mut unread, mut earlier, mut whole) = (0, 0, 0, 0);
@@ -988,10 +1468,11 @@ fn a_changed_byte_is_refused_or_is_where_the_log_ends() {
             bad[at] ^= 1;
             std::fs::write(dir.join(name), &bad).unwrap();
             let db = match Db::open(&dir, tiny(3)) {
-                Err(_) => {
+                Err(e) if refused_for_its_bytes(e.as_io()) => {
                     refused += 1;
                     continue;
                 }
+                Err(e) => panic!("{name}, byte {at}: an open failed, and not for the byte: {e}"),
                 Ok(db) => db,
             };
             match read_digest(&db) {
@@ -1058,9 +1539,10 @@ fn a_store_whose_read_met_a_changed_byte_answers_every_operation_after_it() {
 
 fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) {
     let opts = || Options { sync, ..tiny(3) };
-    let dir = scratch(&format!("poisoned-{tag}"));
+    let dir = common::scratch_name(&format!("poisoned-{tag}"));
     let _ = with_a_history(&dir, 3);
     let pristine = snapshot(&dir);
+    let mut walked: Vec<String> = Vec::new();
     let mut found = None;
     'walk: for (name, bytes) in &pristine {
         let stride = (bytes.len() / 24).max(1);
@@ -1078,33 +1560,55 @@ fn a_poisoned_store_answers_every_operation(tag: &str, sync: supdb::SyncPolicy) 
             let mut bad = bytes.clone();
             bad[at] ^= 1;
             std::fs::write(dir.join(name), &bad).unwrap();
-            let Ok(db) = Db::open(&dir, opts()) else {
-                continue;
+            let db = match Db::open(&dir, opts()) {
+                Ok(db) => db,
+                Err(e) if refused_for_its_bytes(e.as_io()) => {
+                    walked.push(format!(
+                        "{name}, byte {at} of {}: refused: {e}",
+                        bytes.len()
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    panic!("{tag}: {name}, byte {at}: an open failed, and not for the byte: {e}")
+                }
             };
             if read_digest(&db).is_err() {
                 found = Some((name.clone(), at, db));
                 break 'walk;
             }
+            walked.push(format!("{name}, byte {at} of {}: read whole", bytes.len()));
         }
     }
-    let (name, at, mut db) = found.expect("no changed byte left the store open and unread");
+    // The walk's own account where it found none.
+    let (name, at, mut db) = found.unwrap_or_else(|| {
+        panic!(
+            "{tag}: no changed byte left the store open and unread:\n{}",
+            walked.join("\n")
+        )
+    });
     // Every answer an error, and the poison's: the segment work's own
     // failure, where a pass of it read the changed byte, is answered once
     // by whichever call comes first.
     let mut other = Vec::new();
-    let mut poisoned = |r: std::io::Result<()>, what: &str| match r {
+    let mut poisoned = |r: supdb::Result<()>, what: &str| match r {
         Ok(()) => panic!("{tag}: {name}, byte {at}: {what} answered Ok after a read failed"),
         Err(e) if e.to_string().contains("did not read") => {}
         Err(e) => other.push(format!("{what}: {e}")),
     };
     db.put(b"after", b"the poison");
     poisoned(db.commit(), "a commit");
-    // The batch it answered stays staged, so this is a commit of it again.
+    // The commit that failed dropped its batch (`Db::commit`): staged
+    // again, it is refused again.
+    db.put(b"after", b"the poison");
     poisoned(db.commit(), "a commit again");
     let mut t = db.begin();
     t.append(b"after-txn", b"v");
     poisoned(t.commit(), "a transaction");
+    // Each with a write to make durable, which it refuses and drops.
+    db.put(b"after", b"the poison");
     poisoned(db.sync(), "a sync");
+    db.put(b"after", b"the poison");
     poisoned(db.flush(), "a flush");
     poisoned(db.settle(), "a settle");
     poisoned(db.close(), "the close");
@@ -1178,7 +1682,7 @@ fn a_conditional_write_answers_the_failure_its_read_met() {
 
 /// A write of key `i` on what the store reads of it, through the writer or
 /// a handle: whether it was made as on the key's value, and what it said.
-type WriteOnARead = dyn Fn(&mut Db, &supdb::Reader, u32) -> std::io::Result<(bool, String)>;
+type WriteOnARead = dyn Fn(&mut Db, &supdb::Reader, u32) -> supdb::Result<(bool, String)>;
 
 /// `write` made of every key of a store under a cipher, its live table
 /// shared, a byte changed at each of many places in each envelope: each
@@ -1192,7 +1696,7 @@ fn a_write_on_a_read_answers_the_failure_its_read_met(tag: &str, write: &WriteOn
         share_on_write: true,
         ..tiny(7)
     };
-    let dir = scratch(tag);
+    let dir = common::scratch_name(tag);
     {
         let mut db = Db::create(&dir, opts()).unwrap();
         for i in 0..n {
@@ -1261,7 +1765,7 @@ fn a_write_on_a_read_answers_the_failure_its_read_met(tag: &str, write: &WriteOn
 /// one that lost it.
 #[test]
 fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
-    let dir = scratch("cut");
+    let dir = common::scratch_name("cut");
     let history = with_a_history(&dir, 4);
     let pristine = snapshot(&dir);
     let (log, bytes) = pristine
@@ -1305,7 +1809,7 @@ fn a_log_cut_anywhere_opens_as_the_commits_before_the_cut() {
 #[test]
 fn an_envelope_nobody_names_is_swept_and_one_missing_is_refused() {
     let n = 4_000;
-    let dir = scratch("orphan");
+    let dir = common::scratch_name("orphan");
     // A store of files: the envelopes here are copied, torn and removed by
     // their paths. What a store kept in one file does with room no
     // manifest names, and with a place its manifest names that is not
@@ -1364,7 +1868,7 @@ fn an_envelope_nobody_names_is_swept_and_one_missing_is_refused() {
 /// the store.
 #[test]
 fn a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused() {
-    let dir = scratch("fallback-log");
+    let dir = common::scratch_name("fallback-log");
     let opts = || Options {
         seal_rotates_wal: true,
         recycle_wal: false,
@@ -1457,7 +1961,7 @@ fn a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused() {
 #[test]
 fn a_crash_and_a_copy_open_as_what_was_committed() {
     let n = 12_000;
-    let dir = scratch("crash");
+    let dir = common::scratch_name("crash");
     {
         let mut db = Db::create(&dir, under(6)).unwrap();
         for i in 0..n {
@@ -1485,7 +1989,7 @@ fn a_crash_and_a_copy_open_as_what_was_committed() {
     holds(&db, n);
     db.flush().unwrap();
     db.settle().unwrap();
-    let copy = scratch("crash-copy");
+    let copy = common::scratch_name("crash-copy");
     std::fs::create_dir_all(&copy).unwrap();
     restore(&copy, &snapshot(&dir));
     let twin = Db::open(&copy, under(6)).unwrap();
@@ -1501,11 +2005,12 @@ fn a_crash_and_a_copy_open_as_what_was_committed() {
 /// where the new log ends: nothing of a file's last life is read back.
 /// The spare is in the directory, holds nothing in the clear, and is the
 /// file the next rotation's log is, by its inode. Across crashes the store
-/// holds what it committed, each value once; closed, it leaves no spare.
+/// holds what it committed, each value once; an open takes no spare it
+/// finds, and closed, a store leaves none.
 #[test]
 fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     use std::os::unix::fs::MetadataExt;
-    let dir = scratch("recycle");
+    let dir = common::scratch_name("recycle");
     let opts = || Options {
         recycle_wal: true,
         seal_bytes: 64 << 10,
@@ -1616,8 +2121,13 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
         );
     }
     drop(db);
-    let db = Db::open(&dir, opts()).unwrap();
+    let mut db = Db::open(&dir, opts()).unwrap();
     holds_model(&db, &model, "after the crash behind a recycled log");
+    // A spare of this life's: the open takes none it finds, so a rotation
+    // and a durable landing retire a log of this life into one.
+    rotate(&mut db, &mut model);
+    db.flush().unwrap();
+    db.settle().unwrap();
     drop(db);
     // A crash at a rotation, as it leaves the directory: the spare under
     // the next log's name, and its new header not on the device, so the
@@ -1640,7 +2150,7 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
     // The premise: what stands under the next log's name is a sealed log's
     // header of a kind, a key wrapped for another file.
     assert!(
-        kept.starts_with(b"SUPDBWE") && matches!(kept.get(7), Some(0x14..=0x16)),
+        kept.starts_with(b"SUPDBWF") && matches!(kept.get(7), Some(0x14..=0x16)),
         "{:?}",
         &kept[..8.min(kept.len())]
     );
@@ -1710,7 +2220,7 @@ fn a_recycled_log_under_a_cipher_holds_what_was_committed_and_no_more() {
 #[test]
 fn an_ordered_run_under_a_cipher_keeps_its_commits_through_the_log() {
     let n = 24_000u32;
-    let dir = scratch("runs");
+    let dir = common::scratch_name("runs");
     let opts = || under(15);
     let check = |db: &Db, upto: u32, what: &str| {
         let mut at = 0u32;
@@ -1834,7 +2344,7 @@ fn an_ordered_run_under_a_cipher_keeps_its_commits_through_the_log() {
 /// closes under the name it keeps, so nothing renames it on the way.
 #[test]
 fn a_closed_runs_segment_is_sealed_where_it_closes() {
-    let dir = scratch("run-close");
+    let dir = common::scratch_name("run-close");
     let mut db = Db::create(&dir, under(17)).unwrap();
     for i in 0..2_000u32 {
         db.append(&k(i), &v(i, 0));
@@ -1872,7 +2382,7 @@ fn a_runs_table_reads_its_run_while_the_cache_turns_over() {
     let n = 120_000u32;
     let run = 40_000u32;
     let cache: u64 = 2 << 20;
-    let dir = scratch("run-map");
+    let dir = common::scratch_name("run-map");
     let opts = || Options {
         encryption: Encryption::Cipher(cipher(16).cache_bytes(cache)),
         // The run is one table: no seal at a share of the store.
@@ -1970,18 +2480,18 @@ fn a_runs_table_reads_its_run_while_the_cache_turns_over() {
             .unwrap();
         assert_eq!(got.len(), 1, "key {i}");
     }
-    let t = std::time::Instant::now();
-    loop {
-        let c = db.cipher_counts().unwrap().cache;
-        if c.held <= c.budget {
-            break;
-        }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(20),
-            "the cache stayed over its budget with nothing reading: {c:?}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    common::wait_for_with(
+        || {
+            let c = db.cipher_counts().unwrap().cache;
+            c.held <= c.budget
+        },
+        || {
+            format!(
+                "the cache back within its budget with nothing reading: {:?}",
+                db.cipher_counts().unwrap().cache
+            )
+        },
+    );
     for i in (0..run).step_by(11) {
         let mut got: Vec<Vec<u8>> = Vec::new();
         db.read_all(&top(i), vf(&mut |x| got.push(x.to_vec())))
@@ -1999,7 +2509,7 @@ fn a_runs_table_reads_its_run_while_the_cache_turns_over() {
 #[test]
 fn the_compact_form_under_a_cipher_is_built_read_and_found_again() {
     let n = 12_000;
-    let dir = scratch("forced");
+    let dir = common::scratch_name("forced");
     let asked = || Options {
         direct_ingest: true,
         zpages: supdb::ZPages::Always,
@@ -2128,25 +2638,29 @@ fn a_form_larger_than_its_cache(eager: bool) {
         zpages_eager: eager,
         ..small()
     };
-    let dir = scratch(if eager {
+    let dir = common::scratch_name(if eager {
         "formlarger-eager"
     } else {
         "formlarger"
     });
     let slack: u64 = 8 << 20;
     let settled = |db: &Db, what: &str| {
-        let t = std::time::Instant::now();
-        loop {
-            let c = db.cipher_counts().unwrap().cache;
-            if c.held <= c.budget {
-                return c;
-            }
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "{what}: the cache stayed over its budget with nothing reading: {c:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let mut held = None;
+        common::wait_for_with(
+            || {
+                let c = db.cipher_counts().unwrap().cache;
+                let ok = c.held <= c.budget;
+                held = Some(c);
+                ok
+            },
+            || {
+                format!(
+                    "{what}: the cache back within its budget with nothing reading: {:?}",
+                    db.cipher_counts().unwrap().cache
+                )
+            },
+        );
+        held.expect("read at the wait's end")
     };
     let (forms, form_bytes) = {
         let mut db = Db::create(&dir, opts()).unwrap();
@@ -2291,7 +2805,7 @@ fn a_store_whose_cache_follows_its_room_holds_what_the_room_allows() {
             ..small()
         }
     };
-    let dir = scratch("follows");
+    let dir = common::scratch_name("follows");
     let slack: u64 = 8 << 20;
     // What the cache may hold past its budget and the slack: what was read
     // into it while its evictor could not give back -- off its core, by the
@@ -2316,18 +2830,17 @@ fn a_store_whose_cache_follows_its_room_holds_what_the_room_allows() {
     };
 
     let until = |db: &Db, what: &str, done: &dyn Fn(&supdb::PagerCounts) -> bool| {
-        let t = std::time::Instant::now();
-        loop {
-            let c = db.cipher_counts().unwrap().cache;
-            if done(&c) {
-                return c;
-            }
-            assert!(
-                t.elapsed() < std::time::Duration::from_secs(20),
-                "never: {what}: {c:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        let mut held = None;
+        common::wait_for_with(
+            || {
+                let c = db.cipher_counts().unwrap().cache;
+                let ok = done(&c);
+                held = Some(c);
+                ok
+            },
+            || format!("{what}: {:?}", db.cipher_counts().unwrap().cache),
+        );
+        held.expect("read at the wait's end")
     };
     let mut db = Db::create(&dir, opts(&room)).unwrap();
     let born = std::time::Instant::now();
@@ -2410,7 +2923,7 @@ fn a_store_whose_cache_follows_its_room_holds_what_the_room_allows() {
 fn a_walk_through_a_form_file_under_a_cipher_asks_for_the_pages_it_will_cross() {
     for (stride, name) in [(true, "walkasks-stride"), (false, "walkasks-block")] {
         for clear in [false, true] {
-            let dir = scratch(&format!("{name}-{clear}"));
+            let dir = common::scratch_name(&format!("{name}-{clear}"));
             let n = 20_000u32;
             let opts = Options {
                 encryption: if clear {
@@ -2507,7 +3020,7 @@ fn form_build_rests(name: &str, stride: bool) {
         zpages_eager: false,
         ..base()
     };
-    let dir = scratch(name);
+    let dir = common::scratch_name(name);
     let largest = {
         let mut db = Db::create(&dir, opts()).unwrap();
         for i in 0..n {
@@ -2611,7 +3124,7 @@ fn form_build_rests(name: &str, stride: bool) {
 #[test]
 fn an_attach_decrypts_what_it_reads_of_a_form_file_and_not_the_file() {
     let n = 60_000;
-    let dir = scratch("attach");
+    let dir = common::scratch_name("attach");
     let opts = || Options {
         encryption: Encryption::Cipher(cipher(13)),
         zpages: supdb::ZPages::Always,
@@ -2656,7 +3169,7 @@ fn a_form_file_is_built_through_a_cache_its_partition_does_not_fit() {
     let n = 150_000;
     let cache: u64 = 2 << 20;
     let slack: u64 = 8 << 20;
-    let dir = scratch("formbuild");
+    let dir = common::scratch_name("formbuild");
     let opts = |zpages| Options {
         encryption: Encryption::Cipher(cipher(14).cache_bytes(cache)),
         zpages,
@@ -2716,7 +3229,7 @@ fn a_build_drops_the_ciphertext_behind_its_walk_where_it_is_told_to() {
     let _quiet = one_at_a_time();
     let n = 100_000;
     let cached = |drop_behind: bool| {
-        let dir = scratch(if drop_behind {
+        let dir = common::scratch_name(if drop_behind {
             "dropbehind"
         } else {
             "keepbehind"
@@ -2764,7 +3277,7 @@ fn a_build_drops_the_ciphertext_behind_its_walk_where_it_is_told_to() {
 #[test]
 fn a_form_file_goes_with_its_segment_whether_or_not_this_open_knew_it() {
     let n = 12_000;
-    let dir = scratch("formgone");
+    let dir = common::scratch_name("formgone");
     let opts = |zpages| Options {
         zpages,
         zpages_min_bytes: 0,
@@ -2840,7 +3353,7 @@ fn a_changed_byte_in_a_stride_file_takes_the_form_out_of_service_and_not_the_sto
 }
 
 fn form_file_damage(name: &str, stride: bool) {
-    let dir = scratch(name);
+    let dir = common::scratch_name(name);
     let opts = || Options {
         zpages: supdb::ZPages::Always,
         zpages_min_bytes: 0,
@@ -2965,17 +3478,27 @@ fn form_file_damage(name: &str, stride: bool) {
     }
     // Rounds of reads until one meets a chunk the evictor gave back, which
     // is its thread's to do in its own time: every round answers whole.
-    let t = std::time::Instant::now();
     let mut round = 0;
-    while db.zpage_counts().damaged == 0 && t.elapsed().as_secs() < 60 {
-        for &i in &keys {
-            let mut got = Vec::new();
-            db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
-                .unwrap_or_else(|e| panic!("round {round}, key {i}: the store refused: {e}"));
-        }
-        round += 1;
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    common::wait_for_with(
+        || {
+            if db.zpage_counts().damaged > 0 {
+                return true;
+            }
+            for &i in &keys {
+                let mut got = Vec::new();
+                db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+                    .unwrap_or_else(|e| panic!("round {round}, key {i}: the store refused: {e}"));
+            }
+            round += 1;
+            false
+        },
+        || {
+            format!(
+                "a chunk that failed in service took its form file out: {:?}",
+                db.zpage_counts()
+            )
+        },
+    );
     assert_eq!(
         read_digest(&db).unwrap(),
         want,
@@ -2998,7 +3521,7 @@ fn form_file_damage(name: &str, stride: bool) {
 #[test]
 fn a_store_handed_to_another_key_opens_under_that_one() {
     let n = 4_000;
-    let dir = scratch("rewrap");
+    let dir = common::scratch_name("rewrap");
     {
         let mut db = Db::create(&dir, under(8)).unwrap();
         fill(&mut db, n);
@@ -3015,6 +3538,208 @@ fn a_store_handed_to_another_key_opens_under_that_one() {
     holds(&Db::open(&dir, under(9)).unwrap(), n);
 }
 
+/// A caller's key that a test parks a call inside: the test cipher, with a
+/// call the test gives made once from inside its next wrap or its next
+/// unwrap, on the thread the store asked it on -- between the store's read
+/// of its marker and what the store does with the answer.
+#[derive(Clone)]
+struct Parked {
+    inner: std::sync::Arc<Gcm>,
+    n: u8,
+    at_wrap: Seam,
+    at_unwrap: Seam,
+}
+
+type Seam = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+impl Parked {
+    fn new(n: u8) -> Parked {
+        Parked {
+            inner: std::sync::Arc::new(Gcm::new(&[n; 32])),
+            n,
+            at_wrap: Default::default(),
+            at_unwrap: Default::default(),
+        }
+    }
+
+    fn cipher(&self) -> StoreCipher {
+        StoreCipher::new(self.clone(), Gcm::new).key_id(u64::from(self.n))
+    }
+
+    fn take(seam: &Seam) {
+        let call = seam.lock().unwrap().take();
+        if let Some(call) = call {
+            call();
+        }
+    }
+}
+
+impl supdb::crypt::KeyWrap for Parked {
+    fn wrap(&self, key: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+        Parked::take(&self.at_wrap);
+        supdb::crypt::KeyWrap::wrap(&*self.inner, key, context)
+    }
+
+    fn unwrap(&self, wrapped: &[u8], context: &[u8], out: &mut [u8]) -> std::io::Result<bool> {
+        Parked::take(&self.at_unwrap);
+        supdb::crypt::KeyWrap::unwrap(&*self.inner, wrapped, context, out)
+    }
+}
+
+/// The first log file of this layout a store's marker names
+/// (`supdb.cipher`), and the marker's version.
+fn marker_bound(dir: &Path) -> (u32, u64) {
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    (
+        u32::from_le_bytes(m[8..12].try_into().unwrap()),
+        u64::from_le_bytes(m[40..48].try_into().unwrap()),
+    )
+}
+
+/// A rewrap that answered stands. An open of a store whose marker is of
+/// v0.1.0's layout wraps the marker it owes when it reads the old one and
+/// writes it once the open has decided (`Vault::finish_open`); a store
+/// handed to another key between the two (`supdb::cipher_rewrap`, which
+/// runs beside an open store) has that key's marker, and the open's,
+/// written over it, undid a rewrap that had returned: the directory
+/// opened under the old key and not the new, and a caller that retired
+/// the old key on that answer held nothing that opened the store. The
+/// rewrap is made from inside the open's wrap of the marker it owes: after
+/// its read of the old marker and before its write.
+#[test]
+fn a_rewrap_beside_an_open_that_owes_its_marker_is_not_written_over() {
+    let n = 2_000;
+    let dir = common::scratch_name("rewrap-beside-open");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, n);
+    }
+    marker_as_v2(&dir, &Gcm::new(&[8; 32]));
+    assert_eq!(marker_bound(&dir).0, 2, "the premise: v0.1.0's marker");
+    let svc = Parked::new(8);
+    let landed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (d, l) = (dir.clone(), landed.clone());
+    *svc.at_wrap.lock().unwrap() = Some(Box::new(move || {
+        supdb::cipher_rewrap(&d, &cipher(8), &cipher(9)).expect("the rewrap beside the open");
+        l.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let db = Db::open(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(svc.cipher()),
+            ..small()
+        },
+    )
+    .expect("the open the rewrap ran beside");
+    assert!(
+        landed.load(std::sync::atomic::Ordering::SeqCst),
+        "the premise: the rewrap returned inside the open, after its read of the marker"
+    );
+    // The open goes on as it was: it holds the store's key already.
+    holds(&db, n);
+    drop(db);
+    assert_eq!(
+        supdb::cipher_key_id(&dir).unwrap(),
+        Some(9),
+        "the marker is the rewrap's"
+    );
+    assert!(
+        Db::open(&dir, under(8)).is_err(),
+        "the old key opens the store a rewrap handed on"
+    );
+    holds(
+        &Db::open(&dir, under(9)).expect("the key the rewrap handed the store to"),
+        n,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// And the other way about: an open that writes its marker anew between a
+/// rewrap's read of the old one and its write. The open's marker names the
+/// first log file of this layout, past every log file the directory held,
+/// and the store begins files there: one of v0.1.0's form at or past it is
+/// refused as another history's (`Vault::log_bound`). A rewrap that wrote
+/// the marker it had made from the old one named a file past the ones the
+/// open has begun since, and gave that refusal up for them. The rewrap
+/// decides on the marker as it stands when it writes: it reads again, and
+/// keeps the file the open named. The open, a rotation of the log, a
+/// commit and a kill are made from inside the rewrap's unwrap of the old
+/// marker.
+#[test]
+fn a_rewrap_writes_over_the_marker_it_read_and_no_other() {
+    let n = 2_000;
+    let dir = common::scratch_name("rewrap-over-anew");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, n);
+    }
+    marker_as_v2(&dir, &Gcm::new(&[8; 32]));
+    let svc = Parked::new(8);
+    let named = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let (d, b) = (dir.clone(), named.clone());
+    *svc.at_unwrap.lock().unwrap() = Some(Box::new(move || {
+        let opts = Options {
+            seal_rotates_wal: true,
+            ..under(8)
+        };
+        let mut db = Db::open(&d, opts).expect("the open beside the rewrap");
+        let rotations = db.seal_waits().wal_rotations;
+        db.put(b"sealed", b"before it");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert!(
+            db.seal_waits().wal_rotations > rotations,
+            "the premise: the open rotated its log"
+        );
+        db.put(b"beside", b"the rewrap");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        // A kill: the log file the commit is in stands.
+        db.crash();
+        let (version, bound) = marker_bound(&d);
+        assert_eq!(version, 3, "the premise: the open wrote its marker anew");
+        assert!(
+            dir_names(&d)
+                .iter()
+                .filter_map(|n| n.strip_prefix("wal-")?.parse::<u64>().ok())
+                .any(|id| id >= bound),
+            "the premise: the open began a log file at or past wal-{bound:08}: {:?}",
+            dir_names(&d)
+        );
+        b.store(bound, std::sync::atomic::Ordering::SeqCst);
+    }));
+    supdb::cipher_rewrap(&dir, &svc.cipher(), &cipher(9)).expect("the rewrap");
+    let named = named.load(std::sync::atomic::Ordering::SeqCst);
+    assert_ne!(
+        named,
+        u64::MAX,
+        "the premise: the open ran inside the rewrap"
+    );
+    assert_eq!(supdb::cipher_key_id(&dir).unwrap(), Some(9));
+    assert_eq!(
+        marker_bound(&dir),
+        (3, named),
+        "the rewrap's marker names the log file the open's did"
+    );
+    assert!(Db::open(&dir, under(8)).is_err());
+    let db = Db::open(&dir, under(9)).expect("the key the rewrap handed the store to");
+    for (key, want) in [
+        (&b"sealed"[..], &b"before it"[..]),
+        (b"beside", b"the rewrap"),
+    ] {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        db.read_all(key, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        assert_eq!(out, vec![want.to_vec()], "a commit made beside the rewrap");
+    }
+    let mut seen = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+        .unwrap();
+    assert_eq!(seen, n + 2, "what the store held, and the two commits");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A merge under a cipher that reads its inputs beside the store's cache
 /// (`StoreCipher::merges_beside_cache`, `pager::Stream`) decrypts them into a
 /// buffer of its own and fills nothing of them into the cache, where the
@@ -3026,7 +3751,7 @@ fn a_store_handed_to_another_key_opens_under_that_one() {
 fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
     let _quiet = one_at_a_time();
     let build = |name: &str, stream: bool| -> (u64, u64) {
-        let d = scratch(name);
+        let d = common::scratch_name(name);
         let mut db = Db::create(
             &d,
             Options {
@@ -3107,7 +3832,7 @@ fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
 fn a_merge_under_a_cipher_asks_ahead_for_its_cold_inputs() {
     let _quiet = one_at_a_time();
     let build = |name: &str, window: Option<usize>| -> (u64, u64, u64) {
-        let d = scratch(name);
+        let d = common::scratch_name(name);
         let mut db = Db::create(
             &d,
             Options {
@@ -3178,7 +3903,7 @@ fn a_merge_under_a_cipher_asks_ahead_for_its_cold_inputs() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_segment_landed_after_a_scan_has_its_envelope_advised_as_a_plain_ones() {
-    let dir = scratch("advice-landed");
+    let dir = common::scratch_name("advice-landed");
     let mut db = Db::create(&dir, under(14)).unwrap();
     fill(&mut db, 20_000);
     // The segments' envelopes mapped now, each with the kernel's advice:
@@ -3271,14 +3996,14 @@ fn a_segment_landed_after_a_scan_has_its_envelope_advised_as_a_plain_ones() {
 /// open vaults refuses that one before it reaches the lock, by its words.
 #[test]
 fn a_refused_second_open_leaves_the_markers_temp_name_and_the_open_after_clears_it() {
-    let d = scratch("second-open-marker-tmp");
+    let d = common::scratch_name("second-open-marker-tmp");
     let mut db = Db::create(&d, under(3)).unwrap();
     db.append(b"k", b"v");
     db.commit().unwrap();
     let tmp = d.join("supdb.cipher.tmp");
     std::fs::write(&tmp, b"a rewrap's half-written marker").unwrap();
     let e = Db::open(&d, under(3)).err().expect("a second open refused");
-    assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Locked, "{e}");
     assert!(
         e.to_string().contains("open in this process already"),
         "{e}"
@@ -3309,7 +4034,7 @@ fn a_refused_second_open_leaves_the_markers_temp_name_and_the_open_after_clears_
 #[test]
 fn a_file_in_another_kinds_place_fails_its_check() {
     let _one = one_at_a_time();
-    let dir = scratch("kinds");
+    let dir = common::scratch_name("kinds");
     let opts = || common::files(under(5));
     {
         let mut db = Db::create(&dir, opts()).unwrap();
@@ -3366,7 +4091,7 @@ fn a_file_in_another_kinds_place_fails_its_check() {
 #[test]
 fn a_changed_byte_in_a_logs_header_is_refused() {
     let _one = one_at_a_time();
-    let dir = scratch("loghead");
+    let dir = common::scratch_name("loghead");
     let history = with_a_history(&dir, 7);
     let pristine = snapshot(&dir);
     let (log, bytes) = pristine
@@ -3376,9 +4101,9 @@ fn a_changed_byte_in_a_logs_header_is_refused() {
     let id: u64 = log[4..].parse().unwrap();
     // The premise: a sealed log of the chained kind, written for this
     // file, holding records behind its header.
-    const HEAD: usize = 76;
+    const HEAD: usize = 108;
     assert!(
-        bytes.starts_with(b"SUPDBWE")
+        bytes.starts_with(b"SUPDBWF")
             && bytes[7] == 0x14
             && bytes[8..16] == id.to_le_bytes()
             && bytes.len() > HEAD,
@@ -3441,7 +4166,7 @@ fn a_changed_byte_in_a_logs_header_is_refused() {
 #[test]
 fn a_marker_of_another_layout_is_refused_by_the_open() {
     let _one = one_at_a_time();
-    let dir = scratch("marker-version");
+    let dir = common::scratch_name("marker-version");
     {
         let mut db = Db::create(&dir, under(8)).unwrap();
         fill(&mut db, 2000);
@@ -3450,10 +4175,10 @@ fn a_marker_of_another_layout_is_refused_by_the_open() {
     let good = std::fs::read(&marker).unwrap();
     assert_eq!(
         u32::from_le_bytes(good[8..12].try_into().unwrap()),
-        2,
+        3,
         "the premise"
     );
-    let mut cases: Vec<(Vec<u8>, String)> = [1u32, 3]
+    let mut cases: Vec<(Vec<u8>, String)> = [1u32, 4]
         .into_iter()
         .map(|version| {
             let mut bad = good.clone();
@@ -3490,7 +4215,7 @@ fn a_marker_of_another_layout_is_refused_by_the_open() {
 #[test]
 fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     let _one = one_at_a_time();
-    let dir = scratch("loose-chained");
+    let dir = common::scratch_name("loose-chained");
     let opts = || Options {
         sync: supdb::SyncPolicy::EveryN(1_000_000),
         seal_bytes: 16 << 10,
@@ -3516,7 +4241,7 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     let loose: Vec<(String, Vec<u8>)> = listed
         .into_iter()
         .filter(|(n, b)| {
-            n.starts_with("wal-") && b.starts_with(b"SUPDBWE") && b.get(7) == Some(&0x15)
+            n.starts_with("wal-") && b.starts_with(b"SUPDBWF") && b.get(7) == Some(&0x15)
         })
         .collect();
     assert!(!loose.is_empty(), "the premise, a loose sealed log");
@@ -3547,19 +4272,20 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     );
     for (name, before, after) in kept {
         assert_eq!(after[8..16], before[8..16], "{name}: the id");
+        assert_eq!(after[16..32], before[16..32], "{name}: the link");
         assert_ne!(
-            after[16..76],
-            before[16..76],
+            after[32..108],
+            before[32..108],
             "{name}: the key wrapped again"
         );
         // The device before the header's write reaches it, and after.
         for (head, what) in [
-            (&before[..76], "the loose header"),
-            (&after[..76], "the chained"),
+            (&before[..108], "the loose header"),
+            (&after[..108], "the chained"),
         ] {
             restore(&dir, &synced);
             let mut file = after.clone();
-            file[..76].copy_from_slice(head);
+            file[..108].copy_from_slice(head);
             std::fs::write(dir.join(name), &file).unwrap();
             let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("{name}, {what}: {e}"));
             assert_eq!(digest_of(&db), want, "{name}, {what}");
@@ -3567,7 +4293,7 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
         // The kind byte alone changed, as a byte written in place would.
         restore(&dir, &synced);
         let mut file = after.clone();
-        file[..76].copy_from_slice(&before[..76]);
+        file[..108].copy_from_slice(&before[..108]);
         file[7] = 4;
         std::fs::write(dir.join(name), &file).unwrap();
         let e = Db::open(&dir, opts())
@@ -3589,7 +4315,7 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
 #[test]
 fn a_retired_log_put_back_from_another_history_is_refused() {
     let _one = one_at_a_time();
-    let dir = scratch("splice");
+    let dir = common::scratch_name("splice");
     let opts = || Options {
         recycle_wal: false,
         seal_rotates_wal: true,
@@ -3644,6 +4370,24 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
     // The copy from before the cut put back.
     restore(&dir, &ran_on);
     std::fs::write(dir.join(&first), &whole).unwrap();
+    // And an envelope no slot names, which the open sweeps
+    // (`Vault::sweep`): the refusal is decided before it is removed. A
+    // store of files' alone, whose envelopes are files of the directory's.
+    let envelope = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with("x-") && n.len() == 34);
+    assert!(
+        envelope.is_some() || common::one_file_switch(),
+        "premise: an envelope"
+    );
+    if let Some(envelope) = envelope {
+        std::fs::copy(
+            dir.join(&envelope),
+            dir.join(format!("x-{}", "e".repeat(32))),
+        )
+        .unwrap();
+    }
     let before = snapshot(&dir);
     let e = match Db::open(&dir, opts()) {
         Ok(db) => {
@@ -3665,18 +4409,65 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
     assert!(snapshot(&dir) == before, "the directory was changed");
 }
 
+/// An open under a cipher that refuses a damaged log decides it before
+/// the vault's sweep removes anything: with the marker's temp name the
+/// only thing due (`Vault::sweep_due`), the refusal leaves the directory
+/// as found, and the same store with its log whole opens and sweeps it.
+#[test]
+fn a_refused_open_leaves_the_markers_temp_name_where_it_lay() {
+    let _one = one_at_a_time();
+    let dir = common::scratch_name("refused-marker-tmp");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::Always,
+        ..under(13)
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for b in 0..3u32 {
+        for i in 0..200 {
+            db.put(&k(i), &v(i, b));
+        }
+        db.commit().unwrap();
+    }
+    drop(db);
+    std::fs::copy(dir.join("supdb.cipher"), dir.join("supdb.cipher.tmp")).unwrap();
+    let wal = dir_names(&dir)
+        .into_iter()
+        .find(|n| n.starts_with("wal-"))
+        .expect("premise: a log file");
+    let whole = snapshot(&dir);
+    // The premise: whole, the open removes the temp name.
+    drop(Db::open(&dir, opts()).unwrap());
+    assert!(
+        !dir.join("supdb.cipher.tmp").exists(),
+        "premise: the open sweeps the marker's temp name"
+    );
+    restore(&dir, &whole);
+    let mut bad = std::fs::read(dir.join(&wal)).unwrap();
+    assert!(bad.len() > 4096, "premise: the log past a page");
+    let at = bad.len() / 2;
+    bad[at] ^= 1;
+    std::fs::write(dir.join(&wal), &bad).unwrap();
+    let before = snapshot(&dir);
+    let e = Db::open(&dir, opts()).err().expect("a damaged log refused");
+    assert!(
+        e.to_string().contains("a durable commit is missing"),
+        "refused in the headers' words: {e}"
+    );
+    assert!(
+        snapshot(&dir) == before,
+        "the refused open changed the directory: {e}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A checkpoint of a store under a cipher is refused, by its words and
 /// before anything moves: the store is not flushed for it -- what it held
 /// unsealed it holds still -- its files are as they were, and the
 /// destination is not made.
 #[test]
 fn a_checkpoint_under_a_cipher_is_refused_and_nothing_changes() {
-    let d = scratch("checkpoint");
-    let dest = std::env::temp_dir().join(format!(
-        "supdb-next-cipher-checkpoint-dest-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dest);
+    let d = common::scratch_name("checkpoint");
+    let dest = common::scratch_name("checkpoint-dest");
     let mut db = Db::create(&d, under(31)).unwrap();
     fill(&mut db, 3_000);
     holds(&db, 3_000);
@@ -3686,7 +4477,7 @@ fn a_checkpoint_under_a_cipher_is_refused_and_nothing_changes() {
     assert!(unsealed > 0, "the premise: a key the log holds unsealed");
     let before = names(&d);
     let e = db.checkpoint(&dest).unwrap_err();
-    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported, "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
     assert!(
         e.to_string()
             .contains("a checkpoint is of a store in the clear"),
@@ -3716,7 +4507,7 @@ fn a_checkpoint_under_a_cipher_is_refused_and_nothing_changes() {
 /// batch whole and nothing before it.
 #[test]
 fn a_write_past_one_sealed_record_is_sealed_as_several() {
-    let dir = scratch("sealed-split");
+    let dir = common::scratch_name("sealed-split");
     let opts = Options {
         direct_ingest: false,
         ..under(1)
@@ -3745,7 +4536,9 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
     assert!(file.len() > 20_000, "premise: the batch in the log");
     // The records, by their lengths behind the sealed header, in the log's
     // stream: the batch past what one holds is in twenty or more.
-    let (mut at, mut records) = (8 + 8 + 12 + 32 + 16, 0);
+    // The sealed header: the name and kind, the id, the link, and the
+    // wrap (salt, nonce, key, tag).
+    let (mut at, mut records) = (8 + 8 + 16 + 16 + 12 + 32 + 16, 0);
     while at + 4 <= file.len() {
         let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
         if len == 0 || at + 4 + 12 + len + 16 > file.len() {
@@ -3782,12 +4575,13 @@ fn a_write_past_one_sealed_record_is_sealed_as_several() {
 /// where it began, and the page of the log's end the writer keeps for the
 /// write that next rides from its page's start (`Wal::ride`) is read again
 /// from the file (`Wal::load_tail`): the record that landed had crossed into
-/// the next page, so the page kept was that one's. The batch stays staged,
-/// the commit after it writes it riding from the page's start, and every
-/// commit acknowledged opens.
+/// the next page, so the page kept was that one's. The batch is dropped
+/// with its commit (`Db::commit`), the commit after it, of the batch staged
+/// again, writes riding from the page's start, and every commit
+/// acknowledged opens.
 #[test]
 fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
-    let dir = scratch("sealed-refused-part");
+    let dir = common::scratch_name("sealed-refused-part");
     let opts = Options {
         direct_ingest: false,
         ..under(1)
@@ -3824,6 +4618,11 @@ fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
         before,
         "the file cut back to where the write began"
     );
+    assert!(
+        read(&db, b"b").is_empty(),
+        "the refused write's batch is dropped"
+    );
+    db.put(b"b", &big);
     db.put(b"c", b"beside it");
     db.commit().expect("the commit after the refused write");
     let (_, _, end) = db.wal_durable();
@@ -3838,11 +4637,99 @@ fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
     assert_eq!(
         read(&db, b"b"),
         vec![big],
-        "the batch the refused write staged"
+        "the batch staged again after the refused write"
     );
     assert_eq!(read(&db, b"c"), vec![b"beside it".to_vec()]);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sealed write that fails is put back whole: its bytes cut back off the
+/// file, and the tag the next file's link is (`LogCipher::next_link`) back
+/// at the last record the file holds. The tag moves as a record is sealed,
+/// before its write, and left where the failed write's seal put it, a
+/// rotation with no write between -- a seal's -- began the next file after
+/// a record no file holds: the commits in it were refused at the open
+/// after as another history's. Failed at the seal, where nothing was
+/// sealed; at the write, whole and part way; and at the second record of
+/// a write sealed as several, whose first landed and was cut back. The
+/// store is read as a kill leaves it while the seal's landing is held, so
+/// that the open walks both log files and no slot hands the log on.
+#[test]
+fn a_sealed_write_refused_leaves_the_next_files_link_at_the_last_record_on_the_file() {
+    let read = |db: &Db, k: &[u8]| {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        db.read_all(k, vf(&mut |v| out.push(v.to_vec()))).unwrap();
+        out
+    };
+    for how in ["seal", "write", "part", "record"] {
+        let dir = common::scratch_name(&format!("sealed-refused-rotated-{how}"));
+        let opts = Options {
+            direct_ingest: false,
+            seal_rotates_wal: true,
+            ..under(1)
+        };
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        db.put(b"a", b"before");
+        db.commit().unwrap();
+        let (log, _, before) = db.wal_durable();
+        let big: Vec<u8> = (0..3_000u32).map(|i| (i % 251) as u8).collect();
+        let words = match how {
+            "seal" => {
+                db.fail_next_wal_seal();
+                "injected: the log record's seal failed"
+            }
+            "write" => {
+                db.fail_next_wal_write(0);
+                "injected: the log's write failed"
+            }
+            "part" => {
+                db.fail_next_wal_write(40);
+                "injected: the log's write failed"
+            }
+            _ => {
+                db.log_records_at_most(600);
+                db.fail_wal_record(1);
+                "injected: a log record's write failed"
+            }
+        };
+        db.put(b"b", &big);
+        let e = db.commit().unwrap_err();
+        assert!(e.to_string().contains(words), "{how}: {e}");
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().len(),
+            before,
+            "{how}: the premise: the failed write was cut back"
+        );
+        // The rotation, with no write of the log between.
+        db.hold_seal_durable(true);
+        let rotations = db.seal_waits().wal_rotations;
+        db.seal().unwrap();
+        assert_eq!(
+            db.seal_waits().wal_rotations,
+            rotations + 1,
+            "{how}: the premise: the seal rotated the log"
+        );
+        db.put(b"c", b"after");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let (next, _, _) = db.wal_durable();
+        assert_ne!(
+            next, log,
+            "{how}: the premise: the commit went to the next file"
+        );
+        let killed = snapshot(&dir);
+        db.hold_seal_durable(false);
+        drop(db);
+        restore(&dir, &killed);
+        let db = Db::open(&dir, opts)
+            .unwrap_or_else(|e| panic!("{how}: the open after the rotation: {e}"));
+        assert_eq!(read(&db, b"a"), vec![b"before".to_vec()], "{how}");
+        assert!(read(&db, b"b").is_empty(), "{how}: the refused batch");
+        assert_eq!(read(&db, b"c"), vec![b"after".to_vec()], "{how}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A write sealed as several records one of which was changed, in a log
@@ -3860,7 +4747,7 @@ fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
 #[test]
 fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
     for changed in [1usize, 3] {
-        let dir = scratch(&format!("sealed-split-covered-{changed}"));
+        let dir = common::scratch_name(&format!("sealed-split-covered-{changed}"));
         let opts = Options {
             direct_ingest: false,
             seal_rotates_wal: false,
@@ -3889,7 +4776,7 @@ fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
         let file = std::fs::read(dir.join(&log)).unwrap();
         let (mut stream, _) = log_stream(&file);
         let mut starts = Vec::new();
-        let mut at = 8 + 8 + 12 + 32 + 16;
+        let mut at = 8 + 8 + 16 + 16 + 12 + 32 + 16;
         while at + 4 <= stream.len() {
             let len = u32::from_le_bytes(stream[at..at + 4].try_into().unwrap()) as usize;
             if len == 0 || at + 4 + 12 + len + 16 > stream.len() {
@@ -3944,7 +4831,7 @@ fn a_changed_record_of_a_covered_write_sealed_as_several_is_read_past() {
 /// and opened again: the five and the commit after them, each read.
 #[test]
 fn a_sealed_spill_past_one_record_keeps_the_batches_before_the_one_cut() {
-    let dir = scratch("sealed-spill-split");
+    let dir = common::scratch_name("sealed-spill-split");
     let opts = Options {
         direct_ingest: false,
         sync: supdb::SyncPolicy::Explicit,
@@ -4002,4 +4889,889 @@ fn a_sealed_spill_past_one_record_keeps_the_batches_before_the_one_cut() {
         vec![b"it".to_vec()],
         "the commit after"
     );
+}
+
+/// A key service as a test can have it: the test cipher behind a wrap of
+/// the service's own form (`kms:` before the cipher's, so a wrap of
+/// another length than an `Aead`'s), which a switch makes fail as a
+/// service that cannot be reached fails, at the wrap or the unwrap.
+#[derive(Clone)]
+struct Service {
+    inner: std::sync::Arc<Gcm>,
+    own_form: bool,
+    fail_wrap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_unwrap: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Service {
+    fn new(n: u8, own_form: bool) -> Service {
+        Service {
+            inner: std::sync::Arc::new(Gcm::new(&[n; 32])),
+            own_form,
+            fail_wrap: Default::default(),
+            fail_unwrap: Default::default(),
+        }
+    }
+
+    fn cipher(&self) -> StoreCipher {
+        StoreCipher::new(self.clone(), Gcm::new).key_id(77)
+    }
+
+    fn failing(&self, wrap: bool, unwrap: bool) -> &Service {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.fail_wrap.store(wrap, SeqCst);
+        self.fail_unwrap.store(unwrap, SeqCst);
+        self
+    }
+}
+
+impl supdb::crypt::KeyWrap for Service {
+    fn wrap(&self, key: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+        if self.fail_wrap.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "the key service is unreachable",
+            ));
+        }
+        let inner = supdb::crypt::KeyWrap::wrap(&*self.inner, key, context)?;
+        Ok(if self.own_form {
+            [&b"kms:"[..], &inner].concat()
+        } else {
+            inner
+        })
+    }
+
+    fn unwrap(&self, wrapped: &[u8], context: &[u8], out: &mut [u8]) -> std::io::Result<bool> {
+        if self.fail_unwrap.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the key service did not answer in time",
+            ));
+        }
+        let inner = if self.own_form {
+            match wrapped.strip_prefix(b"kms:") {
+                Some(w) => w,
+                None => return Ok(false),
+            }
+        } else {
+            wrapped
+        };
+        supdb::crypt::KeyWrap::unwrap(&*self.inner, inner, context, out)
+    }
+}
+
+/// The caller's key service may fail, and a store answers it at each step
+/// it is asked at -- `create`, `open`, `cipher_rewrap` from the old key
+/// and to the new, and the open that writes a marker of v0.1.0's anew --
+/// with an error in the service's kind that names the step and says the
+/// service's words, and the directory as it found it, byte for byte. A
+/// wrap of the service's own form and length holds the store.
+#[test]
+fn a_key_service_that_fails_is_answered_at_each_step_and_changes_nothing() {
+    let n = 2_000;
+    let dir = common::scratch_name("service");
+    let svc = Service::new(41, true);
+    let words = |e: supdb::Error| (e.as_io().kind(), e.to_string());
+
+    // create: the service's wrap fails, and the directory is left empty.
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = |s: &Service| Options {
+        encryption: Encryption::Cipher(s.cipher()),
+        ..small()
+    };
+    let (kind, e) = words(
+        Db::create(&dir, opts(svc.failing(true, false)))
+            .err()
+            .unwrap(),
+    );
+    assert_eq!(kind, std::io::ErrorKind::ConnectionRefused, "{e}");
+    assert!(
+        e.contains("the caller's cipher could not wrap the store's key")
+            && e.contains("the key service is unreachable"),
+        "{e}"
+    );
+    assert!(
+        dir_names(&dir).is_empty(),
+        "a refused create wrote {:?}",
+        dir_names(&dir)
+    );
+    // And into a directory that is not there: the creation made it, and
+    // takes it back.
+    let absent = dir.join("made");
+    let e = Db::create(&absent, opts(svc.failing(true, false)))
+        .err()
+        .unwrap();
+    assert!(
+        e.to_string().contains("the key service is unreachable") && !absent.exists(),
+        "{e}: a refused create left {}",
+        absent.display()
+    );
+
+    {
+        let mut db = Db::create(&dir, opts(svc.failing(false, false))).unwrap();
+        fill(&mut db, n);
+    }
+    let found = snapshot(&dir);
+    let marker = &found.iter().find(|(n, _)| n == "supdb.cipher").unwrap().1;
+    assert!(
+        marker.windows(4).any(|w| w == b"kms:"),
+        "the premise: the service's own form in the marker"
+    );
+
+    // open: the service's unwrap fails.
+    let (kind, e) = words(
+        Db::open(&dir, opts(svc.failing(false, true)))
+            .err()
+            .unwrap(),
+    );
+    assert_eq!(kind, std::io::ErrorKind::TimedOut, "{e}");
+    assert!(
+        e.contains("the caller's cipher could not unwrap the store's key")
+            && e.contains("did not answer in time"),
+        "{e}"
+    );
+    assert_eq!(
+        snapshot(&dir),
+        found,
+        "a refused open changed the directory"
+    );
+
+    // cipher_rewrap: from a service that cannot unwrap, and to one that
+    // cannot wrap.
+    let to = Service::new(42, true);
+    let e = supdb::cipher_rewrap(&dir, &svc.failing(false, true).cipher(), &to.cipher())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("could not unwrap the store's key"), "{e}");
+    assert_eq!(
+        snapshot(&dir),
+        found,
+        "a refused rewrap changed the directory"
+    );
+    svc.failing(false, false);
+    let e = supdb::cipher_rewrap(&dir, &svc.cipher(), &to.failing(true, false).cipher())
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(e.contains("could not wrap the store's key"), "{e}");
+    assert_eq!(
+        snapshot(&dir),
+        found,
+        "a refused rewrap changed the directory"
+    );
+    to.failing(false, false);
+    supdb::cipher_rewrap(&dir, &svc.cipher(), &to.cipher()).unwrap();
+    holds(&Db::open(&dir, opts(&to)).unwrap(), n);
+
+    // A marker of v0.1.0's under an `Aead`, which the first open writes
+    // anew: a service that cannot wrap fails that open, and the
+    // directory, the old marker in it, is as found.
+    let old = common::scratch_name("service-v2");
+    let master = Gcm::new(&[43; 32]);
+    let plain = Service::new(43, false);
+    {
+        let mut db = Db::create(&old, opts(&plain)).unwrap();
+        fill(&mut db, n);
+    }
+    marker_as_v2(&old, &master);
+    let was = snapshot(&old);
+    let (kind, e) = words(
+        Db::open(&old, opts(plain.failing(true, false)))
+            .err()
+            .unwrap(),
+    );
+    assert_eq!(kind, std::io::ErrorKind::ConnectionRefused, "{e}");
+    assert!(
+        e.contains("could not wrap the store's key to write its marker anew"),
+        "{e}"
+    );
+    assert_eq!(snapshot(&old), was, "a refused open changed the directory");
+    holds(
+        &Db::open(&old, opts(plain.failing(false, false))).unwrap(),
+        n,
+    );
+    let m = std::fs::read(old.join("supdb.cipher")).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(m[8..12].try_into().unwrap()),
+        3,
+        "the marker written anew as of this layout"
+    );
+    let _ = std::fs::remove_dir_all(&old);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log file put back from a history the store left at a cut, where no
+/// file after it holds the sequences it holds: the roadmap's splice. A
+/// copy of the store is taken; from it the store runs on twice, each time
+/// committing a batch, flushing -- which seals the batch and begins the
+/// next log file at the same sequence in both -- and committing another,
+/// and, `behind`, sealing that one with the segment work paused, so that
+/// its log file stays, and committing a third into the next. The second
+/// history's newest log file put back as the first's holds records under
+/// its own key at exactly the sequences the second's log hands on to, so
+/// nothing overlaps and nothing is missing: opened, the store would read
+/// the second history's batches beside the first's last, a state it never
+/// held. The file's link is the tag its history's last record before it
+/// had, which is not the one the slot says, nor, `behind`, the one the
+/// file before it in the walk ends at, and the open refuses it, with the
+/// directory as found. Each history alone opens as itself.
+///
+/// `Splice::Elsewhere`: the first history runs on one file past the
+/// second -- its last batch sealed behind paused work and another
+/// committed -- and its newest file, which begins where the second's
+/// newest ends, is put beside the second's. `Splice::Forged`: the file put
+/// back carries the link the second history's own file had, written over
+/// its own; the link is bound to the file's key, so the header does not
+/// open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Splice {
+    Head,
+    Behind,
+    Elsewhere,
+    Forged,
+}
+
+fn splice_after_a_cut_is_refused(how: Splice) {
+    let _one = one_at_a_time();
+    let behind = how == Splice::Behind;
+    let dir = common::scratch_name(&format!("splice-{how:?}"));
+    let opts = || Options {
+        recycle_wal: false,
+        seal_rotates_wal: true,
+        direct_ingest: false,
+        ..under(14)
+    };
+    let batch = |db: &mut Db, tag: u32| {
+        for i in 0..20 {
+            db.put(&k(i), &v(i, tag));
+        }
+        db.commit().unwrap();
+    };
+    let at = |db: &Db, i: u32| {
+        let mut got = Vec::new();
+        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        got.last().cloned()
+    };
+    {
+        let mut db = Db::create(&dir, opts()).unwrap();
+        batch(&mut db, 1);
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    let copy = snapshot(&dir);
+    // A history run on from the copy: batch `a` sealed, `b` in the log,
+    // and `behind`, `b` sealed behind paused work and `c` in the log after
+    // it; the directory as a kill leaves it.
+    let run = |a: u32, b: u32, c: u32, behind: bool| {
+        restore(&dir, &copy);
+        let mut db = Db::open(&dir, opts()).unwrap();
+        batch(&mut db, a);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        batch(&mut db, b);
+        if !behind {
+            drop(db);
+            return snapshot(&dir);
+        }
+        let paused = db.pause_segment_work();
+        db.seal().unwrap();
+        batch(&mut db, c);
+        let s = snapshot(&dir);
+        drop(paused);
+        drop(db);
+        s
+    };
+    let first = run(2, 3, 6, behind || how == Splice::Elsewhere);
+    let second = run(4, 5, 7, behind);
+    let logs = |s: &[(String, Vec<u8>)]| s.iter().filter(|(n, _)| n.starts_with("wal-")).count();
+    if behind {
+        assert!(
+            logs(&second) >= 2,
+            "the premise: the file before the newest stands, {}",
+            logs(&second)
+        );
+    }
+    let newest = |s: &[(String, Vec<u8>)]| {
+        s.iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .max_by(|x, y| x.0.cmp(&y.0))
+            .cloned()
+            .unwrap()
+    };
+    let (name, mut from_first) = newest(&first);
+    if how == Splice::Elsewhere {
+        assert!(
+            newest(&second).0 < name,
+            "the premise: the first history ends a file past the second"
+        );
+    } else {
+        assert_eq!(
+            newest(&second).0,
+            name,
+            "the premise: the histories' newest log files share a name"
+        );
+    }
+    if how == Splice::Forged {
+        // The link the second history's own file holds, over the first's.
+        let own = newest(&second).1;
+        assert_ne!(from_first[16..32], own[16..32], "the premise: two links");
+        from_first[16..32].copy_from_slice(&own[16..32]);
+    }
+    // Each history opens as itself.
+    for (s, a, b, c) in [(&first, 2, 3, 6), (&second, 4, 5, 7)] {
+        restore(&dir, s);
+        let db = Db::open(&dir, opts()).unwrap();
+        let last = if logs(s) >= 2 { c } else { b };
+        assert_eq!(at(&db, 0), Some(v(0, last)), "the history of {a}");
+        drop(db);
+    }
+    // The second history, its newest file the first's.
+    let mut spliced = second.clone();
+    spliced.retain(|(n, _)| *n != name);
+    spliced.push((name, from_first));
+    spliced.sort();
+    let words = if how == Splice::Forged {
+        "does not open under the store's key as what it says"
+    } else {
+        "was not written after the history the log holds before it"
+    };
+    let open = || Db::open(&dir, opts());
+    refused_as_found(
+        &format!("{how:?}"),
+        &dir,
+        &second,
+        &spliced,
+        &open,
+        &open,
+        words,
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `splice_after_a_cut_is_refused`, the file put back the one the slot
+/// hands on to.
+#[test]
+fn a_log_file_from_another_history_after_a_cut_is_refused() {
+    splice_after_a_cut_is_refused(Splice::Head);
+}
+
+/// `splice_after_a_cut_is_refused`, the history the file is put into
+/// ending a file before the one it came from.
+#[test]
+fn a_log_file_of_a_copy_that_ends_at_another_file_is_refused() {
+    splice_after_a_cut_is_refused(Splice::Elsewhere);
+}
+
+/// `splice_after_a_cut_is_refused`, the file put back with the link the
+/// walk wants written over its own.
+#[test]
+fn a_log_file_with_a_forged_link_is_refused() {
+    splice_after_a_cut_is_refused(Splice::Forged);
+}
+
+/// `splice_after_a_cut_is_refused`, the file put back behind one of the
+/// history it was put into.
+#[test]
+fn a_log_file_from_another_history_behind_its_own_is_refused() {
+    splice_after_a_cut_is_refused(Splice::Behind);
+}
+
+/// The directory as a power cut leaves the store `db` keeps in it: every
+/// file as it stands, the live log cut to what an fdatasync covered.
+fn power_cut_copy(db: &Db, dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let (log, synced, _) = db.wal_durable();
+    let name = log.file_name().unwrap().to_string_lossy().into_owned();
+    let mut s = snapshot(dir);
+    for (n, b) in &mut s {
+        if *n == name {
+            b.truncate(synced as usize);
+        }
+    }
+    s
+}
+
+/// The mark a caller holds of a store (`Db::cipher_mark`,
+/// `StoreCipher::expect`), under each sync policy. A mark names only what a
+/// crash cannot take: one taken after a commit the policy did not sync
+/// says no more than the last sync did, and a power cut after any mark
+/// opens under it with every commit the mark names. A copy of the
+/// directory from before a mark -- the store taken back -- is refused
+/// under it, and so is another store of the same key put in its place,
+/// each with the directory as found; a store of v0.1.0's marker opens
+/// under a mark as any does; and a store is not made under one.
+#[test]
+fn a_store_behind_the_mark_or_another_store_is_refused() {
+    use supdb::SyncPolicy;
+    for (p, policy) in [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(3),
+        SyncPolicy::Explicit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = common::scratch_name(&format!("mark-{p}"));
+        let opts = |c: StoreCipher| Options {
+            encryption: Encryption::Cipher(c),
+            sync: policy,
+            direct_ingest: false,
+            ..small()
+        };
+        let round = |db: &mut Db, r: u32| {
+            for i in 0..30 {
+                db.put(&k(i), &v(i, r));
+            }
+            db.commit().unwrap();
+        };
+        let mut db = Db::create(&dir, opts(cipher(51))).unwrap();
+        let start = db.cipher_mark().expect("a store under a cipher has a mark");
+        assert_eq!(
+            Some(start.store()),
+            supdb::cipher_store_id(&dir).unwrap(),
+            "{policy:?}: the mark's store is the marker's"
+        );
+        round(&mut db, 0);
+        db.sync().unwrap();
+        let early = power_cut_copy(&db, &dir);
+        let first = db.cipher_mark().unwrap();
+        for r in 1..4 {
+            round(&mut db, r);
+        }
+        // A commit the policy may not have synced: the mark says no more
+        // than the store put on the device.
+        let unsynced = db.cipher_mark().unwrap();
+        if matches!(policy, SyncPolicy::Explicit) {
+            assert_eq!(unsynced, first, "{policy:?}: a mark past the last sync");
+        }
+        db.sync().unwrap();
+        let mark = db.cipher_mark().unwrap();
+        assert!(
+            mark.seq() > first.seq(),
+            "{policy:?}: the sync moved the mark"
+        );
+        assert_eq!(
+            supdb::CipherMark::from_bytes(mark.to_bytes()),
+            mark,
+            "the mark's bytes"
+        );
+        round(&mut db, 4);
+        // A flush makes every commit durable, the log synced or not: the
+        // mark says so.
+        let at_flush = {
+            let f = common::scratch_name(&format!("mark-flush-{p}"));
+            let mut fdb = Db::create(&f, opts(cipher(53))).unwrap();
+            round(&mut fdb, 0);
+            let m0 = fdb.cipher_mark().unwrap();
+            round(&mut fdb, 1);
+            fdb.flush().unwrap();
+            let m1 = fdb.cipher_mark().unwrap();
+            assert!(m1.seq() > m0.seq(), "{policy:?}: the flush moved the mark");
+            round(&mut fdb, 2);
+            let cut = power_cut_copy(&fdb, &f);
+            drop(fdb);
+            restore(&f, &cut);
+            holds_at_least(&Db::open(&f, opts(cipher(53).expect(m1))).unwrap(), 1);
+            let _ = std::fs::remove_dir_all(&f);
+            m1
+        };
+        assert!(at_flush.seq() > 0);
+        let cut = power_cut_copy(&db, &dir);
+        drop(db);
+        // A power cut after the mark opens under it, every commit it names
+        // there.
+        for m in [unsynced, mark] {
+            restore(&dir, &cut);
+            let db = Db::open(&dir, opts(cipher(51).expect(m)))
+                .unwrap_or_else(|e| panic!("{policy:?}: a power cut under its mark: {e}"));
+            let mut got = Vec::new();
+            db.read_all(&k(0), vf(&mut |x| got.push(x.to_vec())))
+                .unwrap();
+            assert!(
+                got.last() == Some(&v(0, 3)) || got.last() == Some(&v(0, 4)),
+                "{policy:?}: what the mark names, after the cut"
+            );
+        }
+        // The store taken back, before the mark: refused, as found.
+        refused_as_found(
+            &format!("{policy:?}, taken back"),
+            &dir,
+            &early,
+            &early,
+            &|| Db::open(&dir, opts(cipher(51).expect(first))),
+            &|| Db::open(&dir, opts(cipher(51).expect(mark))),
+            "the mark the caller holds says every commit below",
+        );
+        // Under the mark taken then, it opens.
+        holds_rounds(&Db::open(&dir, opts(cipher(51).expect(first))).unwrap(), 0);
+        // Another store under the same key in its place: refused by its
+        // id, as found.
+        let other = common::scratch_name(&format!("mark-other-{p}"));
+        {
+            let mut db = Db::create(&other, opts(cipher(51))).unwrap();
+            round(&mut db, 9);
+            db.sync().unwrap();
+        }
+        let another = snapshot(&other);
+        refused_as_found(
+            &format!("{policy:?}, another store"),
+            &other,
+            &another,
+            &another,
+            &|| Db::open(&other, opts(cipher(51))),
+            &|| Db::open(&other, opts(cipher(51).expect(mark))),
+            "and the mark the caller holds is of the store",
+        );
+        // A store of v0.1.0's marker: as any.
+        restore(&dir, &cut);
+        marker_as_v2(&dir, &Gcm::new(&[51; 32]));
+        drop(Db::open(&dir, opts(cipher(51).expect(mark))).unwrap());
+        restore(&dir, &early);
+        marker_as_v2(&dir, &Gcm::new(&[51; 32]));
+        let old = snapshot(&dir);
+        refused_as_found(
+            &format!("{policy:?}, v0.1.0's marker taken back"),
+            &dir,
+            &old,
+            &old,
+            &|| Db::open(&dir, opts(cipher(51).expect(first))),
+            &|| Db::open(&dir, opts(cipher(51).expect(mark))),
+            "the mark the caller holds says every commit below",
+        );
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // A store is not made under a mark.
+    let dir = common::scratch_name("mark-create");
+    let mark = supdb::CipherMark::from_bytes([1; 24]);
+    let e = Db::create(&dir, under_cipher(cipher(52).expect(mark)))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        e.contains("a new store is no store a mark was taken of"),
+        "{e}"
+    );
+}
+
+/// Options under `c`, as `under` gives them for a cipher of its own.
+fn under_cipher(c: StoreCipher) -> Options {
+    Options {
+        encryption: Encryption::Cipher(c),
+        ..small()
+    }
+}
+
+/// The store holds the values of round `r` or a later one.
+fn holds_at_least(db: &Db, r: u32) {
+    for i in 0..30 {
+        let mut got = Vec::new();
+        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        let last = got.last().expect("a value");
+        assert!((r..r + 8).any(|q| *last == v(i, q)), "key {i}");
+    }
+}
+
+/// The store holds the values of round `r` and no later one.
+fn holds_rounds(db: &Db, r: u32) {
+    for i in 0..30 {
+        let mut got = Vec::new();
+        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        assert_eq!(got.last(), Some(&v(i, r)), "key {i}");
+    }
+}
+
+/// A log file of v0.1.0's form at or past the first file of this layout
+/// the marker names is refused: every file a store begins once its marker
+/// is this layout's has a link, and an old one there is a file of another
+/// history, which holds no link to be held to. The store v0.1.0 made
+/// (`tests/data/v0.1.0/files-cipher`) is opened, which writes its marker
+/// anew with the bound past its files; its old files still stand, and the
+/// marker is then written with the bound at one of them, as a file of that
+/// form put back past the bound would stand. Refused, as found; under the
+/// bound the store had, it opens.
+#[test]
+fn a_log_of_the_old_form_past_the_bound_is_refused() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/v0.1.0/files-cipher/store");
+    let dir = common::scratch_name("old-form-bound");
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(&fixture).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_file() && e.file_name() != "expected.txt" {
+            std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+        }
+    }
+    let opts = || Options {
+        encryption: Encryption::Cipher(StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7)),
+        ..Options::default()
+    };
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(m[8..12].try_into().unwrap()),
+        2,
+        "the premise: v0.1.0's marker"
+    );
+    drop(Db::open(&dir, opts()).unwrap());
+    let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    assert_eq!(
+        u32::from_le_bytes(m[8..12].try_into().unwrap()),
+        3,
+        "the marker written anew"
+    );
+    let bound = u64::from_le_bytes(m[40..48].try_into().unwrap());
+    let old: Vec<u64> = dir_names(&dir)
+        .iter()
+        .filter(|n| n.starts_with("wal-"))
+        .filter(|n| std::fs::read(dir.join(n)).unwrap().starts_with(b"SUPDBWE"))
+        .map(|n| n[4..].parse().unwrap())
+        .collect();
+    let at = *old
+        .iter()
+        .max()
+        .expect("the premise: a log file of v0.1.0's form stands");
+    assert!(at < bound, "the premise: the old files are below the bound");
+    // The marker with its bound at the old file, wrapped again under the
+    // caller's key.
+    let master = Gcm::new(&[7; 32]);
+    let key = store_key_of(&dir, &master);
+    let mut head = m[..48].to_vec();
+    head[40..48].copy_from_slice(&at.to_le_bytes());
+    let wrap = supdb::crypt::KeyWrap::wrap(&master, &key, &head).unwrap();
+    let good = m.clone();
+    std::fs::write(
+        dir.join("supdb.cipher"),
+        [head, (wrap.len() as u32).to_le_bytes().to_vec(), wrap].concat(),
+    )
+    .unwrap();
+    let before = snapshot(&dir);
+    std::fs::write(dir.join("supdb.cipher"), good).unwrap();
+    let whole = snapshot(&dir);
+    let open = || Db::open(&dir, opts());
+    refused_as_found(
+        "an old file past the bound",
+        &dir,
+        &whole,
+        &before,
+        &open,
+        &open,
+        "is a log file of v0.1.0's form",
+    );
+    restore(&dir, &whole);
+    drop(Db::open(&dir, opts()).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log file with nothing in it but its header, after a power cut took the
+/// unsynced frames of the file before it, holds a link to a history the cut
+/// shortened. A store under a policy that holds its commits, synced never,
+/// rotates its log with its frames written and unsynced; the cut takes every
+/// frame of every file, which no sync covered. The newest file applies
+/// nothing and is not held to its link, and the store goes on in it: begun
+/// again after the history the walk ends at, so that the commit the store
+/// makes there opens at the next open.
+#[test]
+fn a_bare_log_file_after_a_cut_is_begun_again_where_the_store_goes_on() {
+    let dir = common::scratch_name("bare-after-cut");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::Explicit,
+        seal_rotates_wal: false,
+        seal_bytes: 64 << 10,
+        wal_hold_bytes: 4 << 10,
+        recycle_wal: false,
+        direct_ingest: false,
+        ..under(16)
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    let logs = |dir: &Path| -> Vec<String> {
+        dir_names(dir)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-"))
+            .collect()
+    };
+    let mut r = 1;
+    while logs(&dir).len() < 2 && r < 1000 {
+        for i in 0..20 {
+            db.put(&k(i), &v(i, r));
+        }
+        db.commit().unwrap();
+        r += 1;
+    }
+    let state = snapshot(&dir);
+    let wals = logs(&dir);
+    drop(db);
+    assert!(wals.len() >= 2, "the premise: a rotation, {wals:?}");
+    restore(&dir, &state);
+    // The power cut: no sync covered a frame of any log file, and each is
+    // left its header and its first page's. The newest's link names the
+    // last record of the one before it, which the cut took.
+    const BARE: u64 = 108 + 16;
+    for w in &wals {
+        assert!(
+            std::fs::metadata(dir.join(w)).unwrap().len() >= BARE,
+            "the premise: {w} is a sealed log"
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(w))
+            .unwrap()
+            .set_len(BARE)
+            .unwrap();
+    }
+    let mut db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("the cut: {e}"));
+    db.put(&k(0), &v(0, 9999));
+    db.commit().unwrap();
+    db.sync().unwrap();
+    drop(db);
+    let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("after the commit there: {e}"));
+    let mut got = Vec::new();
+    db.read_all(&k(0), vf(&mut |x| got.push(x.to_vec())))
+        .unwrap();
+    assert_eq!(got.last(), Some(&v(0, 9999)));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a level-0 piece standing costs by the store's mode, measured
+/// beside the figure the room divides a table's share by
+/// (`piece_standing_bytes`): the allocator's bytes in use and the group's
+/// kernel memory before and after 3,360 pieces are left standing over 56
+/// partitions, a piece. Both are the process's and its group's, so it is
+/// run alone and by name, and asserts nothing of them:
+///
+///     cargo test --profile checked --test cipher -- --ignored a_pieces_standing_cost_by_mode --nocapture
+#[test]
+#[ignore = "a measurement: run it alone, by name, with --ignored --nocapture"]
+fn a_pieces_standing_cost_by_mode() {
+    let _quiet = one_at_a_time();
+    let census = |db: &Db, name: &str| {
+        db.memory_census()
+            .iter()
+            .find(|(k, _)| k == name)
+            .map_or(0, |(_, v)| *v)
+    };
+    let kmem = || -> i64 {
+        let g = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let path = g
+            .lines()
+            .find_map(|l| {
+                l.split(':')
+                    .nth(1)
+                    .filter(|c| *c == "memory")
+                    .and(l.split(':').nth(2))
+            })
+            .unwrap()
+            .to_string();
+        std::fs::read_to_string(format!(
+            "/sys/fs/cgroup/memory{path}/memory.kmem.usage_in_bytes"
+        ))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+    };
+    let heap = || -> i64 {
+        // SAFETY: reads the allocator's own counts.
+        let m = unsafe { libc::mallinfo2() };
+        (m.uordblks + m.hblkhd) as i64
+    };
+    for (name, one, enc) in [
+        ("plain", false, false),
+        ("onefile", true, false),
+        ("cipher", false, true),
+        ("cipheronefile", true, true),
+    ] {
+        let dir = common::scratch_name(&format!("piece-cost-{name}"));
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: if enc {
+                    Encryption::Cipher(cipher(23))
+                } else {
+                    Encryption::None
+                },
+                one_file: one,
+                seal_bytes: 1 << 30,
+                partition_bytes: Some(256 << 10),
+                l0_trigger: 1 << 20,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let key = |i: u32| format!("key-{i:08}").into_bytes();
+        let val = vec![b'v'; 100];
+        for i in 0..100_000u32 {
+            db.append(&key(i), &val);
+            if i % 1000 == 999 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (parts, p0) = db.levels();
+        let figure = census(&db, "room_piece_const_n");
+        // SAFETY: gives back the allocator's free pages.
+        unsafe { libc::malloc_trim(0) };
+        let (h0, k0) = (heap(), kmem());
+        for round in 0..60u32 {
+            for i in (round % 97..100_000u32).step_by(97) {
+                db.put(&key(i), &val);
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        let (_, p1) = db.levels();
+        unsafe { libc::malloc_trim(0) };
+        let (h1, k1) = (heap(), kmem());
+        let n = (p1 - p0) as i64;
+        eprintln!(
+            "piececost {name}: partitions {parts} pieces {n} heap {} B a piece, kmem {} B a piece, both {}, the room's figure {figure}",
+            (h1 - h0) / n,
+            (k1 - k0) / n,
+            (h1 - h0 + k1 - k0) / n
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The room's figure for a piece standing is its store's mode's
+/// (`piece_standing_bytes`): a directory or one file, in the clear or
+/// under a cipher, each as it was counted.
+#[test]
+fn the_rooms_figure_for_a_piece_is_its_stores_modes() {
+    for (name, one, enc, figure) in [
+        ("plain", false, false, 6u64 << 10),
+        ("onefile", true, false, 4 << 10),
+        ("cipher", false, true, 12 << 10),
+        ("cipheronefile", true, true, 9 << 10),
+    ] {
+        let dir = common::scratch_name(&format!("piece-figure-{name}"));
+        let db = Db::create(
+            &dir,
+            Options {
+                encryption: if enc {
+                    Encryption::Cipher(cipher(29))
+                } else {
+                    Encryption::None
+                },
+                one_file: one,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let got = db
+            .memory_census()
+            .iter()
+            .find(|(k, _)| k == "room_piece_const_n")
+            .map(|(_, v)| *v);
+        assert_eq!(got, Some(figure), "{name}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

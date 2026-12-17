@@ -396,6 +396,7 @@ impl Engine for Dense {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
+            write_calls: true,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {

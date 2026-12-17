@@ -63,18 +63,6 @@ fn splitmix(s: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn scratch(name: &str) -> PathBuf {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-hostile-{name}{n}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
 /// A source that copies, so the readers that own their sections run as
 /// well as the ones that borrow them.
 struct Copying(Vec<u8>);
@@ -95,7 +83,7 @@ type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 /// Each holds the empty key and a run of `0xff`, runs of none, a few and
 /// thirty values, fixed-width runs, and empty and 3,000-byte values.
 fn shapes() -> Vec<(Vec<u8>, Model)> {
-    let dir = scratch("shapes");
+    let dir = common::scratch("shapes");
     let mut out = Vec::new();
     for shape in 0..6u64 {
         let path = dir.join(format!("seg-{shape}.sup"));
@@ -200,7 +188,7 @@ enum Verdict {
     Misread(String),
 }
 
-fn blob_verdict<B: Bytes>(open: std::io::Result<Blob<B>>, m: &Model) -> Verdict {
+fn blob_verdict<B: Bytes>(open: supdb::Result<Blob<B>>, m: &Model) -> Verdict {
     let Ok(blob) = open else {
         return Verdict::Refused;
     };
@@ -237,7 +225,7 @@ fn blob_verdict<B: Bytes>(open: std::io::Result<Blob<B>>, m: &Model) -> Verdict 
     Verdict::Answered
 }
 
-fn sparse_verdict<B: Bytes>(open: std::io::Result<SparseBlob<B>>, m: &Model) -> Verdict {
+fn sparse_verdict<B: Bytes>(open: supdb::Result<SparseBlob<B>>, m: &Model) -> Verdict {
     let Ok(sp) = open else {
         return Verdict::Refused;
     };
@@ -261,13 +249,9 @@ fn sparse_verdict<B: Bytes>(open: std::io::Result<SparseBlob<B>>, m: &Model) -> 
 /// Every reader over `b`, by name, each with the largest allocation it
 /// asked for.
 fn every_reader(b: &[u8], m: &Model) -> Vec<(&'static str, Verdict, usize)> {
-    let path = std::env::temp_dir().join(format!(
-        "supdb-next-hostile-map-{}-{:?}.sup",
-        std::process::id(),
-        std::thread::current().id()
-    ));
+    let path = common::scratch_name("hostile-map");
     std::fs::write(&path, b).unwrap();
-    let mapped = MmapBytes::open(&path);
+    let mapped = unsafe { MmapBytes::open(&path) };
     let _ = std::fs::remove_file(&path);
     let mut out = Vec::new();
     let mut run = |name: &'static str, f: &mut dyn FnMut() -> Verdict| {
@@ -324,6 +308,44 @@ fn every_reader_answers_every_pristine_shape() {
             assert_eq!(v, Verdict::Answered, "shape {i}: {reader}");
         }
     }
+}
+
+/// A key index's hash and its superblock's magic are written together: a
+/// keyed index (version 4) under the magic 0008, an index by FNV-1a
+/// (version 3) under 0007. A segment of this writer with its magic set back
+/// to 0007, and one with its key index's version set back to 3, each forged
+/// whole -- the superblock's FNV, the extension's copy of the header and
+/// the section's row -- would be read with a hash its writer never used and
+/// find no key, so every reader refuses both.
+#[test]
+fn a_key_index_of_another_hash_than_its_magic_names_is_refused() {
+    let (b, m) = &shapes()[0];
+    let mut old_magic = b.clone();
+    for slot in [0usize, 512] {
+        old_magic[slot + 128..slot + 136].copy_from_slice(&0x5355_5044_4200_0007u64.to_ne_bytes());
+    }
+    forge_super(&mut old_magic);
+    hold("a keyed index under the magic 0007", 0, &old_magic, m, true);
+
+    let mut old_index = b.clone();
+    let (ko, _) = key_section(&old_index);
+    assert_eq!(
+        &old_index[ko + 4..ko + 8],
+        &4u32.to_le_bytes(),
+        "the premise: a keyed index"
+    );
+    old_index[ko + 4..ko + 8].copy_from_slice(&3u32.to_le_bytes());
+    forge_ext_header(&mut old_index, |h| {
+        h[4..8].copy_from_slice(&3u32.to_le_bytes())
+    });
+    forge_row(&mut old_index);
+    hold(
+        "an index by FNV-1a under the magic 0008",
+        0,
+        &old_index,
+        m,
+        true,
+    );
 }
 
 /// HI-1. A key section's `crc_off` word zeroed, in the section and in the
@@ -615,17 +637,17 @@ fn scanned(db: &supdb::Db) -> Vec<(usize, usize)> {
     out
 }
 
-fn refused(r: std::io::Result<()>, what: &str) {
+fn refused(r: supdb::Result<()>, what: &str) {
     let e = r.expect_err(what);
-    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{what}: {e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {e}");
     assert!(e.to_string().contains("longer than"), "{what}: {e}");
 }
 
 /// A handle's writes (`Options::shared_writers`) of `key` and `value`, one
 /// of them past its limit: each refused with nothing written.
 fn handle_refuses(key: &[u8], value: &[u8]) {
-    let dir = scratch("handle");
-    let mut db = supdb::Db::open(
+    let dir = common::scratch("handle");
+    let mut db = supdb::Db::create(
         &dir,
         supdb::Options {
             sync: supdb::SyncPolicy::Explicit,
@@ -652,7 +674,7 @@ fn handle_refuses(key: &[u8], value: &[u8]) {
     }
     for r in answers {
         let e = r.expect_err("a handle's write");
-        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
     }
     drop(h);
     db.commit().unwrap();
@@ -672,12 +694,12 @@ fn handle_refuses(key: &[u8], value: &[u8]) {
 #[test]
 fn a_key_past_65535_bytes_is_refused_at_every_write() {
     for one_file in [false, true] {
-        let dir = scratch(if one_file { "bigkey-one" } else { "bigkey" });
+        let dir = common::scratch(if one_file { "bigkey-one" } else { "bigkey" });
         let opts = || supdb::Options {
             one_file,
             ..common::options()
         };
-        let mut db = supdb::Db::open(&dir, opts()).unwrap();
+        let mut db = supdb::Db::create(&dir, opts()).unwrap();
         // An ordered load first, so the last refusal below is an ordered
         // load's next key.
         for i in 0..100u32 {
@@ -748,7 +770,7 @@ fn a_key_past_65535_bytes_is_refused_at_every_write() {
     }
     handle_refuses(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
     // The public segment writer.
-    let dir = scratch("bigkey-seg");
+    let dir = common::scratch("bigkey-seg");
     let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
     let opts = SegmentOptions::default();
     let mut w = SegmentWriter::create(&dir.join("a.sup"), &opts).unwrap();
@@ -765,16 +787,16 @@ fn a_key_past_65535_bytes_is_refused_at_every_write() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn a_value_past_4_gib_is_refused_at_every_write() {
-    let dir = scratch("bigvalue");
+    let dir = common::scratch("bigvalue");
     let path = dir.join("value");
     let f = std::fs::File::create(&path).unwrap();
     f.set_len(supdb::MAX_VALUE_LEN as u64 + 1).unwrap();
     drop(f);
-    let map = MmapBytes::open(&path).unwrap();
+    let map = unsafe { MmapBytes::open(&path) }.unwrap();
     let big = map.slice_at(0, supdb::MAX_VALUE_LEN + 1).unwrap();
     let store = dir.join("store");
     std::fs::create_dir_all(&store).unwrap();
-    let mut db = supdb::Db::open(&store, common::options()).unwrap();
+    let mut db = supdb::Db::create(&store, common::options()).unwrap();
     db.append(b"k", big);
     refused(db.commit(), "append");
     db.put(b"k", big);
@@ -803,13 +825,13 @@ fn a_value_past_4_gib_is_refused_at_every_write() {
 /// flush and after a reopen, beside the short ones either side of it.
 #[test]
 fn a_value_past_what_a_run_names_is_taken_whole() {
-    let dir = scratch("direct-long");
+    let dir = common::scratch("direct-long");
     let opts = supdb::Options {
         inline_bytes: 32 << 20,
         ..common::options()
     };
     let long: Vec<u8> = (0..(17u32 << 20)).map(|i| (i % 251) as u8).collect();
-    let mut db = supdb::Db::open(&dir, opts.clone()).unwrap();
+    let mut db = supdb::Db::create(&dir, opts.clone()).unwrap();
     // Appends in key order into an empty store: the run's shape.
     db.append(b"a", b"short");
     db.append(b"b", &long);
@@ -857,7 +879,7 @@ fn a_value_past_what_a_run_names_is_taken_whole() {
 #[test]
 fn a_run_past_an_extent_is_cut_into_several_and_read_as_one_key() {
     const CUT: usize = 100;
-    let dir = scratch("cut");
+    let dir = common::scratch("cut");
     for (shape, (compress, block)) in [(false, 4096), (true, 4096), (false, 512)]
         .into_iter()
         .enumerate()

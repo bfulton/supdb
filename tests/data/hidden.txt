@@ -1,0 +1,145 @@
+# What the library as it ships carries hidden from its docs: every item
+# marked #[doc(hidden)] that no cfg(feature = "testing") takes out of a build
+# without the tests' seams, one row each (tests/source.rs,
+# the_hidden_set_is_the_list, holds the file to the tree both ways). Across a
+# change `sh scripts/check.sh lists` holds it to going down
+# (scripts/ratchet.py): a new hidden item is growth, declared in
+# scripts/raises.txt or refused. Columns, tab-separated:
+#   item  class  note
+# item:  Type::member for a field or a method, module::name for an item of a
+#        module (crate:: for the crate's root).
+# class: arm         an option the suite prices a shape by; the note names
+#                    the arms that set it, each of which the suite defines,
+#                    and the suite sets the field or calls the method
+#        suite       what the suite calls or sets from its environment
+#        internal    named across the crate's modules or by a public item
+Blob::advised_random	internal	called across the crate's modules and by the tests
+Blob::check_as_read	internal	called across the crate's modules and by the tests
+Blob::hash_region_bytes	internal	called across the crate's modules and by the tests
+Blob::key_row_crc	internal	called across the crate's modules and by the tests
+Blob::raw_read_span	internal	called across the crate's modules and by the tests
+Blob::record_region_bytes	internal	called across the crate's modules and by the tests
+Blob::record_region_place	internal	called across the crate's modules and by the tests
+Blob::verify_key_pieces	internal	called across the crate's modules and by the tests
+Blob::z_records_len	internal	called across the crate's modules and by the tests
+Blob::z_source_facts	internal	called across the crate's modules and by the tests
+Db::crash	suite	the suite's recovery workloads end a store's process with it
+Db::piece_pool_counts	internal	called across the crate's modules and by the tests
+Db::zpages_settle	suite	the suite settles the compact form before an arm's timed reads with it
+Db::zpages_settle_with	internal	called across the crate's modules and by the tests
+Options::adaptive_shape	arm	supdb-ingestshape, supdb-shapeidle
+Options::asym_pins	arm	supdb-asympin, supdb-heldshared, supdb-heldsharedbig
+Options::bounds_by_heads	arm	supdb-boundsbyrecord, supdb-boundsold
+Options::commit_forms_build	arm	supdb-settle
+Options::copy_packed	arm	supdb-copythree, supdb-ingestcopythree
+Options::copy_prefetch_span	arm	supdb-copyspan, supdb-ingestcopyspan
+Options::direct_ingest	arm	supdb-advicerandom, supdb-cipher, supdb-cipher64
+Options::drain_answers_readable	arm	supdb-drainstrict
+Options::drain_syncs_beside	arm	supdb-ingestsyncbeside
+Options::flush_schedules	arm	supdb-ingestleave
+Options::forms_convert_from	arm	supdb-convert16, supdb-densefrom, supdb-ingestconvert16
+Options::forms_convert_reads	arm	supdb-densefrom, supdb-ingestdensefrom
+Options::forms_convert_yield	arm	supdb-ingestnoyield, supdb-noyield
+Options::forms_fit_shed	arm	supdb-cache256tofitnoshed
+Options::forms_fit_sweep	arm	supdb-cache256tofitnosweep
+Options::forms_fit_when_short	arm	supdb-nofitshort, supdb-nozpagesnofitshort
+Options::forms_from_reader_scans	arm	supdb-lazyforms, supdb-settle
+Options::forms_settle_builds	arm	supdb-cache64tofitautozpages
+Options::forms_settle_builds_filed	arm	supdb-ingestsettlebuildsfiled, supdb-settlebuildsfiled
+Options::forms_settle_every	arm	supdb-cache64tofitautozpages
+Options::forms_to_fit	arm	supdb-cache256tofit, supdb-cache256tofitnoshed, supdb-cache256tofitnosweep
+Options::forms_trim_bytes	arm	supdb-cache256tofitnotrim, supdb-notrim
+Options::frozen_bytes	arm	supdb-frozencount, supdb-heldpartfrozencount
+Options::hash_seed	suite	set by the suite from SUPDB_HASH_SEED: the count's pin of every seed (scripts/cost.sh)
+Options::heads_owned	arm	supdb-headsmapped
+Options::held_bursts_lend	arm	supdb-heldfiles
+Options::held_frames	arm	supdb-heldfiles, supdb-heldhandle, supdb-heldindexzeropage
+Options::identity_by_keys	arm	supdb-identityblob, supdb-ingestidentityblob
+Options::idle_sleep	suite	set by the suite from SUPDB_IDLE_SLEEP=off: the count's threads kept from sleeping (scripts/cost.sh)
+Options::index_populated	arm	supdb-heldindexzeropage, supdb-indexzeropage
+Options::land_bounds_read	arm	supdb-boundsold, supdb-landboundsalways
+Options::malloc_mmap_threshold	arm	supdb-ingestmmapthr, supdb-mmapthr
+Options::manifest_pending	arm	supdb-ingestmanifestpending, supdb-manifestpending
+Options::merge_ahead_shares	arm	supdb-cipherautoaheadflat
+Options::merge_parallel_quiet	arm	supdb-quiet0
+Options::merge_plan_idle	arm	supdb-ingestnoidleplan, supdb-noidleplan
+Options::merge_read_ahead_cipher	arm	supdb-cipherautomergeapart
+Options::one_file	arm	supdb-cipheronefile, supdb-ingestcipherautoonefile
+Options::ord_durable	arm	supdb-ingestoidxsync, supdb-oidxsync
+Options::out_of_core_installed	arm	supdb-oocz
+Options::point_via_ord	arm	supdb-nocacheordread
+Options::publish_in_background	arm	supdb-ingestinline, supdb-inlinemaint
+Options::put_in_place	arm	supdb-heldinplace
+Options::run_spare	arm	supdb-ingestruncreate, supdb-runcreate
+Options::scan_forms_off_counts_built	arm	supdb-formsoffbuilt
+Options::scan_forms_off_unreused	arm	supdb-formson
+Options::scan_timers	arm	supdb-ingesttimers, supdb-timers
+Options::seal_idle	arm	supdb-idle, supdb-shapeidle
+Options::seal_lays_runs	arm	supdb-ingestsealputone, supdb-sealputone
+Options::seal_max_pct	arm	supdb-ingestnoseal, supdb-noseal
+Options::seal_room	arm	supdb-noroom
+Options::settle_apply_looks	arm	supdb-applydeaf, supdb-heldpartapplydeaf
+Options::settle_convert_fills	arm	supdb-heldnfsettleconvertquiet, supdb-heldpartsettleconvertquiet, supdb-ingestsettleconvertquiet
+Options::settle_form_ahead	arm	supdb-settleformnear, supdb-settlenoahead
+Options::settle_lazy_raw	arm	supdb-settlelazyraw
+Options::settle_patch_at_cut	arm	supdb-settlenoahead, supdb-settlepatchwhole
+Options::settle_seek_ahead	arm	supdb-settlegallop, supdb-settlenoahead
+Options::settle_table_ahead	arm	supdb-settlenoahead, supdb-settletablenear
+Options::settle_value_ahead	arm	supdb-settlenoahead, supdb-settlevaluenear
+Options::share_on_write	arm	supdb-heldnoshare
+Options::share_snapshot	arm	supdb-nosnap
+Options::shared_fall_always	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
+Options::shared_index_slots	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
+Options::shared_table_bytes	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
+Options::shared_writers	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
+Options::snapshot_carry	arm	supdb-snapcarry
+Options::upkeep_alert	arm	supdb-heldinline, supdb-heldnoalert, supdb-ingestnoalert
+Options::upkeep_pace_syncs_bp	arm	supdb-nopacesyncs, supdb-pacesyncs5
+Options::upkeep_yields	arm	supdb-passyield
+Options::wal_ahead_bytes	arm	supdb-walprefill
+Options::zpages_ask_dropped	arm	supdb-zaskdropped, supdb-zloadend, supdb-znoaskdropped
+Options::zpages_build_eager	arm	supdb-nocacheautozpageseager
+Options::zpages_bulk_ahead	arm	supdb-zbulknoahead
+Options::zpages_bulk_ahead_within	arm	supdb-zbulkaheadwithin
+Options::zpages_convert_drops_output	arm	supdb-zstrideallcdrop
+Options::zpages_cross_asks_raw	arm	supdb-zcrossraw, supdb-zloadend, supdb-znoaskdropped
+Options::zpages_cursor_steps	arm	supdb-zcursorsteps
+Options::zpages_drive_at_job_end	arm	supdb-zdriveend, supdb-zloadend, supdb-znoaskdropped
+Options::zpages_drop_again	arm	supdb-zdropagain, supdb-zstridealldropagain, supdb-zstrideallslab
+Options::zpages_drop_behind	arm	supdb-nocachezpagesnodrop
+Options::zpages_drop_raw	arm	supdb-cache256tofitnotrim, supdb-cache64tofitautozpages, supdb-cache64tofitautozpagesdropland100
+Options::zpages_eager	arm	supdb-nocachezpagessettle
+Options::zpages_filter_ahead	arm	supdb-zfilterahead
+Options::zpages_hot_fill_quiet	arm	supdb-zhotfillquiet
+Options::zpages_hot_growth_pct	arm	supdb-zhotgrowth5
+Options::zpages_hot_raw_beside_stride	arm	supdb-zstrideall, supdb-zstrideallcdrop, supdb-zstridealldropagain
+Options::zpages_hot_raw_slack	arm	supdb-zhotline
+Options::zpages_land_cache_pct	arm	supdb-cipherautolandmodel
+Options::zpages_land_cold_past	arm	supdb-cache64tofitautozpagesdropland50coldskip
+Options::zpages_land_pct	arm	supdb-cache256tofitnotrim, supdb-cache64tofitautozpages, supdb-cache64tofitautozpagesdropland100
+Options::zpages_memo	arm	supdb-nocachezpagesnomemo
+Options::zpages_memo_slab	arm	supdb-zmemoslab, supdb-zstrideallslab
+Options::zpages_point_filter	arm	supdb-nocachezpagesnofilter, supdb-znofilter
+Options::zpages_point_keys	arm	supdb-znopointkeys
+Options::zpages_raw_tails	arm	supdb-nocachezpagesrecordraw
+Options::zpages_rewarm_every_turn	arm	supdb-zrewarmturn
+Options::zpages_rewarm_trims	arm	supdb-rewarmtrim
+Options::zpages_scan_prefetch	arm	supdb-cache64tofitzstrideprefetch, supdb-nocachezpagesprefetch, supdb-nocachezstrideprefetch
+Options::zpages_stride	arm	supdb-cipherzpages, supdb-cipherzstride, supdb-nocachezpagesnodrop
+Options::zpages_stride_convert	arm	supdb-zstrideall, supdb-zstrideallcdrop, supdb-zstridealldropagain
+Options::zpages_stride_room	arm	supdb-cipherzpages, supdb-cipherzstride, supdb-nocachezpagesnodrop
+Options::zpages_stride_sparse	arm	supdb-zsparse, supdb-zsparsebuild, supdb-zsparsebuildstep
+Options::zpages_stride_sparse_waits	arm	supdb-zsparsebuild, supdb-zsparsebuildstep
+Options::zpages_stride_step_direct	arm	supdb-zsparsebuildstep
+Options::zpages_under_cipher	arm	supdb-cipherautoaheadflat, supdb-cipherautolandmodel, supdb-ciphernoauto
+Options::zpages_warm	arm	supdb-nocachezpagesnowarm
+Options::zpages_writer_census	arm	supdb-cache64tofitautozpagesdropnowritercensus
+SegmentOptions::job_buffers	internal	where a store's job gets its writers' buffers, mapped or kept; set by the store, never by a caller, whose default is the allocator's
+StoreCipher::merges_beside_cache	arm	supdb-cipherautomergestream
+blob::ZSource	internal	what a form file's build reads of a segment (Blob::z_source_facts), named across the crate's modules
+db::JobBuffers	internal	the type of SegmentOptions::job_buffers, which a public struct carries, its fields the crate's
+db::ZCounts	internal	the compact form's counts the suite reads (Reader::zpage_counts)
+db::ZRound	internal	a settle's round, named by Db::zpages_settle_with
+db::ZStride	internal	the type of Options::zpages_stride, an arm's
+db::zlz4	internal	the compact form's codec, which the suite's probes call
+db::zpages	internal	the compact form's module, whose types the suite and the tests name

@@ -39,7 +39,7 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 - In a fresh container run `sh scripts/deps.sh` first and gate on its
   `all deps ready` line. Every install goes through `scripts/apt.sh`.
 - `sh scripts/check.sh` is the one definition of the checks (build, test,
-  stride, onefile, lint, wasm, bench, lists), and CI calls it by the same
+  stride, onefile, lint, wasm, ships, bench, lists), and CI calls it by the same
   group names. Never
   write a second definition. `quick` is a timing run, outside the default
   set, and needs the machine to itself. Nothing edits the tree until a

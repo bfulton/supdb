@@ -195,9 +195,13 @@ pub(crate) mod lend_seal {
 /// The token by a name of its own, for the seam.
 pub(crate) use lend_seal::Token as OrdLendToken;
 
-/// "SUPDORD1", little-endian. The trailing digit is the version, and it
-/// moves whenever an older reader would misread rather than refuse.
-pub(crate) const MAGIC: u64 = 0x3144_524f_4450_5553;
+/// "SUPDORD2", little-endian. The trailing digit is the version, and it
+/// moves whenever an older reader would misread rather than refuse, and
+/// where a file of the old version must not be taken by this reader: the
+/// second binds the index to its segment's content (`SOURCE_AT`), so an
+/// index of the first, bound to nothing, fails its open and is rebuilt
+/// once, as an old release fails a new one's and rebuilds it.
+pub(crate) const MAGIC: u64 = 0x3244_524f_4450_5553;
 /// Room for the header and the alignment the heads want, in one constant so
 /// the writer and the reader cannot disagree about where the body starts.
 const HEADER: usize = 64;
@@ -215,6 +219,29 @@ const TOP_RUN: usize = crate::bytes::WILLNEED_PIECE / HEAD;
 /// a seek needs no record; 0 otherwise, and in every file from before the
 /// word existed.
 const UNIFORM_AT: usize = 32;
+/// Header words: where the facts a segment's open takes from its index lie
+/// and how long they are (`Composer::finish_with`), both 0 where the file
+/// carries none, as in every file from before the words. A file that
+/// carries them has its facts between its heads and its checksum, so a
+/// reader from before them finds heads that do not fill the file and
+/// refuses it, and a store's open rebuilds what it refuses
+/// (`db::Seg::open_ord`): the facts moved no magic.
+const FACTS_AT: usize = 40;
+const FACTS_LEN_AT: usize = 48;
+/// Header word, the header's last: what the index was derived from, `SOURCE_BOUND` with the
+/// CRC-32C of its segment's key-section checksum row (`blob::ZSource`'s
+/// `row_crc`) in the low half; 0 for an index bound to nothing, which only
+/// a caller outside a store writes (`Builder::finish`). The index is a
+/// function of the keys alone, and the row is a fingerprint of every byte
+/// of the key section, so a whole index whose word matches its segment's
+/// row is that segment's. Bound to the segment's content and not to its
+/// name, since the engine hands segment ids out again after a crash: an
+/// index a swept orphan left, under the name a later segment of the same
+/// key count takes, matches the count and its own checksum and was taken
+/// as the new segment's while the key count was the only check.
+const SOURCE_AT: usize = 56;
+/// The flag a bound index's source word carries above the row's CRC.
+const SOURCE_BOUND: u64 = 1 << 32;
 
 fn bad(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("ordered index: {msg}"))
@@ -269,6 +296,9 @@ pub struct Builder {
     starts: crate::db::blocks::BigVec<u32>,
     bytes: crate::db::blocks::BigVec<u8>,
     n: usize,
+    /// Where the index is composed at the finish: as the copies are kept
+    /// (`new_in`), or where `composed_in` says.
+    composes: crate::db::blocks::PieceMaps,
 }
 
 impl Default for Builder {
@@ -290,7 +320,21 @@ impl Builder {
             starts: crate::db::blocks::BigVec::new(crate::db::blocks::Site::IndexStarts, mapped),
             bytes: crate::db::blocks::BigVec::new(crate::db::blocks::Site::IndexKeys, mapped),
             n: 0,
+            composes: mapped.into(),
         }
+    }
+
+    /// This builder with its index composed where `maps` says, whatever
+    /// its copies are kept in: a store's piece composes in a mapping of
+    /// its own only where its room is in reach.
+    pub(crate) fn composed_in(mut self, maps: crate::db::blocks::PieceMaps) -> Builder {
+        self.composes = maps;
+        self
+    }
+
+    /// Where this builder composes its index (`composed_in`).
+    pub(crate) fn composes_in(&self) -> crate::db::blocks::PieceMaps {
+        self.composes.clone()
     }
 
     /// Room for `n` keys of about `key_bytes` in all, so the buffers do
@@ -315,30 +359,90 @@ impl Builder {
         self.n == 0
     }
 
-    /// The file's bytes: a header, one head a key, a checksum.
-    pub fn finish(mut self) -> Vec<u8> {
+    /// The file's bytes: a header, one head a key, a checksum. Bound to no
+    /// segment: an index a store opens is bound (`finish_bound`).
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_source(0).to_vec()
+    }
+
+    /// `finish`, the index bound to the segment whose key-section checksum
+    /// row has the CRC-32C `row_crc` (`SOURCE_AT`).
+    pub fn finish_bound(self, row_crc: u32) -> Vec<u8> {
+        self.finish_bound_in(row_crc).to_vec()
+    }
+
+    /// `finish_bound` for the store's own jobs: the bytes in the buffer
+    /// they were composed in, a mapping where the builder's arrays are.
+    pub(crate) fn finish_bound_in(self, row_crc: u32) -> IndexBytes {
+        self.finish_source(SOURCE_BOUND | u64::from(row_crc))
+    }
+
+    fn finish_source(mut self, source: u64) -> IndexBytes {
         self.starts.push(self.bytes.len() as u32);
+        // Taken whole, so the builder is dropped as one thing: moved out
+        // of beside the borrows below, it left a flag for the drop.
+        let maps = std::mem::replace(&mut self.composes, crate::db::blocks::PieceMaps::Heap);
         let (starts, bytes) = (&self.starts, &self.bytes);
-        Builder::finish_from(self.n, &|i| {
-            &bytes[starts[i] as usize..starts[i + 1] as usize]
-        })
+        Builder::finish_from_source(
+            self.n,
+            &|i| &bytes[starts[i] as usize..starts[i + 1] as usize],
+            source,
+            maps,
+        )
     }
 
     /// `finish` for keys a caller holds elsewhere -- `n` of them, in key
     /// order, `key_at(i)` the i-th -- through the one `Composer` `finish`
     /// also runs its own copies through, so the two produce the same bytes.
     pub fn finish_from<'a>(n: usize, key_at: &dyn Fn(usize) -> &'a [u8]) -> Vec<u8> {
+        Builder::finish_from_source(n, key_at, 0, crate::db::blocks::PieceMaps::Heap).to_vec()
+    }
+
+    fn finish_from_source<'a>(
+        n: usize,
+        key_at: &dyn Fn(usize) -> &'a [u8],
+        source: u64,
+        maps: crate::db::blocks::PieceMaps,
+    ) -> IndexBytes {
         let mut c = if n == 0 {
-            Composer::new(0, &[], &[])
+            Composer::new_in(0, &[], &[], maps)
         } else {
-            Composer::new(n, key_at(0), key_at(n - 1))
+            Composer::new_in(n, key_at(0), key_at(n - 1), maps)
         };
-        for i in 0..n {
-            c.push(key_at(i));
-        }
-        c.finish()
+        c.fill(key_at);
+        c.finish_source(source)
     }
 }
+
+/// What `with_facts` asks of a finished index's bytes, so one body serves
+/// the store's buffer and a `Vec`.
+pub(crate) trait FinishedBytes: std::ops::DerefMut<Target = [u8]> {
+    fn truncate(&mut self, n: usize);
+    fn extend_from_slice(&mut self, s: &[u8]);
+}
+
+impl FinishedBytes for Vec<u8> {
+    fn truncate(&mut self, n: usize) {
+        Vec::truncate(self, n)
+    }
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        Vec::extend_from_slice(self, s)
+    }
+}
+
+impl FinishedBytes for IndexBytes {
+    fn truncate(&mut self, n: usize) {
+        crate::db::blocks::PieceBuf::truncate(self, n)
+    }
+    fn extend_from_slice(&mut self, s: &[u8]) {
+        crate::db::blocks::PieceBuf::extend_from_slice(self, s)
+    }
+}
+
+/// A composed index's bytes, in the buffer they were composed in
+/// (`blocks::PieceBuf`): the allocator's, or a mapping of its own for a
+/// store's job (`Composer::new_in`).
+pub(crate) type IndexBytes = crate::db::blocks::PieceBuf;
 
 /// The index composed a key at a time from keys someone else is walking:
 /// told the count and the first and last key up front -- the common
@@ -348,7 +452,7 @@ impl Builder {
 /// each, so the builder's copy of the keys
 /// is never made.
 pub struct Composer {
-    out: Vec<u8>,
+    out: IndexBytes,
     pfx: usize,
     len0: usize,
     uniform: bool,
@@ -359,6 +463,21 @@ pub struct Composer {
 impl Composer {
     /// For `n` keys, the first and the last of them.
     pub fn new(n: usize, first: &[u8], last: &[u8]) -> Composer {
+        Composer::new_in(n, first, last, crate::db::blocks::Maps::Heap)
+    }
+
+    /// `new` for the store's own jobs: the index composed in a mapping of
+    /// its own where `maps` says the job's arrays are and the index is
+    /// large, eight bytes a key, which a seal's or a merge's thread
+    /// otherwise takes from its arena and leaves there free and resident
+    /// when the index is written -- sixteen megabytes of an arena's top at
+    /// thirty million keys, which no trim returns.
+    pub(crate) fn new_in(
+        n: usize,
+        first: &[u8],
+        last: &[u8],
+        maps: impl Into<crate::db::blocks::PieceMaps>,
+    ) -> Composer {
         let pfx = if n == 0 {
             0
         } else {
@@ -368,8 +487,12 @@ impl Composer {
         // Laid out whole: every head has its place from here, so a push
         // is one store of eight bytes where the extend it was, of a
         // length the compiler did not see, called `memcpy` for each key.
-        let mut out = Vec::with_capacity(HEADER + n * HEAD + 4);
-        out.resize(HEADER + n * HEAD, 0);
+        let mut out = IndexBytes::with_capacity(
+            HEADER + n * HEAD + 4,
+            crate::db::blocks::Site::IndexHeads,
+            maps,
+        );
+        out.resize_zeroed(HEADER + n * HEAD);
         Composer {
             out,
             pfx,
@@ -393,13 +516,50 @@ impl Composer {
         self.pushed += 1;
     }
 
-    /// The file's bytes: a header, one head a key, a checksum.
-    pub fn finish(mut self) -> Vec<u8> {
+    /// Every key pushed, `key_at(i)` the i-th in key order, into a
+    /// composer nothing has been pushed to: `push` for each, with what the
+    /// loop reads held outside the composer -- the heads' bytes borrowed
+    /// once, the prefix, the first key's length and `uniform` in scalars
+    /// -- so the loop carries none of the buffer but where its heads are.
+    #[inline]
+    fn fill<'a>(&mut self, key_at: impl Fn(usize) -> &'a [u8]) {
+        assert_eq!(self.pushed, 0, "a fill of a composer nothing was pushed to");
+        let (n, pfx, len0) = (self.n, self.pfx, self.len0);
+        let mut uniform = self.uniform;
+        let heads = &mut self.out[HEADER..HEADER + n * HEAD];
+        for (i, head) in heads.as_chunks_mut::<HEAD>().0.iter_mut().enumerate() {
+            let key = key_at(i);
+            uniform &= key.len() == len0;
+            *head = head_of(key, pfx).to_be_bytes();
+        }
+        self.uniform = uniform;
+        self.pushed = n;
+    }
+
+    /// The file's bytes: a header, one head a key, a checksum. Bound to no
+    /// segment: an index a store opens is bound (`finish_bound`).
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_source(0).to_vec()
+    }
+
+    /// `finish`, the index bound to the segment whose key-section checksum
+    /// row has the CRC-32C `row_crc` (`SOURCE_AT`).
+    pub fn finish_bound(self, row_crc: u32) -> Vec<u8> {
+        self.finish_bound_in(row_crc).to_vec()
+    }
+
+    /// `finish_bound` for the store's own jobs: the bytes in the buffer
+    /// they were composed in.
+    pub(crate) fn finish_bound_in(self, row_crc: u32) -> IndexBytes {
+        self.finish_source(SOURCE_BOUND | u64::from(row_crc))
+    }
+
+    fn finish_source(mut self, source: u64) -> IndexBytes {
         assert_eq!(
             self.pushed, self.n,
             "an ordered index of every key it was told of"
         );
-        let w = |out: &mut Vec<u8>, at: usize, v: u64| {
+        let w = |out: &mut IndexBytes, at: usize, v: u64| {
             out[at..at + 8].copy_from_slice(&v.to_le_bytes());
         };
         w(&mut self.out, 0, MAGIC);
@@ -415,6 +575,7 @@ impl Composer {
                 0
             },
         );
+        w(&mut self.out, SOURCE_AT, source);
         // The checksum goes last and covers everything before it, the spare
         // header words included. Covering only the body left those
         // unchecked and the damage test found it: a flip there opened clean,
@@ -424,6 +585,81 @@ impl Composer {
         self.out.extend_from_slice(&crc.to_le_bytes());
         self.out
     }
+}
+
+/// An index's bytes as a `Builder` or a `Composer` finished them, with
+/// `facts` laid between the heads and the checksum and named in the header
+/// (`FACTS_AT`): what a segment's open takes from its index rather than
+/// walking the segment for it (`db::Seg::open_full`, a level-0 piece's
+/// Bloom and tombstone flags). The checksum is taken again over the whole,
+/// the facts covered by it and by a checksum of their own. A step after the
+/// finish and not in it, so that an index written without facts is
+/// composed as it always was.
+pub(crate) fn with_facts<B: FinishedBytes>(mut bytes: B, facts: &[u8]) -> B {
+    debug_assert!(bytes.len() >= HEADER + 4, "a finished index");
+    let body = bytes.len() - 4;
+    bytes.truncate(body);
+    let at = bytes.len() as u64;
+    bytes.extend_from_slice(facts);
+    bytes[FACTS_AT..FACTS_AT + 8].copy_from_slice(&at.to_le_bytes());
+    bytes[FACTS_LEN_AT..FACTS_LEN_AT + 8].copy_from_slice(&(facts.len() as u64).to_le_bytes());
+    let crc = crc32(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+/// Where a file's facts lie (`FACTS_AT`): none where both words are zero;
+/// otherwise from the heads' end, `heads_at + want`, to the checksum at
+/// `body`, or the file is refused as damaged.
+fn facts_span(
+    at: u64,
+    len: u64,
+    heads_at: u64,
+    want: usize,
+    body: usize,
+) -> Result<Option<(usize, usize)>> {
+    if at == 0 && len == 0 {
+        return Ok(None);
+    }
+    let end = (heads_at as usize).checked_add(want);
+    match (usize::try_from(at), usize::try_from(len)) {
+        (Ok(a), Ok(l)) if Some(a) == end && a.checked_add(l) == Some(body) && l > 0 => {
+            Ok(Some((a, l)))
+        }
+        _ => Err(bad("facts do not lie between the heads and the checksum")),
+    }
+}
+
+/// That a file whose heads do not reach its checksum has facts filling
+/// the rest (`facts_span`), and the heads at their place: an error where
+/// it has not. Out of line of the open of a file that carries none.
+#[cold]
+#[inline(never)]
+fn facts_fill(heads_at: usize, want: usize, body: usize, at: u64, len: u64) -> Result<()> {
+    match facts_span(at, len, heads_at as u64, want, body)? {
+        Some(_) if heads_at == HEADER => Ok(()),
+        _ => Err(bad("heads do not fill the file")),
+    }
+}
+
+/// The facts a level-0 piece's ordered index carries for its open
+/// (`with_facts`), as they lie, and the key count its header names; none
+/// for a file that carries none, or whose header does not read. Read
+/// without the file's checksum: they hold to a checksum of their own,
+/// which the caller takes (`db::Seg::open_first_read`).
+pub(crate) fn read_facts(path: &Path) -> Option<(Vec<u8>, usize)> {
+    let map = crate::db::vault::map(path).ok()?;
+    let head = map.slice_at(0, HEADER)?;
+    let rd = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("eight bytes"));
+    if rd(0) != MAGIC {
+        return None;
+    }
+    let n = usize::try_from(rd(8)).ok()?;
+    let body = (map.len() as usize).checked_sub(4)?;
+    let want = n.checked_mul(HEAD)?;
+    let (at, len) =
+        facts_span(rd(FACTS_AT), rd(FACTS_LEN_AT), HEADER as u64, want, body).ok()??;
+    Some((map.slice_at(at as u64, len)?.to_vec(), n))
 }
 
 /// The bytes every key shares, from the first and the last: the keys are
@@ -499,12 +735,19 @@ impl OrdIndex {
     /// describing a different segment -- an orphan a crashed merge left
     /// under an id handed out again later -- is refused here rather than
     /// believed.
-    pub fn open(path: &Path, keys: usize) -> Result<OrdIndex> {
-        Self::over(crate::db::vault::map(path)?, keys)
+    pub fn open(path: &Path, keys: usize) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::vault::map(path)?, keys, None).map_err(crate::Error::from)
+    }
+
+    /// `open` for the index of the segment whose key-section checksum row
+    /// has the CRC-32C `row_crc`: one bound to another segment, or to none,
+    /// is refused (`SOURCE_AT`). What a store opens its indexes by.
+    pub fn open_bound(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
     }
 
     /// `open` over a mapping already made.
-    fn over(map: MmapBytes, keys: usize) -> Result<OrdIndex> {
+    fn over(map: MmapBytes, keys: usize, row_crc: Option<u32>) -> Result<OrdIndex> {
         // A mapping that lends by the piece (`Bytes::piecewise`: a store
         // under a cipher's, whose bytes are decrypted as they are asked
         // for) is read by the piece: its header here, and its heads as a
@@ -540,6 +783,11 @@ impl OrdIndex {
         if n != keys {
             return Err(bad("describes a different segment"));
         }
+        if let Some(crc) = row_crc {
+            if rd(SOURCE_AT) != SOURCE_BOUND | u64::from(crc) {
+                return Err(bad("is bound to another segment's key section, or to none"));
+            }
+        }
         // The word is absent, or a length the prefix and the head bound.
         // Anything else is damage the checksum missed, not a length with
         // extra meaning.
@@ -559,8 +807,11 @@ impl OrdIndex {
         let want = n
             .checked_mul(HEAD)
             .ok_or_else(|| bad("key count overflows"))?;
+        // A file that carries facts has them between its heads and its
+        // checksum, the heads filling what is before them (`facts_span`),
+        // asked only of a file whose heads do not reach its checksum.
         if heads_at != HEADER || heads_at.checked_add(want) != Some(body) {
-            return Err(bad("heads do not fill the file"));
+            facts_fill(heads_at, want, body, rd(FACTS_AT), rd(FACTS_LEN_AT))?;
         }
         let top = if paged {
             Vec::new()
@@ -627,6 +878,7 @@ impl OrdIndex {
     }
 
     /// Whether the top level is in memory: read at the open, or since.
+    #[cfg(feature = "cipher")]
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn top_is_read(&self) -> bool {
         self.n == 0 || !self.top_eager.is_empty() || self.top_late.get().is_some()
@@ -1800,6 +2052,81 @@ mod tests {
         p
     }
 
+    /// An index whose checksum holds over facts that do not lie where the
+    /// header says they must -- straight after heads that start straight
+    /// after the header, and up to the checksum -- is refused: a check
+    /// behind the checksum, held to firing by forging the checksum over
+    /// each misplacement (`facts_fill`, `facts_span`). The index as written
+    /// opens, and its facts read back (`read_facts`).
+    #[test]
+    fn a_forged_index_whose_facts_do_not_lie_after_its_heads_is_refused() {
+        let owned: Vec<Vec<u8>> = (0u32..100)
+            .map(|i| format!("{i:016}").into_bytes())
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
+        let whole = with_facts(build(&keys), b"the facts of a piece");
+        let p = write(&whole, "facts-whole");
+        assert!(
+            OrdIndex::open(&p, keys.len()).is_ok(),
+            "as written it opens"
+        );
+        assert_eq!(
+            read_facts(&p),
+            Some((b"the facts of a piece".to_vec(), keys.len())),
+            "its facts read back"
+        );
+        let _ = std::fs::remove_file(&p);
+        let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let forge = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = whole.clone();
+            f(&mut b);
+            let body = b.len() - 4;
+            let c = crc32(&b[..body]);
+            b[body..].copy_from_slice(&c.to_le_bytes());
+            b
+        };
+        let set =
+            |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        let forged: [(&str, Vec<u8>); 5] = [
+            (
+                "heads past the header",
+                forge(&|b| set(b, 24, HEADER as u64 + 8)),
+            ),
+            (
+                "heads and facts past the header",
+                forge(&|b| {
+                    set(b, 24, HEADER as u64 + 8);
+                    let at = word(b, FACTS_AT);
+                    set(b, FACTS_AT, at + 8);
+                    let len = word(b, FACTS_LEN_AT);
+                    set(b, FACTS_LEN_AT, len - 8);
+                }),
+            ),
+            (
+                "facts past the heads",
+                forge(&|b| {
+                    let at = word(b, FACTS_AT);
+                    set(b, FACTS_AT, at + 8);
+                    let len = word(b, FACTS_LEN_AT);
+                    set(b, FACTS_LEN_AT, len - 8);
+                }),
+            ),
+            (
+                "facts short of the checksum",
+                forge(&|b| {
+                    let len = word(b, FACTS_LEN_AT);
+                    set(b, FACTS_LEN_AT, len - 1);
+                }),
+            ),
+            ("facts of no length", forge(&|b| set(b, FACTS_LEN_AT, 0))),
+        ];
+        for (what, bytes) in forged {
+            let p = write(&bytes, "facts-forged");
+            assert!(OrdIndex::open(&p, keys.len()).is_err(), "{what} opened");
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
     fn check_all(keys: &[&[u8]], name: &str) {
         let p = write(&build(keys), name);
         let idx = OrdIndex::open(&p, keys.len()).expect("opens");
@@ -2355,6 +2682,7 @@ mod tests {
             OrdIndex::over(
                 in_memory(std::fs::read(&p).unwrap(), share, 0..u64::MAX),
                 keys.len(),
+                None,
             )
             .expect("opens by the piece")
         };
@@ -2375,6 +2703,7 @@ mod tests {
             OrdIndex::over(
                 in_memory(std::fs::read(&p).unwrap(), 0.0, range),
                 keys.len(),
+                None,
             )
             .expect("opens by the piece")
         };
@@ -2409,7 +2738,7 @@ mod tests {
         let bytes = std::fs::read(&p).expect("reads");
         let paged = in_memory(bytes, 1.0, 0..u64::MAX);
         assert!(paged.piecewise());
-        let mut by_piece = OrdIndex::over(paged, keys.len()).expect("opens by the piece");
+        let mut by_piece = OrdIndex::over(paged, keys.len(), None).expect("opens by the piece");
         let mut mapped = mapped;
         mapped.learn_prefix(keys[0]);
         by_piece.learn_prefix(keys[0]);
@@ -2457,7 +2786,7 @@ mod tests {
                 no,
             ));
             let mut idx =
-                OrdIndex::over(MmapBytes::paged(src.clone()), n).expect("opens by the piece");
+                OrdIndex::over(MmapBytes::paged(src.clone()), n, None).expect("opens by the piece");
             idx.learn_prefix(keys[0]);
             (idx, src)
         };
@@ -2522,7 +2851,7 @@ mod tests {
         let p = write(&build(&keys), "bracket-by-the-piece");
         let mut mapped = OrdIndex::open(&p, keys.len()).expect("opens");
         let paged = in_memory(std::fs::read(&p).expect("reads"), 1.0, 0..u64::MAX);
-        let mut by_piece = OrdIndex::over(paged, keys.len()).expect("opens by the piece");
+        let mut by_piece = OrdIndex::over(paged, keys.len(), None).expect("opens by the piece");
         mapped.learn_prefix(keys[0]);
         by_piece.learn_prefix(keys[0]);
         assert!(!mapped.uniform(), "the heads are not whole keys");
@@ -2558,7 +2887,7 @@ mod tests {
         let p = write(&build(&keys), "whole-by-the-piece");
         let mut mapped = OrdIndex::open(&p, keys.len()).expect("opens");
         let paged = in_memory(std::fs::read(&p).expect("reads"), 1.0, 0..u64::MAX);
-        let mut by_piece = OrdIndex::over(paged, keys.len()).expect("opens by the piece");
+        let mut by_piece = OrdIndex::over(paged, keys.len(), None).expect("opens by the piece");
         mapped.learn_prefix(keys[0]);
         by_piece.learn_prefix(keys[0]);
         assert!(

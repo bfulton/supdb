@@ -11,13 +11,21 @@
 # lint   clippy -D warnings, rustfmt --check, the shell inside the workflows
 # figures the committed figures under docs/figures/ are what `bench figures`
 #        draws from runs/ (scripts/figures.sh --check)
-# quick  a quick-scale run of every arm, written under runs-ci/ (ignored),
-#        then the gate against runs/ and the figures; proves the runner,
-#        the gate and the renderer work end to end on this host. A timing
-#        run: nothing else may be running on the machine. ARMS=a,b runs
-#        those arms alone, and says so in runs-ci/partial, since a row of
-#        some arms is a look and never the series'; KEYS=ids runs the row
-#        over random ids
+# quick  the suite at the head against the suite at its base (QUICK_BASE),
+#        a quick row of one rep from each build a round, alternated a
+#        process at a time in two sittings with the order flipped, the row
+#        split into slices read as one family (scripts/quick-gate.sh, which
+#        says what it fails); then the head's rounds as one row against
+#        runs/, a report of drift, and the figures from it. A timing run:
+#        nothing else may be running on the machine. QUICK_PHASE,
+#        QUICK_SLICE and QUICK_SITTING run one phase, as CI's jobs do; ARMS=a,b runs those
+#        arms alone, and KEYS=ids the row over random ids
+#        QUICK_PHASE=row is the other measurement, apart from the gate:
+#        one quick-scale run of every arm on this host, written under
+#        runs-ci/ (ignored) as the row the series takes from a hosted run
+#        (scripts/hosted_rows.py), then the gate against runs/ as a report
+#        and the figures; ARMS=a,b says so in runs-ci/partial, since a row
+#        of some arms is a look and never the series'
 # enc    the encrypted comparators (Cargo.toml, feature `enc`): the binary
 #        built with LMDB's 1.0 line and RocksDB's encrypted Env in the
 #        released LMDB's place, linted, the arms' own tests run and each
@@ -49,17 +57,52 @@ for g in $groups; do
       # tests, and each links RocksDB into a binary of a third of a
       # gigabyte, twenty of them, which filled this host's disk allowance;
       # `lint` compiles every one of them under clippy (`--all-targets`).
-      cargo test --profile checked --lib --bins --tests
+      # Under `testing`, the engine's seams: a test here holds a merge
+      # (`Db::hold_merge_start`), and the library refuses its tests without
+      # the feature.
+      cargo test --profile checked --features testing --lib --bins --tests
+      # And on the engine built with its cipher (`cipher`), the tests that
+      # open the suite's cipher arms, which the default build refuses by
+      # name: each asked for by name, since a test renamed is a test this
+      # group stopped running and a run of none is green. Linux alone makes
+      # a store under a cipher; elsewhere the build is compiled and none run.
+      out=$(cargo test --profile checked --features testing,cipher --lib -- --exact \
+        engines::tests::the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher \
+        engines::tests::the_cipher_arms_differ_from_supdb_cipher_in_their_one_option \
+        engines::tests::the_memory_arms_differ_from_supdb_in_their_option_alone 2>&1) || {
+        printf '%s\n' "$out"
+        exit 1
+      }
+      printf '%s\n' "$out"
+      if [ "$(uname -s)" = Linux ]; then
+        for t in \
+          the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher \
+          the_cipher_arms_differ_from_supdb_cipher_in_their_one_option \
+          the_memory_arms_differ_from_supdb_in_their_option_alone; do
+          printf '%s\n' "$out" | grep -q "^test engines::tests::$t \.\.\. ok" || {
+            echo "test: the cipher build's $t did not run" >&2
+            exit 1
+          }
+        done
+      fi
       ;;
     lint)
       say lint
-      cargo clippy --release --all-targets -- -D warnings
+      cargo clippy --release --features testing --all-targets -- -D warnings
+      cargo clippy --release --features testing,cipher --all-targets -- -D warnings
+      # And the suite as it is timed: the library and the binary on the
+      # engine as it ships, without its seams.
+      cargo clippy --release --lib --bins -- -D warnings
       sh scripts/fmt.sh --check
       sh scripts/workflows.sh
       python3 scripts/policy_defaults.py
       python3 scripts/hosted_rows.py --self-test
       python3 scripts/embeds.py --self-test
       python3 scripts/band_depth.py --self-test
+      python3 scripts/alternate.py --self-test
+      sh scripts/quick-gate.sh --self-test
+      sh scripts/pair-gate.sh --self-test
+      sh scripts/target.sh --self-test
       python3 scripts/rocksdb_platform.py
       ;;
     figures)
@@ -71,10 +114,12 @@ for g in $groups; do
       say enc
       # A target directory of its own: the two builds differ in their
       # features, and one written over the other is `lmdb` refused, or the
-      # encrypted arms refused, in the middle of somebody's pairing.
-      cargo build --release --no-default-features --features enc --target-dir target-enc --bin bench
-      cargo clippy --release --no-default-features --features enc --target-dir target-enc --lib --bins -- -D warnings
-      out=$(cargo test --profile checked --no-default-features --features enc --target-dir target-enc --lib enc:: 2>&1) || {
+      # encrypted arms refused, in the middle of somebody's pairing. With
+      # the engine's cipher (`cipher`): the roster's `supdb-cipher` is the
+      # engine under one, which a build without it refuses.
+      cargo build --release --no-default-features --features enc,cipher --target-dir target-enc --bin bench
+      cargo clippy --release --no-default-features --features enc,cipher --target-dir target-enc --lib --bins -- -D warnings
+      out=$(cargo test --profile checked --no-default-features --features enc,cipher,testing --target-dir target-enc --lib enc:: 2>&1) || {
         printf '%s\n' "$out"
         exit 1
       }
@@ -104,39 +149,60 @@ for g in $groups; do
       ;;
     quick)
       say quick
-      cargo build --release --bin bench
-      rm -rf runs-ci
-      # `ARMS`, where set, names the arms to run (`ci`'s `arms` input): a
-      # reader reproducing a row runs two arms in a fraction of the time.
-      # `KEYS`, where set, names the keys' shape (`ci`'s `keys` input,
-      # `bench run --keys`): `ids` takes the row of random ids, a series
-      # of its own beside the numbered keys'. The loop above runs over
-      # `$groups`, so the positional parameters are free to hold the
-      # run's options.
-      arms="${ARMS:-}"
-      keys="${KEYS:-}"
-      set -- --scale quick --out runs-ci
-      if [ -n "$arms" ]; then
-        set -- "$@" --arms "$arms"
+      if [ "${QUICK_PHASE:-}" = row ]; then
+        # One row of every arm on this host, the series' measurement
+        # (`ci`'s `quick-row` legs), apart from the pairing's verdict.
+        cargo build --release --bin bench
+        bin="$(sh scripts/target.sh)/release/bench"
+        rm -rf runs-ci
+        # `ARMS`, where set, names the arms to run (`ci`'s `arms` input): a
+        # reader reproducing a row runs two arms in a fraction of the time.
+        # `KEYS`, where set, names the keys' shape (`ci`'s `keys` input,
+        # `bench run --keys`): `ids` takes the row of random ids, a series
+        # of its own beside the numbered keys'. The loop above runs over
+        # `$groups`, so the positional parameters are free to hold the
+        # run's options.
+        arms="${ARMS:-}"
+        keys="${KEYS:-}"
+        set -- --scale quick --out runs-ci
+        if [ -n "$arms" ]; then
+          set -- "$@" --arms "$arms"
+        fi
+        if [ -n "$keys" ]; then
+          set -- "$@" --keys "$keys"
+        fi
+        # A row of some arms is a look: the run says so beside it, before
+        # its first pass, where whoever takes a run's rows for the series
+        # reads it (scripts/hosted_rows.py).
+        if [ -n "$arms" ]; then
+          mkdir -p runs-ci
+          printf '%s\n' "$arms" > runs-ci/partial
+        fi
+        "$bin" run "$@"
+        # Then the gate against the committed series, a report of drift as
+        # the pairing's is (scripts/quick-gate.sh): its 1, a regression, and
+        # its 3, a class short of its window, are read and fail nothing;
+        # its 2, or any other exit, is a gate that did not run. A row a kill
+        # cut is not under runs-ci/quick/, and the gate reads none.
+        st=0
+        "$bin" gate runs-ci/quick/*.json --runs runs || st=$?
+        case $st in
+          0 | 1 | 3) ;;
+          *)
+            echo "quick: the series' gate exited $st" >&2
+            exit 2
+            ;;
+        esac
+        # And the figures, from the row just written, so the renderer is
+        # exercised on every host the checks run on.
+        "$bin" figures --runs runs-ci --out runs-ci/figures --scale quick
+      else
+        # The head against its base, every arm of the quick row, its
+        # slices read as one family (scripts/quick-gate.sh); the phase and
+        # the slice from CI's jobs, every phase where none is named. The
+        # base is the engine's scripts/check.sh's to decide (QUICK_BASE).
+        sh scripts/quick-gate.sh "${QUICK_PHASE:-all}"
       fi
-      if [ -n "$keys" ]; then
-        set -- "$@" --keys "$keys"
-      fi
-      # A row of some arms is a look: the run says so beside it, before
-      # its first pass, where whoever takes a run's rows for the series
-      # reads it (scripts/hosted_rows.py).
-      if [ -n "$arms" ]; then
-        mkdir -p runs-ci
-        printf '%s\n' "$arms" > runs-ci/partial
-      fi
-      ./target/release/bench run "$@"
-      # Then the gate against the committed series. With no rows yet for
-      # this class it says so and passes; the first regression it catches
-      # is the day the series earns its keep.
-      ./target/release/bench gate runs-ci/quick/*.json --runs runs
-      # And the figures, from the row just written, so the renderer is
-      # exercised on every host the checks run on.
-      ./target/release/bench figures --runs runs-ci --out runs-ci/figures --scale quick
       ;;
     *)
       echo "unknown group: $g (build test lint figures quick)" >&2

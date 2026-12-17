@@ -151,7 +151,15 @@ L=$R/l
 mkdir -p "$L/tests/data" "$L/scripts"
 git init -q "$L"
 cp "$ROOT"/tests/data/couplings.txt "$ROOT"/tests/data/door.txt "$ROOT"/tests/data/cost-entries.txt \
-  "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
+  "$ROOT"/tests/data/unreached.txt "$ROOT"/tests/data/hidden.txt "$ROOT"/tests/data/sleeps.txt "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
+# A file of each path the tree's NOT_HELD names, since the fixture runs the
+# tree's registry and a path it names that is not there is red.
+python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import ratchet; print("\n".join(ratchet.NOT_HELD))' \
+  "$ROOT/scripts" | while read -r f; do
+  [ -n "$f" ] || continue
+  mkdir -p "$L/$(dirname "$f")"
+  printf 'not held\n' >"$L/$f"
+done
 # The file's header and none of the tree's own raises: the fixture's lists
 # are the tree's, each case declares the raises it needs (decl), and a raise
 # the tree declares for a list a case takes out of the registry would make
@@ -267,6 +275,26 @@ held_every l_door_every_file tests/data/door.txt
 at "$c1"; printf 'fopen\tsays it touches no file\n' >>"$L/tests/data/door-libc.txt"
 expect l_libc_new 1 check "$c1"
 has l_libc_new "tests/data/door-libc.txt: fopen: 0 -> 1"
+# unreached: a function with lines no test reaches and no row before is
+# red, a row raised is red, a kind the list does not have and a kind with
+# no reason do not parse.
+at "$c1"; printf 'src/x.rs\tfn new_here\t3\tuntested\n' >>"$L/tests/data/unreached.txt"
+expect l_unreached_new 1 check "$c1"
+has l_unreached_new "tests/data/unreached.txt: src/x.rs fn new_here: 0 -> 3"
+at "$c1"; printf 'src/x.rs\tfn new_here\t3\tunlucky\n' >>"$L/tests/data/unreached.txt"
+expect l_unreached_kind 2 check "$c1"
+has l_unreached_kind "a kind the list does not have: unlucky"
+at "$c1"; printf 'src/x.rs\tfn new_here\t3\trace\n' >>"$L/tests/data/unreached.txt"
+expect l_unreached_reason 2 check "$c1"
+has l_unreached_reason "src/x.rs fn new_here is race and gives no reason"
+# sleeps: a sleep kept in a new scope is growth; one with no reason is
+# no list.
+at "$c1"; printf 'tests/x.rs\tnew_here\t1\ta clock the test cannot move\n' >>"$L/tests/data/sleeps.txt"
+expect l_sleep_new 1 check "$c1"
+has l_sleep_new "tests/data/sleeps.txt: tests/x.rs new_here: 0 -> 1"
+at "$c1"; printf 'tests/x.rs\tnew_here\t1\t \n' >>"$L/tests/data/sleeps.txt"
+expect l_sleep_reason 2 check "$c1"
+has l_sleep_reason "tests/x.rs new_here gives no reason"
 # cost-entries: a probe given up for a reason is red; a new entry with a probe is not.
 at "$c1"; awk -F'\t' -v OFS='\t' '!/^#/ && NF==2 && !done {$2="-"; $3="a reason now"; done=1} {print}' "$L/tests/data/cost-entries.txt" >"$L/t" && mv "$L/t" "$L/tests/data/cost-entries.txt"
 expect l_entry_reason 1 check "$c1"
@@ -274,6 +302,10 @@ at "$c1"; printf 'Reader::red_new\tread\n' >>"$L/tests/data/cost-entries.txt"
 expect l_entry_probe 0 check "$c1"
 at "$c1"; printf 'Reader::red_new2\t-\tno probe\n' >>"$L/tests/data/cost-entries.txt"
 expect l_entry_new_reason 1 check "$c1"
+# hidden: an item the library as it ships carries hidden, new since the base, is red.
+at "$c1"; printf 'Db::red_new\tinternal\ta fixture item\n' >>"$L/tests/data/hidden.txt"
+expect l_hidden_new 1 check "$c1"
+has l_hidden_new "tests/data/hidden.txt: Db::red_new: 0 -> 1"
 # A list new since the base, and one neither side has.
 at "$c1"
 expect l_new_list 0 check "$c0"
@@ -310,8 +342,8 @@ m = re.search(r'\n    "' + re.escape(path) + r'": \(\n.*?\n    \),', s, re.S)
 assert m, "the entry is in the registry"
 s = s.replace(m.group(0), "", 1)
 if why:
-    assert "NOT_HELD = {}" in s
-    s = s.replace("NOT_HELD = {}", "NOT_HELD = {" + repr(path) + ": " + repr(why) + "}", 1)
+    assert "NOT_HELD = {" in s
+    s = s.replace("NOT_HELD = {", "NOT_HELD = {" + repr(path) + ": " + repr(why) + ", ", 1)
 open(p, "w").write(s)
 PY
 }
@@ -348,8 +380,8 @@ not_held() { # PATH REASON
 import sys
 p, path, why = sys.argv[1:]
 s = open(p).read()
-assert "NOT_HELD = {}" in s
-open(p, "w").write(s.replace("NOT_HELD = {}", "NOT_HELD = {" + repr(path) + ": " + repr(why) + "}", 1))
+assert "NOT_HELD = {" in s
+open(p, "w").write(s.replace("NOT_HELD = {", "NOT_HELD = {" + repr(path) + ": " + repr(why) + ", ", 1))
 PY
 }
 at "$c1"; printf 'a\tb\n' >"$L/tests/data/notes.txt"; not_held tests/data/notes.txt "a fixture's notes, no list"

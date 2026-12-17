@@ -142,9 +142,21 @@ pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     if len2 == 0 {
         return crc1;
     }
+    // Zero shifted past anything is zero: the first input's CRC is the
+    // empty input's at the start of every batch, piece and row a writer
+    // chains, where the walk over the length's bits bought nothing.
+    if crc1 == 0 {
+        return crc2;
+    }
+    crc32_shift(crc1, len2) ^ crc2
+}
+
+/// `crc` shifted past `len` zero bytes: the product of the operators for
+/// the powers of two in `len`.
+fn crc32_shift(crc: u32, len: u64) -> u32 {
     let shifts = CRC_SHIFTS.get_or_init(crc32c_shift_matrices);
-    let mut c = crc1;
-    let mut n = len2;
+    let mut c = crc;
+    let mut n = len;
     let mut k = 0usize;
     while n != 0 {
         if n & 1 != 0 {
@@ -153,7 +165,7 @@ pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
         n >>= 1;
         k += 1;
     }
-    c ^ crc2
+    c
 }
 
 /// The operator for shifting a CRC-32C past `2^k` zero bytes, for every
@@ -405,13 +417,14 @@ pub fn compress(src: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Decompress into a caller-owned buffer, allocating nothing.
-pub fn decompress_into(src: &[u8], dst: &mut Vec<u8>, uncompressed: usize) -> std::io::Result<()> {
+pub fn decompress_into(src: &[u8], dst: &mut Vec<u8>, uncompressed: usize) -> crate::Result<()> {
     if dst.len() < uncompressed {
         dst.resize(uncompressed, 0);
     }
-    lz4_flex::block::decompress_into(src, &mut dst[..uncompressed])
+    (lz4_flex::block::decompress_into(src, &mut dst[..uncompressed])
         .map(|_| ())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+    .map_err(crate::Error::from)
 }
 
 /// A block compressed in independently-decodable chunks.
@@ -526,7 +539,7 @@ pub fn read_chunked_range(
     b: usize,
     dst: &mut [u8],
     verify: bool,
-) -> std::io::Result<()> {
+) -> crate::Result<()> {
     // These bytes may not be a chunk directory at all -- under Retain::Reclaim
     // the space a superseded value occupied can have been written over. Decode
     // defensively and report it, rather than trusting a length read out of
@@ -538,16 +551,16 @@ pub fn read_chunked_range(
         )
     };
     if blk.len() < 8 {
-        return Err(bad("truncated header"));
+        return Err(crate::Error::from(bad("truncated header")));
     }
     let cs = u32::from_le_bytes(blk[0..4].try_into().unwrap()) as usize;
     let n = u32::from_le_bytes(blk[4..8].try_into().unwrap()) as usize;
     if cs == 0 || n == 0 || n > (1 << 20) {
-        return Err(bad("implausible chunk directory"));
+        return Err(crate::Error::from(bad("implausible chunk directory")));
     }
     let header = chunk_header_len(n);
     if blk.len() < header {
-        return Err(bad("directory extends past the block"));
+        return Err(crate::Error::from(bad("directory extends past the block")));
     }
     let start = |i: usize| -> usize {
         u32::from_le_bytes(blk[8 + 4 * i..12 + 4 * i].try_into().unwrap()) as usize
@@ -565,14 +578,14 @@ pub fn read_chunked_range(
     for i in first..=last.min(n - 1) {
         let (s0, s1) = (start(i), start(i + 1));
         if s1 < s0 || header + s1 > blk.len() {
-            return Err(bad("chunk offsets out of range"));
+            return Err(crate::Error::from(bad("chunk offsets out of range")));
         }
         let raw = &blk[header + s0..header + s1];
         // Verify before decoding. LZ4 decodes many corrupted inputs into
         // plausible bytes, so a successful decompression is not evidence that
         // the bytes are the ones that were written.
         if verify && crc32(raw) != stored_crc(i) {
-            return Err(bad("chunk checksum mismatch"));
+            return Err(crate::Error::from(bad("chunk checksum mismatch")));
         }
         let lo = i * cs;
         let hi = ((i + 1) * cs).min(uncompressed);
@@ -643,6 +656,65 @@ mod checksum_tests {
             z.len() as u64,
         );
         assert_eq!(c, crc32(&data));
+    }
+
+    /// A first input whose CRC is zero is combined without the shift:
+    /// zero shifted past any length is zero, so the answer is the second
+    /// CRC. Held to the shift itself over lengths of many set bits, and
+    /// to a first input that is not empty and hashes to zero, where the
+    /// answer is still the concatenation's CRC.
+    #[test]
+    fn a_zero_first_crc_combines_to_the_second() {
+        use super::{crc32, crc32_combine, crc32_resume, crc32_shift};
+        for &n in &[
+            1u64,
+            3,
+            0xff,
+            0x5555,
+            0xffff,
+            0x00ff_ffff,
+            0xdead_beef,
+            u64::MAX,
+        ] {
+            assert_eq!(crc32_shift(0, n), 0, "zero shifted past {n:#x}");
+            for &c in &[1u32, 0x8000_0000, 0xdead_beef, u32::MAX] {
+                assert_eq!(crc32_combine(0, c, n), crc32_shift(0, n) ^ c);
+                assert_ne!(crc32_shift(c, n), 0, "the shift is invertible");
+                assert_eq!(crc32_combine(c, 0, n), crc32_shift(c, n));
+            }
+        }
+        // Four bytes whose CRC is zero. Over four bytes the CRC is linear
+        // in them but for two constants: `!l(x ^ !0)`, with `l` the map
+        // read off below a column a bit. Solved for `l(y) == !0` by
+        // elimination, the bytes are `y ^ !0`.
+        let l = |x: u32| crc32_resume(u32::MAX, &x.to_le_bytes()) ^ u32::MAX;
+        assert_eq!(l(0), 0);
+        let mut rows: Vec<(u32, u32)> = (0..32).map(|i| (l(1 << i), 1u32 << i)).collect();
+        let (mut want, mut y) = (u32::MAX, 0u32);
+        for bit in (0..32).rev() {
+            let at = (0..rows.len())
+                .find(|&i| rows[i].0 >> bit & 1 == 1)
+                .expect("the map is invertible");
+            let (v, from) = rows.swap_remove(at);
+            for r in rows.iter_mut().filter(|r| r.0 >> bit & 1 == 1) {
+                *r = (r.0 ^ v, r.1 ^ from);
+            }
+            if want >> bit & 1 == 1 {
+                want ^= v;
+                y ^= from;
+            }
+        }
+        assert_eq!(want, 0);
+        let a = (y ^ u32::MAX).to_le_bytes();
+        assert_eq!(crc32(&a), 0, "four bytes that hash to zero");
+        let b: Vec<u8> = (0..5_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        let whole = [&a[..], &b[..]].concat();
+        assert_ne!(crc32(&whole), 0);
+        assert_eq!(
+            crc32_combine(crc32(&a), crc32(&b), b.len() as u64),
+            crc32(&whole)
+        );
+        assert_eq!(crc32_resume(crc32(&a), &b), crc32(&whole));
     }
 
     #[test]

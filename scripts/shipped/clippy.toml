@@ -1,0 +1,13 @@
+# Clippy's configuration for the library as it ships (scripts/check.sh,
+# `lint`, `CLIPPY_CONF_DIR=scripts/shipped cargo clippy --lib`): a build
+# without the `testing` feature reads nothing of its environment. The tests'
+# switches (`switch!` in src/lib.rs, `flatindex::fence_target`) are compiled
+# under the feature alone, so a read here is one the feature does not gate.
+# The tests and the suite read their environment freely, and no other
+# clippy line reads this file.
+disallowed-methods = [
+    { path = "std::env::var", reason = "the library as it ships reads no environment: a switch goes under the `testing` feature" },
+    { path = "std::env::var_os", reason = "the library as it ships reads no environment: a switch goes under the `testing` feature" },
+    { path = "std::env::vars", reason = "the library as it ships reads no environment" },
+    { path = "std::env::vars_os", reason = "the library as it ships reads no environment" },
+]

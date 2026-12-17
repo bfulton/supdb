@@ -4,7 +4,7 @@
 #
 #   sh scripts/cost-red.sh
 #
-# Ten steps, each a fact about the job and not about the engine:
+# Twelve steps, each a fact about the job and not about the engine:
 #   A. the comparator (scripts/cost-diff.py) over made-up counts: a hot
 #      function that gains while the total stands still is red; a total that
 #      gains in no hot function is green; a side whose toggle collected
@@ -30,7 +30,12 @@
 #      under a toggle one that names libc's function holds it to the bound
 #      in place of the library tests, red past it where the tests read noise
 #      and green under it where they read red, while a library function no
-#      line names in the probe is held to the tests beside it. A listing whose functions do not sum to its program total,
+#      line names in the probe is held to the tests beside it; and one that
+#      names a library function bounds its monomorphs over the engine's
+#      types, green under the bound and red past it, and no function of
+#      another name, whether it names them by the function's name or as
+#      `<path> (over the engine)`, the comparator's key.
+#      A listing whose functions do not sum to its program total,
 #      or that has none, is red, and a mode the comparator does not know is
 #      refused.
 #   G. the group: `check.sh cost` exits non-zero where cost-red.sh fails, and
@@ -45,7 +50,10 @@
 #      differing between the two sides.
 #   S. the job over a scratch copy of this tree as it stands, against HEAD:
 #      exit 0, `cost: green`, the two sides' probe binaries the same bytes,
-#      and no hot function of the point read's toggle moved by one
+#      both sides' read probe counted under SUPDB_IDLE_SLEEP=off by the
+#      probe's line at its end (`supdb-idle off=1 sleeps=0`, and none run
+#      without it), and
+#      no hot function of the point read's toggle moved by one
 #      instruction -- the two sides are built at one path in one target, so
 #      a head whose engine is the base's builds nothing the base did not,
 #      and a count that moves is the engine's and not the build's. libc's
@@ -59,6 +67,10 @@
 #      reaches the head's build only through the sync of the head's tree
 #      over the base's build, so B holds that the sync builds what it
 #      changes, and U and K hold it for a function out of line.
+#   W. the job over a scratch copy whose point read loops sixty-four times
+#      first in the build with the cipher alone, against HEAD: exit 1,
+#      `cost: RED`, the whole read reported red, and no hot function by
+#      the count by function, which reads base against head, both without.
 #   U. the job's scan probe over a scratch copy whose
 #      `Reader::install_ahead` -- out of line, run once a scan, and on no
 #      line of the hot list -- begins with the load and the branch of B,
@@ -77,15 +89,26 @@
 #      the head's on both sides, so a probe that changes is no cost.
 #   Q. the job's shared-table probes, the read and the update at the
 #      suite's shape, over a scratch copy whose sequence-lock copy
-#      (`copy_bytewise`) begins with the load and the branch of B, against
-#      HEAD: exit 1, `cost: RED`, the gain reported in the read's function
-#      and in the update's, which the copy is inlined into.
+#      (`copy_bytewise`) begins with the load and the branch of B three
+#      times over, against HEAD: exit 1, `cost: RED`, the gain reported in
+#      the read's function and in the update's, which the copy is inlined
+#      into. Three times, since the read's function carries a bound of its
+#      own in the shared read (scripts/cost-hot.txt, 5.1 an operation, a
+#      price of keyed hashes), which one load and branch, 3 an operation,
+#      stays under: a gain the bound lets through is not this step's.
+#   R. the probes' link: a program built here, padded with thread-local
+#      data until lld lays its data segment on the page where its RELRO
+#      segment ends, which valgrind reads no symbols of with RELRO and whose
+#      toggle collects nothing -- the job's NO SYMBOLS -- and which, linked
+#      with the flag scripts/cost.sh links its probes with
+#      (`cost.sh --probe-link`), valgrind reads and counts. The same program
+#      off that page, with RELRO, is read: the layout is the cause.
 # S, B, T and C count the point read alone, U the scan, K the ordered load
 # and Q the shared table, and all seven build in the count's own target, at its fixed path
 # (scripts/cost.sh), which keeps RocksDB built from one run to the next.
 # Everything else is made under COST_RED_DIR (default
 # $TMPDIR/supdb-cost-red-PID) and removed at the end, pass or fail.
-# COST_RED_STEPS (default `A G V S B U K T C Q`) runs the steps it names, in the order
+# COST_RED_STEPS (default `A G R V S B U K T C Q`) runs the steps it names, in the order
 # named, and each step's checks are the ones above whichever runs. The last
 # line is `cost-red: ok` or names the step that went wrong; exit 0 or 1.
 #
@@ -291,6 +314,38 @@ base_rows 3,000,000 2,500,000 48,000,000 1,000,000 1,000,000 1,000,000 1,000,000
     fail "A: under a toggle, beside a ~ line's library function, one no line names was not held to the library tests"
 [ "$(diffs a21 toggle "$OWN")" = 1 ] && grep -q 'LIBRARY GAINED: __memcpy_avx_unaligned_erms ' "$R/fx/a21.out" ||
     fail "A: under a toggle, a library function in a probe its ~ line does not name was not held to the library tests"
+# A `~` line names a library function's monomorphs over the engine's types
+# by the function's name, the key's "(over the engine)" being no part of a
+# line: the suite's use of the thread-local's `with` at three an operation
+# is green under a bound of five and red past one of two, and the line
+# bounds no function of another name, a library's own beside it red as it
+# was.
+printf '%s\n' 'supdb::db::Reader::read_all' '~a32,a34: std::thread::local::LocalKey::with 5' \
+    '~a33: std::thread::local::LocalKey::with 2' >"$hot"
+cp "$R/fx/a16" "$R/fx/a32"
+cp "$R/fx/a16" "$R/fx/a33"
+cp "$R/fx/a22" "$R/fx/a34"
+[ "$(diffs a32 toggle "$OWN")" = 0 ] ||
+    fail "A: under a toggle, a library function over the engine under its ~ line's bound was red"
+[ "$(diffs a33 toggle "$OWN")" = 1 ] &&
+    grep -q 'HOT GAINED: std::thread::local::LocalKey::with (over the engine) .*its bound 2.000' "$R/fx/a33.out" ||
+    fail "A: under a toggle, a library function over the engine past its ~ line's bound was not red"
+[ "$(diffs a34 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: alloc::raw_vec::RawVec::grow_one ' "$R/fx/a34.out" ||
+    fail "A: a ~ line naming a function over the engine bounded a function of another name"
+# A `~` line may name a library function's monomorphs over the engine's
+# types as the comparator keys them, `<path> (over the engine)`: it holds
+# them to its bound, red past it and green under it, and is no line the
+# comparator refuses.
+printf '%s\n' 'supdb::db::Reader::read_all' \
+    '~a35,a36: alloc::raw_vec::RawVec::grow_one (over the engine) 3' >"$hot"
+m='<alloc::raw_vec::RawVec<supdb::db::Seg>>::grow_one'
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$m" "$STD"; } >"$R/fx/base"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,250,000 "$m" "$STD"; } >"$R/fx/a35"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,400,000 "$m" "$STD"; } >"$R/fx/a36"
+[ "$(diffs a35 toggle "$OWN")" = 0 ] ||
+    fail "A: under a toggle, a library monomorph over the engine under its ~ line's bound was not green: $(cat "$R/fx/a35.out")"
+[ "$(diffs a36 toggle "$OWN")" = 1 ] && grep -q 'grow_one (over the engine)' "$R/fx/a36.out" ||
+    fail "A: under a toggle, a library monomorph over the engine past its ~ line's bound was not red: $(cat "$R/fx/a36.out")"
 # A listing cut short of its program total: callgrind_annotate's default
 # threshold leaves out the functions under it, and a cost added to one of
 # them would read as nothing on both sides.
@@ -361,6 +416,17 @@ tail -1 "$R/S.log" | grep -qx 'cost: green' || fail "S: the verdict line is not 
     fail "S: the tree against itself built probe binaries that differ between the sides"
 grep -q '^== read (toggle)' "$R/S.log" && grep -q 'on no line), 0 of them moved, ' "$R/S.log" ||
     fail "S: the tree against itself moved a hot function under the toggle"
+# Counted under SUPDB_IDLE_SLEEP=off on both sides, by the probe's line at
+# its end; and the line is the switch's: the probe run natively without it
+# prints none.
+for side in base head; do
+    grep -qx 'supdb-idle off=1 sleeps=0' "$R/w/out/$side.read.vg" ||
+        fail "S: the $side read probe did not count with its store's threads kept awake"
+done
+probe=/tmp/supdb-cost/t/release/examples/read_only
+[ -x "$probe" ] || fail "S: no read probe at $probe to run without the switch"
+! (cd "$R" && env -u SUPDB_IDLE_SLEEP "$probe" supdb 2000 1 n-none 2>&1) | grep -q '^supdb-idle ' ||
+    fail "S: without SUPDB_IDLE_SLEEP the read probe's store still printed the switch's line"
 echo "cost-red: S ok"
 rm -rf "$R/h"
 }
@@ -387,14 +453,38 @@ echo "cost-red: B ok"
 rm -rf "$R/h"
 }
 
+step_W() {
+same_as_head W
+# W. A clear read that pays work in the build with the cipher alone.
+copy "$R/h"
+edit "$R/h/src/db.rs" \
+    '        let _entered = self.enter();
+        self.read_all_in::<F, false>(key, f)' \
+    '        #[cfg(feature = "cipher")]
+        for i in 0..64u32 {
+            std::hint::black_box(i);
+        }
+        let _entered = self.enter();
+        self.read_all_in::<F, false>(key, f)'
+st=$(job "$R/h" W)
+if anchored; then echo "cost-red: W's edits apply"; rm -rf "$R/h"; return 0; fi
+shown W
+[ "$st" = 1 ] || fail "W: the job exited $st over a clear read that pays work in the build with the cipher"
+tail -1 "$R/W.log" | grep -qx 'cost: RED' || fail "W: the verdict line is not cost: RED"
+grep -q '^== whole read: .*CIPHER GAINED, RED' "$R/W.log" || fail "W: the whole read was not reported red"
+grep -q 'HOT GAINED: ' "$R/W.log" && fail "W: the count by function read the base against a head it does not differ from"
+echo "cost-red: W ok"
+rm -rf "$R/h"
+}
+
 step_T() {
 same_as_head T
 # T. A cost in the load the point-read probe makes before its toggle.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
-    '    pub fn commit(&mut self) -> Result<()> {
+    '    pub fn commit(&mut self) -> crate::Result<()> {
         let _op = self.op();' \
-    '    pub fn commit(&mut self) -> Result<()> {
+    '    pub fn commit(&mut self) -> crate::Result<()> {
         for i in 0..1000u32 {
             std::hint::black_box(i);
         }
@@ -516,10 +606,10 @@ same_as_head K
 copy "$R/h"
 edit "$R/h/src/db.rs" \
     '                let mem = self.r.mem();
-                mem.append_ordered(self.wkey.writing(), key, value);' \
+                if let Err(e) = mem.append_ordered(self.wkey.writing(), key, value) {' \
     '                let mem = self.r.mem();
                 cost_red_step(key.len());
-                mem.append_ordered(self.wkey.writing(), key, value);'
+                if let Err(e) = mem.append_ordered(self.wkey.writing(), key, value) {'
 printf '\n/// cost-red step K: a step of every key, out of line.\n#[inline(never)]\nfn cost_red_step(i: usize) {\n    std::hint::black_box(i);\n}\n' >>"$R/h/src/db.rs"
 st=$(job "$R/h" K load_durable)
 if anchored; then echo "cost-red: K's edits apply"; rm -rf "$R/h"; return 0; fi
@@ -555,14 +645,21 @@ rm -rf "$R/h"
 
 step_Q() {
 same_as_head Q
-# Q. A load and a branch at the top of the sequence lock's copy, which the
-# shared table's read and its overwrite in place both make.
+# Q. A load and a branch, three times, at the top of the sequence lock's
+# copy, which the shared table's read and its overwrite in place both make:
+# past the bound the read's function carries in the shared read.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
     '    unsafe {
         if len > 64 {
             asm!(' \
     '    unsafe {
+        if std::hint::black_box(len) == usize::MAX {
+            std::hint::black_box(());
+        }
+        if std::hint::black_box(len) == usize::MAX {
+            std::hint::black_box(());
+        }
         if std::hint::black_box(len) == usize::MAX {
             std::hint::black_box(());
         }
@@ -584,11 +681,92 @@ echo "cost-red: Q ok"
 rm -rf "$R/h"
 }
 
+step_R() {
+# R. A probe laid out where valgrind reads no symbols, and the link that
+# leaves it none of that layout.
+r="$R/relro"
+mkdir -p "$r"
+gen() { # pad -> $r/p.rs
+    cat >"$r/p.rs" <<RS
+thread_local!(static PAD: [u8; $1] = const { [1u8; $1] });
+#[inline(never)]
+fn work(n: u64) -> u64 {
+    let mut s = 0u64;
+    for i in 0..n {
+        s = s.wrapping_mul(31).wrapping_add(i ^ PAD.with(|p| p[(i as usize) % p.len()] as u64));
+    }
+    s
+}
+fn main() {
+    let n: u64 = std::env::args().nth(1).map_or(1000, |a| a.parse().unwrap());
+    println!("{}", work(n));
+}
+RS
+}
+mk() { # out [link flag]: built by the repository's toolchain
+    (cd "$ROOT" && rustc -O ${2:+-C "link-arg=$2"} -o "$r/$1" "$r/p.rs") >"$r/$1.log" 2>&1 ||
+        fail "R: the program did not build; see $r/$1.log"
+}
+# The writable segments as (vaddr, file offset end) and RELRO's end.
+layout() { # binary -> `relro_file_end%page data_vaddr%page writable_loads`
+    readelf -lW "$1" | python3 -I -c '
+import sys
+rw, relro = [], None
+for l in sys.stdin:
+    p = l.split()
+    if p and p[0] == "LOAD" and p[-2] == "RW":
+        rw.append(int(p[2], 16))
+    if p and p[0] == "GNU_RELRO":
+        relro = (int(p[1], 16) + int(p[4], 16)) % 4096
+print("none" if relro is None else relro, rw[-1] % 4096 if rw else "none", len(rw))'
+}
+read_syms() { # binary -> 1 where valgrind read its symbols and the toggle counted
+    valgrind -v --tool=callgrind --callgrind-out-file="$r/cg.out" --collect-atstart=no \
+        --toggle-collect='p::work' "$1" 100000 >/dev/null 2>"$r/vg.log" || fail "R: valgrind failed; see $r/vg.log"
+    if grep -q "Reading syms from $1\$" "$r/vg.log" &&
+        callgrind_annotate --auto=no --inclusive=no "$r/cg.out" | grep -q 'p::work'; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+pad=8
+fit=""
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    gen "$pad"
+    mk on
+    set -- $(layout "$r/on")
+    if [ "$1" = 0 ]; then
+        fit=$pad
+        break
+    fi
+    pad=$((pad + 4096 - $1))
+done
+[ -n "$fit" ] || fail "R: no padding laid RELRO's file bytes to end on a page"
+[ "$2" = 0 ] && [ "$3" = 2 ] ||
+    fail "R: the fitted program's data segment is not on the page RELRO ends at ($*)"
+[ "$(read_syms "$r/on")" = 0 ] ||
+    fail "R: valgrind read the symbols of a program whose data segment begins where RELRO ends, so the step no longer shows the layout it guards"
+link=$(sh "$ROOT/scripts/cost.sh" --probe-link)
+[ -n "$link" ] || fail "R: cost.sh named no probe link"
+mk off_flag "$link"
+set -- $(layout "$r/off_flag")
+[ "$1" = none ] && [ "$3" = 1 ] || fail "R: linked with $link the program still has RELRO or two writable segments ($*)"
+[ "$(read_syms "$r/off_flag")" = 1 ] || fail "R: linked with $link valgrind read no symbols of the program"
+gen 8
+mk off_page
+set -- $(layout "$r/off_page")
+[ "$2" != 0 ] || fail "R: the control's data segment is on a page boundary too"
+[ "$(read_syms "$r/off_page")" = 1 ] || fail "R: valgrind read no symbols of the program off the page, RELRO kept"
+echo "cost-red: R ok (padding $fit)"
+rm -rf "$r"
+}
+
 # The steps with no edit of the tree have nothing to anchor.
-anchored && default="V B U K T C Q" || default="A G V S B U K T C Q"
+anchored && default="V B W U K T C Q" || default="A G R V S B W U K T C Q"
 for step in ${COST_RED_STEPS:-$default}; do
     case $step in
-    A | G | V | S | B | U | K | T | C | Q) "step_$step" ;;
+    A | G | R | V | S | B | W | U | K | T | C | Q) "step_$step" ;;
     *) fail "no step $step" ;;
     esac
 done

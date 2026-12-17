@@ -10,19 +10,11 @@
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use supdb::Db;
 
 mod common;
-
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-lock-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 /// A store closed while a forked child of this process still holds a copy
 /// of its `LOCK`'s descriptor opens again at once, and the open that took
@@ -48,7 +40,7 @@ fn dir(name: &str) -> PathBuf {
 #[test]
 fn a_store_closed_while_a_forked_child_holds_its_lock_opens_again() {
     for cipher in [false, true] {
-        if cipher && !cfg!(target_os = "linux") {
+        if cipher && !(cfg!(target_os = "linux") && cfg!(feature = "cipher")) {
             continue;
         }
         closed_beside_a_forked_child(cipher);
@@ -56,18 +48,24 @@ fn a_store_closed_while_a_forked_child_holds_its_lock_opens_again() {
 }
 
 fn opts(cipher: bool) -> supdb::Options {
-    let mut o = common::options();
-    if cipher {
-        o.encryption = supdb::Encryption::Cipher(supdb::StoreCipher::new(
+    let o = common::options();
+    if !cipher {
+        return o;
+    }
+    #[cfg(feature = "cipher")]
+    return supdb::Options {
+        encryption: supdb::Encryption::Cipher(supdb::StoreCipher::new(
             common::Gcm::new(&[7; 32]),
             common::Gcm::new,
-        ));
-    }
-    o
+        )),
+        ..o
+    };
+    #[cfg(not(feature = "cipher"))]
+    unreachable!("an arm under a cipher in a build of the library without one")
 }
 
 fn closed_beside_a_forked_child(cipher: bool) {
-    let d = dir(&format!("fork-window-{cipher}"));
+    let d = common::scratch(&format!("fork-window-{cipher}"));
     let mut db = Db::create(&d, opts(cipher)).unwrap();
     db.append(b"k", b"v");
     db.commit().unwrap();
@@ -139,11 +137,7 @@ fn closed_beside_a_forked_child(cipher: bool) {
     // A second open in this process is refused: by the lock in the clear,
     // and under a cipher by the store's registry of its open vaults, which
     // the open asks before it reaches the lock.
-    let refused = if cipher {
-        std::io::ErrorKind::AlreadyExists
-    } else {
-        std::io::ErrorKind::WouldBlock
-    };
+    let refused = supdb::ErrorKind::Locked;
     assert_eq!(
         second,
         Some(Some(refused)),

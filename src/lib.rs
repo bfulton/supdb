@@ -52,17 +52,20 @@
 //!
 //! ```compile_fail
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::MmapBytes::open(p)?.as_slice().len())
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.as_slice().len())
 //! }
 //! ```
 //! ```compile_fail
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::MmapBytes::open(p)?.lend_whole_map().len())
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.lend_whole_map().len())
 //! }
 //! ```
 //! ```no_run
 //! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     Ok(supdb::Bytes::len(&supdb::MmapBytes::open(p)?) as usize)
+//!     // SAFETY: nothing changes the file while it is mapped.
+//!     Ok(supdb::Bytes::len(&unsafe { supdb::MmapBytes::open(p) }?) as usize)
 //! }
 //! ```
 //!
@@ -174,6 +177,27 @@
 //! }
 //! ```
 
+/// Whether the environment names `$name`, read once a site: the traces and
+/// diagnostics a person asks a test or a probe for (`SUPDB_ZPAGES_TRACE`,
+/// `SUPDB_MERGE_TRACE` and their kind). Under the `testing` feature alone;
+/// a build of the library as it ships reads no environment, and the switch
+/// is a constant `false` there, so a trace's branch compiles out.
+macro_rules! switch {
+    ($name:literal) => {{
+        #[cfg(feature = "testing")]
+        fn read() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os($name).is_some())
+        }
+        #[cfg(not(feature = "testing"))]
+        #[inline(always)]
+        fn read() -> bool {
+            false
+        }
+        read()
+    }};
+}
+
 // The format modules below came from the design artifact rather than being
 // written here; every one holds to -D warnings now, `block` and `flatindex`
 // with `dead_code` allowed on the wasm target alone, where their writer
@@ -182,6 +206,10 @@
 /// Not owned by any writer -- two of them exist and three readers parse what
 /// either produced.
 mod format;
+// The atomics of the lock-free protocols: std's, or loom's under `cfg(loom)`.
+// The engine's alone, which wasm does not compile.
+#[cfg(not(target_family = "wasm"))]
+mod sync;
 
 /// Blocks: the unit a segment's values are packed and checksummed in. On
 /// wasm its writer half (`BlockBuilder`, `compress`, the chunk writer and
@@ -195,6 +223,9 @@ pub mod index;
 // On wasm its writer half (`plan`, `encode`, the slack and fence arithmetic)
 // has no caller, because there is no writer there. Allowed on that target
 // only, so the native build keeps telling the truth about dead code.
+/// The library's error and the kinds a caller matches on.
+mod error;
+pub use error::{Error, ErrorKind, Result};
 /// The read path, over any `Bytes` source. Compiles on every target.
 pub mod blob;
 /// Where a reader's bytes come from. The seam the wasm build needed.
@@ -241,19 +272,24 @@ pub use bytes::{Bytes, SliceBytes, VecBytes};
 pub use db::dirkey::{self, DirKey, DirState};
 /// A live store under a cipher the caller supplies (`Encryption::Cipher`): the
 /// cipher as the store takes it, what it counts, the name a store's marker
-/// gives its key, and the store handed from one of the caller's keys to
-/// another.
-#[cfg(not(target_family = "wasm"))]
+/// gives its key and the store's id, the store handed from one of the
+/// caller's keys to another, and the mark a caller holds of a store outside
+/// it.
+#[cfg(all(not(target_family = "wasm"), feature = "cipher"))]
 pub use db::vault::{
-    key_id as cipher_key_id, rewrap as cipher_rewrap, CipherCounts, PagerCounts, StoreCipher,
+    key_id as cipher_key_id, rewrap as cipher_rewrap, store_id as cipher_store_id, CipherCounts,
+    CipherMark, PagerCounts, StoreCipher,
 };
-/// A test's counts of a store kept in one file (`Options::one_file`).
+/// What a store kept in one file has done with its data file
+/// (`Options::one_file`, `Stats::one`).
 #[cfg(not(target_family = "wasm"))]
-#[doc(hidden)]
 pub use db::OneCounts;
 #[cfg(not(target_family = "wasm"))]
 pub use db::{
-    BackgroundIo, CondWrite, Db, Encryption, HelperFault, Isolation, Options, Page, ReadAdvice,
-    Reader, SegmentOptions, SegmentWrite, SegmentWriter, SyncPolicy, Txn, Upkeep, ZInject, ZPages,
-    ZStride, MAX_KEY_LEN, MAX_VALUE_LEN, MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,
+    BackgroundIo, CondWrite, Cursor, Db, Encryption, Isolation, KeyCheck, Options, Page,
+    ReadAdvice, Reader, ReaderStats, SegmentOptions, SegmentWrite, SegmentWriter, Stats,
+    SyncPolicy, Txn, Upkeep, ZHeat, ZPages, ZStride, MAX_KEY_LEN, MAX_VALUE_LEN,
+    MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,
 };
+#[cfg(all(not(target_family = "wasm"), feature = "testing"))]
+pub use db::{CreateSeam, HelperFault, ZInject};

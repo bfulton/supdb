@@ -40,10 +40,11 @@ class.
 **Never run two timing benchmarks at once.** Four cores measuring each
 other is not a measurement. This includes your own agents.
 
-**Two rows is not a band, and three are not a window.** The gate says "no
-band yet" below three prior rows rather than pretending, and below ten it
-prints what it read against the rows there are and fails nothing on them
-(`DESIGN.md`, "The gate").
+**Nine rows is not a band.** The gate says "not judged" below a whole
+window of ten prior rows rather than pretending, and exits with a code of
+its own, since a row held to nothing has not passed: against three rows a
+third of the banked rows had an engine cell worse than every one, the
+engine as it was.
 
 **An A/B of two engine revisions is two runs, however you interleave
 them.** There is no arm for "the other revision", so the only honest shape
@@ -909,7 +910,7 @@ index and in-memory log for the store alone, a log of at least 1 GiB, so
 no bound the bounded rows use could hold it. FASTER allocates both at open,
 reads its log's files with `O_DIRECT` and reads nothing of the group it
 runs in, so the pass tells it the bound beside the key count
-(`engines::set_store_bound`) and it divides the bound
+(`engines::Sizing`) and it divides the bound
 (`engines::faster_sizes`). The first division left an eighth of the bound
 for the process and was killed seven seconds into the load at ten million
 keys under 1 GiB; the process's mappings mid-load, read beside FASTER's
@@ -1249,6 +1250,48 @@ enter; and the process's count is still printed beside the device's
 (`SUPDB_LOAD_PHASES`), since where they part says which pages were
 written twice.
 
+**A comparator the change redefined is no control, and the arm after it
+pays.** This request's own quick gate went red on one engine cell,
+`supdb-settle`'s ordered load at three hundred thousand keys at 0.62x over
+forty rounds, with the arm and its clock unchanged and the four other
+arms on the same load path in the slice at 0.98-1.00x. The request had
+redefined RocksDB's arm, so its cells differed between the builds, 232 of
+them worse and each printed as a control; and a round is one rep, whose
+order is the plan's, so in every round of both builds that load ran
+straight after `rocksdb-tuned`'s pass, the old arm's in one build and the
+new one's in the other. Alone the cell read 1.02x. The read now says a
+moved comparator is no control and withholds the ordered load of the arm
+after it (`DESIGN.md`, the pairing gate); the order by round is open
+(`ROADMAP.md`). The rules: a control is one code in both arms or it is a
+second thing under test, and a table that prints it as a control has to
+have checked; and "a predecessor every rep" holds of a pairing's rounds as
+of a row's reps.
+
+**A pass one build alone runs stands before the phases both run.** The
+same request added the `multi` pass, a store of its own loaded, dropped
+and removed, and placed it before `recover`. Its cells were printed as
+new and judged by nothing, which was right, and the ordered recovery's
+cold opens straight after it were judged against a base that came to
+them from the threaded mixes: four red cells in one hosted run and one
+in the run before, no cell twice, with `recover-shuffled`, the same code
+one phase on, level in all 316 of its cells both times. The head's rounds
+run its row less the passes its base does not name now (`quick-gate.sh`,
+`left_out`; `bench run --without`) and the read says which. The first fix
+handed both builds the list of names they shared, and a list of names is
+not the row: `--passes` turns on what it names, `mixes-threaded` for every
+arm among them, and cannot name the row's own threaded mixes at all, so
+every arm of every round ran a pass the row gives two arms, the slices ran
+twice as long and four of six were cut by their limit, on a head whose
+change was meant to make the two builds' rounds alike. Its self-test had
+stand-ins whose passes were two names and no default, so nothing in it
+could differ from a row. The rules: what a pairing runs is what both sides
+can run, since a phase only one side has is a difference before every
+phase after it; a red family is read against the same code one phase
+later before it is read as the engine's; a default is changed by saying
+what is taken from it, never by restating it; and a change to what a run
+does is held to the run's own plan printed both ways, on the real binary,
+before it is pushed.
+
 **A mix's first commit pays the flush of what the passes before it
 wrote.** The bounded rows' B at ten million keys under 1.25 GiB read
 2.24, 1.76 and 0.91 million a second in one row's three reps
@@ -1286,7 +1329,7 @@ row to the spread of the sittings it has: with three, a fourth is outside
 them somewhere in two thousand cells. Replayed over the series, a
 comparator read below its last three rows in 20 of 46 rows and below its
 last ten in 7 (`python3 scripts/band_depth.py`, at `0a502e0`). The gate
-gives a verdict against a window now and a report against less
+gives a verdict against a full window now and none against less
 (`DESIGN.md`, "The gate"). The rules: a band's depth is a count of
 sittings, and a rule that reads error bars is replayed over rows of one
 engine before it gates anything; a control is read for what it had to stand
@@ -1366,7 +1409,7 @@ the rows alone" is held to that by drawing on a build that differs, and
 a check that runs on three hosts is read on all three before a row's
 commit is called drawn.
 
-**Rows from the hosted runners.** `ci`'s `quick` job runs the quick ladder
+**Rows from the hosted runners.** `ci`'s `quick-row` job runs the quick ladder
 on each hosted runner in the one run a change gets, on its branch before
 its request is opened, and publishes each leg's row as an artifact. The
 next request's first commit takes the rows of the requests merged before

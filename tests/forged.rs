@@ -43,9 +43,7 @@ impl Bytes for Copying {
 /// inline and in blocks, runs of one and of many, fixed width and not, an
 /// empty value, a key of every length up to a few dozen bytes.
 fn segment(seed: u64) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-forged-{seed}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch(&format!("forged-{seed}"));
     let path = dir.join("seg.sup");
     let mut r = seed;
     let mut keys: Vec<Vec<u8>> = (0..400)

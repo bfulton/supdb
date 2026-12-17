@@ -6,8 +6,208 @@ is a wrong answer, an API or format that is harder to change later, a
 number not yet fair to publish, an arm the bound kills, or a cell more than
 a tenth behind its comparator or behind a shape the engine already reaches.
 
+A note cited under `release/findings/` or `scratch/` at a commit is in that
+commit's tree and in no tree of `main`: the commit is in its pull request's
+history, which `git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'`
+brings to a clone. `scripts/cited.py`, in the `lists` group, holds every
+such citation to its commit.
+
 ## High priority
 
+- [ ] **The full rewrite of a store ten times its bound at the writer's
+  pace.** Under a bound the writer waits on the merges once the pieces
+  standing cost more than a table's share (`Db::pieces_over`;
+  `bench/DESIGN.md`, the bounded rewrite, an acceptable loss), and at
+  thirty million keys under 332 MiB the full rewrite's burst is 238 s for
+  21 s of the writer's CPU (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`,
+  at `72f68429`). What the merges wait on there, by the plan's trace of
+  the same run: a plan starts one merge of one range (`merge_bytes_cap`),
+  387 of them in the burst, and each plan's look for ranges to promote
+  (`Maint::promote_ranges`) takes 402 ms at the median and 946 at most
+  with some four thousand pieces standing, 150 s of the burst, and
+  promotes nothing; one merge is in flight at 358 of the 387 plans where
+  two or three may run. Done when the same run's burst is within twice
+  the writer's CPU, with the pieces standing held as they are.
+- [ ] **The bounded rewrite's pace moves two and a half times between
+  runs, with the top two maxima leave it.** At thirty million keys under
+  332 MiB
+  (`SUPDB_MERGE_TRACE=1 SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1 --ops-div 100 --passes load,lag`)
+  the full rewrite's burst, between `lagmark supdb 10 end` and
+  `lagmark supdb 100 start`, is 198 and 238 s with 276 and 353 merges in
+  two runs at `72f68429`, 430 s with 777 at `3164b391`, and 553 s with
+  1,270 at `26ebc709`, each merge of the same size and the store
+  finishing in each. The count the pace follows is the live table's top
+  at the pass's end (`room_top` in the census, the pieces' allowance
+  `room_piece_allow_n` being that over a piece's bytes): 26.2 and 21.8 MB
+  in the two fast runs, 15.7 and 12.6 in the two slow, where the writer
+  waits on the merges 254 and 411 times for 265 and 389 s against 4 and
+  49 times for 5 and 39 s, and a range is merged at 45 to 50 pieces
+  where the fast runs merge it at 77. Two figures the room takes out of
+  every reading are maxima that only rise, and each held one slow run's
+  top down. The step, the most the others grew between two readings
+  (`room_step`): 68.3 MB from the load on in the run at `3164b391`
+  against 48.0 and 55.0 in the fast two. And the copy the next seal
+  will make, taken as the largest any seal has made (`Room::copy_most`,
+  `room_copies_peak`): 88.9 MB in the run at `26ebc709` against 44.6
+  and 43.2, made of a table that carried a top of 76.8 MB across the
+  load's settle, the last reading having been made during the flush
+  with 68.4 MB held by the others and nothing having read again after
+  the settle's merges had grown the heap by thirty. The ways. The last
+  copy made in place of the largest ever, and the step let fall as
+  readings come in under it: each comes back down by itself, and what
+  each gives up is a guard against a kill and not a pace (a top given
+  just before a larger copy is made, or before the others grow by as
+  much again), so either is held to the run several times over and its
+  test fed both ways. Or a reading where the settle ends, which closes
+  the way the large copy came in and leaves both maxima as they are.
+  Done when the run's burst reads the fast runs' merges in ten runs of
+  ten, the store finishing in each.
+- [ ] **A plan's look for ranges to promote reads every due range's
+  pieces.** `Maint::promote_ranges` is asked of every due range at every
+  plan, and with every range due it sorts the pieces of each by keys
+  read from their files: 402 ms a plan at the median in the run the item
+  above cites, beside 5.8 ms for the due list (`Reader::merge_due`) and
+  0.3 ms for the capped run (`Maint::cap_due`). A range whose pieces
+  overlap, which a shuffled writer's always do, can be refused from what
+  the pieces' names and facts already say. Done when a plan over a store
+  whose every range is due takes no longer than its due list.
+- [ ] **The room's top asked by the test a commit already makes.** A
+  commit asks whether the live table reached the top its room gave it
+  (`Db::commit`, `Db::room_floor`): a load and a test of the charge's flag at every
+  commit, and the floor out of line. The commit's own compare cannot
+  carry it: that is the writer's count of record bytes against a figure
+  made at each commit (`Reader::threshold_for`), where the top is held
+  against the table's charged blocks, which any thread that takes one
+  moves. What the commit does test already is the table's flag
+  (`MemTable::full`), so: the table marked full where its log takes a
+  block (`MemTable::note_records`, `note_entries`) if its charge is at
+  the top and its records at `SEAL_CAP_FLOOR`; the same asked where a
+  reading sets the top (`room_reread`); and the commit's test gone, so a store
+  with no room in reach reads what it read before the room. What stops it
+  today: a table at its top by a block of its keys or its index is then
+  marked at the next block of its log or the next reading, not at the
+  next commit; the floor becomes the table's count of its records, not
+  the writer's; and a shared table has no such hook, its handles taking
+  blocks inside `ByteArena::reserve_shared`, so a shared table at its top
+  with no landing coming is marked by nothing
+  (`a_small_room_seals_a_table_the_handles_write`). For the shared table:
+  `reserve_shared` tells its caller of a new block, priced on the shared
+  probes; or the commit keeps its question for shared tables alone; or
+  the shared case stays as it is. Done when a commit's instructions are
+  `80ca119`'s by `sh scripts/cost.sh 80ca119 commit_durable
+  commit_buffered`, with the room's tests and the thirty-million-key run
+  under 332 MiB as they are.
+- [ ] **A commit's sync that waits most of a second in the ten-percent
+  burst under a bound.** At ten million keys under 1.25 GiB
+  (`SUPDB_LAG_MARK=1 SUPDB_LAG_COUNTERS=1 sh bench/scripts/ooc.sh
+  1342177280 --arms supdb --top 10000000 --bottom 10000000 --reps 1
+  --ops-div 10 --passes load,lag`), the lag sweep's ten-percent burst
+  takes over 1.2 s in some passes where it takes 0.6 to 0.8 in the rest,
+  for the same CPU of the writer's: 3 passes of 14 at `d4d51e48`, 1 of 4
+  at `283d193e`, none of 12 at `80ca119`, which is a split one rate
+  gives about one time in nine. In a slow pass, with every thread's
+  state, CPU and kernel stack read from `/proc` every 10 ms and cut to
+  the burst (between `lagmark supdb 1 end` and `lagmark supdb 10 start`),
+  the writer is in its own `fdatasync` for 0.87 s of a burst of 1.56,
+  0.66 s of it one call (`folio_wait_writeback`,
+  `__filemap_fdatawait_range`, `file_write_and_wait_range`,
+  `generic_buffers_fsync_noflush`, `ext4_sync_file`), while a seal's
+  thread writes its piece out and the segment work, the upkeep and the
+  trim are parked; one sample has the segment work in
+  `blkdev_issue_discard` under `ext4_truncate`. The room is out of the
+  tables' reach in these passes and asks nothing. Next: enough passes at
+  each of the three commits to resolve the rate, then a bisect of the
+  base's history by the count of fdatasyncs over a tenth of a second a
+  burst. Done when the burst's passes over 1.2 s are as many as
+  `80ca119`'s, or the wait is shown to be the host's at all three.
+- [ ] **A seal's plan starts one merge.** A seal's landing plans through
+  `Maint::maybe_compact`, once, where a merge's landing plans through
+  `Maint::plan_merges` until as many run as may (`Options::merge_parallel`):
+  after a seal lands with every range due, the second merge waits for the
+  first one's landing. Done when a seal's plan fills the merges' room as a
+  merge's does, with `tests/fences.rs`' counts of merges landed held.
+- [ ] **The buffered arm's first burst at a hundred thousand keys, 0.95x
+  of the base on the hosted runners.** `supdb-ingest`'s `scan-lag
+  updates_per_s_lag1pct` at 100000 read 0.949x [0.920, 0.988] and 0.961x
+  [0.920, 0.993] of the request's base in the `quick` jobs of `ci` runs
+  48640187922 (at `8684b536`, base `283d193e`) and 48696080353 (at
+  `26ffb003`, base `7e84bb15`), forty rounds each; the same cell at thirty
+  and three hundred thousand keys and the ten and hundred percent bursts
+  at this rung read level in both. The cell is one burst of a thousand
+  updates a round, about a millisecond. Excluded, each at `26ffb003`
+  against `7e84bb15`: the store's sizing, by reading (`engines::Sizing`
+  reaches no option of this arm in either suite); the commit path's
+  instructions (`sh scripts/cost.sh 7e84bb15 commit_buffered work
+  load_buffered`: `commit_buffered` -0.08 an op); the burst's first
+  touches and the engine's events (`SUPDB_LAG_COUNTERS=1 bench ab --arms
+  supdb-ingest,supdb-ingest --size 100000 --passes load,lag --reps 6`,
+  each build alone: 111-141 faults on the writer's thread in the burst,
+  no seal, merge, hold or build in it, the counters identical in both
+  builds, and two shapes of burst in both, 0.8-0.9 ms and 1.1-1.7 ms,
+  that no counter separates). Paired here the cell read 0.932x [0.830,
+  1.165] at one burst a round (`alternate.py run BASE HEAD OUT --rounds 20
+  -- run --scale quick --reps 1 --top 100000 --bottom 100000 --arms
+  supdb-ingest`, both orders) and 0.998x [0.917, 1.060] at ten (`... --rounds
+  8 -- ab --arms supdb-ingest,supdb-heldnoframes --size 100000 --passes
+  load,lag --reps 10`), neither of which excludes the hosted figure. Against
+  `80ca119` at `b8468908b` the cell read 0.960x [0.917, 1.009] and 0.957x
+  [0.919, 0.999] in two sittings of the quick gate (`ci` runs 49818891242
+  and 49818968650), and the same point read 0.89x to 1.03x across the
+  nine arms, worse in one arm a sitting (`supdb-noadvice` in the first,
+  this one in the second) and in no arm twice. Not known: whether the
+  head's rounds on the hosted runners are the base's with more of them in
+  the slow shape, which is memory placement, or every round shifted,
+  which is a cost an update; the slice's rows by round say which. Beside
+  it, the definition: a burst of a thousand updates timed once is a cell
+  of a millisecond, and three hundred updates at thirty thousand keys, so
+  whether the one percent point is a cell at these rungs is open. Done
+  when the cell is named by a count taken on a machine that shows it, or
+  the point is a cell long enough to carry its statistic, and the pairing
+  reads it level.
+- [ ] **The first read after an ordered recovery, 0.85x of 80ca119.**
+  One suite over two engines, 80ca119's and 5c38c6b9's (80ca119's `bench`
+  built over each engine's `src/`, `Cargo.toml` and `Cargo.lock`), two
+  sittings of sixty rounds in opposite orders (`python3
+  bench/scripts/alternate.py run BASE HEAD OUT --first base|head --rounds
+  60 --set SUPDB_HASH_SEED=3,4 -- ab --arms supdb,lmdb --size 10000
+  --passes recover --reps 5`, then `alternate.py read`): `recover
+  first_read_us` reads 0.850x [0.812, 0.887], some 0.6 us of 4, with
+  `recover-shuffled first_read_us` at 1.012x and LMDB's two at 1.000 and
+  1.006. The suite's own window moved the other way between the two
+  commits, for every arm (one engine under the two suites: 1.14x ordered,
+  LMDB 1.11x). What the loss is not, each by a count of that one get: a
+  first-touch page (no fault on either engine, `getrusage` around it); a
+  system call (none by the reading thread, `strace -f -tt -T -y`, and the
+  opens end in the same calls); the read's instructions or the lines it
+  misses (842 against 852 instructions, 93 and 93 instruction lines, 49
+  and 48 data lines under `callgrind --cache-sim`, eleven code pages each,
+  once the table's word is taken only where a table asks; paired again it
+  read 0.867x [0.830, 0.909]); another thread (pinned to one CPU 0.93x,
+  and under `supdb-inlinemaint`, which spawns none at the open's end,
+  0.86x, medians of 180 alternated reads). What it is: a cost of the first
+  read alone, in the microseconds after the open returns. The next read,
+  of another key, is level (3.73 against 3.71 us, medians of 240), and so
+  is the first read taken 2 ms after the open (0.98x). One hash a segment
+  a read (`b8468908b`) added to it: against `5ea3dc87c` the first read
+  reads 0.907x [0.883, 0.941] and the first after a cold open 0.930x
+  [0.868, 0.960] at thirty thousand keys on `supdb-heldnoframes`, the
+  shuffled recovery's and LMDB's within (`python3
+  bench/scripts/alternate.py run BASE HEAD OUT --first base|head --rounds
+  60 --set SUPDB_HASH_SEED=3,4 -- ab --arms supdb-heldnoframes,lmdb --size
+  30000 --passes recover --reps 5`, two sittings, then `alternate.py
+  read`), and the quick gate of `ci` run 49818814532 reads the three
+  first reads after an ordered recovery below the base's in 102 of 108
+  engine cells, 0.93x at the median and 19 worse, the shuffled
+  recoveries and the comparators level. By count that get is 874
+  instructions in both builds and misses 91 lines of code against 82
+  and 26 of data against 25
+  (`SUPDB_HASH_SEED=3,4 valgrind --tool=callgrind --cache-sim=yes --collect-atstart=no --toggle-collect='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get' --dump-after='supdb_bench::run::phase_mark' bench ab --arms supdb-heldnoframes,supdb-heldnoframes --size 30000 --one-process --reps 1 --passes recover`,
+  the dump after the pass's end mark): `Reader::read_sources` is laid
+  over nine more lines of code, which the process has not run before its
+  first read. Done when the line, the page-table walk or the wait the
+  first read meets on this engine and not on 80ca119's is named by a
+  stamp inside the read, fixed, and the pairing above reads within a
+  tenth.
 - [ ] **A form builder under a cipher out of the foreground's cores.** The
   first work after the first tag (the owner, 2026-11-29), which ships the
   builder as it is here. Under a cipher the form builder runs in the normal
@@ -73,22 +273,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   segment published on its own is called. Done when the default is set where
   the suite reads it better and the gate passes, or the layout is refuted.
   Design: `scratch/onefile/design.md` at `5b81772`.
-- [ ] **A settled layout on record.** `README.md` says the layout is not
-  settled, and nothing yet holds a later release to this one's stores.
-  `tests/data` has no store: the upgrade path is tested on files this tree
-  writes with a marker rewritten, and a layout changed with no magic moved
-  passes every test. Spare fields are not checked on read, so none can be
-  given a meaning without a magic moved. An open upgrades an older store in
-  place, for good, and says nothing. `STORE_FORMAT_OLDEST` is 1, a promise of
-  versions no release wrote and no fixture holds. The one-file layout's
-  version, 3, is on the line a plain store's next version would take, and
-  its head's version word is read by no open
-  (`release/findings/format.md` at `07dec03b`: F2, F4, F8, F11, F12). Done,
-  with the store in one file, when a clean store and a crashed one of the
-  settled version are checked in and read by a test and by `web/`; today's
-  writer is held to a checked-in segment byte for byte; each spare field is
-  checked zero or has a written rule; the oldest version promised is one a
-  fixture holds; and `README.md` says what an open does to an older store.
 - [ ] **`flatindex`'s in-place variants out of the public API.** `plan`,
   `plan_inline`, `encode` and `encode_inline` are public and take
   `insert_slack` and `record_slack`, the knobs of a store updated in place,
@@ -260,6 +444,25 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   returns the memos' memory and is off, since the hot-raw policy's room is
   drawn from memory the slab moves. Done when the room is drawn from
   something else and the slab is priced again at both ten-million bounds.
+- [ ] **A store's thread that gives up its count before the store.** The
+  finish build's thread (`ZFinish::build`) makes its count (`Life`), the one
+  a crash and a drop wait for, as a local of its closure and holds the
+  store's `Shared` as a capture, so the count is given up first. Where the
+  store's own drop comes between the two the thread holds the last `Shared`
+  and tears the store down uncounted, at files past the return of whoever
+  waited for it: under a cipher the teardown opens an envelope (a run's
+  memory file unmapped, `vault::Mapped`) and the door's question panics the
+  thread, three times in the 200 seeds of `concurrent_range` under
+  `ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1
+  ZFUZZ_SYNCVARY=1` at `9bb9bcb0`; in the clear the same teardown asks
+  nothing. Done when the store's state goes while the thread is counted, at
+  every spawned closure that holds a `Shared` beside a `Life`, held by a
+  seam that parks a thread between the two drops.
+- [ ] **A fuzz run that answers ok over a store's thread that panicked.**
+  The run above printed the three panics and passed: a panic on a thread
+  the store made ends that thread and fails nothing. Done when a panic on
+  any thread of a store fails the run that saw it, in the fuzz and in the
+  tests' binaries, with a red input.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
@@ -296,19 +499,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   under two keys is refused under each, by a test that builds one; the layout
   is on record for both readers (`tests/data`); and `crypt_cost` prices the
   open.
-- [ ] **Keys and working buffers out of swap and core files.** A store
-  under a cipher wipes its keys and what it unwraps them through, and asks
-  that its keys and its cache be left out of a core file. Left: the pages
-  that hold keys locked so the kernel never writes them to swap; each key
-  made where it stays, so no copy of it is left behind a move; the buffers
-  that hold plaintext for a while (a merge's stream, the log as it is
-  replayed, a writer's view of a file not yet sealed) wiped where they are
-  given up and left out of a core file; and the cipher's contract saying
-  that a cipher wipes its own key. The cache itself can reach swap, which
-  is the machine's to encrypt or turn off; a setting that locks it is open.
-  None of it is on a read or a write. With the cipher the crate supplies,
-  below. Done when a core file and the swap of a store that ran hold no
-  key, by a test that looks.
 - [ ] **A cipher the crate supplies.** A store under a cipher, and an
   envelope, take the caller's cipher behind `supdb::crypt::Aead`, and the
   crate ships none: every caller writes the adapter, whose requirements the
@@ -349,39 +539,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   release exported is kept in `tests/data` and every later release imports
   it to the same store, and a store exported and imported reads back equal
   under the differential fuzz.
-- [ ] **A log under a cipher bound to its history.** A log file put back
-  from a history the store left after a cut (the copy taken before the
-  cut, the store run on from it) replays where no later file holds the
-  sequences it holds, the newest file for one: its records are under its
-  own key, and the open splices the two histories into a state it never
-  held. Where a later file overlaps it, the open refuses already. Wanted: each log file bound to what comes before it (its
-  first sequence and a value from the file before it in its key's wrap, or
-  an epoch an open draws and the sealed slot carries). Done when the case
-  is refused in a store test, every crash window of a rotation still opens,
-  and the README's sentence on it goes.
-- [ ] **Nonces under a cipher, over a store's life and across copies of a
-  process the process cannot see.** A store's key never changes, and each
-  open draws eight random bytes as its nonces' prefix: two opens share one by
-  chance, one chance in 2^32 by about ninety-two thousand opens, and a
-  finished file's key over as many objects has the same count by the hash of
-  each object's id. A fork draws a fresh prefix; a virtual machine's snapshot
-  resumed twice, or a process restored from a checkpoint, goes on from one
-  count in both copies. Wanted: a key of each open's own, derived by a vetted
-  crate's hash (as the envelope's commitment is, above) from the store's key
-  and a wide random value kept beside what it seals, so that a nonce has only
-  to be unique within one open, which its count makes it. That answers the
-  opens and not the copies, which hold one open's key and one count between
-  them. For those (the owner, 2026-11-29), what costs a write nothing: a
-  generation the platform gives, such as vmgenid, at which the store draws
-  its prefix again as it does after a fork. A cipher that a nonce used twice
-  does not break (AES-GCM-SIV, which `aws-lc-rs` has) seals in two passes: it
-  is for what no commit and no read waits on, a key's wrap and a manifest's
-  slot, and for a log's records or a file's chunks only where the suite's
-  cells under a cipher read it level with the comparators' in two sittings.
-  Open, for review: the derivation and what is kept beside it, and what a
-  platform with no such generation is told. Done when neither two opens nor
-  two such copies can share a nonce to any harm, a test resumes one state
-  twice, and no cell under a cipher reads slower for it.
 - [ ] **The page layer.** The cipher runs through the engine as an envelope
   a file, a memory file while it is written and a sealed record in the log,
   so a run's double write, an envelope written after its segment, a form
@@ -471,7 +628,208 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   above `1701c3f`'s in two sittings, and the read counts no more than
   main's with ThreadSanitizer's group green.
 
+- [ ] **The bounded figure across what it turns on.** Under the bound the
+  default arm reads the compact form, a compressed second copy of each
+  partition which the bound nearly holds at the suite's values, half of
+  each a repeated phrase (`Plan::compress`), where the bound holds neither
+  the raw form nor LMDB's file; the raw form alone reads below LMDB there,
+  and the copy is paid for on disk (`bench/runs/ooc/`: the point reads,
+  their major faults per read and the load's bytes on disk per byte stored,
+  under `supdb`, `supdb-nozpages` and `lmdb-nordahead`). The banked rows
+  are of one ratio of store to bound and one compressibility, so the lead
+  they show is of a copy that fits beside a file that does not. The suite
+  now divides a bounded rung's read passes by ten times its ratio to the
+  bound (`Plan::at_rung`) and draws a point read against that ratio
+  across rows (`figures::render_ratios`), README's bounded figure. At ten
+  times its bound supdb was killed, its own anonymous memory at 282 MB of
+  a 332 MiB bound at thirty million keys (`sh bench/scripts/ooc.sh
+  348127232 --arms supdb,lmdb-nordahead --top 30000000 --bottom 30000000
+  --reps 1`, at `77e9cd88`), the engine's to fix before that row is
+  banked. Done when
+  the bounded roster (`supdb`, `supdb-nozpages`, `lmdb-nordahead`,
+  `rocksdb-tuned`, `rocksdb-tuned-lz4`, and `supdb-heldpart` beside
+  `faster` where FASTER is built) is banked at the final tree at twice the
+  bound at ten million keys and at five and ten times it at thirty
+  million, each at the suite's values and at values that do not compress
+  (`--compress 0`), three reps, and README's bounded figure is drawn from
+  that set.
+- [ ] **RocksDB read as a tree of levels.** The tuned RocksDB arms size
+  their write buffers to the store and their `sync` waits for the
+  compactions their flushes queued, so a loaded store from thirty thousand
+  keys up is a tree of levels (`engines::rocks_write_buffer`); every LMDB
+  arm's ordered load takes `MDB_APPEND`; and under a bound RocksDB's block
+  cache and its write buffers each take a third of the bound. The row's
+  audit counts each (`appended_per_record`, `sst_levels`,
+  `sst_files_below_l0`, `block_cache_bytes`), and no banked row has them
+  yet. Done when a full row at the final tree, numbered keys and ids, is
+  banked with those counts, and the figures are drawn from it.
+- [ ] **Rows the defaults were not chosen on.** A default lands where the
+  suite reads it better (`CLAUDE.md`), and every banked row's keys hold one
+  100-byte value each, inline. The suite now carries keys of eight values
+  (`multi`), rows of any value length (`--value-size`, its own class), the
+  figures of ids beside the figures of numbered keys (`latest-ids/`), and
+  a held-out workload of ids, one to sixteen values a key and values of 8
+  bytes to 4 KiB, which no pairing and no row but a release's runs
+  (`bench run --release`). Done when a full row of numbered keys and one
+  of ids, a quick row of 1 KB values (`--value-size 1024`) and a release's
+  row (`--release`) are banked at the final tree, and every figure of
+  numbered keys has its figure of ids beside it.
+- [ ] **Latency past one quantity.** Each load records the p99 of its
+  commits, and `beside` the p50, p99 and p99.9 of a read and the p99 and
+  p99.9 of a commit while the arm's own handle rewrites the store, every
+  arm's, the comparators' included; no banked row has them yet. Done when
+  a full row at the final tree carries them, drawn as figures with the
+  comparators' beside them.
+- [ ] **A handle's scan behind a run's batch a kept failure cut.** A commit
+  on an open ordered run that answers a kept failure cuts its batch out of
+  the run's table and leaves the table live (`Db::cut_run_at_mark`,
+  `Db::drop_staged_run`). The writer drops its own scan forms there
+  (`Db::forget_cut_entries`); a handle under `Isolation::Dirty` that scanned
+  the staged batch before the cut keeps its snapshot, the state's generation
+  unmoved and the table's log no longer than the handle last read it
+  (`Reader::sync_log`), and its next scan hands the dropped batch back. Its
+  point reads, and a scan begun by a handle that had not scanned the batch,
+  read none of it (`tests/durable.rs`, `a_cut_run`). Two ways in: the cut
+  publishes a state the handle's snapshot does not stand in, or `sync_log`
+  reads a log shorter than it has seen as a cut, which is a branch on the
+  scan's path and is counted (`scripts/check.sh cost`) before it lands. Done
+  when `a_cut_run_scanned_first`, which pins the handle's scan at the whole
+  batch today, holds it to what it holds the writer to.
+
 ## Low priority
+
+- [ ] **A quick slice past four fifths of its limit.** The `quick-slice`
+  jobs' limit of 250 minutes is 1.3 times the longest slice as one run
+  measured it (`ci.yml`), and the same slice of the same binaries spans
+  half again from one hosted runner to the next: `top-lmdb` took 137
+  minutes on an Intel Xeon 6975P-C in `ci` run 48180440871 and 213 on an
+  AMD EPYC 9V45 in run 48211161331, every round 5.2-5.7 minutes against
+  3.4-3.5, while `top-rocksdb` read 130 on the EPYC and 151 on the Xeon, so
+  the class does not order them. With a sitting a job of its own, one
+  slice's two sittings land on two runners: in `ci` run 48911760141 (at
+  `01d893a0`) `low-buffered` took 2.91 minutes a round in one and 1.63 in
+  the other, 1.8 times, while `top-lmdb` took 6.1-6.2, and a `top-lmdb`
+  sitting of about twenty rounds at run 48835100437's 7.8 minutes a round
+  on a runner that much slower is near 290 minutes, past the limit. Done
+  when every slice's limit is drawn from its slowest round on the hosts
+  the label has served, with a fifth to spare, or the slices are cut so
+  that the slowest fits.
+- [ ] **A pairing's arms have one predecessor each.** A round of the quick
+  gate is `bench run --reps 1`, and `run::rep_order` at rep one is the
+  plan's order, so across every round of both builds an arm's ordered load
+  follows the same arm's pass, and a change to what that arm leaves behind
+  reads as the next arm's loss: `supdb-settle`'s load at three hundred
+  thousand keys read 0.62x after a redefined `rocksdb-tuned` and 1.02x
+  alone (`bench/DESIGN.md`, the pairing gate). The read withholds that one
+  cell where a comparator moved; an engine arm that changes what it leaves
+  the next one is not seen at all. Done when a sitting's rounds take the
+  arms in orders that give each arm every predecessor (a rep offset a
+  round handed to `rep_order`), priced as a definition step for every
+  pairing after it.
+- [ ] **A resolved loss of half a percent fails a request.** The pairing
+  calls a cell worse where its interval lies wholly below one, with no
+  floor: the tenth is the bar for "within" alone. `supdb-nocache`'s scans
+  on two threads at three hundred thousand keys read 0.995x [0.985,
+  0.999] and failed the `quick` job of `ci` run 48696080353 (at
+  `26ffb003`), where all five engine arms of its slice read that cell
+  0.993-1.000x in that run and the one before, each with a half-width near
+  one percent: a difference of the size a rebuild's layout makes
+  (`bench/CLAUDE.md`, one profile, two builds). Done when the rule says
+  what a resolved loss under the size identical code reads at is, from a
+  count of what two builds of one source read, and not from a typed
+  floor.
+- [ ] **Four places the pairing's checks stop short.** An `ab` table's
+  column is a median over its reps, so above `--reps 1` a phase that did
+  no operation in a minority of reps is not seen by the pairing's refusal
+  (`alternate.py`, `nothing_measured`; a pairing's process runs one rep by
+  default, and the pair gate could refuse more). `pair-gate.sh
+  --self-test` holds `clear_of` and `base_tree` to firing and not that
+  `build_base` builds through them. `scripts/check.sh pair` refuses a base
+  that is the head only after its red input has run. And `read_placed`,
+  `read_layers` and `read_lone` take the table's word whether or not a
+  table will ask for it, as `read_sources` did (a cost alone). Done when
+  each is held by a test that fails without it.
+- [ ] **The bounded hosted row's gate step answers with its pipe.**
+  `ooc-hosted.yml` runs `bench gate ... | tee runs-ci/gate.txt` under
+  `set -eu`, so the step's exit is `tee`'s: a row worse than its window, a
+  killed pass and a row not judged (3) all leave the step green. Done when
+  the gate's output goes to the file and the summary and the step's exit
+  is the gate's, with 3 taken as the report it is and 1 and 2 failing.
+- [ ] **The layer's rule for a sync in flight, held beside a kernel's.** The
+  tests' file layer lays a failure, of a sync or of a writeback, as losing
+  what no sync that answers `Ok` had read: the newest of the last sync that
+  returned and of those in flight when it was made (`tests/cutfs`,
+  `covered`), which two tests hold of the layer
+  (`a_failed_sync_loses_nothing_a_returned_sync_had_read_whatever_is_in_flight`,
+  `a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_read`).
+  `tests/kernel.rs` holds the layer's answers to a kernel's for a failed
+  sync and a failed writeback between two descriptions, and has no case of
+  a sync in flight across either: the layer's seam holds a sync before its
+  call is made (`Session::in_flight`), and a test has no hold on a sync
+  inside the kernel, so the case there needs a device that stalls a write
+  and fails another. The layer also owes a failure by descriptor number, so
+  a number closed since the failure and given to a later open is told it
+  once, which a kernel does not do. Done when `tests/kernel.rs` has the
+  case and the layer owes by description.
+- [ ] **The syncs an open issues, failed in turn.** `tests/everysync.rs`
+  counts and fails every sync of a store it creates; the syncs an open of a
+  store that stands issues are outside its count: the log it read back and
+  the directory that names it (`Wal::sync_replayed`), a recovery's own, the
+  sweep's, and the first spare run file's, which one test of its own fails
+  (`a_reopened_stores_failed_sync_for_its_spare_run_is_kept`). Done when the
+  enumeration opens a store its workload left, closed and cut, counts the
+  open's syncs with nothing failed, and fails each in turn: the open
+  answers it, or the store opened keeps it, and the directory reopens to
+  what the first store's calls returned.
+- [ ] **A run's batch that cannot be taken back, kept in its own words.** A
+  commit on an open run whose write the device or the writer refuses takes
+  its batch back out of the run (`Db::unwrite_run_batch`); where that fails
+  the commit's error is kept under the log's words, "the log may not hold
+  what the store acknowledged after a device error" (`KEPT_LOG`, through
+  `Db::keep_lost`), whatever the commit's error was and though no sync of a
+  log failed. Done when it is kept in words that say a write could not be
+  put back, as the README names the case, and a test reads them.
+- [ ] **The owed slot after a kept failure, held by a test.** A slot a drain
+  wrote and left unsynced is synced after a failure is kept, at the drain's
+  answer, a settle's and the close, and the logs it covers are retired
+  behind it (`Maint::sync_owed_slot`; `docs/engine.md`, a failure the store
+  keeps). No test builds that state. Done when one holds a slot owed
+  (`Db::hold_owed_slot`), keeps a failure of another seal's, and reads the
+  slot synced, its logs retired and the store reopened whole, with the
+  slot's own failed sync beside it retiring nothing.
+- [ ] **The wait for forced forms under a kept failure.** `Db::zpages_settle`
+  answers `Ok` under any form option but `ZPages::Always`, a failure kept
+  or not, where under `Always` it answers the kept failure as the settle
+  inside it does. Done when it answers one whatever the option, or is said
+  not to be among the calls that do.
+- [ ] **A creation's steps that are not syncs failed by a test.** A
+  creation refused at any step after its lock puts back what it made
+  (`put_back`), and `tests/power.rs` fails each of its syncs in turn. Its
+  other steps -- the names it makes and the rename of its first slot, and
+  after the store is made the cache's check and the upkeep thread's start
+  -- are put back by the same code, but nothing fails them: the power-cut
+  layer (`tests/cutfs`) fails syncs alone. Done when the layer fails a name
+  change by a rule as it fails a sync, and the test fails every step of a
+  creation, those after the store is made included.
+- [ ] **A refused creation's put back cut short.** `put_back` removes the
+  names a creation made one at a time, then gives the lock back, then looks
+  whether the directory is empty and removes it. A death or a failed remove
+  after `manifest.tmp` and the marker are gone and with `wal-00000000` still
+  standing leaves a directory `dir_verdict` reads as a store, which an open
+  takes as an empty one and a creation refuses. And the lock is given back
+  before `names(dir).is_empty()` and `remove_dir`, so a creator that ran
+  `create_dir_all` and has not yet opened `LOCK` finds its directory gone and
+  answers `NotFound`. Done when the names go in an order whose every prefix
+  `dir_verdict` reads as a creation that never finished, the directory's
+  removal is decided under the lock, and a test cuts the put back at each
+  remove and runs a second creator across its end.
+- [ ] **A key that could not be held is not a key that does not unwrap.**
+  `unseal_key` (`src/db/vault.rs`) answers a failed `Key::zeroed()` -- the
+  locked memory a key is kept in refused by the platform, an `mmap` or an
+  `mlock` -- as a wrap that does not open, which its callers word as a wrong
+  key or a changed file, in that kind. Done when the platform's failure
+  reaches the caller in its own kind and words at every unwrap (the marker's,
+  a file's, a log's, a slot's), held by a test that refuses the memory.
 
 - [ ] **The ARM Linux runners' class names no CPU.** The suite reads the
   CPU model from `model name` in `/proc/cpuinfo`, which Linux on ARM does
@@ -482,16 +840,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   was left out. Done when an ARM Linux row's class names its CPU (the
   implementer and part `/proc/cpuinfo` does print), the rows already
   banked keep the class they have, and a test holds both.
-
-- [ ] **A verdict on a hosted class.** `ci`'s `quick` lands on whichever
-  host the hour gives each runner's label, five x86 CPU models so far, and
-  a class short of the window's ten rows is a thin band: read, reported,
-  and failed on by a kill alone (`bench/DESIGN.md`, "The gate"). No hosted
-  class holds ten quick rows, and no class of the `full` scale does, so a
-  change's measurement gives no verdict of the engine there, and a step is
-  caught where a class is deep. Done when a hosted
-  `quick` fails a forged step and passes two sittings of one engine, on a
-  class with no rows of its own.
 
 - [ ] **The merged tree is read only as a branch's.** `ci` runs once a
   change, on its branch with `main` brought in, and nothing runs after the
@@ -693,55 +1041,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   drops or rewrites records as merges pass over them.
 - [ ] **Tracing and replay.** Record a store's operations and replay them
   against another store or engine.
-- [ ] **A log's device errors held on a device that makes them.** A failed
-  log write is written again and a failed log sync kept until reopen
-  (`SyncPolicy`), held only through seams that model Linux's. Done when a
-  dm-flakey or dm-error target under the store's filesystem (a loop device,
-  as `scripts/fscrypt.sh` sets one up) fails the log's writeback mid-stream
-  and the store answers every later commit with it and reopens at a prefix
-  of what it acknowledged; when after ENOSPC it commits once space is freed;
-  and the same for a direct run's file and its helper's sync.
-- [ ] **A log's power cuts held on a device that loses pages.** The tests
-  build each state a power cut leaves by hand, from a copy of the page cache
-  and the engine's trace of its syncs (`Db::trace_wal_syncs`); which states
-  ext4 and xfs reach is reasoned, and the first-sector rule takes a sector
-  to be kept or lost whole. Done when a dm-flakey target that drops
-  unflushed writes, or a dm-log-writes replay, cuts power after a kill, a
-  reopen, a `sync`, a fresh store, a rotation and an unsynced flush, and
-  every open reads what was acknowledged. Design: `docs/engine.md`, "Crash
-  injection".
-- [ ] **A reopen with nothing replayed held to no fdatasync at the
-  syscall.** The tests read the log's syncs through the engine's own trace
-  (`Db::trace_wal_syncs`), so a sync written straight into the open's path
-  records nothing and passes every test; `strace` over
-  `a_reopen_with_nothing_replayed_owes_its_log_no_sync` was read by hand.
-  Done when a test counts the process's fdatasyncs of the store's files
-  across an open, with no seam the path must remember to call.
-- [ ] **A seal's failed sync held on a device.** The tests inject each
-  failure of a seal through seams that skip the step they fail; none has met
-  a real writeback error under a seal, or a directory fsync that fails while
-  the filesystem goes on. Done when a dm-flakey or dm-error target fails a
-  seal's fsync after its readable landing and the store, no manifest naming
-  the seal, reopens to every acknowledged write. A store that writes the
-  failed table again under a new name and goes on is built only if one asks
-  for it.
-- [ ] **A torn manifest slot on a device that tears one.** A publish writes
-  the slot that does not hold the newest manifest known durable, and an open
-  fdatasyncs both as it found them (`SlotChoice`); the tests build the tear
-  by hand (`Db::watch_slot_writes`), and no device here has been seen to
-  tear a slot. Done when a dm-flakey target drops or tears the writes after
-  a chosen point inside a drain with its slot owed and a merge publishing
-  behind it, and the store opens to every acknowledged write. Design:
-  `docs/engine.md`, "The manifest in two slots".
-- [ ] **The open's directory fsync held on a device.** An open that adopts
-  pending segments (`Options::manifest_pending`) fsyncs each, its ordered
-  index under `ord_durable`, and the directory before the slot that names
-  them durable; the tests hold the order through the open's own records
-  (`Db::open_synced_files`, `Db::trace_dir_io`) and, as root, the kernel's
-  page flags, and nothing reads what reached the device. Done when a
-  dm-flakey target that drops unflushed writes cuts the power after such an
-  open and the store reopens with every acknowledged write, the directory
-  fsync removed as the control.
 - [ ] **What a guard does not cover.** A failed directory barrier on the
   writer's path is made good by guards (`vault::guard`) and the writes go
   on, or the store leaves `dir-lost` for the next open to guard and sync.
@@ -936,6 +1235,31 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   `scripts/cost-diff.py` holds declared groups of functions to their net
   against one named base, sums leave padding out, each with a red input, and
   a tree that pays nothing reads green.
+- [ ] **A count that moves between two runs of one source.**
+  `AlignedWriter::stream_hash` reads a few hundred instructions apart
+  between two counts of one binary in the loads and the commits
+  (`cost-red`'s K step read +414 head against head at `4036f56d`), over the
+  64 a function the cost group allows a toggled probe, so a head counted
+  against a base near it can read red on it while every count against
+  `80ca119` reads it about 128,000 down. Done when the instructions that
+  move are named (`--dump-instr=yes` over two runs of one binary) and the
+  count is made the same run to run, or the function is held to a bound of
+  its measured spread.
+- [ ] **A count that moves with its source unchanged.** In `land`,
+  `Reader::patch_block` reads one instruction a call over 283d193e's
+  (+12,465 in 12,5xx calls) with its source and the source of every
+  function it calls or inlines the base's byte for byte: the same 67 call
+  targets with the same counts in both binaries, 3,625 instructions against
+  3,631, `self` spilled at entry and the block that marks the table dirty
+  placed ahead. While the read paths' error sites stood on `vault::context`
+  the same run charged `Reader::raw_scan` two a call and `patch_block`
+  nothing; with them at the base's text it is `patch_block`'s. Cleared: the
+  field `Shared` lost (`maint_gone`) put back, and `merge_due` under one
+  name or two. It stood at f445f15, before the fixes after it. Held to a
+  bound in `scripts/cost-hot.txt`; the hunk is not named. Done when a
+  bisect by hunk of the branch's diff against 283d193e, hand-built since
+  its halves do not compile apart, names the hunk, before the final count
+  against main is read.
 - [ ] **Main's #30 to #33 held under a cipher.** Handles that write a shared
   live table (`Options::shared_writers`), drains answered at the seal's
   readable landing (`drain_answers_readable`), copies claimed by key
@@ -977,7 +1301,7 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   not (keys and values through the API, any file handed to the read-only
   readers or the wasm module); what each `Encryption` mode protects; what
   counts as a vulnerability; what an embedder must do; and what is said and
-  not fixed: the unkeyed index hash, a blob replaced only by rename, the
+  not fixed: a blob replaced only by rename, the
   browser's short-lived read-only credentials and its running `supdb.wasm`
   unhashed; under a kernel key, that a device read at several moments shows
   which blocks changed and can be put back block by block, and that `lock`
@@ -1015,13 +1339,6 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   (`Db::ord_rebuilt`): the cache takes only a form file as one it can do
   without (`pager.rs`, `regenerable`). Done when a failed tag on an ordered
   index is answered by a rebuild, held by a test with a changed byte.
-- [ ] **A segment lent from an unaligned buffer.** The block table's parse
-  and a record tail's refuse bytes not aligned for `BlockRec` or `Ext`
-  (`src/flatindex.rs`), so a valid segment lent from a buffer at an odd
-  address is refused at open ("the block table is not readable"), and six
-  `flatindex` tests fail under Miri for it. Done when the table is read
-  unaligned, or copied where it is not aligned, and a segment opens at every
-  offset of eight.
 - [ ] **`Db::crash` gives back the store's memory.** The tests' crash keeps
   mappings of each store it ends, for good, and a process that crashes
   stores by the thousand runs out of them
@@ -1047,12 +1364,28 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   data races, so nothing fails. Done when `close` and `Drop` join both, or
   each is said detached where it is spawned.
 - [ ] **Miri in a gate.** Miri found the memtable's index freed under a live
-  borrow, fixed since, and runs in no gate. Four tests need their case counts
-  cut under `cfg(miri)`, eight ran out of their ten minutes and were not run
-  again, and two tests of the put index have no verdict
+  borrow, fixed since, and runs in no gate. Every `flatindex` test and
+  `blob::tests::a_segment_reads_wherever_its_bytes_lie` read ok under it, one
+  process a test with `-Zmiri-disable-isolation`, four of them over smaller
+  cases under `cfg(miri)`. The tests of `db::zlz4`, `reserve`, `db::radix`,
+  `db::lockfree`, `db::put_index` and `crypt` that ran out of their ten
+  minutes were not run again, and two tests of the put index have no verdict
   (`release/findings/unsafe/miri.sh` and `release/findings/unsafe.md` at
   `07dec03b`). Done when a group of `scripts/check.sh` outside the default set
   runs the lib's tests under Miri and is green.
+- [ ] **Formal checks beyond the loom models.** The loom group models the
+  pin and epoch rule for freeing a replaced state, the writer and the
+  segment work publishing one `State` by compare-and-swap, the retire
+  lists' sweeps and a stripe's hold, each with a red input that breaks it
+  (`scripts/loom.sh`). The upkeep word's hand-over has no model yet: it
+  would get one, with a red input that removes the ordering it rests on.
+  The readers' decoders and the checks behind each checksum could get Kani
+  harnesses. They would prove, for every input up to a bound, that a decode
+  never panics or reads out of range, and that a flipped byte is an error,
+  never an answer. The order that commit, seal and manifest take could get a
+  small model of the files and the kernel's crash states. Checked
+  exhaustively, it would show that no open takes as durable anything a sync
+  did not cover. The order of these items is the order of their cost.
 - [ ] **`crypt::encrypt` on every platform.** It is compiled under
   `cfg(unix)` alone; elsewhere `encrypt_with_id` is the one writer of an
   envelope. Done when `encrypt` compiles and is tested off Unix.
@@ -1200,6 +1533,158 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   control read as dear as its cold rounds on a quiet machine is named by
   a count taken in the pass that shows it; and a cell the machine refuses
   is a recorded absence in its row, with the run going on.
+- [ ] **One form of a partition.** Where the compact form is on a partition
+  is kept twice: the raw form, and a compressed copy with an index, a filter
+  and crash states of its own, under a controller that reads the group's
+  faults and chooses which copy serves a read. Unpriced: compressed blocks
+  behind the block cache as the one form of a partition, against the two
+  forms, in core and on the bounded roster. Done when that pairing is
+  banked in two sittings and either the second copy and its controller go,
+  or `bench/DESIGN.md` names what the second copy buys and the disk it is
+  willing to lose for it.
+- [ ] **An ordered live table, priced.** The live table is a hash table, so
+  a scan sorts a view of it for each reader and the writer keeps merged
+  blocks current at each commit. Unpriced: a live table kept in key order
+  and read by a merging iterator, which needs neither. Done when it is an
+  arm the suite pairs over the loads, the point reads and the scans beside
+  writes, and the default is the one the pairing reads better.
+- [ ] **A seal threshold that grows with the store.** The live table seals
+  at a size that follows the store's data (`Db::seal_threshold`,
+  `DATA_PER_FILE`), which bounds write amplification with two levels, and
+  with it the table, the log behind it and an open's replay follow the
+  store's size too. Done when a store of a hundred times
+  `Options::seal_bytes` is banked with its live table's bytes, its log's
+  and its open after a kill beside its rates, and either the growth is
+  bounded or `bench/DESIGN.md` names it as the price of two levels.
+- [ ] **An open that reads what it needs.** `Options::key_check` is
+  `KeyCheck::AtOpen` by default, so an open reads every segment whole. Done when an open's
+  time and the bytes it reads are quantities of a row at every rung, with
+  the check on and off, and the default is chosen by them: verified at the
+  open, or at a block's first read with the open's cost flat in the store's
+  size.
+- [ ] **A snapshot's hold against the comparators.** The `snapshot-hold`
+  cell reads what a snapshot held across a rewrite of the store keeps, and
+  the comparators keep less: at a hundred thousand keys supdb kept 5.4
+  bytes on disk and 5.0 anonymous bytes a byte stored, LMDB 1.2 and none,
+  RocksDB 1.0 and none (`bench run --scale quick --top 100000 --bottom
+  100000 --reps 1 --passes load,lag --arms supdb,lmdb,rocksdb-tuned --out
+  DIR`, at `29bb04a0`). A reader's pin holds every state retired after
+  it, whatever the reader goes on to read. Done when the cell is no worse
+  than the comparators' at every rung, or `bench/DESIGN.md` states what is
+  kept as the price of something.
+- [ ] **A library's manners in a host process.** The upkeep thread wakes
+  every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
+  host's heap from a thread of its own (`malloc_trim`); a segment is read
+  through a mapping, so a file cut short under a running store ends the
+  process with `SIGBUS`, which `README.md` says and nothing answers; and
+  `MmapBytes::open` is a safe public function over a mapping another
+  process can change. Done when an idle store's thread sleeps until it is
+  woken, the trim is the caller's to turn on or is held to the store's own
+  memory, `MmapBytes::open` is `unsafe` or the crate's own, and a file cut
+  short is an error at the read that reaches it, or stays the README's
+  contract with the reason it costs a read to answer.
+- [ ] **A stopped store that cannot sleep.** Two shapes, found by reading
+  at `98277838` and not counted, keep the segment work's loop polling for
+  the life of the open once the seal queue is stopped (`Shared::wedge`):
+  under `Options::adaptive_shape`, `Maint::shape_if_read` returns early
+  under the stop and leaves `unshaped_wake` set, so a read after the stop
+  holds `Maint::idle_now` false; and a merge that finishes under the stop
+  is held at its landing (`seal_between_phases` reads `seals_stopped`), so
+  `compacting` stays non-empty until the close joins it. Neither gives a
+  wrong answer: only the sleep is lost. Done when a count says whether each
+  shape keeps the loop awake, and a stopped store in either sleeps, each
+  held by a test red without its fix.
+- [ ] **The forms in the store's own memory.** Branch
+  `claude/review-threads-a54478a-forms`, head `f0fdefde`. The forms'
+  buffers (`FormVec`) live in a heap of the store's own
+  (`db::formheap`), not the global allocator: chunks of a mebibyte, runs of
+  256-byte granules that grow and shrink where they stand, slabs up to 224
+  bytes, dirty and clean free runs apart, and a purge that gives back the
+  whole pages inside free runs, so the store has no need to trim the
+  host's heap. At `f4346b2a` it met the page faults and the resident peak
+  of the lag sweep's full rewrite and missed `convert_build_us`: fitted
+  927 to 1,094 ms (+18%), `supdb-nozpages` 361 to 416 ms (+15%), the cost
+  the allocator's CPU, an ordered set searched and rebalanced at every take
+  and free of a run. `f0fdefde` keeps free runs of up to 64 granules in
+  exact-length bins instead, intrusive lists through each chunk's
+  bookkeeping, dirty and clean apart, a word's bits finding the shortest
+  non-empty bin, with a model test of the reuse order whose four mutants
+  fail it; it is not yet priced. Done when the bins' counts of the
+  allocator's operations, then `convert_build_us` against `f4346b2a` and
+  its base (alternated, two sittings), lag0 and the cost group, read the
+  bar met, and the branch is merged onto the base with the whole gate;
+  if the bins miss, the owner decides between the global allocator with
+  the trim and this heap with the counts of each.
+- [ ] **A failed barrier the rules call kept.** `CLAUDE.md`'s invariant "A
+  failure is kept, never retried" names a failed barrier among what is
+  kept. The source answers a failed directory barrier for a new log or run
+  name with a `.guard` link to each name and the directory synced again,
+  and keeps the failure only where that fails too (`Db::guard_names`);
+  `docs/engine.md` and `docs/design.md` say so. Done when the owner's rule
+  and the source say the same.
+- [ ] **The crate's opening docs as current as the design.** The head of
+  `src/lib.rs` keeps the findings of the first design document, with their
+  figures and the history of which survived, where `CLAUDE.md` holds the
+  crate docs to factual, current and simple, and it calls a seal's output a
+  sorted run, where `docs/glossary.md` gives *run* a key's values and a run
+  of ordered ingest. `ErrorKind::code`'s doc names
+  `wasmapi::supdb_error_kind`, which does not exist: the exports are
+  `supdb_error_kind_ptr` and `supdb_error_kind_len`. Done when the crate
+  root says what `docs/design.md` says of the store, in the glossary's
+  words, and points to it, and `ErrorKind::code` names the exports that
+  exist.
+- [ ] **A cursor that lends in place from the mapped walk.** A scan held as
+  a cursor (`Reader::cursor`) copies each value it hands over, where the
+  callback is lent each value in place, and on the ordered load's store it
+  reads behind LMDB in cells the callback wins in both sittings: the scan
+  on one thread 0.90x in one sitting, the scan on two threads 0.98x and
+  the mixed scan on two threads 0.92x in the other, where the callback
+  reads 1.27-1.96x
+  (`sh bench/scripts/pair.sh supdb-cursor lmdb 300000 --passes load,scan,scan-threaded,mixes,scan-mixed,lag --reps 4`
+  beside the same for `supdb lmdb`, at `9ba8e0d8`). On the shuffled
+  load's store the cursor reads 1.7-1.95x of LMDB at every point. A value
+  is lent only for its callback's length, so the cursor walks a page at
+  a time and copies it; lending in place needs each source's walk to stop
+  and resume between two values in the state the cursor holds --
+  `Blob::scan_at_in`, the block path (`Reader::scan_blocks`) and the
+  merges over pieces and the live table -- with what they lend kept
+  standing until the next value is asked for. `supdb-cursor` is the arm
+  that measures it. Done when the cursor reads at or above LMDB in every
+  scan cell of both loads, in both sittings.
+- [ ] **A scan with the registers it had before the error type.** With
+  every public call answering `supdb::Result` (`69f814ac`),
+  `Reader::scan` on the compact and stride scans moves three values through
+  the stack that it kept in registers: 422,979 instructions of its own
+  over `lag0_probe supdb-nocachezpages 100000 1` toggled on
+  `supdb_bench::engines::supdb_range`, where `c92220ab` reads 414,979, and
+  `Reader::scan` +1.001 an op in `sh scripts/cost.sh 80ca119 scan_z` at
+  `eb36ca7c`, held by a bound in `scripts/cost-hot.txt`. The scan's own
+  conversion of its answer is not it: `scan` answering `io::Result` reads
+  the same. The spill is in a function the change reaches that is inlined
+  into `scan`. Done when that function is named, the spill is taken out,
+  `lag0_probe`'s `scan` reads 414,979 or less, and the bound is gone.
+- [ ] **Wave 1's lines no test reaches.** The code and tests merged after
+  `tests/data/unreached.txt` was measured left 163 functions with lines no
+  test reaches beyond their rows (a whole cover run of ddf5f02d), listed as
+  measured, most of kind `untested`: `Maint::plan_once`, `Db::create` and
+  `Db::open`'s refusals, `Blob::check_as_read`'s lazy key checks among
+  them. Done when each is reached by a test or given the kind its lines
+  are, with its reason, and the list stands at what the tests reach.
+- [ ] **A cover job every change runs.** The cover group runs by hand
+  (`.github/workflows/cover.yml`), since three whole runs of it on one
+  tree do not agree: eighteen functions differ between them within their
+  rows -- `Reader::abandon_by_writer`, `ZFile::seek`,
+  `ZCursor::walk_inner`, `Reader::part_seek_z`,
+  `Reader::memory_census_with`, `Maint::idle_now`, `Maint::fall_asleep`,
+  `Reader::cache_seek_exact`, `Reader::cache_cut`,
+  `Reader::publish_snapshot`, `Seg::may_reach`, `SeqTo::load`,
+  `SnapArena::reserve`, `OrdIndex::top_late`, `Encrypted::keep_with` and
+  the race rows `Db::seal_live`, `Maint::second_look_due` and
+  `Reader::settle_each` -- and `Snapshot::peek`'s row stands for an
+  inlining the instrumented build decides. Done when three whole runs on
+  an unchanged tree agree on every row and the group is back in
+  `ci.yml`.
+
 - [ ] **Readers beside writers that no writer waits for.** Five tests in
   `tests/db.rs` start readers that loop until a stop the writer sets when
   its rounds are done, wait for none of them, and hold the sum of their
@@ -1224,3 +1709,138 @@ a tenth behind its comparator or behind a shape the engine already reaches.
   its readers starved. Done when each holds its readers' reads beside its
   writes by a count the writer waits on, as `shared_table::Beside` does,
   and fails with the wait taken out.
+- [ ] **The cost probes' shape before `testing`.** `scripts/cost.sh` builds
+  the head's probes (`bench/examples/*_probe.rs` and the others that read
+  `supdb_testing`) with `--cfg supdb_testing` and the base's without it:
+  the cfg chooses how a probe pins its options. A base that has the
+  `testing` feature as well is refused ("both sides have the `testing`
+  feature"). So once the cost base moves past the commit that made
+  `testing` a feature, nothing can be counted until that branch is gone.
+  Done when the probes' `cfg(not(supdb_testing))` branches,
+  `bench/build.rs`'s cfg and cost.sh's shape choice are taken out in one
+  commit, and `sh scripts/check.sh cost` counts green against a base that
+  has the feature.
+- [ ] **A cost bound written once a function.** `scripts/cost-hot.txt`
+  holds 42 (probe, function) keys on more than one `~` line, each written
+  when a later change raised the bound again. `scripts/cost-diff.py` holds a
+  function to the largest of its bounds, so the smaller lines and the
+  reasons above them say nothing a count is held to. Done when each key is
+  on one line, its reasons joined above it, and `cost-diff.py` refuses a
+  key named twice, with a red input of its own.
+- [ ] **The install's retry stops at a source it does not need.**
+  `scripts/apt.sh`'s retry runs one `apt-get update`. A 403 from a
+  third-party source the install never reads (packages.microsoft.com on
+  the hosted runners) fails that update, and the job with it, twice in
+  one day of hosted runs. Done when the retry updates only the sources the
+  install reads (or drops the others first), and a red input holds it: a
+  source that answers 403.
+- [ ] **A settle's rewarm under a cipher that left 0.88 of its records
+  mapped.** `a_settles_raw_rewarm_under_a_cipher_asks_for_the_envelopes_and_decrypts_nothing`
+  (`tests/zpages.rs`) failed once in the `stride` group, beside a whole
+  gate's load, in its "late true" case at room 1 GiB: "what came back is
+  mapped: records 0.88, indexes 1.00", against a floor of 0.9. It did not
+  fail alone (0 of 30), as the whole binary (0 of 3), or eight at once (0
+  of 64). A settle's `WILLNEED` that falls short under memory pressure and
+  is never asked again would read exactly so, and an ask of the kernel is
+  held to the kernel's count after it. So the question is whether the
+  engine asks again, not where the test's floor sits. Done when the
+  shortfall is made by its phase (memory pressure held across the settle,
+  with `memory.stat` and `smaps` read beside it), and the engine either
+  asks again up to the count or the floor is shown to be the test's.
+- [ ] **A comparator that leans with its code unchanged.** The quick read
+  (`scripts/alternate.py read`) withholds an engine cell only behind a
+  comparator whose ordered load moved between the builds. When the
+  comparator's code is the same in both builds and its cells lean in a
+  pass, that is a lean of the sitting, and the engine cells of the same
+  pass are no more resolved than the lean. Today they are judged worse:
+  one hosted pairing with no engine code changed between its builds
+  called three threaded-scan cells worse at 0.97-0.98x, while
+  rocksdb-tuned leaned 0.97-0.98x in the same passes. Done when the read
+  holds an engine cell to the lean of the comparators in its pass, and a
+  red input pairs two builds of one engine and a moved suite.
+- [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
+  replays `bench gate` over the banked rows with each row held to only its
+  last N rows of its class, N=3,5,10 by default. By depth, it counts the
+  rows whose comparators read below their band, whose floors were out of
+  band, and whose engine cells were worse. Under the gate as it stands, a
+  class short of a full window of ten is "not judged" (exit 3,
+  `MIN_HISTORY = WINDOW`), so every depth below ten reads nothing. The
+  counts DESIGN.md cites (20, 9 and 7 rows of 46, comparators below their
+  last 3, 5 and 10) hold only at `0a502e0`. Done when the script replays
+  the depth it is asked for through a gate that reads a short band as a
+  report (a flag on `bench gate`, or the script holding the window
+  itself), its self-test feeds it the gate's present answers, and its
+  counts at the default depths are printed beside DESIGN.md's at the
+  commit that prints them.
+- [ ] **A keyed read's cost a source.** Every hash of a key is under a
+  seed, a table's its own and a file's drawn when the file is written
+  (`docs/engine.md`, hashes keyed against chosen keys). A point read with
+  one segment is cheaper for it than under FNV-1a, 439 instructions
+  against 482 at a hundred thousand keys, and each piece beyond it dearer
+  by about 47: 19 for the piece's word (`Seg::word`) and the rest its
+  filter's arithmetic, which one word for every piece let the compiler
+  take once a read. Over three pieces the cold rounds of `read-cold` read
+  965 a get against 865 at `80ca119`
+  (`valgrind --tool=callgrind --collect-atstart=no --toggle-collect='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get' --dump-after='supdb_bench::run::phase_mark' bench ab --arms supdb-heldnoframes,supdb-heldnoframes --size 100000 --one-process --reps 1 --passes load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,read-cold`,
+  the dump of 16,384 gets, the census's and the clock's functions counted
+  out, at `b8468908b` and at `80ca119`); at three hundred thousand keys,
+  where the pieces have fences and the filter is asked before them, the
+  two are level. In the quick gate against `80ca119` at `b8468908b`, two
+  sittings (`ci` runs 49818891242 and 49818968650), `read-cold` reads
+  within a tenth in every arm at every size and `ycsbs-D` at three
+  hundred thousand keys in every arm; `ycsbs-D` at a hundred thousand
+  reads 0.96x to 1.00x across the nine arms, one cell of the eighteen
+  worse (`supdb-nocache`, 0.963x [0.937, 0.993]) and that cell within in
+  the other sitting. Open, each to be priced by a pairing: the filter's
+  finished word and block carried from a piece's ask to its test
+  (`PieceWords`); the order of the asks, which `Reader::read_placed`
+  takes ahead of the live table by a measurement made when an ask cost no
+  hash; a frozen table's seed compared and its word taken again at every
+  probe (`Reader::frozen_hash`); and `Reader::sweep_retired_states`, 99
+  instructions a read against 82 in a state that runs it at each read.
+  Done when the cold rounds' get over three pieces counts no more than
+  `80ca119`'s, with a seed a file kept, or each of the four is priced and
+  turned down in `bench/DESIGN.md`.
+- [ ] **`supdb-ingest`'s read p99 at three hundred thousand keys, 0.94x
+  of `80ca119` in two sittings of three.** The quick gate against
+  `80ca119` read `supdb-ingest`'s `read p99_us` at 300000 worse at
+  `b65bc146f` (0.936x [0.868, 0.987], `ci` run 49699735448) and in one of
+  the two sittings at `b8468908b` (0.939x [0.894, 0.995], run
+  49818968650; 0.990x [0.912, 1.084] in run 49818891242). The arm's read
+  rate at that size reads within in both sittings at `b8468908b`, one
+  thread and three, and the p99 of every other arm at that size within
+  in all three. Nothing is known of it but the cell: not whether the
+  quantity moves by a bucket of the histogram at this latency, nor which
+  change it came with. Done when two sittings of a pairing of the arm
+  alone (`python3 bench/scripts/alternate.py run BASE HEAD OUT --first
+  base|head --rounds 20 -- run --scale quick --reps 1 --top 300000
+  --bottom 300000 --arms supdb-ingest`, then `alternate.py read`) read
+  the cell within, or the read the p99 lands on is named by a count and
+  fixed.
+- [ ] **An install ends where a refresh fails on a source it does not
+  use.** `scripts/apt.sh` tries an install with the lists the host has
+  and fetches them afresh where that fails; where `apt-get update` ends
+  non-zero it stops, and the update ends non-zero when any source
+  refuses, one the packages do not come from included. In `ci` run
+  49818968650 a runner's lists named a `uuid-dev` the archive no longer
+  served, the refresh fetched Ubuntu's lists and was refused by
+  `packages.microsoft.com` (403), and `quick-row (ubuntu-24.04)` ended at
+  its set-up. Done when the second install is tried after a refresh that
+  fetched the lists of the sources its packages come from, and the
+  script's line names the source that refused.
+- [ ] **The piece wait's test never stands in a store of two partitions.**
+  `the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share`
+  runs in one partition, where a merge is in flight four pieces before
+  the top is nothing. In two or more a seal leaves a piece in each, the
+  landing that makes a merge due is the one that takes the top to
+  nothing, and the writer waits through the plan that landing is owed
+  into the merge it starts: the shape the test once deadlocked in, with
+  its own thread the one to let the merge go. The thread that lets it go
+  now waits for a merge at its hold (`Reader::merge_waits_at_landing`)
+  before it counts the writer's parks, and no test holds that condition:
+  in one partition the merge is at the hold before the pieces pass the
+  allowance, so the test cannot tell the condition from none. Held once
+  by hand, the test's body in partitions of eight megabytes with every
+  fsync slowed 30 ms. Done when the test runs a second store in
+  partitions small enough to split inside its five cycles, with what it
+  asserts of the pieces standing said per partition.
