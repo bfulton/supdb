@@ -589,18 +589,20 @@ ran at. `CLAUDE.md` has the rules for measuring and for changing the code.
 
 The index's cost model and the choices beside it draw on these:
 
-- Aggarwal & Vitter, *The Input/Output Complexity of Sorting and Related
-  Problems*, CACM 1988.
-- Brodal & Fagerberg, *Lower Bounds for External Memory Dictionaries*, SODA
-  2003.
-- Athanassoulis et al., *Designing Access Methods: The RUM Conjecture*, EDBT
-  2016.
-- Pătrașcu & Thorup, *Time-Space Trade-Offs for Predecessor Search*, STOC
-  2006.
-- Fredman, Komlós & Szemerédi, *Storing a Sparse Table with O(1) Worst Case
-  Access Time*, JACM 1984.
-- Crotty, Leis & Pavlo, *Are You Sure You Want to Use MMAP in Your Database
-  Management System?*, CIDR 2022.
+- Aggarwal & Vitter, [*The Input/Output Complexity of Sorting and Related
+  Problems*](https://dl.acm.org/doi/10.1145/48529.48535), CACM 1988.
+- Brodal & Fagerberg, [*Lower Bounds for External Memory
+  Dictionaries*](https://dl.acm.org/doi/10.5555/644108.644201), SODA 2003.
+- Athanassoulis et al., [*Designing Access Methods: The RUM
+  Conjecture*](https://openproceedings.org/2016/conf/edbt/paper-12.pdf),
+  EDBT 2016.
+- Pătrașcu & Thorup, [*Time-Space Trade-Offs for Predecessor
+  Search*](https://dl.acm.org/doi/10.1145/1132516.1132551), STOC 2006.
+- Fredman, Komlós & Szemerédi, [*Storing a Sparse Table with O(1) Worst
+  Case Access Time*](https://dl.acm.org/doi/10.1145/828.1884), JACM 1984.
+- Crotty, Leis & Pavlo, [*Are You Sure You Want to Use MMAP in Your
+  Database Management System?*](https://www.cidrdb.org/cidr2022/papers/p13-crotty.pdf),
+  CIDR 2022.
 
 ## The source by file
 
