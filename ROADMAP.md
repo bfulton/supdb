@@ -14,6 +14,21 @@ such citation to its commit.
 
 ## High priority
 
+- [ ] **A sealed log appended behind a hole by a writer from before the
+  open began the next file past it.** Such a writer's open looked past a
+  record of its live log that failed its check, found the record behind
+  it by its nonce's count alone, and appended its life's records behind
+  the hole, which `Db::open` now does not: it begins the next log file.
+  The look past the hole in the file that writer left can find one of its
+  life's records first, by a count that starts again at each life, and
+  refuses it as a batch above the floor. Its open then cuts the file back
+  to the hole, with every commit that life synced; where the life rotated
+  past it, the open refuses with "wal sequence gap" and removes nothing.
+  Done when an open finds such a file and walks it to the records that
+  follow one another past the hole, or refuses it with words that name
+  the hole, held by a test whose store a seam makes with the next file
+  passed over.
+
 - [ ] **A piece of ordered ingest laid below its partition's fence, in a
   store written before the run's open checked it.** Such a writer opened a
   run for a key above the store's greatest and below the last partition's

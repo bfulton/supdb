@@ -3139,6 +3139,144 @@ fn a_bare_log_file_begun_again_holds_the_store_at_every_cut() {
     );
 }
 
+/// A store under a cipher whose live log holds a record that fails its
+/// check -- its length and its nonce's count gone, as a torn write leaves
+/// them -- with records the manifest covers behind it: the open looks past
+/// the hole, finds the record behind it by its nonce's count alone and
+/// takes it, and goes on in the next log file, begun after the last record
+/// its walk kept, appending nothing behind the hole. Appended behind it,
+/// the next life's records changed the walk of the file at the open after:
+/// the look past the hole found one of them first by its count, a batch
+/// above the floor, refused it, and cut the file back to the hole with
+/// every commit the life had synced (seed 1000790 of the fuzz's
+/// `cipher-rollback`). A power cut before any step of that open -- the new
+/// file's creation and header, its directory's barrier, the first commit
+/// acknowledged in it -- or of the commits after it, leaves a store that
+/// opens with what it held and every commit promised since. Held to a
+/// count: cuts were taken before each of those steps, and the open began
+/// the next file.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_reopen_past_a_hole_in_a_sealed_log_appends_nothing_behind_it_at_every_cut() {
+    const NAME: &str = "cut-past-a-hole";
+    let opts = cipher(every(u32::MAX));
+    let d = scratch(&format!("{NAME}-made"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // Each commit one record of the log: where it begins and ends.
+    let mut records = Vec::new();
+    for c in 0..12 {
+        let at = db.wal_durable().2;
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+        records.push((at, db.wal_durable().2));
+    }
+    // The manifest covers those commits, and the log is not rotated under
+    // a cipher: the live file holds them all, and two commits past them
+    // that the open applies, read back and not synced, so that the file
+    // the open closes is loose and the first sync by policy syncs it.
+    db.seal().unwrap();
+    db.settle().unwrap();
+    for c in 12..14 {
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+    }
+    let log = db.wal_durable().0;
+    drop(db);
+    let name = log.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        name, "wal-00000000",
+        "the premise: the live log is the first"
+    );
+    let mut found = files_of(&d);
+    let _ = std::fs::remove_dir_all(&d);
+    let bytes = &mut found.iter_mut().find(|(n, _)| *n == name).unwrap().1;
+    // A record and the two around it, each whole in one page: its head is
+    // its length, then its nonce, eight bytes and a count.
+    let page = 4096u64;
+    let one_page = |&(s, e): &(u64, u64)| s % page >= 16 && s / page == (e - 1) / page;
+    let i = (3..records.len() - 1)
+        .find(|&i| records[i - 1..=i + 1].iter().all(one_page))
+        .expect("the premise: three records whole in a page");
+    let word =
+        |b: &[u8], at: u64| u32::from_le_bytes(b[at as usize..at as usize + 4].try_into().unwrap());
+    for &(s, e) in &records[i - 1..=i + 1] {
+        assert_eq!(
+            u64::from(word(bytes, s)) + 4 + 12 + 16,
+            e - s,
+            "the premise: one record a commit"
+        );
+    }
+    let count = |r: (u64, u64)| word(bytes, r.0 + 12);
+    let (before, hole, after) = (records[i - 1], records[i], records[i + 1]);
+    assert!(
+        count(hole) == count(before) + 1 && count(after) == count(hole) + 1 && count(hole) >= 2,
+        "the premise: the records' counts follow one another past the first two: {} {} {}",
+        count(before),
+        count(hole),
+        count(after)
+    );
+    // The hole: a length past the file's end, so that the look past it
+    // searches by nonce, and a count of zero, which no record of this
+    // life past it has the next of -- a record of the next life's does.
+    let s = hole.0 as usize;
+    bytes[s..s + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    bytes[s + 12..s + 16].copy_from_slice(&0u32.to_le_bytes());
+    let len = bytes.len() as u64;
+
+    // The premise, outside the layer: the open looks past the hole and
+    // holds every commit, cutting nothing of the file.
+    let p = scratch(&format!("{NAME}-premise"));
+    for (n, b) in &found {
+        std::fs::write(p.join(n), b).unwrap();
+    }
+    holds_a_prefix(&p, &opts, 14, 14).unwrap();
+    assert_eq!(
+        std::fs::metadata(p.join(&name)).unwrap().len(),
+        len,
+        "the premise: the open cut nothing of the log, its walk past the hole"
+    );
+    let _ = std::fs::remove_dir_all(&p);
+
+    let mut begun = 0u64;
+    let mut laid = |d: &Path| {
+        begun += u64::from(d.join("wal-00000001").exists());
+        Ok(())
+    };
+    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 14, 8, &mut laid);
+    let next = "wal-00000001";
+    let counts = [
+        cuts.iter()
+            .filter(|w| w.starts_with("create") && w.ends_with(next))
+            .count(),
+        cuts.iter()
+            .filter(|w| w.contains("write") && w.ends_with(next))
+            .count(),
+        cuts.iter()
+            .filter(|w| w.starts_with("fsync") && !w.contains("wal-") && !w.contains("manifest"))
+            .count(),
+        cuts.iter()
+            .filter(|w| w.starts_with("fdatasync") && w.ends_with(next))
+            .count(),
+        cuts.iter()
+            .filter(|w| w.starts_with("fdatasync") && w.ends_with(&name))
+            .count(),
+    ];
+    println!(
+        "{NAME}: {} cuts, before the next file's creation, its writes, a directory's \
+         fsync, its fdatasync and the closed file's {counts:?}; {begun} states with the next file",
+        cuts.len()
+    );
+    assert!(
+        counts.iter().all(|&c| c > 0) && begun > 0,
+        "cuts before the next file's creation, writes, a directory's fsync, its \
+         fdatasync and the closed file's: {counts:?}, {begun} states with it, of {cuts:#?}"
+    );
+}
+
 /// A store under a cipher as a power cut leaves it past a loose rotation:
 /// the first log file as its last sync left it, `k` commits in it, and the
 /// file the rotation began as it stood, whose header's link is the tag of
