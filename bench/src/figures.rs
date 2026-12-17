@@ -15,8 +15,9 @@
 //! reports that the palette is not a saturated categorical one, which is
 //! true and intended.
 
-use crate::cells::{at_rung, standing, Reps, Standing, Verdict};
-use crate::gate::higher_is_better;
+use crate::cells::{
+    at_rung, diagnostic, standing, Reps, Standing, Verdict, READ_AMPLIFICATION, READ_PARTS,
+};
 use crate::row::{Guarantee, Row};
 use crate::run::{FLOOR_ARM, VALUE_SIZE};
 use crate::stats::{Samples, CI_CONF};
@@ -588,7 +589,7 @@ fn ratio_figure(
     if let Some(m) = at("supdb") {
         for comp in ["lmdb-nordahead", "rocksdb-tuned"] {
             // A rate, and the cell's verdict by the one rule.
-            let Some(standing) = at(comp).and_then(|c| standing(true, m, c)) else {
+            let Some(standing) = at(comp).and_then(|c| standing("reads_per_s", m, c)) else {
                 continue;
             };
             parts.push(match said(&standing, pretty(comp)) {
@@ -898,6 +899,10 @@ pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
 pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, Floors) {
     let mut groups: Groups = BTreeMap::new();
     let run = reps_run(row);
+    // (workload, suffix, guarantee, arm, rung) -> the two parts' samples
+    // and unit.
+    type Part<'a> = Option<(&'a Vec<f64>, &'a String)>;
+    let mut parts: BTreeMap<(&str, &str, Guarantee, &str, u64), [Part; 2]> = BTreeMap::new();
     let mut floors = Floors::default();
     for m in row.measurements.iter().filter(|m| {
         !crate::gate::is_audit(&m.workload)
@@ -932,6 +937,46 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
             .entry(m.arm.clone())
             .or_default()
             .push(Point::new(size, &m.samples, run[&(m.arm.as_str(), size)]));
+        // Read amplification's part, by the phase, the arm and the rung
+        // it is of.
+        let part = READ_PARTS
+            .iter()
+            .position(|p| crate::run::count_of(&m.quantity) == Some(*p));
+        if let Some(part) = part {
+            let suffix = &m.quantity[READ_PARTS[part].len()..];
+            parts
+                .entry((
+                    m.workload.as_str(),
+                    suffix,
+                    m.guarantee,
+                    m.arm.as_str(),
+                    size,
+                ))
+                .or_default()[part] = Some((&m.samples, &m.unit));
+        }
+    }
+    // Read amplification (`cells::READ_AMPLIFICATION`): the two parts
+    // summed round by round, where an arm holds both for the same rounds.
+    for ((workload, suffix, guarantee, arm, size), both) in parts {
+        let [Some((own, unit)), Some((rest, _))] = both else {
+            continue;
+        };
+        let whole = run[&(arm, size)];
+        if own.len() != rest.len() || own.len() != whole {
+            continue;
+        }
+        let sum: Vec<f64> = own.iter().zip(rest.iter()).map(|(a, b)| a + b).collect();
+        groups
+            .entry((
+                workload.to_string(),
+                format!("{READ_AMPLIFICATION}{suffix}"),
+                unit.to_string(),
+                guarantee,
+            ))
+            .or_default()
+            .entry(arm.to_string())
+            .or_default()
+            .push(Point::new(size, &sum, whole));
     }
     let mut out = Vec::new();
     for ((workload, quantity, unit, guarantee), mut arms) in groups {
@@ -1006,7 +1051,6 @@ fn figure(
     curves: &[Curve],
     floors: Floors,
 ) -> (String, String) {
-    let up = higher_is_better(quantity).unwrap_or(true);
     let record = row.keys.key_len() + row.value_size;
     let floor = floor_for(workload, quantity, guarantee, floors, record);
     let sizes: Vec<u64> = curves
@@ -1034,7 +1078,7 @@ fn figure(
     let x = |size: u64| LEFT + ((size as f64).log10() - lx0) / (lx1 - lx0) * plot_w;
     let y = |v: f64| TOP + plot_h - (v / ytop) * plot_h;
 
-    let (title, context) = message(workload, guarantee, quantity, curves, smax, up);
+    let (title, context) = message(workload, guarantee, quantity, curves, smax);
     let provenance = format!(
         "{} · {} · {}-{}-{} · {}",
         row.class(),
@@ -1260,14 +1304,15 @@ fn figure(
 /// rounds where a round went far the other way; the name alone where it is level, for
 /// the caller to say; and nothing where the arms have no rounds.
 fn said(standing: &Standing, name: &str) -> Option<(Verdict, String)> {
-    let mean = standing.mean?;
-    let phrase = match standing.verdict {
-        Verdict::Won => format!("{mean:.1}× ahead of {name}"),
-        Verdict::MixedWin => format!("{mean:.1}× ahead of {name} on mixed rounds"),
-        Verdict::Level => name.to_string(),
-        Verdict::MixedLoss => format!("{:.1}× behind {name} on mixed rounds", 1.0 / mean),
-        Verdict::Lost => format!("{:.1}× behind {name}", 1.0 / mean),
-        Verdict::Unpaired => return None,
+    let phrase = match (standing.verdict, standing.mean) {
+        (Verdict::Level, _) => name.to_string(),
+        (Verdict::Won, Some(mean)) => format!("{mean:.1}× ahead of {name}"),
+        (Verdict::MixedWin, Some(mean)) => format!("{mean:.1}× ahead of {name} on mixed rounds"),
+        (Verdict::MixedLoss, Some(mean)) => {
+            format!("{:.1}× behind {name} on mixed rounds", 1.0 / mean)
+        }
+        (Verdict::Lost, Some(mean)) => format!("{:.1}× behind {name}", 1.0 / mean),
+        _ => return None,
     };
     Some((standing.verdict, phrase))
 }
@@ -1287,7 +1332,6 @@ fn message(
     quantity: &str,
     curves: &[Curve],
     top: u64,
-    up: bool,
 ) -> (String, String) {
     let noun = workload_noun(workload);
     let what = match quantity {
@@ -1323,9 +1367,17 @@ fn message(
         "bytes_on_disk_per_byte" => "bytes on disk per byte".to_string(),
         "held_disk_bytes_per_byte" => "bytes on disk kept per byte".to_string(),
         "held_memory_bytes_per_byte" => "anonymous bytes kept per byte".to_string(),
-        q => match crate::run::threads_of(q) {
-            Some(t) => format!("aggregate throughput on {t} threads"),
-            None => q.to_string(),
+        q => match (
+            q.strip_prefix(READ_AMPLIFICATION),
+            crate::run::threads_of(q),
+        ) {
+            (Some(""), _) => "device bytes read per operation, every thread's".to_string(),
+            (Some(suffix), _) => format!(
+                "device bytes read per operation, every thread's ({})",
+                suffix.trim_start_matches('_')
+            ),
+            (None, Some(t)) => format!("aggregate throughput on {t} threads"),
+            (None, None) => q.to_string(),
         },
     };
     let g = match guarantee {
@@ -1339,7 +1391,12 @@ fn message(
     let mut level = Vec::new();
     // The guarantee's own engine arm against each comparator, by the one
     // rule (`cells::standing`).
-    let against = at_rung(up, curves, top).map_or(Vec::new(), |(_, against)| against);
+    // A diagnostic is no cell: its title says what it shows and no more.
+    let against = if diagnostic(quantity) {
+        Vec::new()
+    } else {
+        at_rung(quantity, curves, top).map_or(Vec::new(), |(_, against)| against)
+    };
     for (comp, standing) in against {
         match said(&standing, pretty(comp)) {
             Some((Verdict::Level, name)) => level.push(name),
@@ -1460,6 +1517,16 @@ fn reps_said(row: &Row, workload: &str, quantity: &str, curves: &[Curve]) -> Str
         .filter(|m| curves.iter().any(|c| c.arm == m.arm))
         .map(|m| m.samples.len())
         .collect();
+    // A quantity derived from the row's has no measurement of its own:
+    // its reps are its points'.
+    let counts = if counts.is_empty() {
+        curves
+            .iter()
+            .flat_map(|c| c.points.iter().map(|p| p.samples.len()))
+            .collect()
+    } else {
+        counts
+    };
     let cov = |n: usize| crate::stats::coverage(n, CI_CONF) * 100.0;
     match (counts.first(), counts.last()) {
         (Some(&a), Some(&b)) if a == b => {

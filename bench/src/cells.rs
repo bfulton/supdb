@@ -10,7 +10,7 @@
 //! a class's newest that carries the guarantee (`figures::newest_rows`).
 
 use crate::figures::{comparisons, newest_rows, Curve};
-use crate::gate::{higher_is_better, judged_by_nothing};
+use crate::gate::higher_is_better;
 use crate::row::{Guarantee, Row};
 use crate::stats::Samples;
 use crate::Scale;
@@ -96,10 +96,52 @@ pub struct Standing {
     pub samples: (usize, usize),
 }
 
-/// Whether more of the quantity is better, as the gate has it; a quantity
-/// the gate does not name is read as a rate.
+/// Read amplification: every byte the device reads an operation, on
+/// every thread, the background's included. A bounded row records it as
+/// two counts, the operating threads' own and the rest of the process's
+/// (`READ_PARTS`, `run::COUNTS`), and this is their sum round by round,
+/// under the parts' own suffix (`_3t`, `_lag10pct`): derived where a row
+/// is read (`figures::comparisons`), so every row gives it one way.
+pub const READ_AMPLIFICATION: &str = "device_read_bytes_per_op";
+
+/// The two counts read amplification is the sum of.
+pub const READ_PARTS: [&str; 2] = ["read_bytes_per_op", "bg_read_bytes_per_op"];
+
+/// The suffix of a quantity that is read amplification, or none.
+fn read_amplification(quantity: &str) -> Option<&str> {
+    quantity.strip_prefix(READ_AMPLIFICATION)
+}
+
+/// The one place that says a quantity is no cell (DESIGN.md, "Figures"):
+/// a diagnostic, recorded and drawn, with no verdict against a
+/// comparator and in no count. The cells are the times (rates, latencies)
+/// and three amplifications: read (`READ_AMPLIFICATION`), write (the
+/// load's `device_bytes_per_byte`, the device's bytes written a byte
+/// stored) and space (`bytes_on_disk_per_byte`, the store's files a byte
+/// stored). The diagnostics are a bounded row's five counts an operation
+/// (`run::COUNTS`): which thread read, the faults, the refaults and the
+/// device's latency.
+pub fn diagnostic(quantity: &str) -> bool {
+    crate::run::count_of(quantity).is_some()
+}
+
+/// What a sample of the quantity is raised to before it is read, where
+/// the quantity has such a floor: read amplification under one byte an
+/// operation is one byte, so that a cell both arms read next to nothing
+/// in is level and a round with a zero in it has a factor.
+fn near_zero(quantity: &str) -> Option<f64> {
+    read_amplification(quantity).map(|_| 1.0)
+}
+
+/// Whether more of the quantity is better, as the gate has it, read
+/// amplification by its parts; a quantity the gate does not name is read
+/// as a rate.
 pub fn up(quantity: &str) -> bool {
-    higher_is_better(quantity).unwrap_or(true)
+    let named = match read_amplification(quantity) {
+        Some(suffix) => higher_is_better(&format!("{}{suffix}", READ_PARTS[0])),
+        None => higher_is_better(quantity),
+    };
+    named.unwrap_or(true)
 }
 
 /// Whether `a` is ahead of `b` on average over their rounds, and if so
@@ -128,16 +170,38 @@ fn ahead(up: bool, a: &[f64], b: &[f64]) -> Option<bool> {
 /// and no verdict, where the samples are not the same rounds: the arms
 /// hold different counts, or one holds fewer than the reps it ran, a rep
 /// left out that the samples do not name. No standing at all where either
-/// arm has no median above zero.
-pub fn standing(up: bool, mine: Reps, theirs: Reps) -> Option<Standing> {
-    let m = Samples::new(mine.samples.to_vec()).median();
-    let c = Samples::new(theirs.samples.to_vec()).median();
+/// arm has no median above zero. A quantity with a floor (`near_zero`)
+/// has every sample under it raised to it first, and is level where both
+/// medians are under it.
+pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
+    let up = up(quantity);
+    let floor = near_zero(quantity);
+    let raised = |r: Reps| -> Vec<f64> {
+        r.samples
+            .iter()
+            .map(|v| floor.map_or(*v, |f| v.max(f)))
+            .collect()
+    };
+    let (a, b) = (raised(mine), raised(theirs));
+    let (a, b) = (a.as_slice(), b.as_slice());
+    let samples = (a.len(), b.len());
+    if let Some(f) = floor {
+        let under = |r: Reps| Samples::new(r.samples.to_vec()).median() < f;
+        if under(mine) && under(theirs) {
+            return Some(Standing {
+                verdict: Verdict::Level,
+                factor: 1.0,
+                mean: None,
+                samples,
+            });
+        }
+    }
+    let m = Samples::new(a.to_vec()).median();
+    let c = Samples::new(b.to_vec()).median();
     if !(c > 0.0 && m > 0.0) {
         return None;
     }
     let factor = if up { m / c } else { c / m };
-    let (a, b) = (mine.samples, theirs.samples);
-    let samples = (a.len(), b.len());
     if a.len() != b.len() || a.len() != mine.whole || b.len() != theirs.whole {
         return Some(Standing {
             verdict: Verdict::Unpaired,
@@ -170,7 +234,7 @@ pub fn standing(up: bool, mine: Reps, theirs: Reps) -> Option<Standing> {
 /// its standing against each comparator that has the rung beside it. None
 /// where no arm of the engine's has the rung.
 pub(crate) fn at_rung(
-    up: bool,
+    quantity: &str,
     curves: &[Curve],
     size: u64,
 ) -> Option<(&'static str, Vec<(&'static str, Standing)>)> {
@@ -183,7 +247,7 @@ pub(crate) fn at_rung(
     let (own, mine) = OWN.iter().find_map(|a| Some((*a, at(a)?)))?;
     let against = COMPARATORS
         .iter()
-        .filter_map(|comp| Some((*comp, standing(up, mine, at(comp)?)?)))
+        .filter_map(|comp| Some((*comp, standing(quantity, mine, at(comp)?)?)))
         .collect();
     Some((own, against))
 }
@@ -205,16 +269,6 @@ pub struct Cell {
     pub standing: Standing,
 }
 
-impl Cell {
-    /// Whether the cell is a price and no cell won or lost: a quantity the
-    /// gate judges by nothing (`gate::judged_by_nothing`), the disk's
-    /// bytes, which the design pays for its rates. Listed with its factor,
-    /// and counted apart.
-    pub fn price(&self) -> bool {
-        judged_by_nothing(&self.quantity)
-    }
-}
-
 /// The row's cells at every rung, but for the guarantees in `taken`, which
 /// a newer row of its class gave; and the guarantees this row gave, as
 /// the figures count them: the ones it has a comparison in.
@@ -226,6 +280,9 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
         if !gave.contains(&c.guarantee) {
             gave.push(c.guarantee);
         }
+        if diagnostic(&c.quantity) {
+            continue;
+        }
         let mut sizes: Vec<u64> = c
             .curves
             .iter()
@@ -234,7 +291,7 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
         sizes.sort_unstable();
         sizes.dedup();
         for size in sizes {
-            let Some((own, against)) = at_rung(up(&c.quantity), &c.curves, size) else {
+            let Some((own, against)) = at_rung(&c.quantity, &c.curves, size) else {
                 continue;
             };
             for (comparator, standing) in against {
@@ -278,9 +335,8 @@ fn guarantee_word(g: Guarantee) -> &'static str {
 
 /// The cells of one scale as `bench cells` prints them: class by class,
 /// the rows read, the counts by comparator, and with `list` every cell on
-/// a line of its own. The prices (`Cell::price`) are counted apart, in no
-/// count of won, level or lost, and listed after the cells by their
-/// factors.
+/// a line of its own. A diagnostic (`diagnostic`) is no cell and is not
+/// here.
 pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
     let mut by_class: BTreeMap<&str, Vec<&Cell>> = BTreeMap::new();
     for c in cells {
@@ -309,19 +365,14 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             if of.is_empty() {
                 continue;
             }
-            let prices = of.iter().filter(|c| c.price()).count();
-            let n = |v: Verdict| {
-                of.iter()
-                    .filter(|c| !c.price() && c.standing.verdict == v)
-                    .count()
-            };
+            let n = |v: Verdict| of.iter().filter(|c| c.standing.verdict == v).count();
             let mut own: Vec<&str> = of.iter().map(|c| c.own.as_str()).collect();
             own.sort_unstable();
             own.dedup();
             let _ = writeln!(
                 s,
                 "  {} against {comp}: won {}, mixed win {}, level {}, mixed loss {}, lost {}, \
-                 unpaired {}, of {} cells; {prices} prices",
+                 unpaired {}, of {} cells",
                 own.join(" and "),
                 n(Verdict::Won),
                 n(Verdict::MixedWin),
@@ -329,7 +380,7 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
                 n(Verdict::MixedLoss),
                 n(Verdict::Lost),
                 n(Verdict::Unpaired),
-                of.len() - prices
+                of.len()
             );
         }
         if !list {
@@ -337,9 +388,8 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
         }
         let mut cells = cells;
         cells.sort_by(|a, b| {
-            let key = |c: &'_ Cell| (c.price(), c.guarantee);
-            (key(a), &a.workload, &a.quantity, a.size, &a.comparator).cmp(&(
-                key(b),
+            (a.guarantee, &a.workload, &a.quantity, a.size, &a.comparator).cmp(&(
+                b.guarantee,
                 &b.workload,
                 &b.quantity,
                 b.size,
@@ -351,6 +401,9 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             // each holds where they have not.
             let by = match c.standing.mean {
                 Some(mean) => format!("{mean:>8.3}x over {} rounds", c.standing.samples.0),
+                None if c.standing.verdict == Verdict::Level => {
+                    "next to nothing on both sides".to_string()
+                }
                 None => format!(
                     "{} and {} samples, no rounds",
                     c.standing.samples.0, c.standing.samples.1
@@ -359,11 +412,7 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             let _ = writeln!(
                 s,
                 "  {:<10} {by}, medians {:.3}x  {} against {}  {}  {} {} at {} keys",
-                if c.price() {
-                    "price"
-                } else {
-                    c.standing.verdict.word()
-                },
+                c.standing.verdict.word(),
                 c.standing.factor,
                 c.own,
                 c.comparator,
@@ -453,7 +502,16 @@ mod tests {
             samples,
             whole: samples.len(),
         };
-        standing(up, reps(mine), reps(theirs))
+        standing(named(up), reps(mine), reps(theirs))
+    }
+
+    /// A quantity of each direction: a rate and a cost.
+    fn named(up: bool) -> &'static str {
+        if up {
+            "reads_per_s"
+        } else {
+            "p50_us"
+        }
     }
 
     fn word(up: bool, mine: &[f64], theirs: &[f64]) -> &'static str {
@@ -603,7 +661,7 @@ mod tests {
         let reps = |samples, whole| Reps { samples, whole };
         let (m, c) = ([300.0; 5], [100.0; 5]);
         let unpaired = |mine, theirs| {
-            let s = standing(true, mine, theirs).expect("a standing");
+            let s = standing("reads_per_s", mine, theirs).expect("a standing");
             assert_eq!(
                 (s.verdict, s.factor, s.mean),
                 (Verdict::Unpaired, 3.0, None)
@@ -617,7 +675,7 @@ mod tests {
         assert_eq!(unpaired(reps(&m[..4], 4), reps(&c[..4], 5)), (4, 4));
         assert_eq!(unpaired(reps(&m[..4], 5), reps(&c[..4], 4)), (4, 4));
         // And whole on both sides, it has its rounds.
-        let s = standing(true, reps(&m[..4], 4), reps(&c[..4], 4)).expect("a standing");
+        let s = standing("reads_per_s", reps(&m[..4], 4), reps(&c[..4], 4)).expect("a standing");
         assert_eq!(s.verdict, Verdict::Won);
     }
 
@@ -638,6 +696,255 @@ mod tests {
         );
         assert_eq!(word(true, &[100.0; 3], &[0.0, 50.0, 50.0]), "won");
         assert_eq!(word(true, &[0.0, 50.0, 50.0], &[100.0; 3]), "lost");
+    }
+
+    /// The cells are the times and three amplifications; a bounded
+    /// row's counts an operation are diagnostics, under any suffix, and
+    /// read amplification, their sum, is not.
+    #[test]
+    fn a_count_an_operation_is_a_diagnostic_and_an_amplification_is_a_cell() {
+        for q in [
+            "read_bytes_per_op",
+            "bg_read_bytes_per_op",
+            "bg_read_bytes_per_op_3t",
+            "majfaults_per_op",
+            "refaults_per_op_lag10pct",
+            "read_us_per_io",
+        ] {
+            assert!(diagnostic(q), "{q}");
+        }
+        for q in [
+            "reads_per_s",
+            "p99_us",
+            "open_ms",
+            "device_bytes_per_byte",
+            "bytes_on_disk_per_byte",
+            READ_AMPLIFICATION,
+            "device_read_bytes_per_op_3t",
+        ] {
+            assert!(!diagnostic(q), "{q}");
+        }
+        // Every one of the five counts is a diagnostic: a count the suite
+        // gains is one until this says otherwise.
+        assert!(crate::run::COUNTS.iter().all(|(q, _)| diagnostic(q)));
+        // An amplification is a cost, read amplification by its parts'
+        // direction under its suffix.
+        for q in [
+            "device_bytes_per_byte",
+            "bytes_on_disk_per_byte",
+            READ_AMPLIFICATION,
+            "device_read_bytes_per_op_lag1pct",
+        ] {
+            assert!(!up(q), "{q}");
+        }
+    }
+
+    /// Read amplification under one byte an operation is one byte: a cell
+    /// both arms read next to nothing in is level, by their medians, and
+    /// a round with nothing read in it still has its factor.
+    #[test]
+    fn read_amplification_next_to_nothing_on_both_sides_is_level() {
+        let read = |mine: &[f64], theirs: &[f64]| {
+            let reps = |samples| Reps { samples, whole: 3 };
+            standing(READ_AMPLIFICATION, reps(mine), reps(theirs)).expect("a standing")
+        };
+        let s = read(&[0.0, 0.0, 0.004], &[0.9, 0.0, 0.5]);
+        assert_eq!(
+            (s.verdict, s.mean, s.samples),
+            (Verdict::Level, None, (3, 3))
+        );
+        // Both medians under a byte, whatever one round read.
+        assert_eq!(read(&[0.5, 0.5, 900.0], &[0.9; 3]).verdict, Verdict::Level);
+        // A median at the byte is not under it, and the rounds are read,
+        // each side's under a byte as a byte.
+        let s = read(&[1.0, 1.0, 900.0], &[0.9; 3]);
+        assert_eq!(s.verdict, Verdict::Lost);
+        assert!((s.mean.expect("rounds") - 900f64.powf(-1.0 / 3.0)).abs() < 1e-12);
+        // Nothing read against something read is a factor, not no cell.
+        let s = read(&[0.0; 3], &[500.0, 0.0, 500.0]);
+        assert_eq!((s.verdict, s.factor), (Verdict::Won, 500.0));
+        assert_eq!(read(&[500.0; 3], &[0.0; 3]).verdict, Verdict::Lost);
+        // And no other quantity has the floor: a cost of nothing on both
+        // sides has no standing, as before.
+        let reps = |samples| Reps { samples, whole: 3 };
+        assert!(standing("p50_us", reps(&[0.0; 3]), reps(&[0.0; 3])).is_none());
+    }
+
+    /// A bounded row's read amplification is its two read counts summed
+    /// round by round, under their suffix, and is the cell; the counts
+    /// themselves are in no cell. The owner's example: RocksDB's
+    /// background read next to nothing and its own threads the most.
+    #[test]
+    fn read_amplification_is_the_two_counts_summed_and_the_counts_are_no_cells() {
+        let r = row(
+            "20260101T000000Z",
+            &[
+                (
+                    "supdb",
+                    Durable,
+                    "read",
+                    "read_bytes_per_op",
+                    10_000,
+                    &[121.0, 125.0, 140.0],
+                ),
+                (
+                    "supdb",
+                    Durable,
+                    "read",
+                    "bg_read_bytes_per_op",
+                    10_000,
+                    &[57.0, 52.0, 73.0],
+                ),
+                (
+                    "rocksdb-tuned-lz4",
+                    Durable,
+                    "read",
+                    "read_bytes_per_op",
+                    10_000,
+                    &[440.0, 415.0, 505.0],
+                ),
+                (
+                    "rocksdb-tuned-lz4",
+                    Durable,
+                    "read",
+                    "bg_read_bytes_per_op",
+                    10_000,
+                    &[0.004, 0.0, 0.004],
+                ),
+                (
+                    "supdb",
+                    Durable,
+                    "read",
+                    "majfaults_per_op",
+                    10_000,
+                    &[0.5; 3],
+                ),
+                (
+                    "rocksdb-tuned-lz4",
+                    Durable,
+                    "read",
+                    "majfaults_per_op",
+                    10_000,
+                    &[0.1; 3],
+                ),
+                // Under a suffix, and an arm that holds one part of the
+                // two, or the two for different rounds, has no sum.
+                (
+                    "supdb",
+                    Durable,
+                    "scan",
+                    "read_bytes_per_op_3t",
+                    10_000,
+                    &[10.0; 3],
+                ),
+                (
+                    "supdb",
+                    Durable,
+                    "scan",
+                    "bg_read_bytes_per_op_3t",
+                    10_000,
+                    &[30.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "scan",
+                    "read_bytes_per_op_3t",
+                    10_000,
+                    &[80.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "scan",
+                    "bg_read_bytes_per_op_3t",
+                    10_000,
+                    &[0.0; 3],
+                ),
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "scan",
+                    "read_bytes_per_op_3t",
+                    10_000,
+                    &[80.0; 3],
+                ),
+                (
+                    "lmdb-nordahead",
+                    Durable,
+                    "scan",
+                    "read_bytes_per_op_3t",
+                    10_000,
+                    &[80.0; 3],
+                ),
+                (
+                    "lmdb-nordahead",
+                    Durable,
+                    "scan",
+                    "bg_read_bytes_per_op_3t",
+                    10_000,
+                    &[1.0; 2],
+                ),
+            ],
+        );
+        let (cells, _) = of_row("c", &r, &[]);
+        let got: Vec<String> = cells
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {} {} {} {:.3}",
+                    c.comparator,
+                    c.workload,
+                    c.quantity,
+                    c.standing.verdict.word(),
+                    c.standing.mean.unwrap_or(f64::NAN)
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "rocksdb-tuned-lz4 read device_read_bytes_per_op won 2.395",
+                "lmdb scan device_read_bytes_per_op_3t won 2.000",
+            ]
+        );
+        // And in the figures: read amplification's title says the
+        // verdict, a diagnostic's says what it shows and no more.
+        let dir =
+            std::env::temp_dir().join(format!("supdb-bench-cells-amp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        r.write(&dir).expect("the row is written");
+        let drawn = crate::figures::render_all(&dir, &dir.join("figures"), Scale::Quick)
+            .expect("the figures draw");
+        let title = |name: &str| {
+            let of: Vec<&str> = drawn
+                .iter()
+                .filter(|d| d.path.file_name().is_some_and(|f| f == name))
+                .map(|d| d.title.as_str())
+                .collect();
+            // The class's own and the copy under `latest`.
+            assert!(
+                !of.is_empty() && of.iter().all(|t| *t == of[0]),
+                "{name}: {of:?}"
+            );
+            of[0].to_string()
+        };
+        assert_eq!(
+            title("quick-read-device_read_bytes_per_op-durable.svg"),
+            "At 10⁴ keys supdb is 2.4× ahead of RocksDB (LZ4)"
+        );
+        for name in [
+            "quick-read-read_bytes_per_op-durable.svg",
+            "quick-read-bg_read_bytes_per_op-durable.svg",
+            "quick-read-majfaults_per_op-durable.svg",
+        ] {
+            let t = title(name);
+            assert!(
+                !t.contains("ahead") && !t.contains("behind") && !t.contains("level"),
+                "{t}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A row's cells: every rung, each guarantee's own arm against the
@@ -729,7 +1036,7 @@ mod tests {
                     &[90.0, 300.0, 300.0],
                 ),
                 ("lmdb", Durable, "ycsb-A", "ops_per_s", 10_000, &[100.0; 3]),
-                // The disk's bytes: a price, whichever way it reads.
+                // The disk's bytes: a cell, and here a lost one.
                 (
                     "supdb",
                     Durable,
@@ -799,24 +1106,18 @@ mod tests {
         assert!(cells
             .iter()
             .all(|c| c.class == "c" && c.utc == r.utc && c.sha == r.sha));
-        // The price is the quantity the gate judges by nothing, and it
-        // keeps the verdict the one function gives it.
-        let prices: Vec<&str> = cells
-            .iter()
-            .filter(|c| c.price())
-            .map(|c| c.quantity.as_str())
-            .collect();
-        assert_eq!(prices, ["bytes_on_disk_per_byte"]);
+        // The stored bytes are a cell like any other, here a lost one,
+        // and the counts are of every cell.
         let text = render(Scale::Quick, &cells, true);
         assert!(
             text.contains(
-                "  supdb against lmdb: won 2, mixed win 1, level 0, mixed loss 0, lost 1, unpaired 1, of 5 cells; 1 prices\n"
+                "  supdb against lmdb: won 2, mixed win 1, level 0, mixed loss 0, lost 2, unpaired 1, of 6 cells\n"
             ),
             "{text}"
         );
         assert!(
-            text.ends_with(
-                "  price         0.500x over 3 rounds, medians 0.500x  supdb against lmdb  durable  load \
+            text.contains(
+                "  lost          0.500x over 3 rounds, medians 0.500x  supdb against lmdb  durable  load \
                  bytes_on_disk_per_byte at 10000 keys\n"
             ),
             "{text}"
@@ -919,8 +1220,8 @@ mod tests {
             format!(
                 "quick {class}\n  durable from the row 20260102T000000Z-2026010\n  buffered from the row \
                  20260101T000000Z-2026010\n  supdb against lmdb: won 1, mixed win 0, level 0, mixed loss 0, lost 0, unpaired 1, of 2 \
-                 cells; 0 prices\n  supdb-ingest against lmdb-nosync: won 1, mixed win 0, level 0, mixed loss 0, lost 0, unpaired 0, of 1 \
-                 cells; 0 prices\n  won           2.000x over 3 rounds, medians 2.000x  supdb against lmdb  durable  read \
+                 cells\n  supdb-ingest against lmdb-nosync: won 1, mixed win 0, level 0, mixed loss 0, lost 0, unpaired 0, of 1 \
+                 cells\n  won           2.000x over 3 rounds, medians 2.000x  supdb against lmdb  durable  read \
                  reads_per_s at 10000 keys\n  unpaired   3 and 2 samples, no rounds, medians 5.000x  supdb \
                  against lmdb  durable  read-cold reads_per_s at 10000 keys\n  won           3.000x over 3 \
                  rounds, medians 3.000x  supdb-ingest against lmdb-nosync  buffered  load ops_per_s at \
@@ -1013,7 +1314,8 @@ mod tests {
             ],
         );
         let (comparisons, _) = comparisons(&r, &[]);
-        let (own, against) = at_rung(true, &comparisons[0].curves, 30_000).expect("the top rung");
+        let (own, against) =
+            at_rung("reads_per_s", &comparisons[0].curves, 30_000).expect("the top rung");
         assert_eq!(own, "supdb");
         let said: Vec<(&str, Verdict)> = against.iter().map(|(c, s)| (*c, s.verdict)).collect();
         assert_eq!(
