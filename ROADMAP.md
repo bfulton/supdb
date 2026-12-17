@@ -33,6 +33,22 @@ such citation to its commit.
   Done when a fix holds the four seeds, 1023652 with the three, each at
   the phase that decides it, and the `cipher` and `cipher-rollback` sets over 1000000..1050000.
 
+- [ ] **A hole in a sealed log that swallowed more than one record, under
+  the nonces the kernel's generator draws.** The look past a record that
+  failed its check (`LogCipher::by_nonce`) finds the record behind it by
+  its nonce: under the failed record's prefix and a greater count, or the
+  last opened record's, or by a count alone, the next of the failed
+  record's or the one past the last opened record's. Where each nonce's
+  eight bytes come from the kernel's generator (`Nonces`, the vDSO), the
+  prefix names no open, and only the count can find a record. Where the
+  hole spans two records or more, the record behind it has neither of
+  those counts. Then the look finds nothing, or a later life's record,
+  which it refuses as above the floor. The walk ends at the hole and the
+  open cuts the file there, with whatever stands behind it. Done when a
+  test builds such a hole, with synced commits behind it under a held
+  log, and the open either holds them or refuses in words that say a
+  durable commit is missing, leaving the directory as it found it.
+
 - [ ] **A piece of ordered ingest laid below its partition's fence, in a
   store written before the run's open checked it.** Such a writer opened a
   run for a key above the store's greatest and below the last partition's

@@ -8731,17 +8731,39 @@ impl Wal {
                 // sequence the cut batch holds is below the first the taken
                 // record holds, which is covered, so nothing the open applies
                 // goes with it.
-                let whole = wal_whole_end(&frames, seed);
+                let (whole, held) = wal_whole_end(&frames, seed);
                 frames.truncate(whole);
                 opened.ends.retain(|&(plain_end, _)| plain_end <= whole);
-                match enc.open_past(
+                // The record taken past the failed one begins a batch above
+                // every sequence the records before it hold: a sealed file's
+                // records rise with their place, each life appending from
+                // where its open's walk ended, so the records between that
+                // the look passes over are below the one it takes, and below
+                // `from` with it. One at or below what the walk holds is of
+                // another history than the records before it, and the open
+                // is refused rather than go on from it.
+                let mut behind = None;
+                let taken = enc.open_past(
                     &buf,
                     &mut opened,
                     &mut |n| budget.spend(n),
                     &mut frames,
-                    |plain| wal_batch_first(plain, seed).map(|s| s <= from),
-                ) {
-                    Ok(true) => continue,
+                    |plain| match wal_take_past(plain, seed, held, from) {
+                        Ok(take) => take,
+                        Err(s) => {
+                            behind = Some(s);
+                            Some(false)
+                        }
+                    },
+                );
+                if let Some(s) = behind {
+                    return Err(Wal::not_rising(id, s, held.unwrap_or(0)));
+                }
+                match taken {
+                    Ok(true) => {
+                        v.looked_past();
+                        continue;
+                    }
                     Ok(false) => break,
                     Err(_) if budget.spent() => break,
                     Err(e) => return Err(e),
@@ -8925,6 +8947,20 @@ impl Wal {
             "refused: the log's history ends at sequence {reached}, and a page of the log \
              says every commit below sequence {named} was on the device when it was written: \
              a durable commit is missing; nothing was removed"
+        ))
+    }
+
+    /// The open's refusal where the record a walk of a sealed log took
+    /// past a failed one begins a batch at sequence `s`, at or below `held`,
+    /// the greatest the records before the failed one hold: the file's
+    /// records do not rise with their place.
+    #[cfg(feature = "cipher")]
+    #[cold]
+    fn not_rising(id: u64, s: u64, held: u64) -> std::io::Error {
+        err(&format!(
+            "refused: wal-{id:08} holds past a record that failed its check a batch from \
+             sequence {s}, at or below sequence {held}, which the records before it hold: \
+             the log holds two histories of the store; nothing was removed"
         ))
     }
 
@@ -9237,13 +9273,15 @@ thread_local! {
 /// Where the last whole batch of a log's frames, `plain` (behind a plain
 /// header, as `replay_frames` reads them), ends under `seed`: past the last
 /// commit frame whose own CRC and whose batch's verify, read along the
-/// frames' lengths from the header to the first that does not.
+/// frames' lengths from the header to the first that does not; and that
+/// commit frame's sequence, the greatest the whole batches hold.
 #[cfg(feature = "cipher")]
-fn wal_whole_end(plain: &[u8], seed: u32) -> usize {
+fn wal_whole_end(plain: &[u8], seed: u32) -> (usize, Option<u64>) {
     #[cfg(test)]
     WHOLE_ENDS.with(|n| n.set(n.get() + 1));
     let (mut q, mut start) = (WAL_MAGIC.len(), WAL_MAGIC.len());
     let mut whole = q.min(plain.len());
+    let mut last = None;
     while plain.len().saturating_sub(q) >= FRAME_HEADER {
         let len = u32::from_le_bytes(plain[q..q + 4].try_into().unwrap()) as usize;
         let Some(end) = (q + FRAME_HEADER).checked_add(len) else {
@@ -9253,19 +9291,20 @@ fn wal_whole_end(plain: &[u8], seed: u32) -> usize {
             break;
         }
         if len == WAL_COMMIT_BODY && plain[q + FRAME_HEADER + 8] == WAL_COMMIT {
-            if wal_commit_at(plain, q, seed).is_none() {
+            let Some(seq) = wal_commit_at(plain, q, seed) else {
                 break;
-            }
+            };
             let want = u32::from_le_bytes(plain[q + FRAME_HEADER + 9..end].try_into().unwrap());
             if crc32(&plain[start..q]) ^ seed != want {
                 break;
             }
             whole = end;
             start = end;
+            last = Some(seq);
         }
         q = end;
     }
-    whole
+    (whole, last)
 }
 
 /// The sequence of the commit frame at `q` in `buf` where it is one whose
@@ -9305,6 +9344,30 @@ fn wal_batch_first(plain: &[u8], seed: u32) -> Option<u64> {
         q = end;
     }
     None
+}
+
+/// What the walk of a sealed log makes of a record its look past a failed
+/// one found, whose frames are `plain` (`LogCipher::open_past`): a record
+/// that begins no batch passed over (`None`), one whose batch begins at
+/// `from` or below taken, one above it refused -- the log ends at the
+/// failed record -- and one whose batch begins at or below `held`, the
+/// greatest sequence the records before the failed one hold, answered
+/// (`Err`) with its first sequence: the records of a sealed file rise with
+/// their place, and one that does not is of another history.
+#[cfg(feature = "cipher")]
+fn wal_take_past(
+    plain: &[u8],
+    seed: u32,
+    held: Option<u64>,
+    from: u64,
+) -> std::result::Result<Option<bool>, u64> {
+    let Some(s) = wal_batch_first(plain, seed) else {
+        return Ok(None);
+    };
+    if held.is_some_and(|h| s <= h) {
+        return Err(s);
+    }
+    Ok(Some(s <= from))
 }
 
 /// The work a look past a sealed log's failed record may spend: bytes
@@ -32918,6 +32981,10 @@ struct Shared {
     /// process saw return covered -- the open's, and while `slot_watching`
     /// is set the segment work's (`SlotWrite::synced`).
     slot_synced: [AtomicU64; 2],
+    /// Whether the open took one manifest slot of two, the other passed
+    /// over or failing its check (`Db::slot_fell_back`).
+    #[cfg(feature = "testing")]
+    slot_fell_back: bool,
     /// A test's: the next seal's directory fsync at its readable landing
     /// fails, as a device error would (`Db::fail_next_seal_dir_sync`).
     fail_seal_dir_sync: std::sync::atomic::AtomicBool,
@@ -52022,6 +52089,8 @@ impl Db {
                 tear_slot: std::sync::atomic::AtomicBool::new(false),
                 fail_slot_sync: std::sync::atomic::AtomicBool::new(false),
                 slot_synced: [AtomicU64::new(0), AtomicU64::new(0)],
+                #[cfg(feature = "testing")]
+                slot_fell_back: false,
                 fail_seal_dir_sync: std::sync::atomic::AtomicBool::new(false),
                 fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
                 fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -52506,9 +52575,11 @@ impl Db {
             },
             _ => (false, Vec::new()),
         };
-        if skipped {
-            slots.remove(0);
-        }
+        let passed_over = if skipped {
+            Some(slots.remove(0).seq)
+        } else {
+            None
+        };
         // A store with no slot to read is no store a creation made, each of
         // which has one from birth: refused before anything is synced,
         // removed or written (`Db::no_slot_refusal`).
@@ -52516,6 +52587,26 @@ impl Db {
             return Err(Db::no_slot_refusal(dir, named, held.is_some())?.into());
         }
         let manifest: Manifest = slots.remove(0);
+        // The slot taken is the newest that checks: the other only where
+        // the newest was passed over for its pending segments, or did not
+        // check -- the write a power cut tore, which is the newer, since a
+        // publish writes the slot an open did not take and the open syncs
+        // both before it writes anything. So the sequence the walk of the
+        // log takes as covered never falls below what an earlier open took
+        // but by damage to a synced slot, and a look past a hole the
+        // earlier open's walk took, below that sequence, is taken again.
+        // A fall back past the other slot is counted (`Db::slot_fell_back`).
+        debug_assert!(
+            passed_over.is_none_or(|s| s > manifest.seq)
+                && slots.first().is_none_or(|o| o.seq < manifest.seq),
+            "the slot taken is the newest that checks and is not passed over"
+        );
+        #[cfg(feature = "testing")]
+        let slot_fell_back = passed_over.is_some()
+            || (slots.is_empty()
+                && slot_files[1 - manifest.slot]
+                    .as_ref()
+                    .is_some_and(|f| f.len().is_ok_and(|n| n > 0)));
         // Both slots made durable as the page cache holds them before
         // anything below unlinks a file the slot read does not name or
         // writes over the other slot: a process kill leaves the page cache
@@ -53624,6 +53715,16 @@ impl Db {
                 }
             }
         }
+        // The live file ends where its walk did, and a cut that put its end
+        // there returned from its sync: this life appends from the walk's
+        // end, behind every record the walk took, so that the look past a
+        // hole at the open after finds what this one's walk found ahead of
+        // anything this life writes (`vault::LogCipher::by_nonce`).
+        debug_assert!(
+            vault::len(&wal_path).map_or(true, |n| n <= valid_len)
+                && (!cut || wal_opened.last() == Some(&(wal_id, valid_len))),
+            "the live log appended from where its walk ended, its cut synced"
+        );
         // A header written now, over a file replay found without one, says
         // whether a file before it is loose.
         let kind = if loose_wals.is_empty() {
@@ -53899,6 +54000,8 @@ impl Db {
             tear_slot: std::sync::atomic::AtomicBool::new(false),
             fail_slot_sync: std::sync::atomic::AtomicBool::new(false),
             slot_synced: [AtomicU64::new(synced[0]), AtomicU64::new(synced[1])],
+            #[cfg(feature = "testing")]
+            slot_fell_back,
             fail_seal_dir_sync: std::sync::atomic::AtomicBool::new(false),
             fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
             fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -66283,6 +66386,16 @@ impl Db {
                 IN_ORDER_WALKS[i][1].load(AtomicOrdering::Relaxed),
             ]
         })
+    }
+
+    /// Whether this open took one of the manifest's two slots with the
+    /// other there and not taken: the other failed its check -- a write a
+    /// power cut tore, or a slot damaged -- or, the newer, was passed over
+    /// for pending segments that did not read whole.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn slot_fell_back(&self) -> bool {
+        self.shared.slot_fell_back
     }
 
     /// Ordered indexes this open found missing, torn or describing another
@@ -89963,5 +90076,205 @@ mod race_held {
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "cipher"))]
+mod cipher_holes {
+    use super::*;
+
+    fn opts() -> Options {
+        Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(9)),
+            sync: SyncPolicy::EveryN(u32::MAX),
+            direct_ingest: false,
+            ..Options::default()
+        }
+    }
+
+    fn key(c: usize) -> Vec<u8> {
+        format!("key-{c:04}").into_bytes()
+    }
+
+    fn val(c: usize) -> Vec<u8> {
+        vec![c as u8; 40 + c % 7]
+    }
+
+    /// Every commit below `n` held once, with its value, and none past it.
+    fn holds(db: &Db, n: usize) -> std::result::Result<(), String> {
+        for c in 0..n + 4 {
+            let mut got = Vec::new();
+            db.read_all(&key(c), |v| got.push(v.to_vec())).unwrap();
+            let want = if c < n { vec![val(c)] } else { Vec::new() };
+            if got != want {
+                return Err(format!(
+                    "commit {c}: {} values held, {} wanted",
+                    got.len(),
+                    want.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A store under a cipher whose live log holds `n` commits a record
+    /// each, the first `covered` behind the manifest: its directory, the
+    /// live log's path, and each record's place in the file.
+    fn store(name: &str, covered: usize, n: usize) -> (PathBuf, PathBuf, Vec<(usize, usize)>) {
+        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(&dir, opts()).unwrap();
+        let mut records = Vec::new();
+        for c in 0..n {
+            if c == covered {
+                db.seal().unwrap();
+                db.settle().unwrap();
+            }
+            let at = db.wal_durable().2 as usize;
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+            records.push((at, db.wal_durable().2 as usize));
+        }
+        let log = db.wal_durable().0;
+        drop(db);
+        assert!(
+            log.file_name().unwrap().to_string_lossy() == "wal-00000000",
+            "the premise: the live log is the first, the log not rotated under a cipher"
+        );
+        (dir, log, records)
+    }
+
+    /// The first record, past the fourth, with the three before it and the
+    /// three after it whole in a page and one record a commit: where a hole
+    /// is made and the records the looks past it find stand.
+    fn hole_at(bytes: &[u8], records: &[(usize, usize)], covered: usize) -> usize {
+        let page = WAL_PAGE as usize;
+        let one_page = |&(s, e): &(usize, usize)| {
+            s % page >= WAL_PAGE_HEAD
+                && s / page == (e - 1) / page
+                && u32::from_le_bytes(bytes[s..s + 4].try_into().unwrap()) as usize + 4 + 12 + 16
+                    == e - s
+        };
+        (4..covered - 4)
+            .find(|&i| records[i - 1..=i + 3].iter().all(one_page))
+            .expect("the premise: records whole in a page about one the manifest covers")
+    }
+
+    fn count(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap())
+    }
+
+    /// A record of a sealed log made a hole: a length past the file's end,
+    /// so that the open's look past it searches by nonce, a nonce no open
+    /// drew, and a count whose next is `next`.
+    fn make_hole(bytes: &mut [u8], at: usize, next: u32) {
+        bytes[at..at + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        bytes[at + 4..at + 12].copy_from_slice(&[0xa5; 8]);
+        bytes[at + 12..at + 16].copy_from_slice(&next.wrapping_sub(1).to_le_bytes());
+    }
+
+    /// The take of a record found past a failed one (`wal_take_past`): one
+    /// whose batch begins above what the records before the failed one
+    /// hold and at the floor or below is taken, one above the floor
+    /// refused, one that begins no batch passed over -- and one whose batch
+    /// begins at or below what the records before hold, which no file whose
+    /// records rise with their place holds, answered with its sequence: a
+    /// record laid out of its order, the input no writer makes, handed in.
+    #[test]
+    fn a_record_past_a_hole_below_what_the_walk_holds_is_answered() {
+        let seed = wal_seed(4);
+        let batch = |seq: u64| {
+            let mut b = Vec::new();
+            wal_frame(&mut b, 0, seq, seed, WAL_PUT, b"k", b"v");
+            wal_frame(&mut b, 0, seq + 1, seed, WAL_COMMIT, b"", b"");
+            b
+        };
+        assert_eq!(
+            wal_take_past(&batch(20), seed, Some(11), 30),
+            Ok(Some(true))
+        );
+        assert_eq!(wal_take_past(&batch(20), seed, None, 30), Ok(Some(true)));
+        assert_eq!(
+            wal_take_past(&batch(31), seed, Some(11), 30),
+            Ok(Some(false))
+        );
+        let mut piece = batch(20);
+        piece.drain(..FRAME_HEADER);
+        assert_eq!(wal_take_past(&piece, seed, Some(11), 30), Ok(None));
+        assert_eq!(wal_take_past(&batch(11), seed, Some(11), 30), Err(11));
+        assert_eq!(wal_take_past(&batch(5), seed, Some(11), 30), Err(5));
+        assert_eq!(
+            Wal::not_rising(0, 5, 11).to_string(),
+            "refused: wal-00000000 holds past a record that failed its check a batch from \
+             sequence 5, at or below sequence 11, which the records before it hold: the log \
+             holds two histories of the store; nothing was removed"
+        );
+    }
+
+    /// The store a writer from before the look's one scan left, reopened
+    /// under it. The hole's nonce names, by its count alone, a record three
+    /// past it, and the last record before it names the one right behind
+    /// it: the old look, the file scanned whole under the hole's nonce
+    /// first, took the farther, and that life went on from where its walk
+    /// ended, its commits appended and synced. The open under the one scan
+    /// takes the nearer -- one the old life's walk passed over -- and the
+    /// store holds what the old life held and everything it committed
+    /// since, each once: what the nearer record and the one after it hold
+    /// is below the sequence the manifest covers, which the replay skips,
+    /// and below every sequence the old life handed out.
+    #[test]
+    fn a_store_an_old_look_appended_behind_a_hole_opens_to_what_it_held() {
+        let (covered, n, more) = (14, 18, 5);
+        let (dir, log, records) = store("old-look", covered, n);
+        let mut bytes = std::fs::read(&log).unwrap();
+        let i = hole_at(&bytes, &records, covered);
+        let (near, far) = (records[i + 1].0, records[i + 3].0);
+        assert!(
+            count(&bytes, records[i - 1].0).wrapping_add(2) == count(&bytes, near),
+            "the premise: the counts follow one another"
+        );
+        let far_count = count(&bytes, far);
+        make_hole(&mut bytes, records[i].0, far_count);
+        std::fs::write(&log, &bytes).unwrap();
+
+        // The old life: the look as a writer from before the one scan made
+        // it, then commits appended behind the hole and synced.
+        vault::OLD_LOOK.with(|c| c.set(true));
+        vault::LOOK_TOOK.with(|t| t.borrow_mut().clear());
+        let mut db = Db::open(&dir, opts()).unwrap();
+        vault::OLD_LOOK.with(|c| c.set(false));
+        let old_took = vault::LOOK_TOOK.with(|t| t.borrow().clone());
+        assert_eq!(
+            old_took.len(),
+            1,
+            "the premise: the old look took one record past the hole"
+        );
+        holds(&db, n).unwrap();
+        for c in n..n + more {
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        drop(db);
+
+        // Under the one scan, twice.
+        for open in 0..2 {
+            vault::LOOK_TOOK.with(|t| t.borrow_mut().clear());
+            let db = Db::open(&dir, opts()).unwrap();
+            let took = vault::LOOK_TOOK.with(|t| t.borrow().clone());
+            assert!(
+                took.len() == 1 && took[0] < old_took[0],
+                "open {open}: the look takes one record, nearer than the old look's: {took:?} \
+                 against {old_took:?}"
+            );
+            assert_eq!(
+                db.cipher_counts().unwrap().looked_past,
+                1,
+                "open {open}: the count"
+            );
+            holds(&db, n + more).unwrap_or_else(|e| panic!("open {open}: {e}"));
+            drop(db);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

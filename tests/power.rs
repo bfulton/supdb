@@ -743,6 +743,15 @@ thread_local! {
     static LAID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The names of runs' files the cuts of this thread laid without.
     static LOST_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether a reopen's history seals and settles after its second commit
+    /// (`reopened_history`), so that a manifest slot is written in it.
+    static SEAL_IN_REOPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a reopen's first fdatasync of a log file is skipped, the
+    /// call answered and nothing synced (`every_step_of_a_reopen`): a
+    /// control's, the sync of the cut the open makes at the walk's end.
+    static SKIP_CUT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The syncs the last matrix under `SKIP_CUT_SYNC` skipped.
+    static CUT_SYNCS_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The commits the last reopen past a kill held (`killed_history`).
     static REPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The options the life after a kill opens under, where they are not
@@ -2904,6 +2913,10 @@ fn reopened_history(
         if every && !s.taken() {
             acked = done;
         }
+        if c == from + 1 && SEAL_IN_REOPEN.with(|v| v.get()) {
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
         if c % 4 == 3 {
             db.sync().unwrap();
             if !s.taken() {
@@ -2931,9 +2944,23 @@ fn every_step_of_a_reopen(
 ) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
+    let skip_cut = || {
+        if SKIP_CUT_SYNC.with(|v| v.get()) {
+            let mut first = true;
+            s.skip(Box::new(move |w, p| {
+                let log = p
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("wal-"));
+                let skip = first && log && w == "fdatasync";
+                first &= !skip;
+                skip
+            }));
+        }
+    };
     lay(&d, found);
     s.restore(Mode::Drop);
     let before = s.steps();
+    skip_cut();
     reopened_history(&d, opts, &s, from, n);
     let total = s.steps() - before;
     assert!(total > 10, "{name}: the reopen took {total} steps");
@@ -2944,6 +2971,7 @@ fn every_step_of_a_reopen(
             s.restore(Mode::Drop);
             lay(&d, found);
             s.restore(Mode::Drop);
+            skip_cut();
             s.cut_at(at);
             let (acked, done) = reopened_history(&d, opts, &s, from, n);
             let cut = s.cut_step();
@@ -2961,6 +2989,9 @@ fn every_step_of_a_reopen(
         if fails.len() >= 3 {
             break;
         }
+    }
+    if SKIP_CUT_SYNC.with(|v| v.get()) {
+        CUT_SYNCS_SKIPPED.with(|v| v.set(s.skipped()));
     }
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
@@ -3137,6 +3168,361 @@ fn a_bare_log_file_begun_again_holds_the_store_at_every_cut() {
         counts.iter().all(|&c| c > 0),
         "cuts before the bare file's truncation and its header's write: {counts:?} of {cuts:#?}"
     );
+}
+
+/// A store's files by name, as `files_of` reads them.
+#[cfg(feature = "cipher")]
+type Files = Vec<(String, Vec<u8>)>;
+
+/// A store under a cipher whose live log holds a record that fails its
+/// check -- its length gone, as a torn write leaves it, and its nonce one
+/// no open drew, whose count names as its next the count of every later
+/// life's second record -- in the middle of the commits the manifest
+/// covers, with the rest of them and two past them behind it: its files,
+/// laid as the device holds them, and the live log's name. Of the store
+/// `holed_store` makes: `covered` commits, the first `seal_at` of them
+/// sealed before the rest; the hole's record past the third.
+#[cfg(feature = "cipher")]
+fn holed_store(name: &str, opts: &Options, seal_at: &[usize], n: usize) -> (Files, usize, Files) {
+    let d = scratch(&format!("{name}-made"));
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    // Each commit one record of the log: where it begins and ends.
+    let mut records = Vec::new();
+    // The manifest's slots as the first seal left them.
+    let mut early = Vec::new();
+    for c in 0..n {
+        if seal_at.contains(&c) {
+            db.seal().unwrap();
+            db.settle().unwrap();
+            if early.is_empty() {
+                early = files_of(&d)
+                    .into_iter()
+                    .filter(|(n, _)| n.starts_with("manifest"))
+                    .collect();
+            }
+        }
+        let at = db.wal_durable().2;
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+        records.push((at, db.wal_durable().2));
+    }
+    let log = db.wal_durable().0;
+    drop(db);
+    let name = log.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        name, "wal-00000000",
+        "the premise: the live log is the first, not rotated under a cipher"
+    );
+    let mut found = files_of(&d);
+    let _ = std::fs::remove_dir_all(&d);
+    let bytes = &mut found.iter_mut().find(|(n, _)| *n == name).unwrap().1;
+    // A record and the two around it, each whole in one page: its head is
+    // its length, then its nonce, eight bytes and a count.
+    let page = 4096u64;
+    let one_page = |&(s, e): &(u64, u64)| s % page >= 16 && s / page == (e - 1) / page;
+    let last = *seal_at.last().unwrap();
+    let after = seal_at.len().checked_sub(2).map_or(0, |i| seal_at[i]);
+    let i = (after.max(3)..last - 1)
+        .find(|&i| records[i - 1..=i + 1].iter().all(one_page))
+        .expect("the premise: three records whole in a page under the last seal");
+    let word =
+        |b: &[u8], at: u64| u32::from_le_bytes(b[at as usize..at as usize + 4].try_into().unwrap());
+    for &(s, e) in &records[i - 1..=i + 1] {
+        assert_eq!(
+            u64::from(word(bytes, s)) + 4 + 12 + 16,
+            e - s,
+            "the premise: one record a commit"
+        );
+    }
+    let s = records[i].0 as usize;
+    bytes[s..s + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    bytes[s + 4..s + 12].copy_from_slice(&[0xa5; 8]);
+    bytes[s + 12..s + 16].copy_from_slice(&0u32.to_le_bytes());
+    (found, i, early)
+}
+
+/// The store `found` opened outside the layer, `n` commits made in it past
+/// the `from` it holds and synced: its files after.
+#[cfg(feature = "cipher")]
+fn a_life_after(
+    name: &str,
+    opts: &Options,
+    found: &[(String, Vec<u8>)],
+    from: usize,
+    n: usize,
+) -> Vec<(String, Vec<u8>)> {
+    let p = scratch(&format!("{name}-life"));
+    for (f, b) in found {
+        std::fs::write(p.join(f), b).unwrap();
+    }
+    let mut db = Db::open(&p, opts.clone()).unwrap();
+    assert_eq!(
+        db.cipher_counts().unwrap().looked_past,
+        1,
+        "the premise: the open looked past the hole"
+    );
+    for c in from..from + n {
+        for j in 0..3 {
+            db.append(&key(c * 3 + j), &val(c * 3 + j));
+        }
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    drop(db);
+    let files = files_of(&p);
+    let _ = std::fs::remove_dir_all(&p);
+    files
+}
+
+/// `found` laid and opened outside the layer: it holds `n` commits, and
+/// its open took one record past the hole.
+#[cfg(feature = "cipher")]
+fn holds_past_the_hole(name: &str, opts: &Options, found: &[(String, Vec<u8>)], n: usize) {
+    let p = scratch(&format!("{name}-premise"));
+    for (f, b) in found {
+        std::fs::write(p.join(f), b).unwrap();
+    }
+    let db = Db::open(&p, opts.clone()).unwrap();
+    assert_eq!(
+        db.cipher_counts().unwrap().looked_past,
+        1,
+        "{name}: the open looked past the hole"
+    );
+    drop(db);
+    holds_a_prefix(&p, opts, n, n).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let _ = std::fs::remove_dir_all(&p);
+}
+
+/// The cuts of a matrix before the calls named, each a count: writes to the
+/// live log, its fdatasyncs, and writes to and fdatasyncs of a manifest
+/// slot.
+#[cfg(feature = "cipher")]
+fn cut_counts(cuts: &[String]) -> [usize; 4] {
+    let live = "/wal-";
+    let of = |call: &str, name: &str| {
+        cuts.iter()
+            .filter(|w| w.starts_with(call) && w.contains(name))
+            .count()
+    };
+    [
+        of("write", live) + of("pwrite", live),
+        of("fdatasync", live),
+        of("write", "manifest") + of("pwrite", "manifest"),
+        of("fdatasync", "manifest"),
+    ]
+}
+
+/// A store under a cipher whose live log holds a hole in the middle of
+/// the commits the manifest covers is opened: the open looks past the hole
+/// and appends behind the records it took there. A power cut before any
+/// step of that open, or of the commits after it -- the life's records
+/// past the hole among them, synced and not -- leaves a store that opens
+/// with what it held and every commit promised since. Held to a count:
+/// cuts were taken before the live log's writes and its syncs.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_reopen_past_a_hole_in_a_sealed_log_holds_the_store_at_every_cut() {
+    const NAME: &str = "cut-past-a-hole";
+    let opts = cipher(every(u32::MAX));
+    let (found, _, _) = holed_store(NAME, &opts, &[12], 14);
+    holds_past_the_hole(NAME, &opts, &found, 14);
+    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 14, 8, &mut |_| Ok(()));
+    let counts = cut_counts(&cuts);
+    println!(
+        "{NAME}: {} cuts, before the live log's writes and fdatasyncs {:?}",
+        cuts.len(),
+        &counts[..2]
+    );
+    assert!(
+        counts[..2].iter().all(|&c| c > 0),
+        "cuts before the live log's writes and fdatasyncs: {counts:?} of {cuts:#?}"
+    );
+}
+
+/// The store a life past a hole in its sealed log appended behind it and
+/// synced, opened again: the look past the hole finds the record the first
+/// life's walk took, ahead of every record the life appended -- one of
+/// which bears the count the hole's nonce names as its next -- and goes on
+/// into them. A power cut before any step of that open or of the commits
+/// after it, which tears this life's records past the hole as well, leaves
+/// a store that opens -- a second time past the hole, and a third -- with
+/// what it held and every commit promised since. Scanned whole under the
+/// hole's nonce first, the look found the life's record ahead of the
+/// first life's, refused it as a batch above the floor, and the open cut
+/// the file back to the hole with every commit the life had synced (seed
+/// 1000790 of the fuzz's `cipher-rollback`).
+#[cfg(feature = "cipher")]
+#[test]
+fn a_second_reopen_past_a_hole_holds_what_the_life_behind_it_synced_at_every_cut() {
+    const NAME: &str = "cut-past-a-hole-again";
+    let opts = cipher(every(u32::MAX));
+    let (made, _, _) = holed_store(NAME, &opts, &[12], 14);
+    let found = a_life_after(NAME, &opts, &made, 14, 6);
+    holds_past_the_hole(NAME, &opts, &found, 20);
+    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut |_| Ok(()));
+    let counts = cut_counts(&cuts);
+    println!(
+        "{NAME}: {} cuts, before the live log's writes and fdatasyncs {:?}",
+        cuts.len(),
+        &counts[..2]
+    );
+    assert!(
+        counts[..2].iter().all(|&c| c > 0),
+        "cuts before the live log's writes and fdatasyncs: {counts:?} of {cuts:#?}"
+    );
+}
+
+/// The store a life past a hole appended behind and synced, with a torn
+/// record laid past its last, so that the open after cuts the log back to
+/// where its walk ended before it appends: with the cut's fdatasync
+/// skipped -- the call answered, nothing synced -- a power cut before any
+/// step of that reopen or of the commits after it still leaves a store
+/// that opens with what it held and every commit promised since. What the
+/// look past the hole rests on is that the life appends from where its
+/// walk ended, behind every record the walk took (asserted where the open
+/// begins its append); the cut's own sync is not it, since the first sync
+/// by policy, which every commit promised since waits on, makes the cut
+/// durable with the records written over it. Held to a count: the syncs
+/// skipped.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_reopen_past_a_hole_holds_the_store_with_its_cut_unsynced_at_every_cut() {
+    const NAME: &str = "cut-past-a-hole-unsynced";
+    let opts = cipher(every(u32::MAX));
+    let (made, _, _) = holed_store(NAME, &opts, &[12], 14);
+    let mut found = a_life_after(NAME, &opts, &made, 14, 6);
+    let log = &mut found
+        .iter_mut()
+        .find(|(n, _)| n == "wal-00000000")
+        .unwrap()
+        .1;
+    log.extend_from_slice(&[0x5c; 200]);
+    SKIP_CUT_SYNC.with(|v| v.set(true));
+    CUT_SYNCS_SKIPPED.with(|v| v.set(0));
+    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut |_| Ok(()));
+    SKIP_CUT_SYNC.with(|v| v.set(false));
+    let skipped = CUT_SYNCS_SKIPPED.with(|v| v.get());
+    println!("{NAME}: {} cuts, {skipped} cuts' syncs skipped", cuts.len());
+    assert!(
+        skipped as usize > cuts.len(),
+        "the cut's sync skipped in every reopen: {skipped} of {}",
+        cuts.len()
+    );
+}
+
+/// The store a life past a hole appended behind it and synced, opened
+/// again, and a seal and its publish in that life: a power cut before
+/// any step of it -- the manifest slot's write, cut and torn, and its
+/// fdatasync among them -- leaves a store that opens with what it held
+/// and every commit promised since. The slot the open after takes is the
+/// newest that checks, and the floor the look past the hole is taken
+/// against never falls below what the open before took. Held to a count:
+/// cuts were taken before the slot's writes and its fdatasync.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
+    const NAME: &str = "cut-past-a-hole-publish";
+    let opts = cipher(every(u32::MAX));
+    let (made, _, _) = holed_store(NAME, &opts, &[12], 14);
+    let found = a_life_after(NAME, &opts, &made, 14, 6);
+    SEAL_IN_REOPEN.with(|v| v.set(true));
+    let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut |_| Ok(()));
+    SEAL_IN_REOPEN.with(|v| v.set(false));
+    let counts = cut_counts(&cuts);
+    println!(
+        "{NAME}: {} cuts, before the live log's writes and fdatasyncs and the slot's {counts:?}",
+        cuts.len()
+    );
+    assert!(
+        counts.iter().all(|&c| c > 0),
+        "cuts before the live log's writes and fdatasyncs and the slot's: {counts:?} of {cuts:#?}"
+    );
+}
+
+/// A store whose live log holds a hole under what its manifest covers,
+/// which a life opened past -- its look taking the record behind the hole
+/// against the manifest's floor -- and appended behind and synced, with its
+/// manifest's slots then put back, on the device, to an earlier publish
+/// whose floor is below the hole: what only damage to a synced slot
+/// leaves, the one way the floor the look is taken against falls. Against
+/// the lower floor the look past the hole refuses the record behind it,
+/// and the walk ends at the hole; the commits behind it -- the ones the
+/// later publish covered and the ones the life synced -- are not cut
+/// silently: the open is refused, in words that say a durable record is
+/// missing, and the directory is left as it was found. And with one slot
+/// damaged the open takes the other, the newest that checks, counted as a
+/// fall back, and holds every commit.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_store_appended_past_a_hole_with_its_slots_put_back_is_refused() {
+    const NAME: &str = "past-a-hole-slots-back";
+    let opts = cipher(every(u32::MAX));
+    let (made, i, early) = holed_store(NAME, &opts, &[8, 16], 18);
+    assert!(
+        i >= 8 && early.len() == 2,
+        "the premise: the hole above the first seal's floor, two slots from it: {i}, {}",
+        early.len()
+    );
+    let found = a_life_after(NAME, &opts, &made, 18, 6);
+    let p = scratch(&format!("{NAME}-open"));
+    let lay_out = |files: &[(String, Vec<u8>)]| {
+        for e in std::fs::read_dir(&p).unwrap().flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+        for (f, b) in files {
+            std::fs::write(p.join(f), b).unwrap();
+        }
+    };
+    // One slot damaged at a time: the other taken.
+    for slot in ["manifest", "manifest.alt"] {
+        let mut files = found.clone();
+        let b = &mut files
+            .iter_mut()
+            .find(|(n, _)| n == slot)
+            .expect("the premise: two slots")
+            .1;
+        let at = b.len() / 2;
+        b[at] ^= 0x40;
+        lay_out(&files);
+        let db = Db::open(&p, opts.clone()).unwrap_or_else(|e| panic!("{slot} damaged: {e}"));
+        assert!(
+            db.slot_fell_back(),
+            "{slot} damaged: the open took the other"
+        );
+        drop(db);
+        holds_a_prefix(&p, &opts, 24, 24).unwrap_or_else(|e| panic!("{slot} damaged: {e}"));
+    }
+    // Both put back to the first seal's.
+    let mut files: Vec<(String, Vec<u8>)> = found
+        .iter()
+        .filter(|(n, _)| !n.starts_with("manifest"))
+        .cloned()
+        .collect();
+    files.extend(early.iter().cloned());
+    lay_out(&files);
+    let before = files_of(&p);
+    let words = match Db::open(&p, opts.clone()) {
+        Ok(db) => {
+            drop(db);
+            let held = holds_a_prefix(&p, &opts, 0, 24);
+            panic!("the slots put back: the open went on, and holds {held:?}")
+        }
+        Err(e) => e.to_string(),
+    };
+    println!("{NAME}: the slots put back: {words}");
+    assert!(
+        words.contains("a durable record is missing")
+            || words.contains("a durable commit is missing"),
+        "the slots put back: {words}"
+    );
+    assert_eq!(
+        files_of(&p),
+        before,
+        "the slots put back: the directory as it was found"
+    );
+    let _ = std::fs::remove_dir_all(&p);
 }
 
 /// A store under a cipher as a power cut leaves it past a loose rotation:

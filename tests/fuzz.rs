@@ -3219,6 +3219,10 @@ struct Stats {
     /// opens. What says a run under a small cache read through one.
     evicted: u64,
     fills: u64,
+    /// Under a cipher: the records the `z` store's opens took past one of
+    /// its log that failed its check (`CipherCounts::looked_past`), summed
+    /// over its opens. What says a run met a hole in a sealed log.
+    looked: u64,
     /// The files the `z` store kept in its data file and the times it
     /// wrote over room a file had given back, summed over its opens: what
     /// says a run under `ZFUZZ_ONEFILE` was of a store in one file.
@@ -3688,6 +3692,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         owed: 0,
         evicted: 0,
         fills: 0,
+        looked: 0,
         one: 0,
         zreads: 0,
         switches: 0,
@@ -4162,6 +4167,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     if let Some(c) = z.cipher_counts() {
                         st.evicted += c.cache.evicted_units;
                         st.fills += c.cache.fills;
+                        st.looked += c.looked_past;
                     }
                     if let Some(c) = z.stats().one {
                         st.one += c.files + c.reused;
@@ -4516,6 +4522,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     if let Some(c) = z.cipher_counts() {
         st.evicted += c.cache.evicted_units;
         st.fills += c.cache.fills;
+        st.looked += c.looked_past;
     }
     if let Some(c) = z.stats().one {
         st.one += c.files + c.reused;
@@ -4645,6 +4652,7 @@ fn run_range() {
     let mut power = [0u64; 5];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
+    let mut looked = 0u64;
     let mut one = 0u64;
     let mut lazy = 0u64;
     let mut returned = 0u64;
@@ -4679,6 +4687,7 @@ fn run_range() {
                 owed += s.owed;
                 evicted += s.evicted;
                 fills += s.fills;
+                looked += s.looked;
                 one += s.one;
                 lazy += s.lazy;
                 returned += s.returned;
@@ -4777,6 +4786,9 @@ fn run_range() {
         bad.push(format!(
             "the paged walks met no deleted key in one of the places a store holds one: {paged:?}"
         ));
+    }
+    if under_cipher() {
+        eprintln!("seeds {from}..{to}: records the z store's opens took past a failed one of its log {looked}");
     }
     if power_on() {
         eprintln!(
