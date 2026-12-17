@@ -4892,30 +4892,26 @@ impl LogCipher {
                 nonces.push((prefix, count(last)));
             }
         }
-        for (i, (prefix, after)) in nonces.into_iter().enumerate() {
-            if prefix.iter().all(|&b| b == 0) {
-                continue;
-            }
-            // The record after the failed one is the next of the open that
-            // wrote it: under its prefix and a count past it where an open
-            // draws one prefix; where it draws eight bytes a nonce from the
-            // kernel's generator (`Nonces`), the count alone says it, the
-            // failed record's next, or past the last that opened, the one
-            // after the failed record's.
-            let next = after.wrapping_add(1 + i as u32);
-            let mut q = p + 1;
-            while q + RECORD_HEAD + TAG <= file.len() {
-                let c = count(q);
-                if (&file[q + 4..q + 12] == prefix && c > after) || c == next {
-                    if let Some(e) = record_end(&flat, q) {
-                        spend(e - q)?;
-                        if self.open_record(&flat, q, plain).is_some() {
-                            return Ok(Some(e));
-                        }
+        let looks: Vec<(&[u8], u32, u32)> = nonces
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (prefix, _))| !prefix.iter().all(|&b| b == 0))
+            .map(|(i, (prefix, after))| (prefix, after, after.wrapping_add(1 + i as u32)))
+            .collect();
+        let mut q = p + 1;
+        while q + RECORD_HEAD + TAG <= file.len() {
+            let c = count(q);
+            if looks.iter().any(|&(prefix, after, next)| {
+                (&file[q + 4..q + 12] == prefix && c > after) || c == next
+            }) {
+                if let Some(e) = record_end(&flat, q) {
+                    spend(e - q)?;
+                    if self.open_record(&flat, q, plain).is_some() {
+                        return Ok(Some(e));
                     }
                 }
-                q += 1;
             }
+            q += 1;
         }
         Ok(None)
     }
