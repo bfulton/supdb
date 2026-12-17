@@ -55,8 +55,15 @@ table() {
     drop) echo "0 $sectors flakey $loop 0 0 1 1 drop_writes" ;;
   esac
 }
+# A swap suspends the device with no freeze of the filesystem (--nolockfs).
+# A suspend freezes by default, and the freeze syncs the filesystem through
+# the table being replaced: under error_writes that sync fails and so does
+# the swap, and under a healthy table it writes back what the case leaves
+# dirty for the failure or the cut to take.
 swap() {
-  table "$1" | sudo dmsetup load "$name" && sudo dmsetup resume "$name" ||
+  table "$1" | sudo dmsetup load "$name" &&
+    sudo dmsetup suspend --nolockfs "$name" &&
+    sudo dmsetup resume "$name" ||
     fail "could not swap the table to $1"
 }
 
