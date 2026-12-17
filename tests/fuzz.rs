@@ -2307,17 +2307,32 @@ fn seal_step(
     // A put, which a seal takes from the table and no run holds.
     let k = pool[rng.below(pool.len())].clone();
     let put = Op::Put(k, format!("seal step {}", STEP.get()).into_bytes());
+    let arm = |d: &mut Db| match kind {
+        0 => d.fail_next_seal_sync(),
+        1 => d.fail_next_seal_dir_sync(),
+        2 => d.fail_next_landing(),
+        _ => d.fail_next_slot_sync(),
+    };
+    // A step a seal comes to is armed on both stores before the batch is
+    // committed: the commit can hand its table to a seal on a background
+    // upkeep at once, which armed after it met the step on one store and
+    // had passed it on the other (seed 1014052 of `rollback`). Nothing
+    // seals between the flush ahead and the batch's commit, so the seal
+    // armed for is the batch's, whoever starts it. A slot's fdatasync is
+    // armed after the commit, which writes a slot of its own where it
+    // seals, and is read store by store (`back`).
+    if row.by_seal {
+        arm(z);
+        arm(r);
+    }
     write(put.clone(), staged, z, r);
     commit_both(z, r, model, staged)?;
     let after = [z.next_seq(), r.next_seq()];
     let mut reached = [false; 2];
     for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
         let name = ["z", "r"][i];
-        match kind {
-            0 => d.fail_next_seal_sync(),
-            1 => d.fail_next_seal_dir_sync(),
-            2 => d.fail_next_landing(),
-            _ => d.fail_next_slot_sync(),
+        if !row.by_seal {
+            arm(d);
         }
         // The calls that bring the segment work to the step, an inline
         // upkeep's included, in turn, each with what its row says it
