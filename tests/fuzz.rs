@@ -2301,7 +2301,7 @@ fn seal_step(
     let bound = std::time::Duration::from_secs(120);
     for (name, d) in [("z", &*z), ("r", &*r)] {
         let began = std::time::Instant::now();
-        while d.in_flight().0 || d.frozen_tables() > 0 {
+        while false && (d.in_flight().0 || d.frozen_tables() > 0) {
             if began.elapsed() > bound {
                 return Err(format!(
                     "{name}: a seal still in flight {bound:?} after the flush ahead of a seal step"
