@@ -789,7 +789,8 @@ class Segment:
 
     def chunked(self, raw, unc, i):
         cs, n = struct.unpack_from("<II", raw, 0)
-        need(cs != 0 and 1 <= n <= 1 << 20 and n == -(-unc // cs), "%s: block %d chunk header" % (self.name, i))
+        # The file's chunk size: 4096, the flags' bits 8-15 being zero (the superblock).
+        need(cs == 4096 and 1 <= n <= 1 << 20 and n == -(-unc // cs), "%s: block %d chunk header" % (self.name, i))
         start = [u32(raw, 8 + 4 * j) for j in range(n + 1)]
         crcs = [u32(raw, 8 + 4 * (n + 1) + 4 * j) for j in range(n)]
         at = 8 + 8 * n + 4

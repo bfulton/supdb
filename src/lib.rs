@@ -176,6 +176,46 @@
 //!     b.record_region_place().map_or(0, |(_, n)| n)
 //! }
 //! ```
+//!
+//! ## Calls from inside a callback
+//!
+//! A read lends its callback each value where it lies, for the length of
+//! the call, and the callback may call the handle it was called through,
+//! to any depth:
+//!
+//! ```no_run
+//! # fn main() -> supdb::Result<()> {
+//! let db = supdb::Db::create(std::path::Path::new("store"), supdb::Options::default())?;
+//! let reader = db.reader()?;
+//! let mut seen = 0;
+//! reader.scan(b"", 10, |key, _value| {
+//!     // A scan and a point read for each value, through the same handle.
+//!     seen += reader.scan(key, 3, |_, _| {}).unwrap();
+//!     reader.read_all(key, |_| {}).unwrap();
+//! })?;
+//! # let _ = seen;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! - A read (`Reader::read_all`, `count`, `scan`, `scan_page`, `cursor`)
+//!   made from inside a read's callback, or while a [`Cursor`] of the handle
+//!   stands, answers what it would outside one. It reads under the
+//!   isolation, and at the state and the commit, the outermost read began
+//!   under. A scan made from inside a scan's callback merges the store's
+//!   sources and takes nothing from the scans' block cache, so a key costs
+//!   it more than it costs the same scan made outside.
+//! - `Reader::snapshot`, `release` and `set_isolation`, called there, are
+//!   the handle's from the call on: a read begun after the call, inside
+//!   the callback or after it, reads as a read begun at the call. The read
+//!   in progress goes on as it began.
+//! - A read of a segment (`Blob::read_all`, `scan`, `SparseBlob::read_exts`
+//!   and the rest) made from inside any read's callback, through the same
+//!   reader or another, answers what it would outside one.
+//! - What a callback is lent is the same bytes until it returns, whatever
+//!   it calls.
+//! - The store's writer is `&mut Db`, which a callback of a read through
+//!   `&Db` does not have.
 
 /// Whether the environment names `$name`, read once a site: the traces and
 /// diagnostics a person asks a test or a probe for (`SUPDB_ZPAGES_TRACE`,
