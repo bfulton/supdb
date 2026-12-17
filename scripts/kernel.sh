@@ -42,6 +42,8 @@ device_says() {
   echo "kernel.sh: what the device says" >&2
   df -h "$mnt" >&2
   df -i "$mnt" >&2
+  [ -n "${dev:-}" ] && sudo dumpe2fs -h "$dev" 2>/dev/null |
+    grep -iE 'state|errors|free|features' >&2
   sudo dmesg | tail -n 80 >&2
 }
 
