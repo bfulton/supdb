@@ -1255,6 +1255,15 @@ scan_at_probe::scans
 # land with `snapshot_to` 1,614 -> 1,246, against main.
 ~scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::build_snapshot 0.08
 ~land: supdb::db::Reader::build_snapshot 0.007
+# `refresh_snapshot_to`, its source and every line it inlines main's,
+# moved by 0ea48c38 (a bisect of the fixes' src onto main, counted on land
+# and work: none at 2edacf89, the whole of the move at 0ea48c38): on land
+# 149,628 -> 159,826, one load more in a loop of 10,169 turns (a value main
+# held in `%rbx` reloaded from its stack slot before `cmp %rcx,0x10(%rax)`),
+# and on work 100,332 -> 105,342, two more a call over 2,500 calls (a
+# constant stored to a stack slot at entry).
+~land: supdb::db::Reader::refresh_snapshot_to 0.11
+~work: supdb::db::Reader::refresh_snapshot_to 0.02
 # A handle's write asks its isolation through the view a move inside a
 # call may have changed (`isolation_now`, fd4bef64): four an operation,
 # 660,000 -> 740,000 against main. Read by instruction, the test of the
