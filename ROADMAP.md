@@ -58,6 +58,59 @@ such citation to its commit.
   rule, taking the dead record once a seal brings the floor up to it.
   Done when a test builds it and the open holds the later life's commits.
 
+- [ ] **An open under a cipher refuses a store whose slot names a log file
+  past one it still replays, behind a log file removed before.** A slot
+  names the oldest log file it needs and that file's link
+  (`Vault::seal_manifest`), and the open holds every other file to the tail
+  of the file listed before it (`replay_view`, and the dry walk before
+  anything is removed). `Maint::slot_needs_log` raises the slot's file past
+  every file waiting to retire, the open's leftovers included, at a slot
+  that does not cover them yet. Where a log file whose records were all
+  below the floor is gone from between, the first file after the gap is
+  held to the tail of the file before the gap, while its own link names the
+  missing file's last record. The open refuses it as a file of another
+  history, though its sequences run on without a hole. Seed 16003249 of
+  `cipher`: slot 7 covers 422 and names wal-00000008; wal-00000002 and
+  wal-00000003 stand, wal-00000004 is gone, and wal-00000005 holds
+  422..441. It is red unforced in 6 of 80 runs at `517a8a8c` and 4 of 60 at
+  `bbe924ff`, and the state its cut laid, banked, is refused in 12 of 12 at
+  each. Done when the slot's link names the file that holds its first
+  record it does not cover, a file of another history is still refused,
+  and that state opens.
+
+- [ ] **The fuzz stages the writer's writes over a shared table, which the
+  engine lands at once.** `Options::shared_writers` stages nothing, the
+  writer's own writes included. `tests/fuzz.rs` stages the writer's `write`
+  and its `put_if`/`delete_if` until the next commit, as it does over the
+  one writer's table. A write that landed in a shared table is sealed with
+  it when the table is frozen. When the writer's next write freezes the
+  table mid-batch, the batch's later writes are staged in the writer's own
+  table. A power cut between the two seals keeps the first part of what
+  the model holds as one batch (seed 16015932 of set `share`, 8 of 12 runs
+  at `bbe924ff`). Done when a writer's write made while either store's
+  live table is shared is taken as a handle's is ("A handle's write is no
+  part of a batch"): what is staged commits first on both stores, and the
+  write is committed alone and in the model as it lands (`power_mark`), so
+  that the two stores' batch boundaries agree whichever of them shares;
+  and when it is settled whether a transaction's commit over a shared table
+  lands whole before the model takes it as one batch.
+
+- [ ] **The fuzz's held-drop reach fails a range that draws few held logs
+  with frames.** Under `ZFUZZ_OPTVARY`, `run_range` (`held_drops`) asks
+  every range of 100 seeds for a drop over commits held unwritten. Only a
+  seed that draws `SyncPolicy::Explicit` with `held_frames` can give one,
+  and about one range in 300 draws too few. `rollback` 16023100..16023200
+  draws 4 such seeds where most ranges draw about 15, none of the 4 draws
+  a drop, and the range fails at every commit: 12 of 12 runs at
+  `bbe924ff` and at `517a8a8cb` (`ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all
+  ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=16023100 ZFUZZ_TO=16023200`,
+  `fuzz_range`). The same holds for the range reaches that carry no
+  `ran >= 24` guard (the rollback and paged-walk reaches), which a range
+  of one seed fails. Done when the count of such seeds is taken from the
+  draws alone, as `frameless` is (`seed_draws`); the drop's draw is
+  certain at the first reopen with commits held in such a seed; and the
+  drop is asked for only where that count is above zero.
+
 - [ ] **A race test that finds the builder ahead already installed.**
   `db::race_held::an_install_that_finds_the_builder_ended_joins_it`
   waits for the builder's thread to end unjoined and, under
