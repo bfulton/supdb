@@ -32,7 +32,7 @@
 supdb::db::Reader::read_all
 supdb::db::Reader::read_all_in
 supdb::db::Reader::part_read_z
-supdb::db::Reader::enter_in
+supdb::db::Reader::enter
 supdb::db::Reader::leave
 supdb::db::Reader::leave_looked
 supdb::db::Reader::advise
@@ -1211,71 +1211,41 @@ scan_at_probe::scans
 # Against 80ca119 +3.001 an op on scan_z and scan_s, +2.916 on
 # scan_long_z and scan_long_s; every probe's whole under 80ca119's.
 ~scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::scan 3.21
-# Calls from inside a callback (the nested scan 0ea48c38, a handle moved
-# inside its own read fd4bef64, the shape both were left in 16277133), as
-# `sh scripts/cost.sh bbe924ff` reads 6591477c against main, where the
-# fixes (#108) are the whole of the engine's difference. The owner
-# accepted the cost.
+# Calls from inside a callback (#108: the nested scan 0ea48c38, a handle
+# moved inside its own read fd4bef64, a file's chunk size 29dcb79f), as
+# `sh scripts/cost.sh bbe924ff` reads this tree against main, where the
+# fixes and what was taken back of them are the engine's whole difference:
+# what stays, each line with its counts at both sides and the commit that
+# leaves it, read by instruction (`--dump-instr=yes`).
 #
-# `Reader::enter` under two names (16277133): the entry is a call that
-# answers nothing, `enter_in`, and the writer's is its own, `enter_writer_in`,
-# which `Db::op` held inline. Against main `enter` reads 24 a read or a
-# scan and `enter_in` 23, the pair -1; on the shared probes 39 and 38, -1.
-# The writer's entry reads 23 an operation on merge and land, where
-# `Db::op` gives back 18 (+23.003 and -18.002 on merge, +23.006 and
-# -18.005 on land: five an operation of the writer's). On work the two
-# names read 11.712 and 11.129 where `enter` read 12.221 and `Db::op`
-# gives back 8.709; on the loads and commits they are counts by the batch.
-~read,read_z,read_s,scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::enter_in 23
-~shared_read,shared_read_mixed,shared_update,shared_update_mixed,shared_rmw,shared_rmw_resized,shared_rmw_appended: supdb::db::Reader::enter_in 38
-~work: supdb::db::Reader::enter_in 11.8
-~work: supdb::db::Reader::enter_writer_in 11.2
-~merge,land: supdb::db::Reader::enter_writer_in 23.01
-~load_durable,load_buffered: supdb::db::Reader::enter_in 0.02
-~load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::Reader::enter_writer_in 0.05
-~commit_durable,commit_buffered,land: supdb::db::Reader::enter_in 0.01
-# The end of a nested call reads the depth's marks (`leave_marked`,
-# fd4bef64): 500 -> 900 over the commits' run against main.
-~commit_durable,commit_buffered: supdb::db::Reader::leave 0.005
-# A scan asks whether it runs inside a scan of its own handle before it
-# takes the handle's snapshot (0ea48c38, as 16277133 left it: one test of
-# the depth, the question itself out of line). On scan and scan_long,
-# five a scan against main: 206,018 -> 211,018 and 206,026 -> 211,026
-# over the run. Read by instruction (`--dump-instr=yes`), every
-# instruction the five add runs once a scan: the depth's test (`cmpl
-# $0x1,X(%rdi)`, `jne`), and three of the register allocation around it,
-# a pointer stored to a stack slot it is reloaded from, a flag stored to
-# a slot where main held it in `%bpl`, and one move between registers.
-# On scan_z and scan_s two (424,979 -> 426,979), on the long ones 2.034
-# (425,633 -> 427,667).
-~scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::scan 5.01
-# `build_snapshot` has a second caller, the nested scan's snapshot
-# (0ea48c38), and is a function of its own where `snapshot_to` held it
-# inline: 73 over a scan run with `snapshot_to` 123 -> 77, and 584 over
-# land with `snapshot_to` 1,614 -> 1,246, against main.
-~scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::build_snapshot 0.08
-~land: supdb::db::Reader::build_snapshot 0.007
-# `refresh_snapshot_to`, its source and every line it inlines main's,
-# moved by 0ea48c38 (a bisect of the fixes' src onto main, counted on land
-# and work: none at 2edacf89, the whole of the move at 0ea48c38): on land
-# 149,628 -> 159,826, one load more in a loop of 10,169 turns (a value main
-# held in `%rbx` reloaded from its stack slot before `cmp %rcx,0x10(%rax)`),
-# and on work 100,332 -> 105,342, two more a call over 2,500 calls (a
-# constant stored to a stack slot at entry).
+# `refresh_snapshot_to`: its source and every line it inlines are main's,
+# by `addr2line -i` over the whole function, with the same call targets;
+# moved by 0ea48c38, by a bisect of the fixes' src onto main counted on
+# land and work (none at 2edacf89, all of it at 0ea48c38). On land
+# 149,628 -> 159,826, one load more a turn of a loop of 10,169 turns (a
+# constant main held in `%rbx` reloaded from its stack slot before `cmp
+# %rcx,0x10(%rax)`), the function laid out apart from main's; on work
+# 100,332 -> 105,342, two more a call over 2,500 calls (a constant stored
+# to a stack slot at entry). The same with the nested scan's keys taken
+# out of `FormsState` and with `build_snapshot` inline again.
 ~land: supdb::db::Reader::refresh_snapshot_to 0.11
 ~work: supdb::db::Reader::refresh_snapshot_to 0.02
-# A handle's write asks its isolation through the view a move inside a
-# call may have changed (`isolation_now`, fd4bef64): four an operation,
-# 660,000 -> 740,000 against main. Read by instruction, the test of the
-# isolation's byte (`cmpb`, `jne`) is a load of the move's byte, its test
-# for none, and the isolation's byte loaded and tested after it.
-~shared_update,shared_update_mixed,shared_rmw,shared_rmw_resized,shared_rmw_appended: supdb::db::Reader::may_write_shared 4
 # An open reads its file's chunk size from the superblock's flags and
-# refuses one it does not know (29dcb79f): eleven an open, 3,478 -> 3,588
-# over land's ten against main.
+# keeps it in the reader (29dcb79f): eleven an open, 3,478 -> 3,588 over
+# land's ten, moves and spills around the field `Blob` gained. The same
+# (3,584) with the size's test folded into the flags' test main makes
+# and the size read with no test of its own.
 ~land: supdb::blob::Blob::open_with 0.004
-# `Db::seal_table` on land, read by its count over the run (eight seals in
-# 100,000 operations: per operation the move prints as +0.000): 5,308 ->
-# 5,356 against main, 48 over the run, six a seal, not isolated to a
-# commit.
+# `Db::seal_table` on land, read by its count over the run (eight seals
+# in 100,000 operations: per operation the move prints as +0.000): 5,308
+# -> 5,364, seven a seal, not isolated to a commit.
 ~land: supdb::db::Db::seal_table 0.002
+# The log's read inside a scan's walk, which reads it no further: the
+# snapshot's borrow tried where it panicked (`Reader::sync_log`, the
+# nested scan's question taken back off the scan's path). On land's
+# filing walk, 87,500 turns, a test of a stack slot (`cmpq $0x0,X(%rsp)`)
+# is a load into a register and a test of it, 6,826,749 -> 6,914,231; the
+# plain borrow there reads main's count and ends the process for a scan
+# inside a scan that files. The scans read the function at -1.026 an op,
+# and work at -0.008.
+~land: supdb::db::Reader::sync_log 0.88

@@ -34277,6 +34277,12 @@ pub struct Reader {
     /// the first unpinned when the second ends.
     depth: std::cell::Cell<u32>,
     isolation: std::cell::Cell<Isolation>,
+    /// The isolation the handle's caller last asked for
+    /// (`isolation_now`): `isolation`, or the one a call inside an
+    /// operation moved the handle to (`moved`), kept beside the two so
+    /// that a question of it is one load, as a question of `isolation`
+    /// was before a handle could be moved.
+    asked: std::cell::Cell<Isolation>,
     /// Whether this handle's snapshot is one its caller took
     /// (`snapshot`), in a store under a cipher: then the handle holds
     /// nothing of the store's files between its reads, and says so to the
@@ -35963,7 +35969,7 @@ impl<'a> Entered<'a> {
     #[inline(always)]
     fn finish_apart<T>(self, r: Result<T>) -> Result<T> {
         let (rd, r) = self.look(r);
-        rd.leave_by(1, false);
+        rd.leave_by(1, false, true);
         r
     }
 
@@ -36183,7 +36189,7 @@ impl Reader {
             },
         )?;
         self.may_write_shared()?;
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         if st.mem.shared.is_none() {
             // As `write_shared` answers a put to the one writer's table.
@@ -36469,7 +36475,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn sharing_read(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.sharing()
     }
 
@@ -36510,7 +36516,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn rewrite_holding(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.state().mem.rewrite_hold.load(AtomicOrdering::Acquire) & 2 != 0
     }
 
@@ -36521,7 +36527,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_rewrites(&self, on: bool) {
-        let _e = self.enter();
+        let _e = self.entered();
         Db::set_hold_bit(&self.state().mem.rewrite_hold, 1, on);
     }
 
@@ -36530,7 +36536,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn live_settled(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.state().mem.settled.load(AtomicOrdering::Acquire)
     }
 
@@ -36570,7 +36576,7 @@ impl Reader {
         };
         write_fits(key, value)?;
         self.may_write_shared()?;
-        let _e = self.enter();
+        let _e = self.entered();
         let mem = &self.state().mem;
         if mem.shared.is_none() {
             // The one writer's table, in a store that shares on demand
@@ -36667,7 +36673,7 @@ impl Reader {
         // As `put` refuses a key or a value past its limit.
         write_fits(key, value)?;
         self.may_write_shared()?;
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         let mem = &st.mem;
         if mem.shared.is_none() {
@@ -38374,50 +38380,54 @@ impl Reader {
     /// is out. The guard ends the read.
     ///
     /// The guard is made here, in the caller, of the handle the caller
-    /// has, and the start itself answers nothing (`enter_in`): an
-    /// operation begun under a move of the handle's isolation leaves the
-    /// start by a jump (`enter_moved`), and a start that answered the
-    /// guard either kept the handle across a call for it, a register
-    /// saved and restored at every operation's start, or answered what
-    /// the jump did, which each caller then took from the answer, an
-    /// instruction an operation (`scripts/cost.sh`, read by instruction).
+    /// has, and the start itself answers nothing (`enter`): an operation
+    /// begun under a move of the handle's isolation leaves the start by a
+    /// jump (`enter_moved`), and a start that answered the guard either
+    /// kept the handle across a call for it, a register saved and
+    /// restored at every operation's start, or answered what the jump
+    /// did, which each caller then took from the answer, an instruction
+    /// an operation (`scripts/cost.sh`, read by instruction).
     #[inline(always)]
+    fn entered(&self) -> Entered<'_> {
+        // The start's own guard given up unended: this one ends the
+        // operation.
+        std::mem::forget(self.enter());
+        Entered { r: self }
+    }
+
+    /// `entered`'s start, out of line, which answers the guard: of the
+    /// jump where the handle was moved (`enter_moved`), and of its own
+    /// handle otherwise. A caller may take it from the answer or make it
+    /// of the handle it has (`entered`), whichever keeps its registers
+    /// as they were before a start could jump.
+    #[inline(never)]
     fn enter(&self) -> Entered<'_> {
-        self.enter_in();
-        Entered { r: self }
+        self.enter_by(1, true)
     }
 
-    /// `enter`'s start, out of line.
-    #[inline(never)]
-    fn enter_in(&self) {
-        self.enter_by(1)
-    }
-
-    /// `enter` for one of the writer's own operations (`Db::op`): deeper
-    /// by `WRITER_OP`, which is how the handle knows it is in one, at the
-    /// cost of the constant it adds and nothing counted beside it.
-    #[inline(always)]
+    /// `entered` for one of the writer's own operations (`Db::op`):
+    /// deeper by `WRITER_OP`, which is how the handle knows it is in one,
+    /// at the cost of the constant it adds and nothing counted beside it.
+    /// The writer's handle is never moved (`move_to` is a handle's with a
+    /// slot), so its start asks nothing of a move.
     fn enter_writer(&self) -> Entered<'_> {
-        self.enter_writer_in();
-        Entered { r: self }
+        self.enter_by(1 + WRITER_OP, false)
     }
 
-    /// `enter_writer`'s start, out of line, as `enter_in` is `enter`'s.
-    #[inline(never)]
-    fn enter_writer_in(&self) {
-        self.enter_by(1 + WRITER_OP)
-    }
-
+    /// An operation's start, `by` deep; `moves` where the handle may
+    /// have been moved (`moved`), which a nested start asks by the bit
+    /// `depth` carries, in the branch only a nested start takes.
     #[inline(always)]
-    fn enter_by(&self, by: u32) {
+    fn enter_by(&self, by: u32, moves: bool) -> Entered<'_> {
         let depth = self.depth.get();
         self.depth.set(depth + by);
         if depth > 0 {
-            if depth >= MOVED {
-                // A jump, and nothing kept across it (`enter`).
+            if moves && depth >= MOVED {
+                // A jump, and nothing kept across it (`entered`).
                 return self.enter_moved(depth & !MARKS);
             }
-            return;
+            debug_assert!(moves || depth < MOVED, "the writer's handle is never moved");
+            return Entered { r: self };
         }
         if self.pin_slot.is_some() {
             // The writer's own: pinned and held, and read as its latest,
@@ -38470,32 +38480,41 @@ impl Reader {
                 }
             }
         }
+        Entered { r: self }
     }
 
     /// The end of an operation the guard ends (`Entered`, `Op`).
     fn leave(&self) {
-        self.leave_by(1, true);
+        self.leave_by(1, true, true);
     }
 
     /// `leave` for a read that has made the end's look itself, inline,
     /// since the look may change what the read answers (`Entered::finish`).
     fn leave_looked(&self) {
-        self.leave_by(1, false);
+        self.leave_by(1, false, true);
     }
 
     /// `leave` for one of the writer's own operations (`Db::op`), which
     /// stands deeper by `WRITER_OP` so that the handle knows it is in one.
+    /// Nothing marks the depth there: the writer's handle is never moved,
+    /// and its operations take `&mut` of the store, so none begins while
+    /// a cursor of its rests (`break_rest`) or inside a read.
     fn leave_writer(&self) {
-        self.leave_by(1 + WRITER_OP, true);
+        self.leave_by(1 + WRITER_OP, true, false);
     }
 
     /// An operation's end, `by` deep, with the census's look at an open
-    /// window where `census` says it is still to make. Inlined into each
-    /// of the three, so neither is a test at run time.
+    /// window where `census` says it is still to make, and the marks
+    /// `depth` may carry asked where `marks` says the end can meet them.
+    /// Inlined into each of the three, so none is a test at run time.
     #[inline(always)]
-    fn leave_by(&self, by: u32, census: bool) {
+    fn leave_by(&self, by: u32, census: bool, marks: bool) {
         let depth = self.depth.get() - by;
         self.depth.set(depth);
+        if depth > 0 && !marks {
+            debug_assert!(depth < RESTED, "a writer's operation ends under a mark");
+            return;
+        }
         if depth > 0 {
             // The depth read again, by a load of its own: tested on the
             // value just stored, the count was kept in a register for it
@@ -39069,6 +39088,7 @@ impl Reader {
             return;
         }
         self.isolation.set(isolation);
+        self.asked.set(isolation);
     }
 
     pub fn isolation(&self) -> Isolation {
@@ -39078,11 +39098,18 @@ impl Reader {
     /// The isolation the handle's caller last asked for: the handle's, or
     /// the one a call inside the operation in progress moved it to
     /// (`moved`).
+    #[inline]
     fn isolation_now(&self) -> Isolation {
-        match self.moved.get() {
-            Some(to) => to.isolation,
-            None => self.isolation.get(),
-        }
+        let asked = self.asked.get();
+        debug_assert!(
+            asked
+                == match self.moved.get() {
+                    Some(to) => to.isolation,
+                    None => self.isolation.get(),
+                },
+            "the isolation asked is the move's, or the handle's"
+        );
+        asked
     }
 
     /// What the handle reads under now, out of its cells.
@@ -39139,6 +39166,7 @@ impl Reader {
             len,
             wm,
         }));
+        self.asked.set(isolation);
         self.depth.set(self.depth.get() | MOVED);
     }
 
@@ -39151,14 +39179,22 @@ impl Reader {
     /// aside.
     #[cold]
     #[inline(never)]
-    fn enter_moved(&self, depth: u32) {
-        let Some(to) = self.moved.get() else { return };
-        let was = self.view();
-        if was != to {
-            self.moved_under
-                .borrow_mut()
-                .push((depth - self.cursors.get(), was));
-            self.set_view(to);
+    fn enter_moved(&self, depth: u32) -> Entered<'_> {
+        if let Some(to) = self.moved.get() {
+            let was = self.view();
+            if was != to {
+                self.moved_under
+                    .borrow_mut()
+                    .push((depth - self.cursors.get(), was));
+                self.set_view(to);
+            }
+        }
+        // Through `black_box`, so that the start answers what the jump
+        // answers and leaves by it: known to be the handle, the answer
+        // was the handle kept across a call, a register saved and
+        // restored at every operation's start.
+        Entered {
+            r: std::hint::black_box(self),
         }
     }
 
@@ -39205,7 +39241,7 @@ impl Reader {
                 // The outermost operation's end, with the bit that hid it
                 // gone.
                 self.depth.set(by);
-                self.leave_by(by, census);
+                self.leave_by(by, census, true);
             }
             return;
         }
@@ -39221,22 +39257,28 @@ impl Reader {
         // As it stood before this end, less the bit.
         self.depth.set(by);
         let Some(to) = self.moved.take() else {
-            return self.leave_by(by, census);
+            return self.leave_by(by, census, true);
         };
+        // The move taken: what was asked is the handle's own until the
+        // arms below make the move so.
+        self.asked.set(self.isolation.get());
         match (self.isolation.get(), to.isolation) {
             (was, Isolation::Snapshot) => {
                 self.set_view(to);
+                self.asked.set(Isolation::Snapshot);
                 self.snap_owed.set(was != Isolation::Snapshot);
-                self.leave_by(by, census);
+                self.leave_by(by, census, true);
             }
             (Isolation::Snapshot, _) => {
-                self.leave_by(by, census);
+                self.leave_by(by, census, true);
                 self.release();
                 self.isolation.set(to.isolation);
+                self.asked.set(to.isolation);
             }
             _ => {
                 self.isolation.set(to.isolation);
-                self.leave_by(by, census);
+                self.asked.set(to.isolation);
+                self.leave_by(by, census, true);
             }
         }
     }
@@ -39360,6 +39402,7 @@ impl Reader {
         self.len_bound.set(len);
         self.wm.set(wm);
         self.isolation.set(Isolation::Snapshot);
+        self.asked.set(Isolation::Snapshot);
         self.snapshot_settle(slot);
     }
 
@@ -39405,6 +39448,7 @@ impl Reader {
         self.len_bound.set(len);
         self.wm.set(wm);
         self.isolation.set(Isolation::Snapshot);
+        self.asked.set(Isolation::Snapshot);
         true
     }
 
@@ -39430,6 +39474,7 @@ impl Reader {
         self.held
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.isolation.set(Isolation::Latest);
+        self.asked.set(Isolation::Latest);
         self.snap_owed.set(false);
         let snap = attn_paged(self.attn.get()) && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle_at(self.own()) {
@@ -40063,6 +40108,7 @@ impl Reader {
     /// its partitions' key and value bytes in file bytes at the calibrated
     /// ratio (`DATA_PER_FILE`).
     pub fn seal_threshold(&self) -> usize {
+        let _e = self.entered();
         self.threshold_for(false)
     }
 
@@ -40072,10 +40118,16 @@ impl Reader {
     /// and would only cut the pieces finer. While the store is read by key
     /// the idle seals are off and the cap stands, so a backlog a
     /// point-read phase leaves is the cap's and not `seal_bytes` of one;
-    /// see `Options::seal_idle`.
+    /// see `Options::seal_idle`. Inside an operation of the caller's,
+    /// which holds the state it reads: the commit's own (`Db::op`), where
+    /// a start of its own was a nested one's and its end a nested one's,
+    /// each asking the depth's marks for nothing.
     #[inline(never)]
     fn threshold_for(&self, idle: bool) -> usize {
-        let _e = self.enter();
+        debug_assert!(
+            self.depth.get() > 0,
+            "the threshold is read inside an operation"
+        );
         let st = self.state();
         // The store's size over `4 * l0_trigger`, through the divisor the
         // open made of the two (`Shared::seal_div`).
@@ -40109,7 +40161,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn sized_bytes(&self) -> (u64, u64) {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         (st.store_bytes, st.data_bytes)
     }
@@ -40379,7 +40431,7 @@ impl Reader {
     /// Whether reads route to the pieces over their range, for a test to
     /// know which path it is on: `false` whenever a piece spans ranges.
     pub fn pieces_aligned(&self) -> bool {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.state().l0_aligned
     }
 
@@ -40389,7 +40441,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_ranked(&self) -> (usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let (mut ranked, mut n) = (0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
             let mut any = false;
@@ -40407,7 +40459,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_with_ranks(&self) -> (usize, usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let (mut ranked, mut bounded, mut n) = (0, 0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
             let (mut r, mut b) = (false, false);
@@ -40484,7 +40536,7 @@ impl Reader {
     /// nothing anywhere said so -- the only symptom was a scan that lost 12%
     /// out of core. A check needs to be able to ask.
     pub fn ords_advised(&self) -> (usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         (
             self.segs().iter().filter(|s| s.ord.advised()).count(),
             self.segs().len(),
@@ -40506,7 +40558,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpages_advised(&self) -> (usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let (mut advised, mut total) = (0, 0);
         for z in self.segs().iter().filter_map(|s| s.z.get()) {
             total += 1;
@@ -40537,7 +40589,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_touches(&self) -> u64 {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs()
             .iter()
             .map(|s| {
@@ -40558,7 +40610,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_raw_heat(&self) -> Vec<(Vec<u8>, u64)> {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs()
             .iter()
             .filter(|s| {
@@ -40578,7 +40630,7 @@ impl Reader {
     /// partitions the reads go to, which allocates and pins the state for
     /// its walk, so it is read between passes and not inside one.
     pub fn zpage_heat(&self) -> Vec<ZHeat> {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let mut out = Vec::new();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
             if let Some(z) = seg.z.get() {
@@ -40615,7 +40667,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_bounds(&self) -> Vec<(usize, usize, Vec<u32>)> {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
         let mut out = Vec::new();
@@ -40630,7 +40682,7 @@ impl Reader {
     }
 
     pub fn zpage_counts(&self) -> ZCounts {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let rd = &self.shared.readers;
         let ev = &self.shared.z;
         let get = |c: &AtomicU64| c.load(AtomicOrdering::Relaxed);
@@ -40894,7 +40946,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn shared_len_carried(&self) -> usize {
-        let _e = self.enter();
+        let _e = self.entered();
         self.state().mem.entries.len()
     }
 
@@ -41953,7 +42005,7 @@ impl Reader {
     /// written. Returns the number of values handed: zero for a key that
     /// holds none, absent or deleted.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)
             .map_err(crate::Error::from)
     }
@@ -42774,6 +42826,11 @@ impl Reader {
     /// `live_len` entries: the count is the caller's, taken once, since
     /// the writer may be appending while this builds, and what the
     /// snapshot covers is what the log replay must not file again.
+    /// Inline in each of its two callers, `snapshot_to` as before the
+    /// second and the nested scan's, so the scans' path holds it as it
+    /// did with one: out of line, it was a function of its own every
+    /// scan that refreshes called, and `snapshot_to` around it moved.
+    #[inline(always)]
     fn build_snapshot(&self, live_len: usize) -> std::io::Result<Snapshot> {
         self.shared
             .snap_builds
@@ -42944,8 +43001,14 @@ impl Reader {
         limit: usize,
         f: F,
     ) -> crate::Result<usize> {
+        // The guard as the start answers it, and the walk made through it,
+        // so that one register holds the handle across the walk: made of
+        // the handle here, the scan kept one register more across its walk,
+        // three instructions a scan, and walked through the handle beside
+        // the answer, four a key of the work probe's (`scripts/cost.sh`,
+        // read by instruction).
         let entered = self.enter();
-        let r = self.scan_in(from, limit, f);
+        let r = entered.r.scan_in(from, limit, f);
         entered.finish(r).map_err(crate::Error::from)
     }
 
@@ -42994,7 +43057,7 @@ impl Reader {
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
-        let entered = self.enter();
+        let entered = self.entered();
         self.note_read(true);
         self.zcensus_begin(true);
         let view = self.view();
@@ -43229,15 +43292,6 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<usize> {
-        // A scan from inside a scan's callback: the scan it is inside
-        // holds the handle's snapshot until its walk ends, which is how
-        // this one knows, and walks by it and by the handle's tables,
-        // which nothing below may then move.
-        // Asked only of a scan that is not the handle's one operation
-        // in progress, which the depth says in a compare.
-        if self.depth.get() != 1 && self.scan_inside() {
-            return self.scan_nested_of(from, limit, f);
-        }
         self.advise(!self.scan_wants_readahead(span));
         // `Prefetch` never changes mode, so `advise` above is a no-op for it.
         // Instead the segments are told exactly which value bytes this scan
@@ -43303,7 +43357,22 @@ impl Reader {
         let _ = self.fs();
         self.scan_tick(0, t);
         let t = self.tick_start();
-        let moved = self.sync_log() || self.fs().scan_keys.borrow().is_none();
+        // A scan from inside a scan's callback: the scan it is inside
+        // holds the handle's snapshot, written or not, until its walk ends
+        // (`cache` below), which is how this one knows, and walks by it
+        // and by the handle's tables, which nothing from here may then
+        // move. Asked by the borrow every scan takes here, which fails
+        // for it: a borrow's refusal where it was a panic, and no
+        // instruction more (`scripts/cost.sh`, read by instruction), where
+        // a test of its own was five a scan. Nothing before the borrow
+        // touches what the outer scan holds: the log's read, the one step
+        // that could, reads nothing for a scan inside a scan
+        // (`sync_log`).
+        let moved = self.sync_log()
+            || match self.fs().scan_keys.try_borrow() {
+                Ok(keys) => keys.is_none(),
+                Err(_) => return self.scan_nested_of(from, limit, f),
+            };
         // On the merge paths the keys created since the snapshot are filed
         // into its side runs by the scan, from the list the log read
         // keeps, and the log may have been read by another of this
@@ -43330,7 +43399,9 @@ impl Reader {
         let t = self.tick_start();
         self.refresh_snapshot(gen, use_cache, moved);
         self.scan_tick(3, t);
-        let cache = self.fs().scan_keys.borrow();
+        // Held as one that may write, for the length of the walk, so that
+        // a scan made inside the walk's callback finds it held (above).
+        let cache = self.fs().scan_keys.borrow_mut();
         // Empty only where the build was refused a block: its answer.
         let Some((_, unsealed)) = cache.as_ref() else {
             return Err(self.snapshot_refused());
@@ -43386,6 +43457,9 @@ impl Reader {
     #[cold]
     #[inline(never)]
     fn log_behind(&self) -> bool {
+        if self.inside_scan() {
+            return false;
+        }
         self.fs().log_seen.set(0);
         self.fs().snap_entries.set(0);
         *self.fs().scan_keys.borrow_mut() = None;
@@ -43448,11 +43522,21 @@ impl Reader {
         self.scan_nested(from, limit, &mut f)
     }
 
+    /// `sync_log` inside a scan's walk, whose borrow of the snapshot it
+    /// was refused: nothing read, nothing moved. Out of line, as the
+    /// borrow's panic was: answered inline, the refusal moved the log's
+    /// walk two words a turn (`scripts/cost.sh`, read by instruction).
+    #[cold]
+    #[inline(never)]
+    fn log_inside_scan(&self) -> bool {
+        std::hint::black_box(false)
+    }
+
     /// Whether a scan of this handle's is in the middle of its walk: it
     /// holds the handle's snapshot until the walk ends (`scan_body`).
     #[cold]
     #[inline(never)]
-    fn scan_inside(&self) -> bool {
+    fn inside_scan(&self) -> bool {
         self.fs().scan_keys.try_borrow_mut().is_err()
     }
 
@@ -43489,9 +43573,19 @@ impl Reader {
     fn sync_log(&self) -> bool {
         let st = self.state();
         let mut moved = false;
+        // Inside a scan's walk -- a scan made from its callback through
+        // this handle -- the log is read no further: what reading it
+        // moves, the walk holds (`scan_body`). Asked only off the fast
+        // path: where the state has moved, in the step that drops what
+        // the rebase did not carry (a scan inside a scan's walk reaches no
+        // rebase: `rebase_tables`), and below by the borrows of the
+        // snapshot, each refused there.
         if self.fs().log_gen.get() != st.gen && self.rebase_tables(st) {
             moved = true;
         } else if self.fs().log_gen.get() != st.gen {
+            if self.inside_scan() {
+                return false;
+            }
             moved = true;
             // Asked of the note before the note moves to `st`.
             let stands = self.snapshot_stands(st);
@@ -43538,10 +43632,28 @@ impl Reader {
         // switch (`refresh_snapshot_to`), which is what this loop would
         // list. Read in full, the log's two thousand entries at ten
         // thousand keys were twenty microseconds of a handle's first scan.
-        if !file && self.fs().scan_keys.borrow().is_none() && self.fs().ahead.borrow().is_none() {
+        //
+        // Each borrow of the snapshot from here is tried, and refused
+        // inside a scan's walk, which reads the log no further: the
+        // borrow's refusal where it was a panic, before anything moves,
+        // and answered out of line as the panic was (`log_inside_scan`).
+        if !file
+            && match self.fs().scan_keys.try_borrow() {
+                Ok(keys) => keys.is_none(),
+                Err(_) => return self.log_inside_scan(),
+            }
+            && self.fs().ahead.borrow().is_none()
+        {
             self.fs().log_seen.set(n);
             return true;
         }
+        // Every write logged past the snapshot's copy may have moved a
+        // chain past its run: the slot is read from the chain from here.
+        let Ok(keys) = self.fs().scan_keys.try_borrow() else {
+            return self.log_inside_scan();
+        };
+        let run_at = keys.as_ref().map_or(usize::MAX, |(_, s)| s.log_at);
+        drop(keys);
         let covered = self.fs().snap_entries.get();
         let mut added = self.fs().snap_added.borrow_mut();
         let mut pending = self.fs().pending.borrow_mut();
@@ -43550,14 +43662,6 @@ impl Reader {
             .as_ref()
             .filter(|a| !a.done.get())
             .map(|a| (a.from, a.since.borrow_mut()));
-        // Every write logged past the snapshot's copy may have moved a
-        // chain past its run: the slot is read from the chain from here.
-        let run_at = self
-            .fs()
-            .scan_keys
-            .borrow()
-            .as_ref()
-            .map_or(usize::MAX, |(_, s)| s.log_at);
         let mut stale = self.fs().snap_stale.borrow_mut();
         for i in seen..n {
             let (id, new) = mem.log_at(i);
@@ -43742,6 +43846,10 @@ impl Reader {
         {
             return self.refuse_rebase(1);
         }
+        // Never inside a scan's walk: a scan inside a scan reads the state
+        // the walk took, and only the writer's own handle comes here,
+        // which nothing moves while it scans.
+        debug_assert!(!self.inside_scan(), "a rebase inside a scan's walk");
         let Some(over) = self.fs().over.borrow_mut().take() else {
             return self.refuse_rebase(2);
         };
@@ -45473,7 +45581,7 @@ impl Reader {
     /// whether the block is held as a copy too, the entries reads have
     /// taken from it since it was written, and the cheap form's shape.
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
-        let _e = self.enter();
+        let _e = self.entered();
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
@@ -45503,7 +45611,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forget_form_unretracted(&self, key: &[u8]) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
@@ -45532,7 +45640,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn published_kind(&self, key: &[u8]) -> Option<&'static str> {
-        let _e = self.enter();
+        let _e = self.entered();
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
@@ -45558,7 +45666,7 @@ impl Reader {
     /// EXPERIMENT: the canonical forms table's size: forms held, their
     /// bytes, how many walks took one, and whether the table is complete.
     pub fn canonical_forms(&self) -> (usize, usize, usize, bool) {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         let forms = st
             .forms
@@ -45583,7 +45691,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn published_form_bytes(&self) -> [usize; 4] {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         let (mut recorded, mut len, mut cap) = (0, 0, 0);
         for slot in st.forms.iter().flat_map(|f| f.iter()) {
@@ -49287,7 +49395,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn holders_of(&self, key: &[u8]) -> [bool; 3] {
-        let _e = self.enter();
+        let _e = self.entered();
         let unsealed = self.mem().slot_of(key, usize::MAX).is_some()
             || self
                 .frozen()
@@ -49311,7 +49419,7 @@ impl Reader {
     #[doc(hidden)]
     pub fn debug_key(&self, key: &[u8]) -> String {
         use std::fmt::Write as _;
-        let _e = self.enter();
+        let _e = self.entered();
         let mut out = String::new();
         let mem = self.mem();
         let live = mem.slot_of(key, usize::MAX);
@@ -49465,7 +49573,7 @@ impl Reader {
     }
 
     pub fn block_cache_kinds(&self) -> (usize, usize, usize, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut clean, mut sparse, mut copies, mut wide) = (0usize, 0usize, 0usize, 0usize);
         for t in self.fs().tables.borrow().iter() {
             for c in t.borrow().iter().flat_map(|t| t.slots.iter()).flatten() {
@@ -49488,7 +49596,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_packed(&self) -> (usize, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut packed, mut copies) = (0usize, 0usize);
         for t in self.fs().tables.borrow().iter() {
             for c in t.borrow().iter().flat_map(|t| t.slots.iter()).flatten() {
@@ -49504,7 +49612,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_identity(&self) -> (usize, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut claimed, mut holds) = (0usize, 0usize);
         for t in self.fs().tables.borrow().iter() {
             for t in t.borrow().iter() {
@@ -49524,7 +49632,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn drop_forms(&mut self) {
-        std::mem::forget(self.enter());
+        std::mem::forget(self.entered());
         let op = Op(self);
         self.drop_blocks_for(9);
         drop(op);
@@ -49539,7 +49647,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forget_forms_unretracted(&mut self) {
-        std::mem::forget(self.enter());
+        std::mem::forget(self.entered());
         let op = Op(self);
         for t in self.fs().tables.borrow().iter() {
             *t.borrow_mut() = None;
@@ -49555,7 +49663,7 @@ impl Reader {
     /// PROTOTYPE: the cache's size, for a measurement: blocks held and
     /// bytes of keys and values in them.
     pub fn block_cache_size(&self) -> (usize, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut clean, mut sparse, mut copies, mut wide, mut bytes) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
         // The bytes the cache counts itself holding are the contents', or
@@ -49607,7 +49715,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_mapped_share(&self) -> Option<(f64, f64)> {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut recs_at, mut recs_of) = (0f64, 0f64);
         let (mut ord_at, mut ord_of) = (0f64, 0f64);
         for s in self.segs().iter().filter(|s| s.level > 0) {
@@ -49638,7 +49746,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn cache_place(&self, page_cache: u64) -> (u64, u64, i64, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (place, copies) = self.copies_place(page_cache);
         (
             place,
@@ -49661,12 +49769,12 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_tables_complete(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.fs().tables_complete.get()
     }
 
     pub fn block_cache_bytes(&self) -> usize {
-        let _e = self.enter();
+        let _e = self.entered();
         self.fs().cache_bytes.get()
     }
 
@@ -49676,14 +49784,14 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_binds(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.cache_binds()
     }
 
     /// PROTOTYPE: the most bytes any one built block holds, the slack a
     /// budget allows since the block in hand is never shed.
     pub fn block_cache_largest(&self) -> usize {
-        let _e = self.enter();
+        let _e = self.entered();
         self.fs()
             .tables
             .borrow()
@@ -49705,7 +49813,7 @@ impl Reader {
     /// PROTOTYPE: how many blocks the cache holds as wide, for a test to
     /// hold the count that makes one to its definition.
     pub fn block_cache_wide(&self) -> usize {
-        let _e = self.enter();
+        let _e = self.entered();
         self.fs()
             .tables
             .borrow()
@@ -49750,7 +49858,7 @@ impl Reader {
     /// as the census does, so it is read where a pass is not timed, or
     /// where the pass it precedes is a probe's.
     pub fn forms_by_partition(&self) -> Vec<String> {
-        let _e = self.enter();
+        let _e = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
         let fs = self.fs();
@@ -49794,7 +49902,7 @@ impl Reader {
     }
 
     fn memory_census_with(&self, handed: &[std::sync::Arc<MemTable>]) -> Vec<(String, u64)> {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         let fs = self.fs();
         let mut seen = CensusSeen::default();
@@ -49813,7 +49921,12 @@ impl Reader {
         );
         let (mut tables, mut blocks, mut aux) = (0u64, 0u64, 0u64);
         for cell in fs.tables.borrow().iter() {
-            let held = cell.borrow();
+            // A table a scan's walk holds, where the census is taken from
+            // its callback (`scan_body`), is not counted: tried, where a
+            // borrow ended the process.
+            let Ok(held) = cell.try_borrow() else {
+                continue;
+            };
             let Some(t) = held.as_ref() else { continue };
             tables += 1;
             blocks += t.slots.len() as u64;
@@ -49990,7 +50103,16 @@ impl Reader {
         // The scan snapshots: the handle's own, the state's, the retired
         // and the ones the tables keep, each counted once.
         let mut snaps = [[0u64; 6]; 4];
-        if let Some((_, s)) = fs.scan_keys.borrow().as_ref() {
+        // Held by a scan's walk where the census is taken from its
+        // callback (`scan_body`), and then not counted: tried, where a
+        // borrow ended the process.
+        if let Some((_, s)) = fs
+            .scan_keys
+            .try_borrow()
+            .ok()
+            .as_deref()
+            .and_then(Option::as_ref)
+        {
             if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
                 s.census(&mut seen, &mut snaps[0]);
             }
@@ -50724,7 +50846,7 @@ impl Reader {
     /// each extent carries its record count (`Ext::count`, format v5), so no
     /// block is read. The memtable keeps a live count per key.
     pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
-        let entered = self.enter();
+        let entered = self.entered();
         let r = self.count_in(key);
         entered.finish(r).map_err(crate::Error::from)
     }
@@ -50836,12 +50958,12 @@ impl Reader {
     /// Keys held by the unsealed sources: the live memtable and, while a
     /// seal is in flight, the frozen one. A key in both counts twice.
     pub fn unsealed_keys(&self) -> usize {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.mem().len() + self.frozen().iter().map(|f| f.len()).sum::<usize>()
     }
 
     pub fn levels(&self) -> (usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         (self.segs().len() - self.l0_len(), self.l0_len())
     }
 
@@ -51282,7 +51404,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_hot_asks_in(&self) -> bool {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs().iter().filter(|s| s.level > 0).all(|seg| {
             match seg.z_hot_asked.load(AtomicOrdering::Relaxed) {
                 HOT_ASKED_RAW => seg.records_resident() >= HOT_RAW_RESIDENT,
@@ -51309,7 +51431,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn drop_record_pages(&self) -> u64 {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let mut dropped = 0u64;
         for seg in self.segs() {
             let Some((_, len)) = seg.blob.0.record_region_place() else {
@@ -52735,6 +52857,7 @@ impl Db {
                 line,
                 depth: std::cell::Cell::new(0),
                 isolation: std::cell::Cell::new(Isolation::Dirty),
+                asked: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
                 moved: std::cell::Cell::new(None),
@@ -54614,6 +54737,7 @@ impl Db {
             line,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
+            asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
@@ -58976,7 +59100,7 @@ impl Db {
                 // Published as what a state with this frozen table reads:
                 // no live entry over the copies as its bases, this one and
                 // every other frozen table's, so only once each has one.
-                let entered = r.enter();
+                let entered = r.entered();
                 let st = r.state();
                 let bases: Option<Vec<_>> =
                     if st.frozen.iter().any(|f| std::sync::Arc::ptr_eq(f, &mem)) {
@@ -60449,7 +60573,7 @@ impl Db {
     /// was committed, and stays as it read it.
     pub fn reader(&self) -> crate::Result<Reader> {
         if self.opts.put_in_place {
-            let _e = self.enter();
+            let _e = self.entered();
             let mem = self.mem();
             if !mem.ordered && mem.log_len() > mem.committed_at().0 {
                 return Err(crate::Error::from(err(
@@ -60780,7 +60904,7 @@ impl Reader {
     /// own asks for its own. The table grows past its first 256 slots as
     /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
     pub fn reader(&self) -> crate::Result<Reader> {
-        let _e = self.enter();
+        let _e = self.entered();
         self.new_reader(true).map_err(crate::Error::from)
     }
 
@@ -60822,6 +60946,7 @@ impl Reader {
             line: SlotLine::of(&self.shared.readers, None, pin_slot),
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
+            asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
@@ -60887,6 +61012,7 @@ impl Reader {
                 line: SlotLine::of(&self.shared.readers, Some(slot), None),
                 depth: std::cell::Cell::new(0),
                 isolation: std::cell::Cell::new(Isolation::Dirty),
+                asked: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
                 moved: std::cell::Cell::new(None),
@@ -61022,6 +61148,7 @@ impl Reader {
             line: SlotLine::of(&self.shared.readers, Some(slot), None),
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Latest),
+            asked: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
@@ -65920,6 +66047,7 @@ impl Reader {
             line: SlotLine::of(&self.shared.readers, None, pin_slot),
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
+            asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
@@ -66115,7 +66243,7 @@ impl Reader {
         // Pinned, and the state held, for the pass: what it walks is not
         // freed under it, and one state answers for all of it. A table a
         // landing retires from here on is this pass's to hold.
-        std::mem::forget(self.enter());
+        std::mem::forget(self.entered());
         let op = Op(self);
         self.fs()
             .pass_landed
@@ -66760,7 +66888,7 @@ impl Db {
             out
         };
         let (replaced_kept, table_lives) = {
-            let _e = self.enter();
+            let _e = self.entered();
             let st = self.state();
             (st.replaced().len(), st.lives)
         };
@@ -66824,7 +66952,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn level0_facts_walked(&self) -> (u64, u64) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let l0 = self.segs().iter().filter(|s| s.level == 0);
         let (walked, all) = l0.fold((0u64, 0u64), |(w, a), s| {
             (
@@ -66840,7 +66968,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn segments_checked_as_read(&self) -> u64 {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs()
             .iter()
             .filter(|s| s.lazy.as_ref().is_some_and(|l| l.keys.is_some()))
@@ -66875,7 +67003,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn key_piece_asks(&self) -> u64 {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs()
             .iter()
             .filter_map(|s| s.lazy.as_ref().and_then(|l| l.keys.as_ref()))
@@ -66955,7 +67083,7 @@ impl Db {
     /// the store's life, copies given back, and the bytes of the copies
     /// the live segments hold now (`Options::heads_owned`).
     pub fn heads_owned_counts(&self) -> (u64, u64, u64) {
-        let _e = self.r.enter();
+        let _e = self.r.entered();
         let bytes: usize = self.r.segs().iter().map(|s| s.heads_bytes()).sum();
         (
             self.shared.heads_events[0].load(AtomicOrdering::Relaxed),
@@ -67252,7 +67380,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn upkeep_abandon_state(&self) -> (bool, usize, u64, u64) {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         (
             self.shared.abandon_at.load(AtomicOrdering::Acquire) != u64::MAX,
@@ -72721,7 +72849,7 @@ impl Maint {
 
     /// The guard of one of this handle's operations: see `Op`.
     fn op(&self) -> Op {
-        std::mem::forget(self.r.enter());
+        std::mem::forget(self.r.entered());
         Op(&self.r)
     }
 
@@ -82107,7 +82235,7 @@ mod piece_words {
         // The two-source read over the partition alone, by the word it
         // takes itself and by the one the ask ahead took (`Fell`).
         {
-            let _e = db.enter();
+            let _e = db.entered();
             let st = db.state();
             let mut lone = 0;
             for p in &probes {
@@ -82152,7 +82280,7 @@ mod piece_words {
         // partition's word from the ask ahead (`Fell`).
         let check =
             |db: &Db, model: &std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>, when: &str| {
-                let _e = db.enter();
+                let _e = db.entered();
                 let st = db.state();
                 let (mut placed, mut layered) = (0u32, 0u32);
                 for p in &probes {
@@ -82213,7 +82341,7 @@ mod piece_words {
         // The premise: five pieces over the one range, a seed each, and
         // keys that several of them hold.
         {
-            let _e = db.enter();
+            let _e = db.entered();
             let st = db.state();
             let l0 = st.pieces_over(st.parts, 0);
             assert_eq!((st.parts, l0.len()), (1, 5));
@@ -82246,7 +82374,7 @@ mod piece_words {
         db.settle().unwrap();
         assert_eq!(db.levels(), (1, 6), "the piece of tombstones");
         {
-            let _e = db.enter();
+            let _e = db.entered();
             assert!(db.state().has_tombstones(), "a tombstone stands");
         }
         assert_eq!(
@@ -83412,11 +83540,11 @@ mod cipher_looks {
             (&db.r, db.r.pin_slot.unwrap(), "the writer in a read"),
         ] {
             let page = || readers.slots[slot].page.load(AtomicOrdering::SeqCst);
-            let outer = r.enter();
+            let outer = r.entered();
             let epoch = readers.bump();
             assert!(page() < epoch, "{who}: nothing has rested yet");
             {
-                let inner = r.enter();
+                let inner = r.entered();
                 assert!(!r.abandon_asked(), "{who}: a look gives nothing up");
                 assert!(page() < epoch, "{who}: a look inside a nested read rested");
                 drop(inner);

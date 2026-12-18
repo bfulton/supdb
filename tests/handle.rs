@@ -651,6 +651,76 @@ fn a_handle_set_back_from_dirty_reads_no_staged_write() {
     }
 }
 
+/// A scan begun under `Dirty` over a staged write, and from its callback
+/// the handle set back to `Latest` and the store scanned again: the scan
+/// inside reads the log short of where the one it is in read it, and
+/// answers the last commit, the one it is in what it began under, and the
+/// handle after both the last commit.
+#[test]
+fn a_scan_set_back_to_latest_inside_a_dirty_scan_reads_the_commit() {
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    for shape in shapes().filter(|s| !s.staged) {
+        for seal in [false, true] {
+            let mut db = shape.build("behind");
+            let what = format!("{}, sealing {seal}", shape.name);
+            write_round(&mut db, shape.keys, 1, seal);
+            let committed = whole(&db, Isolation::Latest);
+            db.append(&key(2), b"staged");
+            db.append(b"k00002-staged-alone", b"staged");
+            let dirty = whole(&db, Isolation::Dirty);
+            // The premise: the scan the callback is in reads a write the
+            // last commit does not hold.
+            assert_ne!(dirty, committed, "{what}: nothing is staged");
+            let r = db.reader().expect("a handle");
+            r.set_isolation(Isolation::Dirty);
+            let at = places(&dirty);
+            let at = [at[at.len() / 2]];
+            let mut inside = None;
+            let got = all.run(&r, Some(&at), &mut || {
+                r.set_isolation(Isolation::Latest);
+                inside = Some(all.plain(&r));
+            });
+            same(
+                &inside.expect("the callback ran"),
+                &committed,
+                &format!("{what}: the scan inside, set back to latest"),
+            );
+            same(&got, &dirty, &format!("{what}: the scan it was in"));
+            same(&all.plain(&r), &committed, &format!("{what}: after both"));
+        }
+    }
+}
+
+/// A handle's census of its memory taken from inside a scan's callback,
+/// which holds the handle's snapshot for its walk: it answers, and the
+/// scan goes on as it began.
+#[test]
+fn a_census_inside_a_scan_answers() {
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    for shape in shapes().filter(|s| !s.staged) {
+        let mut db = shape.build("census");
+        write_round(&mut db, shape.keys, 1, false);
+        let r = db.reader().expect("a handle");
+        let want = all.plain(&r);
+        let at = places(&want);
+        let at = [at[at.len() / 2]];
+        let mut census = None;
+        let got = all.run(&r, Some(&at), &mut || {
+            census = Some(r.memory_census());
+        });
+        assert!(
+            !census.expect("the callback ran").is_empty(),
+            "{}: a census of nothing",
+            shape.name
+        );
+        same(
+            &got,
+            &want,
+            &format!("{}: the scan the census was in", shape.name),
+        );
+    }
+}
+
 /// A callback that moves its handle's isolation -- a snapshot taken, one
 /// released, the isolation set -- while the writer commits and seals
 /// between: each read made after a move, inside the callback, answers as a

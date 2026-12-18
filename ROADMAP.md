@@ -45,16 +45,14 @@ such citation to its commit.
   and the shared writes' probes counted (`scripts/check.sh cost`).
 - [ ] **The instructions the fixes for calls inside a callback added,
   taken back.** A handle called from inside its own callback answers
-  right (`tests/handle.rs`), and the functions that hold it so read more
-  by `scripts/check.sh cost`: the entry under its two names
-  (`Reader::enter_in`, and `Reader::enter_writer_in`, a call of its own
-  where `Db::op` held it inline), `Reader::scan`, `Reader::build_snapshot`,
-  `Reader::refresh_snapshot_to`, `Reader::leave`,
-  `Reader::may_write_shared`, `Blob::open_with` and `Db::seal_table`.
-  Each is let through by a `~` line of `scripts/cost-hot.txt`, under
-  "Calls from inside a callback", with its counts and the commit that
-  moved it: an exception made to move forward, not a price the design
-  pays. Done when those lines are gone and `cost` is green without them.
+  right (`tests/handle.rs`), and four functions that hold it so read more
+  by `scripts/check.sh cost` than main's: `Reader::refresh_snapshot_to`
+  (on land and work), `Blob::open_with`, `Db::seal_table` and
+  `Reader::sync_log` (on land). Each is let through by a `~` line of
+  `scripts/cost-hot.txt`, under "Calls from inside a callback", with its
+  counts and the commit that leaves it: an exception made to move
+  forward, not a price the design pays. Done when those lines are gone
+  and `cost` is green without them.
 - [ ] **An open under a cipher that looked past a torn record of its live
   log appends behind it, and the open after can cut what that life
   synced.** The look past a failed record (`LogCipher::by_nonce`) matches
