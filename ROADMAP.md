@@ -14,24 +14,63 @@ such citation to its commit.
 
 ## High priority
 
-- [ ] **An open under a cipher that looked past a torn record of its live
-  log appends behind it, and the open after can cut what that life
-  synced.** The look past a failed record (`LogCipher::by_nonce`) matches
-  a record by its nonce's count alone, and a later life's records start
-  the count again under a new prefix; once the file has grown, the look
-  finds that life's record first, refuses it as a batch above the floor,
-  and the open cuts the file back to the torn record with every commit
-  that life synced (seed 1000790 of `cipher-rollback`). Seed 1023652 of
-  `cipher-rollback` takes the same walk over a live file appended behind
-  holes by three lives, both of `by_nonce`'s passes taking a record before
-  the fourth match is refused, red alone 13 of 13 at 7e479bd4b as at
-  51cbf0b17. A first fix, the
-  open beginning the next log file where its walk looked past a hole
-  (a87e743cd in this request's history), held that seed and its own test
-  at every cut, and at depth refused an open after a power cut (seed
-  1006224 of `cipher`) and lost synced commits after one (seed 1048349).
-  Done when a fix holds the four seeds, 1023652 with the three, each at
-  the phase that decides it, and the `cipher` and `cipher-rollback` sets over 1000000..1050000.
+- [ ] **A hole in a sealed log that swallowed more than one record, under
+  the nonces the kernel's generator draws.** The look past a record that
+  failed its check (`LogCipher::by_nonce`) finds the record behind it by
+  its nonce: under the failed record's prefix and a greater count, or the
+  last opened record's, or by a count alone, the next of the failed
+  record's or the one past the last opened record's. Where each nonce's
+  eight bytes come from the kernel's generator (`Nonces`, the vDSO), the
+  prefix names no open, and only the count can find a record. Where the
+  hole spans two records or more, the record behind it has neither of
+  those counts. Then the look finds nothing, or a later life's record,
+  which it refuses as above the floor. The walk ends at the hole and the
+  open cuts the file there, with whatever stands behind it. Done when a
+  test builds such a hole, with synced commits behind it under a held
+  log, and the open either holds them or refuses in words that say a
+  durable commit is missing, leaving the directory as it found it.
+
+- [ ] **An open under a cipher refuses a whole history where a log file's
+  last record fails its tag.** The next file's header links it to the
+  tag of the last record its writer sealed in the file before
+  (`replay_view`); where a power cut tore that record, the walk keeps the
+  record before it, the two links differ, and an open whose next file
+  applies anything refuses it as a file of another history, although
+  what the torn record held is below the floor and the next file goes on
+  from it without a gap. Seed 1056769 of `cipher` (wal-00000001's last
+  record, holding 133..158 under a floor of 159, failed; wal-00000002
+  linked to it and holding 159..240) is refused so, red alone 1 of 12 at
+  cac15cef and 4 of 12 at bbe924ff. Done when such an open holds the
+  store, a file of another history is still refused, and the seed holds
+  at the phase that decides it.
+
+- [ ] **A dead record behind a hole in a log file whose next file's header
+  a power cut tore, with a later file standing.** The look past a record
+  that failed its check in a log file before the live one takes nothing
+  where the next file's link names the record right before the hole
+  (`Wal::link_after`): that file's writer went on from there, and what
+  stands past the hole is a dead history's. A file's header is written
+  unsynced at a rotation (`Wal::create`), and the first sync by policy
+  makes it durable, so a power cut under a policy that has not synced can
+  take the next file's header and keep the one after it. That next file
+  is not the live one, so no open writes its header again; every open
+  reads it as torn, finds no link, and the look goes on as before the
+  rule, taking the dead record once a seal brings the floor up to it.
+  Done when a test builds it and the open holds the later life's commits.
+
+- [ ] **A race test that finds the builder ahead already installed.**
+  `db::race_held::an_install_that_finds_the_builder_ended_joins_it`
+  waits for the builder's thread to end unjoined and, under
+  `SUPDB_TEST_ONEFILE=1`, sometimes finds it joined already: "waited a
+  minute for: the builder's thread ended, unjoined: done true, handle
+  joined". The test never asserts that the builder is still running when
+  the scan that starts it returns. Placed six at once, 20 rounds
+  (`SUPDB_TEST_ONEFILE=1 <lib test binary>
+  db::race_held::an_install_that_finds_the_builder_ended_joins_it
+  --exact`, each copy with a TMPDIR of its own): red 2 of 120 at
+  bbe924ff and 0 of 120 at 8ddb87a5, with the same words. Done when the
+  test's premise is asserted at the fixture through a seam, and its
+  placing run reads 0 at a count where base read red.
 
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces

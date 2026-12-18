@@ -200,6 +200,78 @@ fn premise(dir: &Path, one_file: bool, n: u8) {
     }
 }
 
+/// What the store `e` describes holds once opened as `db`: its keys, its
+/// acknowledged batches of ordered ingest, and the batch in flight at the
+/// kill whole or absent, as `db` reads it.
+fn opened_holds(db: &Db, e: &Expected, name: &str) -> Values {
+    let mut want = e.keys.clone();
+    let (flight, acked) = e.batches.split_last().unwrap();
+    for (_, kvs) in acked {
+        for (k, v) in kvs {
+            assert!(want.insert(k.clone(), vec![v.clone()]).is_none());
+        }
+    }
+    // The batch in flight at the kill: whole or absent.
+    let present = flight
+        .1
+        .iter()
+        .filter(|(k, _)| db.read_all(k, vf(&mut |_| {})).unwrap() > 0)
+        .count();
+    assert!(
+        present == 0 || present == flight.1.len(),
+        "{name}: the batch in flight is {present} of {} keys",
+        flight.1.len()
+    );
+    if present > 0 {
+        for (k, v) in &flight.1 {
+            want.insert(k.clone(), vec![v.clone()]);
+        }
+    }
+    want
+}
+
+/// A hole at the first record of a v0.1.0 store's log under a cipher,
+/// whose header holds no link: the look past it asks no next file's link
+/// to end it (`Wal::link_after`) -- the walk kept no record, and the file
+/// hands on no link of its own -- and takes the record behind it, whose
+/// batch begins at the sequence the manifest covers up to. The store holds
+/// what it held.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_look_past_a_hole_at_a_v010_logs_first_record_takes_the_record_behind_it() {
+    let name = "files-cipher";
+    let e = expected(name);
+    let d = copy_as(name, "hole-first");
+    premise(&d, false, e.cipher);
+    let log = d.join("wal-00000002");
+    let mut bytes = std::fs::read(&log).unwrap();
+    // The first record past the header, and the one behind it, in the
+    // file's first page: v0.1.0's sealed header, then the page's own.
+    let (first, second) = (92, 2704);
+    let len = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!(
+        first + 4 + 12 + len(first) + 16,
+        second,
+        "the premise: the first record's length lands on the second"
+    );
+    let count = u32::from_le_bytes(bytes[second + 12..second + 16].try_into().unwrap());
+    bytes[first..first + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    bytes[first + 4..first + 12].copy_from_slice(&[0xa5; 8]);
+    bytes[first + 12..first + 16].copy_from_slice(&count.wrapping_sub(1).to_le_bytes());
+    std::fs::write(&log, &bytes).unwrap();
+    let db = Db::open(&d, options(false, e.cipher)).unwrap_or_else(|err| panic!("open: {err}"));
+    // Each walk of the log the open makes looks past the hole once.
+    let looked = db.cipher_counts().unwrap().looked_past;
+    assert!(
+        looked > 0,
+        "the look took the record behind the hole: {looked}"
+    );
+    let want = opened_holds(&db, &e, name);
+    hold_to(&db, &want, "the hole at the first record");
+    db.close().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// The store read under each check of its key sections (`KeyCheck`): its
 /// segments' ordered indexes carry no facts, and under `AtFirstRead` its
 /// level-0 pieces are opened verified and their facts written back.
@@ -224,29 +296,7 @@ fn reads_the_v010_store_under(fixture: &str, one_file: bool, check: supdb::KeyCh
     };
 
     let mut db = Db::open(&d, opts()).unwrap_or_else(|err| panic!("{name}: open: {err}"));
-    let mut want = e.keys.clone();
-    let (flight, acked) = e.batches.split_last().unwrap();
-    for (_, kvs) in acked {
-        for (k, v) in kvs {
-            assert!(want.insert(k.clone(), vec![v.clone()]).is_none());
-        }
-    }
-    // The batch in flight at the kill: whole or absent.
-    let present = flight
-        .1
-        .iter()
-        .filter(|(k, _)| db.read_all(k, vf(&mut |_| {})).unwrap() > 0)
-        .count();
-    assert!(
-        present == 0 || present == flight.1.len(),
-        "{name}: the batch in flight is {present} of {} keys",
-        flight.1.len()
-    );
-    if present > 0 {
-        for (k, v) in &flight.1 {
-            want.insert(k.clone(), vec![v.clone()]);
-        }
-    }
+    let mut want = opened_holds(&db, &e, name);
     hold_to(&db, &want, &format!("{name}: opened"));
 
     // Writes over every part: a partition's key, the level-0 piece's, the
@@ -261,7 +311,7 @@ fn reads_the_v010_store_under(fixture: &str, one_file: bool, check: supdb::KeyCh
         writes.push((k.clone(), v));
     }
     writes.push((Vec::new(), Some(b"today-empty".to_vec())));
-    writes.push((acked[0].1[0].0.clone(), Some(b"today-run".to_vec())));
+    writes.push((e.batches[0].1[0].0.clone(), Some(b"today-run".to_vec())));
     let mut above = want.keys().next_back().unwrap().clone();
     above.extend_from_slice(b"-today");
     writes.push((above, Some(b"today-above".to_vec())));
