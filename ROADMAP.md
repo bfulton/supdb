@@ -33,20 +33,6 @@ such citation to its commit.
   Done when a fix holds the four seeds, 1023652 with the three, each at
   the phase that decides it, and the `cipher` and `cipher-rollback` sets over 1000000..1050000.
 
-- [ ] **A piece of ordered ingest laid below its partition's fence, in a
-  store written before the run's open checked it.** Such a writer opened a
-  run for a key above the store's greatest and below the last partition's
-  low fence, which `Db::run_opens_at` now declines, and laid the run's
-  piece over that partition. A store that holds one opens without a word;
-  its point reads and scans answer the piece's keys absent; and the first
-  merge over the last partition refuses ("merge slices leave a key
-  unassigned"), as does every `settle` after it, in each life, while
-  commits are answered. Nothing finds or repairs it. Done when an open
-  finds a piece whose first key lies below the fence it is named over and
-  lays its keys over the partitions that hold them, or refuses the open
-  with words that name the piece, held by a test whose store a seam makes
-  with the check passed over.
-
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
   standing cost more than a table's share (`Db::pieces_over`;
