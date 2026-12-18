@@ -1433,6 +1433,9 @@ pub(crate) struct Counts {
     /// ones that persist then wrote (`Vault::persist_form`).
     pub(crate) forms_owed: AtomicU64,
     pub(crate) forms_paid: AtomicU64,
+    /// Records an open's walk of a sealed log took past one that failed
+    /// its check (`LogCipher::open_past`).
+    pub(crate) looked_past: AtomicU64,
 }
 
 /// A segment's identity, which a promotion's rename keeps: the id and the
@@ -2880,6 +2883,12 @@ impl Vault {
     }
 
     /// What the store has done with its cipher, and what it holds.
+    /// A record an open's walk of a sealed log took past one that failed
+    /// its check, counted (`CipherCounts::looked_past`).
+    pub(crate) fn looked_past(&self) {
+        Counts::add(&self.counts.looked_past, 1);
+    }
+
     pub(crate) fn counts(&self) -> CipherCounts {
         let files = self.files().values().filter(|e| e.mem.is_some()).count();
         self.counts.read(files as u64, self.pager.counts())
@@ -4353,6 +4362,7 @@ impl Counts {
             swept: get(&self.swept),
             late: get(&self.late),
             expected: get(&self.expected),
+            looked_past: get(&self.looked_past),
             secret_maps: pager::secret::counts().0,
             secret_unlocked: pager::secret::counts().1,
             cache,
@@ -4389,6 +4399,10 @@ pub struct CipherCounts {
     /// merge's outputs and a form file's build, each said where its file
     /// was opened, for the cache to give way ahead of.
     pub expected: u64,
+    /// Records the walk of a sealed log at an open took past one that
+    /// failed its check: a torn record in the middle of the log, with
+    /// records the manifest covers behind it.
+    pub looked_past: u64,
     /// The mappings the process made for its keys and the ciphers made of
     /// them (`pager::secret`), each left out of a core file, and of those
     /// the ones whose lock against swap the platform refused
@@ -4856,16 +4870,28 @@ impl LogCipher {
         self.by_nonce(file, o, spend, plain)
     }
 
-    /// The first record past the failed one at `o.stop` that bears a nonce
-    /// of the open that wrote it, a count past its, and opens: under the
-    /// failed record's own prefix and count -- a record whose length is
+    /// The nearest record past the failed one at `o.stop` that bears a
+    /// nonce of the open that wrote it, a count past its, and opens: under
+    /// the failed record's own prefix and count -- a record whose length is
     /// what failed, the first an open wrote among them (the second review's
     /// item 11: each open draws a prefix of its own, and the first record
     /// after a reopen was looked past by the prefix of the open before) --
-    /// and under the last record that opened's, where the failed record's
+    /// or under the last record that opened's, where the failed record's
     /// nonce is what failed. A prefix of zeroes is a tail no record was
     /// written to, and is not looked for. A record of a last life's under
     /// its own prefix opens under no key of this file's.
+    ///
+    /// One scan in the file's order, both looks asked at each offset, so
+    /// that what it finds depends on the bytes before it alone: a later
+    /// life of the file appends from where its open's walk ended, behind
+    /// every record that walk took, and its records -- whose counts start
+    /// again under a prefix of their own, and meet the looks by count
+    /// alone -- never stand ahead of the record an earlier open took
+    /// here. Scanned whole under one look and then the other, the first
+    /// look found such a record of a later life's ahead of the earlier
+    /// open's, refused it as a batch above the floor, and the open cut the
+    /// file back to the hole with every commit that life synced (seed
+    /// 1000790 of the fuzz's `cipher-rollback`).
     fn by_nonce(
         &self,
         stream: &LogStream<'_>,
@@ -4885,31 +4911,78 @@ impl LogCipher {
         let flat = LogStream::whole(file);
         let count =
             |q: usize| u32::from_le_bytes(file[q + 12..q + RECORD_HEAD].try_into().unwrap());
-        let mut nonces = vec![(&file[p + 4..p + 12], count(p))];
+        // Each look: a prefix, the count past which a record under it is
+        // the next, and the count that says it alone. The record after the
+        // failed one is the next of the open that wrote it: under its
+        // prefix and a count past it where an open draws one prefix; where
+        // it draws eight bytes a nonce from the kernel's generator
+        // (`Nonces`), the count alone says it, the failed record's next,
+        // or past the last that opened, the one after the failed record's.
+        let failed = &file[p + 4..p + 12];
+        let mut looks: Vec<(&[u8], u32, u32)> = Vec::with_capacity(2);
+        let mut asked = vec![(0u32, failed, count(p))];
         if let Some(last) = o.last {
             let prefix = &file[last + 4..last + 12];
-            if prefix != nonces[0].0 {
-                nonces.push((prefix, count(last)));
+            if prefix != failed {
+                asked.push((1, prefix, count(last)));
             }
         }
-        for (i, (prefix, after)) in nonces.into_iter().enumerate() {
-            if prefix.iter().all(|&b| b == 0) {
-                continue;
+        for (i, prefix, after) in asked {
+            if !prefix.iter().all(|&b| b == 0) {
+                looks.push((prefix, after, after.wrapping_add(1 + i)));
             }
-            // The record after the failed one is the next of the open that
-            // wrote it: under its prefix and a count past it where an open
-            // draws one prefix; where it draws eight bytes a nonce from the
-            // kernel's generator (`Nonces`), the count alone says it, the
-            // failed record's next, or past the last that opened, the one
-            // after the failed record's.
-            let next = after.wrapping_add(1 + i as u32);
+        }
+        #[cfg(test)]
+        if OLD_LOOK.with(|c| c.get()) {
+            return self.by_nonce_whole_each(file, &flat, p, &looks, spend, plain);
+        }
+        let mut q = p + 1;
+        while q + RECORD_HEAD + TAG <= file.len() {
+            let c = count(q);
+            let nonce = &file[q + 4..q + 12];
+            if looks
+                .iter()
+                .any(|&(prefix, after, next)| c == next || (c > after && nonce == prefix))
+            {
+                if let Some(e) = record_end(&flat, q) {
+                    spend(e - q)?;
+                    if self.open_record(&flat, q, plain).is_some() {
+                        #[cfg(test)]
+                        LOOK_TOOK.with(|t| t.borrow_mut().push(q));
+                        return Ok(Some(e));
+                    }
+                }
+            }
+            q += 1;
+        }
+        Ok(None)
+    }
+
+    /// `by_nonce` as it was before its one scan, for a test that makes a
+    /// store the way a writer from before it did: the file scanned whole
+    /// under each look in turn, the first look's every offset before the
+    /// second's first.
+    #[cfg(test)]
+    fn by_nonce_whole_each(
+        &self,
+        file: &[u8],
+        flat: &LogStream<'_>,
+        p: usize,
+        looks: &[(&[u8], u32, u32)],
+        spend: &mut dyn FnMut(usize) -> Result<()>,
+        plain: &mut PlainBuf,
+    ) -> Result<Option<usize>> {
+        let count =
+            |q: usize| u32::from_le_bytes(file[q + 12..q + RECORD_HEAD].try_into().unwrap());
+        for &(prefix, after, next) in looks {
             let mut q = p + 1;
             while q + RECORD_HEAD + TAG <= file.len() {
                 let c = count(q);
-                if (&file[q + 4..q + 12] == prefix && c > after) || c == next {
-                    if let Some(e) = record_end(&flat, q) {
+                if c == next || (c > after && &file[q + 4..q + 12] == prefix) {
+                    if let Some(e) = record_end(flat, q) {
                         spend(e - q)?;
-                        if self.open_record(&flat, q, plain).is_some() {
+                        if self.open_record(flat, q, plain).is_some() {
+                            LOOK_TOOK.with(|t| t.borrow_mut().push(q));
                             return Ok(Some(e));
                         }
                     }
@@ -4920,6 +4993,17 @@ impl LogCipher {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// A test's: this thread's walks look past a failed record of a sealed
+    /// log as a writer from before the one scan did (`by_nonce_whole_each`).
+    pub(crate) static OLD_LOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A test's: where in its file each record this thread's looks past a
+    /// failed one found begins, in the order found.
+    pub(crate) static LOOK_TOOK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// What `open_records` read of a log file: each record's ends in the
 /// plaintext and in the file, the place the first that did not open
 /// stands at, and where the last that did begins.
@@ -4940,6 +5024,17 @@ impl Opened {
     #[cfg(feature = "cipher")]
     pub(crate) fn room_past(&self, file: &LogStream<'_>) -> bool {
         file.len() - self.stop >= RECORD_HEAD + TAG
+    }
+
+    /// What the file hands on where its walk stands: the tag of the record
+    /// that ends where the walk stopped, or, before any record, `own`, the
+    /// file's own link.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn link_here(&self, file: &LogStream<'_>, own: Option<Link>) -> Option<Link> {
+        match self.last {
+            Some(_) => Some(file.tag_before(self.stop)),
+            None => own,
+        }
     }
 }
 
@@ -8771,6 +8866,113 @@ pub(crate) mod tests {
                 .len(),
             3
         );
+    }
+
+    /// The look past a failed record of a sealed log finds what it found
+    /// before the file was appended to: a later life of the file appends
+    /// from where its open's walk ended, its nonces' counts starting again
+    /// under a prefix of its own, and a record of its whose count is the
+    /// one the failed record's nonce names stands behind the record the
+    /// earlier walk took. Scanned in the file's order the look takes the
+    /// earlier walk's record whatever is appended, for a second life and a
+    /// third; scanned whole under each look in turn, as a writer from
+    /// before the one scan did (`OLD_LOOK`), it takes the later life's
+    /// (seed 1000790 of the fuzz's `cipher-rollback`).
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_look_past_a_hole_finds_what_it_found_before_later_lives_appended() {
+        const HEAD: usize = 68;
+        let real = dir("log-lives");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        let v = held.vault();
+        let (mut first, wrapped) = v.log_begin(4, 5, 4, [7; TAG]).unwrap();
+        let plain_of = |life: usize, i: usize| -> Vec<u8> {
+            (0..20 + i)
+                .map(|j| (life * 97 + i * 31 + j) as u8)
+                .collect()
+        };
+        let mut file = vec![0x11u8; HEAD];
+        let mut rec = Vec::new();
+        let mut starts = Vec::new();
+        for i in 0..6 {
+            starts.push(file.len());
+            first
+                .seal_into(file.len() as u64, &plain_of(1, i), &mut rec)
+                .unwrap();
+            file.extend_from_slice(&rec);
+        }
+        // The hole, record 2: a length past the file's end, so that the
+        // look searches by nonce, and a nonce no open drew, whose count of
+        // zero names a next of one -- which record 1, ahead of the hole,
+        // has, and the first record of every later life.
+        let h = starts[2];
+        file[h..h + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        file[h + 4..h + 12].copy_from_slice(&[0xa5; 8]);
+        file[h + 12..h + 16].copy_from_slice(&0u32.to_le_bytes());
+        let reader = || {
+            v.log_resume(4, 5, 4, Some([7; TAG]), wrapped.bytes())
+                .unwrap()
+                .unwrap()
+        };
+        let log = reader();
+        // A walk of the file, every record its looks find taken: what it
+        // opens to, and where the looks found what they took.
+        let walk = |f: &[u8], old: bool| {
+            OLD_LOOK.with(|c| c.set(old));
+            LOOK_TOOK.with(|t| t.borrow_mut().clear());
+            let src = LogStream::whole(f);
+            let mut plain = PlainBuf::with(&[], 0);
+            let mut o = log.open_records(&src, HEAD, &mut plain);
+            while log
+                .open_past(&src, &mut o, &mut |_| Ok(()), &mut plain, |_| Some(true))
+                .unwrap()
+            {}
+            OLD_LOOK.with(|c| c.set(false));
+            (plain.to_vec(), LOOK_TOOK.with(|t| t.borrow().clone()))
+        };
+        let want = |lives: &[&[usize]]| -> Vec<u8> {
+            let mut w = Vec::new();
+            for (life, recs) in lives.iter().enumerate() {
+                for &i in *recs {
+                    w.extend_from_slice(&plain_of(life + 1, i));
+                }
+            }
+            w
+        };
+        let before = walk(&file, false);
+        assert_eq!(
+            before,
+            (want(&[&[0, 1, 3, 4, 5]]), vec![starts[3]]),
+            "the premise: the look past the hole takes the record behind it"
+        );
+        assert_eq!(
+            walk(&file, true),
+            before,
+            "the premise: so did the old look"
+        );
+        // Two lives more, each appended from where the walk ended.
+        let mut lives: Vec<&[usize]> = vec![&[0, 1, 3, 4, 5]];
+        let appended: [usize; 4] = [0, 1, 2, 3];
+        for life in 2..4 {
+            let mut next = reader();
+            for i in appended {
+                next.seal_into(file.len() as u64, &plain_of(life, i), &mut rec)
+                    .unwrap();
+                file.extend_from_slice(&rec);
+            }
+            lives.push(&appended);
+            assert_eq!(
+                walk(&file, false),
+                (want(&lives), vec![starts[3]]),
+                "life {life}: the look takes what it took before, the lives appended after it"
+            );
+            let (_, took) = walk(&file, true);
+            assert_ne!(
+                took,
+                vec![starts[3]],
+                "life {life}: the premise: the old look takes a later life's record"
+            );
+        }
     }
 
     /// A log laid in pages and read where it lies (`LogStream::laid`) is

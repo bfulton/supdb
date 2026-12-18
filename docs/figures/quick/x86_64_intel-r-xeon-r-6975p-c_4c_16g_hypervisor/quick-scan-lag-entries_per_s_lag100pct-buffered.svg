@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="420" viewBox="0 0 760 420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#1b1b1b">
 <rect width="760" height="420" fill="white"/>
-<text x="72" y="28" font-size="15" font-weight="600">At 3×10⁵ keys supdb is 1.6× ahead of LMDB (nosync) and 19.0× ahead of RocksDB (nosync)</text>
+<text x="72" y="28" font-size="15" font-weight="600">At 3×10⁵ keys supdb is 2.0× ahead of LMDB (nosync) and 25.7× ahead of RocksDB (nosync)</text>
 <text x="72" y="47" font-size="12">Ordered scans against merge lag, entries_per_s_lag100pct, buffered, to 3×10⁵ keys</text>
-<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-6975p-c/4c/16g/hypervisor · b279090 · 2026-12-05 · median and its 94% interval over 5 reps</text>
+<text x="72" y="64" font-size="11" fill="#6b6b6b">x86_64/intel-r-xeon-r-6975p-c/4c/16g/hypervisor · 51cbf0b · 2026-12-17 · median and its 94% interval over 5 reps</text>
 <line x1="72" y1="372" x2="610" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="72" y1="88" x2="72" y2="372" stroke="#c8c8c8" stroke-width="1"/>
 <line x1="98.3" y1="372" x2="98.3" y2="378" stroke="#c8c8c8" stroke-width="1"/>
@@ -21,13 +21,13 @@
 <line x1="67" y1="88.0" x2="72" y2="88.0" stroke="#c8c8c8" stroke-width="1"/>
 <text x="63" y="92.0" font-size="11" text-anchor="end" fill="#6b6b6b">150M</text>
 <text x="10" y="80" font-size="11" text-anchor="start" fill="#6b6b6b">entries/s</text>
-<path d="M98.3,355.9 L255.1,359.8 L426.9,362.4 L583.7,366.4 L583.7,367.0 L426.9,364.8 L255.1,360.3 L98.3,357.6 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M98.3,224.4 L255.1,243.9 L426.9,267.6 L583.7,302.6 L583.7,314.8 L426.9,287.4 L255.1,254.1 L98.3,246.2 Z" fill="#8c8c8c" fill-opacity="0.10"/>
-<path d="M98.3,116.5 L255.1,156.8 L426.9,224.0 L583.7,249.4 L583.7,277.6 L426.9,281.9 L255.1,176.2 L98.3,157.2 Z" fill="#1b1b1b" fill-opacity="0.10"/>
-<path d="M98.3,356.3 L255.1,360.0 L426.9,364.6 L583.7,366.7 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
-<path d="M98.3,230.1 L255.1,246.2 L426.9,268.7 L583.7,309.0 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
-<path d="M98.3,146.6 L255.1,160.5 L426.9,256.5 L583.7,275.4 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-<text x="618.0" y="279.4" font-size="11" fill="#1b1b1b">supdb (buffered)</text>
-<text x="618.0" y="313.0" font-size="11" fill="#8c8c8c">LMDB (nosync)</text>
-<text x="618.0" y="370.7" font-size="11" fill="#8c8c8c">RocksDB (nosync)</text>
+<path d="M98.3,365.6 L255.1,366.7 L426.9,367.1 L583.7,367.9 L583.7,368.2 L426.9,367.3 L255.1,366.9 L98.3,365.8 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M98.3,222.6 L255.1,242.7 L426.9,273.5 L583.7,316.2 L583.7,323.1 L426.9,288.8 L255.1,251.8 L98.3,254.2 Z" fill="#8c8c8c" fill-opacity="0.10"/>
+<path d="M98.3,134.8 L255.1,145.4 L426.9,232.6 L583.7,245.3 L583.7,280.9 L426.9,285.7 L255.1,182.1 L98.3,261.2 Z" fill="#1b1b1b" fill-opacity="0.10"/>
+<path d="M98.3,365.7 L255.1,366.8 L426.9,367.2 L583.7,368.1 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="7,4"/>
+<path d="M98.3,228.7 L255.1,247.7 L426.9,279.5 L583.7,322.0 " fill="none" stroke="#8c8c8c" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M98.3,147.0 L255.1,163.7 L426.9,244.0 L583.7,276.6 " fill="none" stroke="#1b1b1b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="618.0" y="280.6" font-size="11" fill="#1b1b1b">supdb (buffered)</text>
+<text x="618.0" y="326.0" font-size="11" fill="#8c8c8c">LMDB (nosync)</text>
+<text x="618.0" y="372.1" font-size="11" fill="#8c8c8c">RocksDB (nosync)</text>
 </svg>

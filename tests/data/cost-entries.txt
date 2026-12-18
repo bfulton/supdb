@@ -214,6 +214,9 @@ Db::run_written_and_held	-	a test seam or a counter: reads or sets the store's b
 Db::run_attends	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::seals_wedged	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_seal_landing	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::hold_seal_landing_until	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::seal_landing_hold_expired	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::seals_at_landing_hold	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_readable_landing	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_one_look	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_idle_sleep	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -256,6 +259,7 @@ Db::zpage_last_reject	-	a test seam or a counter: reads or sets the store's book
 Db::zpage_form_files	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::convert_us	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::ord_rebuilt	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::slot_fell_back	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::ord_rebuilt_at_install	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::heads_owned_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::writes_since_scan	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -451,3 +455,6 @@ Db::piece_pool_counts	-	a read of the store's kept mappings for its pieces' buff
 Reader::hold_merges_from_handle	-	a test seam that sets the holds on a merge's landing and on the plan from a handle, for a test whose writer is parked, at no key, entry, block or step of an operation
 Reader::merge_waits_at_landing	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::plan_waits_and_retired_from_handle	-	a test seam that reads the plan hold's waiting bit and the retired states' count without entering, at no key, entry, block or step of an operation
+Db::pieces_widened	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::piece_names	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::live_ordered	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
