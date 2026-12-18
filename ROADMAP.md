@@ -496,18 +496,6 @@ such citation to its commit.
   the store made ends that thread and fails nothing. Done when a panic on
   any thread of a store fails the run that saw it, in the fuzz and in the
   tests' binaries, with a red input.
-- [ ] **The fuzz's seal step arms its failure after the batch's commit**,
-  so a background seal of the batch can pass the step on one store before
-  its arm, and the check that both stores or neither come to it fails
-  (seed 1014052 of `rollback`, about one run in five; seed 1023827 of
-  `cipher-rollback` at the landing, the second store's landing run before
-  its arm, ten runs in twelve alone, as often at main); armed on both
-  before the batch's write and commit (e8ad058ab in this request's
-  history) a seal met the arm before `commit r` in seeds 1005831, 1006184,
-  1011089 and 1011576. Done when the batch's seal is held behind the arm
-  on both stores through a seam, held to 1014052's phase and to
-  1023827's, to those four seeds, and to the three rollback sets over
-  1000000..1024000.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
