@@ -1213,20 +1213,19 @@ scan_at_probe::scans
 ~scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::scan 3.21
 # Calls from inside a callback (the nested scan 0ea48c38, a handle moved
 # inside its own read fd4bef64, the shape both were left in 16277133), as
-# `sh scripts/check.sh cost` reads 29dcb79f against 13e55e21, with the
-# fixes' own share beside it as counted from 9d73624 to 29dcb79f. The
-# owner accepted the cost.
+# `sh scripts/cost.sh bbe924ff` reads 6591477c against main, where the
+# fixes (#108) are the whole of the engine's difference. The owner
+# accepted the cost.
 #
 # `Reader::enter` under two names (16277133): the entry is a call that
 # answers nothing, `enter_in`, and the writer's is its own, `enter_writer_in`,
-# which `Db::op` held inline. Against 13e55e21 `enter` reads 33 a read or a
-# scan and `enter_in` 23, the pair -10; on the shared probes 49 and 38, -11
-# (from 9d73624: 39 and 38, -1). The writer's entry reads 23 an operation
-# on merge and land, where `Db::op` gives back 18 from 9d73624 (+23.003
-# and -18.002 on merge, +23.006 and -18.005 on land: five an operation of
-# the writer's) and 27 against 13e55e21. On work the two names read 11.712
-# and 11.129 where `enter` read 16.802 and `Db::op` gives back 13.064; on
-# the loads and commits they are counts by the batch.
+# which `Db::op` held inline. Against main `enter` reads 24 a read or a
+# scan and `enter_in` 23, the pair -1; on the shared probes 39 and 38, -1.
+# The writer's entry reads 23 an operation on merge and land, where
+# `Db::op` gives back 18 (+23.003 and -18.002 on merge, +23.006 and
+# -18.005 on land: five an operation of the writer's). On work the two
+# names read 11.712 and 11.129 where `enter` read 12.221 and `Db::op`
+# gives back 8.709; on the loads and commits they are counts by the batch.
 ~read,read_z,read_s,scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::enter_in 23
 ~shared_read,shared_read_mixed,shared_update,shared_update_mixed,shared_rmw,shared_rmw_resized,shared_rmw_appended: supdb::db::Reader::enter_in 38
 ~work: supdb::db::Reader::enter_in 11.8
@@ -1236,34 +1235,38 @@ scan_at_probe::scans
 ~load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::Reader::enter_writer_in 0.05
 ~commit_durable,commit_buffered,land: supdb::db::Reader::enter_in 0.01
 # The end of a nested call reads the depth's marks (`leave_marked`,
-# fd4bef64): 500 -> 900 over the commits' run, from 9d73624 and from
-# 13e55e21 alike.
+# fd4bef64): 500 -> 900 over the commits' run against main.
 ~commit_durable,commit_buffered: supdb::db::Reader::leave 0.005
 # A scan asks whether it runs inside a scan of its own handle before it
 # takes the handle's snapshot (0ea48c38, as 16277133 left it: one test of
-# the depth, the question itself out of line): five a scan, 421,978 ->
-# 426,979 over scan_z and scan_s, 422,717 -> 427,667 over the long ones.
-# On scan and scan_long the same five reads -0.998 against 13e55e21,
-# inside the line above.
-~scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::scan 5.01
+# the depth, the question itself out of line). On scan and scan_long,
+# five a scan against main: 206,018 -> 211,018 and 206,026 -> 211,026
+# over the run. Read by instruction (`--dump-instr=yes`), every
+# instruction the five add runs once a scan: the depth's test (`cmpl
+# $0x1,X(%rdi)`, `jne`), and three of the register allocation around it,
+# a pointer stored to a stack slot it is reloaded from, a flag stored to
+# a slot where main held it in `%bpl`, and one move between registers.
+# On scan_z and scan_s two (424,979 -> 426,979), on the long ones 2.034
+# (425,633 -> 427,667).
+~scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::scan 5.01
 # `build_snapshot` has a second caller, the nested scan's snapshot
 # (0ea48c38), and is a function of its own where `snapshot_to` held it
-# inline: 73 over a scan run with `snapshot_to` 109 -> 77, and 584 over
-# land with `snapshot_to` 1,614 -> 1,246 from 9d73624.
+# inline: 73 over a scan run with `snapshot_to` 123 -> 77, and 584 over
+# land with `snapshot_to` 1,614 -> 1,246, against main.
 ~scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::build_snapshot 0.08
 ~land: supdb::db::Reader::build_snapshot 0.007
 # A handle's write asks its isolation through the view a move inside a
 # call may have changed (`isolation_now`, fd4bef64): four an operation,
-# 660,000 -> 740,000 from 9d73624, three against 13e55e21 (680,000).
-~shared_update,shared_update_mixed,shared_rmw,shared_rmw_resized,shared_rmw_appended: supdb::db::Reader::may_write_shared 3
+# 660,000 -> 740,000 against main. Read by instruction, the test of the
+# isolation's byte (`cmpb`, `jne`) is a load of the move's byte, its test
+# for none, and the isolation's byte loaded and tested after it.
+~shared_update,shared_update_mixed,shared_rmw,shared_rmw_resized,shared_rmw_appended: supdb::db::Reader::may_write_shared 4
 # An open reads its file's chunk size from the superblock's flags and
 # refuses one it does not know (29dcb79f): eleven an open, 3,478 -> 3,588
-# over land's ten from 9d73624, +390 over the run against 13e55e21, where
-# the line above held 280.
+# over land's ten against main.
 ~land: supdb::blob::Blob::open_with 0.004
 # `Db::seal_table` on land, read by its count over the run (eight seals in
-# 100,000 operations: per operation the move prints as +0.000): 5,159 at
-# 13e55e21, 5,308 at 9d73624, where the line above held 150, and 5,356 at
-# 29dcb79f. The fixes' share is 48 over the run, six a seal, from 9d73624
-# to 29dcb79f, not isolated to a commit.
+# 100,000 operations: per operation the move prints as +0.000): 5,308 ->
+# 5,356 against main, 48 over the run, six a seal, not isolated to a
+# commit.
 ~land: supdb::db::Db::seal_table 0.002
