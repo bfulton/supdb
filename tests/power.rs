@@ -754,6 +754,10 @@ thread_local! {
     /// Whether a control's skip names syncs after the reopen past a kill,
     /// and not the reopen's own (`killed_history`).
     static SKIP_AFTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the life before a kill is settled (`killed_history`): its
+    /// seals landed before the kill and its last commits in the log alone,
+    /// the same at every kill of a matrix.
+    static SETTLED_KILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Of the cuts of this thread's matrices: the ones laid with a manifest
     /// slot torn, and the ones whose store reopened short of the commits
     /// made before the cut.
@@ -2138,6 +2142,11 @@ fn a_reopen_with_nothing_replayed_makes_no_fdatasync() {
 /// before it first, and under a policy that promises a commit at a sync
 /// alone, the commits it replayed are promised there. `open_dir` is the
 /// flag a control's rule reads, set while the reopen runs, or after it.
+/// Where the life before the kill is settled (`SETTLED_KILL`), it seals
+/// only a group a later commit follows and settles before the kill: else
+/// its seals race the kill, and where they land first the reopen replays
+/// nothing, and where they land in part the steps a cut must take move
+/// between the matrix's histories.
 fn killed_history(
     d: &Path,
     opts: &Options,
@@ -2145,6 +2154,7 @@ fn killed_history(
     n: usize,
     open_dir: &std::sync::atomic::AtomicBool,
 ) -> (usize, usize) {
+    let settled = SETTLED_KILL.with(|k| k.get());
     let mut db = Db::create(d, opts.clone()).unwrap();
     let mut acked = 0;
     for c in 0..n {
@@ -2152,9 +2162,12 @@ fn killed_history(
             db.append(&key(c * 3 + j), &val(c * 3 + j));
         }
         db.commit().unwrap();
-        if c % 4 == 3 {
+        if c % 4 == 3 && (!settled || c + 4 < n) {
             db.seal().unwrap();
         }
+    }
+    if settled {
+        db.settle().unwrap();
     }
     db.crash();
     // The life after the kill, under its own policy where a test set one
@@ -2233,6 +2246,14 @@ fn every_step_past_a_kill(
         }));
     }
     killed_history(&d, &opts, &s, n, &open_dir);
+    // The premise of a settled control, before any cut is read: its rule
+    // took a sync as not made.
+    if skip.is_some() && SETTLED_KILL.with(|k| k.get()) {
+        assert!(
+            s.skipped() > 0,
+            "{name}: the control's rule took no sync as not made in the history past the kill"
+        );
+    }
     let total = s.steps();
     s.restore(Mode::Drop);
     let mut fails = Vec::new();
@@ -3872,9 +3893,11 @@ fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the
                 })
             });
             SKIP_AFTER.with(|a| a.set(!always));
+            SETTLED_KILL.with(|k| k.set(true));
             let fails = every_step_past_a_kill(&name, opts, 12, Some(a_log_sync));
             REOPEN_AS.with(|r| *r.borrow_mut() = None);
             SKIP_AFTER.with(|a| a.set(false));
+            SETTLED_KILL.with(|k| k.set(false));
             assert!(
                 !fails.is_empty(),
                 "{name}: the log's sync taken out lost nothing"
