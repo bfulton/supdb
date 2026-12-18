@@ -2293,6 +2293,17 @@ fn seal_step(
     r.flush()
         .map_err(|e| format!("flush r ahead of a seal step: {e}"))?;
     let durable = model.clone();
+    // Nothing older than the batch is in flight when the failure is armed:
+    // the flush ahead can return with its own seal still landing, under a
+    // background segment work where the held log builds frames, and that
+    // seal met the arm on a store where it had not yet passed the step.
+    // Waited for by the stores' counts, bounded.
+    for (name, d) in [("z", &*z), ("r", &*r)] {
+        common::wait_for(
+            &format!("{name}: no seal in flight after the flush ahead of a seal step"),
+            || !d.in_flight().0 && d.frozen_tables() == 0,
+        );
+    }
     // Each store's last manifest slot write from here, of which the one a
     // slot's failed fdatasync is for is the last: none follows a failure
     // kept, and one written before the watch covers no commit after it.
@@ -2307,18 +2318,82 @@ fn seal_step(
     // A put, which a seal takes from the table and no run holds.
     let k = pool[rng.below(pool.len())].clone();
     let put = Op::Put(k, format!("seal step {}", STEP.get()).into_bytes());
+    // The batch's seal, on either store, is held before it writes anything
+    // until the failure is armed on both: committed with the arm after it
+    // and no hold, a background seal of the batch passed the step on one
+    // store before its arm (seeds 1014052 of `rollback`, 1023827 of
+    // `cipher-rollback`). The arm comes after the commit, so that a slot
+    // another publish writes meanwhile does not answer the commit itself.
+    // The hold lifts itself at its bound, which a writer that waited on
+    // the held seal would meet, and says so.
+    let bound = std::time::Duration::from_secs(120);
+    let deadline = std::time::Instant::now() + bound;
+    z.hold_seal_landing_until(deadline);
+    r.hold_seal_landing_until(deadline);
+    let let_go = |z: &Db, r: &Db| -> Result<(), String> {
+        z.hold_seal_landing(false);
+        r.hold_seal_landing(false);
+        match [z.seal_landing_hold_expired(), r.seal_landing_hold_expired()] {
+            [false, false] => Ok(()),
+            e => Err(format!(
+                "the hold of a seal step's batch lifted itself at its bound {bound:?}, z and r: {e:?}"
+            )),
+        }
+    };
     write(put.clone(), staged, z, r);
-    commit_both(z, r, model, staged)?;
+    if let Err(e) = commit_both(z, r, model, staged) {
+        let_go(z, r)?;
+        return Err(e);
+    }
     let after = [z.next_seq(), r.next_seq()];
-    let mut reached = [false; 2];
-    for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
-        let name = ["z", "r"][i];
+    // The premise, by the counts: no frozen table stood when the batch was
+    // written, so its commit froze at most one; only the writer hands a
+    // seal, so what is in flight once the commit returned is the batch's
+    // or nothing; and a seal of the batch waits at the hold, having
+    // written nothing, before the arm. One that lands without having been
+    // counted there passed the hold.
+    for (name, d) in [("z", &*z), ("r", &*r)] {
+        let sealing = d.in_flight().0;
+        let seen = std::cell::Cell::new((0, 0, sealing));
+        common::wait_for_with(
+            || {
+                let now = (
+                    d.seals_at_landing_hold(),
+                    d.frozen_tables(),
+                    d.in_flight().0,
+                );
+                seen.set(now);
+                now.0 > 1 || now.1 > 1 || now.0 == usize::from(sealing) || !now.2
+            },
+            || {
+                format!(
+                    "{name}: the seal of a seal step's batch at the hold, by its counts {seen:?}"
+                )
+            },
+        );
+        let (held, frozen, _) = seen.get();
+        let why = if held > 1 || frozen > 1 {
+            format!("left {held} seals at the hold and {frozen} frozen tables")
+        } else if held != usize::from(sealing) {
+            "landed past the hold".into()
+        } else {
+            continue;
+        };
+        let_go(z, r)?;
+        return Err(format!("{name}: the seal of a seal step's batch {why}"));
+    }
+    for d in [&*z, &*r] {
         match kind {
             0 => d.fail_next_seal_sync(),
             1 => d.fail_next_seal_dir_sync(),
             2 => d.fail_next_landing(),
             _ => d.fail_next_slot_sync(),
         }
+    }
+    let_go(z, r)?;
+    let mut reached = [false; 2];
+    for (i, d) in [&mut *z, &mut *r].into_iter().enumerate() {
+        let name = ["z", "r"][i];
         // The calls that bring the segment work to the step, an inline
         // upkeep's included, in turn, each with what its row says it
         // answers once the failure was: `None` where any answer will do.
@@ -3219,6 +3294,10 @@ struct Stats {
     /// opens. What says a run under a small cache read through one.
     evicted: u64,
     fills: u64,
+    /// Under a cipher: the records the `z` store's opens took past one of
+    /// its log that failed its check (`CipherCounts::looked_past`), summed
+    /// over its opens. What says a run met a hole in a sealed log.
+    looked: u64,
     /// The files the `z` store kept in its data file and the times it
     /// wrote over room a file had given back, summed over its opens: what
     /// says a run under `ZFUZZ_ONEFILE` was of a store in one file.
@@ -3688,6 +3767,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         owed: 0,
         evicted: 0,
         fills: 0,
+        looked: 0,
         one: 0,
         zreads: 0,
         switches: 0,
@@ -4162,6 +4242,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     if let Some(c) = z.cipher_counts() {
                         st.evicted += c.cache.evicted_units;
                         st.fills += c.cache.fills;
+                        st.looked += c.looked_past;
                     }
                     if let Some(c) = z.stats().one {
                         st.one += c.files + c.reused;
@@ -4516,6 +4597,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
     if let Some(c) = z.cipher_counts() {
         st.evicted += c.cache.evicted_units;
         st.fills += c.cache.fills;
+        st.looked += c.looked_past;
     }
     if let Some(c) = z.stats().one {
         st.one += c.files + c.reused;
@@ -4645,6 +4727,7 @@ fn run_range() {
     let mut power = [0u64; 5];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
+    let mut looked = 0u64;
     let mut one = 0u64;
     let mut lazy = 0u64;
     let mut returned = 0u64;
@@ -4679,6 +4762,7 @@ fn run_range() {
                 owed += s.owed;
                 evicted += s.evicted;
                 fills += s.fills;
+                looked += s.looked;
                 one += s.one;
                 lazy += s.lazy;
                 returned += s.returned;
@@ -4777,6 +4861,9 @@ fn run_range() {
         bad.push(format!(
             "the paged walks met no deleted key in one of the places a store holds one: {paged:?}"
         ));
+    }
+    if under_cipher() {
+        eprintln!("seeds {from}..{to}: records the z store's opens took past a failed one of its log {looked}");
     }
     if power_on() {
         eprintln!(

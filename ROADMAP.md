@@ -14,38 +14,116 @@ such citation to its commit.
 
 ## High priority
 
-- [ ] **An open under a cipher that looked past a torn record of its live
-  log appends behind it, and the open after can cut what that life
-  synced.** The look past a failed record (`LogCipher::by_nonce`) matches
-  a record by its nonce's count alone, and a later life's records start
-  the count again under a new prefix; once the file has grown, the look
-  finds that life's record first, refuses it as a batch above the floor,
-  and the open cuts the file back to the torn record with every commit
-  that life synced (seed 1000790 of `cipher-rollback`). Seed 1023652 of
-  `cipher-rollback` takes the same walk over a live file appended behind
-  holes by three lives, both of `by_nonce`'s passes taking a record before
-  the fourth match is refused, red alone 13 of 13 at 7e479bd4b as at
-  51cbf0b17. A first fix, the
-  open beginning the next log file where its walk looked past a hole
-  (a87e743cd in this request's history), held that seed and its own test
-  at every cut, and at depth refused an open after a power cut (seed
-  1006224 of `cipher`) and lost synced commits after one (seed 1048349).
-  Done when a fix holds the four seeds, 1023652 with the three, each at
-  the phase that decides it, and the `cipher` and `cipher-rollback` sets over 1000000..1050000.
+- [ ] **A hole in a sealed log that swallowed more than one record, under
+  the nonces the kernel's generator draws.** The look past a record that
+  failed its check (`LogCipher::by_nonce`) finds the record behind it by
+  its nonce: under the failed record's prefix and a greater count, or the
+  last opened record's, or by a count alone, the next of the failed
+  record's or the one past the last opened record's. Where each nonce's
+  eight bytes come from the kernel's generator (`Nonces`, the vDSO), the
+  prefix names no open, and only the count can find a record. Where the
+  hole spans two records or more, the record behind it has neither of
+  those counts. Then the look finds nothing, or a later life's record,
+  which it refuses as above the floor. The walk ends at the hole and the
+  open cuts the file there, with whatever stands behind it. Done when a
+  test builds such a hole, with synced commits behind it under a held
+  log, and the open either holds them or refuses in words that say a
+  durable commit is missing, leaving the directory as it found it.
 
-- [ ] **A piece of ordered ingest laid below its partition's fence, in a
-  store written before the run's open checked it.** Such a writer opened a
-  run for a key above the store's greatest and below the last partition's
-  low fence, which `Db::run_opens_at` now declines, and laid the run's
-  piece over that partition. A store that holds one opens without a word;
-  its point reads and scans answer the piece's keys absent; and the first
-  merge over the last partition refuses ("merge slices leave a key
-  unassigned"), as does every `settle` after it, in each life, while
-  commits are answered. Nothing finds or repairs it. Done when an open
-  finds a piece whose first key lies below the fence it is named over and
-  lays its keys over the partitions that hold them, or refuses the open
-  with words that name the piece, held by a test whose store a seam makes
-  with the check passed over.
+- [ ] **An open under a cipher refuses a whole history where a log file's
+  last record fails its tag.** The next file's header links it to the
+  tag of the last record its writer sealed in the file before
+  (`replay_view`); where a power cut tore that record, the walk keeps the
+  record before it, the two links differ, and an open whose next file
+  applies anything refuses it as a file of another history, although
+  what the torn record held is below the floor and the next file goes on
+  from it without a gap. Seed 1056769 of `cipher` (wal-00000001's last
+  record, holding 133..158 under a floor of 159, failed; wal-00000002
+  linked to it and holding 159..240) is refused so, red alone 1 of 12 at
+  cac15cef and 4 of 12 at bbe924ff. Done when such an open holds the
+  store, a file of another history is still refused, and the seed holds
+  at the phase that decides it.
+
+- [ ] **A dead record behind a hole in a log file whose next file's header
+  a power cut tore, with a later file standing.** The look past a record
+  that failed its check in a log file before the live one takes nothing
+  where the next file's link names the record right before the hole
+  (`Wal::link_after`): that file's writer went on from there, and what
+  stands past the hole is a dead history's. A file's header is written
+  unsynced at a rotation (`Wal::create`), and the first sync by policy
+  makes it durable, so a power cut under a policy that has not synced can
+  take the next file's header and keep the one after it. That next file
+  is not the live one, so no open writes its header again; every open
+  reads it as torn, finds no link, and the look goes on as before the
+  rule, taking the dead record once a seal brings the floor up to it.
+  Done when a test builds it and the open holds the later life's commits.
+
+- [ ] **An open under a cipher refuses a store whose slot names a log file
+  past one it still replays, behind a log file removed before.** A slot
+  names the oldest log file it needs and that file's link
+  (`Vault::seal_manifest`), and the open holds every other file to the tail
+  of the file listed before it (`replay_view`, and the dry walk before
+  anything is removed). `Maint::slot_needs_log` raises the slot's file past
+  every file waiting to retire, the open's leftovers included, at a slot
+  that does not cover them yet. Where a log file whose records were all
+  below the floor is gone from between, the first file after the gap is
+  held to the tail of the file before the gap, while its own link names the
+  missing file's last record. The open refuses it as a file of another
+  history, though its sequences run on without a hole. Seed 16003249 of
+  `cipher`: slot 7 covers 422 and names wal-00000008; wal-00000002 and
+  wal-00000003 stand, wal-00000004 is gone, and wal-00000005 holds
+  422..441. It is red unforced in 6 of 80 runs at `517a8a8c` and 4 of 60 at
+  `bbe924ff`, and the state its cut laid, banked, is refused in 12 of 12 at
+  each. Done when the slot's link names the file that holds its first
+  record it does not cover, a file of another history is still refused,
+  and that state opens.
+
+- [ ] **The fuzz stages the writer's writes over a shared table, which the
+  engine lands at once.** `Options::shared_writers` stages nothing, the
+  writer's own writes included. `tests/fuzz.rs` stages the writer's `write`
+  and its `put_if`/`delete_if` until the next commit, as it does over the
+  one writer's table. A write that landed in a shared table is sealed with
+  it when the table is frozen. When the writer's next write freezes the
+  table mid-batch, the batch's later writes are staged in the writer's own
+  table. A power cut between the two seals keeps the first part of what
+  the model holds as one batch (seed 16015932 of set `share`, 8 of 12 runs
+  at `bbe924ff`). Done when a writer's write made while either store's
+  live table is shared is taken as a handle's is ("A handle's write is no
+  part of a batch"): what is staged commits first on both stores, and the
+  write is committed alone and in the model as it lands (`power_mark`), so
+  that the two stores' batch boundaries agree whichever of them shares;
+  and when it is settled whether a transaction's commit over a shared table
+  lands whole before the model takes it as one batch.
+
+- [ ] **The fuzz's held-drop reach fails a range that draws few held logs
+  with frames.** Under `ZFUZZ_OPTVARY`, `run_range` (`held_drops`) asks
+  every range of 100 seeds for a drop over commits held unwritten. Only a
+  seed that draws `SyncPolicy::Explicit` with `held_frames` can give one,
+  and about one range in 300 draws too few. `rollback` 16023100..16023200
+  draws 4 such seeds where most ranges draw about 15, none of the 4 draws
+  a drop, and the range fails at every commit: 12 of 12 runs at
+  `bbe924ff` and at `517a8a8cb` (`ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all
+  ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=16023100 ZFUZZ_TO=16023200`,
+  `fuzz_range`). The same holds for the range reaches that carry no
+  `ran >= 24` guard (the rollback and paged-walk reaches), which a range
+  of one seed fails. Done when the count of such seeds is taken from the
+  draws alone, as `frameless` is (`seed_draws`); the drop's draw is
+  certain at the first reopen with commits held in such a seed; and the
+  drop is asked for only where that count is above zero.
+
+- [ ] **A race test that finds the builder ahead already installed.**
+  `db::race_held::an_install_that_finds_the_builder_ended_joins_it`
+  waits for the builder's thread to end unjoined and, under
+  `SUPDB_TEST_ONEFILE=1`, sometimes finds it joined already: "waited a
+  minute for: the builder's thread ended, unjoined: done true, handle
+  joined". The test never asserts that the builder is still running when
+  the scan that starts it returns. Placed six at once, 20 rounds
+  (`SUPDB_TEST_ONEFILE=1 <lib test binary>
+  db::race_held::an_install_that_finds_the_builder_ended_joins_it
+  --exact`, each copy with a TMPDIR of its own): red 2 of 120 at
+  bbe924ff and 0 of 120 at 8ddb87a5, with the same words. Done when the
+  test's premise is asserted at the fixture through a seam, and its
+  placing run reads 0 at a count where base read red.
 
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
@@ -496,18 +574,6 @@ such citation to its commit.
   the store made ends that thread and fails nothing. Done when a panic on
   any thread of a store fails the run that saw it, in the fuzz and in the
   tests' binaries, with a red input.
-- [ ] **The fuzz's seal step arms its failure after the batch's commit**,
-  so a background seal of the batch can pass the step on one store before
-  its arm, and the check that both stores or neither come to it fails
-  (seed 1014052 of `rollback`, about one run in five; seed 1023827 of
-  `cipher-rollback` at the landing, the second store's landing run before
-  its arm, ten runs in twelve alone, as often at main); armed on both
-  before the batch's write and commit (e8ad058ab in this request's
-  history) a seal met the arm before `commit r` in seeds 1005831, 1006184,
-  1011089 and 1011576. Done when the batch's seal is held behind the arm
-  on both stores through a seam, held to 1014052's phase and to
-  1023827's, to those four seeds, and to the three rollback sets over
-  1000000..1024000.
 - [ ] **A store under a cipher under a bound.** Its close and a read's
   settle, which killed it at five million keys under 640 MiB, hold nothing
   of the cache: twelve lag sweeps of twelve passed at `471ec44`, at worst
