@@ -90251,7 +90251,23 @@ mod cipher_holes {
     /// takes nothing. Twice, and the store holds the second life's writes.
     #[test]
     fn a_dead_record_behind_a_hole_in_a_file_before_the_live_one_is_not_taken() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-dead-tail-{}", std::process::id()));
+        dead_record_behind_a_hole("dead-tail", false);
+    }
+
+    /// The same, where the power cut tore the second file's header too: a
+    /// header that names no link, which the second life finds torn, begins
+    /// again after the record before the hole before it commits -- before
+    /// any seal of its moves the floor up to the dead record -- so the open
+    /// after reads the link the rule asks for.
+    #[test]
+    fn a_dead_record_behind_a_hole_before_a_torn_header_is_not_taken() {
+        dead_record_behind_a_hole("dead-torn", true);
+    }
+
+    /// `a_dead_record_behind_a_hole_in_a_file_before_the_live_one_is_not_taken`,
+    /// the second file's header `torn` by the cut or standing.
+    fn dead_record_behind_a_hole(name: &str, torn: bool) {
+        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let o = || Options {
             seal_bytes: 1 << 11,
@@ -90285,7 +90301,11 @@ mod cipher_holes {
         make_hole(&mut bytes, rec(8).0, next);
         std::fs::write(&first, &bytes).unwrap();
         let mut tail = std::fs::read(&second).unwrap();
-        tail[WAL_SEALED_LEN..].fill(0);
+        let head = WAL_SEALED_LEN;
+        tail[head..].fill(0);
+        if torn {
+            tail.truncate(head / 2);
+        }
         std::fs::write(&second, &tail).unwrap();
 
         // The second life: its walk ends at the hole, and it commits the
