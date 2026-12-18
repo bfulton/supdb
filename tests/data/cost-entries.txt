@@ -452,3 +452,6 @@ Db::piece_pool_counts	-	a read of the store's kept mappings for its pieces' buff
 Reader::hold_merges_from_handle	-	a test seam that sets the holds on a merge's landing and on the plan from a handle, for a test whose writer is parked, at no key, entry, block or step of an operation
 Reader::merge_waits_at_landing	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::plan_waits_and_retired_from_handle	-	a test seam that reads the plan hold's waiting bit and the retired states' count without entering, at no key, entry, block or step of an operation
+Db::pieces_widened	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::piece_names	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::live_ordered	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
