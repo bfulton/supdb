@@ -51,10 +51,10 @@ such citation to its commit.
   where `Db::op` held it inline), `Reader::scan`, `Reader::build_snapshot`,
   `Reader::refresh_snapshot_to`, `Reader::leave`,
   `Reader::may_write_shared`, `Blob::open_with` and `Db::seal_table`.
-  Each is let through by a `~` line of `scripts/cost-hot.txt`, under "Calls from inside a callback", with its
-  counts and the commit that moved it: an exception made to move forward,
-  not a price the design pays. Done when those lines are gone and `cost`
-  is green without them.
+  Each is let through by a `~` line of `scripts/cost-hot.txt`, under
+  "Calls from inside a callback", with its counts and the commit that
+  moved it: an exception made to move forward, not a price the design
+  pays. Done when those lines are gone and `cost` is green without them.
 - [ ] **An open under a cipher that looked past a torn record of its live
   log appends behind it, and the open after can cut what that life
   synced.** The look past a failed record (`LogCipher::by_nonce`) matches
