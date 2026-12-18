@@ -760,23 +760,17 @@ such citation to its commit.
   of ids, a quick row of 1 KB values (`--value-size 1024`) and a release's
   row (`--release`) are banked at the final tree, and every figure of
   numbered keys has its figure of ids beside it.
-- [ ] **A timed pass long enough to ride out one stall.** A pass's length
-  is a count of operations its rung sets, never a time: a read pass is one
-  read a key, and a YCSB mix a sixth of the keys (`ycsb_ops`,
-  `bench/src/run.rs`). At the engines' rates that is milliseconds. In the
-  quick row `20261204T190351Z-f22b2fc`, by the count over the median rate,
-  supdb's point reads at 10,000 keys last 1.4 ms and its `ycsbs-B` 0.6 ms,
-  and at the top rung, 300,000 keys, `ycsbs-B` lasts 20 ms for supdb and
-  127 ms for LMDB. One stall of the host is then a rep at a fraction of
-  the rate, on either side: in that cell, durable, supdb's five reps read
-  2.5M, 0.25M, 2.4M, 2.6M and 2.7M ops/s, and LMDB's 0.35M, 0.42M, 0.07M,
-  0.46M and 0.39M. The price of a longer pass is the scale's time, which
-  `ycsb_ops` already answers to: at a third of the keys `quick` took twice
-  what it is meant to take. Done when every timed pass of every arm runs
-  for at least a minimum time that `bench/DESIGN.md` states with its
-  reason, a row records each pass's seconds, `bench gate` refuses a row
-  with a pass under the minimum, and each scale's budget is restated with
-  the minimum in it.
+- [ ] **A burst and a cold round that ride out one stall.** Every timed
+  pass lasts at least the minimum (`bench/DESIGN.md`, "The minimum pass")
+  but two whose length is their definition (`run::min_pass_governs`): a
+  lag point's burst, the point's share of the store once, which a longer
+  burst would make another point, and a cold read's round of a few hundred
+  gets after a churn, which a longer round reads warm. At the small rungs a
+  burst of one percent is one commit, and a cold cell's 32 rounds together
+  are a millisecond or two, so one stall of the host is most of either
+  cell. Done when each of the two is a cell one stall cannot be most of,
+  by its length or its statistic, held by `bench gate` as the minimum
+  holds the other passes.
 - [ ] **Latency past one quantity.** Each load records the p99 of its
   commits, and `beside` the p50, p99 and p99.9 of a read and the p99 and
   p99.9 of a commit while the arm's own handle rewrites the store, every

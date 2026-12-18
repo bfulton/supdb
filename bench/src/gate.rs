@@ -69,8 +69,10 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "ops_per_s" | "reads_per_s" | "entries_per_s" | "bytes_per_s" | "pages_per_s" => true,
         q if crate::run::threads_of(q).is_some() => true,
         q if crate::run::count_of(q).is_some() => false,
-        // A phase's operations: a record, judged by nothing.
+        // A phase's operations and its seconds: records, judged by nothing
+        // but the minimum a pass lasts (`short_passes`).
         q if crate::run::is_ops(q) || crate::run::is_tail_count(q) => true,
+        q if crate::run::is_secs(q) => true,
         "entries_per_s_lag0pct" | "entries_per_s_lag1pct" => true,
         "entries_per_s_lag10pct" | "entries_per_s_lag100pct" => true,
         "updates_per_s_lag1pct" | "updates_per_s_lag10pct" | "updates_per_s_lag100pct" => true,
@@ -242,6 +244,7 @@ pub fn judged_by_nothing(quantity: &str) -> bool {
             | "fs_bytes_per_byte"
             | "bytes_on_disk_per_byte"
     ) || crate::run::is_ops(quantity)
+        || crate::run::is_secs(quantity)
         || crate::run::is_tail_count(quantity)
 }
 
@@ -318,6 +321,11 @@ pub struct Report {
     /// each fails the row as a kill does, since a cell of a phase that did
     /// nothing reads as a measurement of one that did.
     pub empty: Vec<String>,
+    /// The passes that lasted less than the minimum in some rep, and the
+    /// rate cells whose seconds the row does not carry (`short_passes`):
+    /// each fails the row, since a pass shorter than the minimum is one a
+    /// stall of the host can be most of.
+    pub short: Vec<String>,
     /// The cells worse than their windows before any control withheld
     /// one, of the cells judged against a window: the engine's and its
     /// count, the comparators' and theirs (`Share`).
@@ -361,6 +369,7 @@ impl Report {
             || !self.killed.is_empty()
             || !self.cold_refused_every_rep.is_empty()
             || !self.empty.is_empty()
+            || !self.short.is_empty()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -609,6 +618,15 @@ impl Report {
                 self.empty.join("; ")
             ));
         }
+        if !self.short.is_empty() {
+            out.push_str(&format!(
+                "SHORT: {} pass{} under the minimum of {} s or with no seconds ({}); the row is not the series'\n",
+                self.short.len(),
+                if self.short.len() == 1 { "" } else { "es" },
+                crate::run::MIN_PASS_SECS,
+                self.short.join("; ")
+            ));
+        }
         if !self.cold_refused.is_empty() {
             let which: Vec<String> = self
                 .cold_refused
@@ -645,6 +663,7 @@ pub fn every_rep_refused(row: &Row) -> Vec<(String, u64)> {
                 && m.arm == r.arm
                 && m.size == Some(r.size)
                 && !crate::run::is_ops(&m.quantity)
+                && !crate::run::is_secs(&m.quantity)
                 && !m.samples.is_empty()
         });
         if !sampled && !out.iter().any(|(a, z)| *a == r.arm && *z == r.size) {
@@ -860,8 +879,66 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         cold_refused: row.cold_refused.clone(),
         cold_refused_every_rep: every_rep_refused(row),
         empty: empty_phases(row),
+        short: short_passes(row),
         share,
     })
+}
+
+/// The passes of a row that lasted less than the minimum
+/// (`run::MIN_PASS_SECS`) in some rep, by workload, quantity, arm and rung,
+/// where the minimum governs the phase (`run::min_pass_governs`); and,
+/// in a row that records seconds at all, each rate cell whose window's
+/// seconds it does not record (`run::secs_cell`), since a pass that kept
+/// no seconds is one nobody can hold to the minimum. A row from before
+/// the minimum records no seconds, and is read as it was banked: as the
+/// series' history, its passes the counts its rungs set.
+pub fn short_passes(row: &Row) -> Vec<String> {
+    let at = |size: Option<u64>| size.map_or("no rung".to_string(), |s| s.to_string());
+    let mut out = Vec::new();
+    let mut secs: std::collections::HashSet<(&str, &str, Option<u64>, &str)> =
+        std::collections::HashSet::new();
+    for m in &row.measurements {
+        if !crate::run::is_secs(&m.quantity) {
+            continue;
+        }
+        secs.insert((&m.workload, &m.arm, m.size, &m.quantity));
+        if !crate::run::min_pass_governs(&m.workload) {
+            continue;
+        }
+        for (rep, x) in m.samples.iter().enumerate() {
+            if *x < crate::run::MIN_PASS_SECS {
+                out.push(format!(
+                    "{} {} of {} at {} lasted {x:.4} s in its rep {}",
+                    m.workload,
+                    m.quantity,
+                    m.arm,
+                    at(m.size),
+                    rep + 1
+                ));
+            }
+        }
+    }
+    if secs.is_empty() {
+        return out;
+    }
+    for m in &row.measurements {
+        if m.size.is_none() || is_audit(&m.workload) || m.samples.is_empty() {
+            continue;
+        }
+        let Some((w, q)) = crate::run::secs_cell(&m.workload, &m.quantity) else {
+            continue;
+        };
+        if !secs.contains(&(w.as_str(), m.arm.as_str(), m.size, q.as_str())) {
+            out.push(format!(
+                "{} {} of {} at {} has no {w} {q}",
+                m.workload,
+                m.quantity,
+                m.arm,
+                at(m.size)
+            ));
+        }
+    }
+    out
 }
 
 /// The disk-byte counts a load reads from a counter of the machine's or
@@ -2082,5 +2159,146 @@ mod tests {
         new.measurements[0].quantity = "frobs_per_fortnight".into();
         assert!(gate(&new, &dir).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A pass under the minimum fails the row, by its rep, where the
+    /// minimum governs it; a lag point's burst and a cold read are not held
+    /// to it; a rate cell whose window recorded no seconds fails a row that
+    /// records seconds; and a row that records none, from before the
+    /// minimum, is read as it was banked.
+    #[test]
+    fn a_pass_under_the_minimum_fails_the_row() {
+        let (dir, _) = fixture(3);
+        let min = crate::run::MIN_PASS_SECS;
+        let cell = |w: &str, q: &str, s: Vec<f64>| Measurement {
+            workload: w.into(),
+            arm: "supdb".into(),
+            guarantee: Guarantee::Durable,
+            size: Some(10_000),
+            quantity: q.into(),
+            unit: "x".into(),
+            samples: s,
+        };
+        let whole = vec![
+            cell("read", "reads_per_s", vec![1.0; 5]),
+            cell("read", "secs", vec![min; 5]),
+            cell("read", "reads_per_s_3t", vec![1.0; 5]),
+            cell("read", "secs_3t", vec![2.0 * min; 5]),
+            cell("scan-lag", "entries_per_s_lag1pct", vec![1.0; 5]),
+            cell("scan-lag", "secs_lag1pct", vec![min; 5]),
+            cell("scan-lag", "updates_per_s_lag1pct", vec![1.0; 5]),
+            cell("lag-burst", "secs_lag1pct", vec![min / 100.0; 5]),
+            cell("multi", "ops_per_s", vec![1.0; 5]),
+            cell("multi-append", "secs", vec![min; 5]),
+            cell("multi", "reads_per_s", vec![1.0; 5]),
+            cell("multi", "secs", vec![min; 5]),
+            cell("beside", "reads_per_s", vec![1.0; 5]),
+            cell("beside", "updates_per_s", vec![1.0; 5]),
+            cell("beside", "secs", vec![min; 5]),
+            cell("read-cold", "reads_per_s", vec![1.0; 5]),
+            cell("read-cold", "secs", vec![min / 50.0; 5]),
+            cell("read", "p99_us", vec![1.0; 5]),
+        ];
+        let mut new = row("20260201T000000Z", 4, [1.0; 5], [1.0; 5]);
+        new.measurements = whole.clone();
+        assert_eq!(short_passes(&new), Vec::<String>::new());
+        let r = gate(&new, &dir).unwrap();
+        assert!(r.short.is_empty());
+        // One rep of one pass under the minimum.
+        new.measurements[3].samples[2] = min * 0.9;
+        let short = short_passes(&new);
+        assert_eq!(short.len(), 1, "{short:?}");
+        assert!(
+            short[0].contains("read secs_3t of supdb at 10000") && short[0].contains("rep 3"),
+            "{short:?}"
+        );
+        let r = gate(&new, &dir).unwrap();
+        assert!(r.failed() && r.exit_code() == 1);
+        assert!(
+            r.render().contains("SHORT: 1 pass under the minimum"),
+            "{}",
+            r.render()
+        );
+        // A rate whose window kept no seconds.
+        new.measurements = whole.clone();
+        new.measurements.retain(|m| !(m.workload == "multi-append"));
+        let short = short_passes(&new);
+        assert_eq!(
+            short,
+            vec!["multi ops_per_s of supdb at 10000 has no multi-append secs".to_string()]
+        );
+        new.measurements = whole.clone();
+        new.measurements.retain(|m| !(m.workload == "lag-burst"));
+        assert_eq!(short_passes(&new).len(), 1);
+        // A row from before the minimum: no seconds at all.
+        new.measurements = whole;
+        new.measurements
+            .retain(|m| !crate::run::is_secs(&m.quantity));
+        assert_eq!(short_passes(&new), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Each rate's seconds are its window's: under the same workload and
+    /// suffix, but the lag point's burst and the appends of keys of several
+    /// values, which are phases of their own, and the tails beside the
+    /// rewrite, whose two rates are of one window. Every seconds quantity
+    /// is a record the gate has a direction for and judges by nothing.
+    #[test]
+    fn a_rates_seconds_are_its_windows() {
+        let cell = |w: &str, q: &str| crate::run::secs_cell(w, q).map(|(w, q)| format!("{w} {q}"));
+        assert_eq!(cell("read", "reads_per_s").as_deref(), Some("read secs"));
+        assert_eq!(
+            cell("read", "reads_per_s_3t").as_deref(),
+            Some("read secs_3t")
+        );
+        assert_eq!(
+            cell("scan-mixed", "entries_per_s_2t").as_deref(),
+            Some("scan-mixed secs_2t")
+        );
+        assert_eq!(
+            cell("scan-lag", "entries_per_s_lag10pct").as_deref(),
+            Some("scan-lag secs_lag10pct")
+        );
+        assert_eq!(
+            cell("scan-lag", "updates_per_s_lag10pct").as_deref(),
+            Some("lag-burst secs_lag10pct")
+        );
+        assert_eq!(
+            cell("threads-RMW", "ops_per_s_3t").as_deref(),
+            Some("threads-RMW secs_3t")
+        );
+        assert_eq!(
+            cell("multi", "ops_per_s").as_deref(),
+            Some("multi-append secs")
+        );
+        assert_eq!(
+            cell("heldout", "ops_per_s").as_deref(),
+            Some("heldout-append secs")
+        );
+        assert_eq!(
+            cell("heldout", "reads_per_s").as_deref(),
+            Some("heldout secs")
+        );
+        assert_eq!(
+            cell("beside", "updates_per_s").as_deref(),
+            Some("beside secs")
+        );
+        assert_eq!(
+            cell("ycsbs-E", "ops_per_s").as_deref(),
+            Some("ycsbs-E secs")
+        );
+        assert_eq!(cell("read", "p99_us"), None);
+        assert_eq!(cell("audit", "ops_div"), None);
+        for q in ["secs", "secs_3t", "secs_lag100pct"] {
+            assert!(crate::run::is_secs(q), "{q}");
+            assert_eq!(higher_is_better(q), Some(true), "{q}");
+            assert!(judged_by_nothing(q), "{q}");
+        }
+        for q in ["secs_per_op", "seconds", "secsx", "ops_3t"] {
+            assert!(!crate::run::is_secs(q), "{q}");
+        }
+        assert!(!crate::run::min_pass_governs("lag-burst"));
+        assert!(!crate::run::min_pass_governs(crate::run::COLD_WORKLOAD));
+        assert!(crate::run::min_pass_governs("scan-lag") && crate::run::min_pass_governs("load"));
     }
 }

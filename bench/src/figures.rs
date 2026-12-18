@@ -367,8 +367,12 @@ pub(crate) fn newest_rows(
             }
             let r = Row::read(&p)?;
             // A row with a phase that did no operation is refused as a
-            // killed one is (`gate::empty_phases`): none of it is drawn.
-            if !crate::gate::empty_phases(&r).is_empty() {
+            // killed one is (`gate::empty_phases`), and so is one with a
+            // pass under the minimum (`gate::short_passes`): none of it is
+            // drawn.
+            if !crate::gate::empty_phases(&r).is_empty()
+                || !crate::gate::short_passes(&r).is_empty()
+            {
                 continue;
             }
             let c = r.class();
@@ -907,6 +911,7 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
     for m in row.measurements.iter().filter(|m| {
         !crate::gate::is_audit(&m.workload)
             && !crate::run::is_ops(&m.quantity)
+            && !crate::run::is_secs(&m.quantity)
             && !crate::run::is_tail_count(&m.quantity)
             && tail_holds(row, m)
     }) {

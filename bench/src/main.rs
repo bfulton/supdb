@@ -17,11 +17,12 @@ usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
             [--keys numbered|ids|long] [--value-size BYTES] [--compress FRACTION]
             [--fresh-process|--one-process] [--passes a,b,...|--without a,b,...] [--release]
-            [--print-plan]
+            [--print-plan] [--min-pass-ms MS]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
            [--ops-div N] [--compress FRACTION] [--keys numbered|ids|long] [--fresh-process|--one-process]
+           [--min-pass-ms MS]
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench machine
@@ -52,6 +53,11 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                no other row reads, so a default chosen on the rest is read on a shape it was
                not chosen on
        --print-plan print the arms and the rungs the run would measure, and measure nothing
+       --min-pass-ms the least a timed pass lasts, in milliseconds (default 100): a pass makes
+               its count and goes on with the same operations to it, and a store's load is
+               made again until its loads have lasted it. Lower is for a look that is not the
+               series' and for tests of small stores: `bench gate` refuses a row with a pass
+               under the default
        --bound the memory the run may use, in bytes, enforced by a cgroup: required at ooc,
                refused at quick and full. Under cgroup v1 the run makes a group of its own
                and moves into it before anything is measured; under v2 alone it attaches to
@@ -90,6 +96,7 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
                for a question one phase answers at a rung where the whole pass is an hour.
        --ops-div as for run, here at any scale (default 1): the read passes' counts
                divided, for a pairing at a rung where the whole pass is an hour.
+       --min-pass-ms as for run: the least a timed pass lasts (default 100).
        --compress the fraction of each value that is a repeated phrase (default 0.5,
                the suite's); 0.0 is the incompressible control for a compact form.
        --keys  what the stores' keys are: numbered, db_bench's sixteen decimal digits of the
@@ -122,6 +129,20 @@ cells  where the engine stands against each comparator, from the rows the figure
        operation are diagnostics and are not listed. --counts for the counts alone. Reads
        the rows and writes nothing
 machine prints the machine fields as a row records them, and its derived class";
+
+/// The least a timed pass lasts as `--min-pass-ms` names it, in seconds,
+/// or none where it is not named (`Plan::min_pass_secs`).
+fn min_pass_arg(a: &Args) -> Result<Option<f64>, String> {
+    let Some(text) = a.get("--min-pass-ms") else {
+        return Ok(None);
+    };
+    match a.num("--min-pass-ms") {
+        Some(ms) => Ok(Some(ms as f64 / 1e3)),
+        None => Err(format!(
+            "--min-pass-ms takes a whole number of milliseconds, not {text:?}"
+        )),
+    }
+}
 
 /// The bound an argument names, checked and not yet entered: `None` with
 /// no `--bound`, the bytes otherwise, or the refusal. A bound below
@@ -495,6 +516,14 @@ fn cmd_ab(a: Args) -> i32 {
     if let Some(l) = a.num("--len") {
         plan.scan_len = (l as usize).max(1);
     }
+    match min_pass_arg(&a) {
+        Ok(Some(m)) => plan.min_pass_secs = m,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            return 2;
+        }
+    }
     if a.get("--ops-div").is_some() {
         match a.num("--ops-div") {
             Some(d) if d >= 1 => plan.ops_div = d,
@@ -700,6 +729,7 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
         "--release",
         "--fresh-process",
         "--one-process",
+        "--min-pass-ms",
     ] {
         if a.has(flag) {
             eprintln!(
@@ -872,6 +902,13 @@ fn cmd_run(a: Args) -> i32 {
         }
         _ => {}
     }
+    let min_pass = match min_pass_arg(&a) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            return 2;
+        }
+    };
     if !bounded && a.get("--ops-div").is_some() {
         eprintln!("--ops-div is for --scale ooc alone\n\n{USAGE}");
         return 2;
@@ -1180,13 +1217,16 @@ fn cmd_run(a: Args) -> i32 {
     if let Some(f) = fresh {
         plan.fresh_process = f;
     }
+    if let Some(m) = min_pass {
+        plan.min_pass_secs = m;
+    }
 
     // The rungs, not just the top: with a bottom set, the top alone does not
     // say what was measured, and this line is the only record of the plan a
     // run that never finishes leaves behind.
     let rungs = supdb_bench::ladder_from(plan.bottom, top);
     eprintln!(
-        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{}{})",
+        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{}{}{})",
         scale.as_str(),
         machine.cpu_model,
         plan.reps,
@@ -1203,6 +1243,15 @@ fn cmd_run(a: Args) -> i32 {
         match plan.keys {
             supdb_bench::workload::KeyShape::Numbered => String::new(),
             k => format!(", {} for keys", k.name()),
+        },
+        if plan.min_pass_secs == run::MIN_PASS_SECS {
+            String::new()
+        } else {
+            format!(
+                ", passes of at least {} ms where the series' are {} ms",
+                plan.min_pass_secs * 1e3,
+                run::MIN_PASS_SECS * 1e3
+            )
         },
         run::left_out(&plan)
             .iter()
