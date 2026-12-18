@@ -5025,6 +5025,17 @@ impl Opened {
     pub(crate) fn room_past(&self, file: &LogStream<'_>) -> bool {
         file.len() - self.stop >= RECORD_HEAD + TAG
     }
+
+    /// What the file hands on where its walk stands: the tag of the record
+    /// that ends where the walk stopped, or, before any record, `own`, the
+    /// file's own link.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn link_here(&self, file: &LogStream<'_>, own: Option<Link>) -> Option<Link> {
+        match self.last {
+            Some(_) => Some(file.tag_before(self.stop)),
+            None => own,
+        }
+    }
 }
 
 /// Where the record whose head is at `p` ends by its length, if the file

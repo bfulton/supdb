@@ -49,6 +49,20 @@ such citation to its commit.
   log, and the open either holds them or refuses in words that say a
   durable commit is missing, leaving the directory as it found it.
 
+- [ ] **An open under a cipher refuses a whole history where a log file's
+  last record fails its tag.** The next file's header links it to the
+  tag of the last record its writer sealed in the file before
+  (`replay_view`); where a power cut tore that record, the walk keeps the
+  record before it, the two links differ, and an open whose next file
+  applies anything refuses it as a file of another history, although
+  what the torn record held is below the floor and the next file goes on
+  from it without a gap. Seed 1056769 of `cipher` (wal-00000001's last
+  record, holding 133..158 under a floor of 159, failed; wal-00000002
+  linked to it and holding 159..240) is refused so, red alone 1 of 12 at
+  cac15cef and 4 of 12 at bbe924ff. Done when such an open holds the
+  store, a file of another history is still refused, and the seed holds
+  at the phase that decides it.
+
 - [ ] **A piece of ordered ingest laid below its partition's fence, in a
   store written before the run's open checked it.** Such a writer opened a
   run for a key above the store's greatest and below the last partition's
