@@ -1215,8 +1215,9 @@ scan_at_probe::scans
 # moved inside its own read fd4bef64, a file's chunk size 29dcb79f), as
 # `sh scripts/cost.sh bbe924ff` reads this tree against main, where the
 # fixes and what was taken back of them are the engine's whole difference:
-# what stays, each line with its counts at both sides and the commit that
-# leaves it, read by instruction (`--dump-instr=yes`).
+# what still reads above main and is still to be taken back (ROADMAP.md),
+# each line with its counts at both sides and the commit that leaves it,
+# read by instruction (`--dump-instr=yes`).
 #
 # `refresh_snapshot_to`: its source and every line it inlines are main's,
 # by `addr2line -i` over the whole function, with the same call targets;
@@ -1240,12 +1241,15 @@ scan_at_probe::scans
 # in 100,000 operations: per operation the move prints as +0.000): 5,308
 # -> 5,364, seven a seal, not isolated to a commit.
 ~land: supdb::db::Db::seal_table 0.002
-# The log's read inside a scan's walk, which reads it no further: the
-# snapshot's borrow tried where it panicked (`Reader::sync_log`, the
-# nested scan's question taken back off the scan's path). On land's
-# filing walk, 87,500 turns, a test of a stack slot (`cmpq $0x0,X(%rsp)`)
-# is a load into a register and a test of it, 6,826,749 -> 6,914,231; the
-# plain borrow there reads main's count and ends the process for a scan
-# inside a scan that files. The scans read the function at -1.026 an op,
-# and work at -0.008.
-~land: supdb::db::Reader::sync_log 0.88
+# A scan asks whether it runs inside a scan of its own handle by the
+# borrow of the handle's snapshot (this branch's take-back of 0ea48c38's
+# question): tried as one that may write, before the log's read, where
+# main borrowed it after the read and only where the read had moved
+# nothing. On scan and scan_long two a scan, 206,018 -> 208,027 and
+# 206,026 -> 208,035: whether there is a snapshot kept across the log's
+# read and joined to its answer (`sete`, `or`) where main tested the
+# answer first, and the borrow's flag tested ahead of the call. Asked
+# after the read by the same borrow, the scans read -3 but the read
+# itself, which must then refuse inside a walk, moved a register in its
+# walk of the log: +87,482 over land's run, +32,522 over work's.
+~scan,scan_long: supdb::db::Reader::scan 2.02

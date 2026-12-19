@@ -43358,21 +43358,21 @@ impl Reader {
         self.scan_tick(0, t);
         let t = self.tick_start();
         // A scan from inside a scan's callback: the scan it is inside
-        // holds the handle's snapshot, written or not, until its walk ends
-        // (`cache` below), which is how this one knows, and walks by it
-        // and by the handle's tables, which nothing from here may then
-        // move. Asked by the borrow every scan takes here, which fails
-        // for it: a borrow's refusal where it was a panic, and no
-        // instruction more (`scripts/cost.sh`, read by instruction), where
-        // a test of its own was five a scan. Nothing before the borrow
-        // touches what the outer scan holds: the log's read, the one step
-        // that could, reads nothing for a scan inside a scan
-        // (`sync_log`).
-        let moved = self.sync_log()
-            || match self.fs().scan_keys.try_borrow() {
-                Ok(keys) => keys.is_none(),
-                Err(_) => return self.scan_nested_of(from, limit, f),
-            };
+        // holds the handle's snapshot until its walk ends (`cache` below),
+        // which is how this one knows, and walks by it and by the handle's
+        // tables, which nothing from here may then move, the log's read
+        // first. Asked by the borrow of the snapshot every scan takes, made
+        // before the log's read and as one that may write, where it fails
+        // for this one: by a test of its own, the question was five
+        // instructions a scan (`scripts/cost.sh`, read by instruction).
+        // The log's read can only drop the snapshot, and then answers that
+        // it has moved as well, so whether there is one is asked here.
+        let Ok(keys) = self.fs().scan_keys.try_borrow_mut() else {
+            return self.scan_nested_of(from, limit, f);
+        };
+        let none = keys.is_none();
+        drop(keys);
+        let moved = self.sync_log() || none;
         // On the merge paths the keys created since the snapshot are filed
         // into its side runs by the scan, from the list the log read
         // keeps, and the log may have been read by another of this
@@ -43399,9 +43399,7 @@ impl Reader {
         let t = self.tick_start();
         self.refresh_snapshot(gen, use_cache, moved);
         self.scan_tick(3, t);
-        // Held as one that may write, for the length of the walk, so that
-        // a scan made inside the walk's callback finds it held (above).
-        let cache = self.fs().scan_keys.borrow_mut();
+        let cache = self.fs().scan_keys.borrow();
         // Empty only where the build was refused a block: its answer.
         let Some((_, unsealed)) = cache.as_ref() else {
             return Err(self.snapshot_refused());
@@ -43457,9 +43455,6 @@ impl Reader {
     #[cold]
     #[inline(never)]
     fn log_behind(&self) -> bool {
-        if self.inside_scan() {
-            return false;
-        }
         self.fs().log_seen.set(0);
         self.fs().snap_entries.set(0);
         *self.fs().scan_keys.borrow_mut() = None;
@@ -43522,24 +43517,6 @@ impl Reader {
         self.scan_nested(from, limit, &mut f)
     }
 
-    /// `sync_log` inside a scan's walk, whose borrow of the snapshot it
-    /// was refused: nothing read, nothing moved. Out of line, as the
-    /// borrow's panic was: answered inline, the refusal moved the log's
-    /// walk two words a turn (`scripts/cost.sh`, read by instruction).
-    #[cold]
-    #[inline(never)]
-    fn log_inside_scan(&self) -> bool {
-        std::hint::black_box(false)
-    }
-
-    /// Whether a scan of this handle's is in the middle of its walk: it
-    /// holds the handle's snapshot until the walk ends (`scan_body`).
-    #[cold]
-    #[inline(never)]
-    fn inside_scan(&self) -> bool {
-        self.fs().scan_keys.try_borrow_mut().is_err()
-    }
-
     /// The unsealed keys in order for `scan_nested`: the frozen tables'
     /// and the live one's as far as this handle reads it, with no value
     /// copied, so that nothing in it is ever behind a write -- each key's
@@ -43573,19 +43550,9 @@ impl Reader {
     fn sync_log(&self) -> bool {
         let st = self.state();
         let mut moved = false;
-        // Inside a scan's walk -- a scan made from its callback through
-        // this handle -- the log is read no further: what reading it
-        // moves, the walk holds (`scan_body`). Asked only off the fast
-        // path: where the state has moved, in the step that drops what
-        // the rebase did not carry (a scan inside a scan's walk reaches no
-        // rebase: `rebase_tables`), and below by the borrows of the
-        // snapshot, each refused there.
         if self.fs().log_gen.get() != st.gen && self.rebase_tables(st) {
             moved = true;
         } else if self.fs().log_gen.get() != st.gen {
-            if self.inside_scan() {
-                return false;
-            }
             moved = true;
             // Asked of the note before the note moves to `st`.
             let stands = self.snapshot_stands(st);
@@ -43632,28 +43599,10 @@ impl Reader {
         // switch (`refresh_snapshot_to`), which is what this loop would
         // list. Read in full, the log's two thousand entries at ten
         // thousand keys were twenty microseconds of a handle's first scan.
-        //
-        // Each borrow of the snapshot from here is tried, and refused
-        // inside a scan's walk, which reads the log no further: the
-        // borrow's refusal where it was a panic, before anything moves,
-        // and answered out of line as the panic was (`log_inside_scan`).
-        if !file
-            && match self.fs().scan_keys.try_borrow() {
-                Ok(keys) => keys.is_none(),
-                Err(_) => return self.log_inside_scan(),
-            }
-            && self.fs().ahead.borrow().is_none()
-        {
+        if !file && self.fs().scan_keys.borrow().is_none() && self.fs().ahead.borrow().is_none() {
             self.fs().log_seen.set(n);
             return true;
         }
-        // Every write logged past the snapshot's copy may have moved a
-        // chain past its run: the slot is read from the chain from here.
-        let Ok(keys) = self.fs().scan_keys.try_borrow() else {
-            return self.log_inside_scan();
-        };
-        let run_at = keys.as_ref().map_or(usize::MAX, |(_, s)| s.log_at);
-        drop(keys);
         let covered = self.fs().snap_entries.get();
         let mut added = self.fs().snap_added.borrow_mut();
         let mut pending = self.fs().pending.borrow_mut();
@@ -43662,6 +43611,14 @@ impl Reader {
             .as_ref()
             .filter(|a| !a.done.get())
             .map(|a| (a.from, a.since.borrow_mut()));
+        // Every write logged past the snapshot's copy may have moved a
+        // chain past its run: the slot is read from the chain from here.
+        let run_at = self
+            .fs()
+            .scan_keys
+            .borrow()
+            .as_ref()
+            .map_or(usize::MAX, |(_, s)| s.log_at);
         let mut stale = self.fs().snap_stale.borrow_mut();
         for i in seen..n {
             let (id, new) = mem.log_at(i);
@@ -43846,10 +43803,6 @@ impl Reader {
         {
             return self.refuse_rebase(1);
         }
-        // Never inside a scan's walk: a scan inside a scan reads the state
-        // the walk took, and only the writer's own handle comes here,
-        // which nothing moves while it scans.
-        debug_assert!(!self.inside_scan(), "a rebase inside a scan's walk");
         let Some(over) = self.fs().over.borrow_mut().take() else {
             return self.refuse_rebase(2);
         };
@@ -50103,16 +50056,7 @@ impl Reader {
         // The scan snapshots: the handle's own, the state's, the retired
         // and the ones the tables keep, each counted once.
         let mut snaps = [[0u64; 6]; 4];
-        // Held by a scan's walk where the census is taken from its
-        // callback (`scan_body`), and then not counted: tried, where a
-        // borrow ended the process.
-        if let Some((_, s)) = fs
-            .scan_keys
-            .try_borrow()
-            .ok()
-            .as_deref()
-            .and_then(Option::as_ref)
-        {
+        if let Some((_, s)) = fs.scan_keys.borrow().as_ref() {
             if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
                 s.census(&mut seen, &mut snaps[0]);
             }
