@@ -1919,7 +1919,17 @@ the clock's reads included (`valgrind --tool=callgrind
 --toggle-collect='supdb_bench::run::threaded_mix_in*'` around `bench run
 --scale quick --top 10000 --bottom 10000 --reps 1 --min-pass-ms 1 --passes
 load,mixes,mixes-threaded --arms supdb --one-process`, with
-`--pass-limit 1000` and without, at `18fc1f5`).
+`--pass-limit 1000` and without, at `18fc1f5`). Timed, the same binary
+alternated with the check on and a limit no mix reaches against it off,
+three rounds in each of two sittings of opposite orders, the mixes' and
+the threaded mixes' cells read 1.019x with the check, the median of 376
+cells' medians over their six rounds, beside the loads, which no check
+reaches, at 1.026x: no effect past the sittings' own lean
+(`alternate.py run BIN BIN OUT --rounds 3 --first base|head --head-args
+'--pass-limit 1000' -- run --scale quick --reps 1 --passes
+load,mixes,mixes-scrambled,mixes-threaded --arms
+supdb,supdb-heldnoframes,lmdb,faster`, at `18fc1f5`; six rounds are too few
+for `alternate.py read`'s family's interval).
 
 ## Rows
 
