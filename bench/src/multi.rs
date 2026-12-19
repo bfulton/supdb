@@ -229,10 +229,13 @@ pub fn append(
                 continue;
             }
             let n = key_of(&km, k, rounds.then_some(r), &mut kb);
-            // Its first byte the round's: two draws of the pool can be the
+            // Its last byte the round's: two draws of the pool can be the
             // same bytes, and an engine that keeps a key's values as a set
             // (LMDB's duplicates) keeps one of two equal values, so a key
-            // is never given two.
+            // is never given two. The last and not the first, since LMDB
+            // keeps a key's values sorted: a round in the first byte would
+            // give it every key's values in order, an append at the end,
+            // where the draws give them in an order of their own.
             buf.push_marked(
                 &kb[..n],
                 &payload.get(&mut vrng)[..shape.size(k, r)],
@@ -487,13 +490,17 @@ mod tests {
     /// No key is given two equal values, in either shape, at a size where
     /// two of a key's draws of the pool were once the same bytes (key
     /// 39669 of a million values): LMDB's duplicates keep one copy of an
-    /// equal pair, and its reads came back a value short.
+    /// equal pair, and its reads came back a value short. And the mark
+    /// leaves the values' order the draws': LMDB keeps a key's values
+    /// sorted, and a round marked in the first byte gave it every key's
+    /// values in order.
     #[test]
     fn no_key_is_given_two_equal_values() {
         use std::collections::HashMap;
         use std::hash::{Hash, Hasher};
+        // Each value's hash and its first eight bytes, in the order given.
         #[derive(Default)]
-        struct Given(HashMap<Vec<u8>, Vec<u64>>);
+        struct Given(HashMap<Vec<u8>, Vec<(u64, u64)>>);
         impl Engine for Given {
             fn name(&self) -> &'static str {
                 "given"
@@ -516,7 +523,13 @@ mod tests {
                 for (k, v) in items {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     v.hash(&mut h);
-                    self.0.entry(k.to_vec()).or_default().push(h.finish());
+                    let mut head = [0u8; 8];
+                    head.copy_from_slice(&v[..8]);
+                    let head = u64::from_be_bytes(head);
+                    self.0
+                        .entry(k.to_vec())
+                        .or_default()
+                        .push((h.finish(), head));
                 }
                 Ok(())
             }
@@ -539,19 +552,30 @@ mod tests {
         for (shape, size) in [(multi(100), 1_000_000), (HELDOUT, 1_000_000)] {
             let mut e = Given::default();
             let (_, values, _) = append(&mut e, "given", size, &plan(), &shape, false).unwrap();
-            let mut seen = 0u64;
+            let (mut seen, mut several, mut in_order) = (0u64, 0u64, 0u64);
             for (k, vs) in &e.0 {
-                let mut sorted = vs.clone();
-                sorted.sort_unstable();
-                sorted.dedup();
+                let mut hashes: Vec<u64> = vs.iter().map(|v| v.0).collect();
+                hashes.sort_unstable();
+                hashes.dedup();
                 assert_eq!(
-                    sorted.len(),
+                    hashes.len(),
                     vs.len(),
                     "{shape:?}: key {k:?} given equal values"
                 );
                 seen += vs.len() as u64;
+                if vs.len() > 1 {
+                    several += 1;
+                    in_order += vs.windows(2).all(|w| w[0].1 <= w[1].1) as u64;
+                }
             }
             assert_eq!(seen, values, "{shape:?}");
+            // In the draws' order, a key of eight values is given them
+            // sorted once in 8! and the held-out keys of several values one
+            // in about twenty.
+            assert!(
+                in_order * 10 < several,
+                "{shape:?}: {in_order} of {several} keys given their values sorted"
+            );
         }
     }
 
