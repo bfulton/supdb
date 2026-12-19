@@ -1306,6 +1306,21 @@ fn cmd_run(a: Args) -> i32 {
             .map(|(a, why)| format!("; {a} left out: {why}"))
             .collect::<String>()
     );
+    // The first engine's library, which the run opens and does not link:
+    // what it was built from and by, before anything is measured.
+    if plan
+        .arms
+        .iter()
+        .any(|a| supdb_bench::cells::FIRST.contains(&a.as_str()))
+    {
+        match supdb_bench::v0::stamp() {
+            Ok(s) => eprintln!("bench run: the first engine's library is {s}"),
+            Err(e) => {
+                eprintln!("run failed: {e}");
+                return 1;
+            }
+        }
+    }
     let mut log = |s: &str| eprintln!("{s}");
     match run::run(&plan, machine, &mut log, Some(&out), &root, None) {
         Ok(row) => finish(row, &out),

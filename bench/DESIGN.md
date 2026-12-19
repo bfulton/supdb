@@ -1894,6 +1894,33 @@ minimum is a definition step of every cell the minimum reached, banked on
 its controls, and the quick gate's pairing of a head with it against a
 base without it reads every such cell's change as the change's.
 
+A run may set the most a mix makes its operations for (`bench run
+--pass-limit SECS`, `cut`), for an arm whose mixes would otherwise run for
+hours: the first version's, whose every read after a write takes a
+checkpoint of the store, runs one threaded mix at three hundred thousand
+keys for over an hour. The limit is one for every arm of the run and read
+at the same points of the same loops, the mixes and the threaded mixes,
+every hundredth operation a thread from the pass's own start; a mix past
+it stops there, and its cell is the operations it made over the seconds
+it ran. Each pass it cut is printed as it ends (`passcut`) and named in
+the row with its operations, its count and its seconds (`Row::cut`), and
+the row records the limit (`Row::pass_limit_secs`), goes under
+`<out>/limited/<scale>/`, and fails the gate, since a mix that stopped is
+not the series' mix. A store's builds, the bursts and the rewrite beside
+the reads have no limit, since their length is their store or their
+definition. Where no limit is set the loops are compiled without the
+check (`run::ycsb_in`'s `CUT`), so a row of the series pays nothing for
+it. With it, the loops' own instructions over the first family and the
+threaded mixes at ten thousand keys were 64.0 and 60.0 an operation
+without the check and 69.2 and 63.6 with it, and the whole region of the
+two loops and what they call 5.9 an operation more of about 1,965,
+the clock's reads included (`valgrind --tool=callgrind
+--collect-atstart=no --toggle-collect='supdb_bench::run::ycsb_in*'
+--toggle-collect='supdb_bench::run::threaded_mix_in*'` around `bench run
+--scale quick --top 10000 --bottom 10000 --reps 1 --min-pass-ms 1 --passes
+load,mixes,mixes-threaded --arms supdb --one-process`, with
+`--pass-limit 1000` and without, at `18fc1f5`).
+
 ## Rows
 
 One file per run: `runs/<scale>/<utc>-<engine-sha7>.json`. Nothing in it is
