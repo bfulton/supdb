@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use supdb_bench::bound::Bound;
 use supdb_bench::ledger::{self, Ledger};
-use supdb_bench::{cells, engines, env, figures, gate, row, run, Scale};
+use supdb_bench::{cells, engines, env, figures, gate, readme, row, run, Scale};
 
 /// Every allocation counted by its thread (`alloc_census`), in a build
 /// made to ask whose memory the allocator kept and in no other.
@@ -25,6 +25,7 @@ usage:
            [--min-pass-ms MS]
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
+  bench readme [README.md] [--red]
   bench machine
   bench stamp
 
@@ -277,6 +278,7 @@ fn main() {
         Some("gate") => cmd_gate(Args(args[1..].to_vec())),
         Some("figures") => cmd_figures(Args(args[1..].to_vec())),
         Some("cells") => cmd_cells(Args(args[1..].to_vec())),
+        Some("readme") => cmd_readme(Args(args[1..].to_vec())),
         Some("machine") => cmd_machine(),
         // The binary's stamp of the engine it was built from, of its
         // compiler and of the flags its engines were compiled with, as every
@@ -388,6 +390,60 @@ fn cmd_cells(a: Args) -> i32 {
         );
     }
     0
+}
+
+/// The README's results against the rows it names (`readme::check`); with
+/// `--red`, its table damaged by one first, which has to fail.
+fn cmd_readme(a: Args) -> i32 {
+    let path = PathBuf::from(
+        a.0.iter()
+            .find(|s| !s.starts_with("--"))
+            .map_or("../README.md", String::as_str),
+    );
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("readme: {}: {e}", path.display());
+            return 1;
+        }
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let red = a.has("--red");
+    let text = if red {
+        match readme::damaged(&text) {
+            Some(t) => t,
+            None => {
+                eprintln!("readme --red: {} has no table to damage", path.display());
+                return 1;
+            }
+        }
+    } else {
+        text
+    };
+    match readme::check(&text, dir) {
+        Ok(wrong) if red && wrong.is_empty() => {
+            eprintln!("readme --red: a damaged table passed");
+            1
+        }
+        Ok(wrong) if red => {
+            println!("readme --red: the damaged table is refused ({})", wrong[0]);
+            0
+        }
+        Ok(wrong) if wrong.is_empty() => {
+            println!("readme: every figure is the rows' count");
+            0
+        }
+        Ok(wrong) => {
+            for w in &wrong {
+                eprintln!("readme: {w}");
+            }
+            1
+        }
+        Err(e) => {
+            eprintln!("readme: {e}");
+            1
+        }
+    }
 }
 
 fn cmd_gate(a: Args) -> i32 {
