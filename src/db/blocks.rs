@@ -969,7 +969,11 @@ impl Default for Held {
 
 impl Held {
     /// The stack of `len`'s blocks, entered empty where the length is new.
+    /// A length of none is the empty class's mark, and no block has it:
+    /// a pool is given only mappings, which `alloc` makes of no fewer than
+    /// one byte, and asked only for lengths of `MAP_FROM` up (`maps`).
     fn stack(&mut self, len: usize) -> &mut Vec<usize> {
+        debug_assert!(len > 0, "a pool's block of no bytes");
         let c = class(len);
         let k = &mut self.classes[c];
         if k.first.0 == len {
@@ -2171,6 +2175,15 @@ mod tests {
     /// before the other is given stays its class's first, and a length
     /// asked for and never given is entered all the same. Entered at a
     /// give, the given length was first.
+    /// A block of no bytes given to a pool is refused where assertions
+    /// run: its length is the empty class's mark (`Held::stack`).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a pool's block of no bytes")]
+    fn a_pools_block_of_no_bytes_is_refused() {
+        Held::default().give(0x1000, 0);
+    }
+
     #[test]
     fn a_length_stands_where_its_first_ask_put_it() {
         let (asked, given) = (3 << 20, 4 << 20);
