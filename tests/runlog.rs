@@ -2157,6 +2157,99 @@ fn a_run_with_no_note_and_its_records_torn_is_not_placed_by_its_name() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A key of the long batches: its number, then filler past a sector, so
+/// that a sector of a run's records can lie wholly inside one key.
+fn long_key(i: u64) -> Vec<u8> {
+    let mut k = format!("{i:016}").into_bytes();
+    k.resize(1500, b'k');
+    k
+}
+
+const LONG_BATCH: u64 = 100;
+
+/// Long batch `b` appended in key order and committed.
+fn long_batch(db: &mut Db, b: u64) {
+    for j in 0..LONG_BATCH {
+        db.append(&long_key(b * LONG_BATCH + j), &VALUE);
+    }
+    db.commit().unwrap();
+}
+
+/// The state the cipher fuzz set found (seed 19001882): a run closed with
+/// nothing of it synced, its piece linked, and a tear that zeroed both
+/// sectors its note is on and one sector inside a key, past the synced
+/// length, leaving every length the record walk steps by. With no note
+/// there is no seed, and so no CRC its markers can be held to: the walk by
+/// the records' lengths read the section whole, the piece name placed the
+/// run, and the open served a key nobody wrote. A run with no note held
+/// nothing a returned sync covered, and is served by nothing.
+#[test]
+fn a_run_with_no_note_and_a_key_torn_inside_serves_no_key_nobody_wrote() {
+    let d = scratch("noteless-key-torn");
+    let mut db = Db::create(&d, torn(buffered())).unwrap();
+    db.hold_seal_durable(true);
+    let mut n = 0;
+    while !run_began(&d, 1) {
+        assert!(n < 64, "no second run after {n} batches");
+        long_batch(&mut db, n);
+        n += 1;
+    }
+    wait_for("the first run's piece to link", || {
+        names(&d, "")
+            .iter()
+            .any(|x| x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-"))
+    });
+    db.crash();
+    note_lost(&d, 0);
+    // A sector of filler alone, inside a key of the run's records.
+    let file = std::fs::read(run_file(&d, 0)).unwrap();
+    let at = (16usize..file.len() / 512)
+        .map(|s| s * 512)
+        .find(|&at| file[at..at + 512].iter().all(|&b| b == b'k'))
+        .expect("premise: a sector wholly inside a key");
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(run_file(&d, 0))
+            .unwrap();
+        f.write_all_at(&[0u8; 512], at as u64).unwrap();
+    }
+    let db = Db::open(&d, inline(buffered())).unwrap();
+    let written: std::collections::HashSet<Vec<u8>> = (0..n * LONG_BATCH).map(long_key).collect();
+    let mut got: Vec<Vec<u8>> = Vec::new();
+    db.scan(
+        b"",
+        usize::MAX,
+        common::kv(&mut |k, v| {
+            assert_eq!(v, VALUE, "a value nobody wrote");
+            got.push(k.to_vec());
+        }),
+    )
+    .unwrap();
+    for k in &got {
+        assert!(
+            written.contains(k),
+            "a key nobody wrote, of {} bytes, {} of them zeros, among {} served",
+            k.len(),
+            k.iter().filter(|&&b| b == 0).count(),
+            got.len()
+        );
+    }
+    // What is served is a prefix of whole batches.
+    let kept = got.len() as u64 / LONG_BATCH;
+    assert_eq!(
+        got.len() as u64,
+        kept * LONG_BATCH,
+        "a batch served in part"
+    );
+    for (i, k) in got.iter().enumerate() {
+        assert_eq!(*k, long_key(i as u64), "served past a batch not served");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run with no note whose markers name a sync had its note on the
 /// device, which has lost it since: the open refuses, and leaves the
 /// directory as it found it.

@@ -13016,50 +13016,6 @@ impl RunWalk {
         RunWalk::BASE as u64 + head.recs_len as u64 == self.end
     }
 
-    /// A run's committed records found by their lengths from the record
-    /// section's start, each marker held to the batch length and the
-    /// record count before it and to no CRC: the records' offsets, where
-    /// the last whole marker ends, and their payload; none where no marker
-    /// stands.
-    fn by_lengths(buf: &[u8]) -> Option<(Vec<u32>, usize, u64)> {
-        let base = RunWalk::BASE;
-        let (mut p, mut batch) = (base, base);
-        let mut offs: Vec<u32> = Vec::new();
-        let (mut committed, mut end, mut payload, mut kept) = (0usize, None, 0u64, 0u64);
-        while p + 4 <= buf.len() {
-            let klen = u16::from_le_bytes([buf[p], buf[p + 1]]);
-            let n = u16::from_le_bytes([buf[p + 2], buf[p + 3]]);
-            if klen == 0 && n == 0 {
-                if p + DIRECT_MARK_LEN > buf.len() || buf[p + 4..p + 8] != DIRECT_MARK_NAMED {
-                    break;
-                }
-                let word = |at: usize| {
-                    u32::from_le_bytes(buf[p + at..p + at + 4].try_into().expect("four"))
-                };
-                if word(12) as usize != p - batch || word(16) as usize != offs.len() {
-                    break;
-                }
-                p += DIRECT_MARK_LEN;
-                committed = offs.len();
-                kept = payload;
-                end = Some(p);
-                batch = p;
-                continue;
-            }
-            let Some((key, value, len)) = RunWalk::parse(&buf[p..]) else {
-                break;
-            };
-            let Ok(off) = u32::try_from(p - base) else {
-                break;
-            };
-            offs.push(off);
-            payload += (key.len() + value.len()) as u64;
-            p += len;
-        }
-        offs.truncate(committed);
-        end.map(|e| (offs, e, kept))
-    }
-
     /// Whether any marker standing whole in the file, inside the walk or
     /// past it, names bytes a returned sync had covered
     /// (`DIRECT_MARK_NAMED`): what says a run's file was synced once, and
@@ -14145,29 +14101,11 @@ impl SegmentWriter {
         }
         offs.truncate(committed);
         // A file with no note to read holds no seed, so a seeded run's
-        // markers do not hold under the walk's CRCs. Where it is a finished
-        // run -- its key section's header standing, as its close wrote it --
-        // the records are found by their lengths, each marker held to the
-        // batch length and the count before it, and taken only where that
-        // walk ends exactly where the header says the records do.
-        if seed.is_none() && head_note_of(buf).is_none() {
-            if let Some((o, e, pl)) = RunWalk::by_lengths(buf) {
-                let whole = buf
-                    .get(crate::format::SUPER as usize..)
-                    .and_then(flatindex::Header::parse)
-                    .is_some_and(|h| base + h.recs_len == e);
-                if whole {
-                    return Ok(RunWalk {
-                        map: Some(map),
-                        offs: o,
-                        end: e as u64,
-                        payload: pl,
-                        named: 0,
-                        seed,
-                    });
-                }
-            }
-        }
+        // markers do not hold under the walk's CRCs, and nothing of it is
+        // taken: no checksum can see a sector of its records a tear laid
+        // as zeros, and none needs to, since the note is the file's first
+        // bytes, written again by the close, and any sync of the file that
+        // returned covered it (`Db::run_refusals`).
         // Where the walk stopped short of the file's end, what the
         // markers past that point name (`DIRECT_MARK`).
         let named = if end < buf.len() {
@@ -53953,8 +53891,10 @@ impl Db {
             }
             replay_log_bytes += tmp_len.unwrap_or(0);
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
-            // A run whose note does not read is placed by the piece name its close linked to it
-            // where one stands -- the close rewrites the note's page -- and
+            // A run whose note does not read is placed by the piece name its
+            // close linked to it where one stands and its walk, held to its
+            // markers' CRCs, read its section whole -- never a seeded run's,
+            // whose seed was in the note (`SegmentWriter::walk_run`) -- and
             // otherwise held nothing a returned sync covered
             // (`run_refusals`): it stands past where the history ends, and
             // goes with the runs that stand past it, once every run is
