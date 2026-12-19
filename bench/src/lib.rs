@@ -32,6 +32,7 @@ pub mod ledger;
 pub mod machine;
 pub mod multi;
 pub mod proto;
+pub mod readme;
 pub mod row;
 pub mod run;
 pub mod stats;
