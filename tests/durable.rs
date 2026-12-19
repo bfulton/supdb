@@ -12926,7 +12926,10 @@ fn the_windows_a_torn_publish_leaves_open_through_the_slot_before() {
             // its temp file under a second name, and its superblock, written
             // at the close, never reached the device. Neither name opens as
             // a segment; the temp name's records, synced at each commit, are
-            // the run.
+            // the run. The page's two sectors the run's note is on (at 2048
+            // and 3072) were synced with its first commit, and the close
+            // wrote the same note there: a power cut leaves them, and only
+            // damage takes them.
             let torn: Vec<String> = unnamed
                 .iter()
                 .cloned()
@@ -12943,12 +12946,13 @@ fn the_windows_a_torn_publish_leaves_open_through_the_slot_before() {
             );
             for n in &torn {
                 use std::os::unix::fs::FileExt;
-                std::fs::OpenOptions::new()
+                let f = std::fs::OpenOptions::new()
                     .write(true)
                     .open(c.join(n))
-                    .unwrap()
-                    .write_all_at(&[0u8; 4096], 0)
                     .unwrap();
+                for (at, len) in [(0usize, 2048usize), (2560, 512), (3584, 512)] {
+                    f.write_all_at(&vec![0u8; len], at as u64).unwrap();
+                }
             }
         }
         oo_tear_next(&c);
