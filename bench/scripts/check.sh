@@ -93,6 +93,11 @@ for g in $groups; do
       # And the suite as it is timed: the library and the binary on the
       # engine as it ships, without its seams.
       cargo clippy --release --lib --bins -- -D warnings
+      # The first engine's shim (vendor/v0), with the compiler the suite
+      # is linted with: its own build is the compiler its directory names
+      # (scripts/v0.sh), which installs no clippy. A target of its own,
+      # since it is a workspace of its own.
+      cargo clippy --release --manifest-path vendor/v0/Cargo.toml --target-dir target/v0-lint -- -D warnings
       sh scripts/fmt.sh --check
       sh scripts/workflows.sh
       python3 scripts/policy_defaults.py

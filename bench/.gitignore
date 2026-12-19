@@ -38,3 +38,8 @@ perf.data*
 # The quick gate's binaries, slices' sittings, drift row and figures
 # (scripts/quick-gate.sh).
 /quick-gate
+
+# The first engine's sources and build (`scripts/v0.sh`): only the shim, the
+# pin and the lockfile are this repository's.
+/vendor/v0-engine
+/vendor/v0/target

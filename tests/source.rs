@@ -4909,6 +4909,12 @@ const CI_SETUP: &[(&str, &str)] = &[
          for the suite's `faster` arm; writes nothing to the job's environment",
     ),
     (
+        "sh bench/scripts/v0.sh",
+        "fetches the first engine's sources at the pinned commit and builds its library with the \
+         compiler bench/vendor/v0/rust-toolchain.toml names, for the suite's `supdb-v0` arms; \
+         writes nothing to the job's environment",
+    ),
+    (
         "sudo sh scripts/fscrypt.sh up /mnt/supdb-fscrypt \"$(id -u):$(id -g)\" >> \"$GITHUB_ENV\"",
         "makes the filesystem the fscrypt group runs on, and names it in the job's environment",
     ),

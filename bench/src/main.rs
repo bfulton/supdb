@@ -17,7 +17,7 @@ usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
             [--keys numbered|ids|long] [--value-size BYTES] [--compress FRACTION]
             [--fresh-process|--one-process] [--passes a,b,...|--without a,b,...] [--release]
-            [--print-plan] [--min-pass-ms MS]
+            [--print-plan] [--min-pass-ms MS] [--pass-limit SECS]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
@@ -58,6 +58,11 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                made again until its loads have lasted it. Lower is for a look that is not the
                series' and for tests of small stores: `bench gate` refuses a row with a pass
                under the default
+       --pass-limit the most a mix makes its operations for, in whole seconds, for every arm
+               alike: a mix past it stops at its next hundredth operation and its cell is the
+               operations it made over the seconds it ran; each pass cut is printed (passcut)
+               and named in the row, which records the limit and is written under
+               <out>/limited/<scale>/, where neither the gate nor the figures read
        --bound the memory the run may use, in bytes, enforced by a cgroup: required at ooc,
                refused at quick and full. Under cgroup v1 the run makes a group of its own
                and moves into it before anything is measured; under v2 alone it attaches to
@@ -140,6 +145,20 @@ fn min_pass_arg(a: &Args) -> Result<Option<f64>, String> {
         Some(ms) => Ok(Some(ms as f64 / 1e3)),
         None => Err(format!(
             "--min-pass-ms takes a whole number of milliseconds, not {text:?}"
+        )),
+    }
+}
+
+/// The limit on a mix's length as `--pass-limit` names it, in seconds, or
+/// none where it is not named (`Plan::pass_limit_secs`).
+fn pass_limit_arg(a: &Args) -> Result<Option<f64>, String> {
+    let Some(text) = a.get("--pass-limit") else {
+        return Ok(None);
+    };
+    match a.num("--pass-limit") {
+        Some(s) if s > 0 => Ok(Some(s as f64)),
+        _ => Err(format!(
+            "--pass-limit takes a whole number of seconds above zero, not {text:?}"
         )),
     }
 }
@@ -311,6 +330,8 @@ fn cmd_machine() -> i32 {
         machine: m,
         killed: vec![],
         cold_refused: vec![],
+        cut: vec![],
+        pass_limit_secs: None,
         resumptions: vec![],
         keys: Default::default(),
         value_size: run::VALUE_SIZE,
@@ -730,6 +751,7 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
         "--fresh-process",
         "--one-process",
         "--min-pass-ms",
+        "--pass-limit",
     ] {
         if a.has(flag) {
             eprintln!(
@@ -903,6 +925,13 @@ fn cmd_run(a: Args) -> i32 {
         _ => {}
     }
     let min_pass = match min_pass_arg(&a) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            return 2;
+        }
+    };
+    let pass_limit = match pass_limit_arg(&a) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
@@ -1214,11 +1243,26 @@ fn cmd_run(a: Args) -> i32 {
         plan.passes = p;
     }
     let out = if some_passes { out.join("passes") } else { out };
+    let out = if pass_limit.is_some() {
+        out.join(run::LIMITED_DIR)
+    } else {
+        out
+    };
     if let Some(f) = fresh {
         plan.fresh_process = f;
     }
     if let Some(m) = min_pass {
         plan.min_pass_secs = m;
+    }
+    if let Some(l) = pass_limit {
+        if l < plan.min_pass_secs {
+            eprintln!(
+                "--pass-limit {l} is under the least a pass lasts, {} s\n\n{USAGE}",
+                plan.min_pass_secs
+            );
+            return 2;
+        }
+        plan.pass_limit_secs = Some(l);
     }
 
     // The rungs, not just the top: with a bottom set, the top alone does not
@@ -1226,7 +1270,7 @@ fn cmd_run(a: Args) -> i32 {
     // run that never finishes leaves behind.
     let rungs = supdb_bench::ladder_from(plan.bottom, top);
     eprintln!(
-        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{}{}{})",
+        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{}{}{}{})",
         scale.as_str(),
         machine.cpu_model,
         plan.reps,
@@ -1252,6 +1296,10 @@ fn cmd_run(a: Args) -> i32 {
                 plan.min_pass_secs * 1e3,
                 run::MIN_PASS_SECS * 1e3
             )
+        },
+        match plan.pass_limit_secs {
+            Some(l) => format!(", mixes cut at {l} s"),
+            None => String::new(),
         },
         run::left_out(&plan)
             .iter()

@@ -799,6 +799,31 @@ records going to the run's own file at each commit under every policy.
 (`Options::wal_hold_bytes`) where the arm takes the engine's; both are in
 no roster.
 
+The first version. `supdb-v0` and `supdb-v0held` are the engine at
+`19131fa` (2026-08-22), the first that reads back what it wrote, in no
+roster: what today's engine is read against in the same cells (`bench
+cells`, below). It is built as it was, its own sources, its own release
+profile and the compiler the earliest banked row records (rustc 1.94.1,
+`vendor/v0/rust-toolchain.toml`; the commit names none), into a library
+with a C interface that the suite opens (`vendor/v0`, `scripts/v0.sh`,
+`v0`), at the suite's one machine level. The commit has no lockfile, and
+its dependencies are those of the first lockfile the repository committed,
+seven days on. Its store has no read: a read goes through a reader of the
+last checkpoint, so every read after a write takes a checkpoint of the
+whole key set and a reader of it, and a checkpoint is its one way to put a
+batch on the device. `supdb-v0` takes one at every batch, the durable
+group's promise; `supdb-v0held` takes one at `sync` and wherever a read
+asks for one, and sits in the memory group, its commit in the process
+until then. It has no arm in the buffered group, whose promise it cannot
+keep: a batch it has handed the kernel is unreachable without the index a
+checkpoint writes. It cannot reopen a store for writing, so it runs no
+recovery workload (`engines::ALLOWED_GAPS`), and its block checksums are
+off, as the axis is matched. Its threads write through the one store at
+once, which takes writes from several threads under its shards' locks,
+and take their checkpoints one at a time. A reader it holds past thirty
+seconds it counts abandoned and reuses what it pinned, which the snapshot
+cell would read as kept nothing.
+
 The store is not a crate. `scripts/faster.sh` fetches its sources at the
 commit `vendor/faster/PIN` names and installs the libraries they link, and
 the build fails without them; the upstream repository is no longer
@@ -2228,6 +2253,12 @@ size: a bar hides the knee, and the knee is the finding.
   mean, and `bench cells` lists it at every rung and counts it by
   comparator under the six words, both from
   one function (`cells::standing`) over the same rows.
+  Where a row holds the first version's arms (`cells::FIRST`), `bench
+  cells` reads it in today's cells by the same rule, against the same
+  comparator at the same rung, through its arm of the cell's guarantee;
+  a cell where it has no such arm or no samples is one it cannot run.
+  It prints both engines' counts by comparator and the share of the
+  cells each won, from the one row.
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a
