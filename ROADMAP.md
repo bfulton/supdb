@@ -1482,31 +1482,6 @@ such citation to its commit.
   `scripts/cost-diff.py` holds declared groups of functions to their net
   against one named base, sums leave padding out, each with a red input, and
   a tree that pays nothing reads green.
-- [ ] **A count that moves between two runs of one source.**
-  `AlignedWriter::stream_hash` reads a few hundred instructions apart
-  between two counts of one binary in the loads and the commits
-  (`cost-red`'s K step read +414 head against head at `4036f56d`), over the
-  64 a function the cost group allows a toggled probe, so a head counted
-  against a base near it can read red on it while every count against
-  `80ca119` reads it about 128,000 down. Against main the same: its source
-  is main's at `6591477c`, and `sh scripts/cost.sh bbe924ff` read
-  `commit_durable` at 2,898,348 -> 2,898,650 and 2,898,290 -> 2,898,560,
-  and `commit_buffered` at 2,898,320 -> 2,899,304 and 2,898,444 ->
-  2,898,404, in two sittings on one machine; a hosted count
-  (`cost.yml` run 50195449328 at `6591477c`) read `commit_buffered`
-  +1,138. Four of those five pairs read red on it, past the 64 a
-  function; the base's four counts span 154 and the head's 900, and the
-  head read above the base in four of five. `blocks::Source::alloc` in
-  `merge` is a second: its line in `scripts/cost-hot.txt` allows 640 over
-  the run, and the base it is counted against reads 5,825 to 6,514 over
-  ten sittings by that line's own words. One sitting of the wrong-answer
-  fixes' gate read the base at 5,866 and the head +686, red; one sitting
-  of `sh scripts/cost.sh 13e55e210b9ff0ddb95d503f3b268068f403aa11 merge`
-  on main's tree (`604a1a61`) read the base at 6,514 and the head at
-  6,552. Done when the instructions that move are named
-  (`--dump-instr=yes` over two runs of one binary) and each count is made
-  the same run to run, or each function is held to a bound of its
-  measured spread.
 - [ ] **A count that moves with its source unchanged.** In `land`,
   `Reader::patch_block` reads one instruction a call over 283d193e's
   (+12,465 in 12,5xx calls) with its source and the source of every
