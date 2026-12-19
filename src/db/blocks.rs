@@ -2166,6 +2166,33 @@ mod tests {
         );
     }
 
+    /// A length stands where its first ask put it, whatever was given
+    /// first: two lengths of one class, the one asked for and missed
+    /// before the other is given stays its class's first, and a length
+    /// asked for and never given is entered all the same. Entered at a
+    /// give, the given length was first.
+    #[test]
+    fn a_length_stands_where_its_first_ask_put_it() {
+        let (asked, given) = (3 << 20, 4 << 20);
+        assert_eq!(class(asked), class(given), "the premise: one class");
+        let mut held = Held::default();
+        assert_eq!(held.take(asked), None);
+        held.give(0x1000, given);
+        let k = &held.classes[class(asked)];
+        assert_eq!(k.first.0, asked, "the length asked for first");
+        assert_eq!(k.rest.len(), 1);
+        assert_eq!(k.rest[0].0, given);
+        assert_eq!(held.take(given), Some(0x1000));
+        let lone = 1 << 17;
+        assert_eq!(held.take(lone), None);
+        assert_eq!(
+            held.classes[class(lone)].first.0,
+            lone,
+            "entered at its ask"
+        );
+        assert_eq!(held.used.count_ones(), 2);
+    }
+
     /// The store-buffering litmus of `Charge`: a block's bytes are added
     /// and the top read (`Charge::add`) while a landing sets the top and
     /// reads the bytes (`Charge::set_top`), the two started together round
