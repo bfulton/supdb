@@ -184,6 +184,18 @@ impl Batch {
         self.put(key, value);
     }
 
+    /// `push` with the value's first byte made `mark`: the workload of
+    /// keys of several values marks each value with its round, so that no
+    /// key is given two equal values (`multi::append`). An empty value has
+    /// no byte to mark.
+    pub fn push_marked(&mut self, key: &[u8], value: &[u8], mark: u8) {
+        let at = self.vals.len();
+        self.put(key, value);
+        if let Some(b) = self.vals.get_mut(at) {
+            *b = mark;
+        }
+    }
+
     #[inline(always)]
     fn put(&mut self, key: &[u8], value: &[u8]) {
         self.keys.extend_from_slice(key);

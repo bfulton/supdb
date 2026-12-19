@@ -219,6 +219,7 @@ pub fn append(
     let mut buf = Batch::with_capacity(batch, shape.longest());
     let mut kb = [0u8; COMPOSITE_MAX];
     let mut values = 0u64;
+    debug_assert!(shape.most() <= 256, "a round is marked in one byte");
     let t = Instant::now();
     for r in 0..shape.most() {
         let perm = Permutation::new(keys, shape.salt ^ ((r as u64 + 1) << 20));
@@ -228,7 +229,15 @@ pub fn append(
                 continue;
             }
             let n = key_of(&km, k, rounds.then_some(r), &mut kb);
-            buf.push(&kb[..n], &payload.get(&mut vrng)[..shape.size(k, r)]);
+            // Its first byte the round's: two draws of the pool can be the
+            // same bytes, and an engine that keeps a key's values as a set
+            // (LMDB's duplicates) keeps one of two equal values, so a key
+            // is never given two.
+            buf.push_marked(
+                &kb[..n],
+                &payload.get(&mut vrng)[..shape.size(k, r)],
+                r as u8,
+            );
             values += 1;
             if buf.len() == batch {
                 buf.flush(e)?;
@@ -473,6 +482,77 @@ mod tests {
             drop(e);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// No key is given two equal values, in either shape, at a size where
+    /// two of a key's draws of the pool were once the same bytes (key
+    /// 39669 of a million values): LMDB's duplicates keep one copy of an
+    /// equal pair, and its reads came back a value short.
+    #[test]
+    fn no_key_is_given_two_equal_values() {
+        use std::collections::HashMap;
+        use std::hash::{Hash, Hasher};
+        #[derive(Default)]
+        struct Given(HashMap<Vec<u8>, Vec<u64>>);
+        impl Engine for Given {
+            fn name(&self) -> &'static str {
+                "given"
+            }
+            fn features(&self) -> crate::engines::Features {
+                crate::engines::Features {
+                    durable_commit: false,
+                    transactions: false,
+                    checksums: false,
+                    reopen_for_write: false,
+                    read_your_writes: true,
+                    ordered_scan: true,
+                    write_calls: true,
+                }
+            }
+            fn appends(&self) -> bool {
+                true
+            }
+            fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> crate::engines::Res<()> {
+                for (k, v) in items {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    v.hash(&mut h);
+                    self.0.entry(k.to_vec()).or_default().push(h.finish());
+                }
+                Ok(())
+            }
+            fn get(&mut self, _: &[u8]) -> crate::engines::Res<usize> {
+                Ok(0)
+            }
+            fn range(&mut self, _: &[u8], _: usize) -> crate::engines::Res<usize> {
+                Ok(0)
+            }
+            fn sync(&mut self) -> crate::engines::Res<()> {
+                Ok(())
+            }
+            fn size_bytes(&self) -> u64 {
+                0
+            }
+            fn thread_reader(&self) -> crate::engines::Res<crate::engines::ReaderOpener> {
+                Err("no readers".into())
+            }
+        }
+        for (shape, size) in [(multi(100), 1_000_000), (HELDOUT, 1_000_000)] {
+            let mut e = Given::default();
+            let (_, values, _) = append(&mut e, "given", size, &plan(), &shape, false).unwrap();
+            let mut seen = 0u64;
+            for (k, vs) in &e.0 {
+                let mut sorted = vs.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(
+                    sorted.len(),
+                    vs.len(),
+                    "{shape:?}: key {k:?} given equal values"
+                );
+                seen += vs.len() as u64;
+            }
+            assert_eq!(seen, values, "{shape:?}");
+        }
     }
 
     /// The roster's shape gives every key eight values of the plan's
