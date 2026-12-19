@@ -35,6 +35,12 @@ pub const OWN: [&str; 5] = [
 /// guarantee it keeps, the durable one's first. In no roster.
 pub const FIRST: [&str; 2] = ["supdb-v0", "supdb-v0held"];
 
+/// Where the row the README's two shares are read from is kept, beside
+/// the series and in none of its scales (`bench cells --runs`): a row of
+/// today's roster and the first version's arms, under a limit on a mix's
+/// length, which the series does not take.
+pub const FIRST_RUNS: &str = "runs/first-version";
+
 /// The comparators a cell is read against, in the order they are said.
 pub const COMPARATORS: [&str; 8] = [
     "lmdb",
@@ -305,29 +311,104 @@ pub struct Cell {
     pub comparator: String,
     pub standing: Standing,
     /// The first version in the same cell against the same comparator,
-    /// where the row holds the first version's arms (`FIRST`): its arm and
-    /// its standing, or no standing where it has no arm at the rung that
-    /// keeps the guarantee, or no samples there, which is a cell it cannot
-    /// run. None where the row holds no arm of it at all.
-    pub first: Option<Option<(&'static str, Standing)>>,
+    /// where the row holds the first version's arms (`FIRST`); none where
+    /// the row holds no arm of it at all.
+    pub first: Option<First>,
 }
 
-/// The first version's arm at a rung of a comparison, and its standing
-/// against `comparator`: None where it has no arm there or no standing.
-fn first_at(
-    quantity: &str,
-    curves: &[Curve],
-    size: u64,
-    comparator: &str,
-) -> Option<(&'static str, Standing)> {
+/// The first version in one of today's cells.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum First {
+    /// Its arm of the cell's guarantee, and its standing.
+    Ran(&'static str, Standing),
+    /// Its arm has the cell and no standing in it: no median above zero
+    /// (`standing`), as a snapshot that held nothing reads.
+    NoStanding(&'static str),
+    /// It has no arm of the cell's guarantee, or its arm no samples at the
+    /// rung, or too few for the tail the cell is (`figures::tail_holds`):
+    /// a cell it cannot run.
+    CannotRun,
+}
+
+impl First {
+    /// Its standing, where it has one.
+    pub fn standing(self) -> Option<(&'static str, Standing)> {
+        match self {
+            First::Ran(arm, st) => Some((arm, st)),
+            _ => None,
+        }
+    }
+
+    /// Its arm, where it has the cell.
+    pub fn arm(self) -> Option<&'static str> {
+        match self {
+            First::Ran(arm, _) | First::NoStanding(arm) => Some(arm),
+            First::CannotRun => None,
+        }
+    }
+}
+
+/// The share of today's cells each engine won: of every cell of today's
+/// engine's (`Cell`), the ones it won and the ones the first version won,
+/// the cells the first version cannot run among the cells. A mixed win is
+/// not a win here. None where no cell carries the first version, which is
+/// a row with no arm of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shares {
+    pub cells: usize,
+    pub today: usize,
+    pub first: usize,
+}
+
+impl Shares {
+    /// `n` of the cells in whole percent, a half rounded up: the figure
+    /// `bench cells` prints and the README says.
+    pub fn percent(&self, n: usize) -> usize {
+        (200 * n + self.cells) / (2 * self.cells)
+    }
+}
+
+/// The shares of `cells` (`Shares`): the one count `bench cells` prints
+/// and the README is held to.
+pub fn shares<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Option<Shares> {
+    let mut sh = Shares {
+        cells: 0,
+        today: 0,
+        first: 0,
+    };
+    let mut any = false;
+    for c in cells {
+        any |= c.first.is_some();
+        sh.cells += 1;
+        sh.today += usize::from(c.standing.verdict == Verdict::Won);
+        sh.first += usize::from(
+            c.first
+                .and_then(First::standing)
+                .is_some_and(|(_, st)| st.verdict == Verdict::Won),
+        );
+    }
+    (any && sh.cells > 0).then_some(sh)
+}
+
+/// The first version at a rung of a comparison, against `comparator`,
+/// which has the rung (`First`).
+fn first_at(quantity: &str, curves: &[Curve], size: u64, comparator: &str) -> First {
     let at = |arm: &str| {
         curves
             .iter()
             .find(|c| c.arm == arm)
             .and_then(|c| c.at(size))
     };
-    let (arm, mine) = FIRST.iter().find_map(|a| Some((*a, at(a)?)))?;
-    Some((arm, standing(quantity, mine, at(comparator)?)?))
+    let Some((arm, mine)) = FIRST.iter().find_map(|a| Some((*a, at(a)?))) else {
+        return First::CannotRun;
+    };
+    let Some(theirs) = at(comparator) else {
+        return First::CannotRun;
+    };
+    match standing(quantity, mine, theirs) {
+        Some(st) => First::Ran(arm, st),
+        None => First::NoStanding(arm),
+    }
 }
 
 /// The row's cells at every rung, but for the guarantees in `taken`, which
@@ -459,13 +540,24 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
                 }
                 let n = |v: Verdict| {
                     of.iter()
-                        .filter(|c| c.first.flatten().is_some_and(|(_, st)| st.verdict == v))
+                        .filter(|c| {
+                            c.first
+                                .and_then(First::standing)
+                                .is_some_and(|(_, st)| st.verdict == v)
+                        })
                         .count()
                 };
-                let cannot = of.iter().filter(|c| c.first.flatten().is_none()).count();
+                let none = of
+                    .iter()
+                    .filter(|c| matches!(c.first, Some(First::NoStanding(_))))
+                    .count();
+                let cannot = of
+                    .iter()
+                    .filter(|c| matches!(c.first, Some(First::CannotRun)))
+                    .count();
                 let mut own: Vec<&str> = of
                     .iter()
-                    .filter_map(|c| c.first.flatten().map(|(a, _)| a))
+                    .filter_map(|c| c.first.and_then(First::arm))
                     .collect();
                 own.sort_unstable();
                 own.dedup();
@@ -477,7 +569,8 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
                 let _ = writeln!(
                     s,
                     "  the first version, {own}, against {comp}: won {}, mixed win {}, level {}, \
-                     mixed loss {}, lost {}, unpaired {}, cannot run {cannot}, of {} cells",
+                     mixed loss {}, lost {}, unpaired {}, no standing {none}, cannot run \
+                     {cannot}, of {} cells",
                     n(Verdict::Won),
                     n(Verdict::MixedWin),
                     n(Verdict::Level),
@@ -487,27 +580,18 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
                     of.len()
                 );
             }
-            let all = cells.len();
-            let today = cells
-                .iter()
-                .filter(|c| c.standing.verdict == Verdict::Won)
-                .count();
-            let first = cells
-                .iter()
-                .filter(|c| {
-                    c.first
-                        .flatten()
-                        .is_some_and(|(_, st)| st.verdict == Verdict::Won)
-                })
-                .count();
-            let share = |n: usize| 100.0 * n as f64 / all as f64;
-            let _ = writeln!(
-                s,
-                "  of the {all} cells, today's engine won {today}, {:.0}%, and the first version \
-                 won {first}, {:.0}%",
-                share(today),
-                share(first)
-            );
+            if let Some(sh) = shares(cells.iter().copied()) {
+                let _ = writeln!(
+                    s,
+                    "  of the {} cells, today's engine won {}, {}%, and the first version won {}, \
+                     {}%",
+                    sh.cells,
+                    sh.today,
+                    sh.percent(sh.today),
+                    sh.first,
+                    sh.percent(sh.first)
+                );
+            }
         }
         if !list {
             continue;
@@ -537,8 +621,11 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             };
             let first = match c.first {
                 None => String::new(),
-                Some(None) => "; the first version cannot run it".to_string(),
-                Some(Some((arm, st))) => format!(
+                Some(First::CannotRun) => "; the first version cannot run it".to_string(),
+                Some(First::NoStanding(arm)) => {
+                    format!("; the first version has no standing, {arm}")
+                }
+                Some(First::Ran(arm, st)) => format!(
                     "; the first version {}, medians {:.3}x, {arm}",
                     st.verdict.word(),
                     st.factor
@@ -1130,6 +1217,22 @@ mod tests {
             ("supdb", Durable, "load", "ops_per_s", 10_000, &[100.0; 3]),
             ("lmdb", Durable, "load", "ops_per_s", 10_000, &[100.0; 3]),
             (
+                "supdb",
+                Durable,
+                "scan",
+                "entries_per_s",
+                10_000,
+                &[100.0; 3],
+            ),
+            (
+                "lmdb",
+                Durable,
+                "scan",
+                "entries_per_s",
+                10_000,
+                &[100.0; 3],
+            ),
+            (
                 "supdb-ingest",
                 Buffered,
                 "read",
@@ -1159,6 +1262,7 @@ mod tests {
         assert!(before.iter().all(|c| c.first.is_none()));
         let text = render(Scale::Quick, &before, false);
         assert!(!text.contains("first version"), "{text}");
+        assert_eq!(shares(&before), None);
 
         ms.push((
             "supdb-v0",
@@ -1167,6 +1271,15 @@ mod tests {
             "reads_per_s",
             10_000,
             &[50.0; 3],
+        ));
+        // A cell it has with no median above zero: no standing.
+        ms.push((
+            "supdb-v0",
+            Durable,
+            "scan",
+            "entries_per_s",
+            10_000,
+            &[0.0; 3],
         ));
         ms.push((
             "supdb-v0held",
@@ -1188,8 +1301,9 @@ mod tests {
                     c.standing.verdict.word(),
                     match c.first {
                         None => "no row of it".to_string(),
-                        Some(None) => "cannot run".to_string(),
-                        Some(Some((arm, st))) => format!("{arm} {}", st.verdict.word()),
+                        Some(First::CannotRun) => "cannot run".to_string(),
+                        Some(First::NoStanding(arm)) => format!("{arm} no standing"),
+                        Some(First::Ran(arm, st)) => format!("{arm} {}", st.verdict.word()),
                     }
                 )
             })
@@ -1202,29 +1316,68 @@ mod tests {
                 "faster read reads_per_s: lost / supdb-v0held won",
                 "lmdb load ops_per_s: level / cannot run",
                 "lmdb read reads_per_s: won / supdb-v0 lost",
+                "lmdb scan entries_per_s: level / supdb-v0 no standing",
                 "lmdb-nosync read reads_per_s: won / cannot run",
             ]
         );
+        let sh = shares(&cells).unwrap();
+        assert_eq!(
+            sh,
+            Shares {
+                cells: 5,
+                today: 2,
+                first: 1
+            }
+        );
+        // A half is rounded up, and the shares are whole percent.
+        assert_eq!((sh.percent(2), sh.percent(1), sh.percent(0)), (40, 20, 0));
+        let three = Shares {
+            cells: 8,
+            today: 0,
+            first: 0,
+        };
+        assert_eq!((three.percent(1), three.percent(3)), (13, 38));
         let text = render(Scale::Quick, &cells, false);
         assert!(
             text.contains(
                 "  the first version, supdb-v0, against lmdb: won 0, mixed win 0, level 0, \
-                 mixed loss 0, lost 1, unpaired 0, cannot run 1, of 2 cells"
+                 mixed loss 0, lost 1, unpaired 0, no standing 1, cannot run 1, of 3 cells"
             ),
             "{text}"
         );
         assert!(
             text.contains(
                 "  the first version, no arm of it, against lmdb-nosync: won 0, mixed win 0, \
-                 level 0, mixed loss 0, lost 0, unpaired 0, cannot run 1, of 1 cells"
+                 level 0, mixed loss 0, lost 0, unpaired 0, no standing 0, cannot run 1, of 1 \
+                 cells"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "  of the 4 cells, today's engine won 2, 50%, and the first version won 1, 25%"
+                "  of the 5 cells, today's engine won 2, 40%, and the first version won 1, 20%"
             ),
             "{text}"
+        );
+    }
+
+    /// The README's two shares, the first version's and today's engine's,
+    /// are what `bench cells` counts of the row they are read from: the one
+    /// row under `FIRST_RUNS`, which holds both engines' arms (`shares`).
+    #[test]
+    fn the_readmes_shares_are_what_the_cells_count() {
+        let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cells = of_runs(&bench.join(FIRST_RUNS), Scale::Quick).unwrap();
+        let sh = shares(&cells).expect("a row with the first version's arms");
+        let readme = std::fs::read_to_string(bench.join("../README.md")).unwrap();
+        let said = format!(
+            "On today's suite, the first version wins {}% of cells. Today's engine wins {}%.",
+            sh.percent(sh.first),
+            sh.percent(sh.today)
+        );
+        assert!(
+            readme.contains(&said),
+            "README.md does not say: {said} ({sh:?})"
         );
     }
 

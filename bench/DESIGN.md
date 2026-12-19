@@ -2295,7 +2295,12 @@ size: a bar hides the knee, and the knee is the finding.
   comparator at the same rung, through its arm of the cell's guarantee;
   a cell where it has no such arm or no samples is one it cannot run.
   It prints both engines' counts by comparator and the share of the
-  cells each won, from the one row.
+  cells each won, from the one row (`cells::shares`): a mixed win is not
+  a win there, and a cell the first version cannot run, or has no
+  standing in, counts as one it did not win. The row the README's two
+  shares are read from runs today's roster and both arms of the first
+  version under a limit of five seconds on a mix, so it is no row of the
+  series, and is kept beside it (`runs/first-version`, `cells::FIRST_RUNS`).
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a
