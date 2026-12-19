@@ -45,16 +45,14 @@ such citation to its commit.
   and the shared writes' probes counted (`scripts/check.sh cost`).
 - [ ] **The instructions the fixes for calls inside a callback added,
   taken back.** A handle called from inside its own callback answers
-  right (`tests/handle.rs`), and the functions that hold it so read more
-  by `scripts/check.sh cost`: the entry under its two names
-  (`Reader::enter_in`, and `Reader::enter_writer_in`, a call of its own
-  where `Db::op` held it inline), `Reader::scan`, `Reader::build_snapshot`,
-  `Reader::leave`, `Reader::may_write_shared`, `Blob::open_with` and
-  `Db::seal_table`. Each is let through by a `~` line of
-  `scripts/cost-hot.txt`, under "Calls from inside a callback", with its
-  counts and the commit that moved it: an exception made to move forward,
-  not a price the design pays. Done when those lines are gone and `cost`
-  is green without them.
+  right (`tests/handle.rs`), and four functions that hold it so still
+  read above main's count by `scripts/check.sh cost`, still to be taken
+  back: `Reader::refresh_snapshot_to` (on land and work),
+  `Blob::open_with`, `Db::seal_table` (on land) and `Reader::scan` (on
+  scan and scan_long). Each is a `~` line of `scripts/cost-hot.txt`,
+  under "Calls from inside a callback", with its counts and the commit
+  that leaves it. Done when those lines are gone and `cost` is green
+  without them.
 - [ ] **A hole in a sealed log that swallowed more than one record, under
   the nonces the kernel's generator draws.** The look past a record that
   failed its check (`LogCipher::by_nonce`) finds the record behind it by
@@ -1490,7 +1488,15 @@ such citation to its commit.
   (`cost-red`'s K step read +414 head against head at `4036f56d`), over the
   64 a function the cost group allows a toggled probe, so a head counted
   against a base near it can read red on it while every count against
-  `80ca119` reads it about 128,000 down. `blocks::Source::alloc` in
+  `80ca119` reads it about 128,000 down. Against main the same: its source
+  is main's at `6591477c`, and `sh scripts/cost.sh bbe924ff` read
+  `commit_durable` at 2,898,348 -> 2,898,650 and 2,898,290 -> 2,898,560,
+  and `commit_buffered` at 2,898,320 -> 2,899,304 and 2,898,444 ->
+  2,898,404, in two sittings on one machine; a hosted count
+  (`cost.yml` run 50195449328 at `6591477c`) read `commit_buffered`
+  +1,138. Four of those five pairs read red on it, past the 64 a
+  function; the base's four counts span 154 and the head's 900, and the
+  head read above the base in four of five. `blocks::Source::alloc` in
   `merge` is a second: its line in `scripts/cost-hot.txt` allows 640 over
   the run, and the base it is counted against reads 5,825 to 6,514 over
   ten sittings by that line's own words. One sitting of the wrong-answer

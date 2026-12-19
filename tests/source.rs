@@ -8875,7 +8875,7 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
         live.iter()
             .any(|(_, l, s)| s == scope && l.flat.contains(what))
     };
-    // The guards a function binds (`let g = self.enter();`), and whether a
+    // The guards a function binds (`let g = self.entered();`, or `self.enter()`), and whether a
     // read's end stands at or after line `from` of `scope`.
     let ends_after = |scope: &str, from: usize| {
         let guards: Vec<String> = live
@@ -8883,7 +8883,12 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
             .filter(|(_, _, s)| s == scope)
             .filter_map(|(_, l, _)| {
                 let t = l.flat.trim();
-                let g = t.strip_prefix("let ")?.strip_suffix(" = self.enter();")?;
+                // The guard the start answers, or the one made of the
+                // handle beside it (`Reader::entered`).
+                let t = t.strip_prefix("let ")?;
+                let g = t
+                    .strip_suffix(" = self.enter();")
+                    .or_else(|| t.strip_suffix(" = self.entered();"))?;
                 g.chars().all(is_word).then(|| g.to_string())
             })
             .collect();
@@ -9039,8 +9044,8 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
             "Reader::read_values: line ",
         ),
         (
-            "        let r = self.scan_in(from, limit, f);\n        entered.finish(r).map_err(crate::Error::from)\n",
-            "        let r = self.scan_in(from, limit, f);\n        drop(entered);\n        r.map_err(crate::Error::from)\n",
+            "        let r = entered.r.scan_in(from, limit, f);\n        entered.finish(r).map_err(crate::Error::from)\n",
+            "        let r = entered.r.scan_in(from, limit, f);\n        drop(entered);\n        r.map_err(crate::Error::from)\n",
             "Reader::scan: line ",
         ),
         (
