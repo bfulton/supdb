@@ -6588,6 +6588,12 @@ pub(super) struct ZEvents {
     pub raw_redrops: AtomicU64,
     pub raw_redrop_before: AtomicU64,
     pub raw_redrop_after: AtomicU64,
+    /// Of the indexes' pages left after those drops, those dirty or under
+    /// writeback, the second drops owed again for them, and the indexes
+    /// that met the bound with such pages left (`ZCounts::raw_redrop_busy`).
+    pub raw_redrop_busy: AtomicU64,
+    pub raw_redrops_owed: AtomicU64,
+    pub raw_redrops_short: AtomicU64,
     /// Form files synced once named (`ZCounts::build_synced`).
     pub build_synced: AtomicU64,
     /// Drops of a build's own output asked again, and held drops that met

@@ -33457,34 +33457,6 @@ struct Shared {
     /// sweep or skips one.
     fit_swept: AtomicUsize,
     fit_skips: std::sync::atomic::AtomicU32,
-    /// The second drops' counts of an index left under writeback
-    /// (`RedropEvents`), apart from `z`, the controller's events, for the
-    /// layout this struct has without them.
-    z_redrop_ev: RedropEvents,
-}
-
-/// Of the indexes' pages left after their second drops, those dirty or
-/// under writeback, the second drops owed again for them, and the indexes
-/// that met the bound with such pages left (`ZCounts::raw_redrop_busy`),
-/// each saturating at `u32::MAX`: counted by the segment work's look alone
-/// (`Maint::z_redrop_look`), the one writer.
-///
-/// Kept apart from `zfile::ZEvents`, and in words of four bytes, for the
-/// layout of `Shared`. The three in `ZEvents` grew it from 1,360 bytes to
-/// 1,384, and the compiler, which groups a field by the largest power of
-/// two its size is a multiple of, moved it into another group: 177 of the
-/// 200 fields of a release build of `Shared` moved and 174 changed the
-/// fields beside them on their cache lines (`offset_of!` over every
-/// field). The threaded scans read a hundredth slower in two hosted
-/// sittings, where no redrop ran. Twelve bytes of four-byte words go
-/// where the four-byte field already stood, and every field before them
-/// keeps its offset; only the one-byte flags after them move, within the
-/// same line.
-#[derive(Default)]
-struct RedropEvents {
-    busy: std::sync::atomic::AtomicU32,
-    owed: std::sync::atomic::AtomicU32,
-    short: std::sync::atomic::AtomicU32,
 }
 
 /// A mapping's length, a paged one's included, whose slice is empty.
@@ -41090,11 +41062,9 @@ impl Reader {
             raw_redrops: get(&ev.raw_redrops),
             raw_redrop_before: get(&ev.raw_redrop_before),
             raw_redrop_after: get(&ev.raw_redrop_after),
-            raw_redrop_busy: u64::from(self.shared.z_redrop_ev.busy.load(AtomicOrdering::Relaxed)),
-            raw_redrops_owed: u64::from(self.shared.z_redrop_ev.owed.load(AtomicOrdering::Relaxed)),
-            raw_redrops_short: u64::from(
-                self.shared.z_redrop_ev.short.load(AtomicOrdering::Relaxed),
-            ),
+            raw_redrop_busy: get(&ev.raw_redrop_busy),
+            raw_redrops_owed: get(&ev.raw_redrops_owed),
+            raw_redrops_short: get(&ev.raw_redrops_short),
             build_synced: get(&ev.build_synced),
             drops_again: get(&ev.drops_again),
             drops_short: get(&ev.drops_short),
@@ -52918,7 +52888,6 @@ impl Db {
                 fail_return_rank: std::sync::atomic::AtomicBool::new(false),
                 z_convert_ask: AtomicU64::new(0),
                 z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
-                z_redrop_ev: RedropEvents::default(),
                 zgate: ZGate::new(opts.zpages),
                 block_pool: block_pool.0.clone(),
                 piece_pool: opts.piece_pool(&block_pool),
@@ -54858,7 +54827,6 @@ impl Db {
             fail_return_rank: std::sync::atomic::AtomicBool::new(false),
             z_convert_ask: AtomicU64::new(0),
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
-            z_redrop_ev: RedropEvents::default(),
             zgate: ZGate::new(opts.zpages),
             block_pool: block_pool.0.clone(),
             piece_pool: opts.piece_pool(&block_pool),
@@ -76539,20 +76507,14 @@ impl Maint {
             zfile::ZEvents::add(&ev.raw_redrops, 1);
             zfile::ZEvents::add(&ev.raw_redrop_before, before);
             zfile::ZEvents::add(&ev.raw_redrop_after, after);
-            let rev = &self.shared.z_redrop_ev;
-            let add = |c: &std::sync::atomic::AtomicU32, n: u64| {
-                let was = u64::from(c.load(AtomicOrdering::Relaxed));
-                let now = was.saturating_add(n).min(u64::from(u32::MAX));
-                c.store(now as u32, AtomicOrdering::Relaxed);
-            };
-            add(&rev.busy, busy);
+            zfile::ZEvents::add(&ev.raw_redrop_busy, busy);
             if busy > 0 {
                 if asked < REDROP_ASKS {
-                    add(&rev.owed, 1);
+                    zfile::ZEvents::add(&ev.raw_redrops_owed, 1);
                     let wait = REDROP_AFTER.saturating_mul(1 << asked);
                     left.push((name, now.saturating_add(wait), asked));
                 } else {
-                    add(&rev.short, 1);
+                    zfile::ZEvents::add(&ev.raw_redrops_short, 1);
                 }
             }
             if self.z_trace {
