@@ -12650,6 +12650,10 @@ fn the_cost_of_a_read_is_its_own_cpu_and_not_its_threads_between_reads() {
     wait_steps(&db, 1);
     let c = db.zpage_counts();
     assert_eq!((c.census_windows, c.census_reads), (1, 64), "{c:?}");
+    assert_eq!(
+        c.census_stamped, 64,
+        "every read of a short window stamped: {c:?}"
+    );
     assert!(
         c.census_t_hit_ns > 0 && u128::from(c.census_t_hit_ns) < WORK.as_nanos() / 4,
         "a read that hit priced at its own CPU, not the work between the reads: {c:?}"
@@ -15105,7 +15109,7 @@ fn the_census_stamps_a_long_windows_wall_on_one_operation_in_sixteen() {
     }
     // Five windows closed through the ticks: each window's reads, its
     // stamps, its busy wall and its CPU.
-    let mut windows: Vec<(u64, u64, u64, u64)> = Vec::new();
+    let mut windows: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
     for _ in 0..5 {
         let b = db.zpage_counts();
         reads(&r, &keys, &inject, 1024, &mut at, 0);
@@ -15122,21 +15126,24 @@ fn the_census_stamps_a_long_windows_wall_on_one_operation_in_sixteen() {
             dw >= 1 && dr >= 1024 && dbusy > 0 && dcpu > 0,
             "a window closed through the ticks: {c:?}"
         );
-        windows.push((dr, ds, dbusy, dcpu));
+        windows.push((dr, ds, dbusy, dcpu, dw));
     }
-    for &(dr, ds, _, _) in &windows {
+    // A window's first read is stamped and every sixteenth after it: of
+    // `n` reads the sixteenth, rounded up, so sixteen times the stamps is
+    // the reads and under sixteen more a window.
+    for &(dr, ds, _, _, dw) in &windows {
         assert!(
-            ds >= 1 && ds * 8 <= dr,
-            "one read in sixteen stamped: {ds} of {dr}; {windows:?}"
+            ds * 16 >= dr && ds * 16 < dr + 16 * dw,
+            "one read in sixteen stamped: {ds} of {dr} in {dw} windows; {windows:?}"
         );
     }
-    let median = |of: fn(&(u64, u64, u64, u64)) -> f64| {
+    let median = |of: fn(&(u64, u64, u64, u64, u64)) -> f64| {
         let mut each: Vec<f64> = windows.iter().map(of).collect();
         each.sort_by(f64::total_cmp);
         each[each.len() / 2]
     };
-    let per_read = median(|&(dr, _, b, _)| b as f64 / dr as f64);
-    let cpu_per_read = median(|&(dr, _, _, c)| c as f64 / dr as f64);
+    let per_read = median(|&(dr, _, b, _, _)| b as f64 / dr as f64);
+    let cpu_per_read = median(|&(dr, _, _, c, _)| c as f64 / dr as f64);
     let t_z = db.zpage_counts().census_t_z_ns;
     drop(r);
     db.close().unwrap();

@@ -34789,6 +34789,21 @@ const ZWINDOW_TICKS: u64 = 3;
 const ZBUSY_STRIDE: u32 = 16;
 const ZBUSY_SAMPLED_FROM: u32 = 1024;
 
+/// The two clocks a stamped operation reads at its start and again at its
+/// end: its thread's CPU, then the wall. One function for both ends, so
+/// that the order is one. Each of the operation's two spans then holds
+/// one read of the CPU clock, which is a call into the kernel, and the
+/// price of a fault, which is drawn from their difference, none: read in
+/// one order at the start and in the other at the end, an operation that
+/// did nothing read the length of that call between its wall and its CPU,
+/// either way round. The cost of a read carries the one call, a read
+/// through either form alike.
+#[inline]
+fn zstamp() -> (u64, std::time::Instant) {
+    let cpu = thread_cpu_ns();
+    (cpu, std::time::Instant::now())
+}
+
 impl ZWindow {
     fn closed() -> ZWindow {
         let now = std::time::Instant::now();
@@ -38890,18 +38905,12 @@ impl Reader {
         }
         w.down -= 1;
         // One operation in the window's stride has its wall and its CPU
-        // stamped: the window's first, and every `stride`th after it. The
-        // CPU clock is read before the wall here and before it again at
-        // the end (`zcensus_end`), so that each span holds one read of the
-        // CPU clock, which is a call into the kernel, and the two cancel
-        // in the price of a fault: read with one span inside the other,
-        // the stamps of an operation that did nothing put two hundred
-        // nanoseconds between its wall and its CPU, either way round.
+        // stamped (`zstamp`): the window's first, and every `stride`th
+        // after it.
         if w.sdown == 0 {
             w.sdown = w.stride - 1;
             w.sampled += 1;
-            w.c0 = thread_cpu_ns();
-            w.t0 = std::time::Instant::now();
+            (w.c0, w.t0) = zstamp();
             w.counting = true;
         } else {
             w.sdown -= 1;
@@ -38940,21 +38949,21 @@ impl Reader {
 
     /// The census's hook at an operation's end: the operation's wall goes
     /// onto the window's busy wall and its thread's CPU onto the window's
-    /// CPU, the CPU clock read first as at the start
-    /// (`zcensus_begin_slow`). Called behind the flag and the stamp word,
-    /// which the begin hook sets for the operations the stride stamps and
-    /// for no other.
+    /// CPU, by the stamp the start took (`zstamp`). Called behind the flag
+    /// and the stamp word, which the begin hook sets for the operations
+    /// the stride stamps and for no other.
     #[inline(never)]
     fn zcensus_end(&self) {
         let mut w = self.zwin.get();
         debug_assert!(w.counting);
+        let (c1, t1) = zstamp();
         let cpu = match self.opts.inject().and_then(|i| i.op_cpu()) {
             Some(d) => d.as_nanos().min(u64::MAX as u128) as u64,
-            None => thread_cpu_ns().saturating_sub(w.c0),
+            None => c1.saturating_sub(w.c0),
         };
         let wall = match self.opts.inject().and_then(|i| i.op_wall()) {
             Some(d) => d,
-            None => w.t0.elapsed(),
+            None => t1.saturating_duration_since(w.t0),
         };
         w.busy = w
             .busy
@@ -89977,6 +89986,23 @@ mod merges_refused {
         assert!(left.is_empty(), "a set of retired inputs kept: {left:?}");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stand_ins {
+    use super::stands_in;
+
+    /// The stand-ins count beside a form at least half there: at half and
+    /// past it, and not a part short of half, by whatever the two are
+    /// counted in; and beside nothing of nothing, a store with no
+    /// partition to cover, where there is nothing to stand in.
+    #[test]
+    fn the_stand_ins_count_from_half_the_form() {
+        assert!(stands_in(1, 2) && stands_in(50, 100) && stands_in(51, 100));
+        assert!(!stands_in(49, 100) && !stands_in(1, 3) && !stands_in(0, 1));
+        assert!(stands_in(100, 100) && stands_in(0, 0));
+        assert!(stands_in(u64::MAX, u64::MAX) && !stands_in(u64::MAX / 2, u64::MAX));
     }
 }
 
