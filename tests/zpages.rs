@@ -12748,6 +12748,119 @@ fn a_scan_only_handle_reaches_the_census() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An operation begun inside another is the outermost one's to the
+/// census: a read in a read's callback is no second read, and a read in a
+/// scan's callback, or while a cursor stands, makes no window of two
+/// kinds. Counted, the inner one was an operation with a start and no end
+/// (the end's hook is the outermost's) whose start took the outer one's
+/// stamp again: sixty-four reads each with a read inside were a window of
+/// thirty-two, stamped sixty-four times and ended thirty-two, so a read
+/// that hit cost half of what each end read.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_operation_inside_another_is_the_outer_ones() {
+    const CPU_NS: u64 = 1_000;
+    let (dir, db, model, inject) = suspect_store("census-nested");
+    // Each end's CPU from the seam, so a read's cost is the test's.
+    inject
+        .op_cpu_ns
+        .store(CPU_NS, std::sync::atomic::Ordering::Release);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    for i in 0..70 {
+        let inner = &keys[(i * 11 + 3) % keys.len()];
+        let mut inside = 0u64;
+        r.read_all(&keys[(i * 7) % keys.len()], |_| {
+            inside += r.count(inner).unwrap();
+        })
+        .unwrap();
+        assert!(inside > 0, "the read inside ran");
+        inject.add_faults(1);
+    }
+    wait_steps(&db, 1);
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.census_windows, c.census_reads, c.census_stamped),
+        (1, 64, 64),
+        "sixty-four outermost reads close a window, and each is stamped once: {c:?}"
+    );
+    assert_eq!(
+        c.census_t_hit_ns, CPU_NS,
+        "a read costs what its end read, whole: {c:?}"
+    );
+    // Scans with a read inside each, and cursors with reads while they
+    // stand, through a handle of their own, whose windows hold nothing
+    // else: scans, every one, and no window of two kinds.
+    let r2 = db.reader().unwrap();
+    for i in 0..70 {
+        let inner = &keys[(i * 11 + 3) % keys.len()];
+        let mut inside = 0u64;
+        if i % 2 == 0 {
+            r2.scan(
+                &keys[(i * 7) % keys.len()],
+                4,
+                kv(&mut |_, _| {
+                    inside += r2.count(inner).unwrap();
+                }),
+            )
+            .unwrap();
+        } else {
+            let mut cur = r2.cursor(&keys[(i * 7) % keys.len()], 4);
+            while cur.next_value().unwrap().is_some() {
+                inside += r2.count(inner).unwrap();
+            }
+        }
+        assert!(inside > 0, "the reads inside ran");
+        inject.add_faults(1);
+    }
+    close_window(&db, &r2, &keys[0]);
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.census_scans, c.census_reads, c.census_mixed),
+        (70, 64, 0),
+        "seventy scans, and the reads inside them no reads of the census's: {c:?}"
+    );
+    drop(r2);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The read a writer's conditional put makes is a read of the census's,
+/// as the writer's own reads are: it begins inside the writer's
+/// operation, deeper than a caller's read and deeper than any read in a
+/// callback, and it is that operation's outermost read. Sixty-four puts
+/// on a condition that fails, so that nothing is written, close a window
+/// of sixty-four reads with their faults.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writers_conditional_put_is_a_read_of_the_censuss() {
+    let (dir, mut db, model, inject) = suspect_store("census-writer-cond");
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    for i in 0..70 {
+        let k = &keys[(i * 7) % keys.len()];
+        assert!(
+            !db.put_if(k, Some(b"no value of the key's"), b"x").unwrap(),
+            "refused, nothing written"
+        );
+        inject.add_faults(1);
+    }
+    wait_steps(&db, 1);
+    let c = db.zpage_counts();
+    assert_eq!(
+        (
+            c.census_windows,
+            c.census_reads,
+            c.census_read_faults,
+            c.census_commit_windows
+        ),
+        (1, 64, 64, 0),
+        "{c:?}"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window of reads and scans together is dropped and counted, by the
 /// engine and by the selector, and nothing of it is a rate.
 #[cfg(target_os = "linux")]

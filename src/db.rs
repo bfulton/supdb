@@ -38785,7 +38785,9 @@ impl Reader {
     /// raw gate any window in progress is abandoned, since the census is
     /// FITS's to stop and a window across the gate's change would be of
     /// two forms; otherwise a window due to close is closed, one is opened
-    /// where none is, and the operation is counted by its class.
+    /// where none is, and the operation is counted by its class. The
+    /// handle's outermost operation alone: one begun inside it is part of
+    /// it (`zcensus_outermost`).
     #[inline(always)]
     fn zcensus_begin(&self, scan: bool) -> bool {
         // The flag, the open word and the gate inlined into the operation
@@ -38858,6 +38860,16 @@ impl Reader {
 
     #[inline(never)]
     fn zcensus_begin_slow(&self, scan: bool) {
+        // An operation begun inside another -- a read in a scan's
+        // callback, a read while a cursor stands -- is the outermost
+        // one's, as its end is (`leave_slow`): counted, it was an
+        // operation with a start and no end, and where it was stamped the
+        // outermost's stamp was taken again at its start, so that the
+        // outermost's end read the span since the last operation inside
+        // it and the window divided that by all of them.
+        if !self.zcensus_outermost() {
+            return;
+        }
         if self.shared.idle_asleep.0.load(AtomicOrdering::Relaxed) {
             self.wake_idle_work();
         }
@@ -38922,6 +38934,17 @@ impl Reader {
             self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         }
         self.zwin.set(w);
+    }
+
+    /// Whether the operation that asks is the handle's outermost, at its
+    /// start: a caller's, one deep, or one the writer's own operation
+    /// makes, a conditional write's read, which stands deeper than any
+    /// read in a callback does and under which no caller's callback runs
+    /// (`WRITER_OP`).
+    #[inline]
+    fn zcensus_outermost(&self) -> bool {
+        let depth = self.depth.get();
+        depth == 1 || depth > WRITER_OP
     }
 
     /// The segment work woken from its sleep with no deadline
