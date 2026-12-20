@@ -138,6 +138,7 @@ pub fn crc32_resume(prev: u32, data: &[u8]) -> u32 {
 /// over GF(2), the product of the maps for the powers of two in `len2`,
 /// each a 32x32 matrix built once; the shifted first CRC xored with the
 /// second is the whole's.
+#[inline]
 pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     if len2 == 0 {
         return crc1;
@@ -153,14 +154,15 @@ pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
 
 /// `crc` shifted past `len` zero bytes: the product of the operators for
 /// the powers of two in `len`.
+#[inline]
 fn crc32_shift(crc: u32, len: u64) -> u32 {
-    let shifts = CRC_SHIFTS.get_or_init(crc32c_shift_matrices);
+    let shifts = CRC_SHIFTS.get_or_init(crc32c_shift_tables);
     let mut c = crc;
     let mut n = len;
     let mut k = 0usize;
     while n != 0 {
         if n & 1 != 0 {
-            c = gf2_times(&shifts[k], c);
+            c = nibbles_times(&shifts[k], c);
         }
         n >>= 1;
         k += 1;
@@ -169,9 +171,40 @@ fn crc32_shift(crc: u32, len: u64) -> u32 {
 }
 
 /// The operator for shifting a CRC-32C past `2^k` zero bytes, for every
-/// `k` a length can hold.
-static CRC_SHIFTS: std::sync::OnceLock<Vec<[u32; 32]>> = std::sync::OnceLock::new();
+/// `k` a length can hold, laid out for its lookups (`Nibbles`).
+static CRC_SHIFTS: std::sync::OnceLock<Vec<Nibbles>> = std::sync::OnceLock::new();
 
+/// A 32x32 operator over GF(2) as eight tables of sixteen: entry `k` of
+/// table `j` is the operator applied to `k << 4j`, the xor of the rows
+/// those four bits pick. Applied by one lookup a nibble of the vector,
+/// eight whatever the vector holds. A walk over the vector's bits that
+/// stopped at its last set bit followed the CRC being shifted, and a
+/// writer's CRCs follow its run's seed, which is drawn from the clock: one
+/// binary's commits read a few hundred instructions apart from run to run
+/// (`AlignedWriter::stream_hash`, `cost`).
+type Nibbles = [[u32; 16]; 8];
+
+fn nibbles(mat: &[u32; 32]) -> Nibbles {
+    let mut t = [[0u32; 16]; 8];
+    for (j, tj) in t.iter_mut().enumerate() {
+        for k in 1..16usize {
+            tj[k] = tj[k & (k - 1)] ^ mat[4 * j + k.trailing_zeros() as usize];
+        }
+    }
+    t
+}
+
+fn nibbles_times(t: &Nibbles, vec: u32) -> u32 {
+    let mut sum = 0u32;
+    for (j, tj) in t.iter().enumerate() {
+        sum ^= tj[((vec >> (4 * j)) & 15) as usize];
+    }
+    sum
+}
+
+/// The matrix times the vector over GF(2), by the vector's set bits: only
+/// while the tables are built, over the fixed operators up to a byte's,
+/// so its walk is the same in every run.
 fn gf2_times(mat: &[u32; 32], mut vec: u32) -> u32 {
     let mut sum = 0u32;
     let mut i = 0usize;
@@ -193,7 +226,7 @@ fn gf2_square(mat: &[u32; 32]) -> [u32; 32] {
     sq
 }
 
-fn crc32c_shift_matrices() -> Vec<[u32; 32]> {
+fn crc32c_shift_tables() -> Vec<Nibbles> {
     // The operator for one zero bit, over the reflected Castagnoli
     // polynomial; squared, the operator for one byte; squared again for
     // each further power of two bytes.
@@ -210,8 +243,13 @@ fn crc32c_shift_matrices() -> Vec<[u32; 32]> {
     let mut out = Vec::with_capacity(64);
     let mut m = byte;
     for _ in 0..64 {
-        out.push(m);
-        m = gf2_square(&m);
+        let t = nibbles(&m);
+        let mut sq = [0u32; 32];
+        for (s, row) in sq.iter_mut().zip(&m) {
+            *s = nibbles_times(&t, *row);
+        }
+        out.push(t);
+        m = sq;
     }
     out
 }

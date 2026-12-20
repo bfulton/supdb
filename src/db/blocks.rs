@@ -904,69 +904,159 @@ impl BlockPool {
     }
 }
 
-/// A pool's held blocks, by length: each length the pool was given, in
-/// the order it was first given, with its blocks in the order given. An
-/// ask walks the lengths, a handful (an arena's block, a slab's, an
-/// index's doublings), and never the blocks: the list this replaced was
-/// walked block by block at each ask, and how far, and whether one of the
-/// length was there, followed what the store's other threads had given
-/// back, which moved the merge's count of `Source::alloc` between
-/// sittings of one binary. A length stays once emptied, so its stack's
-/// room is kept for the next table's blocks.
-#[derive(Default)]
+/// A pool's held blocks, by length: each length the pool was asked for or
+/// given, in the class of its bit length (`class`) and within its class in
+/// the order it first came, with its blocks in the order given. A length
+/// stays once emptied, so its stack's room is kept for the next table's
+/// blocks. An ask goes to its length's class and walks only the lengths
+/// there, one where a store's lengths are an arena's block, a slab's and
+/// an index's doublings, and never the blocks.
+///
+/// A length is entered at its first ask where it was not given before:
+/// a source's block is asked for before it is given back, so where each
+/// of a source's lengths stands, and whether an ask finds it, follows the
+/// asks alone. Entered at its first give, both followed when the store's
+/// other threads gave their tables' blocks back, and the walk to it with
+/// them, which moved the merge's count of `Source::alloc` between runs of
+/// one binary.
 struct Held {
-    lens: Vec<(usize, Vec<usize>)>,
+    classes: [Class; CLASSES],
+    /// A bit a class that holds a length: what a walk over every length
+    /// visits.
+    used: u128,
+}
+
+/// The lengths of a class: its first in place, so that entering it takes
+/// no allocation, and any others after it.
+#[derive(Default)]
+struct Class {
+    /// The first length entered and its stack; a length of none while the
+    /// class holds no length.
+    first: (usize, Vec<usize>),
+    rest: Vec<(usize, Vec<usize>)>,
+}
+
+impl Class {
+    fn entries(&self) -> impl Iterator<Item = &(usize, Vec<usize>)> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+
+    fn entry_mut(&mut self, i: usize) -> &mut (usize, Vec<usize>) {
+        match i {
+            0 => &mut self.first,
+            i => &mut self.rest[i - 1],
+        }
+    }
+}
+
+/// One class a bit length, a length of one byte the first (`class`).
+const CLASSES: usize = usize::BITS as usize + 1;
+
+/// The class of a length: the bits of its greatest byte offset, so a
+/// power of two and the lengths above the power below it share one.
+fn class(len: usize) -> usize {
+    (usize::BITS - len.saturating_sub(1).leading_zeros()) as usize
+}
+
+impl Default for Held {
+    fn default() -> Held {
+        Held {
+            classes: std::array::from_fn(|_| Class::default()),
+            used: 0,
+        }
+    }
 }
 
 impl Held {
-    fn give(&mut self, p: usize, len: usize) {
-        match self.lens.iter_mut().find(|(n, _)| *n == len) {
-            Some((_, q)) => q.push(p),
-            None => self.lens.push((len, vec![p])),
+    /// The stack of `len`'s blocks, entered empty where the length is new.
+    /// A length of none is the empty class's mark, and no block has it:
+    /// a pool is given only mappings, which `alloc` makes of no fewer than
+    /// one byte, and asked only for lengths of `MAP_FROM` up (`maps`).
+    fn stack(&mut self, len: usize) -> &mut Vec<usize> {
+        debug_assert!(len > 0, "a pool's block of no bytes");
+        let c = class(len);
+        let k = &mut self.classes[c];
+        if k.first.0 == len {
+            return &mut k.first.1;
+        }
+        if k.first.0 == 0 {
+            self.used |= 1 << c;
+            k.first.0 = len;
+            return &mut k.first.1;
+        }
+        match k.rest.iter().position(|(n, _)| *n == len) {
+            Some(i) => &mut k.rest[i].1,
+            None => {
+                k.rest.push((len, Vec::new()));
+                &mut k.rest.last_mut().expect("a length just entered").1
+            }
         }
     }
 
-    /// The most recently given block of `len` bytes.
+    fn give(&mut self, p: usize, len: usize) {
+        self.stack(len).push(p);
+    }
+
+    /// The most recently given block of `len` bytes; its length entered
+    /// where it is new.
     fn take(&mut self, len: usize) -> Option<usize> {
-        self.lens.iter_mut().find(|(n, _)| *n == len)?.1.pop()
+        self.stack(len).pop()
+    }
+
+    /// The classes that hold a length, in order.
+    fn used(&self) -> impl Iterator<Item = usize> {
+        let mut m = self.used;
+        std::iter::from_fn(move || {
+            (m != 0).then(|| {
+                let c = m.trailing_zeros() as usize;
+                m &= m - 1;
+                c
+            })
+        })
+    }
+
+    /// Every length entered, with its stack.
+    fn lens(&self) -> impl Iterator<Item = &(usize, Vec<usize>)> {
+        self.used().flat_map(move |c| self.classes[c].entries())
     }
 
     /// The smallest held length that is `len` or more, its block given
     /// first; or where none is, the largest held length, its block given
     /// last: the order the list's walk took them in.
     fn take_least(&mut self, len: usize) -> Option<(usize, usize)> {
-        let mut fit: Option<usize> = None;
-        let mut most: Option<usize> = None;
-        for (i, (n, q)) in self.lens.iter().enumerate() {
-            if q.is_empty() {
-                continue;
-            }
-            if *n >= len && fit.is_none_or(|f| *n < self.lens[f].0) {
-                fit = Some(i);
-            }
-            if most.is_none_or(|m| *n > self.lens[m].0) {
-                most = Some(i);
+        let mut fit: Option<(usize, usize, usize)> = None;
+        let mut most: Option<(usize, usize, usize)> = None;
+        for c in self.used() {
+            for (i, (n, q)) in self.classes[c].entries().enumerate() {
+                if q.is_empty() {
+                    continue;
+                }
+                if *n >= len && fit.is_none_or(|f| *n < f.2) {
+                    fit = Some((c, i, *n));
+                }
+                if most.is_none_or(|m| *n > m.2) {
+                    most = Some((c, i, *n));
+                }
             }
         }
-        let (i, first) = match fit {
-            Some(i) => (i, true),
+        let ((c, i, n), first) = match fit {
+            Some(f) => (f, true),
             None => (most?, false),
         };
-        let (n, q) = &mut self.lens[i];
+        let q = &mut self.classes[c].entry_mut(i).1;
         let p = if first { q.remove(0) } else { q.pop()? };
-        Some((p, *n))
+        Some((p, n))
     }
 
     /// How many blocks are held: a test's.
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.lens.iter().map(|(_, q)| q.len()).sum()
+        self.lens().map(|(_, q)| q.len()).sum()
     }
 
     /// Every held block, by address and length.
     fn blocks(&self) -> Vec<(usize, usize)> {
-        self.lens
-            .iter()
+        self.lens()
             .flat_map(|(n, q)| q.iter().map(move |&p| (p, *n)))
             .collect()
     }
@@ -974,10 +1064,16 @@ impl Held {
     /// Every held block, by address and length, taken out: the lengths'
     /// stacks keep their room.
     fn drain(&mut self) -> Vec<(usize, usize)> {
-        let mut out = Vec::with_capacity(self.lens.iter().map(|(_, q)| q.len()).sum());
-        for (n, q) in &mut self.lens {
-            let n = *n;
-            out.extend(q.drain(..).map(|p| (p, n)));
+        let mut out = Vec::with_capacity(self.lens().map(|(_, q)| q.len()).sum());
+        let mut m = self.used;
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let k = &mut self.classes[c];
+            for (n, q) in std::iter::once(&mut k.first).chain(&mut k.rest) {
+                let n = *n;
+                out.extend(q.drain(..).map(|p| (p, n)));
+            }
         }
         out
     }
@@ -2072,6 +2168,42 @@ mod tests {
             takes > 1_000 && leasts > 1_000 && misses > 100,
             "{takes} {leasts} {misses}"
         );
+    }
+
+    /// A length stands where its first ask put it, whatever was given
+    /// first: two lengths of one class, the one asked for and missed
+    /// before the other is given stays its class's first, and a length
+    /// asked for and never given is entered all the same. Entered at a
+    /// give, the given length was first.
+    /// A block of no bytes given to a pool is refused where assertions
+    /// run: its length is the empty class's mark (`Held::stack`).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "a pool's block of no bytes")]
+    fn a_pools_block_of_no_bytes_is_refused() {
+        Held::default().give(0x1000, 0);
+    }
+
+    #[test]
+    fn a_length_stands_where_its_first_ask_put_it() {
+        let (asked, given) = (3 << 20, 4 << 20);
+        assert_eq!(class(asked), class(given), "the premise: one class");
+        let mut held = Held::default();
+        assert_eq!(held.take(asked), None);
+        held.give(0x1000, given);
+        let k = &held.classes[class(asked)];
+        assert_eq!(k.first.0, asked, "the length asked for first");
+        assert_eq!(k.rest.len(), 1);
+        assert_eq!(k.rest[0].0, given);
+        assert_eq!(held.take(given), Some(0x1000));
+        let lone = 1 << 17;
+        assert_eq!(held.take(lone), None);
+        assert_eq!(
+            held.classes[class(lone)].first.0,
+            lone,
+            "entered at its ask"
+        );
+        assert_eq!(held.used.count_ones(), 2);
     }
 
     /// The store-buffering litmus of `Charge`: a block's bytes are added
