@@ -5308,7 +5308,7 @@ enum OpenLeft {
 /// first file ends, which it was not written after, and the store the
 /// engine wrote was refused as another history's (seed 20010071 under a
 /// cipher). At each of `OpenLeft`'s windows the store opens with every
-/// batch, the file below the gap held to nothing; and the open refuses,
+/// batch, the file below the gap applying nothing; and the open refuses,
 /// with the directory as found, the file the slot hands on to and the one
 /// after it each taken from another history of the store, and the log with
 /// the file after the one the slot hands on to gone.
