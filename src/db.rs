@@ -91502,13 +91502,14 @@ mod cipher_holes {
         drop(db);
         // The power cut after the seal's manifest slot and before the
         // first file's retirement was made durable: the first file stands
-        // under its name, as the cut left it.
+        // under its name, as the cut left it. Retired, it was removed and
+        // kept as no spare, the open having found it before the live file
+        // (`Maint::found_wals`).
         let spare = dir.join("spare-00000000");
         assert!(
-            !first.exists() && spare.exists(),
-            "the premise: the seal retired the first file"
+            !first.exists() && !spare.exists(),
+            "the premise: the seal retired the first file, and kept no spare of it"
         );
-        std::fs::remove_file(&spare).unwrap();
         std::fs::write(&first, &bytes).unwrap();
 
         // The opens after.
