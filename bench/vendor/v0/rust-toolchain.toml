@@ -1,0 +1,8 @@
+# The compiler the first engine is built with: the one the earliest banked
+# row records (rustc 1.94.1), since the pinned commit names none. The one
+# definition of this toolchain; `bench/scripts/v0.sh` installs it and holds
+# the build to it, and nothing else builds in this directory. The suite and
+# the engine build with the repository's own `rust-toolchain.toml`.
+[toolchain]
+channel = "1.94.1"
+profile = "minimal"

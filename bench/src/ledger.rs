@@ -29,7 +29,7 @@
 //! and the machine's class, the bound in it. The plan is the ledger's
 //! own, since a plan that changed is another run.
 
-use crate::row::{ColdRefused, Kill, MachineInfo, Measurement, Resumption};
+use crate::row::{ColdRefused, Cut, Kill, MachineInfo, Measurement, Resumption};
 use crate::run::Plan;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -190,6 +190,9 @@ impl Ledger {
     fn refused_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
         self.dir.join(format!("refused-{size}-{rep}-{arm}.json"))
     }
+    fn cut_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
+        self.dir.join(format!("cut-{size}-{rep}-{arm}.json"))
+    }
     fn kill_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
         self.dir.join(format!("kill-{size}-{rep}-{arm}.json"))
     }
@@ -272,6 +275,25 @@ impl Ledger {
         read_json(&self.refused_path(size, rep, arm))
     }
 
+    /// The pass's passes the run's limit cut (`Cut`), none or more, written
+    /// before its pass (`write_pass`), as its refusal is and for the same
+    /// reason.
+    pub fn write_cut(&self, size: u64, rep: usize, arm: &str, cut: &[Cut]) -> io::Result<()> {
+        let p = self.cut_path(size, rep, arm);
+        if cut.is_empty() {
+            return match std::fs::remove_file(&p) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(io_at(&p, e)),
+            };
+        }
+        write_json(&p, &cut)
+    }
+
+    pub fn read_cut(&self, size: u64, rep: usize, arm: &str) -> io::Result<Vec<Cut>> {
+        Ok(read_json(&self.cut_path(size, rep, arm))?.unwrap_or_default())
+    }
+
     pub fn write_kill(&self, k: &Kill) -> io::Result<()> {
         write_json(&self.kill_path(k.size, k.rep, &k.arm), k)
     }
@@ -329,6 +351,7 @@ impl Ledger {
         // pass's (`write_refused`).
         for arm in arms {
             self.write_refused(size, rep, arm, None)?;
+            self.write_cut(size, rep, arm, &[])?;
             let p = self.pass_path(size, rep, arm);
             match std::fs::remove_file(&p) {
                 Ok(()) => {}
