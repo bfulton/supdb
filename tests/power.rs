@@ -2502,6 +2502,180 @@ fn lost_life_in_a_spare(name: &str, opts: &Options, past: bool) {
     }
 }
 
+/// A log file the open finds before the live one is not recycled into the
+/// log it becomes. A life a cut takes back found the file in the chain,
+/// retired it at its first landing into the spare, rotated the log into it
+/// under a later id and wrote frames there; the cut lost the renames and
+/// kept the bytes under the file's old name, where the next open walks
+/// none of them, the seed being another id's. The next life did the same,
+/// and a cut after the seal's barrier and before the log's first sync lost
+/// the header the rotation wrote, laying the lost life's frames under the
+/// same log's id, which replayed them as this history's: in the fuzz, a
+/// run of ordered ingest whose numbers the frames held refused the open,
+/// and elsewhere commits no returned call made. The store reopens holding
+/// the commits of the life that returned, and none of the lost life's: in
+/// the clear and under a cipher, of files and in one file.
+#[test]
+fn a_log_found_before_the_live_one_holding_a_lost_lifes_log_is_not_recycled() {
+    for (name, opts) in [
+        ("found-life", every(64)),
+        ("found-life-one", one(every(64))),
+    ]
+    .into_iter()
+    .chain(ciphered([
+        ("found-life-cipher", every(64)),
+        ("found-life-one-cipher", one(every(64))),
+    ])) {
+        // Landed on the writer's thread: the two lives rotate the log at
+        // the same commits.
+        let opts = Options {
+            upkeep: supdb::Upkeep::Inline,
+            ..opts
+        };
+        lost_life_in_a_found_log(name, &opts);
+    }
+}
+
+/// The cuts of `a_log_found_before_the_live_one_holding_a_lost_lifes_log_is_not_recycled`,
+/// built by hand.
+fn lost_life_in_a_found_log(name: &str, opts: &Options) {
+    let copy = |from: &Path, to: &str| {
+        let to = scratch(&format!("{name}-{to}"));
+        for n in names(from) {
+            std::fs::copy(from.join(&n), to.join(&n)).unwrap();
+        }
+        to
+    };
+    let logs = |d: &Path| -> Vec<String> {
+        names(d)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-") && !n.ends_with(".aside"))
+            .collect()
+    };
+    // A commit of `v` at `i`, a key below the first commit's, so that
+    // every commit takes the log and none a run of ordered ingest; and
+    // whatever seal it started landed, so that a life retires and rotates
+    // at the same commits however its seals' threads ran.
+    let commits = |db: &mut Db, v: &dyn Fn(usize) -> Vec<u8>, i: usize| {
+        db.put(&key(i * 17 % 36), &v(i));
+        db.commit().unwrap();
+        db.settle().unwrap();
+        i + 1
+    };
+    // Life 0: committed, synced and sealed until a spare stands; ended as
+    // a crash ends it. Then the cut that lost the spare's retirement: the
+    // file back under its log's name, before the live one, every frame of
+    // it below what the manifest covers.
+    let start = scratch(name);
+    let mut db = Db::create(&start, opts.clone()).unwrap();
+    db.put(&key(36), &val(36));
+    db.commit().unwrap();
+    let mut i = 0;
+    while !names(&start).iter().any(|n| n.starts_with("spare-")) {
+        i = commits(&mut db, &val, i);
+        db.sync().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert!(i < 4000, "{name}: no spare after {i} commits");
+    }
+    db.crash();
+    let life0 = copy(&start, "life0");
+    let _ = std::fs::remove_dir_all(&start);
+    let spare = names(&life0)
+        .into_iter()
+        .find(|n| n.starts_with("spare-"))
+        .unwrap();
+    let found = spare.replacen("spare-", "wal-", 1);
+    std::fs::rename(life0.join(&spare), life0.join(&found)).unwrap();
+    sync_dir(&life0);
+    assert!(
+        logs(&life0).len() == 2 && logs(&life0)[0] == found,
+        "{name}: premise: the open finds the file before the live one: {:?}",
+        names(&life0)
+    );
+    // A life from life 0: commits of `v` until a landing has retired the
+    // found file and the log has rotated after it: the log that rotation
+    // made, which at the base took the found file as its spare, and the
+    // next commit's number.
+    let to_rotation = |d: &Path, db: &mut Db, v: &dyn Fn(usize) -> Vec<u8>| {
+        let mut j = i;
+        while d.join(&found).exists() {
+            j = commits(db, v, j);
+            assert!(j < i + 4000, "{name}: the found file never retired");
+        }
+        let before = logs(d);
+        loop {
+            if let Some(n) = logs(d).into_iter().find(|n| !before.contains(n)) {
+                return (n, j);
+            }
+            j = commits(db, v, j);
+            assert!(j < i + 4000, "{name}: no rotation after the retirement");
+        }
+    };
+    // The lost life: to that rotation, and frames after in the log it
+    // made, marked `L` where life 1's have `v`.
+    let lost = |i: usize| {
+        let mut v = val(i);
+        v[0] = b'L';
+        v
+    };
+    let lost_life = copy(&life0, "lost");
+    let mut db = Db::open(&lost_life, opts.clone()).unwrap();
+    let (log, j) = to_rotation(&lost_life, &mut db, &lost);
+    for j in j..j + 8 {
+        commits(&mut db, &lost, j);
+    }
+    db.sync().unwrap();
+    db.crash();
+    let future = std::fs::read(lost_life.join(&log)).unwrap();
+    // The cut's state: life 0, its found file holding the lost life's log,
+    // as a life that recycled the file left it.
+    let d = copy(&life0, "cut");
+    std::fs::write(d.join(&found), &future).unwrap();
+    std::fs::File::open(d.join(&found))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    sync_dir(&d);
+    // Life 1, other values, to its own rotation into the same log; then a
+    // seal, whose barrier makes the log's name durable and whose
+    // manifest covers every commit before it, and a cut before any sync of
+    // the new log.
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let (again, j) = to_rotation(&d, &mut db, &val);
+    assert_eq!(
+        again, log,
+        "{name}: premise: the rotation made the lost life's log again"
+    );
+    db.seal().unwrap();
+    db.settle().unwrap();
+    s.cut_now();
+    drop(db);
+    s.restore(Mode::Drop);
+    let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{name}: the open refused: {e}"));
+    let r = db.reader().unwrap();
+    // Every commit of life 1 a seal covered, and nothing of the lost life.
+    let mut want: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 37];
+    want[36] = vec![val(36)];
+    for k in 0..j {
+        want[k * 17 % 36] = vec![val(k)];
+    }
+    for (k, want) in want.iter().enumerate() {
+        assert_eq!(
+            &read_vec(&r, &key(k)),
+            want,
+            "{name}: key {k} holds life 1's last value"
+        );
+    }
+    drop(r);
+    db.close().unwrap();
+    drop(s);
+    for p in [&d, &life0, &lost_life] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
 /// A log the open finds past the end of history stays gone. An open that
 /// ends the log at one file removes the files after it, which hold frames
 /// of a life a cut took back; this life then writes its own frames at the
