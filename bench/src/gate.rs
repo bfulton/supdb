@@ -326,6 +326,10 @@ pub struct Report {
     /// each fails the row, since a pass shorter than the minimum is one a
     /// stall of the host can be most of.
     pub short: Vec<String>,
+    /// The limit the row's mixes ran under, where it had one
+    /// (`Row::pass_limit_secs`), with the passes it cut: a row whose
+    /// mixes stopped at a limit is no row of the series, and fails.
+    pub limited: Option<(f64, usize)>,
     /// The cells worse than their windows before any control withheld
     /// one, of the cells judged against a window: the engine's and its
     /// count, the comparators' and theirs (`Share`).
@@ -370,6 +374,7 @@ impl Report {
             || !self.cold_refused_every_rep.is_empty()
             || !self.empty.is_empty()
             || !self.short.is_empty()
+            || self.limited.is_some()
     }
 
     /// A floor or a comparator below its window is the machine, never the
@@ -627,6 +632,12 @@ impl Report {
                 self.short.join("; ")
             ));
         }
+        if let Some((limit, cut)) = self.limited {
+            out.push_str(&format!(
+                "LIMITED: the mixes ran under a limit of {limit} s, which cut {cut} of them; \
+                 the row is not the series'\n"
+            ));
+        }
         if !self.cold_refused.is_empty() {
             let which: Vec<String> = self
                 .cold_refused
@@ -880,6 +891,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         cold_refused_every_rep: every_rep_refused(row),
         empty: empty_phases(row),
         short: short_passes(row),
+        limited: row.pass_limit_secs.map(|l| (l, row.cut.len())),
         share,
     })
 }
@@ -1029,6 +1041,8 @@ mod tests {
             machine: machine(cpus),
             killed: vec![],
             cold_refused: vec![],
+            cut: vec![],
+            pass_limit_secs: None,
             resumptions: vec![],
             keys: Default::default(),
             value_size: crate::run::VALUE_SIZE,
@@ -1157,6 +1171,8 @@ mod tests {
                 machine: machine(4),
                 killed: vec![],
                 cold_refused: vec![],
+                cut: vec![],
+                pass_limit_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,
@@ -1234,6 +1250,8 @@ mod tests {
                 machine: machine(4),
                 killed: vec![],
                 cold_refused: vec![],
+                cut: vec![],
+                pass_limit_secs: None,
                 resumptions: vec![],
                 keys: Default::default(),
                 value_size: crate::run::VALUE_SIZE,

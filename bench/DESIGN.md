@@ -799,6 +799,31 @@ records going to the run's own file at each commit under every policy.
 (`Options::wal_hold_bytes`) where the arm takes the engine's; both are in
 no roster.
 
+The first version. `supdb-v0` and `supdb-v0held` are the engine at
+`19131fa` (2026-08-22), the first that reads back what it wrote, in no
+roster: what today's engine is read against in the same cells (`bench
+cells`, below). It is built as it was, its own sources, its own release
+profile and the compiler the earliest banked row records (rustc 1.94.1,
+`vendor/v0/rust-toolchain.toml`; the commit names none), into a library
+with a C interface that the suite opens (`vendor/v0`, `scripts/v0.sh`,
+`v0`), at the suite's one machine level. The commit has no lockfile, and
+its dependencies are those of the first lockfile the repository committed,
+seven days on. Its store has no read: a read goes through a reader of the
+last checkpoint, so every read after a write takes a checkpoint of the
+whole key set and a reader of it, and a checkpoint is its one way to put a
+batch on the device. `supdb-v0` takes one at every batch, the durable
+group's promise; `supdb-v0held` takes one at `sync` and wherever a read
+asks for one, and sits in the memory group, its commit in the process
+until then. It has no arm in the buffered group, whose promise it cannot
+keep: a batch it has handed the kernel is unreachable without the index a
+checkpoint writes. It cannot reopen a store for writing, so it runs no
+recovery workload (`engines::ALLOWED_GAPS`), and its block checksums are
+off, as the axis is matched. Its threads write through the one store at
+once, which takes writes from several threads under its shards' locks,
+and take their checkpoints one at a time. A reader it holds past thirty
+seconds it counts abandoned and reuses what it pinned, which the snapshot
+cell would read as kept nothing.
+
 The store is not a crate. `scripts/faster.sh` fetches its sources at the
 commit `vendor/faster/PIN` names and installs the libraries they link, and
 the build fails without them; the upstream repository is no longer
@@ -1869,6 +1894,43 @@ minimum is a definition step of every cell the minimum reached, banked on
 its controls, and the quick gate's pairing of a head with it against a
 base without it reads every such cell's change as the change's.
 
+A run may set the most a mix makes its operations for (`bench run
+--pass-limit SECS`, `cut`), for an arm whose mixes would otherwise run for
+hours: the first version's, whose every read after a write takes a
+checkpoint of the store, runs one threaded mix at three hundred thousand
+keys for over an hour. The limit is one for every arm of the run and read
+at the same points of the same loops, the mixes and the threaded mixes,
+every hundredth operation a thread from the pass's own start; a mix past
+it stops there, and its cell is the operations it made over the seconds
+it ran. Each pass it cut is printed as it ends (`passcut`) and named in
+the row with its operations, its count and its seconds (`Row::cut`), and
+the row records the limit (`Row::pass_limit_secs`), goes under
+`<out>/limited/<scale>/`, and fails the gate, since a mix that stopped is
+not the series' mix. A store's builds, the bursts and the rewrite beside
+the reads have no limit, since their length is their store or their
+definition. Where no limit is set the loops are compiled without the
+check (`run::ycsb_in`'s `CUT`), so a row of the series pays nothing for
+it. With it, the loops' own instructions over the first family and the
+threaded mixes at ten thousand keys were 64.0 and 60.0 an operation
+without the check and 69.2 and 63.6 with it, and the whole region of the
+two loops and what they call 5.9 an operation more of about 1,965,
+the clock's reads included (`valgrind --tool=callgrind
+--collect-atstart=no --toggle-collect='supdb_bench::run::ycsb_in*'
+--toggle-collect='supdb_bench::run::threaded_mix_in*'` around `bench run
+--scale quick --top 10000 --bottom 10000 --reps 1 --min-pass-ms 1 --passes
+load,mixes,mixes-threaded --arms supdb --one-process`, with
+`--pass-limit 1000` and without, at `18fc1f5`). Timed, the same binary
+alternated with the check on and a limit no mix reaches against it off,
+three rounds in each of two sittings of opposite orders, the mixes' and
+the threaded mixes' cells read 1.019x with the check, the median of 376
+cells' medians over their six rounds, beside the loads, which no check
+reaches, at 1.026x: no effect past the sittings' own lean
+(`alternate.py run BIN BIN OUT --rounds 3 --first base|head --head-args
+'--pass-limit 1000' -- run --scale quick --reps 1 --passes
+load,mixes,mixes-scrambled,mixes-threaded --arms
+supdb,supdb-heldnoframes,lmdb,faster`, at `18fc1f5`; six rounds are too few
+for `alternate.py read`'s family's interval).
+
 ## Rows
 
 One file per run: `runs/<scale>/<utc>-<engine-sha7>.json`. Nothing in it is
@@ -2228,6 +2290,17 @@ size: a bar hides the knee, and the knee is the finding.
   mean, and `bench cells` lists it at every rung and counts it by
   comparator under the six words, both from
   one function (`cells::standing`) over the same rows.
+  Where a row holds the first version's arms (`cells::FIRST`), `bench
+  cells` reads it in today's cells by the same rule, against the same
+  comparator at the same rung, through its arm of the cell's guarantee;
+  a cell where it has no such arm or no samples is one it cannot run.
+  It prints both engines' counts by comparator and the share of the
+  cells each won, from the one row (`cells::shares`): a mixed win is not
+  a win there, and a cell the first version cannot run, or has no
+  standing in, counts as one it did not win. The row the README's two
+  shares are read from runs today's roster and both arms of the first
+  version under a limit of five seconds on a mix, so it is no row of the
+  series, and is kept beside it (`runs/first-version`, `cells::FIRST_RUNS`).
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a

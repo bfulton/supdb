@@ -23,7 +23,7 @@ use crate::gate;
 use crate::hist::Hist;
 use crate::ledger::{Head, Ledger, RepState};
 use crate::multi::{self, Multi, HELDOUT_WORKLOAD, MULTI_WORKLOAD};
-use crate::row::{ColdRefused, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row};
+use crate::row::{ColdRefused, Cut, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row};
 use crate::workload::{db_key_into, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
 use crate::{ladder_from, Scale};
 use serde::{Deserialize, Serialize};
@@ -584,6 +584,12 @@ pub struct Plan {
     /// constant.
     #[serde(default = "min_pass_default")]
     pub min_pass_secs: f64,
+    /// The most a mix makes its operations for, in seconds, where the run
+    /// sets a limit (`cut`, `--pass-limit`): none for a row of the series.
+    /// Every arm's mixes stop past it, and the row names each it cut
+    /// (`Row::cut`) and records the limit. Never under `min_pass_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_limit_secs: Option<f64>,
 }
 
 /// The least a timed pass lasts, in seconds: a pass makes its count and
@@ -597,6 +603,11 @@ pub struct Plan {
 /// ten milliseconds to 2.0x and 1.4x at a tenth of a second, and stayed
 /// there out to three seconds.
 pub const MIN_PASS_SECS: f64 = 0.1;
+
+/// The directory under the runs directory a row made under a limit on a
+/// pass's length goes to (`Plan::pass_limit_secs`), beside `<scale>/` and
+/// never in it: no row of the series.
+pub const LIMITED_DIR: &str = "limited";
 
 fn min_pass_default() -> f64 {
     MIN_PASS_SECS
@@ -672,6 +683,7 @@ impl Plan {
             passes: Passes::of(scale),
             fresh_process: scale == Scale::Ooc,
             min_pass_secs: MIN_PASS_SECS,
+            pass_limit_secs: None,
         }
     }
 
@@ -2135,6 +2147,7 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
 
 /// An arm's rep as the ledger holds it: its pass's measurements into
 /// `s`, or its kill into `killed`.
+#[allow(clippy::too_many_arguments)]
 fn replay_arm(
     l: &Ledger,
     size: u64,
@@ -2143,12 +2156,17 @@ fn replay_arm(
     s: &mut Samples,
     killed: &mut Vec<Kill>,
     cold_refused: &mut Vec<ColdRefused>,
+    cuts: &mut Vec<Cut>,
 ) -> Result<(), String> {
     if let Some(frag) = l
         .read_pass(size, rep, arm)
         .map_err(|e| format!("the run's ledger, {arm} at rep {rep} of {size}: {e}"))?
     {
         s.extend(&frag);
+        cuts.extend(
+            l.read_cut(size, rep, arm)
+                .map_err(|e| format!("the run's ledger, {arm} at rep {rep} of {size}: {e}"))?,
+        );
         if let Some(r) = l
             .read_refused(size, rep, arm)
             .map_err(|e| format!("the run's ledger, {arm} at rep {rep} of {size}: {e}"))?
@@ -2226,6 +2244,7 @@ pub fn run(
     let mut s = Samples::new();
     let mut killed: Vec<Kill> = Vec::new();
     let mut cold_refused: Vec<ColdRefused> = Vec::new();
+    let mut cuts: Vec<Cut> = Vec::new();
     let started = Instant::now();
     let first = first_rep(plan);
     let stop = std::env::var(STOP_AFTER).ok().and_then(|v| stop_after(&v));
@@ -2396,7 +2415,16 @@ pub fn run(
                 // or kill and then the floors sampled after it.
                 let l = ledger.as_ref().expect("a rep is whole only in a ledger");
                 for arm in &plan.arms {
-                    replay_arm(l, size, rep, arm, &mut s, &mut killed, &mut cold_refused)?;
+                    replay_arm(
+                        l,
+                        size,
+                        rep,
+                        arm,
+                        &mut s,
+                        &mut killed,
+                        &mut cold_refused,
+                        &mut cuts,
+                    )?;
                 }
                 let frag = l
                     .read_rep(size, rep)
@@ -2409,7 +2437,16 @@ pub fn run(
                 let arm = &plan.arms[ai];
                 if !arms_to_run.contains(arm) {
                     let l = ledger.as_ref().expect("a pass is kept only in a ledger");
-                    replay_arm(l, size, rep, arm, &mut s, &mut killed, &mut cold_refused)?;
+                    replay_arm(
+                        l,
+                        size,
+                        rep,
+                        arm,
+                        &mut s,
+                        &mut killed,
+                        &mut cold_refused,
+                        &mut cuts,
+                    )?;
                     continue;
                 }
                 let g = engines::guarantee(arm).expect("checked at start");
@@ -2461,7 +2498,27 @@ pub fn run(
                             .as_ref()
                             .filter(|_| rep > 0)
                             .map(|r| ColdRefused { rep, ..r.clone() });
+                        // The warmup's cuts go with its cells, as its
+                        // refusal does; every one is printed as it ends.
+                        let cut: Vec<Cut> = if rep > 0 {
+                            one.cut
+                                .iter()
+                                .map(|(phase, ops, count, secs)| Cut {
+                                    arm: arm.clone(),
+                                    size,
+                                    rep,
+                                    phase: phase.clone(),
+                                    ops: *ops,
+                                    count: *count,
+                                    secs: *secs,
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         if let Some(l) = &ledger {
+                            l.write_cut(size, rep, arm, &cut)
+                                .map_err(|e| ledger_err("a cut pass", e))?;
                             l.write_refused(size, rep, arm, refused.as_ref())
                                 .map_err(|e| ledger_err("a refused cold cell", e))?;
                             l.write_pass(size, rep, arm, &frag)
@@ -2476,6 +2533,7 @@ pub fn run(
                             ));
                             cold_refused.push(r);
                         }
+                        cuts.extend(cut);
                         s.extend(&frag);
                         let top = *plan.threads.last().unwrap_or(&1);
                         let at_top = |v: &[(usize, f64)]| {
@@ -2574,6 +2632,7 @@ pub fn run(
                 &s,
                 &killed,
                 &cold_refused,
+                &cuts,
                 &resumptions,
             )
             .write(dir)
@@ -2614,6 +2673,7 @@ pub fn run(
         &s,
         &killed,
         &cold_refused,
+        &cuts,
         &resumptions,
     ))
 }
@@ -2636,6 +2696,7 @@ fn row_of(
     s: &Samples,
     killed: &[Kill],
     cold_refused: &[ColdRefused],
+    cuts: &[Cut],
     resumptions: &[Resumption],
 ) -> Row {
     Row {
@@ -2647,6 +2708,8 @@ fn row_of(
         measurements: s.measurements(),
         killed: killed.to_vec(),
         cold_refused: cold_refused.to_vec(),
+        cut: cuts.to_vec(),
+        pass_limit_secs: plan.pass_limit_secs,
         resumptions: resumptions.to_vec(),
         keys: plan.keys,
         value_size: plan.value_size,
@@ -2793,6 +2856,11 @@ pub struct OnePass {
     /// `Engine::counters`. Owned names, since a pass crosses a process
     /// boundary as JSON (`pass_in_child`).
     counters: Vec<(String, f64)>,
+    /// The phases the run's limit cut (`cut::take`): the phase, the
+    /// operations it made, its count and its seconds. Absent from a pass
+    /// made before the limit.
+    #[serde(default)]
+    cut: Vec<(String, u64, u64, f64)>,
     /// A bounded pass's counts around each timed phase (`PhaseCounts`):
     /// the phase's workload, the suffix its quantities carry (`_3t`,
     /// `_lag10pct`, or none), and the counts. Empty unbounded.
@@ -4508,6 +4576,10 @@ fn one_pass(
 ) -> Result<OnePass, String> {
     // The rung's own plan: its divisor where the ratio sets it.
     let plan = &plan.at_rung(size);
+    // The run's limit on a mix's length, for this process, and nothing cut
+    // yet that this pass would take for its own.
+    crate::cut::set(plan.pass_limit_secs);
+    let _ = crate::cut::take();
     // Ordered load, then reads, scans and the YCSB mixes over it. The
     // store opens into a primed pool (`prime_fresh_pool`), as every store
     // a pass opens does. Under a bound every timed phase has its counts
@@ -5216,6 +5288,7 @@ fn one_pass(
     }
 
     Ok(OnePass {
+        cut: crate::cut::take(),
         recovered,
         snapshot_held,
         bound_start_bytes: None,
@@ -7270,8 +7343,12 @@ struct ThreadedMixed {
 /// how a supdb handle's reads were answered, and under the shared table
 /// the operations its own probe ended and the first touches it read
 /// below it, which say which regime a cell is in.
+///
+/// Under the run's limit on a pass's length where `CUT` (`cut`), as
+/// `ycsb_in` is: each thread reads the clock every `cut::CHECK_EVERY` of
+/// its operations from its own release, and stops past the limit.
 #[allow(clippy::too_many_arguments)]
-fn threaded_mix_w<const N: usize>(
+fn threaded_mix_in<const N: usize, const CUT: bool>(
     e: &mut dyn Engine,
     pass: &str,
     threads: usize,
@@ -7292,7 +7369,7 @@ fn threaded_mix_w<const N: usize>(
     let openers = e.thread_writers(threads)?;
     let barrier = std::sync::Barrier::new(threads + 1);
     type Counts = Vec<(&'static str, u64)>;
-    type Timed = Result<(Instant, Instant, u64, u64, u64, Counts), String>;
+    type Timed = Result<(Instant, Instant, u64, bool, u64, u64, Counts), String>;
     let results: Vec<Timed> = std::thread::scope(|s| {
         let workers: Vec<_> = openers
             .into_iter()
@@ -7316,11 +7393,17 @@ fn threaded_mix_w<const N: usize>(
                     let before = counting.then(thread_usage);
                     let mut w = opened?;
                     let (mut reads, mut bytes) = (0u64, 0u64);
+                    let deadline = crate::cut::Deadline::from(start);
+                    let mut tick = crate::cut::CHECK_EVERY;
+                    let mut cut_at: Option<u64> = None;
                     // Its share and on to the minimum from its own release
                     // (`stretch`): every key it draws was loaded, so the
                     // store's keys are the count's whatever the rate.
-                    let made = stretch(start, share, min, |_, more| {
-                        for _ in 0..more {
+                    let made = stretch(start, share, min, |from, more| {
+                        if CUT && cut_at.is_some() {
+                            return Ok(());
+                        }
+                        for j in 0..more {
                             km.key_into(g.next(), &mut kb);
                             match mix {
                                 ThreadedMix::HalfUpdates => {
@@ -7346,9 +7429,20 @@ fn threaded_mix_w<const N: usize>(
                             if wbuf.len() >= YCSB_BATCH {
                                 wbuf.flush_updates_to(w.as_mut())?;
                             }
+                            if CUT {
+                                tick -= 1;
+                                if tick == 0 {
+                                    tick = crate::cut::CHECK_EVERY;
+                                    if deadline.passed() {
+                                        cut_at = Some(from + j + 1);
+                                        return Ok(());
+                                    }
+                                }
+                            }
                         }
                         Ok(())
                     })?;
+                    let made = cut_at.unwrap_or(made);
                     wbuf.flush_updates_to(w.as_mut())?;
                     w.finish()?;
                     let end = Instant::now();
@@ -7365,7 +7459,7 @@ fn threaded_mix_w<const N: usize>(
                         counts.push(("minflt", mi - minflt));
                         counts.push(("majflt", ma - majflt));
                     }
-                    Ok((start, end, made, reads, bytes, counts))
+                    Ok((start, end, made, cut_at.is_some(), reads, bytes, counts))
                 })
             })
             .collect();
@@ -7385,9 +7479,11 @@ fn threaded_mix_w<const N: usize>(
     let mut last: Option<Instant> = None;
     // Summed over the threads.
     let mut counts: Vec<(&'static str, u64)> = Vec::new();
+    let mut cut = false;
     for r in results {
-        let (start, end, m, n, b, c) = r?;
+        let (start, end, m, was_cut, n, b, c) = r?;
         made += m;
+        cut |= was_cut;
         for (k, v) in c {
             match counts.iter_mut().find(|(n, _)| *n == k) {
                 Some((_, t)) => *t += v,
@@ -7403,6 +7499,10 @@ fn threaded_mix_w<const N: usize>(
         (Some(f), Some(l)) => l.duration_since(f).as_secs_f64(),
         _ => 0.0,
     };
+    if cut {
+        let count = (0..threads).map(|i| share(ops, threads, i)).sum();
+        crate::cut::record(name, &format!("{pass}_{threads}t"), keys, made, count, secs);
+    }
     if counting {
         let mut line = format!("threadcounters {name} {pass} threads={threads} ops={made}");
         for (k, v) in &counts {
@@ -7416,6 +7516,46 @@ fn threaded_mix_w<const N: usize>(
         reads,
         bytes,
     })
+}
+
+/// `threaded_mix_in` with no limit: the series' loop.
+#[allow(clippy::too_many_arguments)]
+fn threaded_mix_w<const N: usize>(
+    e: &mut dyn Engine,
+    pass: &str,
+    threads: usize,
+    ops: u64,
+    keys: u64,
+    km: &KeyMap,
+    seed: u64,
+    mix: ThreadedMix,
+    dist: KeyDist,
+    payload: &Payload,
+    min: f64,
+) -> Result<ThreadedMixed, String> {
+    threaded_mix_in::<N, false>(
+        e, pass, threads, ops, keys, km, seed, mix, dist, payload, min,
+    )
+}
+
+/// `threaded_mix_in` under the run's limit (`cut`).
+#[allow(clippy::too_many_arguments)]
+fn threaded_mix_cut_w<const N: usize>(
+    e: &mut dyn Engine,
+    pass: &str,
+    threads: usize,
+    ops: u64,
+    keys: u64,
+    km: &KeyMap,
+    seed: u64,
+    mix: ThreadedMix,
+    dist: KeyDist,
+    payload: &Payload,
+    min: f64,
+) -> Result<ThreadedMixed, String> {
+    threaded_mix_in::<N, true>(
+        e, pass, threads, ops, keys, km, seed, mix, dist, payload, min,
+    )
 }
 
 /// `threaded_mix_w` at the keys' width, chosen once.
@@ -7433,6 +7573,12 @@ fn threaded_mix(
     payload: &Payload,
     min: f64,
 ) -> Result<ThreadedMixed, String> {
+    if crate::cut::on() {
+        return by_width!(
+            km.width(),
+            threaded_mix_cut_w::<N>(e, pass, threads, ops, keys, km, seed, mix, dist, payload, min)
+        );
+    }
     by_width!(
         km.width(),
         threaded_mix_w::<N>(e, pass, threads, ops, keys, km, seed, mix, dist, payload, min)
@@ -7708,8 +7854,13 @@ fn mix_family(
     Ok(ops_s)
 }
 
+/// One mix, its keys `N` bytes, under the run's limit on a pass's length
+/// where `CUT` (`cut`): the clock read every `cut::CHECK_EVERY` operations
+/// and the mix stopped past the limit, its cell the operations it made.
+/// Without `CUT` the loop has no check at all, which is a row of the
+/// series' loop.
 #[allow(clippy::too_many_arguments)]
-fn ycsb_w<const N: usize>(
+fn ycsb_in<const N: usize, const CUT: bool>(
     e: &mut dyn Engine,
     arm: &str,
     mix: &str,
@@ -7767,7 +7918,13 @@ fn ycsb_w<const N: usize>(
     let first_insert = *inserted;
     let mut again = 0u64;
     let t = Instant::now();
-    let ops = stretch(t, ops, min, |from, more| {
+    let deadline = crate::cut::Deadline::from(t);
+    let mut tick = crate::cut::CHECK_EVERY;
+    let mut cut_at: Option<u64> = None;
+    let made = stretch(t, ops, min, |from, more| {
+        if CUT && cut_at.is_some() {
+            return Ok(());
+        }
         for i in from..from + more {
             let past = i >= ops;
             if past && i == ops && wbuf_is_insert && !wbuf.is_empty() {
@@ -7831,6 +7988,16 @@ fn ycsb_w<const N: usize>(
                     }
                 }
             }
+            if CUT {
+                tick -= 1;
+                if tick == 0 {
+                    tick = crate::cut::CHECK_EVERY;
+                    if deadline.passed() {
+                        cut_at = Some(i + 1);
+                        return Ok(());
+                    }
+                }
+            }
         }
         Ok(())
     })?;
@@ -7838,8 +8005,52 @@ fn ycsb_w<const N: usize>(
     flush_ycsb(&mut wbuf, e, wbuf_is_insert)?;
     kinds.add_commit(t0);
     let total = t.elapsed().as_secs_f64();
-    kinds.report(&*e, arm, mix, size, ops, total);
-    Ok((ops, total))
+    let made = cut_at.unwrap_or(made);
+    kinds.report(&*e, arm, mix, size, made, total);
+    if cut_at.is_some() {
+        crate::cut::record(arm, mix, size, made, ops, total);
+    }
+    Ok((made, total))
+}
+
+/// `ycsb_in` with no limit: the series' loop.
+#[allow(clippy::too_many_arguments)]
+fn ycsb_w<const N: usize>(
+    e: &mut dyn Engine,
+    arm: &str,
+    mix: &str,
+    w: &(char, u32, u32, u32, u32, u32, KeyDist),
+    seed_salt: u64,
+    size: u64,
+    km: &KeyMap,
+    ops: u64,
+    min: f64,
+    inserted: &mut u64,
+    payload: &Payload,
+) -> Result<(u64, f64), String> {
+    ycsb_in::<N, false>(
+        e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload,
+    )
+}
+
+/// `ycsb_in` under the run's limit (`cut`).
+#[allow(clippy::too_many_arguments)]
+fn ycsb_cut_w<const N: usize>(
+    e: &mut dyn Engine,
+    arm: &str,
+    mix: &str,
+    w: &(char, u32, u32, u32, u32, u32, KeyDist),
+    seed_salt: u64,
+    size: u64,
+    km: &KeyMap,
+    ops: u64,
+    min: f64,
+    inserted: &mut u64,
+    payload: &Payload,
+) -> Result<(u64, f64), String> {
+    ycsb_in::<N, true>(
+        e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload,
+    )
 }
 
 /// `ycsb_w` at the keys' width, chosen once.
@@ -7857,6 +8068,12 @@ fn ycsb(
     inserted: &mut u64,
     payload: &Payload,
 ) -> Result<(u64, f64), String> {
+    if crate::cut::on() {
+        return by_width!(
+            km.width(),
+            ycsb_cut_w::<N>(e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload)
+        );
+    }
     by_width!(
         km.width(),
         ycsb_w::<N>(e, arm, mix, w, seed_salt, size, km, ops, min, inserted, payload)
@@ -9868,6 +10085,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                &[],
             );
             assert_eq!(row.keys, keys);
             assert_eq!(row.class().ends_with("/kids"), keys == KeyShape::Ids);
@@ -11445,6 +11663,8 @@ mod tests {
             machine: crate::env::capture(),
             killed: vec![],
             cold_refused: vec![],
+            cut: vec![],
+            pass_limit_secs: None,
             resumptions: vec![],
             keys: Default::default(),
             value_size: VALUE_SIZE,
