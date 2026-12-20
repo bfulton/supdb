@@ -2418,7 +2418,7 @@ fn a_failed_sync_of_the_log_directory_whose_guard_fails_is_kept() {
 
 /// A loose log file a landing retires between the list of the names a
 /// failed directory barrier owes and the guard's link: the segment work
-/// marks it covered before it unlinks it (`Shared::note_retired`), so the
+/// notes its name before it unlinks it (`Shared::note_retired`), so the
 /// link's `NotFound` is a name no barrier is owed, and the sync answers
 /// `Ok`. The same file removed by someone else is a name lost, which
 /// nothing covers: kept. The arm test's leg found the first under its

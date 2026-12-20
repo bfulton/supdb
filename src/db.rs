@@ -33186,13 +33186,14 @@ struct Shared {
     /// Names a failed directory barrier was for, given a guard
     /// (`Db::guard_names`), over the store's life.
     dir_guards: AtomicU64,
-    /// One past the highest log file id and run temp name id the segment
-    /// work has retired (`Maint::retire_covered`), each raised before the
-    /// file is unlinked or renamed: what a durable manifest covers. A log
-    /// file's or a run's below its mark is covered whoever removed it, so
-    /// the writer reads its absence as no name owed (`Db::guard_names`);
-    /// any other absence is a name lost.
-    retired_below: [AtomicU64; 2],
+    /// The names of the log files and run temp names the segment work
+    /// has retired (`Maint::retire_covered`), each noted before the file
+    /// is unlinked or renamed, since a durable manifest covers it: the
+    /// writer reads the absence of one it tracks as no name owed
+    /// (`Db::guard_names`), and any other absence as a name lost. Pruned
+    /// by the writer to the names it tracks (`Db::prune_retired`). A lock
+    /// the two take for a push or a look and nothing else, as `spare_run`.
+    retired_names: std::sync::Mutex<Vec<std::ffi::OsString>>,
     /// A test's: the segment work's next sync of the directory for a run's
     /// file made ahead fails (`Db::fail_next_spare_sync`).
     fail_spare_sync: std::sync::atomic::AtomicBool,
@@ -34258,36 +34259,27 @@ impl Shared {
         at != u64::MAX && at == self.scans_all()
     }
 
-    /// The kind (0 a log file, 1 a run's temp name) and id of a name the
-    /// segment work retires, none for any other.
-    fn retired_kind(path: &Path) -> Option<(usize, u64)> {
-        let n = path.file_name()?.to_str()?;
-        if let Some(id) = n.strip_prefix("wal-") {
-            return Some((0, id.parse().ok()?));
-        }
-        let id = n.strip_prefix("direct-")?.strip_suffix(".tmp")?;
-        Some((1, id.parse().ok()?))
-    }
-
     /// `path` noted retired, before it is unlinked or renamed: a durable
-    /// manifest covers it and every name of its kind below it, since seals
-    /// land in the order handed and cover the log and the runs in order.
+    /// manifest covers it.
     fn note_retired(&self, path: &Path) {
-        if let Some((k, id)) = Shared::retired_kind(path) {
-            let was = self.retired_below[k].fetch_max(id + 1, AtomicOrdering::Release);
-            debug_assert!(
-                was <= id + 1,
-                "{}: retired after a name of its kind above it",
-                path.display()
-            );
+        if let Some(n) = path.file_name() {
+            self.retired_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(n.to_os_string());
         }
     }
 
-    /// Whether `path`, found absent, is a name the segment work's mark
-    /// says a durable manifest covers (`note_retired`).
+    /// Whether `path`, found absent, is a name the segment work retired
+    /// (`note_retired`).
     fn covered_retired(&self, path: &Path) -> bool {
-        Shared::retired_kind(path)
-            .is_some_and(|(k, id)| id < self.retired_below[k].load(AtomicOrdering::Acquire))
+        path.file_name().is_some_and(|n| {
+            self.retired_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r == n)
+        })
     }
 
     /// `spare` offered for the writer's next rotation; a spare already
@@ -51786,6 +51778,7 @@ impl Db {
         );
         SealCounts::add(&self.shared.seal_counts.wal_rotations, 1);
         self.closed_wals.push(old_wal.path.clone());
+        self.prune_retired();
         if unsynced {
             // Pruned of the files the landings have retired, so a store
             // whose policy never syncs keeps a name per closed file still
@@ -52032,6 +52025,24 @@ impl Db {
             r.named = true;
         }
         Ok(())
+    }
+
+    /// The segment work's notes of what it retired (`Shared::note_retired`)
+    /// cut to the names the writer tracks, the loose log files and loose
+    /// runs': a note of any other name answers no look of the writer's.
+    fn prune_retired(&self) {
+        let mut r = self
+            .shared
+            .retired_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if r.is_empty() {
+            return;
+        }
+        r.retain(|n| {
+            self.loose_wals.iter().any(|p| p.file_name() == Some(n))
+                || self.loose_runs.iter().any(|l| l.tmp.file_name() == Some(n))
+        });
     }
 
     /// The names a failed directory barrier was for, each given a guard,
@@ -52971,7 +52982,7 @@ impl Db {
                 fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
                 fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
                 dir_guards: AtomicU64::new(0),
-                retired_below: [AtomicU64::new(0), AtomicU64::new(0)],
+                retired_names: std::sync::Mutex::new(Vec::new()),
                 fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
                 maint_err: AtomicPtr::new(std::ptr::null_mut()),
                 maint_stop: std::sync::atomic::AtomicBool::new(false),
@@ -54917,7 +54928,7 @@ impl Db {
             fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
             fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
             dir_guards: AtomicU64::new(0),
-            retired_below: [AtomicU64::new(0), AtomicU64::new(0)],
+            retired_names: std::sync::Mutex::new(Vec::new()),
             fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
             maint_err: AtomicPtr::new(std::ptr::null_mut()),
             maint_stop: std::sync::atomic::AtomicBool::new(false),
@@ -58559,8 +58570,18 @@ impl Db {
     fn note_loose_run(&mut self, run: LooseRun) -> Result<()> {
         self.loose_runs.retain(|r| vault::exists(&r.tmp));
         if !vault::exists(&run.tmp) {
-            // Landed and named already: durable, and nothing's to sync.
-            return Ok(());
+            // Landed and named already: durable, and nothing's to sync. A
+            // name the landing did not retire is one lost.
+            if self.shared.covered_retired(&run.tmp) {
+                return Ok(());
+            }
+            return Err(self.keep_lost(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "{}: a run's temp name gone that no landing retired",
+                    run.tmp.display()
+                ),
+            )));
         }
         self.loose_runs.push(run);
         self.wal_after_loose_run()
