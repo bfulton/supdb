@@ -14,14 +14,15 @@ use crate::stats::Samples;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The verdicts in the order a table's columns may name them.
-const VERDICTS: [Verdict; 6] = [
+/// The verdicts in the order a table's columns may name them: every one a
+/// cell can be read to, and not an unpaired cell's, which is no verdict
+/// (`counts`).
+const VERDICTS: [Verdict; 5] = [
     Verdict::Won,
     Verdict::MixedWin,
     Verdict::Level,
     Verdict::MixedLoss,
     Verdict::Lost,
-    Verdict::Unpaired,
 ];
 
 /// The name the README gives a comparator arm's engine.
@@ -58,10 +59,15 @@ fn cells_of(rows: &[Row]) -> Vec<Cell> {
     all
 }
 
-/// Counts by engine and verdict.
+/// Counts by engine and verdict, of the cells that have one: an unpaired
+/// cell, whose arms' samples make no round, is neither won nor lost and is
+/// in no count the README gives.
 pub fn counts(cells: &[Cell]) -> BTreeMap<&'static str, BTreeMap<Verdict, usize>> {
     let mut by: BTreeMap<&'static str, BTreeMap<Verdict, usize>> = BTreeMap::new();
     for c in cells {
+        if c.standing.verdict == Verdict::Unpaired {
+            continue;
+        }
         if let Some(e) = engine_of(&c.comparator) {
             *by.entry(e)
                 .or_default()
@@ -114,6 +120,19 @@ fn engine_name(engine: &str) -> &str {
 /// A figure as the README writes it: one decimal.
 fn one(x: f64) -> String {
     format!("{x:.1}")
+}
+
+/// A count as the README writes it: thousands set off by commas.
+fn count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
 }
 
 /// The table under the header that begins `| Competitor |`: its columns'
@@ -200,7 +219,7 @@ pub fn check(text: &str, dir: &Path) -> Result<Vec<String>, String> {
         for (i, v) in verdicts.iter().enumerate() {
             let n = have.and_then(|h| h.get(v)).copied().unwrap_or(0);
             match nums.get(i) {
-                Some(w) if *w == n.to_string() => {}
+                Some(w) if *w == count(n) => {}
                 w => wrong.push(format!(
                     "{name}, {}: the table says {}, the rows {n}",
                     v.word(),
@@ -213,10 +232,12 @@ pub fn check(text: &str, dir: &Path) -> Result<Vec<String>, String> {
     let lost: usize = by.values().filter_map(|v| v.get(&Verdict::Lost)).sum();
     let total: usize = by.values().flat_map(|v| v.values()).sum();
     match written(text, "Supdb currently loses ", " cells") {
-        Some(s) if s == format!("{lost} of {total}") => {}
+        Some(s) if s == format!("{} of {}", count(lost), count(total)) => {}
         s => wrong.push(format!(
-            "the cells lost: the README says {}, the rows {lost} of {total}",
-            s.unwrap_or("nothing")
+            "the cells lost: the README says {}, the rows {} of {}",
+            s.unwrap_or("nothing"),
+            count(lost),
+            count(total)
         )),
     }
 
@@ -260,8 +281,11 @@ pub fn damaged(text: &str) -> Option<String> {
             in_table = true;
         } else if in_table && !done && l.starts_with("| [") {
             let mut parts: Vec<String> = l.split('|').map(str::to_string).collect();
-            if let Some(n) = parts.get(2).and_then(|p| p.trim().parse::<usize>().ok()) {
-                parts[2] = format!(" {} ", n + 1);
+            if let Some(n) = parts
+                .get(2)
+                .and_then(|p| p.trim().replace(',', "").parse::<usize>().ok())
+            {
+                parts[2] = format!(" {} ", count(n + 1));
                 out.push_str(&parts.join("|"));
                 done = true;
                 continue;
@@ -276,11 +300,21 @@ pub fn damaged(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// A banked row of the series, so the count is of real cells.
-    const ROW: &str = "runs/full/20261201T200633Z-5488cd3.json";
+    /// Two banked rows of the series, whole rosters of two engines, so
+    /// the count is of real cells and runs past a thousand.
+    const ROWS: [&str; 2] = [
+        "runs/full/20261201T200633Z-5488cd3.json",
+        "runs/full/20261031T175703Z-b1bd544.json",
+    ];
 
-    fn readme_for(dir: &Path) -> String {
-        let rows = vec![Row::read(&dir.join(ROW)).unwrap()];
+    fn rows() -> Vec<Row> {
+        ROWS.iter()
+            .map(|p| Row::read(&here().join(p)).unwrap())
+            .collect()
+    }
+
+    fn readme_for() -> String {
+        let rows = rows();
         let by = counts(&cells_of(&rows));
         let mut s = String::from("# Supdb\n\n## Results\n\n| Competitor | Won | Mixed win | Level | Mixed loss | Lost |\n|---|---|---|---|---|---|\n");
         let mut lost = 0;
@@ -294,22 +328,28 @@ mod tests {
             );
             s.push_str(&format!(
                 "| [{engine}](https://example.org) | {} | {} | {} | {} | {} |\n",
-                n(Verdict::Won),
-                n(Verdict::MixedWin),
-                n(Verdict::Level),
-                n(Verdict::MixedLoss),
-                n(Verdict::Lost)
+                count(n(Verdict::Won)),
+                count(n(Verdict::MixedWin)),
+                count(n(Verdict::Level)),
+                count(n(Verdict::MixedLoss)),
+                count(n(Verdict::Lost))
             ));
             lost += n(Verdict::Lost);
             total += vs.values().sum::<usize>();
         }
         let b = |e| one(bytes_per_byte(&rows, e).unwrap());
         s.push_str(&format!(
-            "\nSupdb currently loses {lost} of {total} cells.\n\nSupdb files can be up to {}x the size of input data, while LMDB's are up to {}x and RocksDB's up to {}x, or less with compression.\n\n<!-- rows: {ROW} -->\n",
+            "\nSupdb currently loses {} of {} cells.\n\nSupdb files can be up to {}x the size of input data, while LMDB's are up to {}x and RocksDB's up to {}x, or less with compression.\n\n<!-- rows: {} -->\n",
+            count(lost),
+            count(total),
             b("supdb"),
             b("lmdb"),
-            b("rocksdb")
+            b("rocksdb"),
+            ROWS.join(" ")
         ));
+        // The fixture's premise: a count past a thousand, so a count written
+        // without its comma is one the check sees.
+        assert!(total >= 1000, "{total}");
         s
     }
 
@@ -319,8 +359,8 @@ mod tests {
 
     #[test]
     fn a_readme_written_from_its_rows_passes() {
-        let text = readme_for(here());
-        let rows = vec![Row::read(&here().join(ROW)).unwrap()];
+        let text = readme_for();
+        let rows = rows();
         // The fixture's premise: the three engines' figures differ, so a
         // figure read off the wrong engine fails.
         let figs: Vec<String> = ["supdb", "lmdb", "rocksdb"]
@@ -336,7 +376,7 @@ mod tests {
 
     #[test]
     fn every_figure_moved_is_named() {
-        let text = readme_for(here());
+        let text = readme_for();
         // The table, by the damage `--red` makes.
         let t = damaged(&text).unwrap();
         let w = check(&t, here()).unwrap();
@@ -349,9 +389,12 @@ mod tests {
             .unwrap()
             .to_string();
         let (l, all) = lost.split_once(" of ").unwrap();
+        let num = |s: &str| s.replace(',', "").parse::<usize>().unwrap();
         for bad in [
-            format!("{} of {all}", l.parse::<usize>().unwrap() + 1),
-            format!("{l} of {}", all.parse::<usize>().unwrap() + 1),
+            format!("{} of {all}", count(num(l) + 1)),
+            format!("{l} of {}", count(num(all) + 1)),
+            // The same count without its commas is not as the README writes it.
+            format!("{} of {}", num(l), num(all)),
         ] {
             let t = text.replacen(&lost, &bad, 1);
             let w = check(&t, here()).unwrap();
@@ -374,7 +417,7 @@ mod tests {
             assert!(w.len() == 1 && w[0].starts_with(engine), "{w:?}");
         }
         // A verdict with cells and no column.
-        let t = text.replacen(" Mixed win |", " Unpaired |", 1);
+        let t = text.replacen(" Mixed win |", " Lost |", 1);
         let w = check(&t, here()).unwrap();
         assert!(
             w.iter().any(|s| s.contains("are mixed win and no column")),
@@ -394,11 +437,50 @@ mod tests {
         );
     }
 
+    /// An unpaired cell, whose arms' samples make no round, is in no count:
+    /// not the table's, and not the cells the lost sentence counts. Nor
+    /// may a column name it.
+    #[test]
+    fn an_unpaired_cell_is_in_no_count() {
+        let mut cells = cells_of(&rows());
+        let all =
+            |cells: &[Cell]| -> usize { counts(cells).values().flat_map(|v| v.values()).sum() };
+        let before = all(&cells);
+        let c = cells
+            .iter_mut()
+            .find(|c| engine_of(&c.comparator).is_some())
+            .unwrap();
+        c.standing.verdict = Verdict::Unpaired;
+        assert_eq!(all(&cells), before - 1);
+        assert!(counts(&cells)
+            .values()
+            .all(|v| !v.contains_key(&Verdict::Unpaired)));
+        let text = readme_for().replacen(" Mixed win |", " Unpaired |", 1);
+        assert!(check(&text, here())
+            .unwrap_err()
+            .contains("`Unpaired` names no verdict"));
+    }
+
+    #[test]
+    fn a_count_sets_off_its_thousands() {
+        for (n, w) in [
+            (0, "0"),
+            (7, "7"),
+            (999, "999"),
+            (1000, "1,000"),
+            (2612, "2,612"),
+            (100000, "100,000"),
+            (1234567, "1,234,567"),
+        ] {
+            assert_eq!(count(n), w);
+        }
+    }
+
     #[test]
     fn a_readme_with_no_rows_is_refused() {
-        let text = readme_for(here()).replace("<!-- rows:", "<!-- no rows:");
+        let text = readme_for().replace("<!-- rows:", "<!-- no rows:");
         assert!(check(&text, here()).is_err());
-        let text = readme_for(here()).replace(ROW, "runs/full/no-such-row.json");
+        let text = readme_for().replace(ROWS[1], "runs/full/no-such-row.json");
         assert!(check(&text, here()).unwrap_err().contains("no-such-row"));
     }
 }
