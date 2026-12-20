@@ -2416,6 +2416,72 @@ fn a_failed_sync_of_the_log_directory_whose_guard_fails_is_kept() {
     }
 }
 
+/// A loose log file a landing retires between the list of the names a
+/// failed directory barrier owes and the guard's link: the segment work
+/// notes its name before it unlinks it (`Shared::note_retired`), so the
+/// link's `NotFound` is a name no barrier is owed, and the sync answers
+/// `Ok`. The same file removed by someone else is a name lost, which
+/// nothing covers: kept. The arm test's leg found the first under its
+/// load (`a_sync_with_a_run_open_pays_the_log_directorys_barrier`): the
+/// landing's unlink between the store's look and its link, which the
+/// store read as a guard failed and kept.
+#[test]
+fn a_loose_log_file_retired_before_its_guard_needs_no_name() {
+    for by_store in [true, false] {
+        let d = scratch(&format!("dur-walsync-retired-{by_store}"));
+        let mut db = Db::create(&d, rotated_loose_opts()).unwrap();
+        // The landing held, so the loose file stands until the seam.
+        db.hold_seal_landing(true);
+        let val = "x".repeat(100);
+        let mut i = 0u32;
+        while db.seal_waits().wal_rotations == 0 {
+            put_commit(&mut db, &format!("b{i:07}"), &val).unwrap();
+            i += 1;
+            assert!(i < 10_000, "the log never rotated");
+        }
+        let logs = || -> Vec<String> {
+            std::fs::read_dir(&d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("wal-") && !n.contains('.'))
+                .collect()
+        };
+        let before = logs();
+        assert!(
+            before.len() >= 2,
+            "{by_store}: premise: a loose log file beside the live one: {before:?}"
+        );
+        let guards = db.dir_guards();
+        db.fail_next_wal_dir_sync();
+        db.take_guarded_names(by_store);
+        let r = db.sync();
+        assert!(
+            logs().len() < before.len(),
+            "{by_store}: premise: the seam took a loose log file: {:?}",
+            logs()
+        );
+        if by_store {
+            r.unwrap_or_else(|e| panic!("a file the store retired read as a guard failed: {e}"));
+            assert!(
+                db.dir_guards() > guards,
+                "the live log file was guarded all the same"
+            );
+            put_commit(&mut db, "z", "Z").unwrap();
+            db.sync().unwrap();
+        } else {
+            let e = r.expect_err("a loose log file nobody covers, gone, is kept");
+            assert!(
+                e.to_string().contains("could not be guarded"),
+                "the refusal says why: {e}"
+            );
+            kept(db.sync(), "the sync after");
+        }
+        db.hold_seal_landing(false);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The same where a rotation under `Always` owes the barrier itself: the
 /// rotation's barrier fails and is made by its guards, and the commits
 /// after it answer `Ok`; where the guards fail too, everything after the
@@ -12926,7 +12992,10 @@ fn the_windows_a_torn_publish_leaves_open_through_the_slot_before() {
             // its temp file under a second name, and its superblock, written
             // at the close, never reached the device. Neither name opens as
             // a segment; the temp name's records, synced at each commit, are
-            // the run.
+            // the run. The page's two sectors the run's note is on (at 2048
+            // and 3072) were synced with its first commit, and the close
+            // wrote the same note there: a power cut leaves them, and only
+            // damage takes them.
             let torn: Vec<String> = unnamed
                 .iter()
                 .cloned()
@@ -12943,12 +13012,13 @@ fn the_windows_a_torn_publish_leaves_open_through_the_slot_before() {
             );
             for n in &torn {
                 use std::os::unix::fs::FileExt;
-                std::fs::OpenOptions::new()
+                let f = std::fs::OpenOptions::new()
                     .write(true)
                     .open(c.join(n))
-                    .unwrap()
-                    .write_all_at(&[0u8; 4096], 0)
                     .unwrap();
+                for (at, len) in [(0usize, 2048usize), (2560, 512), (3584, 512)] {
+                    f.write_all_at(&vec![0u8; len], at as u64).unwrap();
+                }
             }
         }
         oo_tear_next(&c);

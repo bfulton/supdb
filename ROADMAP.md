@@ -843,6 +843,18 @@ such citation to its commit.
   arm's, the comparators' included; no banked row has them yet. Done when
   a full row at the final tree carries them, drawn as figures with the
   comparators' beside them.
+- [ ] **An open tells a synced run's damaged note from an unsynced
+  run's.** A run of ordered ingest whose note's two sectors both read as
+  zeros held nothing a sync covered under a power cut, since its first sync
+  covered the note and its close writes the same note again, and the open
+  takes nothing of it (`SegmentWriter::walk_run`). Where its markers name
+  a sync, the note was on the device and is damaged since, and the open
+  refuses (`a_closed_run_whose_synced_note_is_damaged_is_refused`); a run
+  of one commit synced has no marker before it that names one, and with
+  its note damaged it is dropped as an unsynced run is: damage read as
+  absence. Done when the open has a witness that a sync covered such a run
+  -- one in the run's own first page or a mark of the log's -- and refuses
+  it, with a test that damages the note of a run of one synced commit.
 
 ## Low priority
 
