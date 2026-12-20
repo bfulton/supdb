@@ -14,14 +14,15 @@ use crate::stats::Samples;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The verdicts in the order a table's columns may name them.
-const VERDICTS: [Verdict; 6] = [
+/// The verdicts in the order a table's columns may name them: every one a
+/// cell can be read to, and not an unpaired cell's, which is no verdict
+/// (`counts`).
+const VERDICTS: [Verdict; 5] = [
     Verdict::Won,
     Verdict::MixedWin,
     Verdict::Level,
     Verdict::MixedLoss,
     Verdict::Lost,
-    Verdict::Unpaired,
 ];
 
 /// The name the README gives a comparator arm's engine.
@@ -58,10 +59,15 @@ fn cells_of(rows: &[Row]) -> Vec<Cell> {
     all
 }
 
-/// Counts by engine and verdict.
+/// Counts by engine and verdict, of the cells that have one: an unpaired
+/// cell, whose arms' samples make no round, is neither won nor lost and is
+/// in no count the README gives.
 pub fn counts(cells: &[Cell]) -> BTreeMap<&'static str, BTreeMap<Verdict, usize>> {
     let mut by: BTreeMap<&'static str, BTreeMap<Verdict, usize>> = BTreeMap::new();
     for c in cells {
+        if c.standing.verdict == Verdict::Unpaired {
+            continue;
+        }
         if let Some(e) = engine_of(&c.comparator) {
             *by.entry(e)
                 .or_default()
@@ -374,7 +380,7 @@ mod tests {
             assert!(w.len() == 1 && w[0].starts_with(engine), "{w:?}");
         }
         // A verdict with cells and no column.
-        let t = text.replacen(" Mixed win |", " Unpaired |", 1);
+        let t = text.replacen(" Mixed win |", " Lost |", 1);
         let w = check(&t, here()).unwrap();
         assert!(
             w.iter().any(|s| s.contains("are mixed win and no column")),
@@ -392,6 +398,31 @@ mod tests {
             w.iter().any(|s| s.contains("the table has no row for it")),
             "{w:?}"
         );
+    }
+
+    /// An unpaired cell, whose arms' samples make no round, is in no count:
+    /// not the table's, and not the cells the lost sentence counts. Nor
+    /// may a column name it.
+    #[test]
+    fn an_unpaired_cell_is_in_no_count() {
+        let rows = vec![Row::read(&here().join(ROW)).unwrap()];
+        let mut cells = cells_of(&rows);
+        let all =
+            |cells: &[Cell]| -> usize { counts(cells).values().flat_map(|v| v.values()).sum() };
+        let before = all(&cells);
+        let c = cells
+            .iter_mut()
+            .find(|c| engine_of(&c.comparator).is_some())
+            .unwrap();
+        c.standing.verdict = Verdict::Unpaired;
+        assert_eq!(all(&cells), before - 1);
+        assert!(counts(&cells)
+            .values()
+            .all(|v| !v.contains_key(&Verdict::Unpaired)));
+        let text = readme_for(here()).replacen(" Mixed win |", " Unpaired |", 1);
+        assert!(check(&text, here())
+            .unwrap_err()
+            .contains("`Unpaired` names no verdict"));
     }
 
     #[test]
