@@ -34829,13 +34829,12 @@ const ZBUSY_SAMPLED_FROM: u32 = 1024;
 /// The operations a long window stamps every one before it draws: the
 /// least the controller takes for evidence (`zselect::MIN_EVIDENCE_OPS`),
 /// so that what it takes is operations read. A window sized for a
-/// thousand operations or more that the ticks close after a few -- a
-/// handle that slowed, a window the ticks close -- drew one stamp in
-/// sixteen of them: four of sixty-five, and none of one such window in
-/// sixty-six, and a second of sixty-four operations counted was four
-/// read. The head and the tail are summed apart, each scaled by its own
-/// stamps, so the head's operations stand for themselves and no more
-/// (`zdrawn`).
+/// thousand operations or more that the ticks close after a few, a
+/// handle's that slowed, drew one stamp in sixteen of them: four of
+/// sixty-five, and none of one such window in sixty-six, and a second of
+/// sixty-four operations counted was four read. The head and the tail
+/// are summed apart, the tail scaled by its own stamps, so the head's
+/// operations stand for themselves and no more (`zdrawn`).
 const ZBUSY_HEAD: u32 = zselect::MIN_EVIDENCE_OPS as u32;
 /// A handle's scans ask for the pages they will cross after their first
 /// (`zfile::ZMemo::asks_ahead`) where the scans of its last window that
