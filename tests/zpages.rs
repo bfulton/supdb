@@ -8182,6 +8182,31 @@ fn a_settles_builds_in_one_file_sync_where_the_raw_pages_are_dropped() {
     }
 }
 
+/// The store's ordered indexes at `dir` written back through descriptors of
+/// the test's own (`common::written_back`), which waits out the writeback
+/// a drop started: the pages of them dirty or under writeback after, by
+/// the kernel's count (`common::cache_held`), which a drop then leaves.
+#[cfg(target_os = "linux")]
+fn ords_written_back(dir: &Path) -> u64 {
+    let ords: Vec<PathBuf> = common::store_paths(dir)
+        .into_iter()
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with("ord-") && n.ends_with(".oidx")
+        })
+        .collect();
+    assert!(!ords.is_empty(), "an ordered index to write back");
+    for p in &ords {
+        common::written_back(p);
+    }
+    ords.iter()
+        .map(|p| {
+            let [_, dirty, writeback] = common::cache_held(p);
+            dirty + writeback
+        })
+        .sum()
+}
+
 /// A served partition's ordered index is dropped from the page cache a
 /// second time, a second after its drop (`Options::zpages_drop_again`): the
 /// index is written unsynced, so a page of it still dirty at the first drop
@@ -8189,7 +8214,8 @@ fn a_settles_builds_in_one_file_sync_where_the_raw_pages_are_dropped() {
 /// test makes such pages by reading the index files back through a
 /// descriptor of its own, which maps nothing, and owes every served
 /// partition its second drop from a moment it chose
-/// (`Db::zpages_redrop_owe`): nothing goes short of the second, everything
+/// (`Db::zpages_redrop_owe`), with the indexes' writeback waited for first
+/// (`ords_written_back`): nothing goes short of the second, everything
 /// the cache held goes at it, and without the option nothing goes at all.
 #[cfg(target_os = "linux")]
 #[test]
@@ -8230,11 +8256,19 @@ fn a_served_partitions_ordered_index_is_dropped_again_a_second_on() {
             "{c0:?}"
         );
         assert!(c0.raw_dropped >= 1, "{c0:?}");
-        assert_eq!(
-            c0.raw_redrops,
-            if again { c0.raw_dropped } else { 0 },
-            "a second drop for each first: {c0:?}"
-        );
+        // A second drop for each first, and past them only the drops owed
+        // again where the kernel still wrote the index back; the test's
+        // request below owes every served partition afresh.
+        if again {
+            assert!(
+                c0.raw_redrops >= c0.raw_dropped
+                    && c0.raw_redrops <= c0.raw_dropped + c0.raw_redrops_owed
+                    && c0.raw_redrops_short == 0,
+                "a second drop for each first: {c0:?}"
+            );
+        } else {
+            assert_eq!((c0.raw_redrops, c0.raw_redrops_owed), (0, 0), "{c0:?}");
+        }
         for p in ords(&dir) {
             common::store_file(&p);
         }
@@ -8243,6 +8277,13 @@ fn a_served_partitions_ordered_index_is_dropped_again_a_second_on() {
             held >= ords(&dir).len(),
             "the indexes are in the cache: {held}"
         );
+        // The premise: every page the drop is to take is clean and under no
+        // writeback, by the kernel's count, the first drop's writeback
+        // waited for through a descriptor of the test's own. Under another
+        // process's writes the device's queue held it past the second the
+        // clock moves in no time, and the drop took nothing.
+        let busy = ords_written_back(&dir);
+        assert_eq!(busy, 0, "the indexes are clean before the drop is owed");
         db.zpages_redrop_owe();
         // The look that notes the drops, and half a second on: not yet.
         advance_tick(&db, std::time::Duration::from_millis(100));
@@ -8270,6 +8311,14 @@ fn a_served_partitions_ordered_index_is_dropped_again_a_second_on() {
                 was > 0 && is * 10 <= was,
                 "what the cache held went: {was} -> {is}"
             );
+            assert_eq!(
+                (
+                    c2.raw_redrop_busy - c0.raw_redrop_busy,
+                    c2.raw_redrops_owed - c0.raw_redrops_owed
+                ),
+                (0, 0),
+                "nothing left for its writeback, nothing owed again: {c2:?}"
+            );
             assert!(
                 cached(&dir) * 10 <= held,
                 "by the kernel's count too: {}",
@@ -8286,6 +8335,113 @@ fn a_served_partitions_ordered_index_is_dropped_again_a_second_on() {
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A second drop (`Options::zpages_drop_again`) after which the kernel
+/// still holds pages of the index dirty or under writeback, which the
+/// advice skips, is owed again after twice its wait, six asks in all
+/// (`REDROP_ASKS`), and a drop that finds the index clean owes nothing
+/// more. Under another process's writes the device's queue held the first
+/// advice's writeback past the second, and the drop took nothing (40 pages
+/// under writeback before it and after, in a ci run). The test hands the
+/// redrop's count a liar (`ZInject::redrop_busy`) that reads the pages
+/// under writeback, and holds each repeat to its time on the injected
+/// clock, the bound to its ask, and a repeat the liar no longer answers to
+/// the kernel's own count.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_drop_that_finds_the_index_under_writeback_is_owed_again() {
+    let (dir, db, _model, inject, r, _keys, _) =
+        compact_store_with("drop-again-busy", 1 << 20, |o| {
+            o.zpages_drop_raw = true;
+            o.zpages_drop_again = true;
+        });
+    wait_secs(&db, 3, 1);
+    assert_eq!(ords_written_back(&dir), 0, "premise: the indexes are clean");
+    let base = db.zpage_counts();
+    let n = base.form_files;
+    assert!(n >= 1 && base.raw_dropped >= 1, "premise: {base:?}");
+    let step = |ms: u64| advance_tick(&db, std::time::Duration::from_millis(ms));
+    let since = |c: &supdb::db::ZCounts| {
+        (
+            c.raw_redrops - base.raw_redrops,
+            c.raw_redrops_owed - base.raw_redrops_owed,
+            c.raw_redrops_short - base.raw_redrops_short,
+        )
+    };
+    // Every drop read under writeback: the first and five again, a wait of
+    // 1, 2, 4, 8, 16 and 32 seconds before each, and none due after the
+    // sixth.
+    inject.redrop_busy(6 * n);
+    db.zpages_redrop_owe();
+    step(100);
+    for round in 1..=6u64 {
+        let wait = 1000u64 << (round - 1);
+        step(wait - 100);
+        let c = db.zpage_counts();
+        assert_eq!(
+            since(&c).0,
+            (round - 1) * n,
+            "round {round}: a tenth of a second short of its wait: {c:?}"
+        );
+        step(200);
+        let c = db.zpage_counts();
+        assert_eq!(
+            since(&c),
+            (round * n, round.min(5) * n, if round == 6 { n } else { 0 }),
+            "round {round}: past its wait, owed again until the sixth: {c:?}"
+        );
+        assert!(
+            c.raw_redrop_busy - base.raw_redrop_busy >= round * n,
+            "round {round}: {c:?}"
+        );
+    }
+    step(64_000);
+    let c = db.zpage_counts();
+    assert_eq!(since(&c), (6 * n, 5 * n, n), "the bound met: {c:?}");
+    // The liar for the first drop alone: the repeat finds the index clean
+    // by the kernel's count, takes it, and owes nothing more. The indexes
+    // read back in before it, through the test's own descriptor, so that
+    // the repeat has pages to take.
+    let ords: Vec<PathBuf> = common::store_paths(&dir)
+        .into_iter()
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            n.starts_with("ord-") && n.ends_with(".oidx")
+        })
+        .collect();
+    let cached = || -> u64 { ords.iter().map(|p| common::cache_held(p)[0]).sum() };
+    let base2 = db.zpage_counts();
+    inject.redrop_busy(n);
+    db.zpages_redrop_owe();
+    step(100);
+    step(1000);
+    for p in &ords {
+        common::store_file(p);
+    }
+    assert_eq!(ords_written_back(&dir), 0, "premise: clean");
+    assert!(cached() >= ords.len() as u64, "premise: in the cache");
+    step(2000);
+    step(4100);
+    let c = db.zpage_counts();
+    assert_eq!(
+        (
+            c.raw_redrops - base2.raw_redrops,
+            c.raw_redrops_owed - base2.raw_redrops_owed,
+            c.raw_redrops_short - base2.raw_redrops_short,
+            c.raw_redrop_busy - base2.raw_redrop_busy,
+        ),
+        (2 * n, n, 0, n),
+        "a repeat that finds the index clean is the last: {c:?}"
+    );
+    assert_eq!(cached(), 0, "and it took the index, by the kernel's count");
+    assert_eq!(
+        c.raw_dropped, base.raw_dropped,
+        "no first drop in the test: {c:?}"
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The second drop (`Options::zpages_drop_again`) is of a partition a form
@@ -8361,6 +8517,8 @@ fn a_partition_asked_for_or_released_raw_is_not_dropped_again() {
         ords().iter().all(|p| cached(p).0 == cached(p).1),
         "{what}: read in"
     );
+    // Clean, so that the drops take every page and owe none again.
+    assert_eq!(ords_written_back(&dir), 0, "{what}: written back");
     let c0 = db.zpage_counts();
     assert_eq!(
         (c0.hot_asks, c0.hot_raw),

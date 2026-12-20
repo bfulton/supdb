@@ -544,6 +544,63 @@ pub fn cached_pages(path: impl AsRef<std::path::Path>, off: usize, len: usize) -
     }
 }
 
+/// What the page cache holds of the store's file at `path`, wherever the
+/// file lies (`store_place`), by the kernel's own count (`cachestat`,
+/// syscall 451, Linux 6.5 on): its pages, and of them the dirty ones and
+/// those under writeback, which a drop leaves. Through a descriptor of the
+/// caller's own, mapping nothing.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn cache_held(path: impl AsRef<std::path::Path>) -> [u64; 3] {
+    use std::os::unix::io::AsRawFd;
+    let path = path.as_ref();
+    let (file, at, len) = store_place(path);
+    let f = std::fs::File::open(&file).unwrap();
+    let range = [at, len];
+    let mut st = [0u64; 5];
+    // SAFETY: the call reads the range's two words and writes the five of
+    // the stat, both live here, over a descriptor this holds.
+    let rc = unsafe {
+        libc::syscall(
+            451,
+            f.as_raw_fd(),
+            range.as_ptr(),
+            st.as_mut_ptr(),
+            0 as libc::c_uint,
+        )
+    };
+    let err = std::io::Error::last_os_error();
+    assert_eq!(rc, 0, "cachestat {}: {err}", path.display());
+    [st[0], st[1], st[2]]
+}
+
+/// The store's file at `path` written back and waited for, wherever it
+/// lies (`store_place`): `sync_file_range` with both waits through a
+/// descriptor of the caller's own, which waits out a writeback in flight,
+/// starts one for each dirty page and waits for it, and flushes no device.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn written_back(path: impl AsRef<std::path::Path>) {
+    use std::os::unix::io::AsRawFd;
+    let path = path.as_ref();
+    let (file, at, len) = store_place(path);
+    let f = std::fs::File::open(&file).unwrap();
+    // SAFETY: a writeback over a range of a file this holds open; no
+    // memory of ours is read or written.
+    let rc = unsafe {
+        libc::sync_file_range(
+            f.as_raw_fd(),
+            at as libc::off64_t,
+            len as libc::off64_t,
+            libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                | libc::SYNC_FILE_RANGE_WRITE
+                | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+        )
+    };
+    let err = std::io::Error::last_os_error();
+    assert_eq!(rc, 0, "sync_file_range {}: {err}", path.display());
+}
+
 use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, AES_256_GCM};
 
 /// AES-256-GCM, `ring`'s, as the hook takes it: the whole of what a caller
