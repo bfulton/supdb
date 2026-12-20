@@ -2469,9 +2469,7 @@ fn a_loose_log_file_retired_before_its_guard_needs_no_name() {
             put_commit(&mut db, "z", "Z").unwrap();
             db.sync().unwrap();
         } else {
-            let e = r
-                .err()
-                .expect("a loose log file nobody covers, gone, is kept");
+            let e = r.expect_err("a loose log file nobody covers, gone, is kept");
             assert!(
                 e.to_string().contains("could not be guarded"),
                 "the refusal says why: {e}"
