@@ -1562,7 +1562,7 @@ impl<'a> ZCursor<'a> {
             if !self.asked {
                 self.asked = true;
                 let past = (limit - n).saturating_sub(self.page_end - self.rank);
-                if self.zfile.ask_ahead(self.page, past) {
+                if self.zfile.ask_ahead(self.memo, self.page, past) {
                     self.prefetches += 1;
                 }
             }
@@ -2287,7 +2287,7 @@ impl<'a> ZCursor<'a> {
         if !self.asked {
             self.asked = true;
             if zfile
-                .stride_ask_ahead(body, rank as u64, (cap - rank) as u64)
+                .stride_ask_ahead(self.memo, body, rank as u64, (cap - rank) as u64)
                 .is_some()
             {
                 self.prefetches += 1;
@@ -3126,6 +3126,12 @@ pub(super) struct ZMemo {
     /// through the form with the borrow, counted, against the three the
     /// flag costs.
     track: Cell<bool>,
+    /// Whether this handle's scans ask for the pages they will cross after
+    /// their first (`ZFile::ask_ahead`, the design's 3.5): the scans of
+    /// its last census window that counted any took a fault in
+    /// `ZSCAN_AHEAD_PER` or more (`Reader::zwindow_close`). Off in a
+    /// handle with no census, which asks by the file's own word alone.
+    ahead: Cell<bool>,
     /// A point read's first touch of a block-coded group decodes it in
     /// part and the memo takes a group at its second
     /// (`Options::zpages_point_part`); the key table is kept and asked
@@ -3197,6 +3203,7 @@ impl ZMemo {
         ZMemo {
             memo: RefCell::new(memo),
             track: Cell::new(false),
+            ahead: Cell::new(false),
             point_part: false,
             point_keys: false,
             point_filter: true,
@@ -3470,6 +3477,17 @@ impl ZMemo {
     /// the compact form serving.
     pub(super) fn tracking(&self) -> bool {
         self.track.get()
+    }
+
+    /// Whether the handle's scans ask ahead, and the census's word of it
+    /// at a window's close (`ZMemo::ahead`).
+    #[inline]
+    pub(super) fn asks_ahead(&self) -> bool {
+        self.ahead.get()
+    }
+
+    pub(super) fn set_ahead(&self, on: bool) {
+        self.ahead.set(on);
     }
 
     pub(super) fn track(&self, on: bool) {
@@ -5134,7 +5152,7 @@ impl ZFile {
                     if !asked {
                         asked = true;
                         let past = (limit - out.seen).saturating_sub(end - rank);
-                        if self.ask_ahead(p, past) {
+                        if self.ask_ahead(memo, p, past) {
                             out.prefetches += 1;
                         }
                     }
@@ -5178,7 +5196,7 @@ impl ZFile {
                 if !asked {
                     asked = true;
                     let past = (limit - out.seen).saturating_sub(end - rank);
-                    if self.ask_ahead(p, past) {
+                    if self.ask_ahead(memo, p, past) {
                         out.prefetches += 1;
                     }
                 }
@@ -5275,17 +5293,23 @@ impl ZFile {
         }
     }
 
-    /// The pages a walk will cross after page `p`, asked for at once
-    /// (`Options::zpages_scan_prefetch`): `past` the keys still wanted past
-    /// the page's entry, over the mean records a page, at most
-    /// `ZPREFETCH_PAGES` and never past the last page. `MADV_WILLNEED`
-    /// reads them in the background; a page the walk never reaches was a
-    /// read the device made for nothing, which is the bound's reason.
-    /// Whether it asked: nothing with the option off, nothing wanted past
-    /// the page, or no page after it.
-    fn ask_ahead(&self, p: usize, past: usize) -> bool {
+    /// The pages a walk will cross after page `p`, asked for at once:
+    /// `past` the keys still wanted past the page's entry, over the mean
+    /// records a page, at most `ZPREFETCH_PAGES` and never past the last
+    /// page. `MADV_WILLNEED` reads them in the background; a page the walk
+    /// never reaches was a read the device made for nothing, which is the
+    /// bound's reason. A walk asks where its handle's scans have been
+    /// faulting (`ZMemo::asks_ahead`, the census's word: out of core the
+    /// walk finds the pages coming in instead of faulting on each, and in
+    /// core, where the advice is a call into the kernel for pages that
+    /// are there, a handle's scans fault nothing and ask nothing), or
+    /// where the file asks whatever its handle says
+    /// (`Options::zpages_scan_prefetch`, and a store under a cipher).
+    /// Whether it asked: nothing where neither says to, nothing wanted
+    /// past the page, or no page after it.
+    fn ask_ahead(&self, memo: &ZMemo, p: usize, past: usize) -> bool {
         debug_assert!(!self.is_stride(), "a block-only helper over a stride file");
-        if !self.prefetch || past == 0 {
+        if !(self.prefetch || memo.asks_ahead()) || past == 0 {
             return false;
         }
         let mean = (self.nkeys / self.n_pages.max(1)).max(1);
@@ -6092,7 +6116,7 @@ impl ZFile {
             return out;
         }
         let want = (limit as u64).min(n - from);
-        if self.stride_ask_ahead(body, from, want).is_some() {
+        if self.stride_ask_ahead(memo, body, from, want).is_some() {
             out.prefetches += 1;
         }
         let len = body.codec().key_len();
@@ -6159,19 +6183,26 @@ impl ZFile {
 
     /// The pages a stride walk of `want` ranks from `from` will cross after
     /// its first, asked for at once, at most `ZPREFETCH_PAGES` of them
-    /// (`Options::zpages_scan_prefetch`, the block walk's `ask_ahead`): the
+    /// (the block walk's `ask_ahead`, and its rule for when): the
     /// slots' span is arithmetic, so the ask is exact. What it asked, as the
-    /// first page and the count: nothing with the option off, or for a walk
-    /// inside one page.
+    /// first page and the count: nothing where neither the handle nor the
+    /// file says to ask, or for a walk inside one page.
     ///
-    /// Behind the block walk's gate, which is off by default, so under
-    /// `ZPages::Always` and `ZStride::Forced`, whose install drops the raw
-    /// pages (`Options::zpages_drop_raw`), a stride walk faults its value
-    /// pages one at a time. Whether a stride walk asks with the gate off is
-    /// the open question this leaves to the forced pairing, which decides it
-    /// from the faults a scan takes by form.
-    fn stride_ask_ahead(&self, body: &StrideBody, from: u64, want: u64) -> Option<(u32, usize)> {
-        if !self.prefetch || want == 0 {
+    /// Behind the block walk's gate, which is the census's word of the
+    /// handle's scans, so under `ZPages::Always` and `ZStride::Forced`,
+    /// which run no census and whose install drops the raw pages
+    /// (`Options::zpages_drop_raw`), a stride walk faults its value pages
+    /// one at a time unless the option asks. Whether a stride walk asks
+    /// there is the open question this leaves to the forced pairing, which
+    /// decides it from the faults a scan takes by form.
+    fn stride_ask_ahead(
+        &self,
+        memo: &ZMemo,
+        body: &StrideBody,
+        from: u64,
+        want: u64,
+    ) -> Option<(u32, usize)> {
+        if !(self.prefetch || memo.asks_ahead()) || want == 0 {
             return None;
         }
         let (first, last) = body.span_pages(from, want);
@@ -18592,14 +18623,24 @@ mod tests {
                 (2900, 100),
             ] {
                 assert_eq!(
-                    on.stride_ask_ahead(body, from, want),
+                    on.stride_ask_ahead(&fx.memo, body, from, want),
                     want_ask(from, want),
                     "a walk of {want} from {from}"
                 );
                 assert_eq!(
-                    off.stride_ask_ahead(body, from, want),
+                    off.stride_ask_ahead(&fx.memo, body, from, want),
                     None,
-                    "the option off"
+                    "the option off, and a handle whose scans have not faulted"
+                );
+                // The handle's word asks as the option does, through a
+                // file that does not.
+                fx.memo.set_ahead(true);
+                let asked = off.stride_ask_ahead(&fx.memo, body, from, want);
+                fx.memo.set_ahead(false);
+                assert_eq!(
+                    asked,
+                    want_ask(from, want),
+                    "a handle whose scans fault: a walk of {want} from {from}"
                 );
             }
         }
@@ -19694,12 +19735,17 @@ mod tests {
         let on_last = ((value_pages - 1) * ZPAGE).div_ceil(w);
         assert!(on_last < n, "a run whose last value page holds slots");
         assert_eq!(
-            on.stride_ask_ahead(body, (on_last - 1) as u64, (n - on_last + 1) as u64),
+            on.stride_ask_ahead(
+                &fx.memo,
+                body,
+                (on_last - 1) as u64,
+                (n - on_last + 1) as u64
+            ),
             Some(((value_pages - 1) as u32, 1)),
             "the run's last value page"
         );
         assert_eq!(
-            on.stride_ask_ahead(body, on_last as u64, (n - on_last) as u64),
+            on.stride_ask_ahead(&fx.memo, body, on_last as u64, (n - on_last) as u64),
             None
         );
         for (from, asks) in [(on_last, 0u64), (on_last - 1, 1)] {

@@ -2356,10 +2356,12 @@ pub struct Options {
     /// after it, at once (`MADV_WILLNEED`, `zfile::ZPREFETCH_PAGES` of them
     /// at most, the keys still wanted over the mean a page), so that out
     /// of core the walk finds them coming in instead of faulting on each;
-    /// in core the advice is a syscall for pages that are there. The design
-    /// gates it on the census's fault rate, which is a later stage's, so it
-    /// is an option and an arm, `supdb-nocachezpagesprefetch`, counted
-    /// `prefetches`. Off. A form file that is read by asking for each
+    /// in core the advice is a syscall for pages that are there. Off, a
+    /// handle asks by its own census, as the design gates it: while the
+    /// last window it closed with scans in it counted a fault in twenty
+    /// scans or more (`ZSCAN_AHEAD_PER`), and not otherwise. On, every
+    /// such walk asks, the arm `supdb-nocachezpagesprefetch`'s shape. Both
+    /// counted `prefetches`. Off. A form file that is read by asking for each
     /// page, a store's under a cipher, asks whatever this says: its pages
     /// are bytes of an envelope mapped for reads far apart, so nothing
     /// reads ahead of its walk but the ask (`zfile::ZFile::attach`).
@@ -34825,6 +34827,17 @@ const ZBUSY_SAMPLED_FROM: u32 = 1024;
 /// server's queries holds: at ten reads and four scans a query, two
 /// changes in fourteen operations, seven thousand operations.
 const ZWINDOW_TURNS: u32 = 1024;
+/// A handle's scans ask for the pages they will cross after their first
+/// (`zfile::ZMemo::asks_ahead`) where the scans of its last window that
+/// counted any took one fault in this many or more: the design's 3.5,
+/// 0.05 a scan. Out of core a walk through the compact form faults on
+/// each page it crosses in turn; asked for at once, the pages after the
+/// first come in while the walk decodes the first. MySup's ranges of a
+/// hundred rows under a gibibyte faulted 4.47 times a scan, and 0.75
+/// with every walk asking (its `bench/runs/m2-first`). In core the scans
+/// fault nothing and ask nothing, where the advice would be a call into
+/// the kernel a scan for pages that are there.
+const ZSCAN_AHEAD_PER: u64 = 20;
 
 /// The thread that asks, as a window keeps it.
 #[inline]
@@ -39194,6 +39207,14 @@ impl Reader {
         let flt = w.cflt[0]
             .saturating_add(w.cflt[1])
             .saturating_add(if w.blind { tail } else { 0 });
+        // The handle's scans ask ahead from here on where this window's
+        // took a fault in `ZSCAN_AHEAD_PER` or more, and ask nothing where
+        // they took fewer; a window that counted no scan says nothing of
+        // them, and the word stands.
+        if w.cops[1] > 0 {
+            self.zmemo
+                .set_ahead(w.cflt[1].saturating_mul(ZSCAN_AHEAD_PER) >= u64::from(w.cops[1]));
+        }
         // The stamped operations' sum, scaled to the window's operations
         // where the stride skipped some: their wall and their CPU alike,
         // which are of the same operations and so of the same span. Of

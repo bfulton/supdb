@@ -1105,6 +1105,15 @@ such citation to its commit.
 - [ ] **The writer's reads in the census.** No arm differs from the
   default in `zpages_writer_census` alone. Done when one does and the A and
   F mixes are priced with it.
+- [ ] **The scans' ask ahead where the ask takes the faults away.** A
+  handle's walks ask while the scans of its last window faulted one in
+  twenty, and a page asked for is no fault of the walk that reaches it:
+  where asking takes the scans under the line, the handle asks in every
+  other window
+  (`a_scans_ask_fed_back_holds_at_the_line_and_alternates_under_it`) and
+  half its walks fault as before. Done when a store whose walks fault only
+  past their first page is measured both ways, and the ask is held there
+  by a count it does not move, or the alternation is priced and kept.
 - [ ] **A store past its budget that is only scanned.** The controller
   buys on point reads' faults, and a sweep of bursts and scans has none.
   The banked rows show no sweep starting raw; the pairings did. Done when

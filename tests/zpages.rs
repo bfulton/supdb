@@ -13102,6 +13102,138 @@ fn a_window_reads_the_faults_at_a_thousand_changes_of_class_and_no_more() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A scan through the compact form asks for the pages it will cross
+/// after its first while its handle's scans fault, and not while they do
+/// not (the design's 3.5): the scans of the handle's last window that
+/// counted any took a fault in twenty or more (`ZSCAN_AHEAD_PER`), by the
+/// faults the census gave the scans and not the reads beside them, and a
+/// window with no scan in it leaves the word where it stood. In core,
+/// where the advice is a call into the kernel for pages that are there, a
+/// handle's scans fault nothing and its walks ask nothing; out of core
+/// the walk finds its pages coming in instead of faulting on each.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scan_asks_ahead_while_its_handles_scans_fault_one_in_twenty() {
+    let (dir, db, _model, inject, r, keys, _) =
+        compact_store_with("scan-ahead-census", 1 << 20, |_| {});
+    // The window in progress closed, and one opened by the closing read.
+    // The fixture's first window, opened under the census's gate and
+    // closed under the form's, is the one window counted as moved.
+    close_window(&db, &r, &keys[0]);
+    let moved = db.zpage_counts().census_moved;
+    // A window of `reads` reads with a fault each, then `scans` short
+    // scans with `faults` faults among them, beside the read that opened
+    // it, closed through the ticks.
+    let window = |reads: usize, scans: usize, faults: u64| {
+        for i in 0..reads {
+            r.count(&keys[(i * 7) % keys.len()]).unwrap();
+            inject.add_faults(1);
+        }
+        for i in 0..scans {
+            r.scan(&keys[(i * 13) % keys.len()], 2, kv(&mut |_, _| {}))
+                .unwrap();
+        }
+        inject.add_faults(faults);
+        close_window(&db, &r, &keys[0]);
+    };
+    // Whether a long walk asks, in a window of its own, which its close
+    // leaves saying no: one scan, and no fault.
+    let asks = || -> bool {
+        let before = db.zpage_counts().prefetches;
+        r.scan(b"", 500, kv(&mut |_, _| {})).unwrap();
+        let asked = db.zpage_counts().prefetches - before;
+        close_window(&db, &r, &keys[0]);
+        asked > 0
+    };
+    assert!(!asks(), "no scan has faulted: {:?}", db.zpage_counts());
+    // One fault in twenty scans asks, and one in twenty-one does not.
+    for (scans, faults, want) in [
+        (20, 1, true),
+        (21, 1, false),
+        (40, 2, true),
+        (41, 2, false),
+        (5, 5, true),
+        (30, 0, false),
+    ] {
+        window(0, scans, faults);
+        assert_eq!(
+            asks(),
+            want,
+            "{faults} faults in {scans} scans: {:?}",
+            db.zpage_counts()
+        );
+    }
+    // The reads' faults are the reads': ten reads with a fault each beside
+    // twenty scans with none ask nothing, and with one of the scans' own
+    // they ask.
+    window(10, 20, 0);
+    assert!(!asks(), "the reads' faults: {:?}", db.zpage_counts());
+    window(10, 20, 1);
+    assert!(asks(), "the scans' own fault: {:?}", db.zpage_counts());
+    // A window with no scan says nothing of them: after scans that
+    // faulted, reads that fault leave the walks asking, and after scans
+    // that did not, they leave them not.
+    window(0, 20, 1);
+    window(10, 0, 0);
+    assert!(asks(), "the word stands: {:?}", db.zpage_counts());
+    window(10, 0, 0);
+    assert!(!asks(), "and stands off: {:?}", db.zpage_counts());
+    let c = db.zpage_counts();
+    assert_eq!((c.gate, c.census_moved), (2, moved), "{c:?}");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The ask moves the count it is decided by: a page asked for is no fault
+/// of the walk that reaches it. Fed back -- forty walks a window that
+/// fault one in two where they did not ask and at a residue where they
+/// did -- a residue at the line keeps the handle asking window after
+/// window, and one under it has the handle ask in every other window,
+/// each window without the ask the look that finds the faults again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scans_ask_fed_back_holds_at_the_line_and_alternates_under_it() {
+    let (dir, db, _model, inject, r, keys, _) =
+        compact_store_with("scan-ahead-fed-back", 1 << 20, |_| {});
+    close_window(&db, &r, &keys[0]);
+    let moved = db.zpage_counts().census_moved;
+    // A window of forty long walks, with `residue` faults among them where
+    // they asked and twenty where they did not: whether they asked.
+    let window = |residue: u64| -> bool {
+        let before = db.zpage_counts().prefetches;
+        for i in 0..40 {
+            r.scan(&keys[(i * 13) % keys.len()], 500, kv(&mut |_, _| {}))
+                .unwrap();
+        }
+        let asked = db.zpage_counts().prefetches - before;
+        assert!(
+            asked == 0 || asked == 40,
+            "a window's walks ask all or none: {asked}"
+        );
+        inject.add_faults(if asked > 0 { residue } else { 20 });
+        close_window(&db, &r, &keys[0]);
+        asked > 0
+    };
+    // Two faults in forty walks is the line: the first window, which did
+    // not ask, turns the ask on, and it stays.
+    let held: Vec<bool> = (0..5).map(|_| window(2)).collect();
+    assert_eq!(held, [false, true, true, true, true], "at the line");
+    // One in forty is under it: the window that asked turns the ask off,
+    // and the next, which faults as before, turns it on.
+    let turned: Vec<bool> = (0..6).map(|_| window(1)).collect();
+    assert_eq!(
+        turned,
+        [true, false, true, false, true, false],
+        "under the line"
+    );
+    let c = db.zpage_counts();
+    assert_eq!((c.gate, c.census_moved), (2, moved), "{c:?}");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window whose handle changed class on another thread than the one it
 /// was opened on is one that moved, though it is closed where it was
 /// opened: the reading at the change is another thread's counter.
