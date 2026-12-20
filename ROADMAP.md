@@ -16,9 +16,11 @@ such citation to its commit.
 
 - [ ] **The README's figures, filled from one count.** `README.md`
   holds `TBD` where its figures go: the cells each comparator wins, levels
-  and loses, the cells lost of all of them, each engine's bytes on disk
-  per byte stored, and the share of today's cells the first version
-  (`19131fa`) and today's engine win. Its sentences on what is lost (the
+  and loses, the cells lost of all of them, and each engine's bytes on
+  disk per byte stored. The share of today's cells the first version
+  (`19131fa`) and today's engine win is filled from one row of both
+  (`bench/runs/first-version`) and held to it by the suite's test of
+  `cells::shares`, not yet by `lists`. Its sentences on what is lost (the
   open after a crash against LMDB; FASTER's update-heavy mixes, update
   bursts and shuffled load) were read from rows banked before the fixes
   of #108, under a band on medians and not the verdicts `bench cells`

@@ -1,0 +1,34 @@
+# The first engine that reads back what it wrote (the commit `PIN` names),
+# built as it was and put behind a C interface so that the suite, built by
+# another compiler, can call it: `bench/scripts/v0.sh` takes its sources
+# from that commit into `../v0-engine/`, which git ignores, and builds this
+# with the compiler `rust-toolchain.toml` names. Only this crate, the pin
+# and the lockfile are this repository's.
+#
+# A workspace of its own, so that neither the suite's nor the engine's
+# workspace takes it in.
+[workspace]
+
+[package]
+name = "supdb-v0"
+version = "0.0.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "supdb_v0"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# The engine at the pinned commit, the crate it named `supdb`.
+supdb = { path = "../v0-engine" }
+
+# The engine's own release profile at the pinned commit, as its
+# `Cargo.toml` has it.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = true

@@ -25,7 +25,7 @@ Each layout and path below ships in some engine, where the application picks it.
 
 ## How it climbs
 
-On today's suite, the first version wins TBD% of cells. Today's engine wins TBD%.
+On today's suite, the first version wins 8% of cells. Today's engine wins 72%.
 
 Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands). It ensures that a change improves the cells it targets and hurts no other. The only things a change may spend are stored bytes and recovery time.
 

@@ -135,6 +135,21 @@ impl ColdRefused {
     }
 }
 
+/// A pass the run's limit on a pass's length cut (`cut`, `bench run
+/// --pass-limit`): the arm, the rung and the rep, the phase as the row names
+/// its quantities (`ycsb-B`, `threads-A_3t`), and the operations it made of
+/// its count over the seconds it ran, which its cell is the rate of.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cut {
+    pub arm: String,
+    pub size: u64,
+    pub rep: usize,
+    pub phase: String,
+    pub ops: u64,
+    pub count: u64,
+    pub secs: f64,
+}
+
 /// A pass the kernel killed under the run's bound (`run::PassOutcome`):
 /// the arm, the rung and the rep it was, the last phase it finished and
 /// what the group held at that phase's end. A row that carries one is
@@ -227,6 +242,15 @@ pub struct Row {
     /// The cold cells the premise refused (`ColdRefused`), each no sample.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cold_refused: Vec<ColdRefused>,
+    /// The passes the run's limit on a pass's length cut (`Cut`): empty,
+    /// and absent, for a row run with no limit or none past it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<Cut>,
+    /// The run's limit on a pass's length, in seconds (`run::Plan::
+    /// pass_limit_secs`): absent for a row run with none, every row of the
+    /// series. A row with one is no row of the series (`bench gate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_limit_secs: Option<f64>,
     /// The sittings after the first of a resumed run (`Resumption`):
     /// empty, and absent, for a run in one sitting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -500,6 +524,8 @@ mod tests {
             },
             killed: vec![],
             cold_refused: vec![],
+            cut: vec![],
+            pass_limit_secs: None,
             resumptions: vec![],
             keys: KeyShape::Numbered,
             value_size: crate::run::VALUE_SIZE,

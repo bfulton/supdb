@@ -211,9 +211,14 @@ def row_of(stem):
     refusal that says what is wrong with it."""
     # A run of some passes files its row under passes/ (`bench run
     # --passes`), as a pairing of two builds that do not name the same
-    # passes is run.
-    found = glob.glob(os.path.join(stem + ".row", "*", "*.json")) + glob.glob(
-        os.path.join(stem + ".row", "passes", "*", "*.json"))
+    # passes is run, and a run under a limit on a mix's length under
+    # limited/ beneath that (`bench run --pass-limit`), as the pricing of
+    # the limit's check runs.
+    found = [
+        p
+        for sub in ([], ["passes"], ["limited"], ["passes", "limited"])
+        for p in glob.glob(os.path.join(stem + ".row", *sub, "*", "*.json"))
+    ]
     if len(found) != 1:
         raise Refused(f"{stem}.row holds {len(found)} rows, not one")
     try:
