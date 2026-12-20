@@ -22,6 +22,10 @@
 # faster    FASTER's sources at the pinned commit and the libraries they
 #           link, for the suite's `faster` arm (bench, quick; Linux x86-64
 #           alone); the one definition is bench/scripts/faster.sh
+# v0        the first engine's sources at its pinned commit, built with the
+#           compiler its directory names, for the suite's `supdb-v0` arms
+#           and their tests (bench); the one definition is
+#           bench/scripts/v0.sh, which CI calls too
 # profile   perf and valgrind; not in the default set
 # openssl   OpenSSL's headers, for the encrypted comparators' ciphers (enc);
 #           not in the default set
@@ -38,7 +42,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-groups="${*:-rust node libclang faster}"
+groups="${*:-rust node libclang faster v0}"
 say() { printf '\n== %s ==\n' "$1"; }
 # One definition of an install, which the suite's set-up scripts call too.
 apt_install() { sh scripts/apt.sh "$@"; }
@@ -86,6 +90,13 @@ for g in $groups; do
       # bench/scripts/faster.sh, which CI calls too. Linux x86-64 alone.
       sh bench/scripts/faster.sh
       ;;
+    v0)
+      say v0
+      # The engine at bench/vendor/v0/PIN behind a C interface, for the
+      # suite's `supdb-v0` arms; the compiler is installed beside the
+      # pinned one and is in force in that directory alone.
+      sh bench/scripts/v0.sh
+      ;;
     profile)
       say profile
       # This guest's kernel has no linux-tools package of its own, and the
@@ -126,7 +137,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: rust node libclang faster profile openssl cover" >&2
+      echo "groups: rust node libclang faster v0 profile openssl cover oldest" >&2
       exit 2
       ;;
   esac

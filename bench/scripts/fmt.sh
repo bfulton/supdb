@@ -15,7 +15,11 @@ set -eu
 cd "$(dirname "$0")/.."
 
 if [ "${1:-}" = "--check" ]; then
-  out=$(cargo fmt --all -- --check 2>&1) && exit 0 || status=$?
+  # And the first engine's shim (vendor/v0), a workspace of its own,
+  # by its files: its manifest names the engine's sources, which
+  # scripts/v0.sh fetches, and the format is of this repository's files.
+  out=$(cargo fmt --all -- --check 2>&1 &&
+    rustfmt --edition 2021 --check vendor/v0/src/lib.rs vendor/v0/build.rs 2>&1) && exit 0 || status=$?
   printf '%s\n' "$out"
   echo
   if printf '%s\n' "$out" | grep -q "^Diff in "; then
@@ -27,3 +31,4 @@ if [ "${1:-}" = "--check" ]; then
 fi
 
 cargo fmt --all
+rustfmt --edition 2021 vendor/v0/src/lib.rs vendor/v0/build.rs

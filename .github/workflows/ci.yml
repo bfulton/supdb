@@ -117,6 +117,11 @@ jobs:
       # It does nothing off Linux x86-64, where there is no `faster` arm.
       - name: FASTER, for the `faster` arm
         run: sh bench/scripts/faster.sh
+      # The first engine, for the `supdb-v0` arms and their tests: its
+      # sources at the commit bench/vendor/v0/PIN names, built with the
+      # compiler that directory names, beside the pinned one.
+      - name: The first engine, for the `supdb-v0` arms
+        run: sh bench/scripts/v0.sh
       # Each line is `workspace -> target`, and the target is a path inside
       # its workspace: `bench -> bench/target` named bench/bench/target,
       # which is no directory, so the step saved a cache at every run with

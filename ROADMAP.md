@@ -14,19 +14,6 @@ such citation to its commit.
 
 ## High priority
 
-- [ ] **The README's figures, filled from one count.** `README.md`
-  holds `TBD` where its figures go: the cells each comparator wins, levels
-  and loses, the cells lost of all of them, each engine's bytes on disk
-  per byte stored, and the share of today's cells the first version
-  (`19131fa`) and today's engine win. Its sentences on what is lost (the
-  open after a crash against LMDB; FASTER's update-heavy mixes, update
-  bursts and shuffled load) were read from rows banked before the fixes
-  of #108, under a band on medians and not the verdicts `bench cells`
-  gives. Done when each figure is filled from rows run after the timed
-  passes' minimum and the cells' verdicts, each cited as the command that
-  reproduces it at its commit, its sentences are read again from the same
-  count, and a check in `lists` holds every figure to what `bench cells`
-  counts of the rows.
 - [ ] **A read-modify-write inside a read-modify-write's closure, through
   another handle, leaves the thread waiting on its own hold.**
   (`Options::shared_writers`, experimental.) A thread says which stripe it
@@ -974,7 +961,16 @@ such citation to its commit.
   `26ffb003`), where all five engine arms of its slice read that cell
   0.993-1.000x in that run and the one before, each with a half-width near
   one percent: a difference of the size a rebuild's layout makes
-  (`bench/CLAUDE.md`, one profile, two builds). Done when the rule says
+  (`bench/CLAUDE.md`, one profile, two builds). Two builds of one source
+  read so whole: the `quick` job of `ci` run 50566990350 (job
+  156088037794) paired `99a8443a` against `689bf2c0`, which differ in
+  rows and figures alone (`git diff --stat 689bf2c0 99a8443a -- .
+  ':!docs/figures' ':!bench/runs'` is empty), and read 9 of 2,168 engine
+  cells worse, 0.929x to 0.995x, the worst `supdb-heldnoframes`'s
+  threads-A on one thread at thirty thousand keys, 0.929x [0.897, 0.996];
+  4 control cells, of `lmdb-nosync` and `rocksdb-tuned-nosync`, read
+  worse beside them, and were taken for comparators that moved between
+  the builds. Done when the rule says
   what a resolved loss under the size identical code reads at is, from a
   count of what two builds of one source read, and not from a typed
   floor.
