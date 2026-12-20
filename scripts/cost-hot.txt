@@ -1021,13 +1021,20 @@ scan_at_probe::scans
 # Source::alloc (merge), the merge's own sum on a whole probe: 71 calls on
 # each side, the base's charge of each block and the branch's role asked
 # of the store's refusal (e242edd1 +776 and 54013813 +754 over 80ca119).
-# The pool holds its blocks by length (`blocks::Held`), so a take walks the
-# few lengths given, not the blocks held: the head reads 6,429 at both of
-# two sittings of one binary (6a2797d6c, `sh scripts/cost.sh 80ca119 merge
-# land commit_durable commit_buffered`), where the merged tree read 7,838
-# to 8,492 over eleven. 80ca119's take still walks its list, so the base
-# moves between sittings: 5,825 to 6,514 over ten. The line is at the
-# widest gain, 604 over the run.
+# The pool enters a length at its first ask and holds its lengths by the
+# class of their bit length (`blocks::Held`), so a take walks one length,
+# and where each length stands, and whether a take finds it, follows the
+# takes alone: at 1d36465b the head read 6,652 and 6,645 in two counts
+# (`COST_BASE=4e65e9f7 sh scripts/check.sh cost`), where 4e65e9f7, whose
+# pool entered a length at its first give and so walked as far as the
+# segment work's thread had given back, read 6,493 and 6,429; 80ca119
+# read 5,825 to 6,514 over ten. The head's seven are one take of 49 that
+# found a block the segment work's thread had given back in one run and
+# mapped one fresh in the other (`--dump-instr=yes` over two runs of one
+# binary): whether a block is back in the pool when the writer asks
+# follows when the other thread gives it, and the reuse and the mapping
+# are each the store's work. The line is at the widest gain over a base
+# that enters its lengths at their first give, 604 over the run.
 ~merge: supdb::db::blocks::Source::alloc 0.0032
 # The library as it ships, without the `cipher` and `testing` features
 # (this branch). Read by instruction (`--dump-instr=yes`, the probes
