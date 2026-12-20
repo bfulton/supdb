@@ -12985,6 +12985,75 @@ fn a_window_of_reads_and_scans_counts_each_class_by_its_own() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A window of both classes sums both classes' stamps: its stamps are the
+/// reads' and the scans' together, and so are its CPU and its busy wall,
+/// which price a fault. The first window, of sixty-four operations each
+/// stamped, three reads and then a scan sixteen times over, with a wall
+/// and a CPU on the seam for each class and no price of a fault there:
+/// the sums are forty-eight reads' and sixteen scans', and a fault costs
+/// the wall less the CPU over the faults of both.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_of_both_classes_sums_the_stamps_of_both() {
+    // The wall and the CPU of an operation, by class.
+    const READ: (u64, u64) = (51_000, 1_000);
+    const SCAN: (u64, u64) = (105_000, 5_000);
+    let (dir, db, model, inject) = suspect_store("census-mixed-sums");
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let seam = |(wall, cpu): (u64, u64)| {
+        for (word, ns) in [(&inject.op_wall_ns, wall), (&inject.op_cpu_ns, cpu)] {
+            word.store(ns, std::sync::atomic::Ordering::Release);
+        }
+    };
+    // No price of a fault on the seam: the busy wall is the stamps'.
+    inject
+        .fault_cost_ns
+        .store(0, std::sync::atomic::Ordering::Release);
+    for i in 0..64 {
+        let k = &keys[(i * 13) % keys.len()];
+        if i % 4 != 3 {
+            seam(READ);
+            r.count(k).unwrap();
+            inject.add_faults(1);
+        } else {
+            seam(SCAN);
+            r.scan(k, 10, kv(&mut |_, _| {})).unwrap();
+            inject.add_faults(5);
+        }
+    }
+    // The read that closes the window by its count, and five after it.
+    seam(READ);
+    for i in 0..6 {
+        r.count(&keys[(i * 7) % keys.len()]).unwrap();
+    }
+    wait_steps(&db, 1);
+    let c = db.zpage_counts();
+    assert_eq!(
+        (
+            c.census_windows,
+            c.census_reads,
+            c.census_read_faults,
+            c.census_scans,
+            c.census_scan_faults
+        ),
+        (1, 48, 48, 16, 80),
+        "{c:?}"
+    );
+    assert_eq!((c.census_mixed, c.census_moved), (0, 0), "{c:?}");
+    assert_eq!(c.census_stamped, 64, "both classes' stamps: {c:?}");
+    assert_eq!(
+        (c.census_busy_ns, c.census_cpu_ns),
+        (48 * READ.0 + 16 * SCAN.0, 48 * READ.1 + 16 * SCAN.1),
+        "both classes' wall and CPU: {c:?}"
+    );
+    // 4,128,000 ns of wall less 128,000 of CPU, over 128 faults.
+    assert_eq!(c.census_t_f_ns, 31_250, "{c:?}");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window reads the faults at a thousand and twenty-four changes of
 /// class and no more (`ZWINDOW_TURNS`): each reading is a call into the
 /// kernel, and a handle that alternates a read and a scan would pay one
