@@ -2200,6 +2200,20 @@ fn a_run_with_no_note_and_a_key_torn_inside_serves_no_key_nobody_wrote() {
             .any(|x| x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-"))
     });
     db.crash();
+    // The piece its close linked is the run's file under a second name, the
+    // same inode: whatever the tear did to the one it did to the other.
+    let linked: Vec<String> = names(&d, "")
+        .into_iter()
+        .filter(|x| {
+            (x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-"))
+                && x.ends_with(".sup")
+        })
+        .collect();
+    assert!(
+        !linked.is_empty(),
+        "premise: the run's piece stands linked at the open: {:?}",
+        names(&d, "")
+    );
     note_lost(&d, 0);
     // A sector of filler alone, inside a key of the run's records.
     let file = std::fs::read(run_file(&d, 0)).unwrap();
@@ -2236,6 +2250,14 @@ fn a_run_with_no_note_and_a_key_torn_inside_serves_no_key_nobody_wrote() {
             got.len()
         );
     }
+    // Placed by nothing, the run is not taken under its piece's name
+    // either: the name is swept with the file.
+    for n in &linked {
+        assert!(
+            !d.join(n).exists(),
+            "{n}: the torn run's piece still stands"
+        );
+    }
     // What is served is a prefix of whole batches.
     let kept = got.len() as u64 / LONG_BATCH;
     assert_eq!(
@@ -2247,6 +2269,58 @@ fn a_run_with_no_note_and_a_key_torn_inside_serves_no_key_nobody_wrote() {
         assert_eq!(*k, long_key(i as u64), "served past a batch not served");
     }
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The damage beside the power cut of the durable test's run-torn window
+/// (`tests/durable.rs`, `the_windows_a_torn_publish_leaves_open_through_the_slot_before`):
+/// a run closed and its piece linked, its commits synced, and the whole
+/// of its superblock page lost, its note's two sectors with it, which no
+/// power cut does to sectors a sync covered. Its markers name the syncs,
+/// so the open refuses, by its words, and leaves the directory as it
+/// found it, the piece's name included: damage, not absence.
+#[test]
+fn a_closed_run_whose_synced_note_is_damaged_is_refused() {
+    let d = scratch("noteless-closed-synced");
+    let mut db = Db::create(&d, torn(buffered())).unwrap();
+    db.hold_seal_durable(true);
+    let mut n = 0;
+    while !run_began(&d, 1) {
+        assert!(n < 64, "no second run after {n} batches");
+        ordered_batch(&mut db, n);
+        db.sync().unwrap();
+        n += 1;
+    }
+    wait_for("the first run's piece to link", || {
+        names(&d, "")
+            .iter()
+            .any(|x| x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-"))
+    });
+    db.crash();
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(run_file(&d, 0))
+            .unwrap();
+        f.write_all_at(&[0u8; 4096], 0).unwrap();
+    }
+    let before = names(&d, "");
+    assert!(
+        before
+            .iter()
+            .any(|x| x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-")),
+        "premise: the piece stands linked: {before:?}"
+    );
+    let len = std::fs::metadata(run_file(&d, 0)).unwrap().len();
+    let e = Db::open(&d, inline(buffered())).err().expect("refused");
+    assert!(e.to_string().contains("has no note to read"), "{e}");
+    assert_eq!(
+        names(&d, ""),
+        before,
+        "the refused open changed the directory"
+    );
+    assert_eq!(std::fs::metadata(run_file(&d, 0)).unwrap().len(), len);
     let _ = std::fs::remove_dir_all(&d);
 }
 
