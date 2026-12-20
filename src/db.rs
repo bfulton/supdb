@@ -7005,6 +7005,11 @@ const DIR_LOST_MARK: &str = "dir-lost";
 /// directory's fsync after the guards.
 const GUARD_FAIL_LINK: u8 = 1;
 const GUARD_FAIL_SYNC: u8 = 2;
+/// `Db::fail_guard`'s seams: a name the guards are for is taken away
+/// before its link, retired by the store as a landing retires it
+/// (`Shared::note_retired`), or removed by someone else.
+const GUARD_RETIRED: u8 = 3;
+const GUARD_REMOVED: u8 = 4;
 
 /// `Db::fail_log_sync`'s bits, a test's: which sync of the log fails next,
 /// and whether a test watches the live file's (`Db::watch_log_sync`).
@@ -13041,50 +13046,6 @@ impl RunWalk {
         RunWalk::BASE as u64 + head.recs_len as u64 == self.end
     }
 
-    /// A run's committed records found by their lengths from the record
-    /// section's start, each marker held to the batch length and the
-    /// record count before it and to no CRC: the records' offsets, where
-    /// the last whole marker ends, and their payload; none where no marker
-    /// stands.
-    fn by_lengths(buf: &[u8]) -> Option<(Vec<u32>, usize, u64)> {
-        let base = RunWalk::BASE;
-        let (mut p, mut batch) = (base, base);
-        let mut offs: Vec<u32> = Vec::new();
-        let (mut committed, mut end, mut payload, mut kept) = (0usize, None, 0u64, 0u64);
-        while p + 4 <= buf.len() {
-            let klen = u16::from_le_bytes([buf[p], buf[p + 1]]);
-            let n = u16::from_le_bytes([buf[p + 2], buf[p + 3]]);
-            if klen == 0 && n == 0 {
-                if p + DIRECT_MARK_LEN > buf.len() || buf[p + 4..p + 8] != DIRECT_MARK_NAMED {
-                    break;
-                }
-                let word = |at: usize| {
-                    u32::from_le_bytes(buf[p + at..p + at + 4].try_into().expect("four"))
-                };
-                if word(12) as usize != p - batch || word(16) as usize != offs.len() {
-                    break;
-                }
-                p += DIRECT_MARK_LEN;
-                committed = offs.len();
-                kept = payload;
-                end = Some(p);
-                batch = p;
-                continue;
-            }
-            let Some((key, value, len)) = RunWalk::parse(&buf[p..]) else {
-                break;
-            };
-            let Ok(off) = u32::try_from(p - base) else {
-                break;
-            };
-            offs.push(off);
-            payload += (key.len() + value.len()) as u64;
-            p += len;
-        }
-        offs.truncate(committed);
-        end.map(|e| (offs, e, kept))
-    }
-
     /// Whether any marker standing whole in the file, inside the walk or
     /// past it, names bytes a returned sync had covered
     /// (`DIRECT_MARK_NAMED`): what says a run's file was synced once, and
@@ -14170,29 +14131,11 @@ impl SegmentWriter {
         }
         offs.truncate(committed);
         // A file with no note to read holds no seed, so a seeded run's
-        // markers do not hold under the walk's CRCs. Where it is a finished
-        // run -- its key section's header standing, as its close wrote it --
-        // the records are found by their lengths, each marker held to the
-        // batch length and the count before it, and taken only where that
-        // walk ends exactly where the header says the records do.
-        if seed.is_none() && head_note_of(buf).is_none() {
-            if let Some((o, e, pl)) = RunWalk::by_lengths(buf) {
-                let whole = buf
-                    .get(crate::format::SUPER as usize..)
-                    .and_then(flatindex::Header::parse)
-                    .is_some_and(|h| base + h.recs_len == e);
-                if whole {
-                    return Ok(RunWalk {
-                        map: Some(map),
-                        offs: o,
-                        end: e as u64,
-                        payload: pl,
-                        named: 0,
-                        seed,
-                    });
-                }
-            }
-        }
+        // markers do not hold under the walk's CRCs, and nothing of it is
+        // taken: no checksum can see a sector of its records a tear laid
+        // as zeros, and none needs to, since the note is the file's first
+        // bytes, written again by the close, and any sync of the file that
+        // returned covered it (`Db::run_refusals`).
         // Where the walk stopped short of the file's end, what the
         // markers past that point name (`DIRECT_MARK`).
         let named = if end < buf.len() {
@@ -33268,6 +33211,14 @@ struct Shared {
     /// Names a failed directory barrier was for, given a guard
     /// (`Db::guard_names`), over the store's life.
     dir_guards: AtomicU64,
+    /// The names of the log files and run temp names the segment work
+    /// has retired (`Maint::retire_covered`), each noted before the file
+    /// is unlinked or renamed, since a durable manifest covers it: the
+    /// writer reads the absence of one it tracks as no name owed
+    /// (`Db::guard_names`), and any other absence as a name lost. Pruned
+    /// by the writer to the names it tracks (`Db::prune_retired`). A lock
+    /// the two take for a push or a look and nothing else, as `spare_run`.
+    retired_names: std::sync::Mutex<Vec<std::ffi::OsString>>,
     /// A test's: the segment work's next sync of the directory for a run's
     /// file made ahead fails (`Db::fail_next_spare_sync`).
     fail_spare_sync: std::sync::atomic::AtomicBool,
@@ -34331,6 +34282,29 @@ impl Shared {
     fn outran(&self) -> bool {
         let at = self.outran_at.load(AtomicOrdering::Acquire);
         at != u64::MAX && at == self.scans_all()
+    }
+
+    /// `path` noted retired, before it is unlinked or renamed: a durable
+    /// manifest covers it.
+    fn note_retired(&self, path: &Path) {
+        if let Some(n) = path.file_name() {
+            self.retired_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(n.to_os_string());
+        }
+    }
+
+    /// Whether `path`, found absent, is a name the segment work retired
+    /// (`note_retired`).
+    fn covered_retired(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|n| {
+            self.retired_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r == n)
+        })
     }
 
     /// `spare` offered for the writer's next rotation; a spare already
@@ -51829,6 +51803,7 @@ impl Db {
         );
         SealCounts::add(&self.shared.seal_counts.wal_rotations, 1);
         self.closed_wals.push(old_wal.path.clone());
+        self.prune_retired();
         if unsynced {
             // Pruned of the files the landings have retired, so a store
             // whose policy never syncs keeps a name per closed file still
@@ -51928,7 +51903,12 @@ impl Db {
                     }
                     SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Retired by a landing: covered by a durable manifest.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && self.shared.covered_retired(&p) => {}
+                // Gone and covered by nothing: the log lost frames it held.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(self.keep_lost(e)),
                 Err(e) => return Err(e),
             }
             self.loose_wals.remove(0);
@@ -52072,6 +52052,24 @@ impl Db {
         Ok(())
     }
 
+    /// The segment work's notes of what it retired (`Shared::note_retired`)
+    /// cut to the names the writer tracks, the loose log files and loose
+    /// runs': a note of any other name answers no look of the writer's.
+    fn prune_retired(&self) {
+        let mut r = self
+            .shared
+            .retired_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if r.is_empty() {
+            return;
+        }
+        r.retain(|n| {
+            self.loose_wals.iter().any(|p| p.file_name() == Some(n))
+                || self.loose_runs.iter().any(|l| l.tmp.file_name() == Some(n))
+        });
+    }
+
     /// The names a failed directory barrier was for, each given a guard,
     /// and the directory synced again: where a rotation owes its barrier,
     /// the live log file and the files rotations closed loose, any of
@@ -52106,15 +52104,32 @@ impl Db {
         let mut made = 0u64;
         let r = (|| -> Result<()> {
             for n in &names {
-                // A loose file or run a landing has retired since is
-                // covered by a durable segment, and needs no name.
-                if !vault::exists(n) {
-                    continue;
-                }
                 if fail == GUARD_FAIL_LINK {
                     return Err(err("injected: a guard's link failed"));
                 }
-                vault::guard(n)?;
+                // A test's: the file taken away between the list and the
+                // link, by a landing or by someone else.
+                if (fail == GUARD_RETIRED || fail == GUARD_REMOVED)
+                    && (self.loose_wals.contains(n) || self.loose_runs.iter().any(|r| r.tmp == *n))
+                {
+                    if fail == GUARD_RETIRED {
+                        self.shared.note_retired(n);
+                    }
+                    let _ = vault::remove_file(n);
+                }
+                // A loose file or run a landing retired, before the link or
+                // while it was made, is covered by a durable manifest and
+                // needs no name; one the segment work's mark does not cover
+                // is a name lost, whoever took it, and kept.
+                match vault::guard(n) {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && self.shared.covered_retired(n) =>
+                    {
+                        continue;
+                    }
+                    r => r?,
+                }
                 made += 1;
             }
             if fail == GUARD_FAIL_SYNC {
@@ -52992,6 +53007,7 @@ impl Db {
                 fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
                 fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
                 dir_guards: AtomicU64::new(0),
+                retired_names: std::sync::Mutex::new(Vec::new()),
                 fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
                 maint_err: AtomicPtr::new(std::ptr::null_mut()),
                 maint_stop: std::sync::atomic::AtomicBool::new(false),
@@ -53978,8 +53994,10 @@ impl Db {
             }
             replay_log_bytes += tmp_len.unwrap_or(0);
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
-            // A run whose note does not read is placed by the piece name its close linked to it
-            // where one stands -- the close rewrites the note's page -- and
+            // A run whose note does not read is placed by the piece name its
+            // close linked to it where one stands and its walk, held to its
+            // markers' CRCs, read its section whole -- never a seeded run's,
+            // whose seed was in the note (`SegmentWriter::walk_run`) -- and
             // otherwise held nothing a returned sync covered
             // (`run_refusals`): it stands past where the history ends, and
             // goes with the runs that stand past it, once every run is
@@ -54948,6 +54966,7 @@ impl Db {
             fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
             fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
             dir_guards: AtomicU64::new(0),
+            retired_names: std::sync::Mutex::new(Vec::new()),
             fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
             maint_err: AtomicPtr::new(std::ptr::null_mut()),
             maint_stop: std::sync::atomic::AtomicBool::new(false),
@@ -58589,8 +58608,18 @@ impl Db {
     fn note_loose_run(&mut self, run: LooseRun) -> Result<()> {
         self.loose_runs.retain(|r| vault::exists(&r.tmp));
         if !vault::exists(&run.tmp) {
-            // Landed and named already: durable, and nothing's to sync.
-            return Ok(());
+            // Landed and named already: durable, and nothing's to sync. A
+            // name the landing did not retire is one lost.
+            if self.shared.covered_retired(&run.tmp) {
+                return Ok(());
+            }
+            return Err(self.keep_lost(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "{}: a run's temp name gone that no landing retired",
+                    run.tmp.display()
+                ),
+            )));
         }
         self.loose_runs.push(run);
         self.wal_after_loose_run()
@@ -63014,6 +63043,21 @@ impl Db {
             GUARD_FAIL_LINK
         } else {
             GUARD_FAIL_SYNC
+        };
+    }
+
+    /// A test's: at the next guarding of the names a failed directory
+    /// barrier was for, each loose log file and loose run's temp name, the
+    /// names a landing retires, is taken away
+    /// before its link: retired as a landing retires it (`by_store`), or
+    /// removed by someone else (`Db::guard_names`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn take_guarded_names(&mut self, by_store: bool) {
+        self.fail_guard = if by_store {
+            GUARD_RETIRED
+        } else {
+            GUARD_REMOVED
         };
     }
 
@@ -73962,6 +74006,7 @@ impl Maint {
     fn retire_covered(&mut self) {
         let _io = self.r.unlend();
         for (old, _) in std::mem::take(&mut self.retiring_wals) {
+            self.shared.note_retired(&old);
             // One spare is enough for the common shape, a seal landed
             // before the next rotation; a table handed beside a seal in
             // flight retires two WALs at one landing, and the second is
@@ -73988,6 +74033,7 @@ impl Maint {
             let _ = vault::remove_file(old);
         }
         for tmp in std::mem::take(&mut self.retiring_tmps) {
+            self.shared.note_retired(&tmp);
             let _ = vault::remove_file(tmp);
         }
     }
