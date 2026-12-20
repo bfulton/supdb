@@ -2170,11 +2170,6 @@ mod tests {
         );
     }
 
-    /// A length stands where its first ask put it, whatever was given
-    /// first: two lengths of one class, the one asked for and missed
-    /// before the other is given stays its class's first, and a length
-    /// asked for and never given is entered all the same. Entered at a
-    /// give, the given length was first.
     /// A block of no bytes given to a pool is refused where assertions
     /// run: its length is the empty class's mark (`Held::stack`).
     #[cfg(debug_assertions)]
@@ -2184,6 +2179,11 @@ mod tests {
         Held::default().give(0x1000, 0);
     }
 
+    /// A length stands where its first ask put it, whatever was given
+    /// first: two lengths of one class, the one asked for and missed
+    /// before the other is given stays its class's first, and a length
+    /// asked for and never given is entered all the same. Entered at a
+    /// give, the given length was first.
     #[test]
     fn a_length_stands_where_its_first_ask_put_it() {
         let (asked, given) = (3 << 20, 4 << 20);

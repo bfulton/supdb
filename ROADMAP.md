@@ -14,6 +14,21 @@ such citation to its commit.
 
 ## High priority
 
+- [ ] **The quick gate across a change to the suite.** The gate builds
+  the base's own suite over the base's engine (`pair-gate.sh
+  --build-base`), so where the suite moved between the two commits it
+  reads the suite's change as the engine's. Between `main` at `4e65e9f7`
+  and `c7c85406` it moved twice: each timed pass has a minimum time
+  (`6591477c`), and each of a key's values is marked with its round
+  (`fa177bc8`). ci's `quick` at `c7c85406` against `4e65e9f7` (run
+  50592262719) read 161 of 2,168 engine cells worse and 93 control cells
+  worse, LMDB's `ycsbs-A` at 10,000 keys among them at 0.216x; at
+  `450daab7` (run 50401928721) it read 126 worse. With one suite on both
+  sides, `f790d65c` against `20e03ad1` (run 50573050828) read none of the
+  engine's cells worse. Done when a pairing whose two commits' suites
+  differ runs the head's suite over both engines, as `alternate.py`
+  pairs them, and `c7c85406`'s line of commits reads against `main` by
+  its engine alone.
 - [ ] **A read-modify-write inside a read-modify-write's closure, through
   another handle, leaves the thread waiting on its own hold.**
   (`Options::shared_writers`, experimental.) A thread says which stripe it
