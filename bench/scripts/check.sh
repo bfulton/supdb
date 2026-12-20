@@ -10,7 +10,9 @@
 #        invariants checked -- see [profile.checked] in Cargo.toml
 # lint   clippy -D warnings, rustfmt --check, the shell inside the workflows
 # figures the committed figures under docs/figures/ are what `bench figures`
-#        draws from runs/ (scripts/figures.sh --check)
+#        draws from runs/ (scripts/figures.sh --check), and every figure
+#        in the README's results is what `bench cells` counts of the rows
+#        it names, a damaged copy of it refused first (`bench readme`)
 # quick  the suite at the head against the suite at its base (QUICK_BASE),
 #        a quick row of one rep from each build a round, alternated a
 #        process at a time in two sittings with the order flipped, the row
@@ -114,6 +116,9 @@ for g in $groups; do
       say figures
       cargo build --release --bin bench
       sh scripts/figures.sh --check
+      t=$(sh scripts/target.sh) || exit 2
+      "$t/release/bench" readme --red ../README.md
+      "$t/release/bench" readme ../README.md
       ;;
     enc)
       say enc

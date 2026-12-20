@@ -4,17 +4,19 @@ Supdb is a storage engine that selects the fastest layout for each workload. It 
 
 ## Results
 
-| Competitor | Won | Level | Lost |
-|---|---|---|---|
-| [RocksDB](https://github.com/facebook/rocksdb) | TBD | TBD | TBD |
-| [LMDB](https://github.com/LMDB/lmdb) | TBD | TBD | TBD |
-| [FASTER](https://github.com/microsoft/FASTER) | TBD | TBD | TBD |
+| Competitor | Won | Mixed win | Level | Mixed loss | Lost |
+|---|---|---|---|---|---|
+| [RocksDB](https://github.com/facebook/rocksdb) | 871 | 46 | 141 | 32 | 146 |
+| [LMDB](https://github.com/LMDB/lmdb) | 619 | 61 | 94 | 30 | 126 |
+| [FASTER](https://github.com/microsoft/FASTER) | 145 | 55 | 82 | 40 | 124 |
 
-Supdb currently loses TBD of TBD cells. Opening a store after a crash is slower than LMDB at every size. FASTER leads most update-heavy mixes, the update bursts, and the shuffled load.
+Supdb currently loses 396 of 2,612 cells. Opening a store after a crash is slower than LMDB at every size. FASTER leads when one thread reads while another updates, in the shuffled load, and in about half the update-heavy mixes.
 
-Supdb files can be up to TBDx the size of input data, while LMDB's and RocksDB's are about TBDx, or less with compression.
+Supdb files can be up to 2.2x the size of input data, while LMDB's are up to 1.1x and RocksDB's up to 1.0x, or less with compression.
 
-The benchmark suite runs loads, point reads, scans, the six [YCSB](https://github.com/brianfrankcooper/YCSB) mixes, and crash recovery. Workloads range from 10K to 10M keys and run both in memory and out of core. All engines run in one process, interleaved, with durability matched. A cell is one measurement of one workload at one size against one competitor.
+<!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
+
+The benchmark suite runs loads, point reads, scans, the six [YCSB](https://github.com/brianfrankcooper/YCSB) mixes, and crash recovery. Workloads range from 10K to 10M keys and run both in memory and out of core. All engines run in one process, interleaved, with durability matched. A cell is one measurement of one workload at one size against one competitor. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
 
 ## How it selects
 
@@ -25,7 +27,9 @@ Each layout and path below ships in some engine, where the application picks it.
 
 ## How it climbs
 
-On today's suite, the first version wins 8% of cells. Today's engine wins 72%.
+On today's suite at 10K to 300K keys, the first version wins 8% of cells, and today's engine wins 72%.
+
+<!-- first-version: bench/runs/first-version/quick/20261219T145815Z-f0e2f38.json -->
 
 Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands). It ensures that a change improves the cells it targets and hurts no other. The only things a change may spend are stored bytes and recovery time.
 
