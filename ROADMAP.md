@@ -1132,8 +1132,12 @@ such citation to its commit.
   in sixteen is stamped from a window of 1024 on (`ZBUSY_STRIDE`,
   `ZBUSY_SAMPLED_FROM`). The mutants that move the length to 512 and to
   2048 pass every test, and a handle whose operations repeat with a period
-  sixteen divides is stamped at one position of it. Done when the length
-  is held from both sides and the stride is shown not to alias, or varies.
+  sixteen divides is stamped at one position of it: the long windows of
+  `a_window_reads_the_faults_at_a_thousand_changes_of_class_and_no_more`,
+  a scan and a read by turns, are stamped at the reads alone, and the
+  mutant that sums the reads' CPU alone passes that test. Done when the
+  length is held from both sides and the stride is shown not to alias, or
+  varies.
 - [ ] **An operation that reads more than once under the census.** A
   conditional write that reads again after another writer's write came
   between (`Reader::rmw_spread`), and an operation of the writer's with
