@@ -1248,12 +1248,13 @@ pub struct ZCounts {
     pub census_read_faults: u64,
     pub census_scans: u64,
     pub census_scan_faults: u64,
-    /// Over the windows that counted: the operations whose wall was
-    /// stamped, and the busy wall of the
+    /// Over the windows that counted: the operations whose wall and CPU
+    /// were stamped, and the busy wall and the CPU of the
     /// windows with no commit inside, nanoseconds, scaled where the stride
     /// skipped operations.
     pub census_stamped: u64,
     pub census_busy_ns: u64,
+    pub census_cpu_ns: u64,
     pub census_t_f_ns: u64,
     pub census_t_hit_ns: u64,
     pub census_t_hit_scan_ns: u64,
@@ -20855,14 +20856,15 @@ struct Slot {
     /// and read by the controller's tick, which differences them. By
     /// class, the operations of the windows that counted and the major
     /// faults they took; over the windows with no commit inside, the
-    /// operations' busy wall and the thread's CPU, nanoseconds, and their
-    /// faults, for the price of a fault; the least CPU an operation took
+    /// operations' busy wall and their thread's CPU inside them,
+    /// nanoseconds, and their faults, for the price of a fault; the least
+    /// CPU an operation took
     /// in a window the raw form served and in one the compact form
     /// served, by class, as the bits of an `f64` of seconds (0: none);
     /// then the windows that counted, the ones with a commit inside, and
     /// the ones dropped: mixed (both classes), or moved (the thread or the
     /// gate changed inside it); and over the windows that counted, the
-    /// operations whose wall was stamped.
+    /// operations whose wall and CPU were stamped.
     zcreads: AtomicU64,
     zcrflt: AtomicU64,
     zcscans: AtomicU64,
@@ -34709,19 +34711,23 @@ const AHEAD_REST: u8 = 2;
 /// outside, from the thread's own counters, and not by timing lookups
 /// against a threshold. A window brackets `n` operations, or as many as
 /// three census ticks hold for a sparse handle, between two readings of
-/// the thread's major faults, its CPU clock and the wall it spent inside
-/// the operations; it is opened by the first operation under a gate
-/// other than the raw one, closed by the first operation past its end,
-/// and its sums go onto the slot's census words if it counted: on one
-/// thread, under one gate, and of one class, since a scan of a hundred
-/// touches three pages where a read touches one. A window with a commit
-/// inside counts for the faults an operation and not for the price of a
-/// fault, which is `(busy wall - CPU) / faults` and would carry the
-/// commit's fsync. The busy wall is the operations' own and not the
-/// handle's: a handle idle between its calls would read its idleness as
-/// fault time otherwise. `n` is resized at each close so that a window
-/// lasts about [`ZWINDOW_TARGET`] of wall. In FITS (the raw gate) no
-/// window is opened and an operation pays a load and a branch.
+/// the thread's major faults, with the wall and the CPU its thread spent
+/// inside the operations; it is opened by the first operation under a
+/// gate other than the raw one, closed by the first operation past its
+/// end, and its sums go onto the slot's census words if it counted: on
+/// one thread, under one gate, and of one class, since a scan of a
+/// hundred touches three pages where a read touches one. A window with a
+/// commit inside counts for the faults an operation and not for the price
+/// of a fault, which is `(busy wall - CPU) / faults` and would carry the
+/// commit's fsync. The busy wall and the CPU are the operations' own and
+/// not the handle's, both read at the same operations' starts and ends:
+/// a handle idle between its calls would read its idleness as fault time
+/// otherwise, and one whose thread works between them -- a store inside
+/// a server, a query's parse and its answer around each read -- would
+/// read that work as the cost of a read and take it out of the price of
+/// a fault. `n` is resized at each close so that a window lasts about
+/// [`ZWINDOW_TARGET`] of wall. In FITS (the raw gate) no window is opened
+/// and an operation pays a load and a branch.
 #[derive(Clone, Copy)]
 struct ZWindow {
     /// Operations to go before the window closes.
@@ -34734,27 +34740,30 @@ struct ZWindow {
     gate: u8,
     /// The thread the window was opened on.
     thread: std::thread::ThreadId,
-    /// The thread's major faults and CPU, and the controller's tick count,
-    /// at the open; the store's commit position (the state's generation
-    /// and the live table's committed log length, as `note_read` reads
-    /// it) at the open.
+    /// The thread's major faults and the controller's tick count at the
+    /// open; the store's commit position (the state's generation and the
+    /// live table's committed log length, as `note_read` reads it) at the
+    /// open.
     flt: u64,
-    cpu: u64,
     tick: u64,
     commit: (u64, usize),
     /// The keys the window's scans emitted, for the mean scan length.
     skeys: u64,
-    /// The wall at the open, and the operations' busy wall since, ns.
+    /// The wall at the open, and the operations' busy wall and their
+    /// thread's CPU since, ns.
     opened: std::time::Instant,
     busy: u64,
-    /// The operation in progress began at, and whether it is one the
-    /// window counted: the writer's operations end in the same hook as its
-    /// reads, and a put's or a commit's wall is no read's.
+    opcpu: u64,
+    /// The operation in progress began at, by the wall and by its
+    /// thread's CPU clock, and whether it is one the window counted: the
+    /// writer's operations end in the same hook as its reads, and a put's
+    /// or a commit's wall is no read's.
     t0: std::time::Instant,
+    c0: u64,
     counting: bool,
     /// The stamps' stride this window:
-    /// one operation in `stride` has its wall stamped, `sdown` of them to
-    /// go before the next, and `sampled` stamped so far.
+    /// one operation in `stride` has its wall and its CPU stamped, `sdown`
+    /// of them to go before the next, and `sampled` stamped so far.
     stride: u32,
     sdown: u32,
     sampled: u32,
@@ -34769,8 +34778,8 @@ const ZWINDOW_TARGET: std::time::Duration = std::time::Duration::from_millis(100
 /// closes at its next operation whatever its countdown says: two to
 /// three hundred milliseconds, so a sparse handle's window closes too.
 const ZWINDOW_TICKS: u64 = 3;
-/// One operation in this many has its wall stamped onto a window of
-/// `ZBUSY_SAMPLED_FROM` operations or more;
+/// One operation in this many has its wall and its CPU stamped onto a
+/// window of `ZBUSY_SAMPLED_FROM` operations or more;
 /// every operation of a shorter window is stamped.
 const ZBUSY_STRIDE: u32 = 16;
 const ZBUSY_SAMPLED_FROM: u32 = 1024;
@@ -34786,13 +34795,14 @@ impl ZWindow {
             gate: zselect::GATE_RAW,
             thread: std::thread::current().id(),
             flt: 0,
-            cpu: 0,
             tick: 0,
             commit: (0, 0),
             skeys: 0,
             opened: now,
             busy: 0,
+            opcpu: 0,
             t0: now,
+            c0: 0,
             counting: false,
             stride: 1,
             sdown: 0,
@@ -38874,11 +38884,18 @@ impl Reader {
             w.reads += 1;
         }
         w.down -= 1;
-        // One operation in the window's stride has its wall stamped: the
-        // window's first, and every `stride`th after it.
+        // One operation in the window's stride has its wall and its CPU
+        // stamped: the window's first, and every `stride`th after it. The
+        // CPU clock is read before the wall here and before it again at
+        // the end (`zcensus_end`), so that each span holds one read of the
+        // CPU clock, which is a call into the kernel, and the two cancel
+        // in the price of a fault: read with one span inside the other,
+        // the stamps of an operation that did nothing put two hundred
+        // nanoseconds between its wall and its CPU, either way round.
         if w.sdown == 0 {
             w.sdown = w.stride - 1;
             w.sampled += 1;
+            w.c0 = thread_cpu_ns();
             w.t0 = std::time::Instant::now();
             w.counting = true;
         } else {
@@ -38917,13 +38934,19 @@ impl Reader {
     }
 
     /// The census's hook at an operation's end: the operation's wall goes
-    /// onto the window's busy wall. Called behind the flag and the stamp
-    /// word, which the begin hook sets for the operations the stride
-    /// stamps and for no other.
+    /// onto the window's busy wall and its thread's CPU onto the window's
+    /// CPU, the CPU clock read first as at the start
+    /// (`zcensus_begin_slow`). Called behind the flag and the stamp word,
+    /// which the begin hook sets for the operations the stride stamps and
+    /// for no other.
     #[inline(never)]
     fn zcensus_end(&self) {
         let mut w = self.zwin.get();
         debug_assert!(w.counting);
+        let cpu = match self.opts.inject().and_then(|i| i.op_cpu()) {
+            Some(d) => d.as_nanos().min(u64::MAX as u128) as u64,
+            None => thread_cpu_ns().saturating_sub(w.c0),
+        };
         let wall = match self.opts.inject().and_then(|i| i.op_wall()) {
             Some(d) => d,
             None => w.t0.elapsed(),
@@ -38931,6 +38954,7 @@ impl Reader {
         w.busy = w
             .busy
             .saturating_add(wall.as_nanos().min(u64::MAX as u128) as u64);
+        w.opcpu = w.opcpu.saturating_add(cpu);
         w.counting = false;
         self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         self.zwin.set(w);
@@ -38972,12 +38996,12 @@ impl Reader {
         w.gate = gate;
         w.thread = std::thread::current().id();
         w.flt = self.zcensus_faults().unwrap_or(u64::MAX);
-        w.cpu = thread_cpu_ns();
         w.tick = self.shared.z.ticks.load(AtomicOrdering::Relaxed);
         w.commit = (self.state().gen, self.mem().committed_log());
         w.skeys = 0;
         w.opened = now;
         w.busy = 0;
+        w.opcpu = 0;
         w.t0 = now;
     }
 
@@ -39035,20 +39059,31 @@ impl Reader {
             return;
         }
         let flt = flt1.unwrap_or(0).saturating_sub(w.flt);
-        let cpu = thread_cpu_ns().saturating_sub(w.cpu);
+        // The stamped operations' sum, scaled to the window's operations
+        // where the stride skipped some: their wall and their CPU alike,
+        // which are of the same operations and so of the same span.
+        let scaled = |stamped: u64| {
+            if w.sampled > 0 && u64::from(w.sampled) < ops {
+                (u128::from(stamped) * u128::from(ops) / u128::from(w.sampled))
+                    .min(u128::from(u64::MAX)) as u64
+            } else {
+                stamped
+            }
+        };
+        // The CPU of the window's operations, and of nothing their thread
+        // did between them: read over the window whole, it was the
+        // caller's work too, and a store inside a server, whose query is
+        // tens of microseconds around a read of one, priced a read that
+        // hit at the query and a fault at nothing, the busy wall less a
+        // CPU that was mostly not its own.
+        let cpu = scaled(w.opcpu);
         // The busy wall, or, under the seam's price of a fault, what the
         // operations would have spent faulting at that price.
         let busy = match self.opts.inject().and_then(|i| i.fault_cost()) {
             Some(cost) => {
                 cpu.saturating_add(flt.saturating_mul(cost.as_nanos().min(u64::MAX as u128) as u64))
             }
-            // The stamped operations' wall, scaled to the window's
-            // operations where the stride skipped some.
-            None if w.sampled > 0 && u64::from(w.sampled) < ops => {
-                (u128::from(w.busy) * u128::from(ops) / u128::from(w.sampled))
-                    .min(u128::from(u64::MAX)) as u64
-            }
-            None => w.busy,
+            None => scaled(w.busy),
         };
         let scan = w.scans > 0;
         if scan {
@@ -40556,6 +40591,7 @@ impl Reader {
             census_scan_faults: rd.stat(|s| &s.zcsflt),
             census_stamped: rd.stat(|s| &s.zcstamped),
             census_busy_ns: rd.stat(|s| &s.zcfwall),
+            census_cpu_ns: rd.stat(|s| &s.zcfcpu),
             census_t_f_ns: get(&ev.census_costs[0]),
             census_t_hit_ns: get(&ev.census_costs[1]),
             census_t_hit_scan_ns: get(&ev.census_costs[2]),

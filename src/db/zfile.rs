@@ -10172,6 +10172,11 @@ pub struct ZInject {
     /// and the test that holds the scaling to the wall every stamp gives
     /// failed under the gate's load, once in several runs.
     pub op_wall_ns: AtomicU64,
+    /// The CPU of an operation the census stamps, nanoseconds, in place of
+    /// what its thread's clock read; 0 for the measured one. With the wall
+    /// priced beside it, a window's sums are the scaling's and the test's
+    /// to the nanosecond, as the wall's alone are.
+    pub op_cpu_ns: AtomicU64,
     /// Drops of a build's own output that are not asked, counted down by
     /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
     /// over pages dirty, under writeback, locked or mapped leaves its range.
@@ -10202,6 +10207,7 @@ impl Default for ZInject {
             faults: AtomicU64::new(0),
             fault_cost_ns: AtomicU64::new(0),
             op_wall_ns: AtomicU64::new(0),
+            op_cpu_ns: AtomicU64::new(0),
             decode_cost_ns: AtomicU64::new(0),
             records_resident: AtomicU64::new(u64::MAX),
             slack: AtomicU64::new(u64::MAX),
@@ -10389,7 +10395,6 @@ impl ZInject {
         Some(self.faults.load(Ordering::Acquire))
     }
 
-    /// The injected price of a fault, if one is set.
     /// The seam's wall of a stamped operation, or `None` for the measured.
     pub fn op_wall(&self) -> Option<Duration> {
         match self.op_wall_ns.load(Ordering::Acquire) {
@@ -10398,6 +10403,15 @@ impl ZInject {
         }
     }
 
+    /// The seam's CPU of a stamped operation, or `None` for the measured.
+    pub fn op_cpu(&self) -> Option<Duration> {
+        match self.op_cpu_ns.load(Ordering::Acquire) {
+            0 => None,
+            ns => Some(Duration::from_nanos(ns)),
+        }
+    }
+
+    /// The injected price of a fault, if one is set.
     pub fn fault_cost(&self) -> Option<Duration> {
         match self.fault_cost_ns.load(Ordering::Acquire) {
             0 => None,
@@ -10493,6 +10507,9 @@ impl ZInject {
         match *self {}
     }
     pub(crate) fn op_wall(&self) -> Option<Duration> {
+        match *self {}
+    }
+    pub(crate) fn op_cpu(&self) -> Option<Duration> {
         match *self {}
     }
     pub(crate) fn fault_cost(&self) -> Option<Duration> {

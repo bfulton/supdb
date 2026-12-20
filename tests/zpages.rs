@@ -12590,6 +12590,60 @@ fn the_price_of_a_fault_is_the_operations_wall_and_not_the_handles_idle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The cost of a read and the price of a fault are taken from the CPU the
+/// operations' thread spent inside them, and not from what it spent
+/// between them: a handle whose thread works between its reads, as a
+/// store's inside a server does around each read of a query, prices a
+/// read that hit at the read's own CPU, far under the work around it,
+/// and prices a fault at the wall each stamp is given less that CPU. With
+/// the CPU read over the window whole the read cost what the work did,
+/// and the fault nothing: the busy wall less a CPU larger than itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_cost_of_a_read_is_its_own_cpu_and_not_its_threads_between_reads() {
+    const WORK: std::time::Duration = std::time::Duration::from_micros(200);
+    const STAMP_NS: u64 = 50_000;
+    let (dir, db, model, inject) = suspect_store("census-own-cpu");
+    // No price of a fault on the seam, so the busy wall is the stamps'
+    // own, and each stamp's wall priced, so a fault costs what the test
+    // says and not what the host does; the CPU is the thread's clock's.
+    inject
+        .fault_cost_ns
+        .store(0, std::sync::atomic::Ordering::Release);
+    inject
+        .op_wall_ns
+        .store(STAMP_NS, std::sync::atomic::Ordering::Release);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    for i in 0..70 {
+        r.count(&keys[(i * 7) % keys.len()]).unwrap();
+        inject.add_faults(1);
+        // The thread's own work between two reads: on a core, not asleep.
+        let t = std::time::Instant::now();
+        while t.elapsed() < WORK {
+            std::hint::spin_loop();
+        }
+    }
+    wait_steps(&db, 1);
+    let c = db.zpage_counts();
+    assert_eq!((c.census_windows, c.census_reads), (1, 64), "{c:?}");
+    assert!(
+        c.census_t_hit_ns > 0 && u128::from(c.census_t_hit_ns) < WORK.as_nanos() / 4,
+        "a read that hit priced at its own CPU, not the work between the reads: {c:?}"
+    );
+    assert!(
+        c.census_cpu_ns < c.census_busy_ns,
+        "the operations' CPU is inside their wall: {c:?}"
+    );
+    assert!(
+        (STAMP_NS * 3 / 4..=STAMP_NS).contains(&c.census_t_f_ns),
+        "a fault priced at the stamps' wall less the reads' own CPU: {c:?}"
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A handle that only scans reaches the census: its windows are scan
 /// windows, counted with their faults, and the least CPU a scan took is
 /// measured; nothing of the reads.
@@ -14936,22 +14990,28 @@ fn a_form_the_parsing_encoder_wrote_over_short_matches_answers_as_the_model() {
     }
 }
 
-/// The census window's busy wall is taken from one operation in sixteen
-/// once a window is a thousand operations long, and from every operation
-/// of a shorter window. A window closed by its count
+/// The census window's busy wall and its CPU are taken from one operation
+/// in sixteen once a window is a thousand operations long, and from every
+/// operation of a shorter window. A window closed by its count
 /// has its reads' wall alone, so the window after it is a hundred
 /// milliseconds of reads, tens of thousands through the compact form of a
 /// small store, whatever length the drive to COMPACT left; windows closed
 /// through the ticks after it then stamp one read in sixteen, and the
 /// busy wall a read, scaled from the stamps, is within a tenth of the
 /// price every stamp is given, since a wall left unscaled would be a
-/// sixteenth of it. Each stamp is priced by the seam
-/// (`ZInject::op_wall_ns`), so the figures are the scaling's and not the
+/// sixteenth of it; so is the CPU a read, of the same stamps, which
+/// unscaled beside a scaled wall would price a fault at nearly the whole
+/// wall. Each stamp is priced by the seam (`ZInject::op_wall_ns`,
+/// `ZInject::op_cpu_ns`), so the figures are the scaling's and not the
 /// host's, and the figure is the median window's.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_census_stamps_a_long_windows_wall_on_one_operation_in_sixteen() {
     const STAMP_NS: u64 = 500;
+    // Under any CPU a read through the form takes with its stamps' two
+    // reads of the thread's clock, so the least CPU a read took is this
+    // once a window priced by the seam has closed.
+    const STAMP_CPU_NS: u64 = 100;
     let (dir, db, _model, inject, r, keys, mut at) =
         compact_store_with("census-sample-true", 1 << 20, |_| {});
     // The seam's price of a fault cleared, so a window's busy wall is the
@@ -14964,6 +15024,9 @@ fn the_census_stamps_a_long_windows_wall_on_one_operation_in_sixteen() {
     inject
         .op_wall_ns
         .store(STAMP_NS, std::sync::atomic::Ordering::Release);
+    inject
+        .op_cpu_ns
+        .store(STAMP_CPU_NS, std::sync::atomic::Ordering::Release);
     // A window closed by its count, which sizes the next at a hundred
     // milliseconds of these reads.
     let was = db.zpage_counts().census_windows;
@@ -14978,37 +15041,40 @@ fn the_census_stamps_a_long_windows_wall_on_one_operation_in_sixteen() {
         );
     }
     // Five windows closed through the ticks: each window's reads, its
-    // stamps and its busy wall.
-    let mut windows: Vec<(u64, u64, u64)> = Vec::new();
+    // stamps, its busy wall and its CPU.
+    let mut windows: Vec<(u64, u64, u64, u64)> = Vec::new();
     for _ in 0..5 {
         let b = db.zpage_counts();
         reads(&r, &keys, &inject, 1024, &mut at, 0);
         close_window(&db, &r, &keys[0]);
         let c = db.zpage_counts();
-        let (dw, dr, ds, dbusy) = (
+        let (dw, dr, ds, dbusy, dcpu) = (
             c.census_windows - b.census_windows,
             c.census_reads - b.census_reads,
             c.census_stamped - b.census_stamped,
             c.census_busy_ns - b.census_busy_ns,
+            c.census_cpu_ns - b.census_cpu_ns,
         );
         assert!(
-            dw >= 1 && dr >= 1024 && dbusy > 0,
+            dw >= 1 && dr >= 1024 && dbusy > 0 && dcpu > 0,
             "a window closed through the ticks: {c:?}"
         );
-        windows.push((dr, ds, dbusy));
+        windows.push((dr, ds, dbusy, dcpu));
     }
-    for &(dr, ds, _) in &windows {
+    for &(dr, ds, _, _) in &windows {
         assert!(
             ds >= 1 && ds * 8 <= dr,
             "one read in sixteen stamped: {ds} of {dr}; {windows:?}"
         );
     }
-    let mut each: Vec<f64> = windows
-        .iter()
-        .map(|&(dr, _, b)| b as f64 / dr as f64)
-        .collect();
-    each.sort_by(f64::total_cmp);
-    let per_read = each[each.len() / 2];
+    let median = |of: fn(&(u64, u64, u64, u64)) -> f64| {
+        let mut each: Vec<f64> = windows.iter().map(of).collect();
+        each.sort_by(f64::total_cmp);
+        each[each.len() / 2]
+    };
+    let per_read = median(|&(dr, _, b, _)| b as f64 / dr as f64);
+    let cpu_per_read = median(|&(dr, _, _, c)| c as f64 / dr as f64);
+    let t_z = db.zpage_counts().census_t_z_ns;
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -15019,6 +15085,18 @@ fn the_census_stamps_a_long_windows_wall_on_one_operation_in_sixteen() {
     assert!(
         (0.9..=1.1).contains(&ratio),
         "the scaled busy wall a read against the stamp's price: {per_read:.0} ns against {STAMP_NS} ns; {windows:?}"
+    );
+    // And every read's CPU is the seam's, scaled as the wall is.
+    let ratio = cpu_per_read / STAMP_CPU_NS as f64;
+    assert!(
+        (0.9..=1.1).contains(&ratio),
+        "the scaled CPU a read against the stamp's: {cpu_per_read:.0} ns against {STAMP_CPU_NS} ns; {windows:?}"
+    );
+    // The least CPU a read through the form took is a window's CPU over
+    // its reads, which is each stamp's.
+    assert!(
+        (STAMP_CPU_NS - 1..=STAMP_CPU_NS).contains(&t_z),
+        "the compact read's cost is the stamps' CPU a read: {t_z} ns; {windows:?}"
     );
 }
 
