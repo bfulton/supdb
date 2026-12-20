@@ -8890,18 +8890,43 @@ impl Wal {
     }
 
     /// What log file `id` must follow, by the slot the open took, as a
-    /// walk of the log comes to it. The file the slot hands on to follows
-    /// what the slot says; any other follows the file before it, which
-    /// `link` holds already. A file the slot covers is held to nothing by
-    /// this: its records are all below what the slot covers, it applies
-    /// none, and a file that applies none is not held to its link
-    /// (`replay_view`).
-    fn link_from_slot<L>(slot: Option<(u64, L)>, id: u64, link: &mut Option<L>) {
-        if let Some((l, p)) = slot {
-            if id == l {
-                *link = Some(p);
+    /// walk of the log comes to it after `prev`, the file walked before
+    /// it. A file below the one the slot hands on to is covered: its
+    /// records are all below what the slot covers, and it is held to
+    /// nothing, the open leaving it for removal. The file the slot hands
+    /// on to follows what the slot says, and each file after it follows
+    /// the file before it, which `link` holds already. Past the file the
+    /// slot hands on to, a gap in the ids is a file of the history gone,
+    /// and the open is refused, naming it.
+    ///
+    /// Held to the file walked before it, a file below the one the slot
+    /// hands on to was held to whatever a kill between the retirement's
+    /// removals left standing before a gap -- a file of no history it was
+    /// written after -- and the store was refused whatever the file held.
+    fn link_from_slot<L>(
+        slot: Option<(u64, L)>,
+        prev: Option<u64>,
+        id: u64,
+        link: &mut Option<L>,
+    ) -> std::io::Result<()> {
+        let Some((l, p)) = slot else {
+            return Ok(());
+        };
+        if id < l {
+            *link = None;
+        } else if id == l {
+            *link = Some(p);
+        } else {
+            let after = prev.filter(|&b| b >= l).map_or(l, |b| b + 1);
+            if after != id {
+                return Err(err(&format!(
+                    "refused: wal-{after:08} is missing from the log, which goes on at \
+                     wal-{id:08} past the file the manifest slot hands on to, wal-{l:08}: \
+                     a file of the history is gone; nothing was removed"
+                )));
             }
         }
+        Ok(())
     }
 
     /// A store whose history ends at `at`, behind the mark the caller
@@ -54240,7 +54265,12 @@ impl Db {
         let mut link = None;
         let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
         for (i, &id) in wal_ids.iter().enumerate() {
-            Wal::link_from_slot(slot_link, id, &mut link);
+            Wal::link_from_slot(
+                slot_link,
+                i.checked_sub(1).map(|b| wal_ids[b]),
+                id,
+                &mut link,
+            )?;
             let mut commits = 0u32;
             let (next, valid, ended) = Wal::replay(
                 &Db::wal_path(dir, id),
@@ -56165,7 +56195,7 @@ impl Db {
         // before anything is removed.
         let mut link = None;
         for (i, &id) in chain.iter().enumerate() {
-            Wal::link_from_slot(slot_link, id, &mut link);
+            Wal::link_from_slot(slot_link, i.checked_sub(1).map(|b| chain[b]), id, &mut link)?;
             let (next, _, e) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,

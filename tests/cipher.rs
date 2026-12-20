@@ -5293,21 +5293,25 @@ enum OpenLeft {
 
 /// The log files an open replays and leaves to the next seal's landing,
 /// below a slot a merge writes before that seal lands. A store runs a
-/// batch into each of three log files, the first two sealed and their
-/// files retired, the third sealed behind paused segment work as a fourth
-/// begins: a kill there leaves a slot that covers the first two, the third
-/// file holding commits it does not cover, and the fourth live. The first
-/// file is put back as a lost removal leaves it, before a gap where the
-/// second stood. The life after opens over that, replaying the third and
-/// fourth, and a merge of the two segments lands a slot before the table
-/// the open replayed is sealed. That slot covers nothing the third file
-/// holds, so it hands the walk on to the third, with the third's link:
-/// where it handed on past it, the third file was held to the history
-/// the put-back first file ends, which it was not written after, and the
-/// store the engine wrote was refused as another history's. At each of
-/// `OpenLeft`'s windows the store opens with every batch, and with the
-/// third file taken from another history of the store the open refuses
-/// it, with the directory as found.
+/// batch into each of five log files, the first two sealed and their files
+/// retired, the third and fourth sealed behind paused segment work as the
+/// next begins: a kill there leaves a slot that covers the first two, the
+/// third and fourth files holding commits it does not cover, and the fifth
+/// live. The first file is put back before a gap where the second stood,
+/// as a kill between a retirement's removals, which go newest first, or a
+/// removal a cut lost leaves it. The life after opens over that, replaying
+/// the third file on, and a merge of the two segments lands a slot before
+/// the table the open replayed is sealed; a kill there leaves the state
+/// the open is held to. That slot covers nothing the third file holds, so
+/// it hands the walk on to the third, with the third's link: where it
+/// handed on past it, the third file was held to the history the put-back
+/// first file ends, which it was not written after, and the store the
+/// engine wrote was refused as another history's (seed 20010071 under a
+/// cipher). At each of `OpenLeft`'s windows the store opens with every
+/// batch, the file below the gap held to nothing; and the open refuses,
+/// with the directory as found, the file the slot hands on to and the one
+/// after it each taken from another history of the store, and the log with
+/// the file after the one the slot hands on to gone.
 fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
     let _one = one_at_a_time();
     let dir = common::scratch_name(&format!("open-left-{at:?}"));
@@ -5362,9 +5366,9 @@ fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
         "the premise: the first log file retired"
     );
     // A history run on from the copy, as a kill leaves it: batch `a`
-    // sealed and its file retired, `b` sealed behind paused work, `c` in
-    // the live file.
-    let run = |a: u32, b: u32, c: u32| {
+    // sealed and its file retired, `b` and `c` sealed behind paused work,
+    // `d` in the live file.
+    let run = |a: u32, b: u32, c: u32, d: u32| {
         restore(&dir, &common_copy);
         let mut db = Db::open(&dir, opts(false)).unwrap();
         batch(&mut db, a);
@@ -5375,20 +5379,23 @@ fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
         assert!(paused.is_some(), "the premise: segment work on a thread");
         db.seal().unwrap();
         batch(&mut db, c);
+        db.seal().unwrap();
+        batch(&mut db, d);
         let s = snapshot(&dir);
         drop(paused);
         db.crash();
         s
     };
-    let mut ours = run(2, 3, 4);
-    let theirs = run(5, 6, 7);
+    let mut ours = run(2, 3, 4, 8);
+    let theirs = run(5, 6, 7, 9);
     let mut ids = logs(&ours);
-    assert_eq!(ids.len(), 2, "the premise: two log files stand, {ids:?}");
+    assert_eq!(ids.len(), 3, "the premise: three log files stand, {ids:?}");
     assert!(
         first_log[0] < ids[0],
         "the premise: a log file retired between the first and these, {ids:?}"
     );
-    // The first log file back, as a removal a cut lost leaves it.
+    // The first log file back, as a kill between removals or a removal a
+    // cut lost leaves it.
     ours.push(stale.expect("the first log file"));
     ours.sort();
     ids = logs(&ours);
@@ -5396,7 +5403,7 @@ fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
     let mut db = Db::open(&dir, opts(at != OpenLeft::Opened)).unwrap();
     assert_eq!(
         at_key(&db, 0),
-        Some(v(0, 4)),
+        Some(v(0, 8)),
         "the open over what a kill left"
     );
     let landed = db.tables_landed();
@@ -5440,32 +5447,46 @@ fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
     let db = Db::open(&dir, opts(true))
         .unwrap_or_else(|e| panic!("{at:?}: the store the engine left refused: {e}"));
     for i in 0..20 {
-        assert_eq!(at_key(&db, i), Some(v(i, 4)), "{at:?}: key {i}");
+        assert_eq!(at_key(&db, i), Some(v(i, 8)), "{at:?}: key {i}");
     }
     drop(db);
     if at != OpenLeft::Sealed {
-        // The file the slot hands on to from another history of the store,
-        // which the open refuses with the directory as found.
-        let third = ids[1].clone();
-        let mut spliced = left.clone();
-        spliced.retain(|(n, _)| *n != third);
-        spliced.push(
-            theirs
-                .iter()
-                .find(|(n, _)| *n == third)
-                .cloned()
-                .expect("the other history's file of that name"),
-        );
-        spliced.sort();
         let open = || Db::open(&dir, opts(true));
+        // The file the slot hands on to, and the one after it, each from
+        // another history of the store.
+        for (what, name) in [("at the slot's file", &ids[1]), ("past it", &ids[2])] {
+            let mut spliced = left.clone();
+            spliced.retain(|(n, _)| n != name);
+            spliced.push(
+                theirs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .cloned()
+                    .expect("the other history's file of that name"),
+            );
+            spliced.sort();
+            refused_as_found(
+                &format!("{at:?}, {what}"),
+                &dir,
+                &left,
+                &spliced,
+                &open,
+                &open,
+                "was not written after the history the log holds before it",
+            );
+        }
+        // A gap past the file the slot hands on to: a file of the history
+        // gone, named.
+        let mut gapped = left.clone();
+        gapped.retain(|(n, _)| *n != ids[2]);
         refused_as_found(
-            &format!("{at:?}"),
+            &format!("{at:?}, a gap"),
             &dir,
             &left,
-            &spliced,
+            &gapped,
             &open,
             &open,
-            "was not written after the history the log holds before it",
+            &format!("refused: {} is missing from the log", ids[2]),
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

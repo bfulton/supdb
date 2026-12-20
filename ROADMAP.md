@@ -162,7 +162,11 @@ such citation to its commit.
   (`SUPDB_TEST_ONEFILE=1 <lib test binary>
   db::race_held::an_install_that_finds_the_builder_ended_joins_it
   --exact`, each copy with a TMPDIR of its own): red 2 of 120 at
-  bbe924ff and 0 of 120 at 8ddb87a5, with the same words. Done when the
+  bbe924ff and 0 of 120 at 8ddb87a5, with the same words. Under
+  `SUPDB_TEST_STRIDE=1` too: the `stride` group of `sh scripts/check.sh`
+  at 0218c18f read it red once, "waited a minute for: the builder's
+  thread ended, unjoined: done true, handle joined", and the group read
+  whole again at 0218c18f and at 6c069e71 green. Done when the
   test's premise is asserted at the fixture through a seam, and its
   placing run reads 0 at a count where base read red.
 
@@ -1519,7 +1523,16 @@ such citation to its commit.
   `scripts/cost-diff.py` allows a library function (`LIB_SLACK`, `LIB_REL`).
   One whole `cost` of `51cbf0b17` against `80ca119` read red by this line
   alone; `read_z` of the same pair counted on another machine read
-  green. Done when placement cannot move a
+  green. The same source reads both shapes on either side: `read_z`'s
+  toggle total, base to head, was 827,738,115 to 827,154,922 for
+  0218c18f against its merge-base with main, 4e65e9f7 (`sh scripts/check.sh
+  cost`); 827,151,407 to 827,154,439 for 0218c18f against 20e03ad1
+  (`COST_BASE=20e03ad1 sh scripts/check.sh cost`); 827,152,337 to
+  827,770,085, red by this line at +3.011 an op, for 8e864f77 against
+  c7c85406, whose library sources are 0218c18f's and 20e03ad1's
+  (`COST_BASE=c7c85406 sh scripts/check.sh cost`); and for that pair
+  again 827,722,109 to 827,102,413 and 827,722,109 to 827,722,124 (`sh
+  scripts/cost.sh c7c85406 read_z`, twice). Done when placement cannot move a
   library function's verdict under a toggle, either because it is read
   from its calls and the lengths it is handed or because the script counts
   both sides at a placement it fixes. The guard is a red input: one binary
