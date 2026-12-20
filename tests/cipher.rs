@@ -5414,15 +5414,9 @@ fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
             db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
                 .unwrap();
             assert_eq!(seen, 20);
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while db.segments() > 1 {
-                assert!(
-                    std::time::Instant::now() < until,
-                    "no merge landed: {} segments",
-                    db.segments()
-                );
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            common::wait_for("the merge of the open's two segments", || {
+                db.segments() == 1
+            });
             paused = db.pause_segment_work();
             assert!(paused.is_some(), "the premise: segment work on a thread");
         }
