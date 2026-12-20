@@ -1160,6 +1160,11 @@ pub struct ZCounts {
     pub raw_redrops: u64,
     pub raw_redrop_before: u64,
     pub raw_redrop_after: u64,
+    /// Looks at whether a partition's raw records are resident enough to
+    /// stand in for its form file (`Options::zpages_cover_resident`): each
+    /// a walk of the partition's records by the kernel's count, or the
+    /// test's seam in its place.
+    pub cover_looks: u64,
     /// Form files synced once named, on their build's thread.
     pub build_synced: u64,
     /// Drops of a build's own output held to the kernel's count and asked
@@ -40554,6 +40559,7 @@ impl Reader {
             raw_redrops: get(&ev.raw_redrops),
             raw_redrop_before: get(&ev.raw_redrop_before),
             raw_redrop_after: get(&ev.raw_redrop_after),
+            cover_looks: get(&ev.cover_looks),
             build_synced: get(&ev.build_synced),
             drops_again: get(&ev.drops_again),
             drops_short: get(&ev.drops_short),
@@ -77084,7 +77090,7 @@ impl Maint {
             let _op = self.op();
             (
                 self.z_generation(),
-                self.z_report_take(),
+                self.z_report_take(self.zsel.reads_coverage()),
                 self.z_footprint(),
             )
         };
@@ -77270,11 +77276,15 @@ impl Maint {
     /// ten million keys under 1.25 GiB the drain's last two builds ahead
     /// were a ninth of the footprint and held the install 0.6 s.
     /// Read under the caller's pin.
-    fn z_report_take(&mut self) -> zselect::Build {
+    fn z_report_take(&mut self, stand_ins: bool) -> zselect::Build {
         let mut b = std::mem::take(&mut self.z_report);
-        let (mut attached, mut stand_in, mut coverable) = (0u64, 0u64, 0u64);
-        for s in self.segs().iter().filter(|s| s.level > 0) {
-            if s.z_declined.load(AtomicOrdering::Relaxed) != 0 {
+        let (mut attached, mut coverable) = (0u64, 0u64);
+        // The partitions with no form file attached, each of which may
+        // stand in for one: kept only where the step reads the coverage.
+        let stand_ins = stand_ins && self.opts.zpages_cover_resident();
+        let mut open: Vec<(usize, u64)> = Vec::new();
+        for (i, s) in self.segs().iter().enumerate() {
+            if s.level == 0 || s.z_declined.load(AtomicOrdering::Relaxed) != 0 {
                 continue;
             }
             let (h, r) = s.foot();
@@ -77282,17 +77292,27 @@ impl Maint {
             coverable = coverable.saturating_add(bytes);
             if s.z.get().is_some() {
                 attached = attached.saturating_add(bytes);
-            } else if self.opts.zpages_cover_resident()
-                && (self.z_building_ahead(&s.name) || self.z_covers_resident(s))
-            {
-                stand_in = stand_in.saturating_add(bytes);
+            } else if stand_ins {
+                open.push((i, bytes));
             }
         }
-        let covered = if stands_in(attached, coverable) {
-            attached.saturating_add(stand_in)
-        } else {
-            attached
-        };
+        // Whether a partition stands in is asked once the sums say the
+        // answer counts: beside form files attached for half the footprint
+        // (`stands_in`), in a step that reads the coverage. Asked of every
+        // partition at every step, as it was, the look at what is resident
+        // (`z_covers_resident`) walked the records of a store whose form
+        // files had gone, all of them ten times a second for an answer
+        // nothing read.
+        let mut stand_in = 0u64;
+        if stands_in(attached, coverable) {
+            for (i, bytes) in open {
+                let s = &self.segs()[i];
+                if self.z_building_ahead(&s.name) || self.z_covers_resident(s) {
+                    stand_in = stand_in.saturating_add(bytes);
+                }
+            }
+        }
+        let covered = attached.saturating_add(stand_in);
         b.coverage = if coverable == 0 {
             0.0
         } else {
@@ -77446,8 +77466,8 @@ impl Maint {
         // taken again once their files had landed, since the partitions had
         // not changed, so the store read the whole of C and B raw.
         let mut missing_keys = 0u64;
-        let mut uncovered_keys = 0u64;
         let mut on_disk_keys = 0u64;
+        let mut missing: Vec<(std::sync::Arc<Seg>, u64)> = Vec::new();
         for (seg, r, r2) in results {
             zfile::ZEvents::add(&ev.sampled, 1);
             let s = match r {
@@ -77470,22 +77490,19 @@ impl Maint {
             }
             let on = Db::z_on_disk(&self.dir, &seg.name);
             on_disk += usize::from(on);
+            let keys = seg.blob.keys() as u64;
             if !on {
-                missing_keys = missing_keys.saturating_add(seg.blob.keys() as u64);
-                let in_flight = self.z_finishing(&seg.name)
-                    || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
-                if !in_flight && !self.z_covers_resident(&seg) {
-                    uncovered_keys = uncovered_keys.saturating_add(seg.blob.keys() as u64);
-                }
+                missing_keys = missing_keys.saturating_add(keys);
+                missing.push((seg, keys));
             } else {
-                on_disk_keys = on_disk_keys.saturating_add(seg.blob.keys() as u64);
+                on_disk_keys = on_disk_keys.saturating_add(keys);
             }
         }
         // The stand-ins count beside a form mostly on disk, as the install
         // counts them beside one mostly attached (`stands_in`).
-        if !stands_in(on_disk_keys, on_disk_keys.saturating_add(missing_keys)) {
-            uncovered_keys = missing_keys;
-        }
+        let missing: Vec<(&std::sync::Arc<Seg>, u64)> =
+            missing.iter().map(|(seg, keys)| (seg, *keys)).collect();
+        let uncovered_keys = self.z_uncovered_keys(on_disk_keys, missing_keys, &missing);
         // The coding, where the selector chooses it: the raw tails where the
         // model predicts that form faults nothing against the fill share of
         // the budget, the block coding otherwise (`zselect::choose_coding`,
@@ -77899,6 +77916,7 @@ impl Maint {
     fn z_files_cover(&self) -> ZCover {
         let mut c = ZCover::default();
         let _op = self.op();
+        let mut missing: Vec<(&std::sync::Arc<Seg>, u64)> = Vec::new();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
             if self.in_flight_input(&seg.name) {
                 continue;
@@ -77924,20 +77942,38 @@ impl Maint {
                 c.on_disk_keys = c.on_disk_keys.saturating_add(keys);
             } else {
                 c.missing_keys = c.missing_keys.saturating_add(keys);
-                let in_flight = self.z_finishing(&seg.name)
-                    || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
-                if !in_flight && !self.z_covers_resident(seg) {
-                    c.uncovered_keys = c.uncovered_keys.saturating_add(keys);
-                }
+                missing.push((seg, keys));
             }
         }
-        if !stands_in(
-            c.on_disk_keys,
-            c.on_disk_keys.saturating_add(c.missing_keys),
-        ) {
-            c.uncovered_keys = c.missing_keys;
-        }
+        c.uncovered_keys = self.z_uncovered_keys(c.on_disk_keys, c.missing_keys, &missing);
         c
+    }
+
+    /// Of the keys of the partitions with no form file on disk, `missing`,
+    /// the ones nothing covers: every one where the files on disk are
+    /// under half the keys, since the stand-ins count only beside a form
+    /// mostly on disk (`stands_in`), and otherwise those of the partitions
+    /// neither built in flight nor resident. The looks at what is
+    /// resident are taken only in the second case, where their answer
+    /// counts.
+    fn z_uncovered_keys(
+        &self,
+        on_disk_keys: u64,
+        missing_keys: u64,
+        missing: &[(&std::sync::Arc<Seg>, u64)],
+    ) -> u64 {
+        if !stands_in(on_disk_keys, on_disk_keys.saturating_add(missing_keys)) {
+            return missing_keys;
+        }
+        let mut uncovered = 0u64;
+        for (seg, keys) in missing {
+            let in_flight = self.z_finishing(&seg.name)
+                || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
+            if !in_flight && !self.z_covers_resident(seg) {
+                uncovered = uncovered.saturating_add(*keys);
+            }
+        }
+        uncovered
     }
 
     /// The attach's reading, where the form files on disk cover the keys the
@@ -78276,6 +78312,7 @@ impl Maint {
         if !self.opts.zpages_cover_resident() {
             return false;
         }
+        zfile::ZEvents::add(&self.shared.z.cover_looks, 1);
         let share = self
             .opts
             .inject()

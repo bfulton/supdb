@@ -1046,7 +1046,9 @@ impl Census {
 /// The builder's report to the selector.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Build {
-    /// The share of the covered footprint bytes whose form files are attached.
+    /// The share of the covered footprint bytes whose form files are
+    /// attached, with the partitions that stand in for theirs where the
+    /// step reads it ([`ZSelect::reads_coverage`]).
     pub coverage: f64,
     /// Builds collected since the last step that installed.
     pub installed: u32,
@@ -1588,6 +1590,14 @@ impl ZSelect {
     /// The phase the last step left.
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// Whether the next step reads [`Build::coverage`]: while building,
+    /// the one phase whose transitions ask it. In any other the caller
+    /// may leave out of it what costs a look to count, the partitions
+    /// that stand in for their form files.
+    pub fn reads_coverage(&self) -> bool {
+        self.phase == Phase::Building
     }
 
     /// The counters.

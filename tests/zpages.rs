@@ -9607,12 +9607,21 @@ fn a_store_that_left_compact_builds_nothing_ahead_again() {
     let c = db.zpage_counts();
     assert_eq!(c.form_files, 0, "retired: {c:?}");
     assert!(c.retired > 0, "{c:?}");
-    let starts = c.build_starts;
+    let (starts, looks) = (c.build_starts, c.cover_looks);
     wait_secs(&db, 30, 1);
     let c = db.zpage_counts();
     assert_eq!(c.prebuilt, built, "nothing built ahead again: {c:?}");
     assert_eq!(c.build_starts, starts, "no build at all: {c:?}");
     assert_eq!(c.phase, 1, "still past the budget, SUSPECT: {c:?}");
+    // Nor is any partition's residency looked at: no form file is
+    // attached for a resident partition to stand in beside, and no step
+    // reads the coverage. Looked at all the same, every partition's
+    // records were walked at every step for as long as the store stayed
+    // out of core with its form files gone.
+    assert_eq!(
+        c.cover_looks, looks,
+        "no look at what stands in for nothing: {c:?}"
+    );
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -11541,14 +11550,28 @@ fn a_partition_whose_raw_records_are_resident_counts_as_covered() {
         if cover {
             assert!(compact, "{what}: installed with one partition raw: {c:?}");
             assert_eq!(c.attached, n - 1, "{what}: the rest attached: {c:?}");
+            // The raw partition was looked at while the build read the
+            // coverage, beside form files attached for most of the store.
+            let looks = c.cover_looks;
+            assert!(looks > 0, "{what}: looked at while building: {c:?}");
             // The partition still to build goes before the warms of the
             // files attached: its build, held at its start, holds the
             // builder, and no warm has run.
             wait_steps(&db, 5);
             let c = db.zpage_counts();
             assert_eq!(c.warms, 0, "{what}: the build before the warms: {c:?}");
+            // And not once the form is installed: the partition still has
+            // no form file, and no step reads the coverage.
+            assert_eq!(
+                c.cover_looks, looks,
+                "{what}: no look at a coverage nothing reads: {c:?}"
+            );
         } else {
             assert!(!compact, "{what}: installed short of the coverage: {c:?}");
+            assert_eq!(
+                c.cover_looks, 0,
+                "{what}: no look with the option off: {c:?}"
+            );
         }
         assert!(price > 0, "{what}: priced: {c:?}");
         prices.push(price);
@@ -12639,6 +12662,46 @@ fn the_cost_of_a_read_is_its_own_cpu_and_not_its_threads_between_reads() {
         (STAMP_NS * 3 / 4..=STAMP_NS).contains(&c.census_t_f_ns),
         "a fault priced at the stamps' wall less the reads' own CPU: {c:?}"
     );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A partition's resident records stand in for its form file only beside
+/// form files attached for half the footprint, so until then nothing asks
+/// whether they are resident: a store that buys the form with its builder
+/// held is building with no file attached, step after step, and looks at
+/// no partition, whatever the look would say. The answer was dropped
+/// there and the look taken all the same, a walk of every partition's
+/// records at every step.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_partition_is_looked_at_before_half_the_form_is_attached() {
+    // A store that buys the form, as `compact_store_with` makes one.
+    let (dir, db, model, inject) = auto_store("cover-under-half", 1 << 20, 1_000_000.0, FAULT_1MS);
+    let c = db.zpage_counts();
+    assert_eq!((c.phase, c.gate), (1, 1), "SUSPECT: {c:?}");
+    // Every look would say resident, and no build finishes.
+    inject.set_records_resident(1.0);
+    db.hold_zpage_build(true);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 2, 300),
+        "building: {:?}",
+        db.zpage_counts()
+    );
+    wait_steps(&db, 5);
+    let c = db.zpage_counts();
+    assert!(c.partitions >= 1, "{c:?}");
+    assert_eq!(
+        (c.phase, c.attached, c.sel_installs),
+        (2, 0, 0),
+        "building, nothing attached and nothing installed: {c:?}"
+    );
+    assert_eq!(c.cover_looks, 0, "no look under half attached: {c:?}");
+    db.hold_zpage_build(false);
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

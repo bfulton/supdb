@@ -6588,6 +6588,9 @@ pub(super) struct ZEvents {
     pub raw_redrops: AtomicU64,
     pub raw_redrop_before: AtomicU64,
     pub raw_redrop_after: AtomicU64,
+    /// Looks at whether a partition's records stand in for its form file
+    /// (`ZCounts::cover_looks`).
+    pub cover_looks: AtomicU64,
     /// Form files synced once named (`ZCounts::build_synced`).
     pub build_synced: AtomicU64,
     /// Drops of a build's own output asked again, and held drops that met
@@ -10140,9 +10143,11 @@ pub struct ZInject {
     /// that sat on a threshold held in one profile and not the other.
     pub decode_cost_ns: AtomicU64,
     /// The share of a partition's records the page cache holds, as the
-    /// bits of an `f64`, which a build ahead at landing reads in place of
-    /// `mincore`'s (`Options::zpages_land_pct`); `u64::MAX` for the
-    /// kernel's. A test's files are small and fresh, and resident.
+    /// bits of an `f64`, which a build ahead at landing
+    /// (`Options::zpages_land_pct`) and the look at whether a partition
+    /// stands in for its form file (`Options::zpages_cover_resident`) read
+    /// in place of `mincore`'s; `u64::MAX` for the kernel's. A test's
+    /// files are small and fresh, and resident.
     pub records_resident: AtomicU64,
     /// The group's unused memory less the margin, as `Budget::slack` reads
     /// it, for the hot-raw policy's room (`Options::zpages_hot_raw_slack`);
