@@ -7005,6 +7005,11 @@ const DIR_LOST_MARK: &str = "dir-lost";
 /// directory's fsync after the guards.
 const GUARD_FAIL_LINK: u8 = 1;
 const GUARD_FAIL_SYNC: u8 = 2;
+/// `Db::fail_guard`'s seams: a name the guards are for is taken away
+/// before its link, retired by the store as a landing retires it
+/// (`Shared::note_retired`), or removed by someone else.
+const GUARD_RETIRED: u8 = 3;
+const GUARD_REMOVED: u8 = 4;
 
 /// `Db::fail_log_sync`'s bits, a test's: which sync of the log fails next,
 /// and whether a test watches the live file's (`Db::watch_log_sync`).
@@ -33181,6 +33186,13 @@ struct Shared {
     /// Names a failed directory barrier was for, given a guard
     /// (`Db::guard_names`), over the store's life.
     dir_guards: AtomicU64,
+    /// One past the highest log file id and run temp name id the segment
+    /// work has retired (`Maint::retire_covered`), each raised before the
+    /// file is unlinked or renamed: what a durable manifest covers. A log
+    /// file's or a run's below its mark is covered whoever removed it, so
+    /// the writer reads its absence as no name owed (`Db::guard_names`);
+    /// any other absence is a name lost.
+    retired_below: [AtomicU64; 2],
     /// A test's: the segment work's next sync of the directory for a run's
     /// file made ahead fails (`Db::fail_next_spare_sync`).
     fail_spare_sync: std::sync::atomic::AtomicBool,
@@ -34244,6 +34256,38 @@ impl Shared {
     fn outran(&self) -> bool {
         let at = self.outran_at.load(AtomicOrdering::Acquire);
         at != u64::MAX && at == self.scans_all()
+    }
+
+    /// The kind (0 a log file, 1 a run's temp name) and id of a name the
+    /// segment work retires, none for any other.
+    fn retired_kind(path: &Path) -> Option<(usize, u64)> {
+        let n = path.file_name()?.to_str()?;
+        if let Some(id) = n.strip_prefix("wal-") {
+            return Some((0, id.parse().ok()?));
+        }
+        let id = n.strip_prefix("direct-")?.strip_suffix(".tmp")?;
+        Some((1, id.parse().ok()?))
+    }
+
+    /// `path` noted retired, before it is unlinked or renamed: a durable
+    /// manifest covers it and every name of its kind below it, since seals
+    /// land in the order handed and cover the log and the runs in order.
+    fn note_retired(&self, path: &Path) {
+        if let Some((k, id)) = Shared::retired_kind(path) {
+            let was = self.retired_below[k].fetch_max(id + 1, AtomicOrdering::Release);
+            debug_assert!(
+                was <= id + 1,
+                "{}: retired after a name of its kind above it",
+                path.display()
+            );
+        }
+    }
+
+    /// Whether `path`, found absent, is a name the segment work's mark
+    /// says a durable manifest covers (`note_retired`).
+    fn covered_retired(&self, path: &Path) -> bool {
+        Shared::retired_kind(path)
+            .is_some_and(|(k, id)| id < self.retired_below[k].load(AtomicOrdering::Acquire))
     }
 
     /// `spare` offered for the writer's next rotation; a spare already
@@ -51841,7 +51885,12 @@ impl Db {
                     }
                     SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Retired by a landing: covered by a durable manifest.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && self.shared.covered_retired(&p) => {}
+                // Gone and covered by nothing: the log lost frames it held.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(self.keep_lost(e)),
                 Err(e) => return Err(e),
             }
             self.loose_wals.remove(0);
@@ -52019,15 +52068,32 @@ impl Db {
         let mut made = 0u64;
         let r = (|| -> Result<()> {
             for n in &names {
-                // A loose file or run a landing has retired since is
-                // covered by a durable segment, and needs no name.
-                if !vault::exists(n) {
-                    continue;
-                }
                 if fail == GUARD_FAIL_LINK {
                     return Err(err("injected: a guard's link failed"));
                 }
-                vault::guard(n)?;
+                // A test's: the file taken away between the list and the
+                // link, by a landing or by someone else.
+                if (fail == GUARD_RETIRED || fail == GUARD_REMOVED)
+                    && (self.loose_wals.contains(n) || self.loose_runs.iter().any(|r| r.tmp == *n))
+                {
+                    if fail == GUARD_RETIRED {
+                        self.shared.note_retired(n);
+                    }
+                    let _ = vault::remove_file(n);
+                }
+                // A loose file or run a landing retired, before the link or
+                // while it was made, is covered by a durable manifest and
+                // needs no name; one the segment work's mark does not cover
+                // is a name lost, whoever took it, and kept.
+                match vault::guard(n) {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && self.shared.covered_retired(n) =>
+                    {
+                        continue;
+                    }
+                    r => r?,
+                }
                 made += 1;
             }
             if fail == GUARD_FAIL_SYNC {
@@ -52905,6 +52971,7 @@ impl Db {
                 fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
                 fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
                 dir_guards: AtomicU64::new(0),
+                retired_below: [AtomicU64::new(0), AtomicU64::new(0)],
                 fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
                 maint_err: AtomicPtr::new(std::ptr::null_mut()),
                 maint_stop: std::sync::atomic::AtomicBool::new(false),
@@ -54850,6 +54917,7 @@ impl Db {
             fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
             fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
             dir_guards: AtomicU64::new(0),
+            retired_below: [AtomicU64::new(0), AtomicU64::new(0)],
             fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
             maint_err: AtomicPtr::new(std::ptr::null_mut()),
             maint_stop: std::sync::atomic::AtomicBool::new(false),
@@ -62916,6 +62984,21 @@ impl Db {
             GUARD_FAIL_LINK
         } else {
             GUARD_FAIL_SYNC
+        };
+    }
+
+    /// A test's: at the next guarding of the names a failed directory
+    /// barrier was for, each loose log file and loose run's temp name, the
+    /// names a landing retires, is taken away
+    /// before its link: retired as a landing retires it (`by_store`), or
+    /// removed by someone else (`Db::guard_names`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn take_guarded_names(&mut self, by_store: bool) {
+        self.fail_guard = if by_store {
+            GUARD_RETIRED
+        } else {
+            GUARD_REMOVED
         };
     }
 
@@ -73855,6 +73938,7 @@ impl Maint {
     fn retire_covered(&mut self) {
         let _io = self.r.unlend();
         for old in std::mem::take(&mut self.retiring_wals) {
+            self.shared.note_retired(&old);
             // One spare is enough for the common shape, a seal landed
             // before the next rotation; a table handed beside a seal in
             // flight retires two WALs at one landing, and the second is
@@ -73881,6 +73965,7 @@ impl Maint {
             let _ = vault::remove_file(old);
         }
         for tmp in std::mem::take(&mut self.retiring_tmps) {
+            self.shared.note_retired(&tmp);
             let _ = vault::remove_file(tmp);
         }
     }
