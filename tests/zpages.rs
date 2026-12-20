@@ -8316,14 +8316,20 @@ fn a_served_partitions_ordered_index_is_dropped_again_a_second_on() {
                 was > 0 && is * 10 <= was,
                 "what the cache held went: {was} -> {is}"
             );
-            assert_eq!(
-                (
-                    c2.raw_redrop_busy - c0.raw_redrop_busy,
-                    c2.raw_redrops_owed - c0.raw_redrops_owed
-                ),
-                (0, 0),
-                "nothing left for its writeback, nothing owed again: {c2:?}"
-            );
+            // Where the kernel counts why pages stay (`cachestat`): none
+            // for their writeback, so none owed again. Without the count
+            // the engine takes every page left as such, bounded.
+            let counted = ords(&dir).iter().all(|p| common::cache_held(p).is_some());
+            if counted {
+                assert_eq!(
+                    (
+                        c2.raw_redrop_busy - c0.raw_redrop_busy,
+                        c2.raw_redrops_owed - c0.raw_redrops_owed
+                    ),
+                    (0, 0),
+                    "nothing left for its writeback, nothing owed again: {c2:?}"
+                );
+            }
             assert!(
                 cached(&dir) * 10 <= held,
                 "by the kernel's count too: {}",
