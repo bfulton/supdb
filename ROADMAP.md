@@ -1124,14 +1124,16 @@ such citation to its commit.
   is priced with the fault, and a store under a limit is held to it.
 - [ ] **The stamps' readings of the faults, priced.** A stamped operation
   reads its thread's faults at its two ends, two calls into the kernel
-  beside the two of its CPU clock: every operation of a window under 1024
-  and one in sixteen of a longer one (`ZBUSY_STRIDE`,
-  `ZBUSY_SAMPLED_FROM`). The suite has not read a store under the census
-  with them. Done when its out-of-core cells are read with the readings
-  against the engine before them, in both orders.
+  beside the two of its CPU clock: every operation of a window under 1024,
+  and of a longer one its first sixty-four and one in sixteen of the rest
+  (`ZBUSY_HEAD`, `ZBUSY_STRIDE`, `ZBUSY_SAMPLED_FROM`). The suite has not
+  read a store under the census with them. Done when its out-of-core
+  cells are read with the readings against the engine before them, in
+  both orders.
 - [ ] **A long window's scans and the ask ahead.** A handle's walks ask
-  by the scans its last window stamped (`ZSCAN_AHEAD_PER`), one scan in
-  sixteen of a long window: a window with a few scans among many reads
+  by the scans its last window counted (`ZSCAN_AHEAD_PER`): of a long
+  window, those among its first sixty-four operations and one in sixteen
+  of the scans after them, so a window with a few scans among many reads
   decides by one or two of them, or stamps none and says nothing. Done
   when the ask is decided over enough stamped scans to tell a fault in
   twenty from none, held by a test, or the windows inside a server are

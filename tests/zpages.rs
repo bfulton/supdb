@@ -7636,6 +7636,22 @@ fn census_sum(c: &supdb::db::ZCounts) -> u64 {
         + c.census_scans
 }
 
+/// The census window's length pinned at a handle's first, sixty-four
+/// operations: every operation is stamped, and a window counts its
+/// operations and their faults to the one. A window is resized toward a
+/// hundred milliseconds of the host's wall while the ticks here are the
+/// injected clock's: at a microsecond a read, the second window of a test
+/// was sized for eighty thousand operations and stamped one in sixteen
+/// past its first sixty-four, and which ones followed how long the host
+/// had taken over the window before. The tests of a long window set their
+/// own length, and the test of the resize none (`ZInject::window_ops`).
+#[cfg(target_os = "linux")]
+fn whole_windows(inject: &supdb::ZInject) {
+    inject
+        .window_ops
+        .store(64, std::sync::atomic::Ordering::Release);
+}
+
 /// A store under `Auto` through the seam, loaded with twenty thousand keys
 /// and ticked twice with the budget and the group's refault rate given,
 /// with the price of a fault set so a window's faults cost something.
@@ -7698,6 +7714,7 @@ fn auto_store_loaded(
     // eight, the census stopped with it, and the faults it was to count
     // went uncounted. Under `checked` the line is at 0.05.
     inject.set_decode_cost(DECODE_5US);
+    whole_windows(&inject);
     inject.advance(std::time::Duration::from_millis(1));
     // The purchase as the rent makes it: the builds ahead at landing
     // (`Options::zpages_land_pct`, on as shipped) buy by attach, and they
@@ -8601,11 +8618,8 @@ fn a_cold_start_is_not_a_capacity_miss() {
     assert!(!drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 2, 20));
     let c = db.zpage_counts();
     assert_eq!((c.phase, c.sel_builds, c.builds), (1, 0, 0), "{c:?}");
-    // A long window's faults are its stamped reads' scaled to its reads,
-    // and the read that closes each window, which faults nothing, is
-    // stamped in some: nine tenths of the faults taken, at the least.
     assert!(
-        c.census_read_faults >= 640 * 20 * 9 / 10,
+        c.census_read_faults >= 640 * 20,
         "the faults were counted: {c:?}"
     );
     drop(r);
@@ -9183,6 +9197,7 @@ fn the_controller_leaves_a_store_under_a_cipher_raw_where_it_is_told_to() {
     inject.set_refault_rate(1_000_000.0);
     inject.set_fault_cost(FAULT_1MS);
     inject.set_decode_cost(DECODE_5US);
+    whole_windows(&inject);
     inject.advance(std::time::Duration::from_millis(1));
     let mut db = Db::create(
         &dir,
@@ -9445,6 +9460,7 @@ fn form_files_an_earlier_open_left_under_a_cipher_are_dormant_and_then_attached(
     inject.set_refault_rate(1_000_000.0);
     inject.set_fault_cost(FAULT_1MS);
     inject.set_decode_cost(DECODE_5US);
+    whole_windows(&inject);
     inject.advance(std::time::Duration::from_millis(1));
     let db = Db::open(
         &dir,
@@ -12476,10 +12492,11 @@ fn the_writers_reads_are_counted_by_the_census_and_only_its_reads() {
 }
 
 /// Closes the handle's window in progress: three ticks, then one read,
-/// which closes it and opens the next, then the tick that sums it. The
-/// windows after a handle's first are a hundred milliseconds of its
-/// wall, far more operations than a test makes, so a test closes them
-/// this way. The closing read takes no fault: it is the first read of
+/// which closes it and opens the next, then the tick that sums it. A
+/// window here is sixty-four operations (`whole_windows`), and a
+/// stretch's last, short of them, is closed this way; so is a long
+/// window, which is more operations than a test makes. The closing read
+/// takes no fault: it is the first read of
 /// the next window, and a fault on it made every window of a hot set
 /// that faults nothing read a fault in sixty-five, over the suspect
 /// threshold of an optimized build and under the dev profile's, so E2
@@ -12563,8 +12580,7 @@ fn windows_with_commits_count_for_the_rate_and_not_for_the_price_of_a_fault() {
     }
     close_window_faulting(&db, &r, &keys[0]);
     let c2 = db.zpage_counts();
-    // One window, or more where the windows before ran long under load
-    // and the resize cut this stretch in two: all of them commit-free.
+    // Windows of sixty-four, all of them commit-free.
     assert!(c2.census_windows > c.census_windows, "{c2:?}");
     assert_eq!(
         c2.census_commit_windows, c.census_commit_windows,
@@ -13059,10 +13075,11 @@ fn a_window_of_both_classes_sums_the_stamps_of_both() {
 }
 
 /// A long window counts each class by its own stamps, scaled to the
-/// class's operations, and the stamps fall at no fixed place. One
-/// operation in sixteen is stamped, its faults read at its two ends, and
-/// a class's faults are its stamped operations' over their count, times
-/// its operations. Counted off one in sixteen, a handle whose operations
+/// class's operations, and the stamps fall at no fixed place. Past the
+/// window's first sixty-four, one operation in sixteen is stamped, its
+/// faults read at its two ends, and a class's faults there are its
+/// stamped operations' over their count, times its operations. Counted
+/// off one in sixteen, a handle whose operations
 /// repeat with a period sixteen divides was stamped at one place of the
 /// period for as long as it ran, and a class that never stood there was
 /// never read: a scan and then reads, at a period of two, of four and of
@@ -13071,8 +13088,9 @@ fn a_window_of_both_classes_sums_the_stamps_of_both() {
 /// the stamps take both classes: in a window closed through the ticks at
 /// four thousand and ninety-seven operations every operation of both
 /// classes is counted and every fault, to the fault, since the operations
-/// of a class fault alike -- a scan five and a read one; the stamps are an
-/// operation in sixteen in the mean; and the wall and the CPU, which the
+/// of a class fault alike -- a scan five and a read one; the stamps past
+/// the first sixty-four are an operation in sixteen in the mean; and the
+/// wall and the CPU, which the
 /// seam gives each stamp, are every operation's, so a fault is priced over
 /// the stamps' faults scaled as their wall is.
 #[cfg(target_os = "linux")]
@@ -13132,11 +13150,13 @@ fn a_long_window_counts_each_class_by_its_stamps_at_no_fixed_place() {
             (0, 0, 0),
             "a scan in {period}: {c:?}"
         );
-        // An operation in sixteen in the mean: between one in twenty-four
-        // and one in eleven of a window this long.
+        // The first sixty-four, and an operation in sixteen of the rest in
+        // the mean: between one in twenty-four and one in eleven of a
+        // window this long.
         let (ops, stamped) = (OPS + 1, c.census_stamped - b.census_stamped);
+        let (rest, drawn) = (ops - 64, stamped.saturating_sub(64));
         assert!(
-            (ops / 24..=ops / 11).contains(&stamped),
+            (rest / 24..=rest / 11).contains(&drawn),
             "a scan in {period}: {stamped} stamps of {ops}: {c:?}"
         );
         assert_eq!(
@@ -13163,15 +13183,18 @@ fn a_long_window_counts_each_class_by_its_stamps_at_no_fixed_place() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A class the stride stamped no operation of has operations and no
+/// A class none of whose operations was stamped has operations and no
 /// faults read: it counts for nothing, the window counts for the other
 /// class, and it is counted of both classes (`ZCounts::census_mixed`).
 /// Twelve long windows of two thousand reads with a fault each and one
-/// scan with five among them, at a place of its own in each: a window
-/// whose stamps took the scan counts it and its five faults, a window
-/// whose stamps did not counts no scan and is counted mixed, and the reads
-/// are counted whole either way. A stamp in sixteen takes one scan in
-/// sixteen, so some window of the twelve is mixed.
+/// scan with five among them, past the window's first sixty-four and at a
+/// place of its own in each: a window whose stamps took the scan counts
+/// it and its five faults, a window whose stamps did not counts no scan
+/// and is counted mixed, and the reads are counted whole either way. A
+/// stamp in sixteen takes one scan in sixteen, so some window of the
+/// twelve is mixed. And twelve with the scan among the first sixty-four,
+/// which are stamped every one: the scan and its five faults counted in
+/// every window, and none mixed.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_class_with_no_stamp_in_a_window_counts_for_nothing() {
@@ -13220,68 +13243,149 @@ fn a_class_with_no_stamp_in_a_window_counts_for_nothing() {
     let c = db.zpage_counts();
     assert!(mixed >= 1, "a window whose stamps missed the scan: {c:?}");
     assert_eq!((c.census_mixed, c.sel_mixed), (mixed, mixed), "{c:?}");
+    for w in 0..12u64 {
+        let b = db.zpage_counts();
+        // The scan's place among the window's first sixty-four, after the
+        // read that opened it.
+        let place = (3 + w * 5) as usize;
+        reads(&r, &keys, &inject, place, &mut at, 1);
+        inject.add_faults(5);
+        r.scan(&keys[(at * 7) % keys.len()], 4, kv(&mut |_, _| {}))
+            .unwrap();
+        reads(&r, &keys, &inject, READS as usize - place, &mut at, 1);
+        close_window_faulting(&db, &r, &keys[0]);
+        let c = db.zpage_counts();
+        assert_eq!(
+            (
+                c.census_windows - b.census_windows,
+                c.census_reads - b.census_reads,
+                c.census_read_faults - b.census_read_faults,
+                c.census_scans - b.census_scans,
+                c.census_scan_faults - b.census_scan_faults,
+                c.census_mixed - b.census_mixed,
+                c.census_moved,
+            ),
+            (1, READS + 1, READS + 1, 1, 5, 0, 0),
+            "window {w}, the scan among the first sixty-four: {c:?}"
+        );
+    }
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A window's first operation is stamped at one chance in sixteen, as
-/// any other of a long window is. Stamped always, it stood for sixteen:
-/// a handle that sits idle and then reads, whose first read faults where
-/// the ninety-nine after it do not, read a fault in seven where it took
-/// one in a hundred. Forty such windows, sized for thousands and closed
-/// through the ticks, take forty faults, and the census counts under
-/// three hundred: stamped always, the forty first reads over some seven
-/// stamps a window were some six hundred.
+/// A long window's first sixty-four operations are stamped every one and
+/// stand for themselves, and the ones after them, stamped one in sixteen,
+/// stand for each other: the two are summed apart (`ZBUSY_HEAD`). Stamped
+/// always and scaled with the rest, a window's first operations stood for
+/// sixteen each: a handle that sits idle and then reads, whose first
+/// reads fault where the ones after them do not, read sixteen faults for
+/// each it took. Windows of two thousand reads, sized for eight thousand
+/// and closed through the ticks, the seam giving each stamp its wall and
+/// its CPU: where the first sixty-four fault, at a thousand nanoseconds
+/// of wall and a hundred of CPU, and the rest do not, at ten and one, the
+/// window counts sixty-four faults and the wall and the CPU of sixty-four
+/// of the one and a thousand nine hundred and thirty-six of the other;
+/// and the other way round where the rest fault and the first do not. A
+/// read that hit is the least a window's stamps took in the mean, its
+/// first sixty-four's and the drawn ones' together.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_windows_first_operation_is_stamped_as_any_other() {
-    let (dir, db, model, inject) = suspect_store("census-first-op");
-    inject
-        .window_ops
-        .store(8192, std::sync::atomic::Ordering::Release);
+fn a_long_windows_first_sixty_four_stand_for_themselves() {
+    use std::sync::atomic::Ordering::Release;
+    const OPS: u64 = 2000;
+    const HEAD: u64 = 64;
+    // The faults a read, and a stamp's wall and its CPU, ns.
+    type Kind = (u64, u64, u64);
+    const DEAR: Kind = (1, 1_000, 100);
+    const CHEAP: Kind = (0, 10, 1);
+    let (dir, db, model, inject) = suspect_store("census-head");
+    // Windows of eight thousand, which the ticks close; no price of a
+    // fault on the seam, so the busy wall is the stamps'.
+    inject.window_ops.store(8192, Release);
+    inject.fault_cost_ns.store(0, Release);
     let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
     let r = db.reader().unwrap();
     let mut at = 0usize;
-    for _ in 0..40 {
-        // The read that closes the window before, three ticks old, and
-        // opens this one: the one read of the hundred that faults.
-        reads(&r, &keys, &inject, 1, &mut at, 1);
-        reads(&r, &keys, &inject, 99, &mut at, 0);
+    let priced = |(_, wall, cpu): Kind| {
+        inject.op_wall_ns.store(wall, Release);
+        inject.op_cpu_ns.store(cpu, Release);
+    };
+    // What a window added, and the CPU a stamp of it took in the mean.
+    let counted = |b: &supdb::db::ZCounts, (head, rest): (Kind, Kind)| -> f64 {
+        let c = db.zpage_counts();
+        let of = |k: fn(Kind) -> u64| HEAD * k(head) + (OPS - HEAD) * k(rest);
+        assert_eq!(
+            (
+                c.census_windows - b.census_windows,
+                c.census_reads - b.census_reads,
+                c.census_read_faults - b.census_read_faults,
+                c.census_busy_ns - b.census_busy_ns,
+                c.census_cpu_ns - b.census_cpu_ns,
+                c.census_mixed,
+                c.census_moved,
+            ),
+            (1, OPS, of(|k| k.0), of(|k| k.1), of(|k| k.2), 0, 0),
+            "the first sixty-four at {head:?} and the rest at {rest:?}: {c:?}"
+        );
+        // The first sixty-four, and between one in twenty-four and one in
+        // eleven of the rest.
+        let stamped = c.census_stamped - b.census_stamped;
+        let drawn = stamped.saturating_sub(HEAD);
+        assert!(
+            ((OPS - HEAD) / 24..=(OPS - HEAD) / 11).contains(&drawn),
+            "{stamped} stamps of {OPS}: {c:?}"
+        );
+        (HEAD * head.2 + drawn * rest.2) as f64 / stamped as f64
+    };
+    let plan = [(DEAR, CHEAP), (CHEAP, DEAR), (DEAR, CHEAP), (CHEAP, DEAR)];
+    let mut before = db.zpage_counts();
+    let mut least = f64::MAX;
+    for (i, &(head, rest)) in plan.iter().enumerate() {
+        // The window's first sixty-four, the first of which closes the
+        // window before, three ticks old; and the tick that sums that one.
+        priced(head);
+        reads(&r, &keys, &inject, HEAD as usize, &mut at, head.0);
+        wait_steps(&db, 1);
+        if i > 0 {
+            least = least.min(counted(&before, plan[i - 1]));
+        }
+        before = db.zpage_counts();
+        priced(rest);
+        reads(&r, &keys, &inject, (OPS - HEAD) as usize, &mut at, rest.0);
         wait_steps(&db, 3);
     }
+    // The last closed, by an operation of a class it had none of.
     r.scan(&keys[0], 2, kv(&mut |_, _| {})).unwrap();
     wait_steps(&db, 1);
+    least = least.min(counted(&before, plan[plan.len() - 1]));
     let c = db.zpage_counts();
-    // A window of a hundred with no stamp at all is one in six hundred.
     assert!(
-        (36..=40).contains(&c.census_windows),
-        "the windows counted: {c:?}"
-    );
-    assert_eq!(
-        (c.census_reads, c.census_mixed, c.census_moved),
-        (100 * c.census_windows, 0, 0),
-        "{c:?}"
-    );
-    assert!(
-        c.census_read_faults < 300,
-        "forty faults taken, a window's first read among its stamps one time in sixteen: {c:?}"
+        (c.census_t_hit_ns as f64 - least).abs() <= 1.0,
+        "a read that hit, {least} ns by every stamp of the window that read least: {c:?}"
     );
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A window none of whose operations was stamped has nothing read, and
-/// counts for nothing: no window, no operation, and no window of both
-/// classes. A handle whose window was sized for thousands and then makes
-/// two reads in three ticks, sixty times over: each window that counts has
-/// its two reads and their two faults, whichever of them was stamped, and
-/// some window of the sixty had neither stamped and is no window.
+/// A long window closed after a few operations has every one of them
+/// read. A window sized for thousands that the ticks close after two
+/// reads -- a handle that slowed -- drew its stamps one in sixteen, so
+/// most such windows had no stamp and were no windows, and where the
+/// controller took sixty-four operations a second for evidence, four of
+/// them were read. The first sixty-four are stamped every one
+/// (`ZBUSY_HEAD`): sixty windows of two reads with a fault each are sixty
+/// windows, a hundred and twenty reads, as many faults and as many
+/// stamps. And a window of sixty-six reads has its first sixty-four
+/// counted with their faults whether the draws took either of the two
+/// after them or neither: the two count, with theirs, where a draw took
+/// one, and for nothing where none did, and the window is of one class
+/// either way.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_window_with_no_operation_stamped_counts_for_nothing() {
-    let (dir, db, model, inject) = suspect_store("census-none-stamped");
+fn a_long_window_closed_after_a_few_operations_reads_every_one() {
+    let (dir, db, model, inject) = suspect_store("census-few");
     inject
         .window_ops
         .store(8192, std::sync::atomic::Ordering::Release);
@@ -13296,15 +13400,45 @@ fn a_window_with_no_operation_stamped_counts_for_nothing() {
     // The sixtieth closed, by an operation of a class it had none of.
     r.scan(&keys[0], 2, kv(&mut |_, _| {})).unwrap();
     wait_steps(&db, 1);
-    let c = db.zpage_counts();
-    assert!(
-        (1..60).contains(&c.census_windows),
-        "some window stamped and some not: {c:?}"
-    );
+    let b = db.zpage_counts();
     assert_eq!(
-        (c.census_reads, c.census_read_faults, c.census_scans),
-        (2 * c.census_windows, 2 * c.census_windows, 0),
-        "{c:?}"
+        (
+            b.census_windows,
+            b.census_reads,
+            b.census_read_faults,
+            b.census_stamped,
+            b.census_scans,
+        ),
+        (60, 120, 120, 120, 0),
+        "{b:?}"
+    );
+    assert_eq!((b.census_mixed, b.census_moved), (0, 0), "{b:?}");
+    // Forty windows of sixty-six, the first of which closes the scan's.
+    wait_steps(&db, 3);
+    for _ in 0..40 {
+        reads(&r, &keys, &inject, 66, &mut at, 1);
+        wait_steps(&db, 3);
+    }
+    r.scan(&keys[0], 2, kv(&mut |_, _| {})).unwrap();
+    wait_steps(&db, 1);
+    let c = db.zpage_counts();
+    let reads_counted = c.census_reads - b.census_reads;
+    assert_eq!(
+        (
+            c.census_windows - b.census_windows,
+            c.census_read_faults - b.census_read_faults,
+            c.census_scans,
+            c.census_scan_faults,
+        ),
+        (41, reads_counted, 1, 0),
+        "forty windows and the scan's, a fault a read counted: {c:?}"
+    );
+    // Each window's sixty-four, and the two after them in some windows
+    // and not in others.
+    let past = reads_counted - 40 * 64;
+    assert!(
+        past.is_multiple_of(2) && (2..80).contains(&past),
+        "{reads_counted} reads counted of forty windows of sixty-six: {c:?}"
     );
     assert_eq!((c.census_mixed, c.census_moved), (0, 0), "{c:?}");
     drop(r);
@@ -13427,11 +13561,12 @@ fn a_window_with_a_stamped_operation_unread_at_either_end_is_dropped() {
 }
 
 /// Every operation of a window under a thousand and twenty-four is
-/// stamped, and one in sixteen of a window that long (`ZBUSY_SAMPLED_FROM`,
+/// stamped, and of a window that long its first sixty-four and one in
+/// sixteen of the rest (`ZBUSY_SAMPLED_FROM`, `ZBUSY_HEAD`,
 /// `ZBUSY_STRIDE`): a window of a thousand and twenty-three reads has as
 /// many stamps, and the window of a thousand and twenty-four after it
-/// between one in sixty-four and one in four, which sixty-four drawn at
-/// one chance in sixteen are far inside.
+/// sixty-four and between one in twenty-four and one in eleven of its
+/// other nine hundred and sixty.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_window_is_stamped_whole_under_a_thousand_and_twenty_four_operations() {
@@ -13471,7 +13606,7 @@ fn a_window_is_stamped_whole_under_a_thousand_and_twenty_four_operations() {
     );
     let stamped = c.census_stamped - b.census_stamped;
     assert!(
-        (1024 / 64..1024 / 4).contains(&stamped),
+        (960 / 24..=960 / 11).contains(&stamped.saturating_sub(64)),
         "{stamped} stamps of 1024: {c:?}"
     );
     assert_eq!((c.census_mixed, c.census_moved), (0, 0), "{c:?}");
@@ -13563,29 +13698,54 @@ fn a_scan_asks_ahead_while_its_handles_scans_fault_one_in_twenty() {
     assert!(asks(), "the word stands: {:?}", db.zpage_counts());
     window(10, 0, 0);
     assert!(!asks(), "and stands off: {:?}", db.zpage_counts());
-    // In a long window the scans stamped say, one in sixteen of them, by
-    // their own faults over their own count: eight hundred scans with a
-    // fault at every other are some fifty stamped with some twenty-five
-    // faults, and ask, where those faults over the eight hundred are under
-    // one in twenty. The window before the long one closed, the long one
-    // opened; then the long one closed and a short one opened.
+    // In a long window the scans say as the window counts them: those
+    // among its first sixty-four operations for themselves, and the ones
+    // after them by their stamps, one in sixteen, scaled to their count.
+    // A read and sixty-three scans that fault nothing, then eight hundred
+    // scans with a fault at every other: some fifty of the eight hundred
+    // are stamped, with some twenty-five faults, which scaled are four
+    // hundred, and the walks ask; the stamps' faults unscaled are under
+    // one in twenty of the scans, and the first sixty-four's are none.
+    // The window before the long one closed, the long one opened; then
+    // the long one closed and a short one opened.
     let long = |n: u64| {
         inject
             .window_ops
             .store(n, std::sync::atomic::Ordering::Release)
     };
+    let scans = |n: usize, faulting: fn(usize) -> bool| {
+        for i in 0..n {
+            if faulting(i) {
+                inject.add_faults(1);
+            }
+            r.scan(&keys[(i * 13) % keys.len()], 2, kv(&mut |_, _| {}))
+                .unwrap();
+        }
+    };
     long(8192);
     close_window(&db, &r, &keys[0]);
-    for i in 0..800 {
-        if i % 2 == 0 {
-            inject.add_faults(1);
-        }
-        r.scan(&keys[(i * 13) % keys.len()], 2, kv(&mut |_, _| {}))
-            .unwrap();
-    }
+    scans(63, |_| false);
+    scans(800, |i| i % 2 == 0);
     long(512);
     close_window(&db, &r, &keys[0]);
     assert!(asks(), "the stamped scans' own: {:?}", db.zpage_counts());
+    // And the other way: the walks asking, then a read and sixty-three
+    // scans with a fault each and three thousand with none, which are
+    // sixty-three faults in three thousand and sixty-three scans and ask
+    // nothing; the first sixty-four's alone are a fault a scan, and every
+    // stamp's faults over the stamps are one in four.
+    window(0, 20, 1);
+    long(8192);
+    close_window(&db, &r, &keys[0]);
+    scans(63, |_| true);
+    scans(3000, |_| false);
+    long(512);
+    close_window(&db, &r, &keys[0]);
+    assert!(
+        !asks(),
+        "sixty-three faults in three thousand scans: {:?}",
+        db.zpage_counts()
+    );
     let c = db.zpage_counts();
     assert_eq!((c.gate, c.census_moved), (2, moved), "{c:?}");
     drop(r);
@@ -15946,8 +16106,9 @@ fn a_form_the_parsing_encoder_wrote_over_short_matches_answers_as_the_model() {
 }
 
 /// The census window's busy wall and its CPU are taken from one operation
-/// in sixteen once a window is a thousand operations long, and from every
-/// operation of a shorter window. A window closed by its count
+/// in sixteen past the first sixty-four once a window is a thousand
+/// operations long, and from every operation of a shorter window. A
+/// window closed by its count
 /// has its reads' wall alone, so the window after it is a hundred
 /// milliseconds of reads, tens of thousands through the compact form of a
 /// small store, whatever length the drive to COMPACT left; windows closed
@@ -15970,6 +16131,12 @@ fn the_census_stamps_a_long_windows_wall_on_one_operation_in_sixteen() {
     const STAMP_CPU_NS: u64 = 100;
     let (dir, db, _model, inject, r, keys, mut at) =
         compact_store_with("census-sample-true", 1 << 20, |_| {});
+    // The window's length the engine's own from here on, resized toward a
+    // hundred milliseconds of the host's wall, where the fixture pinned it
+    // (`whole_windows`).
+    inject
+        .window_ops
+        .store(0, std::sync::atomic::Ordering::Release);
     // The seam's price of a fault cleared, so a window's busy wall is the
     // stamps' own and not the faults'; no faults are injected.
     inject
@@ -16018,12 +16185,14 @@ fn the_census_stamps_a_long_windows_wall_on_one_operation_in_sixteen() {
         );
         windows.push((dr, ds, dbusy, dcpu, dw));
     }
-    // One read in sixteen is stamped in the mean, each drawn by itself:
-    // between one read in twenty-four and one in eleven of four thousand.
+    // Past a window's first sixty-four, one read in sixteen is stamped in
+    // the mean, each drawn by itself: between one read in twenty-four and
+    // one in eleven of four thousand.
     for &(dr, ds, _, _, dw) in &windows {
+        let (rest, drawn) = (dr.saturating_sub(64 * dw), ds.saturating_sub(64 * dw));
         assert!(
-            ds * 24 >= dr && ds * 11 <= dr,
-            "one read in sixteen stamped: {ds} of {dr} in {dw} windows; {windows:?}"
+            drawn * 24 >= rest && drawn * 11 <= rest,
+            "one read in sixteen stamped past the first sixty-four: {ds} of {dr} in {dw} windows; {windows:?}"
         );
     }
     let median = |of: fn(&(u64, u64, u64, u64, u64)) -> f64| {

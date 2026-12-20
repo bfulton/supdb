@@ -1239,12 +1239,12 @@ pub struct ZCounts {
     pub sel_trials_back: u64,
     /// The census (`ZWindow`), summed over the handles' slots: the
     /// windows that counted, the ones with a commit inside, the ones of
-    /// both classes that counted for one (`census_mixed`: the stride
-    /// stamped no operation of the other) and the ones dropped
+    /// both classes that counted for one (`census_mixed`: none of the
+    /// other's operations was stamped) and the ones dropped
     /// as moved, and by class the
     /// operations of the windows that counted and their major faults:
     /// the stamped operations' own, scaled to the class's operations
-    /// where the stride skipped some; then the costs the
+    /// where the draws skipped some; then the costs the
     /// tick last measured, nanoseconds (0: none): a fault, a point read
     /// and a scan that hit under the raw form, and a point read and a
     /// scan through the compact form; and what the selector holds of
@@ -1259,7 +1259,7 @@ pub struct ZCounts {
     pub census_scan_faults: u64,
     /// Over the windows that counted: the operations whose wall and CPU
     /// were stamped, and the busy wall and the CPU of the
-    /// windows with no commit inside, nanoseconds, scaled where the stride
+    /// windows with no commit inside, nanoseconds, scaled where the draws
     /// skipped operations.
     pub census_stamped: u64,
     pub census_busy_ns: u64,
@@ -34772,13 +34772,14 @@ struct ZWindow {
     lost: bool,
     /// The keys the window's scans emitted, for the mean scan length.
     skeys: u64,
-    /// The wall at the open, and by class, a read's first and a scan's
-    /// second, the stamped operations' busy wall and their thread's CPU,
-    /// ns, and their thread's major faults.
+    /// The wall at the open, and the stamped operations' sums, the
+    /// head's first and the tail's second (`head`): their busy wall, ns,
+    /// and, by class within each, a read's first and a scan's second,
+    /// their thread's CPU, ns, and their thread's major faults.
     opened: std::time::Instant,
     busy: [u64; 2],
-    opcpu: [u64; 2],
-    opflt: [u64; 2],
+    opcpu: [[u64; 2]; 2],
+    opflt: [[u64; 2]; 2],
     /// The operation in progress began at, by the wall, by its thread's
     /// CPU clock and by its thread's major faults (`u64::MAX`: unread),
     /// and whether it is one the window counted: the
@@ -34788,12 +34789,18 @@ struct ZWindow {
     c0: u64,
     f0: u64,
     counting: bool,
-    /// The stamps' stride this window: one operation in `stride` is
-    /// stamped, its wall, its CPU and its faults read at its two ends,
-    /// and `sampled` stamped so far, by class. Where the stride skips
-    /// any, each operation is stamped or not by a draw (`zdrawn`) from
-    /// `draw`, the handle's from its making.
-    stride: u32,
+    /// The window's head and its tail. The head is the operations
+    /// stamped every one, their wall, their CPU and their faults read at
+    /// their two ends: all of a window under `ZBUSY_SAMPLED_FROM`
+    /// operations and the first `ZBUSY_HEAD` of a longer one. `head` of
+    /// them are still to come and `hops` have begun, by class. The tail
+    /// is a longer window's operations after its head, stamped one in
+    /// `ZBUSY_STRIDE`, each by a draw (`zdrawn`) from `draw`, the
+    /// handle's from its making; `sampled` of them are stamped so far, by
+    /// class, and `tail` says the operation in progress is one of them.
+    head: u32,
+    hops: [u32; 2],
+    tail: bool,
     sampled: [u32; 2],
     draw: u32,
 }
@@ -34807,18 +34814,29 @@ const ZWINDOW_TARGET: std::time::Duration = std::time::Duration::from_millis(100
 /// closes at its next operation whatever its countdown says: two to
 /// three hundred milliseconds, so a sparse handle's window closes too.
 const ZWINDOW_TICKS: u64 = 3;
-/// One operation in this many is stamped in a
-/// window of `ZBUSY_SAMPLED_FROM` operations or more, drawn and not
-/// counted off (`zdrawn`);
-/// every operation of a shorter window is stamped. A stamp is four calls
-/// into the kernel, two of the thread's CPU clock and two of its faults
-/// (`zstamp`, `Reader::zcensus_faults`): 191-200 ns a read of the clock
-/// and 160-165 ns a read of the faults where MySup was measured, 0.72 µs
-/// a stamp by their sum, which is under three quarters of a millisecond
-/// of the hundred a window of 1023 lasts, and 45 ns an operation of a
-/// longer one.
+/// One operation in this many is stamped in the tail of a window of
+/// `ZBUSY_SAMPLED_FROM` operations or more, drawn and not counted off
+/// (`zdrawn`); every operation of a shorter window is stamped, and the
+/// first `ZBUSY_HEAD` of a longer one. A stamp is four calls into the
+/// kernel, two of the thread's CPU clock and two of its faults (`zstamp`,
+/// `Reader::zcensus_faults`): 191-200 ns a read of the clock and
+/// 160-165 ns a read of the faults where MySup was measured, 0.72 µs a
+/// stamp by their sum, which is under three quarters of a millisecond of
+/// the hundred a window of 1023 lasts, and for a longer one 46 µs for its
+/// head and 45 ns an operation after it.
 const ZBUSY_STRIDE: u32 = 16;
 const ZBUSY_SAMPLED_FROM: u32 = 1024;
+/// The operations a long window stamps every one before it draws: the
+/// least the controller takes for evidence (`zselect::MIN_EVIDENCE_OPS`),
+/// so that what it takes is operations read. A window sized for a
+/// thousand operations or more that the ticks close after a few -- a
+/// handle that slowed, a window the ticks close -- drew one stamp in
+/// sixteen of them: four of sixty-five, and none of one such window in
+/// sixty-six, and a second of sixty-four operations counted was four
+/// read. The head and the tail are summed apart, each scaled by its own
+/// stamps, so the head's operations stand for themselves and no more
+/// (`zdrawn`).
+const ZBUSY_HEAD: u32 = zselect::MIN_EVIDENCE_OPS as u32;
 /// A handle's scans ask for the pages they will cross after their first
 /// (`zfile::ZMemo::asks_ahead`) where the scans of its last window that
 /// counted any took one fault in this many or more: the design's 3.5,
@@ -34831,17 +34849,17 @@ const ZBUSY_SAMPLED_FROM: u32 = 1024;
 /// the kernel a scan for pages that are there.
 const ZSCAN_AHEAD_PER: u64 = 20;
 
-/// Whether an operation of a window whose stride skips any is stamped:
-/// one chance in `stride`, drawn for each operation by itself, the
-/// window's first as any other. Counted off one in sixteen, a handle
+/// Whether an operation of a long window's tail is stamped: one chance in
+/// `stride`, drawn for each operation by itself. Counted off one in
+/// sixteen, a handle
 /// whose operations repeat with a period sixteen divides -- a read by key
 /// and a range by turns, or three and one -- was stamped at one place of
 /// its period for as long as it ran, and the operations of its other
 /// class were never read at all. And a window's first operation, stamped
-/// always, stood for sixteen of them: the first operation of a handle
-/// that had sat idle, which faults where the ones after it do not, read
-/// as sixteen faults. `draw` is the handle's word, stepped at each draw
-/// (xorshift) and never zero.
+/// always and scaled with the rest, stood for sixteen of them: the first
+/// operation of a handle that had sat idle, which faults where the ones
+/// after it do not, read as sixteen faults. `draw` is the handle's word,
+/// stepped at each draw (xorshift) and never zero.
 #[inline]
 fn zdrawn(draw: &mut u32, stride: u32) -> bool {
     let mut x = *draw;
@@ -34886,13 +34904,15 @@ impl ZWindow {
             skeys: 0,
             opened: now,
             busy: [0; 2],
-            opcpu: [0; 2],
-            opflt: [0; 2],
+            opcpu: [[0; 2]; 2],
+            opflt: [[0; 2]; 2],
             t0: now,
             c0: 0,
             f0: 0,
             counting: false,
-            stride: 1,
+            head: 0,
+            hops: [0; 2],
+            tail: false,
             sampled: [0; 2],
             draw: 0x9e37_79b9,
         }
@@ -38985,13 +39005,21 @@ impl Reader {
             w.reads += 1;
         }
         w.down -= 1;
-        // One operation in the window's stride is stamped: every one of
-        // a short window and one in `stride` of a long one, drawn
-        // (`zdrawn`). Its thread's faults are read here and again at its
-        // end, outside the two clocks' spans (`zstamp`).
-        w.counting = w.stride == 1 || zdrawn(&mut w.draw, w.stride);
+        // The head's operations are stamped every one, and one in
+        // `ZBUSY_STRIDE` of the tail's, drawn (`zdrawn`). A stamped
+        // operation's thread's faults are read here and again at its end,
+        // outside the two clocks' spans (`zstamp`).
+        w.tail = w.head == 0;
+        w.counting = if w.tail {
+            let drawn = zdrawn(&mut w.draw, ZBUSY_STRIDE);
+            w.sampled[usize::from(scan)] += u32::from(drawn);
+            drawn
+        } else {
+            w.head -= 1;
+            w.hops[usize::from(scan)] += 1;
+            true
+        };
         if w.counting {
-            w.sampled[usize::from(scan)] += 1;
             w.f0 = self.zcensus_faults().unwrap_or(u64::MAX);
             (w.c0, w.t0) = zstamp();
         }
@@ -39065,16 +39093,16 @@ impl Reader {
         };
         // The operation that ends is the handle's outermost: one begun
         // inside it began nothing of the census's (`zcensus_outermost`).
-        let c = usize::from(w.scan);
-        w.busy[c] = w.busy[c].saturating_add(wall.as_nanos().min(u64::MAX as u128) as u64);
-        w.opcpu[c] = w.opcpu[c].saturating_add(cpu);
+        let (h, c) = (usize::from(w.tail), usize::from(w.scan));
+        w.busy[h] = w.busy[h].saturating_add(wall.as_nanos().min(u64::MAX as u128) as u64);
+        w.opcpu[h][c] = w.opcpu[h][c].saturating_add(cpu);
         // The operation's faults: its thread's at its end less its
         // thread's at its start, one thread's, since an operation holds
         // the handle from the one to the other. Unread at either end, the
         // window has a stamped operation whose faults nobody knows.
         match f1 {
             Some(f1) if w.f0 != u64::MAX => {
-                w.opflt[c] = w.opflt[c].saturating_add(f1.saturating_sub(w.f0));
+                w.opflt[h][c] = w.opflt[h][c].saturating_add(f1.saturating_sub(w.f0));
             }
             _ => w.lost = true,
         }
@@ -39111,11 +39139,12 @@ impl Reader {
             w.n = n.clamp(ZWINDOW_MIN, ZWINDOW_MAX);
         }
         w.down = w.n;
-        w.stride = if w.n >= ZBUSY_SAMPLED_FROM {
-            ZBUSY_STRIDE
+        w.head = if w.n >= ZBUSY_SAMPLED_FROM {
+            ZBUSY_HEAD
         } else {
-            1
+            w.n
         };
+        w.hops = [0; 2];
         w.sampled = [0; 2];
         w.reads = 0;
         w.scans = 0;
@@ -39126,8 +39155,8 @@ impl Reader {
         w.skeys = 0;
         w.opened = now;
         w.busy = [0; 2];
-        w.opcpu = [0; 2];
-        w.opflt = [0; 2];
+        w.opcpu = [[0; 2]; 2];
+        w.opflt = [[0; 2]; 2];
         w.t0 = now;
     }
 
@@ -39173,15 +39202,13 @@ impl Reader {
             bump(&s.zcmoved, 1);
             return;
         }
-        // A window with no operation, or with none stamped -- a few
-        // operations of a window sized for many, closed through the ticks
-        // -- has nothing read and counts for nothing.
-        let stamped = u64::from(w.sampled[0]) + u64::from(w.sampled[1]);
-        if ops == 0 || stamped == 0 {
+        // A window with no operation has nothing read and counts for
+        // nothing; one with any has its first stamped (`ZBUSY_HEAD`).
+        if ops == 0 {
             return;
         }
         // A sum over `of` stamped operations, scaled to the `to`
-        // operations they stand for where the stride skipped some.
+        // operations they stand for where the draws skipped some.
         let scale = |sum: u64, to: u64, of: u64| {
             if of > 0 && of < to {
                 (u128::from(sum) * u128::from(to) / u128::from(of)).min(u128::from(u64::MAX)) as u64
@@ -39189,54 +39216,68 @@ impl Reader {
                 sum
             }
         };
-        // By class, the operations and their faults: the class's stamped
-        // operations' faults scaled to its operations. A class the stride
-        // stamped no operation of has operations and no faults read, and
-        // counts for nothing: the window is of both classes and counts
-        // for the other.
-        let by_class = |c: usize, ops: u32| {
+        // The tail's operations, by class and together, and its stamps:
+        // what the window began less its head. The window's stamps are
+        // the head's operations and the tail's stamps.
+        let tops = [
+            u64::from(w.reads - w.hops[0]),
+            u64::from(w.scans - w.hops[1]),
+        ];
+        let tail = tops[0] + tops[1];
+        let drawn = u64::from(w.sampled[0]) + u64::from(w.sampled[1]);
+        let stamped = u64::from(w.hops[0]) + u64::from(w.hops[1]) + drawn;
+        // By class, the operations and their faults: the head's, which
+        // are read every one, and the tail's where the draws stamped any
+        // of the class, its stamps' faults scaled to its operations. A
+        // class's operations in a tail that stamped none of them have no
+        // faults read and count for nothing; the window counts for the
+        // rest, and is of both classes and counts for one where a class
+        // had operations and none of them read.
+        let by_class = |c: usize| {
             let of = u64::from(w.sampled[c]);
-            if of == 0 {
-                (0u64, 0u64)
+            let (n, flt) = if of == 0 {
+                (0, 0)
             } else {
-                (u64::from(ops), scale(w.opflt[c], u64::from(ops), of))
-            }
+                (tops[c], scale(w.opflt[1][c], tops[c], of))
+            };
+            (u64::from(w.hops[c]) + n, w.opflt[0][c].saturating_add(flt))
         };
-        let (rops, rflt) = by_class(0, w.reads);
-        let (sops, sflt) = by_class(1, w.scans);
-        let partial = (w.reads > 0 && w.sampled[0] == 0) || (w.scans > 0 && w.sampled[1] == 0);
+        let (rops, rflt) = by_class(0);
+        let (sops, sflt) = by_class(1);
+        let partial = (w.reads > 0 && rops == 0) || (w.scans > 0 && sops == 0);
         // The handle's scans ask ahead from here on where this window's
-        // stamped scans took a fault in `ZSCAN_AHEAD_PER` or more, and ask
-        // nothing where they took fewer; a window that stamped no scan
-        // says nothing of them, and the word stands.
-        if w.sampled[1] > 0 {
+        // scans, as it counted them, took a fault in `ZSCAN_AHEAD_PER` or
+        // more, and ask nothing where they took fewer; a window that
+        // counted no scan says nothing of them, and the word stands.
+        if sops > 0 {
             self.zmemo
-                .set_ahead(w.opflt[1].saturating_mul(ZSCAN_AHEAD_PER) >= u64::from(w.sampled[1]));
+                .set_ahead(sflt.saturating_mul(ZSCAN_AHEAD_PER) >= sops);
         }
-        // The stamped operations' sums, scaled to the window's operations
-        // where the stride skipped some: their wall, their CPU and their
-        // faults alike, which are of the same operations and so of the
-        // same span. Of
-        // both classes together: the stride takes one operation in so
-        // many whatever its class, so the sum of the stamps over their
-        // count is the window's mean, where a class with a few operations
+        // The stamped operations' sums over the window: the head's, and
+        // the tail's scaled to its operations where the draws skipped
+        // some. Their wall, their CPU and their faults alike, which are
+        // of the same operations and so of the same span. The tail is
+        // scaled of both classes together: a draw takes an operation
+        // whatever its class, so the sum of the tail's stamps over their
+        // count is the tail's mean, where a class with a few operations
         // and no stamp among them would have no mean of its own.
-        let scaled = |sum: u64| scale(sum, ops, stamped);
-        let flt = scaled(w.opflt[0].saturating_add(w.opflt[1]));
+        let whole = |head: u64, of_tail: u64| head.saturating_add(scale(of_tail, tail, drawn));
+        let both = |x: &[u64; 2]| x[0].saturating_add(x[1]);
+        let flt = whole(both(&w.opflt[0]), both(&w.opflt[1]));
         // The CPU of the window's operations, and of nothing their thread
         // did between them: read over the window whole, it was the
         // caller's work too, and a store inside a server, whose query is
         // tens of microseconds around a read of one, priced a read that
         // hit at the query and a fault at nothing, the busy wall less a
         // CPU that was mostly not its own.
-        let cpu = scaled(w.opcpu[0].saturating_add(w.opcpu[1]));
+        let cpu = whole(both(&w.opcpu[0]), both(&w.opcpu[1]));
         // The busy wall, or, under the seam's price of a fault, what the
         // operations would have spent faulting at that price.
         let busy = match self.opts.inject().and_then(|i| i.fault_cost()) {
             Some(cost) => {
                 cpu.saturating_add(flt.saturating_mul(cost.as_nanos().min(u64::MAX as u128) as u64))
             }
-            None => scaled(w.busy[0].saturating_add(w.busy[1])),
+            None => whole(w.busy[0], w.busy[1]),
         };
         if partial {
             bump(&s.zcmixed, 1);
@@ -39263,7 +39304,11 @@ impl Reader {
         // CPU over their count, which is the window's CPU over its
         // operations where it is of one class.
         for scan in [false, true] {
-            let (n, cpu) = (w.sampled[usize::from(scan)], w.opcpu[usize::from(scan)]);
+            let c = usize::from(scan);
+            let (n, cpu) = (
+                w.hops[c] + w.sampled[c],
+                w.opcpu[0][c].saturating_add(w.opcpu[1][c]),
+            );
             if n == 0 || cpu == 0 {
                 continue;
             }
