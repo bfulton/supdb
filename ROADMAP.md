@@ -2045,7 +2045,16 @@ such citation to its commit.
   worse; at `6aa5024a`, a change of documents and comments, nine worse
   at 0.976x to 0.991x with lmdb-nosync's leaning 0.974x to 0.987x; at
   `4ee1ec7f`, a change of the suite's reading of rows, 34 worse at
-  0.948x to 0.99x with no comparator cell worse. Done when the read
+  0.948x to 0.99x with no comparator cell worse. Four changes that put
+  nothing on a scan's path (cost green on each), each paired against
+  `c7c85406` or `7c577370` in `ci`, read scan-shaped cells of the
+  engine worse, `scan-lag entries_per_s_lag1pct` at 10,000 keys in
+  every one: `f23802e3` (run 50611546921) at 0.959x to 0.978x, with
+  rocksdb-tuned's same cell at 0.959x to 0.983x; `6c069e71` (run
+  50623135966) at 0.980x and 0.985x, and `8e864f77` (run 50601595819)
+  at 0.990x and 0.991x; `9727c985` (run 50607758747), 32 scan cells at
+  0.984x to 0.995x; `c7a787d9` (run 50614905598), 28 at 0.955x to
+  0.993x. Done when the read
   holds an engine cell to the lean of the comparators in its pass, and a
   red input pairs two builds of one engine and a moved suite.
 - [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
