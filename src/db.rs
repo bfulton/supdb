@@ -39352,7 +39352,7 @@ impl Reader {
             }
             return;
         }
-        self.isolation.set(isolation);
+        self.isolation_to(isolation);
         self.asked.set(isolation);
     }
 
@@ -39389,11 +39389,53 @@ impl Reader {
     }
 
     fn set_view(&self, v: View) {
-        self.isolation.set(v.isolation);
+        self.isolation_to(v.isolation);
         self.held.store(v.held, AtomicOrdering::Relaxed);
         self.log_bound.set(v.log);
         self.len_bound.set(v.len);
         self.wm.set(v.wm);
+    }
+
+    /// The handle's own isolation set to `to`, every change of it made
+    /// here. Out of `Dirty`, the handle's forms are past where its reads
+    /// read from here (`forms_past`).
+    #[inline(always)]
+    fn isolation_to(&self, to: Isolation) {
+        if self.isolation.get() == Isolation::Dirty && to != Isolation::Dirty {
+            self.forms_past();
+        }
+        self.isolation.set(to);
+    }
+
+    /// The handle leaves `Dirty` for a view a commit bounds: what its
+    /// block cache and its scan snapshot hold, and how far it says it
+    /// read the log for them (`FormsState::log_seen`), are dropped at its
+    /// next read of the log, which reads the log again from its start
+    /// (`log_behind`).
+    ///
+    /// A read under `Dirty` reads the log once, at its start, and walks
+    /// on under no watermark: a block it builds after that holds every
+    /// write made by then, past the position the forms name, and nothing
+    /// says which -- a write made inside the read's callback, or by a
+    /// writer on another thread, whose write is seen before it is logged.
+    /// A page under `Dirty` built the rest of its blocks after its
+    /// callback had taken a snapshot and the writer committed past it,
+    /// and the snapshot's reads, which found the log where the forms said
+    /// they were, answered the writes after it out of those blocks. Read
+    /// to the log's end, as a scan under `Dirty` with a batch staged
+    /// reads it, the forms said so, and the next read found them ahead
+    /// of it; read short of a write the walk saw, they said nothing.
+    ///
+    /// Said where the isolation changes, outside every read's walk, and
+    /// taken at the log's read (`sync_log`), which finds the forms ahead
+    /// of any position it reads to: no read under one isolation pays for
+    /// it. Out of line, as every change of isolation is.
+    #[cold]
+    #[inline(never)]
+    fn forms_past(&self) {
+        if self.slot.is_some() {
+            self.fs().log_seen.set(usize::MAX);
+        }
     }
 
     /// The handle's caller moves what its reads see to `isolation`, from
@@ -39541,7 +39583,7 @@ impl Reader {
                 self.asked.set(to.isolation);
             }
             _ => {
-                self.isolation.set(to.isolation);
+                self.isolation_to(to.isolation);
                 self.asked.set(to.isolation);
                 self.leave_by(by, census, true);
             }
@@ -39666,7 +39708,7 @@ impl Reader {
         self.log_bound.set(log);
         self.len_bound.set(len);
         self.wm.set(wm);
-        self.isolation.set(Isolation::Snapshot);
+        self.isolation_to(Isolation::Snapshot);
         self.asked.set(Isolation::Snapshot);
         self.snapshot_settle(slot);
     }
