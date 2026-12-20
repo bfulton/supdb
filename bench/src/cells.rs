@@ -1361,26 +1361,6 @@ mod tests {
         );
     }
 
-    /// The README's two shares, the first version's and today's engine's,
-    /// are what `bench cells` counts of the row they are read from: the one
-    /// row under `FIRST_RUNS`, which holds both engines' arms (`shares`).
-    #[test]
-    fn the_readmes_shares_are_what_the_cells_count() {
-        let bench = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let cells = of_runs(&bench.join(FIRST_RUNS), Scale::Quick).unwrap();
-        let sh = shares(&cells).expect("a row with the first version's arms");
-        let readme = std::fs::read_to_string(bench.join("../README.md")).unwrap();
-        let said = format!(
-            "On today's suite, the first version wins {}% of cells. Today's engine wins {}%.",
-            sh.percent(sh.first),
-            sh.percent(sh.today)
-        );
-        assert!(
-            readme.contains(&said),
-            "README.md does not say: {said} ({sh:?})"
-        );
-    }
-
     /// A row's cells: every rung, each guarantee's own arm against the
     /// comparators the rung has, and nothing where a side is missing.
     #[test]

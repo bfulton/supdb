@@ -14,21 +14,6 @@ such citation to its commit.
 
 ## High priority
 
-- [ ] **The README's figures, filled from one count.** `README.md`
-  holds `TBD` where its figures go: the cells each comparator wins, levels
-  and loses, the cells lost of all of them, and each engine's bytes on
-  disk per byte stored. The share of today's cells the first version
-  (`19131fa`) and today's engine win is filled from one row of both
-  (`bench/runs/first-version`) and held to it by the suite's test of
-  `cells::shares`, not yet by `lists`. Its sentences on what is lost (the
-  open after a crash against LMDB; FASTER's update-heavy mixes, update
-  bursts and shuffled load) were read from rows banked before the fixes
-  of #108, under a band on medians and not the verdicts `bench cells`
-  gives. Done when each figure is filled from rows run after the timed
-  passes' minimum and the cells' verdicts, each cited as the command that
-  reproduces it at its commit, its sentences are read again from the same
-  count, and a check in `lists` holds every figure to what `bench cells`
-  counts of the rows.
 - [ ] **A read-modify-write inside a read-modify-write's closure, through
   another handle, leaves the thread waiting on its own hold.**
   (`Options::shared_writers`, experimental.) A thread says which stripe it

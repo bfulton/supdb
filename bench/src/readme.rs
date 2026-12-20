@@ -5,8 +5,12 @@
 //! path from the README's own directory. Its results are what `cells` counts
 //! of those rows: the table's cells by comparator and verdict, the cells
 //! lost of all of them, and the bytes each engine's files take per byte
-//! stored after the load, at each row's top rung. A figure that differs
-//! from the count fails, and the failure names the figure.
+//! stored after the load, at each row's top rung. It names the row that
+//! holds the first version beside today's engine the same way,
+//! `<!-- first-version: PATH -->`, and its sentence of the two engines'
+//! shares is what `cells::shares` counts of that row, over the rungs the row
+//! ran. A figure that differs from the count fails, and the failure names
+//! the figure.
 
 use crate::cells::{self, Cell, Verdict, OWN};
 use crate::row::Row;
@@ -41,12 +45,49 @@ fn engine_of(comparator: &str) -> Option<&'static str> {
 /// The quantity the bytes sentence reads, of the load.
 const BYTES: (&str, &str) = ("load", "bytes_on_disk_per_byte");
 
-/// The rows the README names, as written.
-fn named_rows(text: &str) -> Option<Vec<String>> {
-    let at = text.find("<!-- rows:")?;
-    let rest = &text[at + "<!-- rows:".len()..];
+/// The paths a `<!-- KEY: ... -->` comment of the README names, as written.
+fn named(text: &str, key: &str) -> Option<Vec<String>> {
+    let open = format!("<!-- {key}:");
+    let at = text.find(&open)?;
+    let rest = &text[at + open.len()..];
     let end = rest.find("-->")?;
     Some(rest[..end].split_whitespace().map(str::to_string).collect())
+}
+
+/// The rows the README names, as written.
+fn named_rows(text: &str) -> Option<Vec<String>> {
+    named(text, "rows")
+}
+
+/// A rung as the README writes it: 10K, 300K, 3M.
+fn keys(n: u64) -> String {
+    if n >= 1_000_000 && n.is_multiple_of(1_000_000) {
+        format!("{}M", n / 1_000_000)
+    } else if n >= 1_000 && n.is_multiple_of(1_000) {
+        format!("{}K", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+/// The sentence the README gives the first version's share of today's
+/// cells and today's engine's, as the row it names counts them
+/// (`cells::shares`): mixed wins are no wins, as in the table.
+fn first_sentence(row: &Row) -> Result<String, String> {
+    let (cells, _) = cells::of_row(&row.class(), row, &[]);
+    let sh = cells::shares(&cells).ok_or("the row holds no arm of the first version")?;
+    let sizes = || row.measurements.iter().filter_map(|m| m.size);
+    let (lo, hi) = (
+        sizes().min().ok_or("the row holds no rung")?,
+        sizes().max().ok_or("the row holds no rung")?,
+    );
+    Ok(format!(
+        "On today's suite at {} to {} keys, the first version wins {}% of cells, and today's engine wins {}%.",
+        keys(lo),
+        keys(hi),
+        sh.percent(sh.first),
+        sh.percent(sh.today)
+    ))
 }
 
 /// The cells of each named row, read whole: every guarantee it holds.
@@ -267,6 +308,20 @@ pub fn check(text: &str, dir: &Path) -> Result<Vec<String>, String> {
             )),
         }
     }
+    match named(text, "first-version").as_deref() {
+        Some([p]) => {
+            let row = Row::read(&dir.join(p)).map_err(|e| format!("{p}: {e}"))?;
+            let said = first_sentence(&row).map_err(|e| format!("{p}: {e}"))?;
+            if !text.contains(&said) {
+                wrong.push(format!(
+                    "the first version's share: the README does not say \"{said}\""
+                ));
+            }
+        }
+        _ => {
+            return Err("no `<!-- first-version: PATH -->` comment names one row".into());
+        }
+    }
     Ok(wrong)
 }
 
@@ -307,6 +362,9 @@ mod tests {
         "runs/full/20261031T175703Z-b1bd544.json",
     ];
 
+    /// The banked row of the first version beside today's engine.
+    const FIRST: &str = "runs/first-version/quick/20261219T145815Z-f0e2f38.json";
+
     fn rows() -> Vec<Row> {
         ROWS.iter()
             .map(|p| Row::read(&here().join(p)).unwrap())
@@ -346,6 +404,11 @@ mod tests {
             b("lmdb"),
             b("rocksdb"),
             ROWS.join(" ")
+        ));
+        let first = Row::read(&here().join(FIRST)).unwrap();
+        s.push_str(&format!(
+            "\n{}\n\n<!-- first-version: {FIRST} -->\n",
+            first_sentence(&first).unwrap()
         ));
         // The fixture's premise: a count past a thousand, so a count written
         // without its comma is one the check sees.
@@ -416,6 +479,33 @@ mod tests {
             let w = check(&t, here()).unwrap();
             assert!(w.len() == 1 && w[0].starts_with(engine), "{w:?}");
         }
+        // The first version's share, today's engine's, and the rungs.
+        let first = first_sentence(&Row::read(&here().join(FIRST)).unwrap()).unwrap();
+        let share = |after: &str| -> String {
+            let n = written(&first, after, "%").unwrap();
+            format!("{after}{n}%")
+        };
+        let bump = |part: &str| -> String {
+            let (head, n) = part.trim_end_matches('%').rsplit_once(' ').unwrap();
+            format!("{head} {}%", n.parse::<usize>().unwrap() + 1)
+        };
+        for part in [
+            share("the first version wins "),
+            share("today's engine wins "),
+        ] {
+            let t = text.replacen(&part, &bump(&part), 1);
+            let w = check(&t, here()).unwrap();
+            assert!(
+                w.len() == 1 && w[0].starts_with("the first version's share"),
+                "{w:?}"
+            );
+        }
+        let t = text.replacen(" keys, the first version", "0 keys, the first version", 1);
+        let w = check(&t, here()).unwrap();
+        assert!(
+            w.len() == 1 && w[0].starts_with("the first version's share"),
+            "{w:?}"
+        );
         // A verdict with cells and no column.
         let t = text.replacen(" Mixed win |", " Lost |", 1);
         let w = check(&t, here()).unwrap();
@@ -461,6 +551,41 @@ mod tests {
             .contains("`Unpaired` names no verdict"));
     }
 
+    /// The README's sentence of the two shares is what `bench cells` prints
+    /// of the same row: one count, read two ways.
+    #[test]
+    fn the_first_versions_share_is_what_bench_cells_counts() {
+        let cells = cells::of_runs(&here().join(cells::FIRST_RUNS), crate::Scale::Quick).unwrap();
+        let sh = cells::shares(&cells).unwrap();
+        let said = first_sentence(&Row::read(&here().join(FIRST)).unwrap()).unwrap();
+        assert!(
+            said.contains(&format!(
+                "the first version wins {}% of cells, and today's engine wins {}%.",
+                sh.percent(sh.first),
+                sh.percent(sh.today)
+            )),
+            "{said}"
+        );
+        assert!(
+            said.starts_with("On today's suite at 10K to 300K keys,"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_rung_is_written_as_the_readme_writes_it() {
+        for (n, w) in [
+            (10_000, "10K"),
+            (300_000, "300K"),
+            (1_000_000, "1M"),
+            (10_000_000, "10M"),
+            (1_500, "1500"),
+            (999, "999"),
+        ] {
+            assert_eq!(keys(n), w);
+        }
+    }
+
     #[test]
     fn a_count_sets_off_its_thousands() {
         for (n, w) in [
@@ -480,6 +605,8 @@ mod tests {
     fn a_readme_with_no_rows_is_refused() {
         let text = readme_for().replace("<!-- rows:", "<!-- no rows:");
         assert!(check(&text, here()).is_err());
+        let text = readme_for().replace("<!-- first-version:", "<!-- no first-version:");
+        assert!(check(&text, here()).unwrap_err().contains("first-version"));
         let text = readme_for().replace(ROWS[1], "runs/full/no-such-row.json");
         assert!(check(&text, here()).unwrap_err().contains("no-such-row"));
     }
