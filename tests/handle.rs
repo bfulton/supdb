@@ -1161,3 +1161,104 @@ fn a_handle_that_writes_is_called_from_inside_its_callbacks() {
         );
     }
 }
+
+/// Where a read under `Dirty` leaves the handle with the writer's work
+/// past the commit the handle reads at next: a snapshot taken inside its
+/// callback and a commit after it; the handle set back to `Latest` inside
+/// it over writes staged there and not committed; and writes staged inside
+/// it, with the handle set back to `Latest`, or a snapshot taken, after
+/// the read.
+#[derive(Clone, Copy, Debug)]
+enum Past {
+    Snapshot,
+    Staged,
+    StagedThenLatest,
+    StagedThenSnapshot,
+}
+
+/// A read begun under `Dirty` that walks on after its callback has the
+/// writer write: what the read builds of the block cache after the
+/// callback it builds of the store as it stands then, the writes past the
+/// commit the handle reads at next among them, and the handle that reads
+/// at that commit after the read, moved inside the callback or after the
+/// read, reads none of them.
+///
+/// The read had read the log once, at its start, and the block cache's
+/// forms are current to that position: a block the walk built after the
+/// callback held every write the writer had made by then, at a position
+/// the forms never named. Handed the snapshot taken inside, the next read
+/// found the log where the forms said they were, filed nothing, and walked
+/// the block: under a cipher with partitions and pieces, a snapshot that
+/// answered a write made after it, the scan of every key having shed the
+/// blocks the page walked again after its callback.
+#[test]
+fn a_dirty_read_walked_on_past_the_writers_work_leaves_the_move_right() {
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    let mut built_past = 0u64;
+    for shape in shapes().filter(|s| !s.staged) {
+        for outer in [
+            all.clone(),
+            Call::Page(key(40), 120),
+            Call::Read(key(1)),
+            Call::Cursor(b"".to_vec(), usize::MAX),
+        ] {
+            for past in [
+                Past::Snapshot,
+                Past::Staged,
+                Past::StagedThenLatest,
+                Past::StagedThenSnapshot,
+            ] {
+                let mut db = shape.build("walked-on");
+                let what = format!("{}, {outer:?}, {past:?}", shape.name);
+                let r = db.reader().expect("a handle");
+                r.set_isolation(Isolation::Dirty);
+                let mut want = None;
+                let mut built = 0;
+                // At the read's first value, before its walk has come to
+                // the blocks after the first.
+                let _ = outer.run(&r, Some(&[0]), &mut || {
+                    match past {
+                        Past::Snapshot => {
+                            r.snapshot();
+                            want = Some(whole(&db, Isolation::Latest));
+                            for i in 0..shape.keys {
+                                db.append(&key(i), b"past the snapshot");
+                            }
+                            db.commit().expect("commit");
+                        }
+                        Past::Staged | Past::StagedThenLatest | Past::StagedThenSnapshot => {
+                            want = Some(whole(&db, Isolation::Latest));
+                            for i in 0..shape.keys {
+                                db.append(&key(i), b"staged");
+                            }
+                            if let Past::Staged = past {
+                                r.set_isolation(Isolation::Latest);
+                            }
+                        }
+                    }
+                    built = db.blocks_built().0;
+                });
+                match past {
+                    Past::StagedThenLatest => r.set_isolation(Isolation::Latest),
+                    Past::StagedThenSnapshot => r.snapshot(),
+                    Past::Snapshot | Past::Staged => {}
+                }
+                built_past += db.blocks_built().0 - built;
+                let want = want.expect("the callback ran");
+                same(&all.plain(&r), &want, &format!("{what}: under the move"));
+                same(&all.plain(&r), &want, &format!("{what}: and again"));
+                if !matches!(past, Past::Snapshot) {
+                    r.release();
+                    db.commit().expect("commit");
+                    same(
+                        &all.plain(&r),
+                        &whole(&db, Isolation::Latest),
+                        &format!("{what}: the staged writes committed"),
+                    );
+                }
+            }
+        }
+    }
+    // The premise: walks went on building blocks after their callbacks.
+    assert!(built_past > 0, "no read built a block after its callback");
+}

@@ -2024,6 +2024,20 @@ such citation to its commit.
   shortfall is made by its phase (memory pressure held across the settle,
   with `memory.stat` and `smaps` read beside it), and the engine either
   asks again up to the count or the floor is shown to be the test's.
+- [ ] **A snapshot set by its isolation whose held states did not grow.**
+  `setting_snapshot_isolation_holds_the_store_as_snapshot_does`
+  (`tests/db.rs`) failed once in hosted CI, in job 156179386965 (the macOS
+  `test` job) at `c7a787d9`, in the third of that job's three passes of
+  the binary, at its assert that `db.retired_states() > before`: "the
+  state the snapshot holds was freed: no pin held it". It did not fail
+  alone here on Linux (0 of 200). `retired_states` is the length of one
+  list, and the segment work's sweep can free the states retired before
+  the snapshot's pin between the two reads while the pin holds the ones
+  retired after it, so the count need not grow with the pin doing its
+  work. Done when the phase is chosen (a sweep held between the count
+  before and the count after), and either the test reads a quantity no
+  other thread moves, or the engine is shown to free a state a pin
+  holds.
 - [ ] **A comparator that leans with its code unchanged.** The quick read
   (`scripts/alternate.py read`) withholds an engine cell only behind a
   comparator whose ordered load moved between the builds. When the
