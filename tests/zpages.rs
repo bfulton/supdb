@@ -12861,6 +12861,64 @@ fn a_writers_conditional_put_is_a_read_of_the_censuss() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// And into a live table a handle's write has made shared
+/// (`Options::share_on_write`), where the writer's conditional put reads
+/// below the table from inside its own operation with nothing entered
+/// above it, one level less deep than the one writer's: a read of the
+/// census's all the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writers_conditional_put_into_a_shared_table_is_a_read_of_the_censuss() {
+    // Sharing is a held log's with no frames (`Options::share_on_write`).
+    let (dir, mut db, model, inject) = auto_store_with(
+        "census-writer-cond-shared",
+        1 << 20,
+        0.0,
+        FAULT_40US,
+        |o| {
+            o.sync = supdb::SyncPolicy::Explicit;
+            o.held_frames = false;
+        },
+        |_| {},
+    );
+    let c = db.zpage_counts();
+    assert_eq!((c.phase, c.gate), (1, 1), "SUSPECT: {c:?}");
+    assert!(db.shares(), "the premise: the store shares on demand");
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    // A handle's write, refused by the one writer's table and made again
+    // after the commit that leaves a shared one.
+    let mut tries = 0;
+    while !r.put(b"a key of the handle's own", b"v").unwrap() {
+        tries += 1;
+        assert!(tries < 100, "a handle's write refused past every commit");
+        db.commit().unwrap();
+    }
+    assert!(db.live_shared(), "the live table shared");
+    let before = db.zpage_counts();
+    for i in 0..70 {
+        let k = &keys[(i * 7) % keys.len()];
+        assert!(
+            !db.put_if(k, Some(b"no value of the key's"), b"x").unwrap(),
+            "refused, nothing written"
+        );
+        inject.add_faults(1);
+    }
+    assert!(db.live_shared(), "and shared still, at the last of them");
+    let c = db.zpage_counts();
+    assert_eq!(
+        (
+            c.census_reads - before.census_reads,
+            c.census_read_faults - before.census_read_faults
+        ),
+        (64, 64),
+        "{c:?}"
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window of reads and scans together counts for each class by its
 /// own: the thread's faults are read at every change from one class to
 /// the other, so the reads' faults are the reads' and the scans' the
