@@ -54199,6 +54199,10 @@ impl Db {
         // out of the page cache, after a process kill, as readily as off
         // the device, so none of them is known durable.
         let mut applied: Vec<bool> = Vec::with_capacity(wal_ids.len());
+        // The sequence each file's records end below, as the walk leaves
+        // it: what a slot must cover before it says the file is not needed
+        // (`Maint::retiring_wals`).
+        let mut file_ends: Vec<u64> = Vec::with_capacity(wal_ids.len());
         // The commits replay applied of each file, for the count
         // `SyncPolicy::EveryN` keeps (`Db::unsynced`): a commit's frame
         // takes the number behind its last record's, so a record whose
@@ -54298,6 +54302,7 @@ impl Db {
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
+            file_ends.push(next);
             replayed_commits.push(commits);
             from = next;
             valid_len = valid;
@@ -54570,12 +54575,15 @@ impl Db {
             .collect();
         // Older WALs are kept, not swept: their records are in the
         // memtable and the memtable is not durable. They retire at the
-        // next seal, when a named segment covers them.
-        let retiring: Vec<PathBuf> = wal_ids
+        // next seal, when a named segment covers them; each with the
+        // sequence its records end below, which a slot covers before it
+        // says the file is not needed.
+        let retiring: Vec<(PathBuf, u64)> = wal_ids
             .iter()
+            .zip(&file_ends)
             .rev()
             .skip(1)
-            .map(|&id| Db::wal_path(dir, id))
+            .map(|(&id, &end)| (Db::wal_path(dir, id), end))
             .collect();
         let wal_id = wal_ids.last().copied().unwrap_or(0);
         let wal_path = Db::wal_path(dir, wal_id);
@@ -71318,14 +71326,23 @@ struct Maint {
     /// replayed them into a memtable that lives only in memory. Both were
     /// the same mistake: treating "the data is somewhere" as "the data is
     /// durable somewhere a reopen can find".
-    retiring_wals: Vec<PathBuf>,
+    ///
+    /// Each with the sequence its records end below: zero for a seal's,
+    /// which the slot its landing writes covers, and for a file the open
+    /// left, where the open's walk ended it. A slot says a file is not
+    /// needed only once it covers that sequence (`slot_needs_log`).
+    retiring_wals: Vec<(PathBuf, u64)>,
     /// The log file the next slot needs (`Manifest::needs_log`): one past
-    /// every log file that has retired or waits to, raised at each slot's
-    /// write before the retirement that slot licenses (`slot_needs_log`).
-    /// Raised past a file that waits for a later slot it says only that
-    /// the file is not needed, which weakens the open's check and never
-    /// refuses a store; left below one a slot licenses, an open after the
-    /// retirement would refuse the store that slot is.
+    /// every log file that has retired or waits to behind a slot that
+    /// covers its records, raised at each slot's write before the
+    /// retirement that slot licenses (`slot_needs_log`). Left below one a
+    /// slot licenses, an open after the retirement would refuse the store
+    /// that slot is. Raised past a file whose records the slot does not
+    /// cover -- one the open left, its replayed table not yet sealed --
+    /// the slot hands the walk on to a file after it, and the file is held
+    /// to the history walked before it, which a lost removal and a spare
+    /// taken leave as another file's: the open refused a store the engine
+    /// wrote (seed 20010071 under a cipher).
     needs_log: u64,
     /// The WAL sequence every live segment covers between them: the live
     /// set's bound, raised when a seal's segments are published to readers
@@ -73071,7 +73088,7 @@ impl Maint {
         r: Reader,
         dir: &Path,
         covered_seq: u64,
-        retiring_wals: Vec<PathBuf>,
+        retiring_wals: Vec<(PathBuf, u64)>,
         manifest_seq: u64,
         slot: SlotChoice,
         needs_log: u64,
@@ -73868,7 +73885,7 @@ impl Maint {
     ) -> Result<()> {
         // The log files this landing retires counted before the slot that
         // licenses their retirement is written.
-        self.slot_needs_log(&wal);
+        self.slot_needs_log(&wal, self.covered_seq);
         if self.pending_on() && !self.pending.is_empty() {
             // The slot named this seal's segments at its readable landing
             // (`land_readable`); they are durable now, and the next publish
@@ -73898,7 +73915,7 @@ impl Maint {
         // publish, whose slot names the segments durable (`retire_covered`):
         // a slot that still says pending with the WAL gone would leave the
         // open's fallback nothing to replay.
-        self.retiring_wals.extend(wal);
+        self.retiring_wals.extend(wal.into_iter().map(|p| (p, 0)));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
             self.retire_covered();
@@ -73914,7 +73931,7 @@ impl Maint {
     /// one WAL kept as the spare where the writer recycles one.
     fn retire_covered(&mut self) {
         let _io = self.r.unlend();
-        for old in std::mem::take(&mut self.retiring_wals) {
+        for (old, _) in std::mem::take(&mut self.retiring_wals) {
             // One spare is enough for the common shape, a seal landed
             // before the next rotation; a table handed beside a seal in
             // flight retires two WALs at one landing, and the second is
@@ -75264,7 +75281,7 @@ impl Maint {
                 |n| n.checked_sub(1),
             );
         }
-        let needs_log = self.slot_needs_log(&[]);
+        let needs_log = self.slot_needs_log(&[], covered);
         let f = manifest_write_slot_unsynced(
             &self.dir,
             to,
@@ -75281,10 +75298,17 @@ impl Maint {
     }
 
     /// The log file the slot about to be written needs (`needs_log`),
-    /// raised past every log file waiting to retire and past `also`, the
-    /// ones the caller is about to hand to the retirement.
-    fn slot_needs_log(&mut self, also: &[PathBuf]) -> u64 {
-        for p in self.retiring_wals.iter().chain(also) {
+    /// raised past every log file waiting to retire whose records
+    /// `covered`, what the slot covers, reaches, and past `also`, the ones
+    /// the caller is about to hand to the retirement, which its landing
+    /// covers.
+    fn slot_needs_log(&mut self, also: &[PathBuf], covered: u64) -> u64 {
+        let waiting = self
+            .retiring_wals
+            .iter()
+            .filter(|&&(_, end)| end <= covered)
+            .map(|(p, _)| p);
+        for p in waiting.chain(also) {
             if let Some(id) = Db::wal_id_of(p) {
                 self.needs_log = self.needs_log.max(id + 1);
             }
