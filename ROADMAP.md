@@ -1122,22 +1122,20 @@ such citation to its commit.
   thresholds sat at their floor either way). Done when the cost of a read
   that hit is taken from operations that took no fault, or the fault's CPU
   is priced with the fault, and a store under a limit is held to it.
-- [ ] **The faults a window reads are its thread's.** Between two
-  operations of a handle the thread's other work faults too: the caller's
-  own, and another handle's operations on the same thread, a server's
-  connection with a handle a table. Each handle's window counts them all.
-  Done when a window counts the faults inside its operations, or reading
-  them at each operation is priced and refused.
-- [ ] **The census's stride and the length it starts at.** One operation
-  in sixteen is stamped from a window of 1024 on (`ZBUSY_STRIDE`,
-  `ZBUSY_SAMPLED_FROM`). The mutants that move the length to 512 and to
-  2048 pass every test, and a handle whose operations repeat with a period
-  sixteen divides is stamped at one position of it: the long windows of
-  `a_window_reads_the_faults_at_a_thousand_changes_of_class_and_no_more`,
-  a scan and a read by turns, are stamped at the reads alone, and the
-  mutant that sums the reads' CPU alone passes that test. Done when the
-  length is held from both sides and the stride is shown not to alias, or
-  varies.
+- [ ] **The stamps' readings of the faults, priced.** A stamped operation
+  reads its thread's faults at its two ends, two calls into the kernel
+  beside the two of its CPU clock: every operation of a window under 1024
+  and one in sixteen of a longer one (`ZBUSY_STRIDE`,
+  `ZBUSY_SAMPLED_FROM`). The suite has not read a store under the census
+  with them. Done when its out-of-core cells are read with the readings
+  against the engine before them, in both orders.
+- [ ] **A long window's scans and the ask ahead.** A handle's walks ask
+  by the scans its last window stamped (`ZSCAN_AHEAD_PER`), one scan in
+  sixteen of a long window: a window with a few scans among many reads
+  decides by one or two of them, or stamps none and says nothing. Done
+  when the ask is decided over enough stamped scans to tell a fault in
+  twenty from none, held by a test, or the windows inside a server are
+  shown to be under the length the stride skips from.
 - [ ] **An operation that reads more than once under the census.** A
   conditional write that reads again after another writer's write came
   between (`Reader::rmw_spread`), and an operation of the writer's with

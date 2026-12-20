@@ -10134,6 +10134,15 @@ use super::zselect::{
 use std::time::Duration;
 
 #[cfg(feature = "testing")]
+thread_local! {
+    /// What the calling thread's readings of the seam's faults stand
+    /// above the seam's count (`ZInject::set_thread_faults_base`): the
+    /// platform's count is a thread's, and a test gives two threads two
+    /// counters this way.
+    static FAULTS_BASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "testing")]
 /// A test's seam for the quantities the controller reads from the platform
 /// (`Options::zpages_inject`), one per store and never a process-wide
 /// static, since a test binary runs many stores as threads of one process:
@@ -10153,15 +10162,25 @@ pub struct ZInject {
     /// The clock, nanoseconds since the store's epoch; 0 for the monotonic
     /// clock.
     pub clock_ns: AtomicU64,
-    /// The major faults a handle's window reads, a count the test moves,
-    /// in place of the thread's own, from the seam's creation: zero until
-    /// the test adds some. It began as a sentinel for "the thread's" until
-    /// the first add, so a window opened before a test's first fault and
-    /// closed after it took the thread's count as its baseline and the
-    /// seam's as its end, and read one fault short whenever the thread had
-    /// taken one real major fault before the test's first read -- the test
-    /// binary's own text paged in after a large build, once in a gate run.
+    /// The major faults a stamped operation reads at its two ends, a
+    /// count the test moves, in place of the thread's own, from the seam's
+    /// creation: zero until the test adds some. It began as a sentinel for
+    /// "the thread's" until the first add, so a window opened before a
+    /// test's first fault and closed after it took the thread's count as
+    /// its baseline and the seam's as its end, and read one fault short
+    /// whenever the thread had taken one real major fault before the
+    /// test's first read -- the test binary's own text paged in after a
+    /// large build, once in a gate run.
     pub faults: AtomicU64,
+    /// The faults a test has added for the next operation under the
+    /// census (`add_faults`), which go onto `faults` inside it.
+    pub faults_pending: AtomicU64,
+    /// Nonzero: a reading of the faults fails, as the platform's does
+    /// where it has none.
+    pub faults_unread: AtomicU64,
+    /// The length in operations of the windows opened from here on, in
+    /// place of the one the last close resized; 0 for the resized one.
+    pub window_ops: AtomicU64,
     /// The price of a fault, nanoseconds: a window's busy wall is then its
     /// CPU plus its faults at that price, so a test needs no bound to
     /// have faults cost anything; 0 for the wall as spent.
@@ -10241,6 +10260,9 @@ impl Default for ZInject {
             refault_rate: AtomicU64::new(u64::MAX),
             clock_ns: AtomicU64::new(0),
             faults: AtomicU64::new(0),
+            faults_pending: AtomicU64::new(0),
+            faults_unread: AtomicU64::new(0),
+            window_ops: AtomicU64::new(0),
             fault_cost_ns: AtomicU64::new(0),
             op_wall_ns: AtomicU64::new(0),
             op_cpu_ns: AtomicU64::new(0),
@@ -10413,10 +10435,30 @@ impl ZInject {
         }
     }
 
-    /// `n` more faults for the windows to read.
+    /// `n` major faults for the next operation under the census to take:
+    /// they fall inside it (`take_faults`), where a stamped operation's
+    /// two readings find them and an operation the stride skipped takes
+    /// them unread.
     pub fn add_faults(&self, n: u64) {
+        let was = self.faults_pending.load(Ordering::Acquire);
+        self.faults_pending
+            .store(was.saturating_add(n), Ordering::Release);
+    }
+
+    /// `n` major faults of the thread's between two operations: the
+    /// caller's own work, which no operation's readings hold.
+    pub fn add_faults_between(&self, n: u64) {
         let was = self.faults.load(Ordering::Acquire);
         self.faults.store(was.saturating_add(n), Ordering::Release);
+    }
+
+    /// The faults added for this operation fall: the census's call inside
+    /// an operation, past the reading at its start.
+    pub(crate) fn take_faults(&self) {
+        let n = self.faults_pending.swap(0, Ordering::AcqRel);
+        if n > 0 {
+            self.add_faults_between(n);
+        }
     }
 
     /// The price of a fault the windows charge, in place of the wall.
@@ -10425,10 +10467,34 @@ impl ZInject {
         self.fault_cost_ns.store(ns, Ordering::Release);
     }
 
-    /// The injected fault count: the seam's from its creation, so that a
-    /// window's two readings are of one counter.
+    /// The injected fault count: the seam's from its creation, so that an
+    /// operation's two readings are of one counter. `None` while a test
+    /// has the reading fail (`faults_unread`).
     pub fn faults(&self) -> Option<u64> {
-        Some(self.faults.load(Ordering::Acquire))
+        if self.faults_unread.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        Some(
+            self.faults
+                .load(Ordering::Acquire)
+                .saturating_add(FAULTS_BASE.with(|b| b.get())),
+        )
+    }
+
+    /// The calling thread's readings of the seam's faults stand `n` above
+    /// the seam's count from here on: a thread's own counter, as the
+    /// platform's is, so that a reading on one thread less a reading on
+    /// another is no count of anything.
+    pub fn set_thread_faults_base(n: u64) {
+        FAULTS_BASE.with(|b| b.set(n));
+    }
+
+    /// The seam's length of a window, or `None` for the resized one.
+    pub fn window_ops(&self) -> Option<u32> {
+        match self.window_ops.load(Ordering::Acquire) {
+            0 => None,
+            n => Some(u32::try_from(n).unwrap_or(u32::MAX)),
+        }
     }
 
     /// The seam's wall of a stamped operation, or `None` for the measured.
@@ -10540,6 +10606,12 @@ impl ZInject {
         match *self {}
     }
     pub(crate) fn faults(&self) -> Option<u64> {
+        match *self {}
+    }
+    pub(crate) fn take_faults(&self) {
+        match *self {}
+    }
+    pub(crate) fn window_ops(&self) -> Option<u32> {
         match *self {}
     }
     pub(crate) fn op_wall(&self) -> Option<Duration> {
@@ -11371,7 +11443,35 @@ mod tests {
         i.add_faults(4);
         i.set_fault_cost(Duration::from_micros(40));
         i.set_decode_cost(Duration::from_micros(5));
+        // Faults added are the next operation's, and fall inside it: the
+        // count holds them once the operation has taken them and not
+        // before, where the reading at its start would hold them too.
+        assert_eq!(i.faults(), Some(0));
+        i.take_faults();
         assert_eq!(i.faults(), Some(7));
+        i.take_faults();
+        assert_eq!(i.faults(), Some(7), "taken once");
+        // The thread's own between two operations are on the count at
+        // once.
+        i.add_faults_between(2);
+        assert_eq!(i.faults(), Some(9));
+        // A thread reads its own counter: the seam's count above the
+        // thread's base, and another thread's readings above its own.
+        ZInject::set_thread_faults_base(1000);
+        assert_eq!(i.faults(), Some(1009));
+        std::thread::scope(|s| {
+            s.spawn(|| assert_eq!(i.faults(), Some(9)));
+        });
+        ZInject::set_thread_faults_base(0);
+        // A reading that fails, and reads again.
+        i.faults_unread.store(1, Ordering::Release);
+        assert_eq!(i.faults(), None);
+        i.faults_unread.store(0, Ordering::Release);
+        assert_eq!(i.faults(), Some(9));
+        // The length of a window, the resized one until set.
+        assert_eq!(i.window_ops(), None);
+        i.window_ops.store(4096, Ordering::Release);
+        assert_eq!(i.window_ops(), Some(4096));
         assert_eq!(i.fault_cost(), Some(Duration::from_micros(40)));
         assert_eq!(i.decode_cost(), Some(Duration::from_micros(5)));
     }
