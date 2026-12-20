@@ -1017,7 +1017,9 @@ pub struct Census {
     pub reads: Window,
     /// Scans.
     pub scans: Window,
-    /// Windows dropped as mixed (reads and scans together). Counted, not used.
+    /// Windows of reads and scans together that counted in part: a
+    /// window gives each class the runs it read the faults around, and
+    /// past its readings nothing. Counted, not used.
     pub mixed: u64,
     /// Pages of the group's file cache that were read back after being
     /// reclaimed, over the interval; `None` where the platform has no counter,
@@ -1259,7 +1261,7 @@ pub struct Counts {
     pub trials_back: u64,
     /// Retention windows that ended with the form files unused.
     pub retired: u64,
-    /// Mixed windows the census dropped.
+    /// Windows of both classes that the census counted in part.
     pub mixed_windows: u64,
     /// Readings the selector refused (not finite).
     pub ignored: u64,

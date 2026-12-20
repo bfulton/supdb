@@ -12861,37 +12861,226 @@ fn a_writers_conditional_put_is_a_read_of_the_censuss() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A window of reads and scans together is dropped and counted, by the
-/// engine and by the selector, and nothing of it is a rate.
+/// A window of reads and scans together counts for each class by its
+/// own: the thread's faults are read at every change from one class to
+/// the other, so the reads' faults are the reads' and the scans' the
+/// scans', and each class's cost is its own stamps'. A handle whose every
+/// query is reads and then a scan makes no other window, and a window of
+/// both was dropped whole: three reads with a fault each and a scan with
+/// five, fifty times over, counted nothing, where it is a hundred and
+/// fifty reads at a fault each and fifty scans at five, a read that hit
+/// at the reads' CPU and a scan at the scans'.
 #[cfg(target_os = "linux")]
 #[test]
-fn mixed_windows_are_counted_and_dropped() {
+fn a_window_of_reads_and_scans_counts_each_class_by_its_own() {
+    const READ_NS: u64 = 1_000;
+    const SCAN_NS: u64 = 5_000;
     let (dir, db, model, inject) = suspect_store("census-mixed");
     let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
     let r = db.reader().unwrap();
+    // Each end's CPU from the seam, a read's and a scan's apart.
+    let cpu = |ns: u64| {
+        inject
+            .op_cpu_ns
+            .store(ns, std::sync::atomic::Ordering::Release)
+    };
     for i in 0..200 {
         let k = &keys[(i * 13) % keys.len()];
-        if i.is_multiple_of(2) {
+        if i % 4 != 3 {
+            cpu(READ_NS);
             r.count(k).unwrap();
+            inject.add_faults(1);
         } else {
+            cpu(SCAN_NS);
             r.scan(k, 10, kv(&mut |_, _| {})).unwrap();
+            inject.add_faults(5);
         }
+    }
+    cpu(READ_NS);
+    close_window(&db, &r, &keys[0]);
+    let c = db.zpage_counts();
+    assert_eq!(
+        (
+            c.census_reads,
+            c.census_read_faults,
+            c.census_scans,
+            c.census_scan_faults
+        ),
+        (150, 150, 50, 250),
+        "each class its own operations and its own faults: {c:?}"
+    );
+    assert!(c.census_windows >= 2, "{c:?}");
+    assert_eq!((c.census_mixed, c.census_moved), (0, 0), "{c:?}");
+    assert_eq!(c.sel_mixed, c.census_mixed, "{c:?}");
+    assert!(
+        (READ_NS - 1..=READ_NS).contains(&c.census_t_hit_ns)
+            && (SCAN_NS - 1..=SCAN_NS).contains(&c.census_t_hit_scan_ns),
+        "each class its own stamps' CPU: {c:?}"
+    );
+    assert_eq!(
+        c.census_t_f_ns,
+        FAULT_40US.as_nanos() as u64,
+        "a fault priced from the window whole: {c:?}"
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window reads the faults at a thousand and twenty-four changes of
+/// class and no more (`ZWINDOW_TURNS`): each reading is a call into the
+/// kernel, and a handle that alternates a read and a scan would pay one
+/// an operation. Through the last of them every run has its own faults;
+/// at the change after it the window goes blind, and what follows the
+/// last reading counts for neither class and the window is counted
+/// mixed. A long window -- the one after a window closed by its count,
+/// which is sized at a hundred milliseconds of these operations -- that
+/// begins with a read and then alternates a scan and a read: over one
+/// thousand and twenty-four operations every one is counted, over one
+/// more the last two are not, and the window after a blind one counts
+/// whole again. The price of a fault is of every window whole, a blind
+/// one's uncounted operations and their faults with the rest: each
+/// stamp's wall and CPU are the seam's, fifty microseconds of wait an
+/// operation, so the busy wall less the CPU is that wait for every
+/// operation the test made, and the price is that over every fault it
+/// took.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_reads_the_faults_at_a_thousand_changes_of_class_and_no_more() {
+    const WALL_NS: u64 = 51_000;
+    const CPU_NS: u64 = 1_000;
+    let (dir, db, model, inject) = suspect_store("census-turns");
+    assert_eq!(db.zpage_counts().census_windows, 0);
+    // No price of a fault on the seam: the busy wall is the stamps'.
+    for (seam, ns) in [
+        (&inject.fault_cost_ns, 0),
+        (&inject.op_wall_ns, WALL_NS),
+        (&inject.op_cpu_ns, CPU_NS),
+    ] {
+        seam.store(ns, std::sync::atomic::Ordering::Release);
+    }
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    // Every operation the test makes through the handle, and every fault.
+    let (mut ops, mut faults) = (0u64, 0u64);
+    // The counts' deltas over one long window of a read and then
+    // `alternating` operations, a scan with three faults and a read with
+    // one by turns: (reads, their faults, scans, their faults, mixed).
+    let mut long_window = |alternating: usize| -> (u64, u64, u64, u64, u64) {
+        for _ in 0..8 {
+            // Reads with no fault until one closes a window by its count:
+            // that read is the first operation of the long window.
+            let was = db.zpage_counts().census_windows;
+            let mut n = 0usize;
+            while db.zpage_counts().census_windows == was {
+                reads(&r, &keys, &inject, 1, &mut at, 0);
+                ops += 1;
+                n += 1;
+                assert!(n <= 4 << 20, "{:?}", db.zpage_counts());
+            }
+            let b = db.zpage_counts();
+            for i in 0..alternating {
+                let k = &keys[(at * 7) % keys.len()];
+                at += 1;
+                ops += 1;
+                if i % 2 == 0 {
+                    r.scan(k, 4, kv(&mut |_, _| {})).unwrap();
+                    inject.add_faults(3);
+                    faults += 3;
+                } else {
+                    r.count(k).unwrap();
+                    inject.add_faults(1);
+                    faults += 1;
+                }
+            }
+            close_window(&db, &r, &keys[0]);
+            ops += 1;
+            let c = db.zpage_counts();
+            // One window closed, through the ticks: the long one, whole.
+            // More, and it was shorter than the stretch and closed by its
+            // count inside it, on a host that stalled the window before.
+            if c.census_windows - b.census_windows == 1 {
+                return (
+                    c.census_reads - b.census_reads,
+                    c.census_read_faults - b.census_read_faults,
+                    c.census_scans - b.census_scans,
+                    c.census_scan_faults - b.census_scan_faults,
+                    c.census_mixed - b.census_mixed,
+                );
+            }
+        }
+        panic!(
+            "no window held the stretch whole in eight tries: {:?}",
+            db.zpage_counts()
+        );
+    };
+    // A thousand and twenty-four changes, one before each operation of
+    // the stretch: every run read at both ends, the first read and the
+    // five hundred and twelve reads of the stretch, and its scans.
+    let whole = long_window(1024);
+    // One change more: the reading before it was the last, so the
+    // operation it follows and the one it precedes are no class's.
+    let blind = long_window(1025);
+    // And the window after a blind one reads again.
+    let after = long_window(1024);
+    let c = db.zpage_counts();
+    assert_eq!(whole, (513, 512, 512, 1536, 0), "{c:?}");
+    assert_eq!(blind, (512, 511, 512, 1536, 1), "{c:?}");
+    assert_eq!(after, (513, 512, 512, 1536, 0), "{c:?}");
+    assert_eq!((c.census_commit_windows, c.census_moved), (0, 0), "{c:?}");
+    // Every operation but the last, which opened the window still open,
+    // is in a window that closed: its wait is the stamps', scaled where
+    // the stride skipped operations of either class, and a fault's price
+    // is that over every fault, the blind window's uncounted ones too.
+    let wait = c.census_busy_ns - c.census_cpu_ns;
+    assert_eq!(wait, (WALL_NS - CPU_NS) * (ops - 1), "{c:?}");
+    assert!(
+        c.census_t_f_ns.abs_diff(wait / faults) <= 1,
+        "a fault priced over all {faults} faults: {c:?}"
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window whose handle changed class on another thread than the one it
+/// was opened on is one that moved, though it is closed where it was
+/// opened: the reading at the change is another thread's counter.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_change_of_class_on_another_thread_moves_the_window() {
+    let (dir, db, model, inject) = suspect_store("census-turn-moved");
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    for i in 0..10 {
+        r.count(&keys[i * 5]).unwrap();
+        inject.add_faults(1);
+    }
+    let k = keys[3].clone();
+    let (r, inject) = std::thread::spawn(move || {
+        r.scan(&k, 4, kv(&mut |_, _| {})).unwrap();
+        inject.add_faults(1);
+        (r, inject)
+    })
+    .join()
+    .unwrap();
+    for i in 0..10 {
+        r.count(&keys[i * 7]).unwrap();
         inject.add_faults(1);
     }
     close_window(&db, &r, &keys[0]);
     let c = db.zpage_counts();
-    assert!(c.census_mixed >= 2, "{c:?}");
     assert_eq!(
         (
+            c.census_moved,
             c.census_windows,
             c.census_reads,
-            c.census_scans,
-            c.census_moved
+            c.census_scans
         ),
-        (0, 0, 0, 0),
+        (1, 0, 0, 0),
         "{c:?}"
     );
-    assert_eq!(c.sel_mixed, c.census_mixed, "{c:?}");
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
