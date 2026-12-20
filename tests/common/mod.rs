@@ -548,10 +548,11 @@ pub fn cached_pages(path: impl AsRef<std::path::Path>, off: usize, len: usize) -
 /// file lies (`store_place`), by the kernel's own count (`cachestat`,
 /// syscall 451, Linux 6.5 on): its pages, and of them the dirty ones and
 /// those under writeback, which a drop leaves. Through a descriptor of the
-/// caller's own, mapping nothing.
+/// caller's own, mapping nothing. `None` where the kernel has no such call
+/// (before 6.5, and under an emulator or valgrind that does not know it).
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
-pub fn cache_held(path: impl AsRef<std::path::Path>) -> [u64; 3] {
+pub fn cache_held(path: impl AsRef<std::path::Path>) -> Option<[u64; 3]> {
     use std::os::unix::io::AsRawFd;
     let path = path.as_ref();
     let (file, at, len) = store_place(path);
@@ -570,8 +571,11 @@ pub fn cache_held(path: impl AsRef<std::path::Path>) -> [u64; 3] {
         )
     };
     let err = std::io::Error::last_os_error();
+    if rc != 0 && err.raw_os_error() == Some(libc::ENOSYS) {
+        return None;
+    }
     assert_eq!(rc, 0, "cachestat {}: {err}", path.display());
-    [st[0], st[1], st[2]]
+    Some([st[0], st[1], st[2]])
 }
 
 /// The store's file at `path` written back and waited for, wherever it

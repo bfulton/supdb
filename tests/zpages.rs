@@ -8186,6 +8186,8 @@ fn a_settles_builds_in_one_file_sync_where_the_raw_pages_are_dropped() {
 /// the test's own (`common::written_back`), which waits out the writeback
 /// a drop started: the pages of them dirty or under writeback after, by
 /// the kernel's count (`common::cache_held`), which a drop then leaves.
+/// Where the kernel keeps no such count, none: the premise is then the
+/// writeback's wait alone, and the line says so.
 #[cfg(target_os = "linux")]
 fn ords_written_back(dir: &Path) -> u64 {
     let ords: Vec<PathBuf> = common::store_paths(dir)
@@ -8200,9 +8202,12 @@ fn ords_written_back(dir: &Path) -> u64 {
         common::written_back(p);
     }
     ords.iter()
-        .map(|p| {
-            let [_, dirty, writeback] = common::cache_held(p);
-            dirty + writeback
+        .map(|p| match common::cache_held(p) {
+            Some([_, dirty, writeback]) => dirty + writeback,
+            None => {
+                eprintln!("no cachestat: {} written back, uncounted", p.display());
+                0
+            }
         })
         .sum()
 }
@@ -8410,7 +8415,11 @@ fn a_second_drop_that_finds_the_index_under_writeback_is_owed_again() {
             n.starts_with("ord-") && n.ends_with(".oidx")
         })
         .collect();
-    let cached = || -> u64 { ords.iter().map(|p| common::cache_held(p)[0]).sum() };
+    let cached = || -> usize {
+        ords.iter()
+            .map(|p| common::cached_pages(p, 0, common::store_len(p) as usize))
+            .sum()
+    };
     let base2 = db.zpage_counts();
     inject.redrop_busy(n);
     db.zpages_redrop_owe();
@@ -8420,7 +8429,7 @@ fn a_second_drop_that_finds_the_index_under_writeback_is_owed_again() {
         common::store_file(p);
     }
     assert_eq!(ords_written_back(&dir), 0, "premise: clean");
-    assert!(cached() >= ords.len() as u64, "premise: in the cache");
+    assert!(cached() >= ords.len(), "premise: in the cache");
     step(2000);
     step(4100);
     let c = db.zpage_counts();
