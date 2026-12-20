@@ -976,7 +976,16 @@ such citation to its commit.
   `26ffb003`), where all five engine arms of its slice read that cell
   0.993-1.000x in that run and the one before, each with a half-width near
   one percent: a difference of the size a rebuild's layout makes
-  (`bench/CLAUDE.md`, one profile, two builds). Done when the rule says
+  (`bench/CLAUDE.md`, one profile, two builds). Two builds of one source
+  read so whole: the `quick` job of `ci` run 50566990350 (job
+  156088037794) paired `99a8443a` against `689bf2c0`, which differ in
+  rows and figures alone (`git diff --stat 689bf2c0 99a8443a -- .
+  ':!docs/figures' ':!bench/runs'` is empty), and read 9 of 2,168 engine
+  cells worse, 0.929x to 0.995x, the worst `supdb-heldnoframes`'s
+  threads-A on one thread at thirty thousand keys, 0.929x [0.897, 0.996];
+  4 control cells, of `lmdb-nosync` and `rocksdb-tuned-nosync`, read
+  worse beside them, and were taken for comparators that moved between
+  the builds. Done when the rule says
   what a resolved loss under the size identical code reads at is, from a
   count of what two builds of one source read, and not from a typed
   floor.
