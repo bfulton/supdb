@@ -1105,6 +1105,40 @@ such citation to its commit.
 - [ ] **The writer's reads in the census.** No arm differs from the
   default in `zpages_writer_census` alone. Done when one does and the A and
   F mixes are priced with it.
+- [ ] **A scan's length in the census.** A window's close puts the keys
+  its scans handed over onto the slot (`ZWindow::skeys`) and nothing adds
+  to them, so the mean scan length the sampler prices a scan through the
+  form by (`Maint::z_scan_len`) is 0, and a scan is priced as one group's
+  decode and one page's fault whatever its length. Done when a scan adds
+  the keys it handed over, a test holds the mean, and the suite's scan
+  cells are read with it.
+- [ ] **A fault's own CPU in its price.** The price of a fault is the busy
+  wall less the CPU, over the faults, and the kernel's work for a major
+  fault is on the thread's CPU clock: it is left out of the price and
+  taken into the cost of the operation. Where every window the raw form
+  served faulted, the least CPU a raw read took carries it: MySup under a
+  1 GiB limit read 17-19 us for a raw read that hit beside 1.9 us through
+  the form (`bench/runs/m2-first` of that repository at `76d9bda`; the
+  thresholds sat at their floor either way). Done when the cost of a read
+  that hit is taken from operations that took no fault, or the fault's CPU
+  is priced with the fault, and a store under a limit is held to it.
+- [ ] **The faults a window reads are its thread's.** Between two
+  operations of a handle the thread's other work faults too: the caller's
+  own, and another handle's operations on the same thread, a server's
+  connection with a handle a table. Each handle's window counts them all.
+  Done when a window counts the faults inside its operations, or reading
+  them at each operation is priced and refused.
+- [ ] **The census's stride and the length it starts at.** One operation
+  in sixteen is stamped from a window of 1024 on (`ZBUSY_STRIDE`,
+  `ZBUSY_SAMPLED_FROM`). The mutants that move the length to 512 and to
+  2048 pass every test, and a handle whose operations repeat with a period
+  sixteen divides is stamped at one position of it. Done when the length
+  is held from both sides and the stride is shown not to alias, or varies.
+- [ ] **An operation that reads more than once under the census.** A
+  conditional write that reads again after another writer's write came
+  between (`Reader::rmw_spread`), and an operation of the writer's with
+  more than one read, start a stamp at each read and end one. Done when
+  each is one operation of the census's, held by a test.
 - [ ] **The scans' ask ahead where the ask takes the faults away.** A
   handle's walks ask while the scans of its last window faulted one in
   twenty, and a page asked for is no fault of the walk that reaches it:
@@ -1114,6 +1148,12 @@ such citation to its commit.
   half its walks fault as before. Done when a store whose walks fault only
   past their first page is measured both ways, and the ask is held there
   by a count it does not move, or the alternation is priced and kept.
+- [ ] **A cursor under the census.** A cursor's operation runs from its
+  making to its end: its stamps hold what the caller did between its
+  steps, a read made while it stands is part of it
+  (`Reader::zcensus_outermost`), and no window closes under it. Done when
+  a cursor's steps are the census's operations and a test with reads
+  between the steps holds their costs.
 - [ ] **A store past its budget that is only scanned.** The controller
   buys on point reads' faults, and a sweep of bursts and scans has none.
   The banked rows show no sweep starting raw; the pairings did. Done when
