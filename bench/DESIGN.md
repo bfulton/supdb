@@ -2125,8 +2125,44 @@ and a base built under the head's `bench/` would carry the head's flags. An arm 
 the base names is removed: each is printed and judged by nothing, having
 no build to be paired with.
 
-The comparators are the pairing's control while they are one code in
-both builds, and a change that redefines a comparator's arm ends that.
+The suite over the base's engine is the head's (`pair-gate.sh
+--build-base`): where `bench/` differs between the two commits, the
+head's committed `bench/` takes the base's place in the worktree, so the
+two builds run one suite and differ in the engine alone. A base built with
+its own suite reads the suite's change as the engine's: every arm's
+passes, its comparators and the phases before each cell move with it.
+Where the head's suite does not build over the base's engine, a suite that
+calls an API only the head's engine has, the base's own suite is built
+instead, the build and the read say so in words, and the read holds the
+pairing to two suites (below); a head whose `bench/` has changes not
+committed is refused, its suite no commit's. The build records which
+(`target-pair-base/suite.txt`, the quick gate's `bin/base.suite`), and a
+read with no word of it does not run.
+
+With one suite in both builds the comparators are one code in both, and
+whatever their cells read is the sitting's. An engine cell is held to the
+lean of the comparators in its pass: the lowest median of the comparators'
+cells of its workload, its rung and its direction, a rate apart from a
+latency, read in the same sittings, since a slice's sittings are its own
+machines'. A cell whose interval lies below one and not below that lean is
+leaned: printed with the comparator's cell it leaned no further than,
+counted apart on the count line and judged neither way, as an effect no
+larger than its control's lean is unresolved (`CLAUDE.md`, "Measuring").
+A cell wholly below the lean is worse. Over seven hosted pairings of
+changes that put nothing on a scan's path, one suite at both commits of
+each, the lean holds 88 of the 158 engine cells they read worse, 13 of 14
+at `f23802e3` and 19 of 22 at `49354915`, and leaves cells at 0.938x to
+0.996x, scans most of them, that no comparator of their slice leaned as
+far: a build of one engine source whose binary differs is not all a lean
+of the sitting (the `quick` jobs of `ci` runs 50611546921, 50623135966,
+50601595819, 50607758747, 50634741154, 50614905598 and 50663268810, at
+`f23802e3`, `6c069e71`, `8e864f77`, `9727c985` twice, `c7a787d9` and
+`49354915`, their tables read with the lean as `alternate.py read --suites
+same` takes it). The red input pairs such builds (below).
+
+With two suites, the comparators are the pairing's control while they
+are one code in both builds, and a change that redefines a comparator's
+arm ends that.
 With one rep a round every arm's ordered load, its first timed phase, runs
 straight after one other arm's whole pass in every round of both builds
 (`run::rep_order` at rep one is the plan's order, as the warmup's is, and
@@ -2151,7 +2187,8 @@ its interval (`alternate.py run BASE HEAD OUT --first base|head --rounds 20
 -- run --scale quick --reps 1 --top 300000 --bottom 300000 --arms
 supdb-settle`, both orders, at `6f5c131b` against `283d193e`).
 
-A sitting of the quick gate runs what both builds run. Each build says its
+A sitting of the quick gate runs what both builds run, which with one
+suite is everything either runs. Each build says its
 passes in its refusal of one nobody has, and where the head names a pass
 the base does not, the head's rounds run its row less that pass (`bench run
 --without`) and the base's run its row; the read names each pass left out,
@@ -2227,14 +2264,23 @@ engine arms a tenth slower and its comparators as measured (feature
 `liar`, `run::LIAR_SCALE`, in the harness, so the engine reads nothing of
 it) has to read worse with not one engine cell within a tenth, and the
 head against itself has to pass, at a hundred thousand keys over the
-point reads. The quick gate's red input runs the fewest rounds its family
+point reads. The quick gate's red input pairs the engine's default arm
+and one comparator at the smallest rung, read as one suite (the
+comparators' lean taken), in three parts: the liar against the head, the
+engine made a tenth slower under a moved suite (the liar's suite is the
+head's and the liar's code), has to read worse with not one engine cell
+within a tenth; the same two builds with the liar told to report as
+measured (`SUPDB_LIAR_HONEST`), two builds of one engine and a moved suite,
+have to read no cell worse; and the head against itself has to pass. It
+runs the fewest rounds its family
 can be read at, where a cell's interval is the range of its 2n pooled
 ratios, and a sound gate fails it by chance at a rate its line prints: the
-head against itself reads a cell worse where all 2n ratios lie under one,
+head against itself, and two builds that differ in nothing the engine
+runs, read a cell worse where all 2n ratios lie under one,
 and a cell of the liar, which sits on the tenth itself, reads within where
 all 2n lie above its own centre, each at most m x 2^-2n over the m cells
-(35 cells and six rounds a sitting: 0.85% each half). More rounds would
-raise it toward a fortieth each half, the level the interval is built to.
+(35 cells and six rounds a sitting: 0.85% each part). More rounds would
+raise it toward a fortieth each part, the level the interval is built to.
 A red input whose read did not run is reported as that, and not as
 worse. Variables the suite reads from the environment are given to
 both builds alike (`PAIR_SETS`), every other `SUPDB_` one scrubbed from

@@ -744,13 +744,24 @@ pub fn rung_div(base: u64, ratio: f64) -> u64 {
 /// --red`), made in the harness, so that the engine reads nothing of it.
 pub const LIAR_SCALE: f64 = 0.9;
 
+/// Whether the liar build was told to report as measured
+/// (`SUPDB_LIAR_HONEST`), read once.
+fn liar_honest() -> bool {
+    static HONEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HONEST.get_or_init(|| std::env::var_os("SUPDB_LIAR_HONEST").is_some())
+}
+
 /// A quantity as the build reports it: as measured, and in the liar build
 /// an engine arm's rates a tenth slower and its latencies a tenth longer
 /// (`LIAR_SCALE`); a comparator's and a floor's are as measured in either,
 /// being the control no change reaches. The one place the liar lies, for
 /// `ab`'s tables (`reported`) and a row's samples (`Samples::push`) alike.
+/// Under `SUPDB_LIAR_HONEST` the liar build reports as measured: a second
+/// build of the head's engine whose suite differs from the head's by the
+/// liar's code, the quick gate's red input's other control
+/// (`bench/scripts/quick-gate.sh red`).
 pub fn lied(arm: &str, quantity: &str, v: f64) -> f64 {
-    if !cfg!(feature = "liar") || gate::is_comparator(arm) || arm == FLOOR_ARM {
+    if !cfg!(feature = "liar") || gate::is_comparator(arm) || arm == FLOOR_ARM || liar_honest() {
         return v;
     }
     let rate = quantity.ends_with("_per_s") || quantity.contains("_per_s_");

@@ -30,6 +30,9 @@
 #   PAIR_OUT    where the sittings' tables go (default bench/pair-gate)
 #   PAIR_HEAD_BIN, PAIR_BASE_BIN  binaries to pair instead of building
 #               HEAD's and BASE's; the red input names its liar so
+#   PAIR_SUITES same|differ, whether binaries named carry one suite: the
+#               read holds the comparators to it. A base built here says
+#               (`build_base`), and this is not read
 #   PAIR_ITSELF the two binaries are one on purpose (the red input's
 #               control): the read holds them to it, and refuses one
 #               binary paired with itself otherwise
@@ -85,24 +88,76 @@ base_tree() {
   echo "$wt"
 }
 
-# build_base BASE: the base's suite built in a worktree of its own, outside
+# build_base BASE: BASE's engine built in a worktree of its own, outside
 # the head's tree (`base_tree`), with a target of its own (CLAUDE.md), the
 # head's tree and target untouched; the binary's path on stdout. One
 # definition, the quick gate's as well (`pair-gate.sh --build-base BASE`).
+#
+# The suite over it is the head's: where `bench/` differs between BASE and
+# the head, the head's committed `bench/` takes the place of the base's in
+# the worktree, so the two builds run one suite and differ in the engine
+# alone, and a change to the suite is not read as the engine's. A head
+# whose `bench/` has changes not committed is refused, since its suite is
+# then no commit's. Where the head's suite does not build over the base's
+# engine -- a suite that calls an API only the head's engine has -- the
+# base's own suite is built over it instead, said in words on stderr, and
+# the read holds the pairing to two suites. Which it was goes to
+# target-pair-base/suite.txt: `same` and why, the two builds one suite,
+# or `differ` and why.
 build_base() {
   wt=$(base_tree) || return 2
+  suite="$here/target-pair-base/suite.txt"
   git worktree remove --force "$wt" >/dev/null 2>&1
-  rm -rf "$(dirname "$wt")" "$here/target-pair-base/tree" && mkdir -p "$(dirname "$wt")" "$here/target-pair-base" || return 2
+  rm -rf "$(dirname "$wt")" "$here/target-pair-base/tree" "$suite" && mkdir -p "$(dirname "$wt")" "$here/target-pair-base" || return 2
   git worktree prune >/dev/null 2>&1
-  git worktree add --detach -f "$wt" "$1" >/dev/null 2>&1 || { echo "pair-gate: no worktree at $1" >&2; return 2; }
-  # FASTER's sources are fetched, not committed: the base's build needs
-  # them where its own tree has them.
-  if [ -d vendor/faster/src ]; then
-    cp -r vendor/faster/src vendor/faster/COMMIT vendor/faster/LICENSE "$wt/bench/vendor/faster/" 2>/dev/null
+  b=$(git rev-parse --verify --quiet "$1^{commit}") || { echo "pair-gate: no commit at $1" >&2; return 2; }
+  h=$(git rev-parse HEAD) || return 2
+  carry=0
+  if [ "$(git rev-parse "$b:bench")" = "$(git rev-parse "$h:bench")" ]; then
+    words="same the base's suite is the head's, bench/ one tree at both"
+  else
+    if [ -n "$(git status --porcelain --untracked-files=no -- "$here")" ]; then
+      echo "pair-gate: the head's bench/ has changes not committed: its suite is no commit's, and cannot be built over the base's engine" >&2
+      return 2
+    fi
+    carry=1
+    words="same the head's suite over the base's engine, bench/ taken from the head at $(git rev-parse --short=8 "$h")"
   fi
-  (cd "$wt/bench" && CARGO_TARGET_DIR="$here/target-pair-base/target" cargo build --release --bin bench) >&2 || return 2
+  base_worktree "$wt" "$b" "$carry" "$h" || return 2
+  if ! base_cargo "$wt"; then
+    [ "$carry" = 1 ] || return 2
+    echo "pair-gate: the head's suite does not build over the base's engine at $1; the base's own suite is built over it instead, and the pairing read as two suites" >&2
+    words="differ the base's own suite, since the head's does not build over the base's engine"
+    base_worktree "$wt" "$b" 0 "$h" || return 2
+    base_cargo "$wt" || return 2
+  fi
   git worktree remove --force "$wt" >/dev/null 2>&1
+  echo "$words" > "$suite" || return 2
+  echo "pair-gate: the base's binary: ${words#* }" >&2
   echo "$here/target-pair-base/target/release/bench"
+}
+
+# base_worktree WT BASE CARRY HEAD: a worktree at BASE in WT, its `bench/`
+# HEAD's where CARRY is 1. FASTER's sources are fetched, not committed: the
+# base's build needs them where its own tree has them.
+base_worktree() {
+  git worktree remove --force "$1" >/dev/null 2>&1
+  rm -rf "$1"
+  git worktree prune >/dev/null 2>&1
+  git worktree add --detach -f "$1" "$2" >/dev/null 2>&1 || { echo "pair-gate: no worktree at $2" >&2; return 2; }
+  if [ "$3" = 1 ]; then
+    (cd "$1" && git rm -r -q --cached bench && rm -rf bench && git checkout "$4" -- bench) >&2 \
+      || { echo "pair-gate: the head's bench/ would not take the base's place" >&2; return 2; }
+  fi
+  if [ -d vendor/faster/src ]; then
+    cp -r vendor/faster/src vendor/faster/COMMIT vendor/faster/LICENSE "$1/bench/vendor/faster/" 2>/dev/null
+  fi
+  return 0
+}
+
+# base_cargo WT: the suite in WT built, into the base's target.
+base_cargo() {
+  (cd "$1/bench" && CARGO_TARGET_DIR="$here/target-pair-base/target" cargo build --release --bin bench) >&2
 }
 
 if [ "${1:-}" = "--build-base" ]; then
@@ -134,6 +189,67 @@ if [ "${1:-}" = "--self-test" ]; then
   got=$(PAIR_OUT=$(mktemp -d) PAIR_HEAD_BIN=/nonexistent/supdb-head sh "$self" "$(git rev-parse HEAD)" 2>&1)
   [ $? -eq 2 ] && echo "$got" | grep -q "is the head: nothing to pair" \
     || { echo "pair-gate self-test: a base that is the head was paired ($got)" >&2; fails=1; }
+  # The base's binary carries the head's suite over the base's engine
+  # where the suites differ, the base's own where the head's does not
+  # build over it, and says which; a build of neither is no binary, and a
+  # head whose suite is no commit's is refused. Over a scratch repository
+  # and a stand-in for cargo whose binary is the engine and the suite it
+  # was built from.
+  r=$(mktemp -d) && st=$(mktemp -d) || exit 2
+  R="$r/repo"
+  mkdir -p "$R/src" "$R/bench/scripts" "$r/bin" || exit 2
+  cat > "$r/bin/cargo" <<'CARGO'
+#!/bin/sh
+[ -n "${FAKE_CARGO_FAIL:-}" ] && exit 101
+[ -e needs-new-engine ] && ! grep -q "engine head" ../src/lib.rs && { echo "error: no such API" >&2; exit 101; }
+mkdir -p "$CARGO_TARGET_DIR/release" || exit 1
+{ cat ../src/lib.rs suite.txt; ls; } > "$CARGO_TARGET_DIR/release/bench"
+CARGO
+  chmod +x "$r/bin/cargo" || exit 2
+  ci() { git -C "$R" add -A && git -C "$R" -c user.name=r -c user.email=r@r -c commit.gpgsign=false commit -q -m "$1"; }
+  git init -q "$R" || exit 2
+  # The gate's own copy and its target are no part of either suite.
+  printf 'bench/scripts/\nbench/target-pair-base/\n' > "$R/.gitignore"
+  echo "engine base" > "$R/src/lib.rs" && echo "suite base" > "$R/bench/suite.txt" && echo x > "$R/bench/only-base.txt"
+  ci base || exit 2
+  A=$(git -C "$R" rev-parse HEAD)
+  echo "engine head" > "$R/src/lib.rs" && echo "suite head" > "$R/bench/suite.txt" && rm "$R/bench/only-base.txt"
+  ci head || exit 2
+  cp "$self" "$R/bench/scripts/pair-gate.sh" || exit 2
+  bb() { (cd "$R" && PATH="$r/bin:$PATH" TMPDIR="$st" sh bench/scripts/pair-gate.sh --build-base "$1"); }
+  got=$(bb "$A" 2>"$r/err") && bin=$got
+  if [ -z "${bin:-}" ] || ! grep -q "^engine base$" "$bin" || ! grep -q "^suite head$" "$bin" || grep -q only-base "$bin" \
+    || ! grep -q "^same the head's suite over the base's engine" "$R/bench/target-pair-base/suite.txt"; then
+    echo "pair-gate self-test: a moved suite was not the head's over the base's engine" >&2; cat "$r/err" >&2; fails=1
+  fi
+  # One suite at both: the base's tree as it is.
+  echo "engine head, again" > "$R/src/lib.rs" && ci engine || exit 2
+  B=$(git -C "$R" rev-parse HEAD~1)
+  bin=$(bb "$B" 2>"$r/err") && grep -q "^engine head$" "$bin" && grep -q "^suite head$" "$bin" \
+    && grep -q "^same the base's suite is the head's" "$R/bench/target-pair-base/suite.txt" \
+    || { echo "pair-gate self-test: one suite at both was not the base's tree" >&2; cat "$r/err" >&2; fails=1; }
+  # A head's suite that needs the head's engine: the base's own suite,
+  # said, and read as two.
+  echo "engine head" > "$R/src/lib.rs" && : > "$R/bench/needs-new-engine" && ci needs || exit 2
+  bin=$(bb "$A" 2>"$r/err") && grep -q "^engine base$" "$bin" && grep -q "^suite base$" "$bin" \
+    && grep -q "^differ the base's own suite" "$R/bench/target-pair-base/suite.txt" \
+    && grep -q "does not build over the base's engine" "$r/err" \
+    || { echo "pair-gate self-test: a suite that needs the head's engine was not the base's own, said" >&2; cat "$r/err" >&2; fails=1; }
+  # Neither builds: no binary and no word of a suite.
+  got=$(FAKE_CARGO_FAIL=1 bb "$A" 2>"$r/err")
+  [ $? -eq 2 ] && [ -z "$got" ] && [ ! -e "$R/bench/target-pair-base/suite.txt" ] \
+    || { echo "pair-gate self-test: a base that did not build gave a binary ($got)" >&2; fails=1; }
+  # A head whose suite has changes not committed is refused.
+  echo "suite edited" > "$R/bench/suite.txt"
+  got=$(bb "$A" 2>"$r/err")
+  [ $? -eq 2 ] && grep -q "has changes not committed" "$r/err" \
+    || { echo "pair-gate self-test: a suite not committed was built over the base ($got)" >&2; fails=1; }
+  git -C "$R" worktree prune >/dev/null 2>&1
+  rm -rf "$r" "$st"
+  # A pairing of binaries named says what they carry, or is no verdict.
+  got=$(PAIR_OUT=$(mktemp -d) PAIR_BASE_BIN=/bin/true PAIR_HEAD_BIN=/bin/true PAIR_RUN="--scale quick" sh "$self" BASE 2>&1)
+  [ $? -eq 2 ] && echo "$got" | grep -q "no word of whether the two builds carry one suite" \
+    || { echo "pair-gate self-test: binaries named with no word of their suites were paired ($got)" >&2; fails=1; }
   [ "$fails" -eq 0 ] || exit 1
   echo "pair-gate self-test: ok"
   exit 0
@@ -154,7 +270,7 @@ if [ "${1:-}" = "--red" ]; then
   head="$t/release/bench"
   liar="$here/target-liar/release/bench"
   ab=${PAIR_RED_AB:---arms supdb,lmdb --passes read --reps 1}
-  PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-liar" \
+  PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-liar" PAIR_SUITES=same \
     PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$liar" sh "$self" red-liar
   st=$?
   if [ "$st" -ne 1 ]; then
@@ -166,7 +282,7 @@ if [ "${1:-}" = "--red" ]; then
   d="${PAIR_OUT:-pair-gate}/red-liar"
   # The table read again for its cells, its own exit kept: a read that
   # did not end worse this time printed no table to count in.
-  python3 scripts/alternate.py read "$d/100000-base-first" "$d/100000-head-first" > "$d/read.txt"
+  python3 scripts/alternate.py read --suites same "$d/100000-base-first" "$d/100000-head-first" > "$d/read.txt"
   rst=$?
   if [ "$rst" -ne 1 ]; then
     echo "pair-gate red: the liar's table read again exited $rst, not 1" >&2
@@ -177,7 +293,7 @@ if [ "${1:-}" = "--red" ]; then
     echo "pair-gate red: $passed of the liar's engine cells read within a tenth" >&2
     exit 1
   fi
-  PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-self" \
+  PAIR_AB="$ab" PAIR_SIZES=100000 PAIR_OUT="${PAIR_OUT:-pair-gate}/red-self" PAIR_SUITES=same \
     PAIR_BASE_BIN="$head" PAIR_HEAD_BIN="$head" PAIR_ITSELF=1 sh "$self" red-self
   st=$?
   if [ "$st" -ne 0 ]; then
@@ -210,9 +326,20 @@ if [ -z "$headbin" ]; then
   t=$(sh "$here/scripts/target.sh" "$here") || exit 2
   headbin="$t/release/bench"
 fi
+# What the two builds carry, for the read: the base's build says
+# (`build_base`); binaries named are said by PAIR_SUITES.
+suites=${PAIR_SUITES:-}
 if [ -z "$basebin" ]; then
   basebin=$(build_base "$base") || exit 2
+  suites=$(sed -n '1s/ .*//p' "$here/target-pair-base/suite.txt")
 fi
+case "$suites" in
+  same | differ) ;;
+  *)
+    echo "pair-gate: no word of whether the two builds carry one suite ('$suites'): PAIR_SUITES=same|differ for binaries named" >&2
+    exit 2
+    ;;
+esac
 for b in "$headbin" "$basebin"; do
   [ -x "$b" ] || { echo "pair-gate: no binary at $b" >&2; exit 2; }
 done
@@ -257,4 +384,4 @@ fi
 itself=""
 [ -n "${PAIR_ITSELF:-}" ] && itself="--itself"
 # shellcheck disable=SC2086
-python3 scripts/alternate.py read $itself $dirs
+python3 scripts/alternate.py read --suites "$suites" $itself $dirs

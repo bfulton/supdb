@@ -14,21 +14,6 @@ such citation to its commit.
 
 ## High priority
 
-- [ ] **The quick gate across a change to the suite.** The gate builds
-  the base's own suite over the base's engine (`pair-gate.sh
-  --build-base`), so where the suite moved between the two commits it
-  reads the suite's change as the engine's. Between `main` at `4e65e9f7`
-  and `c7c85406` it moved twice: each timed pass has a minimum time
-  (`6591477c`), and each of a key's values is marked with its round
-  (`fa177bc8`). ci's `quick` at `c7c85406` against `4e65e9f7` (run
-  50592262719) read 161 of 2,168 engine cells worse and 93 control cells
-  worse, LMDB's `ycsbs-A` at 10,000 keys among them at 0.216x; at
-  `450daab7` (run 50401928721) it read 126 worse. With one suite on both
-  sides, `f790d65c` against `20e03ad1` (run 50573050828) read none of the
-  engine's cells worse. Done when a pairing whose two commits' suites
-  differ runs the head's suite over both engines, as `alternate.py`
-  pairs them, and `c7c85406`'s line of commits reads against `main` by
-  its engine alone.
 - [ ] **A read-modify-write inside a read-modify-write's closure, through
   another handle, leaves the thread waiting on its own hold.**
   (`Options::shared_writers`, experimental.) A thread says which stripe it
@@ -2104,48 +2089,23 @@ such citation to its commit.
   before and the count after), and either the test reads a quantity no
   other thread moves, or the engine is shown to free a state a pin
   holds.
-- [ ] **A comparator that leans with its code unchanged.** The quick read
-  (`scripts/alternate.py read`) withholds an engine cell only behind a
-  comparator whose ordered load moved between the builds. When the
-  comparator's code is the same in both builds and its cells lean in a
-  pass, that is a lean of the sitting, and the engine cells of the same
-  pass are no more resolved than the lean. Today they are judged worse:
-  one hosted pairing with no engine code changed between its builds
-  called three threaded-scan cells worse at 0.97-0.98x, while
-  rocksdb-tuned leaned 0.97-0.98x in the same passes. A second pairing,
-  at `7dc476a8`, changed the suite's code and no file under `src/`: four
-  threaded-scan cells of the engine read worse at 0.974x to 0.993x while
-  no comparator leaned in those passes (every comparator cell there 0.98x
-  to 1.00x, within). The engine's source was the same in both builds and
-  its binary was not, so a lean of the comparators is not all a read has
-  to hold an engine cell to. Three hosted pairings of one engine source,
-  its comments aside, against `main` at `7e479bd4` (`sh scripts/check.sh
-  quick` in `ci`) read the same threaded-scan cells three ways: at
-  `46f480b7`, supdb's and supdb-nozpages' at 0.988x to 1.000x, none
-  worse; at `6aa5024a`, a change of documents and comments, nine worse
-  at 0.976x to 0.991x with lmdb-nosync's leaning 0.974x to 0.987x; at
-  `4ee1ec7f`, a change of the suite's reading of rows, 34 worse at
-  0.948x to 0.99x with no comparator cell worse. Four changes that put
-  nothing on a scan's path (cost green on each), each paired against
-  `c7c85406` or `7c577370` in `ci`, read scan-shaped cells of the
-  engine worse, `scan-lag entries_per_s_lag1pct` at 10,000 keys in
-  every one: `f23802e3` (run 50611546921) at 0.959x to 0.978x, with
-  rocksdb-tuned's same cell at 0.959x to 0.983x; `6c069e71` (run
-  50623135966) at 0.980x and 0.985x, and `8e864f77` (run 50601595819)
-  at 0.990x and 0.991x; `9727c985` (run 50607758747), 32 scan cells at
-  0.984x to 0.995x; `c7a787d9` (run 50614905598), 28 at 0.955x to
-  0.993x. A third sitting of one
-  change against `c7c85406` rules out the layout of `Shared`: at
-  `9727c985` three counts added to `zfile::ZEvents` moved 177 of the 200
-  fields of a release build's `Shared` (`offset_of!` over each field),
-  and its sittings (runs 50607758747 and 50634741154) read supdb's scan
-  and scan-lag cells at a median of 0.986x and 0.992x against the
-  comparators' 1.001x and 1.004x; at `49354915` (run 50663268810), the
-  counts kept apart and every field on its base cache line by the same
-  count, they read 22 worse at 0.959x to 0.991x, a median of 0.992x
-  against 1.002x. Done when the read
-  holds an engine cell to the lean of the comparators in its pass, and a
-  red input pairs two builds of one engine and a moved suite.
+- [ ] **Engine cells that move with a binary of one engine source.** With
+  one suite at both commits and each engine cell held to the lean of the
+  comparators in its pass (`alternate.py read --suites same`), the tables
+  of seven hosted pairings of changes that put nothing on a scan's path
+  still read 70 of their 158 worse engine cells beyond every comparator of
+  their slice, at 0.938x to 0.996x: 20 at `9727c985` (run 50607758747),
+  threaded scans at a hundred thousand keys among them at 0.938x to
+  0.954x; 20 at `8e864f77` (run 50601595819), scans, E and the lag sweep;
+  13 at `c7a787d9` (run 50614905598) and 13 at `9727c985`'s second sitting
+  (run 50634741154); 3 at `49354915` (run 50663268810); one at `f23802e3`
+  (run 50611546921). Such a request reads red on a cell its change does
+  not reach. Done when the cell's move is named by a count taken in both
+  binaries (the scan's instructions by function, its first-touch pages,
+  the layout of what it reads), and either the engine holds it still
+  across an unrelated change, or the read holds the cell to a control
+  that differs from the default arm in the one thing the move is, with a
+  red input that still fails a scan made slower by hand.
 - [ ] **A mix that made its count named cut.** At `49354915`, in
   `sh scripts/check.sh`'s `bench` group, `bench/tests/cut.rs`'s
   `a_mix_past_the_limit_is_cut_and_named_in_the_row` failed on
