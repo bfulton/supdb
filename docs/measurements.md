@@ -926,7 +926,9 @@ load,mixes --ops-div 1 --reps 2` at `bd6d9f4`.
 Once a form file serves a partition its raw file and ordered index are
 dropped from the page cache (`Options::zpages_drop_raw`), and dropped again
 a second later (`Options::zpages_drop_again`), so an index left dirty at
-the install does not linger.
+the install does not linger. A second drop that finds pages of the index
+still dirty or under writeback, by the kernel's count (`cachestat`), is
+owed again after twice its wait, six asks at most.
 
 The drop frees the key section's 85 MiB and the ordered index's 38 MiB
 beside the form's 373; a form with four partitions raw-tailed faults

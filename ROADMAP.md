@@ -162,7 +162,11 @@ such citation to its commit.
   (`SUPDB_TEST_ONEFILE=1 <lib test binary>
   db::race_held::an_install_that_finds_the_builder_ended_joins_it
   --exact`, each copy with a TMPDIR of its own): red 2 of 120 at
-  bbe924ff and 0 of 120 at 8ddb87a5, with the same words. Done when the
+  bbe924ff and 0 of 120 at 8ddb87a5, with the same words. Under
+  `SUPDB_TEST_STRIDE=1` too: the `stride` group of `sh scripts/check.sh`
+  at 0218c18f read it red once, "waited a minute for: the builder's
+  thread ended, unjoined: done true, handle joined", and the group read
+  whole again at 0218c18f and at 6c069e71 green. Done when the
   test's premise is asserted at the fixture through a seam, and its
   placing run reads 0 at a count where base read red.
 
@@ -1228,6 +1232,59 @@ such citation to its commit.
 - [ ] **The writer's reads in the census.** No arm differs from the
   default in `zpages_writer_census` alone. Done when one does and the A and
   F mixes are priced with it.
+- [ ] **A scan's length in the census.** A window's close puts the keys
+  its scans handed over onto the slot (`ZWindow::skeys`) and nothing adds
+  to them, so the mean scan length the sampler prices a scan through the
+  form by (`Maint::z_scan_len`) is 0, and a scan is priced as one group's
+  decode and one page's fault whatever its length. Done when a scan adds
+  the keys it handed over, a test holds the mean, and the suite's scan
+  cells are read with it.
+- [ ] **A fault's own CPU in its price.** The price of a fault is the busy
+  wall less the CPU, over the faults, and the kernel's work for a major
+  fault is on the thread's CPU clock: it is left out of the price and
+  taken into the cost of the operation. Where every window the raw form
+  served faulted, the least CPU a raw read took carries it: MySup under a
+  1 GiB limit read 17-19 us for a raw read that hit beside 1.9 us through
+  the form (`bench/runs/m2-first` of that repository at `76d9bda`; the
+  thresholds sat at their floor either way). Done when the cost of a read
+  that hit is taken from operations that took no fault, or the fault's CPU
+  is priced with the fault, and a store under a limit is held to it.
+- [ ] **The stamps' readings of the faults, priced.** A stamped operation
+  reads its thread's faults at its two ends, two calls into the kernel
+  beside the two of its CPU clock: every operation of a window under 1024,
+  and of a longer one its first sixty-four and one in sixteen of the rest
+  (`ZBUSY_HEAD`, `ZBUSY_STRIDE`, `ZBUSY_SAMPLED_FROM`). The suite has not
+  read a store under the census with them. Done when its out-of-core
+  cells are read with the readings against the engine before them, in
+  both orders.
+- [ ] **A long window's scans and the ask ahead.** A handle's walks ask
+  by the scans its last window counted (`ZSCAN_AHEAD_PER`): of a long
+  window, those among its first sixty-four operations and one in sixteen
+  of the scans after them, so a window with a few scans among many reads
+  decides by one or two of them, or stamps none and says nothing. Done
+  when the ask is decided over enough stamped scans to tell a fault in
+  twenty from none, held by a test, or the windows inside a server are
+  shown to be under the length the stride skips from.
+- [ ] **An operation that reads more than once under the census.** A
+  conditional write that reads again after another writer's write came
+  between (`Reader::rmw_spread`), and an operation of the writer's with
+  more than one read, start a stamp at each read and end one. Done when
+  each is one operation of the census's, held by a test.
+- [ ] **The scans' ask ahead where the ask takes the faults away.** A
+  handle's walks ask while the scans of its last window faulted one in
+  twenty, and a page asked for is no fault of the walk that reaches it:
+  where asking takes the scans under the line, the handle asks in every
+  other window
+  (`a_scans_ask_fed_back_holds_at_the_line_and_alternates_under_it`) and
+  half its walks fault as before. Done when a store whose walks fault only
+  past their first page is measured both ways, and the ask is held there
+  by a count it does not move, or the alternation is priced and kept.
+- [ ] **A cursor under the census.** A cursor's operation runs from its
+  making to its end: its stamps hold what the caller did between its
+  steps, a read made while it stands is part of it
+  (`Reader::zcensus_outermost`), and no window closes under it. Done when
+  a cursor's steps are the census's operations and a test with reads
+  between the steps holds their costs.
 - [ ] **A store past its budget that is only scanned.** The controller
   buys on point reads' faults, and a sweep of bursts and scans has none.
   The banked rows show no sweep starting raw; the pairings did. Done when
@@ -1531,7 +1588,16 @@ such citation to its commit.
   `scripts/cost-diff.py` allows a library function (`LIB_SLACK`, `LIB_REL`).
   One whole `cost` of `51cbf0b17` against `80ca119` read red by this line
   alone; `read_z` of the same pair counted on another machine read
-  green. Done when placement cannot move a
+  green. The same source reads both shapes on either side: `read_z`'s
+  toggle total, base to head, was 827,738,115 to 827,154,922 for
+  0218c18f against its merge-base with main, 4e65e9f7 (`sh scripts/check.sh
+  cost`); 827,151,407 to 827,154,439 for 0218c18f against 20e03ad1
+  (`COST_BASE=20e03ad1 sh scripts/check.sh cost`); 827,152,337 to
+  827,770,085, red by this line at +3.011 an op, for 8e864f77 against
+  c7c85406, whose library sources are 0218c18f's and 20e03ad1's
+  (`COST_BASE=c7c85406 sh scripts/check.sh cost`); and for that pair
+  again 827,722,109 to 827,102,413 and 827,722,109 to 827,722,124 (`sh
+  scripts/cost.sh c7c85406 read_z`, twice). Done when placement cannot move a
   library function's verdict under a toggle, either because it is read
   from its calls and the lengths it is handed or because the script counts
   both sides at a placement it fixes. The guard is a red input: one binary
@@ -2068,15 +2134,34 @@ such citation to its commit.
   50623135966) at 0.980x and 0.985x, and `8e864f77` (run 50601595819)
   at 0.990x and 0.991x; `9727c985` (run 50607758747), 32 scan cells at
   0.984x to 0.995x; `c7a787d9` (run 50614905598), 28 at 0.955x to
-  0.993x. A fifth, `4e3907cf` against `b32fbb3c` (run 50677604973), a
-  branch at a log file's retirement: 31 scan-shaped cells at 0.966x to
-  0.990x; its second sitting, `f5a0cb93` against `7ba330bb` (run
-  50698999131), none of them, and two the first held instead,
-  `recover-shuffled first_read_us` at 0.875x (30,000 keys, 0.991x and
-  within in the first) and supdb-nozpages' at 0.908x (100,000, 0.958x
-  and unresolved). Done when the read
+  0.993x. A third sitting of one
+  change against `c7c85406` rules out the layout of `Shared`: at
+  `9727c985` three counts added to `zfile::ZEvents` moved 177 of the 200
+  fields of a release build's `Shared` (`offset_of!` over each field),
+  and its sittings (runs 50607758747 and 50634741154) read supdb's scan
+  and scan-lag cells at a median of 0.986x and 0.992x against the
+  comparators' 1.001x and 1.004x; at `49354915` (run 50663268810), the
+  counts kept apart and every field on its base cache line by the same
+  count, they read 22 worse at 0.959x to 0.991x, a median of 0.992x
+  against 1.002x. A fifth change, `4e3907cf` against `b32fbb3c` (run
+  50677604973), a branch at a log file's retirement: 31 scan-shaped
+  cells at 0.966x to 0.990x; its second sitting, `f5a0cb93` against
+  `7ba330bb` (run 50698999131), none of them, and two the first held
+  instead, `recover-shuffled first_read_us` at 0.875x (30,000 keys,
+  0.991x and within in the first) and supdb-nozpages' at 0.908x
+  (100,000, 0.958x and unresolved). Done when the read
   holds an engine cell to the lean of the comparators in its pass, and a
   red input pairs two builds of one engine and a moved suite.
+- [ ] **A mix that made its count named cut.** At `49354915`, in
+  `sh scripts/check.sh`'s `bench` group, `bench/tests/cut.rs`'s
+  `a_mix_past_the_limit_is_cut_and_named_in_the_row` failed on
+  `Cut { arm: "lmdb", size: 10000, rep: 1, phase: "threads-A-uniform_1t",
+  ops: 10000, count: 10000, secs: 0.054111837 }`: under the test's limit
+  of 50 ms an LMDB mix made all 10,000 of its operations in 54 ms, and the
+  row named it cut. Alone (`cargo test --profile checked --test cut
+  a_mix_past_the_limit` in `bench/`) it passed three runs of three. Done
+  when a mix that made its count is never named cut, held by a test that
+  hands the cut a mix finishing just past the limit.
 - [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
   replays `bench gate` over the banked rows with each row held to only its
   last N rows of its class, N=3,5,10 by default. By depth, it counts the

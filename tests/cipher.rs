@@ -5278,6 +5278,239 @@ fn a_log_file_from_another_history_behind_its_own_is_refused() {
     splice_after_a_cut_is_refused(Splice::Behind);
 }
 
+/// Where an open's walk of the log is cut, for
+/// `a_slot_written_before_the_open_s_table_is_sealed_hands_on_to_what_it_needs`:
+/// straight after the open, before any slot; once a merge's slot is
+/// written and before the seal of the table the open replayed lands --
+/// the window seed 20010071 under a cipher found; and once that seal has
+/// landed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OpenLeft {
+    Opened,
+    Merged,
+    Sealed,
+}
+
+/// The log files an open replays and leaves to the next seal's landing,
+/// below a slot a merge writes before that seal lands. A store runs a
+/// batch into each of five log files, the first two sealed and their files
+/// retired, the third and fourth sealed behind paused segment work as the
+/// next begins: a kill there leaves a slot that covers the first two, the
+/// third and fourth files holding commits it does not cover, and the fifth
+/// live. The first file is put back before a gap where the second stood,
+/// as a kill between a retirement's removals, which go newest first, or a
+/// removal a cut lost leaves it. The life after opens over that, replaying
+/// the third file on, and a merge of the two segments lands a slot before
+/// the table the open replayed is sealed; a kill there leaves the state
+/// the open is held to. That slot covers nothing the third file holds, so
+/// it hands the walk on to the third, with the third's link: where it
+/// handed on past it, the third file was held to the history the put-back
+/// first file ends, which it was not written after, and the store the
+/// engine wrote was refused as another history's (seed 20010071 under a
+/// cipher). At each of `OpenLeft`'s windows the store opens with every
+/// batch, the file below the gap applying nothing; and the open refuses,
+/// with the directory as found, the file the slot hands on to and the one
+/// after it each taken from another history of the store, and the log with
+/// the file after the one the slot hands on to gone.
+fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
+    let _one = one_at_a_time();
+    let dir = common::scratch_name(&format!("open-left-{at:?}"));
+    // Merges off in the lives that make the state, on after: the open's
+    // two segments make one due.
+    let opts = |merges: bool| Options {
+        recycle_wal: false,
+        seal_rotates_wal: true,
+        direct_ingest: false,
+        compact: merges,
+        l0_trigger: 2,
+        ..under(15)
+    };
+    let batch = |db: &mut Db, tag: u32| {
+        for i in 0..20 {
+            db.put(&k(i), &v(i, tag));
+        }
+        db.commit().unwrap();
+    };
+    let at_key = |db: &Db, i: u32| {
+        let mut got = Vec::new();
+        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        got.last().cloned()
+    };
+    let logs = |s: &[(String, Vec<u8>)]| {
+        s.iter()
+            .filter(|(n, _)| n.starts_with("wal-"))
+            .map(|(n, _)| n.clone())
+            .collect::<Vec<_>>()
+    };
+    let first_log;
+    let mut stale = None;
+    let common_copy;
+    {
+        let mut db = Db::create(&dir, opts(false)).unwrap();
+        batch(&mut db, 1);
+        let s0 = snapshot(&dir);
+        first_log = logs(&s0);
+        assert_eq!(
+            first_log.len(),
+            1,
+            "the premise: one log file, {first_log:?}"
+        );
+        stale = s0.into_iter().find(|(n, _)| *n == first_log[0]).or(stale);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        common_copy = snapshot(&dir);
+    }
+    assert!(
+        !logs(&common_copy).contains(&first_log[0]),
+        "the premise: the first log file retired"
+    );
+    // A history run on from the copy, as a kill leaves it: batch `a`
+    // sealed and its file retired, `b` and `c` sealed behind paused work,
+    // `d` in the live file.
+    let run = |a: u32, b: u32, c: u32, d: u32| {
+        restore(&dir, &common_copy);
+        let mut db = Db::open(&dir, opts(false)).unwrap();
+        batch(&mut db, a);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        batch(&mut db, b);
+        let paused = db.pause_segment_work();
+        assert!(paused.is_some(), "the premise: segment work on a thread");
+        db.seal().unwrap();
+        batch(&mut db, c);
+        db.seal().unwrap();
+        batch(&mut db, d);
+        let s = snapshot(&dir);
+        drop(paused);
+        db.crash();
+        s
+    };
+    let mut ours = run(2, 3, 4, 8);
+    let theirs = run(5, 6, 7, 9);
+    let mut ids = logs(&ours);
+    assert_eq!(ids.len(), 3, "the premise: three log files stand, {ids:?}");
+    assert!(
+        first_log[0] < ids[0],
+        "the premise: a log file retired between the first and these, {ids:?}"
+    );
+    // The first log file back, as a kill between removals or a removal a
+    // cut lost leaves it.
+    ours.push(stale.expect("the first log file"));
+    ours.sort();
+    ids = logs(&ours);
+    restore(&dir, &ours);
+    let mut db = Db::open(&dir, opts(at != OpenLeft::Opened)).unwrap();
+    assert_eq!(
+        at_key(&db, 0),
+        Some(v(0, 8)),
+        "the open over what a kill left"
+    );
+    let landed = db.tables_landed();
+    let mut paused = None;
+    match at {
+        OpenLeft::Opened => {}
+        OpenLeft::Merged => {
+            // The merge the open's two segments make due, started by a
+            // scan's look (`Options::merge_plan_idle`) and landed: its
+            // segment published, and the landing's slot written once the
+            // segment work stands paused past it. The table the open
+            // replayed is not sealed.
+            assert_eq!(db.segments(), 2, "the premise: two segments at the open");
+            let mut seen = 0;
+            db.scan(b"", usize::MAX, kv(&mut |_k, _v| seen += 1))
+                .unwrap();
+            assert_eq!(seen, 20);
+            common::wait_for("the merge of the open's two segments", || {
+                db.segments() == 1
+            });
+            paused = db.pause_segment_work();
+            assert!(paused.is_some(), "the premise: segment work on a thread");
+        }
+        OpenLeft::Sealed => {
+            db.flush().unwrap();
+            db.settle().unwrap();
+            assert!(db.tables_landed() > landed, "the premise: a seal landed");
+        }
+    }
+    if at != OpenLeft::Sealed {
+        assert_eq!(db.tables_landed(), landed, "the premise: no seal landed");
+        assert!(
+            logs(&snapshot(&dir)).iter().all(|n| ids.contains(n)),
+            "the premise: the log files the open replayed stand"
+        );
+    }
+    let left = snapshot(&dir);
+    drop(paused);
+    db.crash();
+    restore(&dir, &left);
+    let db = Db::open(&dir, opts(true))
+        .unwrap_or_else(|e| panic!("{at:?}: the store the engine left refused: {e}"));
+    for i in 0..20 {
+        assert_eq!(at_key(&db, i), Some(v(i, 8)), "{at:?}: key {i}");
+    }
+    drop(db);
+    if at != OpenLeft::Sealed {
+        let open = || Db::open(&dir, opts(true));
+        // The file the slot hands on to, and the one after it, each from
+        // another history of the store.
+        for (what, name) in [("at the slot's file", &ids[1]), ("past it", &ids[2])] {
+            let mut spliced = left.clone();
+            spliced.retain(|(n, _)| n != name);
+            spliced.push(
+                theirs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .cloned()
+                    .expect("the other history's file of that name"),
+            );
+            spliced.sort();
+            refused_as_found(
+                &format!("{at:?}, {what}"),
+                &dir,
+                &left,
+                &spliced,
+                &open,
+                &open,
+                "was not written after the history the log holds before it",
+            );
+        }
+        // A gap past the file the slot hands on to: a file of the history
+        // gone, named.
+        let mut gapped = left.clone();
+        gapped.retain(|(n, _)| *n != ids[2]);
+        refused_as_found(
+            &format!("{at:?}, a gap"),
+            &dir,
+            &left,
+            &gapped,
+            &open,
+            &open,
+            &format!("refused: {} is missing from the log", ids[2]),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `open_left_logs_below_a_merge_s_slot`, straight after the open.
+#[test]
+fn an_open_s_log_files_stand_until_a_slot_covers_them() {
+    open_left_logs_below_a_merge_s_slot(OpenLeft::Opened);
+}
+
+/// `open_left_logs_below_a_merge_s_slot`, after a merge's slot and before
+/// the seal of the open's table: the window seed 20010071 found.
+#[test]
+fn a_slot_written_before_the_open_s_table_is_sealed_hands_on_to_what_it_needs() {
+    open_left_logs_below_a_merge_s_slot(OpenLeft::Merged);
+}
+
+/// `open_left_logs_below_a_merge_s_slot`, once the open's table is sealed.
+#[test]
+fn an_open_s_log_files_retire_behind_the_seal_of_its_table() {
+    open_left_logs_below_a_merge_s_slot(OpenLeft::Sealed);
+}
+
 /// The directory as a power cut leaves the store `db` keeps in it: every
 /// file as it stands, the live log cut to what an fdatasync covered.
 fn power_cut_copy(db: &Db, dir: &Path) -> Vec<(String, Vec<u8>)> {

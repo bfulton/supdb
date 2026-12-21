@@ -5198,6 +5198,24 @@ impl Plain<'_> {
 /// and two again where the kernel's count after finds pages left.
 pub(crate) const DROP_ASKS: u32 = 3;
 
+/// What the page cache holds of a range of a file, by the kernel's count
+/// (`File::cache_held`): its pages, and of them those dirty and those under
+/// writeback, which a drop (`POSIX_FADV_DONTNEED`) skips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CacheHeld {
+    pub cached: u64,
+    pub dirty: u64,
+    pub writeback: u64,
+}
+
+impl CacheHeld {
+    /// The pages a drop skips for their writeback: dirty, or under
+    /// writeback, which the kernel counts apart.
+    pub(crate) fn busy(&self) -> u64 {
+        self.dirty + self.writeback
+    }
+}
+
 /// What a held drop came to (`File::drop_held`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Dropped {
@@ -5577,6 +5595,59 @@ impl File {
             // nothing else holds.
             unsafe { libc::munmap(base, span) };
             (rc == 0).then(|| vec.iter().filter(|b| **b & 1 != 0).count() as u64)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (at, len);
+            None
+        }
+    }
+
+    /// What the page cache holds of `[at, at + len)`, a length of nothing
+    /// reaching the file's end, and why a drop would leave it
+    /// (`CacheHeld`): Linux's `cachestat` (syscall 451, the number every
+    /// architecture shares, from 6.5), which reads the cache's own marks
+    /// and maps nothing: a memory file's pages (a store's under a cipher)
+    /// it counts neither dirty nor under writeback. `None` where the kernel
+    /// has no such call, and off Linux.
+    pub(crate) fn cache_held(&self, at: u64, len: u64) -> Option<CacheHeld> {
+        #[cfg(target_os = "linux")]
+        {
+            let (fd, at, len) = self.fd_range(at, len)?;
+            #[repr(C)]
+            struct Range {
+                off: u64,
+                len: u64,
+            }
+            #[repr(C)]
+            #[derive(Default)]
+            struct Stat {
+                cache: u64,
+                dirty: u64,
+                writeback: u64,
+                evicted: u64,
+                recently_evicted: u64,
+            }
+            const SYS_CACHESTAT: libc::c_long = 451;
+            let range = Range { off: at, len };
+            let mut st = Stat::default();
+            // SAFETY: the call reads `range` and writes `st`, both live
+            // here and of the kernel's layout, over an open descriptor.
+            let rc = unsafe {
+                libc::syscall(
+                    SYS_CACHESTAT,
+                    fd,
+                    &range as *const Range,
+                    &mut st as *mut Stat,
+                    0 as libc::c_uint,
+                )
+            };
+            let _ = (st.evicted, st.recently_evicted);
+            (rc == 0).then_some(CacheHeld {
+                cached: st.cache,
+                dirty: st.dirty,
+                writeback: st.writeback,
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -7732,6 +7803,40 @@ pub(crate) mod tests {
         assert_eq!(m.slice_at(0, data.len()).unwrap(), &data[..]);
         drop(m);
         drop(held);
+    }
+
+    /// The kernel's count of why a file's pages stay (`File::cache_held`):
+    /// a file of the disk's written and not synced holds them dirty or
+    /// under writeback, none once its writeback is waited for; a memory
+    /// file, which no writeback empties, holds none so, which a store
+    /// under a cipher reads of its memory files. Nothing where the kernel
+    /// has no such count.
+    #[test]
+    fn the_cache_held_counts_a_writeback_and_no_memory_files() {
+        use std::io::Write as _;
+        use std::os::fd::FromRawFd as _;
+        let d = dir("cache-held");
+        let p = d.join("f");
+        std::fs::write(&p, vec![7u8; 64 << 10]).unwrap();
+        let f = open(&p).unwrap();
+        let Some(c) = f.cache_held(0, 0) else {
+            eprintln!("no cachestat: nothing counted");
+            return;
+        };
+        assert!(c.cached >= 1 && c.busy() >= 1, "written, unsynced: {c:?}");
+        f.written_back(0, 0).unwrap();
+        let c = f.cache_held(0, 0).unwrap();
+        assert!(c.cached >= 1 && c.busy() == 0, "written back: {c:?}");
+        // SAFETY: a name the call copies, and flags of none.
+        let fd = unsafe { libc::memfd_create(c"cache-held".as_ptr(), 0) };
+        assert!(fd >= 0, "memfd_create: {}", Error::last_os_error());
+        // SAFETY: a descriptor just made, owned by the file from here.
+        let mut m = unsafe { OsFile::from_raw_fd(fd) };
+        m.write_all(&[7u8; 64 << 10]).unwrap();
+        let m = File::os(m);
+        let c = m.cache_held(0, 0).unwrap();
+        assert!(c.cached >= 1 && c.busy() == 0, "a memory file: {c:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The calling thread put in the scheduling class `policy`, as
