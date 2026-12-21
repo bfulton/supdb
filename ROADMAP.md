@@ -2068,7 +2068,13 @@ such citation to its commit.
   50623135966) at 0.980x and 0.985x, and `8e864f77` (run 50601595819)
   at 0.990x and 0.991x; `9727c985` (run 50607758747), 32 scan cells at
   0.984x to 0.995x; `c7a787d9` (run 50614905598), 28 at 0.955x to
-  0.993x. Done when the read
+  0.993x. A fifth, `4e3907cf` against `b32fbb3c` (run 50677604973), a
+  branch at a log file's retirement: 31 scan-shaped cells at 0.966x to
+  0.990x; its second sitting, `f5a0cb93` against `7ba330bb` (run
+  50698999131), none of them, and two the first held instead,
+  `recover-shuffled first_read_us` at 0.875x (30,000 keys, 0.991x and
+  within in the first) and supdb-nozpages' at 0.908x (100,000, 0.958x
+  and unresolved). Done when the read
   holds an engine cell to the lean of the comparators in its pass, and a
   red input pairs two builds of one engine and a moved suite.
 - [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
