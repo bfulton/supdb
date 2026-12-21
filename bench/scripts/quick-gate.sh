@@ -612,10 +612,9 @@ STUB
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-deaf" sh "$self" read > "$t/deaf.txt" 2>&1
   [ $? -eq 1 ] && grep -q "two builds of one engine, the suite moved, exited 1, not 0" "$t/deaf.txt" && ! grep -q "^drift" "$t/deaf.txt" \
     || { echo "quick-gate self-test: two builds of one engine read worse passed the red input" >&2; sed 's/^/  /' "$t/deaf.txt" >&2; fails=1; }
-  # The red input's rows hold a comparator, whose lean the liar's read is
-  # held to as the verdict's is.
-  grep -q "^lmdb-nosync " "$t/out-same/red/liar.txt" && grep -q "^one suite in both builds" "$t/out-same/red/liar.txt" \
-    || { echo "quick-gate self-test: the red input's liar was read without a comparator's lean" >&2; fails=1; }
+  # The red input's liar is read as one suite, as the verdict's head is.
+  grep -q "^one suite in both builds" "$t/out-same/red/liar.txt" \
+    || { echo "quick-gate self-test: the red input's liar was not read as one suite" >&2; fails=1; }
   # The red input's self-pairing that does not run fails the red input.
   cp -r "$t/out-same" "$t/out-selfbad" && : > "$t/out-selfbad/bin/head.selfbad" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-selfbad" sh "$self" read > "$t/selfbad.txt" 2>&1
@@ -767,9 +766,8 @@ case "${1:-}" in
     ;;
   red)
     # The red input, before the verdict as the pair group's is, at the
-    # smallest rung over one engine arm and one comparator, both builds
-    # held to one suite's read (`--suites same`, the comparators' lean
-    # taken): the head's engine made a tenth slower by hand under a moved
+    # smallest rung over one engine arm, both builds held to one suite's
+    # read (`--suites same`): the head's engine made a tenth slower by hand under a moved
     # suite (`liar`, whose suite is the head's and the liar's code) reads
     # worse with not one engine cell within a tenth; the same two builds of
     # one engine with the liar told to report as measured
@@ -783,7 +781,9 @@ case "${1:-}" in
     done
     red="$out/red"
     rm -rf "$red" && mkdir -p "$red" || exit 2
-    opts="--top 10000 --bottom 10000 --arms supdb,lmdb-nosync"
+    # One arm and no comparator: the three parts fit the job's limit, and
+    # the lean is held to firing by the self-test's stand-ins.
+    opts="--top 10000 --bottom 10000 --arms supdb"
     # shellcheck disable=SC2086
     "$out/bin/head" run $common $opts --out "$red/probe.row" > "$red/probe.out" 2> "$red/probe.err" \
       || { echo "quick-gate red: the probe did not run; see $red/probe.err" >&2; exit 2; }

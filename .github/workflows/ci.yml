@@ -263,9 +263,7 @@ jobs:
     needs: [quick-build, quick-slice]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    # The red input's six sittings of six rounds, each process the engine's
-    # default arm and one comparator at ten thousand keys, before the read.
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

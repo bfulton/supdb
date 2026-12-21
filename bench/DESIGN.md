@@ -2266,8 +2266,7 @@ engine arms a tenth slower and its comparators as measured (feature
 it) has to read worse with not one engine cell within a tenth, and the
 head against itself has to pass, at a hundred thousand keys over the
 point reads. The quick gate's red input pairs the engine's default arm
-and one comparator at the smallest rung, read as one suite (the
-comparators' lean taken), in three parts: the liar against the head, the
+at the smallest rung, read as one suite, in three parts: the liar against the head, the
 engine made a tenth slower under a moved suite (the liar's suite is the
 head's and the liar's code), has to read worse with not one engine cell
 within a tenth; the same two builds with the liar told to report as
