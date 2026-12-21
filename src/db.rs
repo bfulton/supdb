@@ -7404,7 +7404,7 @@ impl Wal {
     /// life rotated into, or the live one its open cut: a file the open
     /// found before the live one can hold, past its walk's end, a lost
     /// life's frames under an id this life gives out again, and is never
-    /// a spare (`Maint::found_wals`).
+    /// a spare (`RetiringWal::found`).
     ///
     /// Under a cipher the header is the file's own key, drawn for this
     /// life and wrapped (`begin`). What follows it is the last life's
@@ -54927,12 +54927,16 @@ impl Db {
         // next seal, when a named segment covers them; each with the
         // sequence its records end below, which a slot covers before it
         // says the file is not needed.
-        let retiring: Vec<(PathBuf, u64)> = wal_ids
+        let retiring: Vec<RetiringWal> = wal_ids
             .iter()
             .zip(&file_ends)
             .rev()
             .skip(1)
-            .map(|(&id, &end)| (Db::wal_path(dir, id), end))
+            .map(|(&id, &end)| RetiringWal {
+                path: Db::wal_path(dir, id),
+                end,
+                found: true,
+            })
             .collect();
         let wal_id = wal_ids.last().copied().unwrap_or(0);
         let wal_path = Db::wal_path(dir, wal_id);
@@ -71637,6 +71641,30 @@ impl Drop for SyncHelper {
     }
 }
 
+/// A log file waiting to retire (`Maint::retiring_wals`).
+struct RetiringWal {
+    path: PathBuf,
+    /// The sequence its records end below: zero for a seal's, which the
+    /// slot its landing writes covers, and for a file the open left, where
+    /// the open's walk ended it.
+    end: u64,
+    /// Whether the open found it, before the live file: removed at its
+    /// retirement, never kept as the spare. Past where the open's walk of
+    /// such a file ended, its bytes are no history this open read, and
+    /// they can be a life's that a power cut took back: that life retired
+    /// the file, rotated the log into it under the next id and wrote
+    /// frames there, and the cut lost the renames and kept the bytes,
+    /// under the file's old name. This life gives out the same ids, and a
+    /// rotation into the file as the spare made those frames this log's,
+    /// under that id's seed, which a cut that lost the rotation's header
+    /// then read as history: commits no returned call made, or a run's
+    /// numbers taken twice. The live file is cut at its walk's end and
+    /// synced at the open, and a file this life rotated into holds this
+    /// life's frames and the ones of the file's own id before them, which
+    /// no later id's seed verifies.
+    found: bool,
+}
+
 struct Maint {
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
@@ -71715,26 +71743,10 @@ struct Maint {
     /// the same mistake: treating "the data is somewhere" as "the data is
     /// durable somewhere a reopen can find".
     ///
-    /// Each with the sequence its records end below: zero for a seal's,
-    /// which the slot its landing writes covers, and for a file the open
-    /// left, where the open's walk ended it. A slot says a file is not
-    /// needed only once it covers that sequence (`slot_needs_log`).
-    retiring_wals: Vec<(PathBuf, u64)>,
-    /// The log files the open found before the live one, which it retires
-    /// and does not cut: removed at their retirement, never kept as the
-    /// spare. Past where the open's walk of such a file ended, its bytes
-    /// are no history this open read, and they can be a life's that a
-    /// power cut took back: that life retired the file, rotated the log
-    /// into it under the next id and wrote frames there, and the cut lost
-    /// the renames and kept the bytes, under the file's old name. This
-    /// life gives out the same ids, and a rotation into the file as the
-    /// spare made those frames this log's, under that id's seed, which a
-    /// cut that lost the rotation's header then read as history: commits
-    /// no returned call made, or a run's numbers taken twice. The live
-    /// file is cut at its walk's end and synced at the open, and a file
-    /// this life rotated into holds this life's frames and the ones of
-    /// the file's own id before them, which no later id's seed verifies.
-    found_wals: Vec<PathBuf>,
+    /// Each with the sequence its records end below, and whether the
+    /// open found it (`RetiringWal`). A slot says a file is not needed
+    /// only once it covers that sequence (`slot_needs_log`).
+    retiring_wals: Vec<RetiringWal>,
     /// The log file the next slot needs (`Manifest::needs_log`): one past
     /// every log file that has retired or waits to behind a slot that
     /// covers its records, raised at each slot's write before the
@@ -73492,7 +73504,7 @@ impl Maint {
         r: Reader,
         dir: &Path,
         covered_seq: u64,
-        retiring_wals: Vec<(PathBuf, u64)>,
+        retiring_wals: Vec<RetiringWal>,
         manifest_seq: u64,
         slot: SlotChoice,
         needs_log: u64,
@@ -73538,7 +73550,6 @@ impl Maint {
             sync_helper: None,
             slot_sync_due: None,
             slot_unsynced: false,
-            found_wals: retiring_wals.iter().map(|(p, _)| p.clone()).collect(),
             retiring_wals,
             needs_log,
             retiring_tmps: Vec::new(),
@@ -74320,7 +74331,12 @@ impl Maint {
         // publish, whose slot names the segments durable (`retire_covered`):
         // a slot that still says pending with the WAL gone would leave the
         // open's fallback nothing to replay.
-        self.retiring_wals.extend(wal.into_iter().map(|p| (p, 0)));
+        self.retiring_wals
+            .extend(wal.into_iter().map(|path| RetiringWal {
+                path,
+                end: 0,
+                found: false,
+            }));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
             self.retire_covered();
@@ -74336,7 +74352,12 @@ impl Maint {
     /// one WAL kept as the spare where the writer recycles one.
     fn retire_covered(&mut self) {
         let _io = self.r.unlend();
-        for (old, end) in std::mem::take(&mut self.retiring_wals) {
+        for RetiringWal {
+            path: old,
+            end,
+            found,
+        } in std::mem::take(&mut self.retiring_wals)
+        {
             debug_assert!(
                 end <= self.covered_seq,
                 "a log file retires ahead of the seal that covers it: {} ends at {end}, the live set covers {}",
@@ -74345,9 +74366,8 @@ impl Maint {
             );
             self.shared.note_retired(&old);
             // A file the open found before the live one is no spare
-            // (`found_wals`).
-            if let Some(i) = self.found_wals.iter().position(|p| *p == old) {
-                self.found_wals.swap_remove(i);
+            // (`RetiringWal::found`).
+            if found {
                 let _ = vault::remove_file(old);
                 continue;
             }
@@ -75726,8 +75746,8 @@ impl Maint {
         let waiting = self
             .retiring_wals
             .iter()
-            .filter(|&&(_, end)| end <= covered)
-            .map(|(p, _)| p);
+            .filter(|w| w.end <= covered)
+            .map(|w| &w.path);
         for p in waiting.chain(also) {
             if let Some(id) = Db::wal_id_of(p) {
                 self.needs_log = self.needs_log.max(id + 1);
@@ -91939,7 +91959,7 @@ mod cipher_holes {
         // first file's retirement was made durable: the first file stands
         // under its name, as the cut left it. Retired, it was removed and
         // kept as no spare, the open having found it before the live file
-        // (`Maint::found_wals`).
+        // (`RetiringWal::found`).
         let spare = dir.join("spare-00000000");
         assert!(
             !first.exists() && !spare.exists(),
