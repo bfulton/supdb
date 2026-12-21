@@ -1562,7 +1562,9 @@ impl<'a> ZCursor<'a> {
             if !self.asked {
                 self.asked = true;
                 let past = (limit - n).saturating_sub(self.page_end - self.rank);
-                if self.zfile.ask_ahead(self.memo, self.page, past) {
+                if self.zfile.scan_asks(self.memo)
+                    && self.zfile.ask_ahead(self.memo, self.page, past)
+                {
                     self.prefetches += 1;
                 }
             }
@@ -2286,9 +2288,10 @@ impl<'a> ZCursor<'a> {
         let to = if by_until { ur } else { cap };
         if !self.asked {
             self.asked = true;
-            if zfile
-                .stride_ask_ahead(self.memo, body, rank as u64, (cap - rank) as u64)
-                .is_some()
+            if zfile.scan_asks(self.memo)
+                && zfile
+                    .stride_ask_ahead(self.memo, body, rank as u64, (cap - rank) as u64)
+                    .is_some()
             {
                 self.prefetches += 1;
             }
@@ -5152,7 +5155,7 @@ impl ZFile {
                     if !asked {
                         asked = true;
                         let past = (limit - out.seen).saturating_sub(end - rank);
-                        if self.ask_ahead(memo, p, past) {
+                        if self.scan_asks(memo) && self.ask_ahead(memo, p, past) {
                             out.prefetches += 1;
                         }
                     }
@@ -5196,7 +5199,7 @@ impl ZFile {
                 if !asked {
                     asked = true;
                     let past = (limit - out.seen).saturating_sub(end - rank);
-                    if self.ask_ahead(memo, p, past) {
+                    if self.scan_asks(memo) && self.ask_ahead(memo, p, past) {
                         out.prefetches += 1;
                     }
                 }
@@ -5293,6 +5296,17 @@ impl ZFile {
         }
     }
 
+    /// Whether a walk asks for the pages it will cross: where its handle's
+    /// scans have been faulting (`ZMemo::asks_ahead`) or the file asks
+    /// whatever its handle says (`Options::zpages_scan_prefetch`). Asked
+    /// by each walk before it works out what it would ask for, so a walk
+    /// that asks nothing pays two loads and no call (`ZFile::ask_ahead`,
+    /// `ZFile::stride_ask_ahead`).
+    #[inline(always)]
+    fn scan_asks(&self, memo: &ZMemo) -> bool {
+        self.prefetch || memo.asks_ahead()
+    }
+
     /// The pages a walk will cross after page `p`, asked for at once:
     /// `past` the keys still wanted past the page's entry, over the mean
     /// records a page, at most `ZPREFETCH_PAGES` and never past the last
@@ -5309,7 +5323,7 @@ impl ZFile {
     /// past the page, or no page after it.
     fn ask_ahead(&self, memo: &ZMemo, p: usize, past: usize) -> bool {
         debug_assert!(!self.is_stride(), "a block-only helper over a stride file");
-        if !(self.prefetch || memo.asks_ahead()) || past == 0 {
+        if !self.scan_asks(memo) || past == 0 {
             return false;
         }
         let mean = (self.nkeys / self.n_pages.max(1)).max(1);
@@ -6116,7 +6130,7 @@ impl ZFile {
             return out;
         }
         let want = (limit as u64).min(n - from);
-        if self.stride_ask_ahead(memo, body, from, want).is_some() {
+        if self.scan_asks(memo) && self.stride_ask_ahead(memo, body, from, want).is_some() {
             out.prefetches += 1;
         }
         let len = body.codec().key_len();
@@ -6202,7 +6216,7 @@ impl ZFile {
         from: u64,
         want: u64,
     ) -> Option<(u32, usize)> {
-        if !(self.prefetch || memo.asks_ahead()) || want == 0 {
+        if !self.scan_asks(memo) || want == 0 {
             return None;
         }
         let (first, last) = body.span_pages(from, want);
