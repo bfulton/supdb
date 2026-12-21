@@ -904,6 +904,23 @@ such citation to its commit.
   and what a cell costs to run; and `README.md`, `CONTRIBUTING.md`, both
   `CLAUDE.md` and the workflows name that command and restate none of
   it.
+- [ ] **A check that has run answers from its record.** A whole check
+  runs once a tree (`CLAUDE.md`), and a tree is named by hand: which
+  checks a change reaches, and whether a tree was checked under another
+  commit's name, is read by whoever runs them, and a check is run again
+  where nobody read it. One tree today takes about four hours of wall
+  time (the gate, `cost`, the fuzz past the gate's ranges and `ci`). Done
+  when each group of `sh scripts/check.sh` is keyed by a hash of what it
+  reads (its definition, the code and the configuration, the toolchain,
+  and for the fuzz its seeds), records its exit code and its numbers
+  under that key where every session and `ci` read them, and exits at
+  once with the recorded code where the key has run. A group's inputs are
+  held to their list by a test that moves a file outside them and finds
+  the key unmoved, and one inside and finds it moved. A timing group's
+  rates are samples of the machine and are recorded, never answered from
+  the record. A cached pass stands only on tests that do not flake: a
+  test that has failed once on a tree it passed on is a defect, fixed
+  before its group's record is trusted again.
 - [ ] **The tools in Rust.** Under `scripts/` and `bench/scripts/` stand
   38 shell scripts and 22 Python programs, sixteen thousand lines, the
   gates against a base among them (`bench/scripts/quick-gate.sh`,
