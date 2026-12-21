@@ -247,9 +247,14 @@ CARGO
   git -C "$R" worktree prune >/dev/null 2>&1
   rm -rf "$r" "$st"
   # A pairing of binaries named says what they carry, or is no verdict.
-  got=$(PAIR_OUT=$(mktemp -d) PAIR_BASE_BIN=/bin/true PAIR_HEAD_BIN=/bin/true PAIR_RUN="--scale quick" sh "$self" BASE 2>&1)
+  # (A binary of its own, since `true` lives in /bin on one platform and
+  # /usr/bin on another.)
+  nb=$(mktemp -d) || exit 2
+  printf '#!/bin/sh\nexit 0\n' > "$nb/bench" && chmod +x "$nb/bench" || exit 2
+  got=$(PAIR_OUT=$(mktemp -d) PAIR_BASE_BIN="$nb/bench" PAIR_HEAD_BIN="$nb/bench" PAIR_RUN="--scale quick" sh "$self" BASE 2>&1)
   [ $? -eq 2 ] && echo "$got" | grep -q "no word of whether the two builds carry one suite" \
     || { echo "pair-gate self-test: binaries named with no word of their suites were paired ($got)" >&2; fails=1; }
+  rm -rf "$nb"
   [ "$fails" -eq 0 ] || exit 1
   echo "pair-gate self-test: ok"
   exit 0
