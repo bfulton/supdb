@@ -2081,9 +2081,28 @@ such citation to its commit.
   50623135966) at 0.980x and 0.985x, and `8e864f77` (run 50601595819)
   at 0.990x and 0.991x; `9727c985` (run 50607758747), 32 scan cells at
   0.984x to 0.995x; `c7a787d9` (run 50614905598), 28 at 0.955x to
-  0.993x. Done when the read
+  0.993x. A third sitting of one
+  change against `c7c85406` rules out the layout of `Shared`: at
+  `9727c985` three counts added to `zfile::ZEvents` moved 177 of the 200
+  fields of a release build's `Shared` (`offset_of!` over each field),
+  and its sittings (runs 50607758747 and 50634741154) read supdb's scan
+  and scan-lag cells at a median of 0.986x and 0.992x against the
+  comparators' 1.001x and 1.004x; at `49354915` (run 50663268810), the
+  counts kept apart and every field on its base cache line by the same
+  count, they read 22 worse at 0.959x to 0.991x, a median of 0.992x
+  against 1.002x. Done when the read
   holds an engine cell to the lean of the comparators in its pass, and a
   red input pairs two builds of one engine and a moved suite.
+- [ ] **A mix that made its count named cut.** At `49354915`, in
+  `sh scripts/check.sh`'s `bench` group, `bench/tests/cut.rs`'s
+  `a_mix_past_the_limit_is_cut_and_named_in_the_row` failed on
+  `Cut { arm: "lmdb", size: 10000, rep: 1, phase: "threads-A-uniform_1t",
+  ops: 10000, count: 10000, secs: 0.054111837 }`: under the test's limit
+  of 50 ms an LMDB mix made all 10,000 of its operations in 54 ms, and the
+  row named it cut. Alone (`cargo test --profile checked --test cut
+  a_mix_past_the_limit` in `bench/`) it passed three runs of three. Done
+  when a mix that made its count is never named cut, held by a test that
+  hands the cut a mix finishing just past the limit.
 - [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
   replays `bench gate` over the banked rows with each row held to only its
   last N rows of its class, N=3,5,10 by default. By depth, it counts the

@@ -6588,6 +6588,12 @@ pub(super) struct ZEvents {
     pub raw_redrops: AtomicU64,
     pub raw_redrop_before: AtomicU64,
     pub raw_redrop_after: AtomicU64,
+    /// Of the indexes' pages left after those drops, those dirty or under
+    /// writeback, the second drops owed again for them, and the indexes
+    /// that met the bound with such pages left (`ZCounts::raw_redrop_busy`).
+    pub raw_redrop_busy: AtomicU64,
+    pub raw_redrops_owed: AtomicU64,
+    pub raw_redrops_short: AtomicU64,
     /// Form files synced once named (`ZCounts::build_synced`).
     pub build_synced: AtomicU64,
     /// Drops of a build's own output asked again, and held drops that met
@@ -10176,6 +10182,11 @@ pub struct ZInject {
     /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
     /// over pages dirty, under writeback, locked or mapped leaves its range.
     pub drop_skips: AtomicU64,
+    /// Second drops of an ordered index whose count after is read as every
+    /// page the cache held under writeback, counted down by the drops
+    /// (`ZInject::redrop_busy`): the kernel's answer under another
+    /// process's writes, a liar to the count the repeat is owed by.
+    pub redrop_busies: AtomicU64,
     /// The group's limit the seal's room reads (`Options::room_top`), bytes;
     /// 0 for the platform's reading, and with it the two below, and
     /// `u64::MAX` for a platform that says nothing.
@@ -10209,6 +10220,7 @@ impl Default for ZInject {
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
+            redrop_busies: AtomicU64::new(0),
             room_limit: AtomicU64::new(0),
             room_others: AtomicU64::new(0),
             room_kernel: AtomicU64::new(0),
@@ -10294,6 +10306,19 @@ impl ZInject {
     /// nothing leaves it.
     pub fn skip_drops(&self, drops: u64) {
         self.drop_skips.store(drops, Ordering::Release);
+    }
+
+    /// The next `drops` second drops of an ordered index
+    /// (`Options::zpages_drop_again`) read the index's pages the cache held
+    /// after them as under writeback, at least one where it held none: a
+    /// drop the device's queue kept the pages from, which owes another.
+    pub fn redrop_busy(&self, drops: u64) {
+        self.redrop_busies.store(drops, Ordering::Release);
+    }
+
+    /// One busy second drop taken, if any is left (`redrop_busy`).
+    pub(crate) fn take_redrop_busy(&self) -> bool {
+        take_one(&self.redrop_busies)
     }
 
     /// The next `looks` looks of a settle's wait for the asked form files
@@ -10475,6 +10500,9 @@ impl ZInject {
         match *self {}
     }
     pub(super) fn take_drop_skip(&self) -> bool {
+        match *self {}
+    }
+    pub(crate) fn take_redrop_busy(&self) -> bool {
         match *self {}
     }
     pub(crate) fn slack(&self) -> Option<u64> {

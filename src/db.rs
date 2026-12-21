@@ -1162,6 +1162,16 @@ pub struct ZCounts {
     pub raw_redrops: u64,
     pub raw_redrop_before: u64,
     pub raw_redrop_after: u64,
+    /// The pages of those indexes left after their drop dirty or under
+    /// writeback, by the kernel's count (`cachestat`): pages the advice
+    /// skips for their writeback, and every page left where the kernel has
+    /// no such count. Where any is, the index's drop is owed again, after
+    /// twice the wait (`raw_redrops_owed`), `REDROP_ASKS` asks in all;
+    /// `raw_redrops_short` counts the indexes that met that bound with
+    /// such pages left.
+    pub raw_redrop_busy: u64,
+    pub raw_redrops_owed: u64,
+    pub raw_redrops_short: u64,
     /// Form files synced once named, on their build's thread.
     pub build_synced: u64,
     /// Drops of a build's own output held to the kernel's count and asked
@@ -16544,16 +16554,25 @@ impl Seg {
     /// The file's advice alone: the mapping's pages went at the first, and
     /// no read of a partition its form file serves has mapped one since.
     /// Answers the index's bytes the page cache held before the advice and
-    /// after it.
-    fn redrop_ord_pages(&self, dir: &Path) -> (u64, u64) {
+    /// after it, and the pages it held after that the advice skipped for
+    /// their writeback, dirty or under writeback, by the kernel's count
+    /// through the same open (`vault::File::cache_held`): where the kernel
+    /// keeps no such count, every page left, since nothing then tells a
+    /// writeback from another hold.
+    fn redrop_ord_pages(&self, dir: &Path) -> (u64, u64, u64) {
         let held = |s: &Seg| (s.ord.resident_share() * s.ord.file_bytes() as f64) as u64;
         let before = held(self);
+        let mut busy = 0;
         if let Some(name) = Db::ord_name_for(&self.name) {
             if let Ok(f) = vault::open(dir.join(&name)) {
                 f.drop_all();
+                busy = match f.cache_held(0, 0) {
+                    Some(c) => c.busy(),
+                    None => f.cached_pages(0, 0).unwrap_or(0),
+                };
             }
         }
-        (before, held(self))
+        (before, held(self), busy)
     }
 
     /// A read of this partition through the raw form while the hot-raw
@@ -41077,6 +41096,9 @@ impl Reader {
             raw_redrops: get(&ev.raw_redrops),
             raw_redrop_before: get(&ev.raw_redrop_before),
             raw_redrop_after: get(&ev.raw_redrop_after),
+            raw_redrop_busy: get(&ev.raw_redrop_busy),
+            raw_redrops_owed: get(&ev.raw_redrops_owed),
+            raw_redrops_short: get(&ev.raw_redrops_short),
             build_synced: get(&ev.build_synced),
             drops_again: get(&ev.drops_again),
             drops_short: get(&ev.drops_short),
@@ -71230,6 +71252,19 @@ const HOT_RAW_ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// again (`Options::zpages_drop_again`): time for the writeback the first
 /// advice started to end, a few megabytes a file.
 const REDROP_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+/// The second drops an ordered index is asked at the most: the first, and
+/// one again, after twice the last wait, each time the kernel's count after
+/// finds the index's pages dirty or under writeback (`Seg::redrop_ord_pages`),
+/// which the advice skips. Under another process's writes the device's queue
+/// can hold the first advice's writeback past a second. The bound is drawn
+/// from the kernel's writeback clock: a dirty page is started by the
+/// flusher once it is `dirty_expire_centisecs` old, at a flusher's wake
+/// every `dirty_writeback_centisecs`, 30 s and 5 s by default, so the sixth
+/// ask, 1 + 2 + 4 + 8 + 16 + 32 = 63 s after the first drop, comes past
+/// every page's start whatever the advice did, and a page still so held
+/// then waits for nothing the store can outwait. A page held for another
+/// reason -- mapped, or locked by a read -- owes nothing.
+const REDROP_ASKS: u32 = 6;
 const HOT_RAW_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The share of a partition's records the page cache must hold for a build
@@ -71718,9 +71753,10 @@ struct Maint {
     /// has come, whatever the census counted (`z_sparse_now`).
     z_form_read: bool,
     /// The partitions owed a second drop of their ordered index
-    /// (`Options::zpages_drop_again`), by name, and when each is due on the
-    /// controller's clock (`z_redrop_look`).
-    z_redrop: Vec<(String, std::time::Duration)>,
+    /// (`Options::zpages_drop_again`), by name, when each is due on the
+    /// controller's clock, and the second drops it has been asked
+    /// (`z_redrop_look`, `REDROP_ASKS`).
+    z_redrop: Vec<(String, std::time::Duration, u32)>,
     /// When the conversion's last look ended and how long it took, by the
     /// wall: the next waits a hundred times that, so that a look, which
     /// solves the model once for each move it prices, is a hundredth of a
@@ -76581,13 +76617,13 @@ impl Maint {
         for s in &segs {
             let noted = s.z_drop_noted.swap(false, AtomicOrdering::AcqRel);
             if noted || (owe_all && s.z.get().is_some()) {
-                self.z_redrop.retain(|(name, _)| *name != s.name);
+                self.z_redrop.retain(|(name, _, _)| *name != s.name);
                 self.z_redrop
-                    .push((s.name.clone(), now.saturating_add(REDROP_AFTER)));
+                    .push((s.name.clone(), now.saturating_add(REDROP_AFTER), 0));
             }
         }
         let mut left = Vec::with_capacity(self.z_redrop.len());
-        for (name, due) in std::mem::take(&mut self.z_redrop) {
+        for (name, due, asked) in std::mem::take(&mut self.z_redrop) {
             let Some(seg) = segs.iter().find(|s| s.name == name) else {
                 continue;
             };
@@ -76600,21 +76636,37 @@ impl Maint {
                 || self.z_hot_fill_asks.iter().any(|(lo, _)| *lo == seg.lo)
                 || self.z_hot_ask.as_ref().is_some_and(|(lo, _)| *lo == seg.lo);
             if now < due || held {
-                left.push((name, due));
+                left.push((name, due, asked));
                 continue;
             }
-            let (before, after) = seg.redrop_ord_pages(&self.dir);
+            let (before, after, mut busy) = seg.redrop_ord_pages(&self.dir);
+            if self.opts.inject().is_some_and(|i| i.take_redrop_busy()) {
+                busy = busy.max(1);
+            }
+            let asked = asked + 1;
             let ev = &self.shared.z;
             zfile::ZEvents::add(&ev.raw_redrops, 1);
             zfile::ZEvents::add(&ev.raw_redrop_before, before);
             zfile::ZEvents::add(&ev.raw_redrop_after, after);
+            zfile::ZEvents::add(&ev.raw_redrop_busy, busy);
+            if busy > 0 {
+                if asked < REDROP_ASKS {
+                    zfile::ZEvents::add(&ev.raw_redrops_owed, 1);
+                    let wait = REDROP_AFTER.saturating_mul(1 << asked);
+                    left.push((name, now.saturating_add(wait), asked));
+                } else {
+                    zfile::ZEvents::add(&ev.raw_redrops_short, 1);
+                }
+            }
             if self.z_trace {
                 eprintln!(
-                    "zredrop t={:.1} {} ord_kb {} -> {}",
+                    "zredrop t={:.1} {} ord_kb {} -> {} busy {} ask {}",
                     now.as_secs_f64(),
                     seg.name,
                     before >> 10,
-                    after >> 10
+                    after >> 10,
+                    busy,
+                    asked
                 );
             }
         }
