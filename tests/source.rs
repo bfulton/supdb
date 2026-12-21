@@ -6051,7 +6051,7 @@ fn ci_jobs_have_limits_and_the_quick_gates_shape() {
         (
             yaml.replacen(
                 quick_job,
-                &quick_job.replacen("    timeout-minutes: 15\n", "", 1),
+                &quick_job.replacen("    timeout-minutes: 30\n", "", 1),
                 1,
             ),
             "the job `quick` has no timeout-minutes",
