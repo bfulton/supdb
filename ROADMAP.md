@@ -2092,9 +2092,12 @@ such citation to its commit.
 - [ ] **Engine cells that move with a binary of one engine source.** With
   one suite at both commits and each engine cell held to the lean of the
   comparators in its pass (`alternate.py read --suites same`), the tables
-  of seven hosted pairings of changes that put nothing on a scan's path
-  still read 70 of their 158 worse engine cells beyond every comparator of
-  their slice, at 0.938x to 0.996x: 20 at `9727c985` (run 50607758747),
+  of nine hosted pairings of changes that put nothing on a scan's path
+  still read 97 of their 191 worse engine cells beyond every comparator of
+  their slice, at 0.938x to 0.996x: 27 of 31 at `4e3907cf` against
+  `b32fbb3c` (run 50677604973), scans and the lag sweep, where its second
+  sitting, `f5a0cb93` against `7ba330bb` (run 50698999131), read two
+  cells worse and the lean held both; 20 at `9727c985` (run 50607758747),
   threaded scans at a hundred thousand keys among them at 0.938x to
   0.954x; 20 at `8e864f77` (run 50601595819), scans, E and the lag sweep;
   13 at `c7a787d9` (run 50614905598) and 13 at `9727c985`'s second sitting

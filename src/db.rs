@@ -7400,7 +7400,11 @@ impl Wal {
     /// fresh header over its old one. Everything after the header is the
     /// previous life's frames, written under another id, and is overwritten
     /// as this life appends; replay stops at the first frame whose CRC does
-    /// not verify under this id.
+    /// not verify under this id. Another id, since a spare is a file this
+    /// life rotated into, or the live one its open cut: a file the open
+    /// found before the live one can hold, past its walk's end, a lost
+    /// life's frames under an id this life gives out again, and is never
+    /// a spare (`Maint::found_wals`).
     ///
     /// Under a cipher the header is the file's own key, drawn for this
     /// life and wrapped (`begin`). What follows it is the last life's
@@ -71716,6 +71720,21 @@ struct Maint {
     /// left, where the open's walk ended it. A slot says a file is not
     /// needed only once it covers that sequence (`slot_needs_log`).
     retiring_wals: Vec<(PathBuf, u64)>,
+    /// The log files the open found before the live one, which it retires
+    /// and does not cut: removed at their retirement, never kept as the
+    /// spare. Past where the open's walk of such a file ended, its bytes
+    /// are no history this open read, and they can be a life's that a
+    /// power cut took back: that life retired the file, rotated the log
+    /// into it under the next id and wrote frames there, and the cut lost
+    /// the renames and kept the bytes, under the file's old name. This
+    /// life gives out the same ids, and a rotation into the file as the
+    /// spare made those frames this log's, under that id's seed, which a
+    /// cut that lost the rotation's header then read as history: commits
+    /// no returned call made, or a run's numbers taken twice. The live
+    /// file is cut at its walk's end and synced at the open, and a file
+    /// this life rotated into holds this life's frames and the ones of
+    /// the file's own id before them, which no later id's seed verifies.
+    found_wals: Vec<PathBuf>,
     /// The log file the next slot needs (`Manifest::needs_log`): one past
     /// every log file that has retired or waits to behind a slot that
     /// covers its records, raised at each slot's write before the
@@ -73519,6 +73538,7 @@ impl Maint {
             sync_helper: None,
             slot_sync_due: None,
             slot_unsynced: false,
+            found_wals: retiring_wals.iter().map(|(p, _)| p.clone()).collect(),
             retiring_wals,
             needs_log,
             retiring_tmps: Vec::new(),
@@ -74324,6 +74344,13 @@ impl Maint {
                 self.covered_seq
             );
             self.shared.note_retired(&old);
+            // A file the open found before the live one is no spare
+            // (`found_wals`).
+            if let Some(i) = self.found_wals.iter().position(|p| *p == old) {
+                self.found_wals.swap_remove(i);
+                let _ = vault::remove_file(old);
+                continue;
+            }
             // One spare is enough for the common shape, a seal landed
             // before the next rotation; a table handed beside a seal in
             // flight retires two WALs at one landing, and the second is
@@ -91910,13 +91937,14 @@ mod cipher_holes {
         drop(db);
         // The power cut after the seal's manifest slot and before the
         // first file's retirement was made durable: the first file stands
-        // under its name, as the cut left it.
+        // under its name, as the cut left it. Retired, it was removed and
+        // kept as no spare, the open having found it before the live file
+        // (`Maint::found_wals`).
         let spare = dir.join("spare-00000000");
         assert!(
-            !first.exists() && spare.exists(),
-            "the premise: the seal retired the first file"
+            !first.exists() && !spare.exists(),
+            "the premise: the seal retired the first file, and kept no spare of it"
         );
-        std::fs::remove_file(&spare).unwrap();
         std::fs::write(&first, &bytes).unwrap();
 
         // The opens after.

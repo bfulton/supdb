@@ -1307,8 +1307,8 @@ against `20e03ad1` read none of the engine's cells worse (run
 (`pair-gate.sh --build-base`), the base's own only where the head's does
 not build over it, and the read is told which. One suite made the
 comparators one code, and the read then holds an engine cell to their
-lean in its pass: over the tables of seven pairings of changes that put
-nothing on a scan's path, it held 88 of their 158 worse engine cells, and
+lean in its pass: over the tables of nine pairings of changes that put
+nothing on a scan's path, it held 94 of their 191 worse engine cells, and
 left cells at 0.938x to 0.996x that no comparator of their slice leaned as
 far (`DESIGN.md`, the pairing gate). The rules: a pairing holds fixed everything but what
 it judges, the harness above all, since the harness is where every cell

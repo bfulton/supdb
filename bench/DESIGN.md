@@ -2148,17 +2148,18 @@ machines'. A cell whose interval lies below one and not below that lean is
 leaned: printed with the comparator's cell it leaned no further than,
 counted apart on the count line and judged neither way, as an effect no
 larger than its control's lean is unresolved (`CLAUDE.md`, "Measuring").
-A cell wholly below the lean is worse. Over seven hosted pairings of
+A cell wholly below the lean is worse. Over nine hosted pairings of
 changes that put nothing on a scan's path, one suite at both commits of
-each, the lean holds 88 of the 158 engine cells they read worse, 13 of 14
+each, the lean holds 94 of the 191 engine cells they read worse, 13 of 14
 at `f23802e3` and 19 of 22 at `49354915`, and leaves cells at 0.938x to
 0.996x, scans most of them, that no comparator of their slice leaned as
 far: a build of one engine source whose binary differs is not all a lean
 of the sitting (the `quick` jobs of `ci` runs 50611546921, 50623135966,
-50601595819, 50607758747, 50634741154, 50614905598 and 50663268810, at
-`f23802e3`, `6c069e71`, `8e864f77`, `9727c985` twice, `c7a787d9` and
-`49354915`, their tables read with the lean as `alternate.py read --suites
-same` takes it). The red input pairs such builds (below).
+50601595819, 50607758747, 50634741154, 50614905598, 50663268810,
+50677604973 and 50698999131, at `f23802e3`, `6c069e71`, `8e864f77`,
+`9727c985` twice, `c7a787d9`, `49354915`, `4e3907cf` and `f5a0cb93`, their
+tables read with the lean as `alternate.py read --suites same` takes
+it). The red input pairs such builds (below).
 
 With two suites, the comparators are the pairing's control while they
 are one code in both builds, and a change that redefines a comparator's
