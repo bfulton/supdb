@@ -114,9 +114,10 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   ranges and `ci` -- runs once a tree, and a tree is named by its hash
   (`git rev-parse HEAD^{tree}`, `git merge-tree --write-tree A B` for a
   merge not yet made). A tree a whole check passed is not checked again
-  under another commit's name. Work in progress runs what the change
-  reaches: its tests, their mutants, the groups that run them and its
-  failing seed.
+  under another commit's name, and one that differs from it only in files
+  no build, test or script reads runs `lists` alone. Work in progress runs
+  what the change reaches: its tests, their mutants, the groups that run
+  them and its failing seed.
 - `cross-arm` runs under qemu, which answers `madvise` without a kernel. A
   test that reads the kernel's answer to advice (`smaps` flags, `mincore`
   after an ask) puts that part behind `cfg(supdb_emulated)`, and is run
