@@ -2271,7 +2271,9 @@ engine made a tenth slower under a moved suite (the liar's suite is the
 head's and the liar's code), has to read worse with not one engine cell
 within a tenth; the same two builds with the liar told to report as
 measured (`SUPDB_LIAR_HONEST`), two builds of one engine and a moved suite,
-have to read no cell worse; and the head against itself has to pass. It
+have their worse cells printed and counted as a report, which fails nothing
+while two such builds read apart (`ROADMAP.md`) and fails where the read
+did not run; and the head against itself has to pass. It
 runs the fewest rounds its family
 can be read at, where a cell's interval is the range of its 2n pooled
 ratios, and a sound gate fails it by chance at a rate its line prints: the

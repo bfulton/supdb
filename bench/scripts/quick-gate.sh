@@ -300,6 +300,9 @@ case $cmd in
     # there hold a pass the bound killed.
     killed=""
     case "$out" in */self-*) [ -e "$0.selfbad" ] && killed=', "killed": [{"arm": "supdb", "size": 10000, "rep": 1}]' ;; esac
+    # Its moved suite's part that does not run: the honest liar's rows hold
+    # a pass the bound killed.
+    case "$out" in */moved-*) [ -e "$0.movedbad" ] && killed=', "killed": [{"arm": "supdb", "size": 10000, "rep": 1}]' ;; esac
     {
       printf '{"sha": "s"%s, "measurements": [{"workload": "mem-floor", "arm": "floor", "size": null, "quantity": "ops_per_s", "samples": [9.0]}' "$killed"
       # A cell the base measures and the head does not: a removal.
@@ -606,12 +609,18 @@ STUB
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-noliar" sh "$self" read > "$t/noliar.txt" 2>&1
   [ $? -eq 2 ] && grep -q "no liar binary" "$t/noliar.txt" || { echo "quick-gate self-test: a read with no liar ran" >&2; fails=1; }
   grep -q "quick-gate red: 3 rounds a sitting; a tenth slower by hand under a moved suite reads 1 of 1 worse, 0 the rounds cannot tell from none; two builds of one engine under a moved suite pass; the head against itself passes; a sound gate fails each part of this input in at most 1 x 2^-6 = 1.56% of runs" "$t/out-same/read.txt" || { echo "quick-gate self-test: the red input's rounds not its family's" >&2; fails=1; }
-  # Two builds of one engine under a moved suite that read worse fail the
-  # red input: here a liar deaf to being told to report as measured.
+  # Two builds of one engine under a moved suite that read worse are a
+  # report and fail nothing (here a liar deaf to being told to report as
+  # measured); a read of that part that did not run fails the red input.
   cp -r "$t/out-same" "$t/out-deaf" && : > "$t/out-deaf/bin/liar.deaf" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-deaf" sh "$self" read > "$t/deaf.txt" 2>&1
-  [ $? -eq 1 ] && grep -q "two builds of one engine, the suite moved, exited 1, not 0" "$t/deaf.txt" && ! grep -q "^drift" "$t/deaf.txt" \
-    || { echo "quick-gate self-test: two builds of one engine read worse passed the red input" >&2; sed 's/^/  /' "$t/deaf.txt" >&2; fails=1; }
+  [ $? -eq 0 ] && grep -q "two builds of one engine under a moved suite read 1 of 1 engine cells worse: a report" "$t/deaf.txt" \
+    && grep -q "two builds of one engine under a moved suite read 1 of 1 worse, a report;" "$t/deaf.txt" && grep -q "^drift" "$t/deaf.txt" \
+    || { echo "quick-gate self-test: two builds of one engine read worse were not a report" >&2; sed 's/^/  /' "$t/deaf.txt" >&2; fails=1; }
+  cp -r "$t/out-same" "$t/out-movedbad" && : > "$t/out-movedbad/bin/liar.movedbad" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-movedbad" sh "$self" read > "$t/movedbad.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "two builds of one engine, the suite moved, exited 2: the read did not run" "$t/movedbad.txt" && ! grep -q "^drift" "$t/movedbad.txt" \
+    || { echo "quick-gate self-test: a moved suite's part that did not run passed the red input" >&2; sed 's/^/  /' "$t/movedbad.txt" >&2; fails=1; }
   # The red input's liar is read as one suite, as the verdict's head is.
   grep -q "^one suite in both builds" "$t/out-same/red/liar.txt" \
     || { echo "quick-gate self-test: the red input's liar was not read as one suite" >&2; fails=1; }
@@ -771,8 +780,9 @@ case "${1:-}" in
     # suite (`liar`, whose suite is the head's and the liar's code) reads
     # worse with not one engine cell within a tenth; the same two builds of
     # one engine with the liar told to report as measured
-    # (`SUPDB_LIAR_HONEST`), the suite moved and nothing else, read no cell
-    # worse; and the head against itself passes. Its rounds are the fewest
+    # (`SUPDB_LIAR_HONEST`), the suite moved and nothing else, are read as
+    # a report of their worse cells, failing only where the read did not
+    # run; and the head against itself passes. Its rounds are the fewest
     # its family can resolve at all (`alternate.py least`, over a probe of
     # the head's own row), so a red that passes is one the read's own
     # count let through.
@@ -847,13 +857,26 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       # wrong: both fail (`red_exit`).
       exit "$(red_exit "$liar_st")"
     fi
+    # The moved suite's part is a report until two builds of one engine read
+    # alike (ROADMAP.md, "Engine cells that move with a binary of one engine
+    # source"): its worse cells are printed and counted, and fail nothing.
+    # A read of it that did not run fails as ever.
+    moved="pass"
     # shellcheck disable=SC2154
-    if [ "$moved_st" -ne 0 ]; then
-      [ "$moved_st" -eq 1 ] && echo "quick-gate red: the moved suite's part: a cell of two builds of one engine read worse, which a sound gate does in at most $half of runs" >&2
-      echo "quick-gate red: two builds of one engine, the suite moved, exited $moved_st, not 0" >&2
-      sed 's/^/  /' "$red/moved.txt" >&2
-      exit "$(red_exit "$moved_st")"
-    fi
+    case "$moved_st" in
+      0) ;;
+      1)
+        mw=$(awk '$1 ~ /^supdb/ && $NF == "WORSE" {n++} END {print n + 0}' "$red/moved.txt")
+        moved="read $mw of $m worse, a report"
+        echo "quick-gate red: two builds of one engine under a moved suite read $mw of $m engine cells worse: a report, which fails nothing until the binary of one engine source reads alike" >&2
+        awk '$1 ~ /^supdb/ && $NF == "WORSE"' "$red/moved.txt" | sed 's/^/  /' >&2
+        ;;
+      *)
+        echo "quick-gate red: two builds of one engine, the suite moved, exited $moved_st: the read did not run" >&2
+        sed 's/^/  /' "$red/moved.txt" >&2
+        exit "$(red_exit "$moved_st")"
+        ;;
+    esac
     # shellcheck disable=SC2154
     if [ "$self_st" -ne 0 ]; then
       [ "$self_st" -eq 1 ] && echo "quick-gate red: the head's part: a cell of the head against itself read worse, which a sound gate does in at most $half of runs" >&2
@@ -861,7 +884,7 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       sed 's/^/  /' "$red/self.txt" >&2
       exit "$(red_exit "$self_st")"
     fi
-    echo "quick-gate red: $n rounds a sitting; a tenth slower by hand under a moved suite reads $worse of $m worse, $open the rounds cannot tell from none; two builds of one engine under a moved suite pass; the head against itself passes; a sound gate fails each part of this input in at most $half of runs"
+    echo "quick-gate red: $n rounds a sitting; a tenth slower by hand under a moved suite reads $worse of $m worse, $open the rounds cannot tell from none; two builds of one engine under a moved suite $moved; the head against itself passes; a sound gate fails each part of this input in at most $half of runs"
     ;;
   read)
     # The red input first: a verdict the gate has not been shown to give

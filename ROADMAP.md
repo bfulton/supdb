@@ -2103,12 +2103,19 @@ such citation to its commit.
   13 at `c7a787d9` (run 50614905598) and 13 at `9727c985`'s second sitting
   (run 50634741154); 3 at `49354915` (run 50663268810); one at `f23802e3`
   (run 50611546921). Such a request reads red on a cell its change does
-  not reach. Done when the cell's move is named by a count taken in both
+  not reach. The quick gate's red input pairs two such builds, the head's
+  and the liar told to report as measured, and at `91b90240` (run
+  50830715296) read 2 of their 59 engine cells worse, `multi reads_per_s`
+  at 0.976x and `scan-mixed entries_per_s_3t` at 0.982x at ten thousand
+  keys; that part is a report until this entry is done, its worse cells
+  printed and failing nothing, and a read of it that did not run failing
+  as ever (`quick-gate.sh red`). Done when the cell's move is named by a count taken in both
   binaries (the scan's instructions by function, its first-touch pages,
   the layout of what it reads), and either the engine holds it still
   across an unrelated change, or the read holds the cell to a control
   that differs from the default arm in the one thing the move is, with a
-  red input that still fails a scan made slower by hand.
+  red input that still fails a scan made slower by hand, and the red
+  input's moved-suite part fails again on a cell worse.
 - [ ] **A mix that made its count named cut.** At `49354915`, in
   `sh scripts/check.sh`'s `bench` group, `bench/tests/cut.rs`'s
   `a_mix_past_the_limit_is_cut_and_named_in_the_row` failed on
