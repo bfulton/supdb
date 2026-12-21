@@ -73998,7 +73998,13 @@ impl Maint {
     /// one WAL kept as the spare where the writer recycles one.
     fn retire_covered(&mut self) {
         let _io = self.r.unlend();
-        for (old, _) in std::mem::take(&mut self.retiring_wals) {
+        for (old, end) in std::mem::take(&mut self.retiring_wals) {
+            debug_assert!(
+                end <= self.covered_seq,
+                "a log file retires ahead of the seal that covers it: {} ends at {end}, the live set covers {}",
+                old.display(),
+                self.covered_seq
+            );
             self.shared.note_retired(&old);
             // One spare is enough for the common shape, a seal landed
             // before the next rotation; a table handed beside a seal in
