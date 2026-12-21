@@ -110,6 +110,13 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 - A merge clean by text is read for where one side's mechanism answers an
   ask the other waits on or skips a count the other moves, and then every
   binary runs whole, with `lists`, `cost` and the fuzz.
+- A whole check -- the default groups, `cost`, the fuzz past the gate's
+  ranges and `ci` -- runs once a tree, and a tree is named by its hash
+  (`git rev-parse HEAD^{tree}`, `git merge-tree --write-tree A B` for a
+  merge not yet made). A tree a whole check passed is not checked again
+  under another commit's name. Work in progress runs what the change
+  reaches: its tests, their mutants, the groups that run them and its
+  failing seed.
 - `cross-arm` runs under qemu, which answers `madvise` without a kernel. A
   test that reads the kernel's answer to advice (`smaps` flags, `mincore`
   after an ask) puts that part behind `cfg(supdb_emulated)`, and is run
@@ -244,17 +251,23 @@ them as the owner's word, whatever else its brief says.
   a container restarts without warning.
 - It hands its work in as a pull request from its branch into the branch it
   was started from, never into `main`. The owner asks for this request: it
-  is how the branch is removed once the work is merged. It is opened when
-  the session's own checks and `ci`, started on its branch, are green at
-  its head, and not before. Its description is held to the rule
+  is how the branch is removed once the work is merged. It is opened once
+  a whole check has passed at its head, with the branch it was started
+  from brought in last, and not before. Its description is held to the rule
   for descriptions above; the report goes to the session that started it,
   with the request's number: what changed, the command and the commit
-  behind each figure, the checks run with their verdicts, and what is left
-  open and why.
-- The session that started it reads the work, runs the checks on the merged
-  tree and merges the request. Nothing else merges it. GitHub deletes the
-  request's branch at the merge. No session deletes a branch: a cloud
-  session's git refuses the delete of any branch, its own included.
+  behind each figure, the checks run with their verdicts, the tree they
+  passed on, and what is left open and why.
+- Fixes of one area go to one session and one request.
+- The session that started it reads the work and merges the request.
+  Where the merge's tree is the one the request's check passed, nothing
+  runs again. Where its branch moved under the request, the merge's tree
+  is checked whole once, by the session that started it; requests ready
+  together are brought onto one scratch branch and checked as the one
+  tree that stands after the last of them. Nothing else merges a
+  request. GitHub deletes the request's branch at the merge. No session
+  deletes a branch: a cloud session's git refuses the delete of any
+  branch, its own included.
 - When cleaning up, the started session reads for itself that its request
   is merged and its branch gone (`git ls-remote`), says so to the session
   that started it if either is not, and archives itself. The session that
