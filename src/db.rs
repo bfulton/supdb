@@ -1172,6 +1172,11 @@ pub struct ZCounts {
     pub raw_redrop_busy: u64,
     pub raw_redrops_owed: u64,
     pub raw_redrops_short: u64,
+    /// Looks at whether a partition's raw records are resident enough to
+    /// stand in for its form file (`Options::zpages_cover_resident`): each
+    /// a walk of the partition's records by the kernel's count, or the
+    /// test's seam in its place.
+    pub cover_looks: u64,
     /// Form files synced once named, on their build's thread.
     pub build_synced: u64,
     /// Drops of a build's own output held to the kernel's count and asked
@@ -1245,9 +1250,13 @@ pub struct ZCounts {
     pub sel_trials: u64,
     pub sel_trials_back: u64,
     /// The census (`ZWindow`), summed over the handles' slots: the
-    /// windows that counted, the ones with a commit inside, the ones
-    /// dropped as mixed and as moved, and by class the operations of the
-    /// windows that counted and their major faults; then the costs the
+    /// windows that counted, the ones with a commit inside, the ones of
+    /// both classes that counted for one (`census_mixed`: none of the
+    /// other's operations was stamped) and the ones dropped
+    /// as moved, and by class the
+    /// operations of the windows that counted and their major faults:
+    /// the stamped operations' own, scaled to the class's operations
+    /// where the draws skipped some; then the costs the
     /// tick last measured, nanoseconds (0: none): a fault, a point read
     /// and a scan that hit under the raw form, and a point read and a
     /// scan through the compact form; and what the selector holds of
@@ -1260,12 +1269,13 @@ pub struct ZCounts {
     pub census_read_faults: u64,
     pub census_scans: u64,
     pub census_scan_faults: u64,
-    /// Over the windows that counted: the operations whose wall was
-    /// stamped, and the busy wall of the
-    /// windows with no commit inside, nanoseconds, scaled where the stride
+    /// Over the windows that counted: the operations whose wall and CPU
+    /// were stamped, and the busy wall and the CPU of the
+    /// windows with no commit inside, nanoseconds, scaled where the draws
     /// skipped operations.
     pub census_stamped: u64,
     pub census_busy_ns: u64,
+    pub census_cpu_ns: u64,
     pub census_t_f_ns: u64,
     pub census_t_hit_ns: u64,
     pub census_t_hit_scan_ns: u64,
@@ -2360,10 +2370,12 @@ pub struct Options {
     /// after it, at once (`MADV_WILLNEED`, `zfile::ZPREFETCH_PAGES` of them
     /// at most, the keys still wanted over the mean a page), so that out
     /// of core the walk finds them coming in instead of faulting on each;
-    /// in core the advice is a syscall for pages that are there. The design
-    /// gates it on the census's fault rate, which is a later stage's, so it
-    /// is an option and an arm, `supdb-nocachezpagesprefetch`, counted
-    /// `prefetches`. Off. A form file that is read by asking for each
+    /// in core the advice is a syscall for pages that are there. Off, a
+    /// handle asks by its own census, as the design gates it: while the
+    /// last window it closed with scans in it counted a fault in twenty
+    /// scans or more (`ZSCAN_AHEAD_PER`), and not otherwise. On, every
+    /// such walk asks, the arm `supdb-nocachezpagesprefetch`'s shape. Both
+    /// counted `prefetches`. Off. A form file that is read by asking for each
     /// page, a store's under a cipher, asks whatever this says: its pages
     /// are bytes of an envelope mapped for reads far apart, so nothing
     /// reads ahead of its walk but the ask (`zfile::ZFile::attach`).
@@ -20882,14 +20894,17 @@ struct Slot {
     /// and read by the controller's tick, which differences them. By
     /// class, the operations of the windows that counted and the major
     /// faults they took; over the windows with no commit inside, the
-    /// operations' busy wall and the thread's CPU, nanoseconds, and their
-    /// faults, for the price of a fault; the least CPU an operation took
+    /// operations' busy wall and their thread's CPU inside them,
+    /// nanoseconds, and their faults, for the price of a fault; the least
+    /// CPU an operation took
     /// in a window the raw form served and in one the compact form
     /// served, by class, as the bits of an `f64` of seconds (0: none);
-    /// then the windows that counted, the ones with a commit inside, and
-    /// the ones dropped: mixed (both classes), or moved (the thread or the
-    /// gate changed inside it); and over the windows that counted, the
-    /// operations whose wall was stamped.
+    /// then the windows that counted, the ones with a commit inside, the
+    /// ones of both classes that counted for one (mixed: the stride
+    /// stamped no operation of the other), and the ones dropped as moved
+    /// (the gate changed inside it, or a stamped operation's faults went
+    /// unread); and over the windows that counted, the operations that
+    /// were stamped.
     zcreads: AtomicU64,
     zcrflt: AtomicU64,
     zcscans: AtomicU64,
@@ -34802,56 +34817,86 @@ const AHEAD_REST: u8 = 2;
 /// bytes is a page fault inside `seg_read`, and it is inferred from
 /// outside, from the thread's own counters, and not by timing lookups
 /// against a threshold. A window brackets `n` operations, or as many as
-/// three census ticks hold for a sparse handle, between two readings of
-/// the thread's major faults, its CPU clock and the wall it spent inside
-/// the operations; it is opened by the first operation under a gate
-/// other than the raw one, closed by the first operation past its end,
-/// and its sums go onto the slot's census words if it counted: on one
-/// thread, under one gate, and of one class, since a scan of a hundred
-/// touches three pages where a read touches one. A window with a commit
-/// inside counts for the faults an operation and not for the price of a
-/// fault, which is `(busy wall - CPU) / faults` and would carry the
-/// commit's fsync. The busy wall is the operations' own and not the
-/// handle's: a handle idle between its calls would read its idleness as
-/// fault time otherwise. `n` is resized at each close so that a window
-/// lasts about [`ZWINDOW_TARGET`] of wall. In FITS (the raw gate) no
-/// window is opened and an operation pays a load and a branch.
+/// three census ticks hold for a sparse handle, and holds what the
+/// operations it stamped read at their own starts and ends: their
+/// thread's major faults, its CPU and the wall. It is opened by the first
+/// operation under a gate other than the raw one, closed by the first
+/// operation past its end, and its sums go onto the slot's census words
+/// if it counted: under one gate, and by class, since a scan of a hundred
+/// touches three pages where a read touches one. The three are the
+/// operations' own and not the handle's. A handle idle between its calls
+/// would read its idleness as fault time otherwise, and one whose thread
+/// works between them -- a store inside a server, a query's parse and its
+/// answer around each read -- would read that work as the cost of a read
+/// and take it out of the price of a fault. And the faults were the
+/// thread's between a window's two ends, which held whatever else the
+/// thread faulted on, and asked that one thread hold the handle from the
+/// one end to the other: a server gives a table's handle to whichever
+/// connection asks next, and at four connections three windows in four
+/// closed on a thread that had not opened them and counted for nothing,
+/// every one where the handle read by key and then by range (MySup's
+/// `bench/runs/m2`). An operation begins and ends on one thread, so what
+/// it reads at its two ends is of one counter whichever thread holds the
+/// handle before and after it. A window with a
+/// commit inside counts for the faults an operation and not for the price
+/// of a fault, which is `(busy wall - CPU) / faults` and would carry the
+/// commit's fsync. `n` is resized at each close so that a window lasts about
+/// [`ZWINDOW_TARGET`] of wall. In FITS (the raw gate) no window is opened
+/// and an operation pays a load and a branch.
 #[derive(Clone, Copy)]
 struct ZWindow {
     /// Operations to go before the window closes.
     down: u32,
     /// The window's length in operations, resized at each close.
     n: u32,
+    /// The window's operations by class, counted at their starts.
     reads: u32,
     scans: u32,
     /// The gate at the open.
     gate: u8,
-    /// The thread the window was opened on.
-    thread: std::thread::ThreadId,
-    /// The thread's major faults and CPU, and the controller's tick count,
-    /// at the open; the store's commit position (the state's generation
-    /// and the live table's committed log length, as `note_read` reads
-    /// it) at the open.
-    flt: u64,
-    cpu: u64,
+    /// The controller's tick count at the open; the store's commit
+    /// position (the state's generation and the live table's committed
+    /// log length, as `note_read` reads it) at the open.
     tick: u64,
     commit: (u64, usize),
+    /// The class of the operation in progress, a scan's or a read's.
+    scan: bool,
+    /// Whether a stamped operation's faults went unread, at either of its
+    /// ends: the window counts for nothing.
+    lost: bool,
     /// The keys the window's scans emitted, for the mean scan length.
     skeys: u64,
-    /// The wall at the open, and the operations' busy wall since, ns.
+    /// The wall at the open, and the stamped operations' sums, the
+    /// head's first and the tail's second (`head`): their busy wall, ns,
+    /// and, by class within each, a read's first and a scan's second,
+    /// their thread's CPU, ns, and their thread's major faults.
     opened: std::time::Instant,
-    busy: u64,
-    /// The operation in progress began at, and whether it is one the
-    /// window counted: the writer's operations end in the same hook as its
-    /// reads, and a put's or a commit's wall is no read's.
+    busy: [u64; 2],
+    opcpu: [[u64; 2]; 2],
+    opflt: [[u64; 2]; 2],
+    /// The operation in progress began at, by the wall, by its thread's
+    /// CPU clock and by its thread's major faults (`u64::MAX`: unread),
+    /// and whether it is one the window counted: the
+    /// writer's operations end in the same hook as its reads, and a put's
+    /// or a commit's wall is no read's.
     t0: std::time::Instant,
+    c0: u64,
+    f0: u64,
     counting: bool,
-    /// The stamps' stride this window:
-    /// one operation in `stride` has its wall stamped, `sdown` of them to
-    /// go before the next, and `sampled` stamped so far.
-    stride: u32,
-    sdown: u32,
-    sampled: u32,
+    /// The window's head and its tail. The head is the operations
+    /// stamped every one, their wall, their CPU and their faults read at
+    /// their two ends: all of a window under `ZBUSY_SAMPLED_FROM`
+    /// operations and the first `ZBUSY_HEAD` of a longer one. `head` of
+    /// them are still to come and `hops` have begun, by class. The tail
+    /// is a longer window's operations after its head, stamped one in
+    /// `ZBUSY_STRIDE`, each by a draw (`zdrawn`) from `draw`, the
+    /// handle's from its making; `sampled` of them are stamped so far, by
+    /// class, and `tail` says the operation in progress is one of them.
+    head: u32,
+    hops: [u32; 2],
+    tail: bool,
+    sampled: [u32; 2],
+    draw: u32,
 }
 
 /// A window's length in operations at first, and its bounds.
@@ -34863,11 +34908,78 @@ const ZWINDOW_TARGET: std::time::Duration = std::time::Duration::from_millis(100
 /// closes at its next operation whatever its countdown says: two to
 /// three hundred milliseconds, so a sparse handle's window closes too.
 const ZWINDOW_TICKS: u64 = 3;
-/// One operation in this many has its wall stamped onto a window of
-/// `ZBUSY_SAMPLED_FROM` operations or more;
-/// every operation of a shorter window is stamped.
+/// One operation in this many is stamped in the tail of a window of
+/// `ZBUSY_SAMPLED_FROM` operations or more, drawn and not counted off
+/// (`zdrawn`); every operation of a shorter window is stamped, and the
+/// first `ZBUSY_HEAD` of a longer one. A stamp is four calls into the
+/// kernel, two of the thread's CPU clock and two of its faults (`zstamp`,
+/// `Reader::zcensus_faults`): 191-200 ns a read of the clock and
+/// 160-165 ns a read of the faults where MySup was measured, 0.72 µs a
+/// stamp by their sum, which is under three quarters of a millisecond of
+/// the hundred a window of 1023 lasts, and for a longer one 46 µs for its
+/// head and 45 ns an operation after it.
 const ZBUSY_STRIDE: u32 = 16;
 const ZBUSY_SAMPLED_FROM: u32 = 1024;
+/// The operations a long window stamps every one before it draws: the
+/// least the controller takes for evidence (`zselect::MIN_EVIDENCE_OPS`),
+/// so that what it takes is operations read. A window sized for a
+/// thousand operations or more that the ticks close after a few, a
+/// handle's that slowed, drew one stamp in sixteen of them: four of
+/// sixty-five, and none of one such window in sixty-six, and a second of
+/// sixty-four operations counted was four read. The head and the tail
+/// are summed apart, the tail scaled by its own stamps, so the head's
+/// operations stand for themselves and no more (`zdrawn`).
+const ZBUSY_HEAD: u32 = zselect::MIN_EVIDENCE_OPS as u32;
+/// A handle's scans ask for the pages they will cross after their first
+/// (`zfile::ZMemo::asks_ahead`) where the scans of its last window that
+/// counted any took one fault in this many or more: the design's 3.5,
+/// 0.05 a scan. Out of core a walk through the compact form faults on
+/// each page it crosses in turn; asked for at once, the pages after the
+/// first come in while the walk decodes the first. MySup's ranges of a
+/// hundred rows under a gibibyte faulted 4.47 times a scan, and 0.75
+/// with every walk asking (its `bench/runs/m2-first`). In core the scans
+/// fault nothing and ask nothing, where the advice would be a call into
+/// the kernel a scan for pages that are there.
+const ZSCAN_AHEAD_PER: u64 = 20;
+
+/// Whether an operation of a long window's tail is stamped: one chance in
+/// `stride`, drawn for each operation by itself. Counted off one in
+/// sixteen, a handle
+/// whose operations repeat with a period sixteen divides -- a read by key
+/// and a range by turns, or three and one -- was stamped at one place of
+/// its period for as long as it ran, and the operations of its other
+/// class were never read at all. And a window's first operation, stamped
+/// always and scaled with the rest, stood for sixteen of them: the first
+/// operation of a handle that had sat idle, which faults where the ones
+/// after it do not, read as sixteen faults. `draw` is the handle's word,
+/// stepped at each draw (xorshift) and never zero.
+#[inline]
+fn zdrawn(draw: &mut u32, stride: u32) -> bool {
+    let mut x = *draw;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *draw = x;
+    (u64::from(x) * u64::from(stride)) >> 32 == 0
+}
+
+/// The two clocks a stamped operation reads at its start and again at its
+/// end: its thread's CPU, then the wall. One function for both ends, so
+/// that the order is one. Each of the operation's two spans then holds
+/// one read of the CPU clock, which is a call into the kernel, and the
+/// price of a fault, which is drawn from their difference, none: read in
+/// one order at the start and in the other at the end, an operation that
+/// did nothing read the length of that call between its wall and its CPU,
+/// either way round. The cost of a read carries the one call, a read
+/// through either form alike. The operation's faults are read outside
+/// both spans, before this at its start and after it at its end
+/// (`Reader::zcensus_faults`), so the two calls that read them are in
+/// neither.
+#[inline]
+fn zstamp() -> (u64, std::time::Instant) {
+    let cpu = thread_cpu_ns();
+    (cpu, std::time::Instant::now())
+}
 
 impl ZWindow {
     fn closed() -> ZWindow {
@@ -34878,19 +34990,24 @@ impl ZWindow {
             reads: 0,
             scans: 0,
             gate: zselect::GATE_RAW,
-            thread: std::thread::current().id(),
-            flt: 0,
-            cpu: 0,
             tick: 0,
             commit: (0, 0),
+            scan: false,
+            lost: false,
             skeys: 0,
             opened: now,
-            busy: 0,
+            busy: [0; 2],
+            opcpu: [[0; 2]; 2],
+            opflt: [[0; 2]; 2],
             t0: now,
+            c0: 0,
+            f0: 0,
             counting: false,
-            stride: 1,
-            sdown: 0,
-            sampled: 0,
+            head: 0,
+            hops: [0; 2],
+            tail: false,
+            sampled: [0; 2],
+            draw: 0x9e37_79b9,
         }
     }
 }
@@ -38996,7 +39113,9 @@ impl Reader {
     /// raw gate any window in progress is abandoned, since the census is
     /// FITS's to stop and a window across the gate's change would be of
     /// two forms; otherwise a window due to close is closed, one is opened
-    /// where none is, and the operation is counted by its class.
+    /// where none is, and the operation is counted by its class. The
+    /// handle's outermost operation alone: one begun inside it is part of
+    /// it (`zcensus_outermost`).
     #[inline(always)]
     fn zcensus_begin(&self, scan: bool) -> bool {
         // The flag, the open word and the gate inlined into the operation
@@ -39075,6 +39194,16 @@ impl Reader {
 
     #[inline(never)]
     fn zcensus_begin_slow(&self, scan: bool) {
+        // An operation begun inside another -- a read in a scan's
+        // callback, a read while a cursor stands -- is the outermost
+        // one's, as its end is (`leave_slow`): counted, it was an
+        // operation with a start and no end, and where it was stamped the
+        // outermost's stamp was taken again at its start, so that the
+        // outermost's end read the span since the last operation inside
+        // it and the window divided that by all of them.
+        if !self.zcensus_outermost() {
+            return;
+        }
         if self.shared.idle_asleep.0.load(AtomicOrdering::Relaxed) {
             self.wake_idle_work();
         }
@@ -39115,22 +39244,35 @@ impl Reader {
         if self.attn_open.get() & ATTN_OPEN == 0 {
             self.zwindow_open(&mut w, gate);
         }
+        w.scan = scan;
         if scan {
             w.scans += 1;
         } else {
             w.reads += 1;
         }
         w.down -= 1;
-        // One operation in the window's stride has its wall stamped: the
-        // window's first, and every `stride`th after it.
-        if w.sdown == 0 {
-            w.sdown = w.stride - 1;
-            w.sampled += 1;
-            w.t0 = std::time::Instant::now();
-            w.counting = true;
+        // The head's operations are stamped every one, and one in
+        // `ZBUSY_STRIDE` of the tail's, drawn (`zdrawn`). A stamped
+        // operation's thread's faults are read here and again at its end,
+        // outside the two clocks' spans (`zstamp`).
+        w.tail = w.head == 0;
+        w.counting = if w.tail {
+            let drawn = zdrawn(&mut w.draw, ZBUSY_STRIDE);
+            w.sampled[usize::from(scan)] += u32::from(drawn);
+            drawn
         } else {
-            w.sdown -= 1;
-            w.counting = false;
+            w.head -= 1;
+            w.hops[usize::from(scan)] += 1;
+            true
+        };
+        if w.counting {
+            w.f0 = self.zcensus_faults().unwrap_or(u64::MAX);
+            (w.c0, w.t0) = zstamp();
+        }
+        // A test's faults for this operation fall inside it: past the
+        // reading at its start, whether it is stamped or not.
+        if let Some(i) = self.opts.inject() {
+            i.take_faults();
         }
         if w.counting {
             self.attn_open.set(self.attn_open.get() | ATTN_COUNTING);
@@ -39138,6 +39280,17 @@ impl Reader {
             self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         }
         self.zwin.set(w);
+    }
+
+    /// Whether the operation that asks is the handle's outermost, at its
+    /// start: a caller's, one deep, or one the writer's own operation
+    /// makes, a conditional write's read, which stands deeper than any
+    /// read in a callback does and under which no caller's callback runs
+    /// (`WRITER_OP`).
+    #[inline]
+    fn zcensus_outermost(&self) -> bool {
+        let depth = self.depth.get();
+        depth == 1 || depth > WRITER_OP
     }
 
     /// The segment work woken from its sleep with no deadline
@@ -39164,20 +39317,41 @@ impl Reader {
     }
 
     /// The census's hook at an operation's end: the operation's wall goes
-    /// onto the window's busy wall. Called behind the flag and the stamp
-    /// word, which the begin hook sets for the operations the stride
-    /// stamps and for no other.
+    /// onto the window's busy wall, its thread's CPU onto the window's
+    /// CPU and its thread's major faults onto the window's faults, its
+    /// class's, by what the start read (`zstamp`, `zcensus_faults`). Called
+    /// behind the flag
+    /// and the stamp word, which the begin hook sets for the operations
+    /// the stride stamps and for no other.
     #[inline(never)]
     fn zcensus_end(&self) {
         let mut w = self.zwin.get();
         debug_assert!(w.counting);
+        let (c1, t1) = zstamp();
+        let f1 = self.zcensus_faults();
+        let cpu = match self.opts.inject().and_then(|i| i.op_cpu()) {
+            Some(d) => d.as_nanos().min(u64::MAX as u128) as u64,
+            None => c1.saturating_sub(w.c0),
+        };
         let wall = match self.opts.inject().and_then(|i| i.op_wall()) {
             Some(d) => d,
-            None => w.t0.elapsed(),
+            None => t1.saturating_duration_since(w.t0),
         };
-        w.busy = w
-            .busy
-            .saturating_add(wall.as_nanos().min(u64::MAX as u128) as u64);
+        // The operation that ends is the handle's outermost: one begun
+        // inside it began nothing of the census's (`zcensus_outermost`).
+        let (h, c) = (usize::from(w.tail), usize::from(w.scan));
+        w.busy[h] = w.busy[h].saturating_add(wall.as_nanos().min(u64::MAX as u128) as u64);
+        w.opcpu[h][c] = w.opcpu[h][c].saturating_add(cpu);
+        // The operation's faults: its thread's at its end less its
+        // thread's at its start, one thread's, since an operation holds
+        // the handle from the one to the other. Unread at either end, the
+        // window has a stamped operation whose faults nobody knows.
+        match f1 {
+            Some(f1) if w.f0 != u64::MAX => {
+                w.opflt[h][c] = w.opflt[h][c].saturating_add(f1.saturating_sub(w.f0));
+            }
+            _ => w.lost = true,
+        }
         w.counting = false;
         self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         self.zwin.set(w);
@@ -39193,38 +39367,42 @@ impl Reader {
     }
 
     /// The thread's major faults, from the seam where a test injects them
-    /// and from the platform otherwise; `None` where neither has them, and
-    /// a window without a reading is dropped as moved.
+    /// and from the platform otherwise; `None` where the one asked has
+    /// none, and a window with a stamped operation unread is dropped as
+    /// moved.
     fn zcensus_faults(&self) -> Option<u64> {
-        if let Some(f) = self.opts.inject().and_then(|i| i.faults()) {
-            return Some(f);
+        match self.opts.inject() {
+            Some(i) => i.faults(),
+            None => zfile::thread_major_faults(),
         }
-        zfile::thread_major_faults()
     }
 
-    /// Opens a window at this operation: the readings before it.
+    /// Opens a window at this operation.
     fn zwindow_open(&self, w: &mut ZWindow, gate: u8) {
         let now = std::time::Instant::now();
         self.attn_open.set(self.attn_open.get() | ATTN_OPEN);
+        if let Some(n) = self.opts.inject().and_then(|i| i.window_ops()) {
+            w.n = n.clamp(ZWINDOW_MIN, ZWINDOW_MAX);
+        }
         w.down = w.n;
-        w.stride = if w.n >= ZBUSY_SAMPLED_FROM {
-            ZBUSY_STRIDE
+        w.head = if w.n >= ZBUSY_SAMPLED_FROM {
+            ZBUSY_HEAD
         } else {
-            1
+            w.n
         };
-        w.sdown = 0;
-        w.sampled = 0;
+        w.hops = [0; 2];
+        w.sampled = [0; 2];
         w.reads = 0;
         w.scans = 0;
         w.gate = gate;
-        w.thread = std::thread::current().id();
-        w.flt = self.zcensus_faults().unwrap_or(u64::MAX);
-        w.cpu = thread_cpu_ns();
         w.tick = self.shared.z.ticks.load(AtomicOrdering::Relaxed);
         w.commit = (self.state().gen, self.mem().committed_log());
+        w.lost = false;
         w.skeys = 0;
         w.opened = now;
-        w.busy = 0;
+        w.busy = [0; 2];
+        w.opcpu = [[0; 2]; 2];
+        w.opflt = [[0; 2]; 2];
         w.t0 = now;
     }
 
@@ -39242,8 +39420,8 @@ impl Reader {
         }
     }
 
-    /// Closes the window before this operation: the readings after its
-    /// last, and the sums onto the slot's census words if it counted. The
+    /// Closes the window before this operation: its sums onto the slot's
+    /// census words if it counted. The
     /// next window's length is this one's resized toward
     /// `ZWINDOW_TARGET` of wall.
     fn zwindow_close(&self, w: &mut ZWindow, gate: u8) {
@@ -39265,49 +39443,98 @@ impl Reader {
             let scaled = f64::from(w.n) * target / (wall.as_nanos() as f64).max(1.0);
             w.n = (scaled as u32).clamp(ZWINDOW_MIN, ZWINDOW_MAX);
         }
-        let flt1 = self.zcensus_faults();
-        let moved = w.thread != std::thread::current().id()
-            || gate != w.gate
-            || w.flt == u64::MAX
-            || flt1.is_none();
+        let moved = gate != w.gate || w.lost;
         if moved {
             bump(&s.zcmoved, 1);
             return;
         }
-        if w.reads > 0 && w.scans > 0 {
-            bump(&s.zcmixed, 1);
-            return;
-        }
+        // A window with no operation has nothing read and counts for
+        // nothing; one with any has its first stamped (`ZBUSY_HEAD`).
         if ops == 0 {
             return;
         }
-        let flt = flt1.unwrap_or(0).saturating_sub(w.flt);
-        let cpu = thread_cpu_ns().saturating_sub(w.cpu);
+        // A sum over `of` stamped operations, scaled to the `to`
+        // operations they stand for where the draws skipped some.
+        let scale = |sum: u64, to: u64, of: u64| {
+            if of > 0 && of < to {
+                (u128::from(sum) * u128::from(to) / u128::from(of)).min(u128::from(u64::MAX)) as u64
+            } else {
+                sum
+            }
+        };
+        // The tail's operations, by class and together, and its stamps:
+        // what the window began less its head. The window's stamps are
+        // the head's operations and the tail's stamps.
+        let tops = [
+            u64::from(w.reads - w.hops[0]),
+            u64::from(w.scans - w.hops[1]),
+        ];
+        let tail = tops[0] + tops[1];
+        let drawn = u64::from(w.sampled[0]) + u64::from(w.sampled[1]);
+        let stamped = u64::from(w.hops[0]) + u64::from(w.hops[1]) + drawn;
+        // By class, the operations and their faults: the head's, which
+        // are read every one, and the tail's where the draws stamped any
+        // of the class, its stamps' faults scaled to its operations. A
+        // class's operations in a tail that stamped none of them have no
+        // faults read and count for nothing; the window counts for the
+        // rest, and is of both classes and counts for one where a class
+        // had operations and none of them read.
+        let by_class = |c: usize| {
+            let of = u64::from(w.sampled[c]);
+            let (n, flt) = if of == 0 {
+                (0, 0)
+            } else {
+                (tops[c], scale(w.opflt[1][c], tops[c], of))
+            };
+            (u64::from(w.hops[c]) + n, w.opflt[0][c].saturating_add(flt))
+        };
+        let (rops, rflt) = by_class(0);
+        let (sops, sflt) = by_class(1);
+        let partial = (w.reads > 0 && rops == 0) || (w.scans > 0 && sops == 0);
+        // The handle's scans ask ahead from here on where this window's
+        // scans, as it counted them, took a fault in `ZSCAN_AHEAD_PER` or
+        // more, and ask nothing where they took fewer; a window that
+        // counted no scan says nothing of them, and the word stands.
+        if sops > 0 {
+            self.zmemo
+                .set_ahead(sflt.saturating_mul(ZSCAN_AHEAD_PER) >= sops);
+        }
+        // The stamped operations' sums over the window: the head's, and
+        // the tail's scaled to its operations where the draws skipped
+        // some. Their wall, their CPU and their faults alike, which are
+        // of the same operations and so of the same span. The tail is
+        // scaled of both classes together: a draw takes an operation
+        // whatever its class, so the sum of the tail's stamps over their
+        // count is the tail's mean, where a class with a few operations
+        // and no stamp among them would have no mean of its own.
+        let whole = |head: u64, of_tail: u64| head.saturating_add(scale(of_tail, tail, drawn));
+        let both = |x: &[u64; 2]| x[0].saturating_add(x[1]);
+        let flt = whole(both(&w.opflt[0]), both(&w.opflt[1]));
+        // The CPU of the window's operations, and of nothing their thread
+        // did between them: read over the window whole, it was the
+        // caller's work too, and a store inside a server, whose query is
+        // tens of microseconds around a read of one, priced a read that
+        // hit at the query and a fault at nothing, the busy wall less a
+        // CPU that was mostly not its own.
+        let cpu = whole(both(&w.opcpu[0]), both(&w.opcpu[1]));
         // The busy wall, or, under the seam's price of a fault, what the
         // operations would have spent faulting at that price.
         let busy = match self.opts.inject().and_then(|i| i.fault_cost()) {
             Some(cost) => {
                 cpu.saturating_add(flt.saturating_mul(cost.as_nanos().min(u64::MAX as u128) as u64))
             }
-            // The stamped operations' wall, scaled to the window's
-            // operations where the stride skipped some.
-            None if w.sampled > 0 && u64::from(w.sampled) < ops => {
-                (u128::from(w.busy) * u128::from(ops) / u128::from(w.sampled))
-                    .min(u128::from(u64::MAX)) as u64
-            }
-            None => w.busy,
+            None => whole(w.busy[0], w.busy[1]),
         };
-        let scan = w.scans > 0;
-        if scan {
-            bump(&s.zcscans, ops);
-            bump(&s.zcsflt, flt);
-            bump(&s.zcskeys, w.skeys);
-        } else {
-            bump(&s.zcreads, ops);
-            bump(&s.zcrflt, flt);
+        if partial {
+            bump(&s.zcmixed, 1);
         }
+        bump(&s.zcreads, rops);
+        bump(&s.zcrflt, rflt);
+        bump(&s.zcscans, sops);
+        bump(&s.zcsflt, sflt);
+        bump(&s.zcskeys, w.skeys);
         bump(&s.zcwindows, 1);
-        bump(&s.zcstamped, u64::from(w.sampled));
+        bump(&s.zcstamped, stamped);
         if gate == zselect::GATE_Z {
             s.zcpages
                 .store(self.zmemo.footprint_pages(), AtomicOrdering::Relaxed);
@@ -39319,8 +39546,19 @@ impl Reader {
             bump(&s.zcfcpu, cpu);
             bump(&s.zcfflt, flt);
         }
-        if cpu > 0 {
-            let per = cpu as f64 * 1e-9 / ops as f64;
+        // The least CPU an operation took, by class: the class's stamps'
+        // CPU over their count, which is the window's CPU over its
+        // operations where it is of one class.
+        for scan in [false, true] {
+            let c = usize::from(scan);
+            let (n, cpu) = (
+                w.hops[c] + w.sampled[c],
+                w.opcpu[0][c].saturating_add(w.opcpu[1][c]),
+            );
+            if n == 0 || cpu == 0 {
+                continue;
+            }
+            let per = cpu as f64 * 1e-9 / f64::from(n);
             let word = match (gate == zselect::GATE_Z, scan) {
                 (false, false) => &s.zchit,
                 (false, true) => &s.zchitscan,
@@ -41099,6 +41337,7 @@ impl Reader {
             raw_redrop_busy: get(&ev.raw_redrop_busy),
             raw_redrops_owed: get(&ev.raw_redrops_owed),
             raw_redrops_short: get(&ev.raw_redrops_short),
+            cover_looks: get(&ev.cover_looks),
             build_synced: get(&ev.build_synced),
             drops_again: get(&ev.drops_again),
             drops_short: get(&ev.drops_short),
@@ -41136,6 +41375,7 @@ impl Reader {
             census_scan_faults: rd.stat(|s| &s.zcsflt),
             census_stamped: rd.stat(|s| &s.zcstamped),
             census_busy_ns: rd.stat(|s| &s.zcfwall),
+            census_cpu_ns: rd.stat(|s| &s.zcfcpu),
             census_t_f_ns: get(&ev.census_costs[0]),
             census_t_hit_ns: get(&ev.census_costs[1]),
             census_t_hit_scan_ns: get(&ev.census_costs[2]),
@@ -77936,7 +78176,7 @@ impl Maint {
             let _op = self.op();
             (
                 self.z_generation(),
-                self.z_report_take(),
+                self.z_report_take(self.zsel.reads_coverage()),
                 self.z_footprint(),
             )
         };
@@ -78122,11 +78362,15 @@ impl Maint {
     /// ten million keys under 1.25 GiB the drain's last two builds ahead
     /// were a ninth of the footprint and held the install 0.6 s.
     /// Read under the caller's pin.
-    fn z_report_take(&mut self) -> zselect::Build {
+    fn z_report_take(&mut self, stand_ins: bool) -> zselect::Build {
         let mut b = std::mem::take(&mut self.z_report);
-        let (mut attached, mut stand_in, mut coverable) = (0u64, 0u64, 0u64);
-        for s in self.segs().iter().filter(|s| s.level > 0) {
-            if s.z_declined.load(AtomicOrdering::Relaxed) != 0 {
+        let (mut attached, mut coverable) = (0u64, 0u64);
+        // The partitions with no form file attached, each of which may
+        // stand in for one: kept only where the step reads the coverage.
+        let stand_ins = stand_ins && self.opts.zpages_cover_resident();
+        let mut open: Vec<(usize, u64)> = Vec::new();
+        for (i, s) in self.segs().iter().enumerate() {
+            if s.level == 0 || s.z_declined.load(AtomicOrdering::Relaxed) != 0 {
                 continue;
             }
             let (h, r) = s.foot();
@@ -78134,17 +78378,27 @@ impl Maint {
             coverable = coverable.saturating_add(bytes);
             if s.z.get().is_some() {
                 attached = attached.saturating_add(bytes);
-            } else if self.opts.zpages_cover_resident()
-                && (self.z_building_ahead(&s.name) || self.z_covers_resident(s))
-            {
-                stand_in = stand_in.saturating_add(bytes);
+            } else if stand_ins {
+                open.push((i, bytes));
             }
         }
-        let covered = if stands_in(attached, coverable) {
-            attached.saturating_add(stand_in)
-        } else {
-            attached
-        };
+        // Whether a partition stands in is asked once the sums say the
+        // answer counts: beside form files attached for half the footprint
+        // (`stands_in`), in a step that reads the coverage. Asked of every
+        // partition at every step, as it was, the look at what is resident
+        // (`z_covers_resident`) walked the records of a store whose form
+        // files had gone, all of them ten times a second for an answer
+        // nothing read.
+        let mut stand_in = 0u64;
+        if stands_in(attached, coverable) {
+            for (i, bytes) in open {
+                let s = &self.segs()[i];
+                if self.z_building_ahead(&s.name) || self.z_covers_resident(s) {
+                    stand_in = stand_in.saturating_add(bytes);
+                }
+            }
+        }
+        let covered = attached.saturating_add(stand_in);
         b.coverage = if coverable == 0 {
             0.0
         } else {
@@ -78298,8 +78552,8 @@ impl Maint {
         // taken again once their files had landed, since the partitions had
         // not changed, so the store read the whole of C and B raw.
         let mut missing_keys = 0u64;
-        let mut uncovered_keys = 0u64;
         let mut on_disk_keys = 0u64;
+        let mut missing: Vec<(std::sync::Arc<Seg>, u64)> = Vec::new();
         for (seg, r, r2) in results {
             zfile::ZEvents::add(&ev.sampled, 1);
             let s = match r {
@@ -78322,22 +78576,19 @@ impl Maint {
             }
             let on = Db::z_on_disk(&self.dir, &seg.name);
             on_disk += usize::from(on);
+            let keys = seg.blob.keys() as u64;
             if !on {
-                missing_keys = missing_keys.saturating_add(seg.blob.keys() as u64);
-                let in_flight = self.z_finishing(&seg.name)
-                    || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
-                if !in_flight && !self.z_covers_resident(&seg) {
-                    uncovered_keys = uncovered_keys.saturating_add(seg.blob.keys() as u64);
-                }
+                missing_keys = missing_keys.saturating_add(keys);
+                missing.push((seg, keys));
             } else {
-                on_disk_keys = on_disk_keys.saturating_add(seg.blob.keys() as u64);
+                on_disk_keys = on_disk_keys.saturating_add(keys);
             }
         }
         // The stand-ins count beside a form mostly on disk, as the install
         // counts them beside one mostly attached (`stands_in`).
-        if !stands_in(on_disk_keys, on_disk_keys.saturating_add(missing_keys)) {
-            uncovered_keys = missing_keys;
-        }
+        let missing: Vec<(&std::sync::Arc<Seg>, u64)> =
+            missing.iter().map(|(seg, keys)| (seg, *keys)).collect();
+        let uncovered_keys = self.z_uncovered_keys(on_disk_keys, missing_keys, &missing);
         // The coding, where the selector chooses it: the raw tails where the
         // model predicts that form faults nothing against the fill share of
         // the budget, the block coding otherwise (`zselect::choose_coding`,
@@ -78751,6 +79002,7 @@ impl Maint {
     fn z_files_cover(&self) -> ZCover {
         let mut c = ZCover::default();
         let _op = self.op();
+        let mut missing: Vec<(&std::sync::Arc<Seg>, u64)> = Vec::new();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
             if self.in_flight_input(&seg.name) {
                 continue;
@@ -78776,20 +79028,38 @@ impl Maint {
                 c.on_disk_keys = c.on_disk_keys.saturating_add(keys);
             } else {
                 c.missing_keys = c.missing_keys.saturating_add(keys);
-                let in_flight = self.z_finishing(&seg.name)
-                    || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
-                if !in_flight && !self.z_covers_resident(seg) {
-                    c.uncovered_keys = c.uncovered_keys.saturating_add(keys);
-                }
+                missing.push((seg, keys));
             }
         }
-        if !stands_in(
-            c.on_disk_keys,
-            c.on_disk_keys.saturating_add(c.missing_keys),
-        ) {
-            c.uncovered_keys = c.missing_keys;
-        }
+        c.uncovered_keys = self.z_uncovered_keys(c.on_disk_keys, c.missing_keys, &missing);
         c
+    }
+
+    /// Of the keys of the partitions with no form file on disk, `missing`,
+    /// the ones nothing covers: every one where the files on disk are
+    /// under half the keys, since the stand-ins count only beside a form
+    /// mostly on disk (`stands_in`), and otherwise those of the partitions
+    /// neither built in flight nor resident. The looks at what is
+    /// resident are taken only in the second case, where their answer
+    /// counts.
+    fn z_uncovered_keys(
+        &self,
+        on_disk_keys: u64,
+        missing_keys: u64,
+        missing: &[(&std::sync::Arc<Seg>, u64)],
+    ) -> u64 {
+        if !stands_in(on_disk_keys, on_disk_keys.saturating_add(missing_keys)) {
+            return missing_keys;
+        }
+        let mut uncovered = 0u64;
+        for (seg, keys) in missing {
+            let in_flight = self.z_finishing(&seg.name)
+                || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
+            if !in_flight && !self.z_covers_resident(seg) {
+                uncovered = uncovered.saturating_add(*keys);
+            }
+        }
+        uncovered
     }
 
     /// The attach's reading, where the form files on disk cover the keys the
@@ -79128,6 +79398,7 @@ impl Maint {
         if !self.opts.zpages_cover_resident() {
             return false;
         }
+        zfile::ZEvents::add(&self.shared.z.cover_looks, 1);
         let share = self
             .opts
             .inject()
@@ -90793,6 +91064,23 @@ mod merges_refused {
         assert!(left.is_empty(), "a set of retired inputs kept: {left:?}");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stand_ins {
+    use super::stands_in;
+
+    /// The stand-ins count beside a form at least half there: at half and
+    /// past it, and not a part short of half, by whatever the two are
+    /// counted in; and beside nothing of nothing, a store with no
+    /// partition to cover, where there is nothing to stand in.
+    #[test]
+    fn the_stand_ins_count_from_half_the_form() {
+        assert!(stands_in(1, 2) && stands_in(50, 100) && stands_in(51, 100));
+        assert!(!stands_in(49, 100) && !stands_in(1, 3) && !stands_in(0, 1));
+        assert!(stands_in(100, 100) && stands_in(0, 0));
+        assert!(stands_in(u64::MAX, u64::MAX) && !stands_in(u64::MAX / 2, u64::MAX));
     }
 }
 

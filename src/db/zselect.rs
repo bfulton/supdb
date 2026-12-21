@@ -1018,7 +1018,9 @@ pub struct Census {
     pub reads: Window,
     /// Scans.
     pub scans: Window,
-    /// Windows dropped as mixed (reads and scans together). Counted, not used.
+    /// Windows of reads and scans together that counted in part: a
+    /// window gives each class the runs it read the faults around, and
+    /// past its readings nothing. Counted, not used.
     pub mixed: u64,
     /// Pages of the group's file cache that were read back after being
     /// reclaimed, over the interval; `None` where the platform has no counter,
@@ -1047,7 +1049,9 @@ impl Census {
 /// The builder's report to the selector.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Build {
-    /// The share of the covered footprint bytes whose form files are attached.
+    /// The share of the covered footprint bytes whose form files are
+    /// attached, with the partitions that stand in for theirs where the
+    /// step reads it ([`ZSelect::reads_coverage`]).
     pub coverage: f64,
     /// Builds collected since the last step that installed.
     pub installed: u32,
@@ -1258,7 +1262,7 @@ pub struct Counts {
     pub trials_back: u64,
     /// Retention windows that ended with the form files unused.
     pub retired: u64,
-    /// Mixed windows the census dropped.
+    /// Windows of both classes that the census counted in part.
     pub mixed_windows: u64,
     /// Readings the selector refused (not finite).
     pub ignored: u64,
@@ -1589,6 +1593,14 @@ impl ZSelect {
     /// The phase the last step left.
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    /// Whether the next step reads [`Build::coverage`]: while building,
+    /// the one phase whose transitions ask it. In any other the caller
+    /// may leave out of it what costs a look to count, the partitions
+    /// that stand in for their form files.
+    pub fn reads_coverage(&self) -> bool {
+        self.phase == Phase::Building
     }
 
     /// The counters.
