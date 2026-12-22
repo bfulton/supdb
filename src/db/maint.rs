@@ -1194,6 +1194,7 @@ impl Maint {
             z_land_reason: std::cell::Cell::new(u8::MAX),
             z_crossed: false,
             z_ask_pending: false,
+            z_block_built: (0, 0),
             z_land_due: false,
             z_land_names: None,
             z_land_read: None,

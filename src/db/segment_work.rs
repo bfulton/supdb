@@ -1452,6 +1452,10 @@ pub(super) struct Maint {
     /// The store has asked the kernel for form files since a settle last
     /// waited for them.
     pub(super) z_ask_pending: bool,
+    /// The block builds collected: their form files' and ordered indexes'
+    /// bytes, and what their partitions would take in the stride form. What
+    /// `Maint::z_block_no_smaller` reads.
+    pub(super) z_block_built: (u64, u64),
     /// The coding each build ahead wrote, by its form file's name, whether
     /// raw-tailed: a build ahead at landing comes before the sampler's
     /// pick and takes the options' coding,

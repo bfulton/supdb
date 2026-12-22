@@ -537,9 +537,10 @@ pub struct Options {
     /// just built is resident already and the job skips it whole; one on
     /// disk at a restart is cold, and a divided read pass over a cold file
     /// faults as the raw form does. Once per form file per process, and the
-    /// settle of the form waits for it as it waits for a build. The
-    /// headroom a bound leaves is not consulted yet: the file is read
-    /// whole. `supdb-nocachezpagesnowarm` is the arm with it off.
+    /// settle of the form waits for it as it waits for a build. A store
+    /// whose form files are more than the page cache can hold reads none of
+    /// them (`Maint::z_warm`). `supdb-nocachezpagesnowarm` is the arm with
+    /// it off.
     #[doc(hidden)]
     pub zpages_warm: bool,
     /// Whether a compressed page of a form file is opened through the

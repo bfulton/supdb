@@ -340,12 +340,12 @@ RocksDB is given every platform macro its own build would define. Each row
 records the flags, and a build the file did not reach refuses to run.
 
 **The comparators' cells are held to their own tools** by a workflow run by
-hand where a change moves a comparator's version, its options or its build
-flags (`comparators.yml`): db_bench, built from the source the suite links
+hand (`comparators.yml`), where a change moves a comparator's version, its
+options or its build flags: db_bench, built from the source the suite links
 and run with the tuned arm's options, and a C program against the same LMDB,
 over the quick ladder. The suite's cell must be at least 0.7 times the tool's
 on the load, the point reads and the scans at every rung, or the job fails.
-Each side is run once, one after the other, so a quantity is believed under
+The two are run once, one after the other, so a quantity is believed under
 the margin where it is under in run after run.
 
 **All arms run in one process, a rep at a time,** so a machine that drifts

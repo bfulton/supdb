@@ -6983,6 +6983,7 @@ impl Engine for Supdb {
             ("zpage_warms", z.warms as f64),
             ("zpage_warm_bytes", z.warm_bytes as f64),
             ("zpage_warm_skipped", z.warm_skipped as f64),
+            ("zpage_warms_unfit", z.warms_unfit as f64),
             ("zpage_warm_us", z.warm_us as f64),
             ("zpage_memo_hits", z.memo_hits as f64),
             ("zpage_memo_misses", z.memo_misses as f64),
