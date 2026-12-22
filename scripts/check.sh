@@ -165,6 +165,8 @@
 #            more than a hundredth of an instruction an operation in any
 #            function of the engine, and a function a `~` line of
 #            scripts/cost-hot.txt names past the bound the line gives it
+#            (one an `@` line names follows the machine's speed and is
+#            held under a toggle alone)
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
 #            them under callgrind, most of an hour, and needs valgrind

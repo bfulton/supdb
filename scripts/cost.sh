@@ -84,7 +84,8 @@
 # none, every function of the engine, the suite and the probe, held to a
 # hundredth of an instruction an operation; in both, every line of
 # scripts/cost-hot.txt; and a function a `~` line of that list names, to
-# the bound the line gives it.
+# the bound the line gives it. A function an `@` line names is held in the
+# probes with a toggle alone.
 #
 # The environment, all of it that the script reads:
 #   COST_DIR     the working directory (default $TMPDIR/supdb-cost-PID),
@@ -534,15 +535,23 @@ done
 # the head, both without the cipher.
 if [ -n "$CIPHER" ]; then
     for p in $PROBES; do
-        ops=$(probe "$p" | cut -d'|' -f1)
-        python3 - "$W/out/head.$p.out" "$W/out/cipher.$p.out" "$ops" "$p" <<'PY' || status=1
+        spec=$(probe "$p")
+        ops=$(echo "$spec" | cut -d'|' -f1)
+        # A program counted whole is held by what its `@` lines leave: the
+        # rest follows how long each run took.
+        if [ -n "$(echo "$spec" | cut -d'|' -f2)" ]; then
+            plain=$(awk '/^(totals|summary):/ { print $2; exit }' "$W/out/head.$p.out")
+            cipher=$(awk '/^(totals|summary):/ { print $2; exit }' "$W/out/cipher.$p.out")
+        else
+            plain=$(python3 "$ROOT/scripts/cost-diff.py" held "$W/out/head.$p.self" "$ROOT/scripts/cost-hot.txt" "$p") || plain=
+            cipher=$(python3 "$ROOT/scripts/cost-diff.py" held "$W/out/cipher.$p.self" "$ROOT/scripts/cost-hot.txt" "$p") || cipher=
+        fi
+        python3 - "$plain" "$cipher" "$ops" "$p" <<'PY' || status=1
 import sys
-def total(path):
-    for line in open(path):
-        if line.startswith(("totals:", "summary:")):
-            return int(line.split()[1])
-    sys.exit(f"cost: {path} holds no total")
-plain, cipher = total(sys.argv[1]), total(sys.argv[2])
+if not (sys.argv[1].isdigit() and sys.argv[2].isdigit()):
+    print(f"== whole {sys.argv[4]}: a side holds no total ({sys.argv[1]!r}, {sys.argv[2]!r}): RED")
+    sys.exit(1)
+plain, cipher = int(sys.argv[1]), int(sys.argv[2])
 ops, name = int(sys.argv[3]), sys.argv[4]
 p, c = plain / ops, cipher / ops
 if plain == 0 or cipher == 0:
@@ -564,7 +573,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1].rsplit("/", 1)[0])
 canon = __import__("importlib").import_module("cost-diff").canon
-lines = [l.strip() for l in open(sys.argv[1]) if l.strip() and l[0] not in "#!~"]
+lines = [l.strip() for l in open(sys.argv[1]) if l.strip() and l[0] not in "#!~@"]
 seen = {l.strip() for l in open(sys.argv[2])}
 for l in lines:
     if (l if l.endswith("::") else canon(l)) not in seen:
