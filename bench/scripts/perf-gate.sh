@@ -7,7 +7,7 @@
 # one family. Within a sitting both builds alternate on one machine, so its
 # speed is common to both sides of every round's ratio, and the read holds
 # the two sittings to lean the same way.
-# Called as `scripts/check.sh perf_full`, which decides the base; CI runs its
+# Called as `scripts/check.sh perf`, which decides the base; CI runs its
 # phases as jobs of their own.
 #
 #   PERF_BASE=SHA sh scripts/perf-gate.sh build   # both binaries, to OUT/bin

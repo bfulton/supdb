@@ -122,7 +122,7 @@
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
-#   perf_full  the suite at HEAD against the suite at the base scripts/base.sh
+#   perf  the suite at HEAD against the suite at the base scripts/base.sh
 #            decides, PERF_BASE the explicit override: every arm of the
 #            quick row, a row of one rep from each build a round, alternated
 #            a process at a time in two sittings with the order flipped, the
@@ -307,7 +307,7 @@ ALL="build test stride onefile lint wasm ships bench lists"
 DEV="unit"
 UNIT_SECONDS=60
 CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test"
-MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf_full"
+MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -734,14 +734,14 @@ for g in $groups; do
       say "bench-test"
       sh bench/scripts/check.sh test
       ;;
-    perf_full)
-      say "perf_full"
+    perf)
+      say "perf"
       # The base the head is paired against, decided here as the cost and
       # pair groups' is; only the phases that build need it.
       case "${PERF_PHASE:-all}" in
         all | build)
           PERF_BASE=$(SUPDB_BASE="${PERF_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
-          echo "perf_full: the base is $PERF_BASE"
+          echo "perf: the base is $PERF_BASE"
           export PERF_BASE
           ;;
       esac
@@ -954,7 +954,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test cache-engine cache-suite perf_full cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test cache-engine cache-suite perf cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

@@ -30,7 +30,7 @@ commit give it, and only if:
   the run ended green, and was started on a branch or by a tag: a run on a
     pull request measures a merge commit nothing keeps;
   the artifact holds no `partial`, which a run of some arms leaves beside
-    its row (`scripts/check.sh perf_full`): that row is a look;
+    its row (`scripts/check.sh perf`): that row is a look;
   the row is of the quick scale and of the run's head commit, and none of
     its passes was killed;
   `runs/quick/` holds no file of that name, or holds these bytes already;

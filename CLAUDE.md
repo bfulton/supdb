@@ -44,10 +44,10 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   unit tests and a length of `perf`, with what else its place needs:
   `check.sh dev` (the edit loop, in no CI job), `check.sh ci` (every push to
   a request, and it gates the merge) and `check.sh main` (everything, on
-  `main` after each merge). `perf_full` is the one length of `perf` there
-  is yet (`ROADMAP.md`).
+  `main` after each merge). `perf` takes no length yet: it runs whole, in
+  `main` alone (`ROADMAP.md`).
   With no name it runs the groups build, test, stride, onefile, lint, wasm,
-  ships, bench and lists. `perf_full` is a timing run and needs the machine to
+  ships, bench and lists. `perf` is a timing run and needs the machine to
   itself. Nothing edits the tree until a gate's last line: later groups
   compile the tree as it stands.
 - Work in the dev tier, and let the request run the rest. A request merges

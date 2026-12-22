@@ -182,7 +182,7 @@ jobs:
         env:
           PERF_PHASE: build
           SUPDB_PUSH_BEFORE: ${{ github.event.before }}
-        run: sh scripts/check.sh perf_full
+        run: sh scripts/check.sh perf
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: perf-bin
@@ -236,7 +236,7 @@ jobs:
           PERF_SITTING: ${{ matrix.sitting }}
           ARMS: ${{ inputs.arms }}
           KEYS: ${{ inputs.keys }}
-        run: sh scripts/check.sh perf_full
+        run: sh scripts/check.sh perf
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -277,7 +277,7 @@ jobs:
           PERF_PHASE: read
           ARMS: ${{ inputs.arms }}
           KEYS: ${{ inputs.keys }}
-        run: sh scripts/check.sh perf_full
+        run: sh scripts/check.sh perf
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -342,7 +342,7 @@ jobs:
           PERF_PHASE: row
           ARMS: ${{ inputs.arms }}
           KEYS: ${{ inputs.keys }}
-        run: sh scripts/check.sh perf_full
+        run: sh scripts/check.sh perf
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

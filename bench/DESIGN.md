@@ -19,7 +19,7 @@ Every comparison is matched in what it guarantees, durable against durable
 and buffered against buffered. A run writes one row of raw samples, `bench
 figures` draws every figure from the committed rows into `docs/figures/`,
 and `bench gate` reads a row against the last rows of its machine class. A
-change is held after its merge by `sh scripts/check.sh perf_full`, which pairs every arm of
+change is held after its merge by `sh scripts/check.sh perf`, which pairs every arm of
 the quick row in the suite built at the change against the suite built at
 its base ([The pairing gate](#the-pairing-gate)).
 
@@ -129,7 +129,7 @@ is a series of its own: a row of ids carries its shape (`Row::keys`; a row
 with no `keys` field is of numbered keys), its class ends in `/kids` (`/klong` for the long keys), the gate
 holds it to rows of its shape on its machine and bound alone, and the figures draw it under its own class,
 the `latest` copy staying the numbered keys' newest.
-`KEYS=ids sh scripts/check.sh perf_full` takes the quick row of ids.
+`KEYS=ids sh scripts/check.sh perf` takes the quick row of ids.
 
 Every workload runs at a ladder of store sizes, not one: keys at 1, 3, 10,
 30 ... × 10⁴ up to the scale's cap. A number is a point on a curve, and the
@@ -2216,7 +2216,7 @@ count of what a store in the clear pays an operation, by function
 a quiet machine before it merges (`scripts/check.sh pair`), which is this
 gate's statistics on a machine whose cells resolve further.
 
-The perf gate (`scripts/check.sh perf_full`, `bench/scripts/perf-gate.sh`) is
+The perf gate (`scripts/check.sh perf`, `bench/scripts/perf-gate.sh`) is
 this pairing over the quick row: each round's process is a quick row of
 one rep of every arm, `bench run --scale quick --reps 1`, so the pairing
 holds every arm and every rung the row does. The row is split into slices

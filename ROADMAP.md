@@ -1111,15 +1111,15 @@ such citation to its commit.
   banked keep the class they have, and a test holds both.
 
 - [ ] **A performance check before a merge.** The `dev` and `ci` tiers of
-  `scripts/check.sh` time nothing: `perf_full` runs on `main` after a merge,
-  for hours. Done when `perf` is one suite in one order, the tests that
-  failed most recently first, at three lengths: `perf_fast`, its first five
-  full minutes, in `dev`; `perf_pr`, its first twenty, in `ci`; and
-  `perf_full`, all of it, in `main`. No length has a list of its own. A test
-  is paired against `main`'s last green commit to a verdict before the next
-  one starts, a test the clock cuts has none, and one worse fails the tier.
-  It needs tests smaller than an arm at a size, each run alone, `main`'s
-  binary built and kept, and a build of the suite without its comparators.
+  `scripts/check.sh` time nothing: `perf` runs on `main` after a merge, for
+  hours. Done when `perf` is one suite in one order, the tests that failed
+  most recently first, and takes how long to run: `perf 5m` in `dev`,
+  `perf 20m` in `ci`, and `perf`, all of it, in `main`. The time is of
+  measuring, the build aside. No length has a list of its own. A test is
+  paired against `main`'s last green commit to a verdict before the next one
+  starts, a test the clock cuts has none, and one worse fails the tier. It
+  needs tests smaller than an arm at a size, each run alone, `main`'s binary
+  built and kept, and a build of the suite without its comparators.
 - [ ] **`perf` red on code that did not move.** Two builds of one engine
   read 9 of 2,168 cells worse (`ci` run 50566990350), so a `main` run is red
   on such a cell whatever merged. Done when a `main` run at a commit against
