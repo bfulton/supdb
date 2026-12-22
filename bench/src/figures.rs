@@ -49,8 +49,10 @@ fn style(arm: &str) -> (&'static str, &'static str) {
             (BLUE, "")
         }
         "lmdb" | "lmdb-nosync" | "lmdb-nordahead" => (ORANGE, "7,3"),
+        "lmdb-writemap" => (ORANGE, "1,3"),
         "rocksdb-tuned" | "rocksdb-tuned-nosync" | "rocksdb-nosync" => (GREEN, "2,3"),
         "rocksdb-tuned-lz4" => (GREEN, "7,3,2,3"),
+        "rocksdb-plain" => (GREEN, "7,3"),
         "faster" => (MAGENTA, "7,3"),
         _ => (GREY, "2,3"),
     }
@@ -84,6 +86,8 @@ fn pretty(arm: &str) -> &'static str {
         "rocksdb-tuned" => "RocksDB",
         "rocksdb-tuned-nosync" => "RocksDB (nosync)",
         "rocksdb-tuned-lz4" => "RocksDB (LZ4)",
+        "rocksdb-plain" => "RocksDB (PlainTable)",
+        "lmdb-writemap" => "LMDB (writemap)",
         "rocksdb-nosync" => "RocksDB (untuned, nosync)",
         "faster" => "FASTER",
         _ => "?",
