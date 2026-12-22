@@ -74,7 +74,7 @@ jobs:
             sh scripts/apt.sh cmake libgflags-dev
           fi
       # `workspace -> target`, the target a path inside its workspace: see
-      # the `test` job of ci.yml. The key is the one every job that builds
+      # the `caches` job of main.yml. The key is the one every job that builds
       # the suite's binary alone shares: see the `quick` job there.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

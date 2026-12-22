@@ -110,20 +110,6 @@ jobs:
       # compiler that directory names, beside the pinned one.
       - name: The first engine, for the `supdb-v0` arms
         run: sh bench/scripts/v0.sh
-      # Each line is `workspace -> target`, and the target is a path inside
-      # its workspace: `bench -> bench/target` named bench/bench/target,
-      # which is no directory, so the step saved a cache at every run with
-      # nothing of the suite's build in it and RocksDB was built from its
-      # sources in every job. The key carries nothing of the host's
-      # libclang, and needs nothing: it is loaded when RocksDB's build
-      # script runs (`bindgen-runtime`, bench/Cargo.toml), so no cached
-      # output names its directory. While the build script linked it, one
-      # did, and a restored build whose directory had gone failed there.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            . -> target
-            bench -> target
       # `scripts/check.sh` is the single definition of what this project
       # checks, so a contributor running it locally runs exactly this.
       - name: Build, test and lint the engine and the suite
@@ -201,7 +187,7 @@ jobs:
       - name: FASTER, for the `faster` arm
         run: sh bench/scripts/faster.sh
       # `workspace -> target`, the target a path inside its workspace: see
-      # the `test` job. The key is shared.
+      # the `caches` job. The key is shared.
       # Every job that builds the suite's release binary and nothing else
       # builds the same dependencies, and under the action's default, a key
       # by the job's name, each kept a copy of them: one round of the
@@ -256,7 +242,7 @@ jobs:
       - name: FASTER, for the `faster` arm
         run: sh bench/scripts/faster.sh
       # `workspace -> target`, the target a path inside its workspace: see
-      # the `test` job. The key is the one every job that builds the
+      # the `caches` job. The key is the one every job that builds the
       # suite's binary alone shares: see the `perf-record` job.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -392,11 +378,6 @@ jobs:
         run: sh bench/scripts/faster.sh
       - name: OpenSSL's headers, for the comparators' ciphers
         run: sh scripts/apt.sh libssl-dev
-      # The encrypted build's own target directory, under a key of its own:
-      # nothing else builds it.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: bench -> target-enc
       - name: The encrypted comparators, built, tested and run once
         run: sh scripts/check.sh enc
 
@@ -529,6 +510,21 @@ jobs:
         run: sh bench/scripts/faster.sh
       - name: The first engine, for the `supdb-v0` arms
         run: sh bench/scripts/v0.sh
+      # Each line is `workspace -> target`, and the target is a path inside
+      # its workspace: `bench -> bench/target` named bench/bench/target,
+      # which is no directory, so the step saved a cache at every run with
+      # nothing of the suite's build in it and RocksDB was built from its
+      # sources in every job. The key carries nothing of the host's
+      # libclang, and needs nothing: it is loaded when RocksDB's build
+      # script runs (`bindgen-runtime`, bench/Cargo.toml), so no cached
+      # output names its directory. While the build script linked it, one
+      # did, and a restored build whose directory had gone failed there.
+      # The two caches a request restores, and with the `bench` one above
+      # and the engine's few megabytes the only ones a run on main saves.
+      # GitHub keeps ten gigabytes a repository and evicts by last read:
+      # when every job here saved its own, one run saved 15.7 and the suite's
+      # was gone before the first request looked for it. So the other jobs
+      # that build the suite build it from nothing.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ matrix.workspaces }}

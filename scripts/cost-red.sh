@@ -13,6 +13,8 @@
 #      function that names a hot one only in its generic arguments is not
 #      it, and a probe in which no hot line names a function is red; a line
 #      ending in `::` takes in its module, and a `!` line takes one back out;
+#      an `@` line takes one out with no toggle alone, and out of the total
+#      the cipher's build is held by;
 #      a line is no prefix of a name, so `read_all` is not `read_all_untimed`.
 #      The slacks: with no toggle, an instruction every sixty-four operations
 #      is red and one every two hundred green; under a toggle, a hundred
@@ -197,6 +199,19 @@ printf '%s\n' 'supdb::db::zfile::' '!supdb::db::zfile::read_budget' >"$hot"
 [ "$(diffs a8 toggle "$OWN")" = 0 ] || fail "A: a function a ! line takes out was counted under a toggle"
 [ "$(diffs a9 whole "$LIST")" = 1 ] && grep -q 'HOT GAINED: supdb::db::zfile::ZCursor::open_at' "$R/fx/a9.out" ||
     fail "A: a function of a hot module was not red"
+# An `@` line takes its function out with no toggle and not under one, and
+# out of what the cipher's build is held by, which leaves the rest whole.
+printf '%s\n' 'supdb::db::zfile::' '@supdb::db::zfile::read_budget' >"$hot"
+[ "$(diffs a8 whole "$LIST")" = 0 ] || fail "A: with no toggle, a function an @ line names was held"
+[ "$(diffs a8 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::zfile::read_budget' "$R/fx/a8.out" ||
+    fail "A: under a toggle, a function an @ line names was not held"
+[ "$(diffs a9 whole "$LIST")" = 1 ] || fail "A: beside an @ line, the rest of its module was not held"
+held() { python3 "$ROOT/scripts/cost-diff.py" held "$R/fx/$1.t" "$hot" held; }
+[ "$(held a8)" = 1000000 ] && [ "$(held a9)" = 1900000 ] ||
+    fail "A: what an @ line leaves of a total is $(held a8) and $(held a9), not 1000000 and 1900000"
+if python3 "$ROOT/scripts/cost-diff.py" held "$R/fx/a8" "$hot" held >/dev/null; then
+    fail "A: a listing with no program total was held by one"
+fi
 # A line names a function and what is below it, never a function whose
 # name only begins with it.
 printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
