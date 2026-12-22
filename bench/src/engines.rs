@@ -7095,6 +7095,7 @@ impl Engine for Supdb {
             ("zpage_hot_back_asks", z.hot_back_asks as f64),
             ("zpage_rewarms", z.rewarms as f64),
             ("zpage_rewarm_files", z.rewarm_files as f64),
+            ("zpage_rewarms_unfit", z.rewarms_unfit as f64),
             ("zpage_ask_joins", z.ask_joins as f64),
             ("zpage_ask_join_reasks", z.ask_join_reasks as f64),
             ("zpage_ask_join_ms", z.ask_join_ms as f64),

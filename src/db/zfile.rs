@@ -6541,6 +6541,7 @@ pub(super) struct ZEvents {
     /// The rewarms' threads ended, counted by the thread as a build's end
     /// is: `rewarms` less this is the one still asking.
     pub rewarm_ends: AtomicU64,
+    pub rewarms_unfit: AtomicU64,
     /// A settle's waits for the form files the store asked the kernel for: the waits, their looks at the
     /// files' residency, the asks made again, and their milliseconds.
     pub ask_joins: AtomicU64,

@@ -767,6 +767,7 @@ impl Reader {
             hot_back_waited: get(&ev.hot_back_waited),
             rewarms: get(&ev.rewarms),
             rewarm_ends: get(&ev.rewarm_ends),
+            rewarms_unfit: get(&ev.rewarms_unfit),
             rewarm_files: get(&ev.rewarm_files),
             ask_joins: get(&ev.ask_joins),
             ask_join_polls: get(&ev.ask_join_polls),

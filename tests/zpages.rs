@@ -4325,6 +4325,8 @@ fn the_injected_clock_waits_for_a_rewarm_on_its_thread() {
         "every file attached and warmed: {:?}",
         db.zpage_counts()
     );
+    // Room for the form files together, which the store alone is past.
+    inject.set_budget(FORMS_FIT);
     for p in form_files(&dir) {
         unmap_pages(&p);
         evict(&p);
@@ -4414,6 +4416,8 @@ fn a_rewarm_held_at_a_crash_ends_and_says_so() {
         "every file attached and warmed: {:?}",
         db.zpage_counts()
     );
+    // Room for the form files together, which the store alone is past.
+    inject.set_budget(FORMS_FIT);
     for p in form_files(&dir) {
         unmap_pages(&p);
         evict(&p);
@@ -11367,7 +11371,8 @@ fn builds_ahead_at_landing_start_past_the_percent_and_only_from_resident_records
 /// count. And the wait's bound, through the seam that holds its looks
 /// (`ZInject::hold_asked`): with every look reading nothing resident it
 /// asks again as often as it may and gives up at the looks a stall is after
-/// the last. A settle before any ask and a settle after the wait look at
+/// the last, and files the budget cannot hold together it asks for no more
+/// (`Case::Unfit`). A settle before any ask and a settle after the wait look at
 /// nothing, and the store reads as it did throughout.
 ///
 /// The test's own drop is advice too, and skips a page dirty, locked by a
@@ -11383,8 +11388,9 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         Evicted,
         Short,
         Held,
+        Unfit,
     }
-    for case in [Case::Evicted, Case::Short, Case::Held] {
+    for case in [Case::Evicted, Case::Short, Case::Held, Case::Unfit] {
         let what = format!("settle joins asks, {case:?}");
         let (dir, mut db, model, inject, raw) =
             land_store_with(&format!("auto-join-asks-{case:?}"), 50, |o| {
@@ -11478,8 +11484,11 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             by_file(),
             form_files(&dir)
         );
-        if case == Case::Held {
+        if matches!(case, Case::Held | Case::Unfit) {
             inject.hold_asked(100);
+        }
+        if case == Case::Unfit {
+            inject.set_budget(size as u64 - 1);
         }
         db.settle().unwrap();
         let c = db.zpage_counts();
@@ -11505,6 +11514,15 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
                     (c.ask_joins, c.ask_join_reasks, c.ask_join_polls),
                     (1, 3, 16),
                     "{what}: the asks again and the stall's looks: {c:?}"
+                );
+            }
+            Case::Unfit => {
+                // More than the page cache can hold: nothing is asked for
+                // again, and the wait is the looks a stall is.
+                assert_eq!(
+                    (c.ask_joins, c.ask_join_reasks, c.ask_join_polls),
+                    (1, 0, 10),
+                    "{what}: the stall's looks alone: {c:?}"
                 );
             }
         }
@@ -14609,6 +14627,86 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
     }
 }
 
+/// A budget `auto_store_with`'s form files fit in together and its raw form
+/// does not: the page cache of a store out of core whose forms can be asked
+/// back whole.
+#[cfg(target_os = "linux")]
+const FORMS_FIT: u64 = 2 << 20;
+
+/// Form files the page cache cannot hold together are not asked for when the
+/// scans come back (`Maint::z_cache_holds`): asked whole, each pushes out the
+/// one before it, and a store of thirty million keys under 256 MiB asked for
+/// 2.2 GB, stalled its scans past `REWARM_QUIET` by it and took the stall for
+/// the next quiet stretch. The same stretch and scan twice, every form file
+/// out of the cache: at a budget one byte short of the files the look counts
+/// itself and asks for nothing, and at their size it asks for them.
+#[cfg(target_os = "linux")]
+#[test]
+fn form_files_the_cache_cannot_hold_are_not_asked_for() {
+    let ms = std::time::Duration::from_millis;
+    let (dir, db, model, inject) = auto_store_with(
+        "auto-rewarm-unfit",
+        1 << 20,
+        1_000_000.0,
+        FAULT_1MS,
+        |o| {
+            o.zpages_hot_raw = false;
+            o.zpages_memo = false;
+            o.partition_bytes = Some(400 << 10);
+        },
+        |_| {},
+    );
+    inject.set_slack(1 << 30);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 3, 400),
+        "COMPACT: {:?}",
+        db.zpage_counts()
+    );
+    assert!(
+        tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
+        "every file attached and warmed: {:?}",
+        db.zpage_counts()
+    );
+    let bytes = db.zpage_counts().file_bytes;
+    assert!(
+        bytes > 1 << 20,
+        "past the budget the store runs at: {bytes}"
+    );
+    let mut quiet_then_a_scan = |budget: u64| {
+        inject.set_budget(budget);
+        for p in form_files(&dir) {
+            unmap_pages(&p);
+            evict(&p);
+        }
+        let (size, cold) = resident_under(&dir, "zpg-");
+        assert!(
+            cold * 10 < size,
+            "the form files out of the cache: {cold} of {size}"
+        );
+        for _ in 0..5 {
+            advance_tick(&db, ms(300));
+        }
+        let mut one = 0usize;
+        db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
+        assert_eq!(one, 1, "the scan");
+        advance_tick(&db, ms(200));
+        advance_tick(&db, ms(200));
+        let c = db.zpage_counts();
+        (c.rewarms, c.rewarms_unfit)
+    };
+    assert_eq!(quiet_then_a_scan(bytes - 1), (0, 1), "one byte short");
+    let (size, cold) = resident_under(&dir, "zpg-");
+    assert!(cold * 4 < size, "nothing asked for: {cold} of {size}");
+    assert_eq!(quiet_then_a_scan(bytes), (1, 1), "at their size");
+    check(&r, &model, &keys, "after");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Out of core with the form installed, the scans that come back after a
 /// stretch without one have the form files the page cache has lost asked
 /// for whole: every form file dropped from
@@ -14652,6 +14750,8 @@ fn scans_after_a_quiet_stretch_have_the_cold_form_files_asked_for() {
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
+        // Room for the form files together, which the store alone is past.
+        inject.set_budget(FORMS_FIT);
         let n = db.zpage_counts().form_files;
         assert!(n >= 5, "{what}: form files: {:?}", db.zpage_counts());
         // Every form file out of the cache: this process's mappings of it
@@ -15181,6 +15281,8 @@ fn a_rewarm_due_beside_a_merge_in_flight_waits_for_its_landing() {
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
+        // Room for the form files together, which the store alone is past.
+        inject.set_budget(FORMS_FIT);
         let n = db.zpage_counts().form_files;
         assert!(n >= 5, "{what}: form files: {:?}", db.zpage_counts());
         // A merge of the first partition, held in flight: its lowest keys
@@ -15296,6 +15398,8 @@ fn a_rewarm_is_asked_for_at_the_turn_after_the_scan_and_not_the_step() {
             "{what}: every file attached and warmed: {:?}",
             db.zpage_counts()
         );
+        // Room for the form files together, which the store alone is past.
+        inject.set_budget(FORMS_FIT);
         let n = db.zpage_counts().form_files;
         assert!(n >= 5, "{what}: form files: {:?}", db.zpage_counts());
         // Keys written and committed and left unsealed, as a burst leaves

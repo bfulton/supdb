@@ -466,6 +466,9 @@ pub struct ZCounts {
     pub rewarm_files: u64,
     /// The rewarms' threads ended: `rewarms` less this is one still asking.
     pub rewarm_ends: u64,
+    /// The looks that found the form files more than the page cache can
+    /// hold together, and asked for none.
+    pub rewarms_unfit: u64,
     /// A settle's waits for the form files the store asked the kernel for, their looks at the files'
     /// residency, the asks they made again for files the kernel had left
     /// short, and their milliseconds.

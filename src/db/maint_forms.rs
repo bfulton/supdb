@@ -1700,7 +1700,10 @@ impl Maint {
     /// rewarm made at its start against 25,000 without. The rewarm asks
     /// for the form files under `HOT_RAW_RESIDENT` resident whole, on a
     /// thread of its own, each mapped by its path so the thread holds
-    /// nothing a landing retires; one such thread at a time.
+    /// nothing a landing retires; one such thread at a time. Files the page
+    /// cache cannot hold together are not asked for (`z_cache_holds`): each
+    /// asked in pushes out one asked before it and the pages the scans were
+    /// reading, and the scans then wait behind the whole of it.
     pub(super) fn z_rewarm_look(&mut self, now: std::time::Duration) {
         if self.z_rewarm.as_ref().is_some_and(|h| h.is_finished()) {
             if let Some(h) = self.z_rewarm.take() {
@@ -1776,6 +1779,10 @@ impl Maint {
         if paths.is_empty() {
             return;
         }
+        if !self.z_cache_holds(whole.1) {
+            zfile::ZEvents::add(&self.shared.z.rewarms_unfit, 1);
+            return;
+        }
         zfile::ZEvents::add(&self.shared.z.rewarms, 1);
         zfile::ZEvents::add(&self.shared.z.rewarm_files, paths.len() as u64);
         self.z_ask_pending = true;
@@ -1837,6 +1844,13 @@ impl Maint {
         if self.z_rewarm.is_none() {
             zfile::ZEvents::add(&self.shared.z.rewarm_ends, 1);
         }
+    }
+
+    /// Whether the page cache can hold `bytes` of the store's files at once,
+    /// by the budget the model prices against (`z_budget`); so taken where
+    /// nothing says what the budget is.
+    pub(super) fn z_cache_holds(&self, bytes: u64) -> bool {
+        self.z_budget().is_none_or(|budget| bytes <= budget)
     }
 
     /// Whether the misfit the model reads under `budget` is the block
@@ -2042,7 +2056,9 @@ impl Maint {
     /// `ASK_JOIN_REASKS` times; and the wait ends at `ASK_JOIN_STALLS`
     /// looks with no page more after the last of them -- a device that has
     /// stopped, or a page cache giving the pages up as fast as they come
-    /// -- or at `ASK_JOIN_CAP`. Once an ask: a settle after it finds
+    /// -- or at `ASK_JOIN_CAP`. Files the page cache cannot hold together
+    /// are not asked for again (`z_cache_holds`), since what the kernel
+    /// left short it had no page for. Once an ask: a settle after it finds
     /// nothing pending.
     pub(super) fn z_join_asks(&mut self) {
         if !std::mem::take(&mut self.z_ask_pending) {
@@ -2108,6 +2124,11 @@ impl Maint {
                 }
             }
         };
+        let reask_most = if self.z_cache_holds(size) {
+            ASK_JOIN_REASKS
+        } else {
+            0
+        };
         let t0 = std::time::Instant::now();
         let first = resident();
         let (mut polls, mut now, mut best) = (1u64, first, first);
@@ -2118,7 +2139,7 @@ impl Maint {
                 stalls = 0;
             } else {
                 stalls += 1;
-                if stalls == ASK_JOIN_REASK_AT && reasks < ASK_JOIN_REASKS {
+                if stalls == ASK_JOIN_REASK_AT && reasks < reask_most {
                     ask_again();
                     reasks += 1;
                     stalls = 0;
