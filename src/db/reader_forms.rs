@@ -957,7 +957,7 @@ impl Reader {
         Ok(())
     }
 
-    /// EXPERIMENT: an empty canonical forms table over `segs`: a slot per
+    /// An empty canonical forms table over `segs`: a slot per
     /// block of every partition, none for a piece.
     pub(super) fn forms_for(segs: &[std::sync::Arc<Seg>]) -> Vec<Box<[AtomicPtr<CanonicalForm>]>> {
         segs.iter()
@@ -970,9 +970,9 @@ impl Reader {
             .collect()
     }
 
-    /// EXPERIMENT: the canonical form of block `b` of partition `p`, for a
+    /// The canonical form of block `b` of partition `p`, for a
     /// reader at the table's position; none where the slot is empty.
-    /// EXPERIMENT: the log position a canonical form must have been
+    /// The log position a canonical form must have been
     /// settled at for this handle to read it, or none where the handle
     /// may not read one at all. A handle with a slot holds the position
     /// of the commit its watermark names; the writer reads none, since
@@ -1025,12 +1025,12 @@ impl Reader {
         }
     }
 
-    /// EXPERIMENT: the writer installs `form` as block `b` of partition
+    /// The writer installs `form` as block `b` of partition
     /// `p`'s canonical form, retiring the one it replaces.
-    /// EXPERIMENT: this state's published snapshot, cloned. Called under
+    /// This state's published snapshot, cloned. Called under
     /// a pin, which is what holds the pointee across the clone: a swap
     /// beside it retires the old reference rather than dropping it.
-    /// EXPERIMENT: a snapshot of the live memtable up to `to`, over this
+    /// A snapshot of the live memtable up to `to`, over this
     /// state, got the cheapest way that is correct: carried forward from
     /// `have` when it is a run of the same state that stops short of
     /// `to`, and sorted from nothing when it is not. Whatever comes back
@@ -1161,7 +1161,7 @@ impl Reader {
         })
     }
 
-    /// EXPERIMENT: offer a snapshot to the state for the handles that
+    /// Offer a snapshot to the state for the handles that
     /// come after. Kept only when it ranks above the one there
     /// (`Snapshot::rank`): with the frozen runs where that one lacks
     /// them, or else covering more of the live memtable, or as much with
@@ -1220,7 +1220,7 @@ impl Reader {
         }
     }
 
-    /// EXPERIMENT: the snapshots a publish replaced, freed past every
+    /// The snapshots a publish replaced, freed past every
     /// reader pinned before the swap, as the canonical forms are. Called
     /// by whichever handle retired one rather than by the writer alone:
     /// a store between seals never reaches the writer's sweep, and a
@@ -1264,7 +1264,7 @@ impl Reader {
             .sweep(|low| self.shared.readers.oldest_for(low));
     }
 
-    /// EXPERIMENT: free the replaced canonical forms no pinned reader can
+    /// Free the replaced canonical forms no pinned reader can
     /// still be walking: those retired at an epoch every pinned slot is
     /// past. The epoch is bumped first, so a form retired under the
     /// current epoch can be freed once its readers leave.
@@ -1635,7 +1635,7 @@ impl Reader {
         }
     }
 
-    /// EXPERIMENT: the mark, in a block's canonical slot, that the block
+    /// The mark, in a block's canonical slot, that the block
     /// is every reader's own to build: what the writer publishes for a
     /// block it holds wide or holds no form for, since a reader takes a
     /// published form as the block and, with the table complete, an
@@ -1678,7 +1678,7 @@ impl Reader {
         force || self.shared.live_handles.load(AtomicOrdering::Relaxed) > 0
     }
 
-    /// EXPERIMENT: every block this handle built or patched since the
+    /// Every block this handle built or patched since the
     /// last publish, published: its form, or the mark for a block it
     /// holds wide or no longer holds. Returns whether the table is
     /// current to this handle's tables afterwards, which it is not when
@@ -1711,7 +1711,7 @@ impl Reader {
         true
     }
 
-    /// EXPERIMENT: the forms published for a handle just claimed, when
+    /// The forms published for a handle just claimed, when
     /// they were left dirty for want of one: the backlog filed so they
     /// are current to the whole log, and every dirty block published at
     /// the log's length. Only when nothing is staged -- the writer's own
@@ -1832,7 +1832,7 @@ impl Reader {
         }
     }
 
-    /// EXPERIMENT: where a key's block stands: its partition, its block,
+    /// Where a key's block stands: its partition, its block,
     /// whether the block is held as a copy too, the entries reads have
     /// taken from it since it was written, and the cheap form's shape.
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
@@ -1918,7 +1918,7 @@ impl Reader {
         self.fs().window_resumes.get()[0]
     }
 
-    /// EXPERIMENT: the canonical forms table's size: forms held, their
+    /// The canonical forms table's size: forms held, their
     /// bytes, how many walks took one, and whether the table is complete.
     pub fn canonical_forms(&self) -> (usize, usize, usize, bool) {
         let _e = self.entered();
@@ -2282,7 +2282,7 @@ impl Reader {
         Ok(())
     }
 
-    /// EXPERIMENT: the writer's commit keeps the canonical forms current.
+    /// The writer's commit keeps the canonical forms current.
     /// The builder's forms are installed and the batch's keys settled
     /// into the writer's own copies, and every copy touched since the
     /// last commit is swapped into the state's table; each form is then
@@ -2863,7 +2863,7 @@ impl Reader {
         }
     }
 
-    /// EXPERIMENT: a form for every block any unsealed key overlays,
+    /// A form for every block any unsealed key overlays,
     /// after which a block with none is clean and the table is
     /// complete. The tables know where the overlay falls already --
     /// each piece's and the snapshot's block bounds, and the keys filed

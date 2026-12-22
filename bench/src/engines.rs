@@ -1137,7 +1137,7 @@ pub struct Supdb {
     /// before light forms converted (`Options::forms_convert_from`):
     /// `supdb-convert16` and `supdb-ingestconvert16`.
     convert16: bool,
-    /// EXPERIMENT: the deltas from which the upkeep thread converts a sparse
+    /// An arm: the deltas from which the upkeep thread converts a sparse
     /// form the walks have read `CONVREADS` entries of to a copy
     /// (`Options::forms_convert_from`, `forms_convert_reads`), from
     /// `DENSEFROM` and `CONVREADS` (128 where unset):
@@ -1340,7 +1340,7 @@ pub struct Supdb {
     /// block cache off and the upkeep the writer's: `supdb-heldinplace`,
     /// beside `supdb-heldnfinline`, which differs in the overwrite alone.
     inplace: bool,
-    /// EXPERIMENT: the live table written by every thread's handle at once
+    /// An arm: the live table written by every thread's handle at once
     /// (`Options::shared_writers`), under the held log with no frames, the
     /// block cache off, the upkeep the writer's and ordered ingest off,
     /// which the option needs: `supdb-heldshared`, beside
@@ -1364,7 +1364,7 @@ pub struct Supdb {
     /// The live table never shared with a handle's writes
     /// (`Options::share_on_write` off): `supdb-heldnoshare`.
     noshare: bool,
-    /// EXPERIMENT: the arm's own updates and reads made through a handle
+    /// An arm: the arm's own updates and reads made through a handle
     /// claimed to write (`Db::writer`), a write at a time with no batch
     /// behind a commit, as FASTER's session makes them:
     /// `supdb-heldhandle`.
@@ -1901,7 +1901,7 @@ struct Policy {
     /// `supdb-heldsharedbig` while one does, its shared table sized from
     /// the store's keys as that arm's is.
     noshare: bool,
-    /// EXPERIMENT, `supdb-heldhandle`: `supdb-heldnoframes` with its own
+    /// `supdb-heldhandle`: `supdb-heldnoframes` with its own
     /// updates and reads through a handle claimed to write, a write at a
     /// time and no batch behind a commit, which is FASTER's one level.
     ownhandle: bool,
@@ -2505,7 +2505,7 @@ impl Supdb {
         )
     }
 
-    /// EXPERIMENT: `supdb-ingest` whose `sync` is the durable write
+    /// An arm: `supdb-ingest` whose `sync` is the durable write
     /// and nothing more -- the WAL's frames written and synced, the
     /// memtable left where it is -- with the seal and the partitioning
     /// left to the background.
@@ -2550,7 +2550,7 @@ impl Supdb {
         )
     }
 
-    /// EXPERIMENT: `supdb-ingestsync` -- `sync` the durable write, with
+    /// An arm: `supdb-ingestsync` -- `sync` the durable write, with
     /// the tail of a store no partition was made for handed to a seal it
     /// does not wait for -- and the store partitioned by the segment work
     /// once anything reads it (`Options::adaptive_shape`).
@@ -3194,7 +3194,7 @@ impl Supdb {
         )
     }
 
-    /// EXPERIMENT: `supdb` whose commits seal whenever no seal is writing
+    /// An arm: `supdb` whose commits seal whenever no seal is writing
     /// (`Options::seal_idle`).
     pub fn create_idle(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -3206,7 +3206,7 @@ impl Supdb {
         )
     }
 
-    /// EXPERIMENT: `supdb-ingestshape` whose commits seal whenever no seal
+    /// An arm: `supdb-ingestshape` whose commits seal whenever no seal
     /// is writing (`Options::seal_idle`).
     pub fn create_shape_idle(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -3222,7 +3222,7 @@ impl Supdb {
         )
     }
 
-    /// EXPERIMENT: `supdb-ingest` with the seal cap off: its memtable
+    /// An arm: `supdb-ingest` with the seal cap off: its memtable
     /// seals at `seal_bytes` whatever the store holds, as it did while the
     /// store stayed one piece and the cap had nothing to take a share of.
     pub fn create_ingest_noseal(path: &Path) -> Res<Supdb> {
@@ -3360,7 +3360,7 @@ impl Supdb {
         )
     }
 
-    /// EXPERIMENT: `supdb` with the merge trigger pinned by `L0TRIG`
+    /// An arm: `supdb` with the merge trigger pinned by `L0TRIG`
     /// (the engine's own when unset): the pieces a range holds before
     /// they are merged into its partition, swept against `supdb`.
     pub fn create_l0(path: &Path) -> Res<Supdb> {

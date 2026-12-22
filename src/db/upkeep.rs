@@ -2384,7 +2384,7 @@ impl Db {
         )
     }
 
-    /// EXPERIMENT: what the upkeep thread did over this store's life:
+    /// What the upkeep thread did over this store's life:
     /// passes, the times the writer took the upkeep back, the times it
     /// waited for a pass in flight, the microseconds it waited, the
     /// commits that held for their pass, the microseconds they held, and

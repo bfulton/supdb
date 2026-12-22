@@ -1229,11 +1229,11 @@ pub(super) struct BlockTable {
     /// forms table (`SharedForms`) and made this handle's own by a
     /// copy-on-write the first time a settle touches it.
     pub(super) slots: Vec<Option<std::sync::Arc<Cached>>>,
-    /// EXPERIMENT: the same block held a second way, as a merged copy. No
+    /// The same block held a second way, as a merged copy. No
     /// path promotes a block to one now; the writes and the census that
     /// drop and count them read it empty.
     pub(super) dense: Vec<Option<std::sync::Arc<Cached>>>,
-    /// EXPERIMENT: entries reads have taken from each block since it was
+    /// Entries reads have taken from each block since it was
     /// last written, which is what pays for a copy.
     pub(super) reads: Vec<u32>,
     /// The scan count when each block was last walked.
@@ -1278,7 +1278,7 @@ pub(super) struct BlockTable {
     /// falls in, in creation order, each with the cut the write's seek
     /// found.
     pub(super) added: Vec<Vec<(u32, u32)>>,
-    /// EXPERIMENT: blocks built or patched since the last publish.
+    /// Blocks built or patched since the last publish.
     pub(super) dirty: Vec<bool>,
     /// The layout (`State::layout`) and the blob this table was built
     /// over: carried to a later state's partition of the same layout, and

@@ -81,13 +81,14 @@ class Source:
         scope = list(self.rust)
         for i, seg in enumerate(segs):
             here = [p for p in scope if self.defines(seg, self.rust[p])]
+            impls = re.compile(rf"^impl\b[^{{;\n]*\b{re.escape(seg)}\b", re.M)
             mods = self.module(seg)
             if not here and not (i == 0 and mods):
-                where = "the Rust source" if i == 0 else f"a file that defines `{segs[i - 1]}`"
+                where = "the Rust source" if i == 0 else f"a file that defines `{segs[i - 1]}` or has an impl of it"
                 return f"`{seg}` is defined in no file of {where}"
             # What follows a module is in its file; what follows a type is
-            # in a file that defines the type.
-            scope = mods if mods else here
+            # in a file that defines the type or has an impl of it.
+            scope = mods if mods else [p for p in self.rust if p in here or impls.search(self.rust[p])]
         return None
 
     def holds(self, span):
@@ -170,12 +171,13 @@ def red():
             "src/lib.rs": "pub mod alpha;\npub struct Outer {\n    pub field: u32,\n}\n",
             "src/alpha.rs": "pub struct Inner;\nimpl Inner {\n    pub fn go(&self) {}\n}\npub const LIMIT_BYTES: usize = 1;\n"
             "pub enum Kind {\n    First,\n    Second(u8),\n}\n",
+            "bench/gamma.rs": "impl Inner {\n    fn far(&self) {}\n}\n",
             "scripts/run.sh": "ls seg-1.sup\nexport ALPHA_SWITCH=1\n",
         }
     )
-    green = ["src/alpha.rs", "src", "Outer::field", "alpha::Inner", "Inner::go", "supdb::alpha::Kind", "Kind::Second",
+    green = ["src/alpha.rs", "src", "Outer::field", "alpha::Inner", "Inner::go", "Inner::far", "supdb::alpha::Kind", "Kind::Second",
              "LIMIT_BYTES", "ALPHA_SWITCH", "Inner", "seg-<n>.sup", "ls seg-1.sup"]
-    refused = ["alpha.rs", "lib/alpha.rs", "src/beta.rs", "Outer::gone", "alpha::Outer", "Inner::field", "Gone", "LIMIT_BITS", "par-<n>.sup",
+    refused = ["alpha.rs", "Outer::far", "lib/alpha.rs", "src/beta.rs", "Outer::gone", "alpha::Outer", "Inner::field", "Gone", "LIMIT_BITS", "par-<n>.sup",
                "beta::Inner", "Kind::Third"]
     for span in green:
         if src.holds(span):

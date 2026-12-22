@@ -2311,7 +2311,7 @@ impl Db {
         self.r.reader()
     }
 
-    /// EXPERIMENT: scan snapshots built over this store's life. Sharing
+    /// Scan snapshots built over this store's life. Sharing
     /// one is meant to hold this at one per state however many handles
     /// read it, which is what a test asks.
     pub fn snapshot_builds(&self) -> u64 {
@@ -2335,7 +2335,7 @@ impl Db {
         ]
     }
 
-    /// EXPERIMENT: snapshots carried forward by a merge rather than a
+    /// Snapshots carried forward by a merge rather than a
     /// sort of everything; see `Snapshot::extend`.
     pub fn snapshot_extends(&self) -> u64 {
         self.shared.snap_extends.load(AtomicOrdering::Relaxed)
@@ -2347,13 +2347,13 @@ impl Db {
         self.shared.snap_lean_builds.load(AtomicOrdering::Relaxed)
     }
 
-    /// EXPERIMENT: snapshots republished with their stale runs copied
+    /// Snapshots republished with their stale runs copied
     /// again; see `Snapshot::refreshed`.
     pub fn snapshot_refreshes(&self) -> u64 {
         self.shared.snap_refreshes.load(AtomicOrdering::Relaxed)
     }
 
-    /// EXPERIMENT: reads that took a canonical form over this store's
+    /// Reads that took a canonical form over this store's
     /// life, as against `canonical_forms`'s third field, which is the
     /// current state's alone and zero again after every publish.
     pub fn form_takes(&self) -> u64 {
@@ -2361,7 +2361,7 @@ impl Db {
             + self.shared.readers.stat(|s| &s.takes)
     }
 
-    /// EXPERIMENT: scans through a caller's handle that reached the test
+    /// Scans through a caller's handle that reached the test
     /// for walking the forms, and the ones where the forms were current
     /// to the log position the handle holds.
     pub fn canonical_tries(&self) -> (u64, u64) {
@@ -2373,9 +2373,9 @@ impl Db {
         )
     }
 
-    /// EXPERIMENT: scans through a caller's handle, and those of them
+    /// Scans through a caller's handle, and those of them
     /// that took the block path at all.
-    /// EXPERIMENT: blocks materialised by a caller's handle and by the
+    /// Blocks materialised by a caller's handle and by the
     /// engine's own; see `Shared::blk_reader`.
     pub fn blocks_built(&self) -> (u64, u64) {
         (
@@ -2573,7 +2573,7 @@ impl Db {
         )
     }
 
-    /// EXPERIMENT: the log position the canonical forms are settled to,
+    /// The log position the canonical forms are settled to,
     /// or `usize::MAX` before the first maintenance: a commit that
     /// maintained them moves it to the commit's own position, one that
     /// did not leaves it where it was.

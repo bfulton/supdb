@@ -158,7 +158,7 @@ impl Reader {
             self.install_ahead(unsealed)?;
             self.scan_tick(5, t);
         }
-        // EXPERIMENT: a reader handle whose watermark is the commit the
+        // A reader handle whose watermark is the commit the
         // canonical forms were maintained at walks them and builds
         // nothing; with the table complete, a block with no form is
         // clean. The writer's own handle holds those forms already, with
@@ -207,7 +207,7 @@ impl Reader {
         // One context for the scan: its tombstone flag is a walk over every
         // segment, which a context per block paid on every sparse walk.
         let ctx = self.build_ctx();
-        // EXPERIMENT: the per-block bookkeeping is dead under the default
+        // The per-block bookkeeping is dead under the default
         // options -- the shed that reads `touched` returns at once with
         // no budget, and `dense` is written only by a promotion -- and
         // each of those is an array as long as the partition's blocks in

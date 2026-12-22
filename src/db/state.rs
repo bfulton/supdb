@@ -193,15 +193,15 @@ pub(super) struct State {
     /// and wherever the partition now stands; the segment it was built
     /// over may be gone by then, and a position says nothing.
     pub(super) layout: Vec<u64>,
-    /// EXPERIMENT: the canonical block forms of this state, a slot per
+    /// The canonical block forms of this state, a slot per
     /// block of every partition, null where none is installed; see
     /// `CanonicalForm`.
     pub(super) forms: Vec<Box<[AtomicPtr<CanonicalForm>]>>,
-    /// EXPERIMENT: whether the forms were carried into the state that
+    /// Whether the forms were carried into the state that
     /// replaced this one, which owns them from then on: a retired state
     /// whose forms moved frees none of them.
     pub(super) forms_moved: std::sync::atomic::AtomicBool,
-    /// EXPERIMENT: this state's sorted unsealed keys, built by whichever
+    /// This state's sorted unsealed keys, built by whichever
     /// handle wanted them first and adopted by the rest. A handle that
     /// builds its own sorts every unsealed key: at a hundred thousand
     /// keys each updated once, 9 ms, and with the organiser running, the
@@ -232,13 +232,13 @@ pub(super) struct State {
     /// regardless, because a seal there lands often enough that the
     /// writer commits several times before a handle reads again.
     pub(super) reader_scans: AtomicU64,
-    /// EXPERIMENT: the write log position every canonical form is
+    /// The write log position every canonical form is
     /// current to, `usize::MAX` while the table is not maintained.
     pub(super) forms_at: AtomicUsize,
-    /// EXPERIMENT: whether every block an unsealed key overlays has a
+    /// Whether every block an unsealed key overlays has a
     /// canonical form, so a null slot is a clean block.
     pub(super) forms_complete: std::sync::atomic::AtomicBool,
-    /// EXPERIMENT: scans any handle has made over this state on the
+    /// Scans any handle has made over this state on the
     /// block path. The regime the canonical forms are maintained for is
     /// a store being range-read *now*: the writer maintains them at a
     /// commit only when a scan has happened since the last one, so a
@@ -263,7 +263,7 @@ pub(super) static NEWER_FORM: Cached = Cached::Wide(WideBlock {
     rent_keys: 0,
 });
 
-/// EXPERIMENT: a block form the writer keeps current at every commit,
+/// A block form the writer keeps current at every commit,
 /// for every reader: the range-read structure written at ingest. A
 /// reader at the table's position walks it as one structure and builds
 /// nothing; a reader elsewhere builds its own as before. The writer
@@ -567,14 +567,14 @@ pub(super) struct Shared {
     /// the phase is a property of what the caller is doing and not of
     /// which file answers; the mappings are shared, so the flag is.
     pub(super) advice_random: std::sync::atomic::AtomicBool,
-    /// EXPERIMENT: canonical forms the writer replaced, each with the
+    /// Canonical forms the writer replaced, each with the
     /// epoch it was replaced at, freed once no reader is pinned at or
     /// before that epoch.
     pub(super) retired_forms: RetireList<RetiredForm>,
-    /// EXPERIMENT: snapshots a publish replaced, freed past every pinned
+    /// Snapshots a publish replaced, freed past every pinned
     /// reader as the forms beside them are. Any handle may push here.
     pub(super) retired_snaps: RetireList<RetiredSnap>,
-    /// EXPERIMENT: scan snapshots built over this store's life, which is
+    /// Scan snapshots built over this store's life, which is
     /// what publishing one is meant to bring down; for a test.
     pub(super) snap_builds: AtomicU64,
     /// Snapshots kept across a publish that left their memtables, by the
@@ -1008,7 +1008,7 @@ pub(super) struct Shared {
     /// the fill's dense conversions against its builds of blocks with no
     /// form.
     pub(super) forms_events: [AtomicU64; 13],
-    /// EXPERIMENT: snapshots carried forward by merging a batch into the
+    /// Snapshots carried forward by merging a batch into the
     /// run rather than sorting everything again; the count that should
     /// rise where `snap_builds` stops.
     pub(super) snap_extends: AtomicU64,
@@ -1673,7 +1673,7 @@ pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
     }
 }
 
-/// EXPERIMENT: a replaced canonical form on its way to being freed. A
+/// A replaced canonical form on its way to being freed. A
 /// raw pointer, since a reader that loaded it before the replacement may
 /// still be walking it; `Send` because the writer frees it from its own
 /// thread once every such reader has left. Dropping it frees the form:
@@ -1684,7 +1684,7 @@ pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
 /// at three hundred thousand keys left two hundred.
 pub(super) struct RetiredForm(pub(super) *mut CanonicalForm);
 
-/// EXPERIMENT: a snapshot a publish replaced, as `RetiredForm`; it holds
+/// A snapshot a publish replaced, as `RetiredForm`; it holds
 /// one reference, taken by `Arc::into_raw` when it was published.
 pub(super) struct RetiredSnap(pub(super) *const Snapshot);
 

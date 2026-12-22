@@ -39,7 +39,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **key, value.** Byte strings of at most `MAX_KEY_LEN` and `MAX_VALUE_LEN`
   bytes. A key holds values in the order they were appended.
 - **run.** (1) A key's list of values, read and stored as one unit
-  (`Db::read_all`). (2) A *run of ordered ingest*: see [The log](#the-log).
+  (`Reader::read_all`). (2) A *run of ordered ingest*: see [The log](#the-log).
 - **extent.** One contiguous stretch of a key's run inside a block
   (`index::Ext`).
 - **inline run.** A run small enough to be stored in the key's index record,

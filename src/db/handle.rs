@@ -710,10 +710,10 @@ pub(super) struct FormsState {
     /// The chain-offset scratch a build or a walk's emissions use,
     /// `BuildCtx::take_offs`.
     pub(super) emit_offs: std::cell::RefCell<Vec<usize>>,
-    /// EXPERIMENT: whether any table holds a block built or patched
+    /// Whether any table holds a block built or patched
     /// since the last publish; the writer's own handle alone sets it.
     pub(super) dirty_any: std::cell::Cell<bool>,
-    /// EXPERIMENT: whether every block an unsealed key overlays has a
+    /// Whether every block an unsealed key overlays has a
     /// form in this handle's tables, which the state's `forms_complete`
     /// takes at each publish.
     pub(super) tables_complete: std::cell::Cell<bool>,
@@ -756,10 +756,10 @@ pub(super) struct FormsState {
     pub(super) pass_unit: std::cell::Cell<u64>,
     /// The ask in `abandoned` was the pass's own pin's, not the writer's.
     pub(super) abandon_pinned: std::cell::Cell<bool>,
-    /// EXPERIMENT: a handle was claimed while writes were staged, so
+    /// A handle was claimed while writes were staged, so
     /// the next commit publishes whether or not a scan preceded it.
     pub(super) publish_due: std::cell::Cell<bool>,
-    /// EXPERIMENT: the state's scan count at the last commit this handle
+    /// The state's scan count at the last commit this handle
     /// maintained the canonical forms at; a commit with the count
     /// unmoved maintains nothing.
     pub(super) scans_seen: std::cell::Cell<u64>,
@@ -772,7 +772,7 @@ pub(super) struct FormsState {
     pub(super) writes_seen: std::cell::Cell<u64>,
     pub(super) writes_at_scan: std::cell::Cell<u64>,
     pub(super) log_counted: std::cell::Cell<(u64, usize)>,
-    /// EXPERIMENT: what the reads chose, for a run to report:
+    /// What the reads chose, for a run to report:
     /// promotions, drops by a write, walks over a copy, walks over the
     /// cheap form, and the copies' bytes.
     pub(super) choices: Counts<5>,
@@ -852,7 +852,7 @@ pub(super) struct FormsState {
     /// and by no second reading of the forms' position
     /// (`Reader::uncount_scan`).
     pub(super) walk_cut: std::cell::Cell<u8>,
-    /// EXPERIMENT: what the settles met, for a measurement of the
+    /// What the settles met, for a measurement of the
     /// backlog's density: settles, keys, and blocks those keys fall in.
     pub(super) settle_density: Counts<3>,
     /// The commits whose maintenance filed nothing, by the clause of
@@ -1285,7 +1285,7 @@ pub struct Db {
     /// it once it lands -- no piece, no merge -- and the drain can be
     /// answered at its readable landing (`Options::drain_syncs_beside`).
     pub(super) drain_first: bool,
-    /// EXPERIMENT: the upkeep thread, once a commit has had something
+    /// The upkeep thread, once a commit has had something
     /// for it; see `Upkeep::Background`.
     pub(super) upkeeper: Option<Upkeeper>,
     /// The upkeep thread's regime, kept by the writer since the upkeep
@@ -2031,7 +2031,7 @@ impl Drop for Reader {
 }
 
 impl Reader {
-    /// EXPERIMENT (`Options::shared_writers`): `value` put to `key` from this
+    /// Under `Options::shared_writers`: `value` put to `key` from this
     /// handle's thread, beside the writer and every other handle that
     /// writes, with no lock between them. Every read takes it as it lands,
     /// and nothing of it is promised until the store's `sync`, `flush` or
@@ -2556,7 +2556,7 @@ impl Reader {
             .map_err(|_| rmw_handle_refusal())
     }
 
-    /// EXPERIMENT (`Options::shared_writers`): `key`'s values given to `f`,
+    /// Under `Options::shared_writers`: `key`'s values given to `f`,
     /// oldest first, as `read_all` gives them, and `value` put over them,
     /// with no write of the key between the read and the put. Where the
     /// live table holds the whole of what the key reads -- an entry whose

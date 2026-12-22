@@ -1859,7 +1859,7 @@ impl State {
     }
 }
 
-/// EXPERIMENT: the smallest a `seal_max_pct` cap may make the seal, and
+/// The smallest a `seal_max_pct` cap may make the seal, and
 /// the variable the sweep turned on rather than the share.
 ///
 /// At ten thousand keys the store is about 600 KB, so any floor below it

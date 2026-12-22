@@ -195,7 +195,7 @@ pub struct Options {
     /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
     /// more.
     pub seal_bytes: usize,
-    /// EXPERIMENT: the share of the store's bytes the memtable may reach
+    /// The share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
     /// floor under it; zero is no cap.
     ///
@@ -390,7 +390,7 @@ pub struct Options {
     /// is that shape, kept as an arm.
     #[doc(hidden)]
     pub flush_schedules: bool,
-    /// EXPERIMENT: the pin is a plain store and a load, and the sweep
+    /// The pin is a plain store and a load, and the sweep
     /// that frees fences for it, once, through `membarrier` (`Readers`);
     /// off, every pin fences -- a sequentially consistent store of the
     /// slot, a full fence on every read -- and no sweep does. Priced as
@@ -400,7 +400,7 @@ pub struct Options {
     /// A kernel without `membarrier` has the fence whatever this says.
     #[doc(hidden)]
     pub asym_pins: bool,
-    /// EXPERIMENT: a point read of a partition whose ordered index holds
+    /// A point read of a partition whose ordered index holds
     /// whole keys (`OrdIndex::uniform`: every key one length, no longer
     /// than the common prefix and eight bytes) finds its rank through the
     /// index's heads (`OrdIndex::seek_exact`) and reads the values there
@@ -603,7 +603,7 @@ pub struct Options {
     /// `supdb-copythree` and `supdb-ingestcopythree`.
     #[doc(hidden)]
     pub copy_packed: bool,
-    /// EXPERIMENT: a handle's memo keeps its decoded groups in the cells of
+    /// A handle's memo keeps its decoded groups in the cells of
     /// a slab of its own, one block mapped by the engine and unmapped when
     /// the handle drops (`blocks::Slab`, `zfile::memo_cell_bytes`), each
     /// cell the bytes a group is cut at and the decoder's room past them.
@@ -635,7 +635,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_point_part: bool,
-    /// EXPERIMENT: a handle keeps where the keys it read through the memo
+    /// A handle keeps where the keys it read through the memo
     /// lie -- the form file, the page, the group and the record's offset,
     /// by the key's hash (`zfile::Memo::key_at`) -- and a point read asks
     /// it first: the group asked of the memo and the record's key
@@ -683,7 +683,7 @@ pub struct Options {
     /// already fetches. `supdb-zbulkaheadwithin` is the arm.
     #[doc(hidden)]
     pub zpages_bulk_ahead_within: bool,
-    /// EXPERIMENT: the block path's cursor over a form file
+    /// The block path's cursor over a form file
     /// (`zfile::ZCursor`) steps the fence to the next entry where its walk
     /// ran off the end of one, as the bulk walk does:
     /// the cursor's `next_group` at a page's last record placed itself by
@@ -698,7 +698,7 @@ pub struct Options {
     /// (`ZPageCounts::cursor_steps`). Off; `supdb-zcursorsteps` is the arm.
     #[doc(hidden)]
     pub zpages_cursor_steps: bool,
-    /// EXPERIMENT: a walk of a sparse stride form steps its key by writing
+    /// A walk of a sparse stride form steps its key by writing
     /// the next key's field where it lies (`zpages::KeyCodec::render_field`):
     /// the digits made a word at a time and stored once over the field, the
     /// prefix standing from the key before. A sparse form holds each key's
@@ -730,7 +730,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_scan_cursor: bool,
-    /// EXPERIMENT: a scan of a covered partition that wants more keys than
+    /// A scan of a covered partition that wants more keys than
     /// its first page holds asks the kernel for the pages it will cross
     /// after it, at once (`MADV_WILLNEED`, `zfile::ZPREFETCH_PAGES` of them
     /// at most, the keys still wanted over the mean a page), so that out
@@ -1017,7 +1017,7 @@ pub struct Options {
     /// `supdb-zblock` is the three off together.
     #[doc(hidden)]
     pub zpages_ask_dropped: bool,
-    /// EXPERIMENT: the form file's groups in the record coding
+    /// The form file's groups in the record coding
     /// (`zpages::ZCODING_RECORD`), every record's tail stored raw and LZ4
     /// never tried on one: the heads
     /// front-coded against the group's first record as that coding has
@@ -1073,7 +1073,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_inject: Option<std::sync::Arc<zfile::ZInject>>,
-    /// EXPERIMENT: the store's segment work (`Maint`) -- a seal's
+    /// The store's segment work (`Maint`) -- a seal's
     /// landing, the merges, the promotions, the manifest and the WAL
     /// retirement -- runs on a thread of its own and publishes from there,
     /// so a commit joins nothing and a seal's publish is off the writer's
@@ -1081,7 +1081,7 @@ pub struct Options {
     /// work inline, at its commits, seals and flushes.
     #[doc(hidden)]
     pub publish_in_background: bool,
-    /// EXPERIMENT: a store with pieces and no partition is partitioned by
+    /// A store with pieces and no partition is partitioned by
     /// the segment work rather than when `l0_trigger` pieces have piled
     /// up: every scan over it takes the merge path and every read consults
     /// every piece, and a partitioning happens once in a store's life. A
@@ -1126,7 +1126,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub seal_rotates_wal: bool,
-    /// EXPERIMENT: a commit under the seal threshold seals anyway when no
+    /// A commit under the seal threshold seals anyway when no
     /// seal is writing a table -- the frozen list empty and no table
     /// handed -- and the live table holds `SEAL_CAP_FLOOR` or more: the
     /// sealer runs whenever it is idle, so the unsealed backlog at any
@@ -1544,7 +1544,7 @@ pub struct Options {
     /// its batch and builds what it filed into").
     #[doc(hidden)]
     pub forms_settle_builds: bool,
-    /// EXPERIMENT: a commit that files the first batch after a scan on the
+    /// A commit that files the first batch after a scan on the
     /// writer's own path (`Options::upkeep_inline_bursts`, `Hand::File`)
     /// runs the settle's builds (`forms_settle_builds`) and the commit's
     /// fill as well; off, it files the batch into the forms that stand and
@@ -1665,7 +1665,7 @@ pub struct Options {
     /// before: `supdb-nopacesyncs`.
     #[doc(hidden)]
     pub upkeep_pace_syncs_bp: usize,
-    /// EXPERIMENT: the head asks that are for a store out of core -- the
+    /// The head asks that are for a store out of core -- the
     /// settle's ahead of its resolves (`OrdIndex::willneed_heads`) and the
     /// bounds' ahead of their walk (`ask_bounds_heads`) -- made where the
     /// compact form is installed (`zselect::GATE_Z`), the controller's
@@ -1724,7 +1724,7 @@ pub struct Options {
     /// keeps the forms on.
     #[doc(hidden)]
     pub scan_forms_off_unreused: bool,
-    /// EXPERIMENT: `scan_forms_off_unreused`'s reading counts a scan that
+    /// An arm: `scan_forms_off_unreused`'s reading counts a scan that
     /// starts in a block the writer holds a form for already as a reuse, as
     /// it counts one that starts where a recent scan started. The rule
     /// gives the forms up because a build is repaid only where a later scan
@@ -1783,7 +1783,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub scan_forms_off_flip: bool,
-    /// EXPERIMENT: the writer's scan snapshot carried across a publish
+    /// The writer's scan snapshot carried across a publish
     /// rather than dropped, by the cases `carry_snapshot` knows: whole
     /// across a merge, and its live entries made frozen ones across a
     /// freeze, which keeps the bounds every partition was walked
@@ -1920,7 +1920,7 @@ pub struct Options {
     /// (`Undo`). Off: `supdb-held`'s shape, a put appending.
     #[doc(hidden)]
     pub put_in_place: bool,
-    /// EXPERIMENT: the live table takes writes from handles on any thread
+    /// The live table takes writes from handles on any thread
     /// at once, beside the writer's and with no lock between them
     /// (`Reader::put`, `Reader::append`, `Reader::delete`; `SharedTable`).
     /// A write lays its chunks down where nothing reads them and swaps them
@@ -1943,12 +1943,12 @@ pub struct Options {
     /// writes is refused.
     #[doc(hidden)]
     pub shared_writers: bool,
-    /// EXPERIMENT, under `shared_writers`: the bytes of values a fresh
+    /// Under `shared_writers`: the bytes of values a fresh
     /// shared live table takes before a write finds it full; zero takes
     /// the seal's threshold, a share of the store (`seal_max_pct`).
     #[doc(hidden)]
     pub shared_table_bytes: usize,
-    /// EXPERIMENT, under `shared_writers`: the slots a shared table's index
+    /// Under `shared_writers`: the slots a shared table's index
     /// is made with, rounded up to a power of two; zero sizes it from the
     /// table's cap, a slot for each thirty-two bytes of values, which is
     /// what an entry of a sixteen-byte key and no value lays down. A table
@@ -1959,7 +1959,7 @@ pub struct Options {
     /// cap.
     #[doc(hidden)]
     pub shared_index_slots: usize,
-    /// EXPERIMENT: every read asks for its
+    /// Every read asks for its
     /// partition's slot ahead of the live table's probe, whatever the last
     /// read found.
     #[doc(hidden)]
@@ -2002,7 +2002,7 @@ pub struct Options {
     /// `supdb-heldnoshare`, whose threads take the one writer in turn.
     #[doc(hidden)]
     pub share_on_write: bool,
-    /// EXPERIMENT: a new store's segments kept in one file. A seal's and a
+    /// A new store's segments kept in one file. A seal's and a
     /// merge's outputs, their ordered indexes and their form files are
     /// extents of the store's data file (`store.one`) and no file of the
     /// directory's: the manifest lists each one's place behind the names it
@@ -2065,7 +2065,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub drain_names_partition: bool,
-    /// EXPERIMENT, priced and kept as an arm: a seal's manifest riding its
+    /// An arm: a seal's manifest riding its
     /// fsync. At the seal's readable landing the segment work writes the
     /// slot naming the seal's segments as PENDING, first thing, and hands
     /// its fdatasync and the directory's fsync to a thread kept for it, so
@@ -2431,7 +2431,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub freeze_settles: bool,
-    /// EXPERIMENT: a copy's prefetch asks for the lines its walk reads and
+    /// A copy's prefetch asks for the lines its walk reads and
     /// no others: the entries from the one the walk starts at, as many as
     /// the scan still wants, and the keys and the first kilobyte of values
     /// of those entries, placed by the block's mean lengths so that no
@@ -2474,7 +2474,7 @@ pub struct Options {
     /// and `supdb-ingestconvert16` keep the dense count.
     #[doc(hidden)]
     pub forms_convert_from: usize,
-    /// EXPERIMENT: entries the walks must have taken from a light sparse
+    /// Entries the walks must have taken from a light sparse
     /// form, one under `CACHE_DENSE` deltas and at least
     /// `forms_convert_from`, since its last write halved the count, before
     /// a fill converts it, so that a light form is converted where the
@@ -2713,7 +2713,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_hot_raw: bool,
-    /// EXPERIMENT: with the hot-raw policy, a release's room is the group's
+    /// With the hot-raw policy, a release's room is the group's
     /// unused memory -- its limit less its anonymous memory and its page
     /// cache as the platform counts them (`zselect::Budget::slack`), the
     /// margin, and `HOT_RAW_GROWTH` of the budget for the process's growth
@@ -2899,7 +2899,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_hot_fill: bool,
-    /// EXPERIMENT: under the fill (`zpages_hot_fill`), a quiet look --
+    /// Under the fill (`zpages_hot_fill`), a quiet look --
     /// nothing committed since the last and no merge in flight -- fills
     /// the room with the growth share in it (`zpages_hot_growth_pct`), the
     /// share kept for a write mix's growth and so idle while nothing
@@ -2922,7 +2922,7 @@ pub struct Options {
     /// `supdb-zhotfillquiet` turns it on.
     #[doc(hidden)]
     pub zpages_hot_fill_quiet: bool,
-    /// EXPERIMENT: the rewarm gives the allocator's free pages back to the
+    /// The rewarm gives the allocator's free pages back to the
     /// system (`malloc_trim`) before it asks for the cold form files, so
     /// the pages it brings in have the room the process's resident free
     /// chunks held: after the lag sweep's full rewrite at ten million keys
