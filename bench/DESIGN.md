@@ -2304,11 +2304,17 @@ takes from the other, and the ratio of their rates stands. The method is that
 of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their two.
 
 - **A test** is an arm, a pass and a size, run alone, so that one that failed
-  can be run first. A run is two reps of it, without the machine's floors.
-- **The verdict** is read after 5, 8, 12 and 18 runs, by Student's t over the
-  runs' mean log ratios: slower at one in a hundred thousand and by two in a
+  can be run first. A run is one rep of it, without the machine's floors.
+- **The order of the functions** is another in every run. An edit moves what
+  lies after it in the binary, and three lines that do nothing, in a function
+  no scan calls, read as scans three in a hundred slower on one CPU model and
+  five on another. So each build is linked in forty orders
+  (`scripts/cc-layouts.sh`), which costs seconds, and every function starts
+  on a cache line (`scripts/duet.toml`), which the shipped build's do not.
+- **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
+  the runs' log ratios: slower at one in a hundred thousand and by two in a
   hundred at least, or not slower by three in a hundred at one in a hundred.
-  A rate that is neither is run again, and after 18 is printed as too noisy
+  A rate that is neither is run again, and after 40 is printed as too noisy
   to settle, which is a test to fix or delete.
 - **Counts** are judged beside the rates and are the same at every run of one
   build: a load's commits, the bytes it hands to the files and those it

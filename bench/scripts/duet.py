@@ -8,8 +8,9 @@
 A test is ARM:PASS:SIZE. A run is one process of each build, both held to one
 CPU, meeting where each pass starts and ending it together (`src/duet.rs`):
 the kernel alternates them every few milliseconds, so what a neighbour of the
-host takes from one it takes from the other. A rep of the two is a pair, and
-its ratio is head's rate over base's.
+host takes from one it takes from the other. A run's ratio is head's rate over
+base's. BASE and HEAD are a binary each, or a directory of one build linked in
+many orders (`cc-layouts.sh`), of which each run takes the next.
 
 `run` takes the tests in one order: the ones that failed last on GitHub, the
 latest first, then `duet-seed.txt`'s, then the rest, the smallest stores
@@ -36,9 +37,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
-REPS = 2
-PASS_MS = 400
+# Short, since a run is of one order of the functions and it is over many
+# orders that a rate is judged.
+REPS = 1
+PASS_MS = 200
 
 
 class DidNotRun(Exception):
@@ -47,7 +51,7 @@ class DidNotRun(Exception):
 
 # The runs after which a rate is judged, each with Student's t there at one
 # in a hundred thousand (slower) and at one in a hundred (not slower).
-LOOKS = {5: (23.33, 3.75), 8: (10.1, 3.0), 12: (7.1, 2.72), 18: (5.83, 2.57)}
+LOOKS = {8: (10.1, 3.0), 12: (7.1, 2.72), 18: (5.83, 2.57), 27: (5.2, 2.48), 40: (4.85, 2.43)}
 # A rate is slower only by this much or more, and is settled as not slower
 # once a loss of MARGIN is ruled out. In logs, as every ratio here.
 LEAST = 0.02
@@ -70,6 +74,12 @@ COUNTS = re.compile(
     r"|^recover\S* (\S*read_bytes|replayed_log_bytes|replayed_table_bytes)$"
     r"|^snapshot-hold held_disk_bytes_per_byte$"
 )
+
+
+def build(path, i):
+    """The binary of the build at `path` that run `i` takes."""
+    path = os.path.abspath(path)
+    return os.path.join(path, str(i % len(os.listdir(path)))) if os.path.isdir(path) else path
 
 
 def quantity(m):
@@ -233,8 +243,7 @@ def percent(x):
 
 
 def perf(a, sample=run):
-    bins = [os.path.abspath(a.base), os.path.abspath(a.head)]
-    tests = a.tests or in_order(every_test(bins[1]), failed_lately(), seed())
+    tests = a.tests or in_order(every_test(build(a.head, 0)), failed_lately(), seed())
     began = time.time()
 
     def over():
@@ -245,7 +254,7 @@ def perf(a, sample=run):
         if over():
             break
         at = time.time()
-        said, stopped = settle(lambda i, t=test: sample(bins, t, a.cpu, i % 2), over)
+        said, stopped = settle(lambda i, t=test: sample([build(a.base, i), build(a.head, i)], t, a.cpu, i % 2), over)
         # A rate already settled as slower when the clock stopped is slower.
         slow = [(q, v) for q, v in said.items() if v[0] == "slower"]
         slower += [(test, q, v) for q, v in slow]
@@ -274,12 +283,11 @@ def perf(a, sample=run):
 
 
 def collect(a):
-    bins = [os.path.abspath(a.base), os.path.abspath(a.head)]
     with open(a.out, "a") as out:
         for i in range(a.start, a.start + a.runs):
             for test in a.tests:
                 began = time.time()
-                got = run(bins, test, a.cpu, i % 2)
+                got = run([build(a.base, i), build(a.head, i)], test, a.cpu, i % 2)
                 line = {"test": test, "run": i, "secs": round(time.time() - began, 2), "pairs": got}
                 out.write(json.dumps(line) + "\n")
                 out.flush()
@@ -290,21 +298,21 @@ def self_test():
     rng = random.Random(1)
 
     def noise(shift, sd):
-        return lambda i: {"scan entries_per_s": [rng.gauss(shift, sd), rng.gauss(shift, sd)]}
+        return lambda i: {"scan entries_per_s": [rng.gauss(shift, sd)]}
 
     def of(shift, sd, n=200):
         return [settle(noise(shift, sd), lambda: False)[0]["scan entries_per_s"][0] for _ in range(n)]
 
     # A build against itself at the runners' noise, and one 5% slower.
-    assert of(0.0, 0.014).count("slower") == 0
-    assert of(0.0, 0.014).count("clear") == 200
-    assert of(-0.05, 0.014).count("slower") >= 198
+    assert of(0.0, 0.02).count("slower") == 0
+    assert of(0.0, 0.02).count("clear") == 200
+    assert of(-0.05, 0.02).count("slower") >= 195
     # Under LEAST is not slower however sure, and noise alone settles nothing.
     assert "slower" not in of(-0.01, 0.001)
     assert of(0.0, 0.5).count(None) >= 170
     # A count of one more in a hundred is the change's; the same is not.
-    assert verdict("load commits", [-0.02] * 5) == "slower"
-    assert verdict("load commits", [0.0] * 5) == "clear"
+    assert verdict("load commits", [-0.02] * 8) == "slower"
+    assert verdict("load commits", [0.0] * 8) == "clear"
     assert verdict("load commits", [0.0, -0.02, -0.02, -0.02, -0.02]) == "clear"
     assert judged("scan-lag entries_per_s_lag1pct") and not judged("scan-lag updates_per_s_lag1pct")
     assert not judged("load secs") and not judged("load device_bytes_per_byte")
@@ -312,7 +320,7 @@ def self_test():
 
     # The whole of it over stand-in builds: a row a run, at a rate of theirs.
     with tempfile.TemporaryDirectory() as d:
-        def build(name, rate, code=0):
+        def stand_in(name, rate, code=0):
             path = os.path.join(d, name)
             with open(path, "w") as f:
                 f.write(
@@ -335,7 +343,7 @@ def self_test():
                     return 2, str(e)
             return code, out.getvalue()
 
-        a, b, slow, broke = build("a", 100), build("b", 100), build("slow", 90), build("broke", 1, 3)
+        a, b, slow, broke = stand_in("a", 100), stand_in("b", 100), stand_in("slow", 90), stand_in("broke", 1, 3)
         assert every_test(a)[:2] == ["supdb:scan:10000", "supdb:lag:10000"]
         code, said = go(a, b, "supdb:scan:10000")
         assert code == 0 and "1 of 1 tests" in said, said
@@ -344,6 +352,14 @@ def self_test():
         code, said = go(a, broke, "supdb:scan:10000")
         assert code == 2 and "head ended" in said, said
         assert go(a, b, "supdb:scan:10000", seconds=0)[0] == 2
+        # A build of many orders: each run takes the next, and one slow
+        # order among them is not a slower build.
+        orders = os.path.join(d, "orders")
+        os.mkdir(orders)
+        for i in range(40):
+            os.link(slow if i == 3 else b, os.path.join(orders, str(i)))
+        assert build(orders, 41) == os.path.join(orders, "1") and build(a, 41) == a
+        assert go(a, orders, "supdb:scan:10000")[0] == 0
     seeds = seed()
     assert seeds and len(set(seeds)) == len(seeds)
     assert all(re.fullmatch(r"supdb[\w-]*:[\w-]+:\d+", s) and s.split(":")[1] in PASSES for s in seeds)
@@ -375,6 +391,10 @@ def main():
         return perf(a) if a.cmd == "run" else collect(a)
     except DidNotRun as e:
         print(f"duet: did not run: {e}", file=sys.stderr)
+        return 2
+    except Exception:
+        # Python's own exit for it is 1, which says slower.
+        traceback.print_exc()
         return 2
 
 
