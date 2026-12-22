@@ -5010,6 +5010,10 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
             }
             let cond = body.iter().find_map(|l| l.strip_prefix("    if: "));
             let verdict = [("ci.yml", "ci"), ("main.yml", "perf")].contains(&(*name, &job));
+            // It runs where a part failed, and not where the run was cancelled.
+            if verdict && cond != Some("${{ !cancelled() }}") {
+                errs.push(format!("{name}: {job}: its verdict is given on {cond:?}"));
+            }
             if cond.is_some() != verdict {
                 errs.push(format!(
                     "{name}: {job}: a job's condition decides whether it runs: {cond:?}"
@@ -5112,7 +5116,13 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         ),
         (
             "ci.yml",
-            "    if: ${{ always() }}\n",
+            "!cancelled()",
+            "always()",
+            "ci: its verdict is given on",
+        ),
+        (
+            "ci.yml",
+            "    if: ${{ !cancelled() }}\n",
             "",
             "ci: a job's condition",
         ),

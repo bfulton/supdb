@@ -109,10 +109,10 @@ jobs:
         run: sh scripts/check.sh ci lists
 
   # The one check a merge names for the tier: red where any part of it was,
-  # or did not run.
+  # or did not run. A run a newer push cancelled gives no verdict.
   ci:
     needs: [engine, suite, lists]
-    if: ${{ always() }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
