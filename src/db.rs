@@ -142,14 +142,21 @@ pub use modes::*;
 pub use options::*;
 use reader_enter::*;
 pub(crate) use segment::*;
-pub use segment_work::*;
+pub(crate) use segment_work::*;
 pub use segment_writer::*;
 use snapshot::*;
 use state::*;
 pub use stats::*;
 pub use txn::*;
 use upkeep::*;
-pub use wal::*;
+use wal::*;
+// The seams the tests hold these two by.
+#[cfg(feature = "testing")]
+pub use segment_work::{
+    zpage_samples, ZThread, HOT_RAW_GROWTH, HOT_RAW_MIN_SAMPLES, HOT_RAW_WINDOW,
+};
+#[cfg(feature = "testing")]
+pub use wal::PartitionRange;
 
 /// Write a segment's ordered index, and make it durable where `durable`
 /// says so (`Options::ord_durable`).
