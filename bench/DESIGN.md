@@ -2237,6 +2237,14 @@ of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their two.
   that sum as low is exact whatever the ratios' shape. Two sides that wait on
   one device part by a quarter, either way, and Student's t alone took eight
   such runs that fell alike for a loss.
+- **A second sitting** follows a test that reads slower, a minute or more
+  later and of runs of its own, and it fails only if it reads slower there
+  too, at one in a thousand. Now and then something on a host favours one
+  side for a quarter of a minute: identical code read three in a hundred
+  slower over 27 runs that agreed, where 200 runs on each of twelve machines
+  were level, and nothing counted inside such a stretch can tell it from a
+  loss. A test that reads slower once and not again is printed. The clock
+  does not cut a second sitting while no test has failed.
   A rate that is neither is run again, and after 40 is printed as not
   settled: a loss of three in a hundred was not ruled out. That fails
   nothing. A rate that reads slower on code that did not move is deleted.
