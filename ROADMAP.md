@@ -1110,14 +1110,25 @@ such citation to its commit.
   implementer and part `/proc/cpuinfo` does print), the rows already
   banked keep the class they have, and a test holds both.
 
-- [ ] **The merged tree is read only as a branch's.** `ci` runs once a
-  change, on its branch with `main` brought in, and nothing runs after the
-  merge, so a request merged over a `main` that moved after its run leaves
-  a tree no run read. A rule holds it today: such a request brings `main`
-  in and runs again (`CLAUDE.md`, "Checks"). Done when the repository
-  refuses that merge itself: `main`'s ruleset requires `ci`'s checks at
-  the request's head commit and a branch that holds `main`'s head, and a
-  request made stale by another's merge is shown refused.
+- [ ] **A performance check before a merge.** The `fast` and `pr` tiers of
+  `scripts/check.sh` time nothing: `perf` runs on `main` after a merge, for
+  hours. Done when each tier pairs a set of `perf`'s cells against `main`'s
+  last green commit and fails on one worse, inside its limit (`fast` five
+  minutes, `pr` twenty). The set is the cells that failed most often in the
+  recent runs of `perf`, by failures a second of run time, as many as fit,
+  chosen by a script from the runs and not by hand. It needs `main`'s
+  binary built and kept by the `full` run, since two builds from nothing
+  are most of half an hour, and a build of the suite without its
+  comparators.
+- [ ] **`perf` red on code that did not move.** Two builds of one engine
+  read 9 of 2,168 cells worse (`ci` run 50566990350), so a `full` run is red
+  on such a cell whatever merged. Done when a `full` run at a commit against
+  itself is green, by each such cell fixed or deleted, and none by a wider
+  bound.
+- [ ] **`quick` and `full` name a dataset and a tier.** The suite's scales
+  are `quick` and `full` (`bench run --scale`), and `full` is now a tier of
+  the checks too. Done when the scales are `small` and `large`, and the
+  tools read the rows and figures saved under the old names.
 
 - [ ] **The paged log's walk at the plain walk's count.** An open walks a
   paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of

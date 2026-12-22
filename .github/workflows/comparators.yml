@@ -15,8 +15,7 @@ name: comparators
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '17 6 * * 1'
+  workflow_call:
 
 permissions:
   contents: read

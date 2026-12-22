@@ -11,8 +11,7 @@ name: rocksdb-alloc
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '41 7 * * 1'
+  workflow_call:
 
 permissions:
   contents: read

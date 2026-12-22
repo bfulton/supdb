@@ -11,8 +11,8 @@ over the rep's rate. Two tables from that:
           cell of every row read: what a longer pass buys
   cost    for one row, the seconds a rep of it would gain if every pass
           shorter than the minimum lasted it, summed over arms and rungs,
-          by workload and by the quick gate's slices
-          (`scripts/quick-slices.txt`): what it costs
+          by workload and by the perf gate's slices
+          (`scripts/perf-slices.txt`): what it costs
 
     python3 scripts/pass_length.py length [--runs runs] [--scale quick]
     python3 scripts/pass_length.py cost ROW.json [--min-ms 100]
@@ -129,7 +129,7 @@ def cost(args):
     cells = collections.Counter()
     by_slice_now = collections.Counter()
     by_slice_gain = collections.Counter()
-    sl = slices(os.path.join(os.path.dirname(os.path.abspath(__file__)), "quick-slices.txt"))
+    sl = slices(os.path.join(os.path.dirname(os.path.abspath(__file__)), "perf-slices.txt"))
     for (workload, _, size, arm), secs in seconds(row).items():
         d = statistics.median(secs)
         now[workload] += d
@@ -145,7 +145,7 @@ def cost(args):
     for w in sorted(now):
         print(f"{w:20} {cells[w]:5d} {short[w]:5d} {now[w]:10.1f} {gain[w]:8.1f}")
     print(f"{'total':20} {sum(cells.values()):5d} {sum(short.values()):5d} {sum(now.values()):10.1f} {sum(gain.values()):8.1f}")
-    print("by the quick gate's slices, a process of one rep:")
+    print("by the perf gate's slices, a process of one rep:")
     for name, *_ in sl:
         print(f"  {name:14} timed now {by_slice_now[name]:7.1f}  gained {by_slice_gain[name]:6.1f}")
     return 0

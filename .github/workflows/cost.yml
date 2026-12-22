@@ -19,9 +19,15 @@ on:
         description: 'The commit the count is against (empty: the merge-base with main)'
         required: false
         default: ''
+  workflow_call:
+    inputs:
+      base:
+        type: string
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -52,7 +58,12 @@ jobs:
       # restored bench/target is read by nothing.
       # The base the person named, or none, which scripts/base.sh reads as
       # the merge-base with main.
+      - name: The base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BASE: ${{ inputs.base }}
+        run: sh scripts/main-green.sh base >> "$GITHUB_ENV"
       - name: The plain store's cost, by function
         env:
-          COST_BASE: ${{ inputs.base }}
+          SUPDB_PUSH_BEFORE: ${{ github.event.before }}
         run: sh scripts/check.sh cost

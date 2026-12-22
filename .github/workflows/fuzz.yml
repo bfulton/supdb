@@ -3,8 +3,8 @@ name: fuzz
 # The differential fuzz past the gate's seeds, for hours, a job for each set
 # of its switches (scripts/check.sh fuzz: scripts/fuzz.sh, which defines the
 # sets and is asked for them here, so that no list of them is kept twice).
-# Weekly and by hand. The gate's groups run seeds 0..24 of each set on every
-# change; this is where the seeds after them are run at all.
+# After every merge to main (full.yml) and by hand. The gate's groups run
+# seeds 0..24 of the main sets on every change; this is where the seeds after them are run at all.
 #
 # A run starts at its run number times a million unless a person names the
 # first seed, so successive runs cover new seeds and a run's seeds are named
@@ -14,8 +14,7 @@ name: fuzz
 # job is red. A switch's green is the fuzz's own count that the switch's
 # mechanism fired, asserted by the range (tests/fuzz.rs).
 #
-# A failure is a finding about the engine, not about a change: nothing here
-# gates a pull request.
+# A failure turns main red (full.yml).
 
 on:
   workflow_dispatch:
@@ -28,8 +27,14 @@ on:
         description: 'The first seed (empty: the run number times a million)'
         required: false
         default: ''
-  schedule:
-    - cron: '43 2 * * 6'
+  workflow_call:
+    inputs:
+      minutes:
+        type: string
+        default: '180'
+      from:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -58,6 +63,7 @@ jobs:
     needs: sets
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         set: ${{ fromJSON(needs.sets.outputs.sets) }}
     runs-on: ubuntu-24.04

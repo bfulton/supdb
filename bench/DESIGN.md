@@ -19,7 +19,7 @@ Every comparison is matched in what it guarantees, durable against durable
 and buffered against buffered. A run writes one row of raw samples, `bench
 figures` draws every figure from the committed rows into `docs/figures/`,
 and `bench gate` reads a row against the last rows of its machine class. A
-change is gated by `sh scripts/check.sh quick`, which pairs every arm of
+change is held after its merge by `sh scripts/check.sh perf`, which pairs every arm of
 the quick row in the suite built at the change against the suite built at
 its base ([The pairing gate](#the-pairing-gate)).
 
@@ -29,19 +29,19 @@ The quick ladder runs on a hosted runner from a fork, with no toolchain
 installed anywhere:
 
 1. Fork the repository.
-2. Under Actions, run the `ci` workflow by hand on a branch. Its `base`
-   input names the commit to pair against, `origin/main` by default:
+2. Under Actions, run the `full` workflow by hand on a branch. Its `base`
+   input names the commit to pair against, `origin/main` where it is empty:
    `scripts/base.sh` takes the merge-base of the branch's head and it, and
-   the quick jobs pair the suite built at the head against the suite built
+   the perf jobs pair the suite built at the head against the suite built
    there, the job's log naming it. Its `arms` input takes a comma-separated
    list, `supdb,lmdb` for instance, and pairs those arms alone; empty, it
    pairs every arm. Its `keys` input runs the ladder over random ids.
-3. When the `quick` job ends, download its `quick-drift` artifact: the
+3. When the `perf` job ends, download its `perf-drift` artifact: the
    head's rounds as rows under `drift/`, holding the raw samples of every
    quantity and the machine as the row records it, and the figures drawn
-   from them, with the pairing's verdict in the job's log. The `quick-row`
+   from them, with the pairing's verdict in the job's log. The `perf-record`
    jobs take one row of every arm on each hosted platform, each published
-   as a `quick-row-<runner>` artifact.
+   as a `perf-record-<runner>` artifact.
 
 A row's class is the runner's CPU model, and the hosted runners rotate
 between several, so the series reads a row against its class once ten rows
@@ -129,7 +129,7 @@ is a series of its own: a row of ids carries its shape (`Row::keys`; a row
 with no `keys` field is of numbered keys), its class ends in `/kids` (`/klong` for the long keys), the gate
 holds it to rows of its shape on its machine and bound alone, and the figures draw it under its own class,
 the `latest` copy staying the numbered keys' newest.
-`KEYS=ids sh scripts/check.sh quick` takes the quick row of ids.
+`KEYS=ids sh scripts/check.sh perf` takes the quick row of ids.
 
 Every workload runs at a ladder of store sizes, not one: keys at 1, 3, 10,
 30 ... × 10⁴ up to the scale's cap. A number is a point on a curve, and the
@@ -1245,12 +1245,12 @@ allocation.
 
 ## Scale
 
-Three. `quick` gates a change; `full` is the number; `ooc` is the
+Three. `quick` is paired after each merge; `full` is the number; `ooc` is the
 out-of-core regime reached under a memory bound.
 
 | scale | top of the ladder | reps | where |
 |---|---|---|---|
-| `quick` | 300 000 keys | 5 | every run of `ci`, on each of the three hosted platforms |
+| `quick` | 300 000 keys | 5 | every run of `full`, on each of the three hosted platforms |
 | `full` | the rung at which the store is at least 1.5× the machine's memory | 7 | on demand or scheduled, on a quiet machine |
 | `ooc` | ten million keys, from three million, under `--bound BYTES`: each pass's process in a group of its own with that memory limit, made for the pass and joined before the process runs anything, the run's own process in none of them -- under cgroup v1 under a group the run makes and never enters, under cgroup v2 beside a leaf the run moves itself into in a delegated service (`systemd-run -p Delegate=yes -p MemorySwapMax=0`); a v2 group that is not delegated and has the limit on it is shared by the run and its passes, held to the bound | 3 | on demand, on a quiet Linux machine with the cgroup v1 memory controller writable (`scripts/ooc.sh`), or by hand on a hosted runner (`ooc-hosted.yml`), its own class |
 
@@ -1262,11 +1262,11 @@ runs/quick/20261204T190351Z-f22b2fc.json`), a quick rep's timed phases
 summed over arms and rungs are 168 s, and the minimum adds 132 s to them;
 the loads' and the appends' builds made again add their opens and primes
 beside that, untimed. A quick row of five reps is then some eleven minutes
-longer than its 33-50 on a hosted leg (`quick-row`, 90 minutes allowed).
-The quick gate's slices pay it in the head's process of each round: 21,
+longer than its 33-50 on a hosted leg (`perf-record`, 90 minutes allowed).
+The perf gate's slices pay it in the head's process of each round: 21,
 43 and 40 s a round on `low-lmdb`, `low-rocksdb` and `low-buffered`, whose
 sittings took 34-80 minutes, and 4, 8 and 7 s on the top rung's three,
-whose sittings took 102-167 (the `quick-slice` jobs of `ci` run
+whose sittings took 102-167 (the `perf-slice` jobs of `ci` run
 49964887318, at `7dc476a8`), so at twenty rounds the longest low sitting
 is under 95 minutes and the longest top sitting under three hours, inside
 the job's 250. A `full` row pays the same at its rungs to 300,000 keys and
@@ -1891,7 +1891,7 @@ banked: as history, its passes the counts its rungs set. `--min-pass-ms`
 lowers the minimum for a look that is not the series' and for the tests'
 small stores, and a row made under it is refused. The first row after the
 minimum is a definition step of every cell the minimum reached, banked on
-its controls, and the quick gate's pairing of a head with it against a
+its controls, and the perf gate's pairing of a head with it against a
 base without it reads every such cell's change as the change's.
 
 A run may set the most a mix makes its operations for (`bench run
@@ -1969,7 +1969,7 @@ is derived when reading `runs/`, from `arch`, `cpu_model`, `cpus`,
 re-buckets. `virtualised` is `kvm`, `firecracker` or `none`, from DMI or
 the cpuinfo hypervisor flag. A noisy VM is a class like any other.
 
-Rows are committed like any other change. `ci`'s `quick` legs on the hosted
+Rows are committed like any other change. `full`'s `perf-record` jobs on the hosted
 runners publish theirs as artifacts, and the next request's first commit
 takes them into the series (`scripts/hosted_rows.py`), each read by `bench
 gate` first and the figures redrawn (`scripts/figures.sh`); a row that is
@@ -2136,7 +2136,7 @@ calls an API only the head's engine has, the base's own suite is built
 instead, the build and the read say so in words, and the read holds the
 pairing to two suites (below); a head whose `bench/` has changes not
 committed is refused, its suite no commit's. The build records which
-(`target-pair-base/suite.txt`, the quick gate's `bin/base.suite`), and a
+(`target-pair-base/suite.txt`, the perf gate's `bin/base.suite`), and a
 read with no word of it does not run.
 
 With one suite in both builds the comparators are one code in both, and
@@ -2188,7 +2188,7 @@ its interval (`alternate.py run BASE HEAD OUT --first base|head --rounds 20
 -- run --scale quick --reps 1 --top 300000 --bottom 300000 --arms
 supdb-settle`, both orders, at `6f5c131b` against `283d193e`).
 
-A sitting of the quick gate runs what both builds run, which with one
+A sitting of the perf gate runs what both builds run, which with one
 suite is everything either runs. Each build says its
 passes in its refusal of one nobody has, and where the head names a pass
 the base does not, the head's rounds run its row less that pass (`bench run
@@ -2216,11 +2216,11 @@ count of what a store in the clear pays an operation, by function
 a quiet machine before it merges (`scripts/check.sh pair`), which is this
 gate's statistics on a machine whose cells resolve further.
 
-The quick gate (`scripts/check.sh quick`, `bench/scripts/quick-gate.sh`) is
+The perf gate (`scripts/check.sh perf`, `bench/scripts/perf-gate.sh`) is
 this pairing over the quick row: each round's process is a quick row of
 one rep of every arm, `bench run --scale quick --reps 1`, so the pairing
 holds every arm and every rung the row does. The row is split into slices
-of arms and rungs (`bench/scripts/quick-slices.txt`), each paired in CI
+of arms and rungs (`bench/scripts/perf-slices.txt`), each paired in CI
 twenty rounds a sitting, each sitting on a runner of its own, and read as
 one family: within a sitting both builds alternate on one host, so the
 host's speed is common to both sides of every round's ratio, and the read
@@ -2236,7 +2236,7 @@ seconds a process, inferred as the slice's time less its supdb arms',
 which the other slices time there as a Firecracker guest does, and not
 timed alone), one process of each build, and a sitting is about
 twenty-one rounds, so the longest sitting is under three hours and a
-job's limit is 250 minutes (the `quick-slice` jobs' logs of `ci` run
+job's limit is 250 minutes (the `perf-slice` jobs' logs of `ci` run
 48835100437, at `8ed9de9d`, each sitting's `alternate: round N of 20`
 lines). The durable LMDB arm's forty rounds at the top rung are longer
 than a job allows, which is why a slice's two sittings are two jobs.
@@ -2249,13 +2249,13 @@ that the rounds are independent of one another, and that whatever going
 first does to a build it does the same in either order, so that the
 second sitting, the first with the order flipped, mirrors it. An order
 effect that differs between the orders, or rounds that drift together,
-is not covered, and a cell it moved reads as the change's. Paired head against itself on this guest at the quick gate's
+is not covered, and a cell it moved reads as the change's. Paired head against itself on this guest at the perf gate's
 shape, the slice `low-lmdb` at twenty rounds a sitting, its half-widths
 over the 423 engine cells were 21.8% at the median and 44.1% at the
 ninetieth percentile, where the order statistics' interval of the median
-gave 27.6% and 57.4%, and no cell read worse (`QUICK_SLICE=low-lmdb sh
-bench/scripts/quick-gate.sh slice`, with the head's binary as both builds
-under `quick-gate/bin`, then `python3 bench/scripts/alternate.py widths`
+gave 27.6% and 57.4%, and no cell read worse (`PERF_SLICE=low-lmdb sh
+bench/scripts/perf-gate.sh slice`, with the head's binary as both builds
+under `perf-gate/bin`, then `python3 bench/scripts/alternate.py widths`
 over its two sittings, at `133b9e32`).
 
 The pair group (`scripts/check.sh pair`, `bench/scripts/pair-gate.sh`)
@@ -2265,7 +2265,7 @@ engine arms a tenth slower and its comparators as measured (feature
 `liar`, `run::LIAR_SCALE`, in the harness, so the engine reads nothing of
 it) has to read worse with not one engine cell within a tenth, and the
 head against itself has to pass, at a hundred thousand keys over the
-point reads. The quick gate's red input pairs the engine's default arm
+point reads. The perf gate's red input pairs the engine's default arm
 at the smallest rung, read as one suite, in three parts: the liar against the head, the
 engine made a tenth slower under a moved suite (the liar's suite is the
 head's and the liar's code), has to read worse with not one engine cell

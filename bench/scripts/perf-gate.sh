@@ -1,26 +1,26 @@
 #!/bin/sh
-# The quick gate: the suite built at the head against the suite built at
+# The perf gate: the suite built at the head against the suite built at
 # its base, each round a quick row of one rep from each build, alternated a
 # process at a time, in two sittings with the order flipped
 # (`scripts/alternate.py`), the row split into slices whose sittings each
-# run on a machine of their own (`scripts/quick-slices.txt`) and read as
+# run on a machine of their own (`scripts/perf-slices.txt`) and read as
 # one family. Within a sitting both builds alternate on one machine, so its
 # speed is common to both sides of every round's ratio, and the read holds
 # the two sittings to lean the same way.
-# Called as `scripts/check.sh quick`, which decides the base; CI runs its
+# Called as `scripts/check.sh perf`, which decides the base; CI runs its
 # phases as jobs of their own.
 #
-#   QUICK_BASE=SHA sh scripts/quick-gate.sh build   # both binaries, to OUT/bin
-#   sh scripts/quick-gate.sh slices                 # the slices' names
-#   QUICK_SLICE=NAME sh scripts/quick-gate.sh slice # one slice's two sittings
-#   QUICK_SLICE=NAME QUICK_SITTING=base|head sh scripts/quick-gate.sh slice
+#   PERF_BASE=SHA sh scripts/perf-gate.sh build   # both binaries, to OUT/bin
+#   sh scripts/perf-gate.sh slices                 # the slices' names
+#   PERF_SLICE=NAME sh scripts/perf-gate.sh slice # one slice's two sittings
+#   PERF_SLICE=NAME PERF_SITTING=base|head sh scripts/perf-gate.sh slice
 #                                                   # one of them, base or head first
-#   sh scripts/quick-gate.sh red                    # the red input: the liar worse, the head against itself not
-#   sh scripts/quick-gate.sh read                   # the red input, then the verdict, the drift, the figures
-#   QUICK_BASE=SHA sh scripts/quick-gate.sh all     # every phase, on this machine
-#   sh scripts/quick-gate.sh --self-test            # the phases over stand-in binaries
+#   sh scripts/perf-gate.sh red                    # the red input: the liar worse, the head against itself not
+#   sh scripts/perf-gate.sh read                   # the red input, then the verdict, the drift, the figures
+#   PERF_BASE=SHA sh scripts/perf-gate.sh all     # every phase, on this machine
+#   sh scripts/perf-gate.sh --self-test            # the phases over stand-in binaries
 #
-# From the environment: QUICK_OUT (default quick-gate), QUICK_ROUNDS the
+# From the environment: PERF_OUT (default perf-gate), PERF_ROUNDS the
 # rounds a sitting (default 20), ARMS the arms (default the roster) and KEYS
 # the keys' shape, as the quick row takes them.
 #
@@ -46,11 +46,11 @@
 # it again.
 self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 cd "$(dirname "$0")/.." || exit 2
-out=${QUICK_OUT:-quick-gate}
-rounds=${QUICK_ROUNDS:-20}
-slices=${QUICK_SLICES:-scripts/quick-slices.txt}
+out=${PERF_OUT:-perf-gate}
+rounds=${PERF_ROUNDS:-20}
+slices=${PERF_SLICES:-scripts/perf-slices.txt}
 # The quantities a change removes on purpose, each with its reason.
-removed=${QUICK_REMOVED:-scripts/quick-removed.txt}
+removed=${PERF_REMOVED:-scripts/perf-removed.txt}
 
 # The options every process of the pairing and every plan shares.
 common="--scale quick --reps 1"
@@ -75,7 +75,7 @@ suites_of() {
   case "$so" in
     same | differ) echo "$so" ;;
     *)
-      echo "quick-gate: $1 does not say which suite the base's binary carries (the build phase)" >&2
+      echo "perf-gate: $1 does not say which suite the base's binary carries (the build phase)" >&2
       return 2
       ;;
   esac
@@ -90,7 +90,7 @@ plan() {
   # shellcheck disable=SC2086
   "$b" run $common --print-plan --out "$out/plan-out" "$@" > "$out/plan.txt" || return 2
   grep -q '^arms ' "$out/plan.txt" || {
-    echo "quick-gate: $b printed no plan (built before \`bench run --print-plan\`?)" >&2
+    echo "perf-gate: $b printed no plan (built before \`bench run --print-plan\`?)" >&2
     return 2
   }
   # Names of its own: a POSIX shell has no locals, and the caller's
@@ -136,19 +136,19 @@ paired() {
   case "$(cat "$out/bin/base.plans" 2>/dev/null)" in
     yes) ;;
     no)
-      echo "quick-gate: the base was built before \`bench run --print-plan\`, so it runs the head's plan" >&2
+      echo "perf-gate: the base was built before \`bench run --print-plan\`, so it runs the head's plan" >&2
       echo "$h"
       return 0
       ;;
     *)
-      echo "quick-gate: $out/bin/base.plans does not say whether the base has a plan (the build phase)" >&2
+      echo "perf-gate: $out/bin/base.plans does not say whether the base has a plan (the build phase)" >&2
       return 2
       ;;
   esac
   # shellcheck disable=SC2086
   "$2" run $common --print-plan --out "$out/plan-out" > "$out/base-plan.txt" || return 2
   grep -q '^arms ' "$out/base-plan.txt" || {
-    echo "quick-gate: the base printed no plan, where its source has the flag" >&2
+    echo "perf-gate: the base printed no plan, where its source has the flag" >&2
     return 2
   }
   b=$(sed -n 's/^arms //p' "$out/base-plan.txt")
@@ -182,7 +182,7 @@ passes_of() {
 left_out() {
   lo_h=$(passes_of "$1") lo_b=$(passes_of "$2")
   if [ -z "$lo_h" ] || [ -z "$lo_b" ]; then
-    echo "quick-gate: a build does not say which passes it runs (head: '$lo_h', base: '$lo_b')" >&2
+    echo "perf-gate: a build does not say which passes it runs (head: '$lo_h', base: '$lo_b')" >&2
     return 2
   fi
   lo_gone=""
@@ -190,7 +190,7 @@ left_out() {
     echo ",$lo_h," | grep -q ",$lo_p," || lo_gone="$lo_gone $lo_p"
   done
   if [ -n "$lo_gone" ]; then
-    echo "quick-gate: the base names passes the head does not ($lo_gone): a base cannot be told to leave a pass out, and a pairing with it in the base's rounds alone would judge the phases after it" >&2
+    echo "perf-gate: the base names passes the head does not ($lo_gone): a base cannot be told to leave a pass out, and a pairing with it in the base's rounds alone would judge the phases after it" >&2
     return 2
   fi
   : > "$out/left-out.txt"
@@ -379,27 +379,27 @@ STUB
     o="$t/out-$1"
     mkdir -p "$o" && cp -r "$t/bin" "$o/bin" || exit 2
     echo "$2" > "$o/bin/head.rate"
-    for name in $(QUICK_SLICES="$3" QUICK_OUT="$o" sh "$self" slices); do
+    for name in $(PERF_SLICES="$3" PERF_OUT="$o" sh "$self" slices); do
       [ "$name" = "${5:-}" ] && continue
-      QUICK_SLICES="$3" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name sh "$self" slice > "$o/slice-$name.txt" 2>&1 || { echo "quick-gate self-test: $1: the slice $name did not run" >&2; sed "s/^/  /" "$o/slice-$name.txt" >&2; exit 2; }
+      PERF_SLICES="$3" PERF_OUT="$o" PERF_ROUNDS=10 PERF_SLICE=$name sh "$self" slice > "$o/slice-$name.txt" 2>&1 || { echo "perf-gate self-test: $1: the slice $name did not run" >&2; sed "s/^/  /" "$o/slice-$name.txt" >&2; exit 2; }
     done
-    QUICK_SLICES="$3" QUICK_OUT="$o" QUICK_ROUNDS=10 sh "$self" read > "$o/read.txt" 2>&1
+    PERF_SLICES="$3" PERF_OUT="$o" PERF_ROUNDS=10 sh "$self" read > "$o/read.txt" 2>&1
     got=$?
     if [ "$got" -ne "$4" ]; then
-      echo "quick-gate self-test: $1 exited $got, not $4" >&2
+      echo "perf-gate self-test: $1 exited $got, not $4" >&2
       sed 's/^/  /' "$o/read.txt" >&2
       fails=1
     fi
   }
   check same 1000 "$t/slices" 0
-  grep -q "^gate: a report" "$t/out-same/read.txt" || { echo "quick-gate self-test: no drift report" >&2; fails=1; }
+  grep -q "^gate: a report" "$t/out-same/read.txt" || { echo "perf-gate self-test: no drift report" >&2; fails=1; }
   n=$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(sorted({len(m["samples"]) for m in r["measurements"]}))' "$t"/out-same/drift/quick/*.json)
   # Every pair of the row in one slice, ten rounds a sitting; the floor in
   # every slice's.
-  [ "$n" = "[20, 60]" ] || { echo "quick-gate self-test: the drift's row holds $n samples a cell" >&2; fails=1; }
+  [ "$n" = "[20, 60]" ] || { echo "perf-gate self-test: the drift's row holds $n samples a cell" >&2; fails=1; }
   check slower 850 "$t/slices" 1
-  grep -q "^quick-gate: the base's binary: the base's suite is the head's" "$t/out-same/read.txt" \
-    || { echo "quick-gate self-test: the read does not say which suite the base carries" >&2; fails=1; }
+  grep -q "^perf-gate: the base's binary: the base's suite is the head's" "$t/out-same/read.txt" \
+    || { echo "perf-gate self-test: the read does not say which suite the base carries" >&2; fails=1; }
   # One suite in both builds: the comparators are one code, and a lean of
   # the sitting at a rung, every arm alike, is no loss of the engine's;
   # an engine past the lean is worse; and under two suites, where the
@@ -409,30 +409,30 @@ STUB
   check leaned 1000 "$t/slices" 0
   grep -q "leaned, no further than lmdb-c's read reads_per_s at 0.960x in its pass" "$t/out-leaned/read.txt" \
     && grep -q "; 2 within their pass's lean" "$t/out-leaned/read.txt" \
-    || { echo "quick-gate self-test: a lean of the sitting was not held" >&2; sed 's/^/  /' "$t/out-leaned/read.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a lean of the sitting was not held" >&2; sed 's/^/  /' "$t/out-leaned/read.txt" >&2; fails=1; }
   # A comparator of another slice, on machines of its own, holds nothing:
   # at ten thousand keys supdb-b's slice has none.
   echo "96 10000" > "$t/bin/head.lean"
   check other-slice 1000 "$t/slices" 1
   grep -q "^supdb-b .* 10000 .*WORSE" "$t/out-other-slice/read.txt" && grep -q "^supdb-a .* 10000 .*leaned" "$t/out-other-slice/read.txt" \
-    || { echo "quick-gate self-test: a comparator of another slice held a cell" >&2; sed 's/^/  /' "$t/out-other-slice/read.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a comparator of another slice held a cell" >&2; sed 's/^/  /' "$t/out-other-slice/read.txt" >&2; fails=1; }
   echo "96 300000" > "$t/bin/head.lean"
   echo 90 > "$t/bin/head.engine"
   check past-lean 1000 "$t/slices" 1
   echo 101 > "$t/bin/head.engine"
   echo "differ the base's own suite, since the head's does not build over the base's engine" > "$t/bin/base.suite"
   check two-suites 1000 "$t/slices" 1
-  grep -q "^quick-gate: the base's binary: the base's own suite" "$t/out-two-suites/read.txt" && ! grep -q "leaned" "$t/out-two-suites/read.txt" \
-    || { echo "quick-gate self-test: two suites were held to a lean" >&2; sed 's/^/  /' "$t/out-two-suites/read.txt" >&2; fails=1; }
+  grep -q "^perf-gate: the base's binary: the base's own suite" "$t/out-two-suites/read.txt" && ! grep -q "leaned" "$t/out-two-suites/read.txt" \
+    || { echo "perf-gate self-test: two suites were held to a lean" >&2; sed 's/^/  /' "$t/out-two-suites/read.txt" >&2; fails=1; }
   rm "$t/bin/head.lean" "$t/bin/head.engine"
   echo "same the base's suite is the head's, bench/ one tree at both" > "$t/bin/base.suite"
   # No word of the suite, or a word the read has none for, is no verdict.
   for word in none bogus; do
     cp -r "$t/out-same" "$t/out-suite-$word" || exit 2
     if [ "$word" = none ]; then rm "$t/out-suite-$word/bin/base.suite"; else echo "one suite" > "$t/out-suite-$word/bin/base.suite"; fi
-    QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-suite-$word" sh "$self" read > "$t/suite-$word.txt" 2>&1
+    PERF_SLICES="$t/slices" PERF_OUT="$t/out-suite-$word" sh "$self" read > "$t/suite-$word.txt" 2>&1
     [ $? -eq 2 ] && grep -q "does not say which suite the base's binary carries" "$t/suite-$word.txt" \
-      || { echo "quick-gate self-test: a read with $word word of the base's suite ran" >&2; sed 's/^/  /' "$t/suite-$word.txt" >&2; fails=1; }
+      || { echo "perf-gate self-test: a read with $word word of the base's suite ran" >&2; sed 's/^/  /' "$t/suite-$word.txt" >&2; fails=1; }
   done
   # A pass the head alone names, which slows the read after it: the
   # head's rounds run its row less that pass, the base's its row, the
@@ -444,219 +444,219 @@ STUB
   echo load,read,multi > "$t/bin/head.passes"
   echo load,read,multi > "$t/bin/liar.passes"
   check headpass 1000 "$t/slices" 0
-  grep -q "^quick-gate: the pass multi is the head's alone: left out of the pairing" "$t/out-headpass/read.txt" \
+  grep -q "^perf-gate: the pass multi is the head's alone: left out of the pairing" "$t/out-headpass/read.txt" \
     && grep -q "^head_args --without multi$" "$t/out-headpass/slices/s1-base-first/sitting.txt" \
     && ! grep -q -e "--passes" -e "--without" -e "mixes-threaded" "$t/out-headpass/slices/s1-base-first/1-base.out" "$t/out-headpass/slices/s1-base-first/1-base.err" \
     && ! grep -q "^process .*--passes" "$t"/out-headpass/slices/*/sitting.txt \
     && ! grep -q '"multi"' "$t"/out-headpass/slices/s1-base-first/1-head.row/passes/quick/*.json \
     && ! grep -q '"threads-A"' "$t"/out-headpass/slices/*/1-head.row/passes/quick/*.json "$t"/out-headpass/slices/*/1-base.row/quick/*.json \
-    || { echo "quick-gate self-test: a pass the head alone names was not left out and said" >&2; sed 's/^/  /' "$t/out-headpass/read.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a pass the head alone names was not left out and said" >&2; sed 's/^/  /' "$t/out-headpass/read.txt" >&2; fails=1; }
   echo load,read,multi > "$t/bin/base.passes"
   check bothpass 1000 "$t/slices" 0
   ! grep -q "left out of the pairing" "$t/out-bothpass/read.txt" \
     && ! grep -q -e "--passes" -e "head_args" "$t/out-bothpass/slices/s1-base-first/sitting.txt" \
     && grep -q '"multi"' "$t"/out-bothpass/slices/s1-base-first/1-head.row/quick/*.json \
-    || { echo "quick-gate self-test: a pass both builds name was not run" >&2; sed 's/^/  /' "$t/out-bothpass/read.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a pass both builds name was not run" >&2; sed 's/^/  /' "$t/out-bothpass/read.txt" >&2; fails=1; }
   # Sittings whose head ran other passes than this read's builds call for
   # are no verdict: here the base has lost the pass since they ran.
   rm "$t/out-bothpass/bin/base.passes"
-  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-bothpass" QUICK_ROUNDS=10 sh "$self" read > "$t/out-bothpass/read2.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$t/out-bothpass" PERF_ROUNDS=10 sh "$self" read > "$t/out-bothpass/read2.txt" 2>&1
   [ $? -eq 2 ] && grep -q "ran its head with 'the whole row', where this read's builds want '--without multi'" "$t/out-bothpass/read2.txt" \
-    || { echo "quick-gate self-test: sittings of other passes were read" >&2; sed 's/^/  /' "$t/out-bothpass/read2.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: sittings of other passes were read" >&2; sed 's/^/  /' "$t/out-bothpass/read2.txt" >&2; fails=1; }
   # A pass the base alone names cannot be taken out of it: no sitting.
   rm "$t/bin/head.passes" "$t/bin/liar.passes"
   echo load,read,multi > "$t/bin/base.passes"
   o="$t/out-basepass"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > "$o/slice.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=2 PERF_SLICE=s2 sh "$self" slice > "$o/slice.txt" 2>&1
   [ $? -eq 2 ] && grep -q "the base names passes the head does not ( multi)" "$o/slice.txt" \
-    || { echo "quick-gate self-test: a pass the base alone names ran" >&2; sed 's/^/  /' "$o/slice.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a pass the base alone names ran" >&2; sed 's/^/  /' "$o/slice.txt" >&2; fails=1; }
   rm "$t/bin/base.passes"
   # A build that does not say its passes is no sitting.
   o="$t/out-mute"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
   sed 's/the passes are/the passes were/' "$o/bin/base" > "$o/bin/b" && mv "$o/bin/b" "$o/bin/base" && chmod +x "$o/bin/base" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > "$o/slice.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=2 PERF_SLICE=s2 sh "$self" slice > "$o/slice.txt" 2>&1
   [ $? -eq 2 ] && grep -q "does not say which passes it runs" "$o/slice.txt" \
-    || { echo "quick-gate self-test: a build that names no pass ran" >&2; fails=1; }
+    || { echo "perf-gate self-test: a build that names no pass ran" >&2; fails=1; }
   rm -f "$t/bin/head.passes" "$t/bin/base.passes" "$t/bin/liar.passes"
   # A head the rounds cannot resolve in one arm is printed and passes,
   # the line saying what the pass saw: the cells held within a tenth,
   # and the widths of the rest.
   echo supdb-b > "$t/bin/head.swing"
   check swing 1000 "$t/slices" 0
-  grep -q " unresolved$" "$t/out-swing/read.txt" || { echo "quick-gate self-test: the unresolved cells not printed" >&2; fails=1; }
+  grep -q " unresolved$" "$t/out-swing/read.txt" || { echo "perf-gate self-test: the unresolved cells not printed" >&2; fails=1; }
   grep -q "^8 engine cells: 0 worse; 4 held within a tenth, 0 better by more than a tenth; 4 unresolved, a loss under their half-widths not seen: median " "$t/out-swing/read.txt" \
     && grep -q "^no loss the rounds can see$" "$t/out-swing/read.txt" \
-    || { echo "quick-gate self-test: the pass does not say what it saw" >&2; sed 's/^/  /' "$t/out-swing/read.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: the pass does not say what it saw" >&2; sed 's/^/  /' "$t/out-swing/read.txt" >&2; fails=1; }
   # A head the rounds resolve in no engine cell is not judged to a tenth:
   # no verdict, and no pass.
   : > "$t/bin/head.swing"
   check swing-all 1000 "$t/slices" 2
   grep -q "not judged to a tenth: not one of the 8 engine cells" "$t/out-swing-all/read.txt" && ! grep -q "^no loss the rounds can see$" "$t/out-swing-all/read.txt" \
-    || { echo "quick-gate self-test: a read that saw a tenth nowhere passed" >&2; sed 's/^/  /' "$t/out-swing-all/read.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a read that saw a tenth nowhere passed" >&2; sed 's/^/  /' "$t/out-swing-all/read.txt" >&2; fails=1; }
   rm "$t/bin/head.swing"
   # An arm both plans name that one build fails to run did not run.
   echo supdb-b > "$t/bin/base.refuse"
   o="$t/out-refused"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > /dev/null 2>&1
-  [ $? -eq 2 ] || { echo "quick-gate self-test: a base that failed an arm ran" >&2; fails=1; }
+  PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=2 PERF_SLICE=s2 sh "$self" slice > /dev/null 2>&1
+  [ $? -eq 2 ] || { echo "perf-gate self-test: a base that failed an arm ran" >&2; fails=1; }
   # A base whose source has no `--print-plan` is never asked for one, and
   # runs the head's plan: the same refusal ends its sitting.
   : > "$t/bin/base.stale"
   echo no > "$t/bin/base.plans"
   o="$t/out-stale-base"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 sh "$self" slice > /dev/null 2>&1
-  [ $? -eq 2 ] || { echo "quick-gate self-test: a base with no plan skipped the head's arm" >&2; fails=1; }
+  PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=2 PERF_SLICE=s2 sh "$self" slice > /dev/null 2>&1
+  [ $? -eq 2 ] || { echo "perf-gate self-test: a base with no plan skipped the head's arm" >&2; fails=1; }
   rm "$t/bin/base.refuse"
   check stale-plan 1000 "$t/slices" 0
-  [ -e "$t/out-stale-plan/bin/base.asked" ] && { echo "quick-gate self-test: a base with no plan was run for one" >&2; fails=1; }
+  [ -e "$t/out-stale-plan/bin/base.asked" ] && { echo "perf-gate self-test: a base with no plan was run for one" >&2; fails=1; }
   rm "$t/bin/base.stale"
   echo yes > "$t/bin/base.plans"
   # No word of the base's plan is no verdict.
   cp -r "$t/out-same" "$t/out-unplanned" && rm "$t/out-unplanned/bin/base.plans" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-unplanned" sh "$self" read > "$t/unplanned.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$t/out-unplanned" sh "$self" read > "$t/unplanned.txt" 2>&1
   [ $? -eq 2 ] && grep -q "does not say whether the base has a plan" "$t/unplanned.txt" \
-    || { echo "quick-gate self-test: a base with no word of its plan was read" >&2; fails=1; }
+    || { echo "perf-gate self-test: a base with no word of its plan was read" >&2; fails=1; }
   # An arm the base's plan lacks is new, and one the head's lacks removed:
   # each printed and judged by nothing, the rest paired as before.
   echo supdb-a,lmdb-c,zz > "$t/bin/base.roster"
   # An arm the base names and the head does not is declared removed with
   # its reason, or the read is no verdict.
   check new 1000 "$t/slices" 2
-  grep -q "declared removed nowhere.* zz" "$t/out-new/read.txt" || { echo "quick-gate self-test: an undeclared removed arm was read" >&2; fails=1; }
+  grep -q "declared removed nowhere.* zz" "$t/out-new/read.txt" || { echo "perf-gate self-test: an undeclared removed arm was read" >&2; fails=1; }
   printf 'arm zz  # the change retires it\n' > "$t/removed-arm"
-  QUICK_REMOVED="$t/removed-arm" QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-new" sh "$self" read > "$t/out-new/read.txt" 2>&1
-  [ $? -eq 0 ] || { echo "quick-gate self-test: a declared removed arm was refused" >&2; sed 's/^/  /' "$t/out-new/read.txt" >&2; fails=1; }
+  PERF_REMOVED="$t/removed-arm" PERF_SLICES="$t/slices" PERF_OUT="$t/out-new" sh "$self" read > "$t/out-new/read.txt" 2>&1
+  [ $? -eq 0 ] || { echo "perf-gate self-test: a declared removed arm was refused" >&2; sed 's/^/  /' "$t/out-new/read.txt" >&2; fails=1; }
   grep -q "supdb-b is new" "$t/out-new/read.txt" && grep -q "zz is removed, declared" "$t/out-new/read.txt" \
-    || { echo "quick-gate self-test: the new and removed arms not named" >&2; fails=1; }
+    || { echo "perf-gate self-test: the new and removed arms not named" >&2; fails=1; }
   printf 'arm zz\n' > "$t/removed-arm"
-  QUICK_REMOVED="$t/removed-arm" QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-new" sh "$self" read > /dev/null 2>&1
-  [ $? -eq 2 ] || { echo "quick-gate self-test: an arm declared removed with no reason was read" >&2; fails=1; }
+  PERF_REMOVED="$t/removed-arm" PERF_SLICES="$t/slices" PERF_OUT="$t/out-new" sh "$self" read > /dev/null 2>&1
+  [ $? -eq 2 ] || { echo "perf-gate self-test: an arm declared removed with no reason was read" >&2; fails=1; }
   printf 'arm zz  # the change retires it\narm supdb-a  # a mistake\n' > "$t/removed-arm"
-  QUICK_REMOVED="$t/removed-arm" QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-new" sh "$self" read > "$t/kept.txt" 2>&1
-  [ $? -eq 2 ] && grep -q "still named by the head: supdb-a" "$t/kept.txt" || { echo "quick-gate self-test: a declared arm the head names was read" >&2; fails=1; }
-  grep -q "^supdb-b " "$t/out-new/read.txt" && { echo "quick-gate self-test: a new arm was judged" >&2; fails=1; }
-  [ -d "$t/out-new/slices/s2-base-first" ] && { echo "quick-gate self-test: a new arm's slice ran" >&2; fails=1; }
+  PERF_REMOVED="$t/removed-arm" PERF_SLICES="$t/slices" PERF_OUT="$t/out-new" sh "$self" read > "$t/kept.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "still named by the head: supdb-a" "$t/kept.txt" || { echo "perf-gate self-test: a declared arm the head names was read" >&2; fails=1; }
+  grep -q "^supdb-b " "$t/out-new/read.txt" && { echo "perf-gate self-test: a new arm was judged" >&2; fails=1; }
+  [ -d "$t/out-new/slices/s2-base-first" ] && { echo "perf-gate self-test: a new arm's slice ran" >&2; fails=1; }
   rm "$t/bin/base.roster"
   # Arms named by ARMS: the base's other arms are not of the row, and no
   # arm is removed.
   o="$t/out-armed"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
   for name in s1 s3; do
-    ARMS=supdb-a,lmdb-c QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name sh "$self" slice > /dev/null 2>&1 || exit 2
+    ARMS=supdb-a,lmdb-c PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=10 PERF_SLICE=$name sh "$self" slice > /dev/null 2>&1 || exit 2
   done
-  ARMS=supdb-a,lmdb-c QUICK_SLICES="$t/slices" QUICK_OUT="$o" sh "$self" read > "$o/read.txt" 2>&1
-  [ $? -eq 0 ] && ! grep -q "removed" "$o/read.txt" || { echo "quick-gate self-test: an arm outside ARMS read as removed" >&2; fails=1; }
+  ARMS=supdb-a,lmdb-c PERF_SLICES="$t/slices" PERF_OUT="$o" sh "$self" read > "$o/read.txt" 2>&1
+  [ $? -eq 0 ] && ! grep -q "removed" "$o/read.txt" || { echo "perf-gate self-test: an arm outside ARMS read as removed" >&2; fails=1; }
   printf 's1 10000 100000 supdb-a,lmdb-c\ns3 300000 300000 supdb-a,supdb-b,lmdb-c\n' > "$t/missing"
   check missing 1000 "$t/missing" 2
-  grep -q "in no slice: supdb-b 10000" "$t/out-missing/read.txt" || { echo "quick-gate self-test: the missing pair not named" >&2; fails=1; }
+  grep -q "in no slice: supdb-b 10000" "$t/out-missing/read.txt" || { echo "perf-gate self-test: the missing pair not named" >&2; fails=1; }
   printf 's1 10000 300000 supdb-a,lmdb-c\ns2 10000 100000 supdb-b\ns3 300000 300000 supdb-a,supdb-b,lmdb-c\n' > "$t/doubled"
   check doubled 1000 "$t/doubled" 2
-  grep -q "in two: .*supdb-a 300000" "$t/out-doubled/read.txt" || { echo "quick-gate self-test: the doubled pair not named" >&2; fails=1; }
+  grep -q "in two: .*supdb-a 300000" "$t/out-doubled/read.txt" || { echo "perf-gate self-test: the doubled pair not named" >&2; fails=1; }
   check unrun 1000 "$t/slices" 2 s2
   # Each sitting on a machine of its own reads as both on one; a slice
   # whose second sitting never ran is no verdict, and a sitting the gate
   # has no name for runs nothing.
   o="$t/out-apart"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && echo 1000 > "$o/bin/head.rate" || exit 2
-  for name in $(QUICK_SLICES="$t/slices" QUICK_OUT="$o" sh "$self" slices); do
+  for name in $(PERF_SLICES="$t/slices" PERF_OUT="$o" sh "$self" slices); do
     for first in head base; do
-      QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name QUICK_SITTING=$first sh "$self" slice > "$o/slice-$name-$first.txt" 2>&1 \
-        || { echo "quick-gate self-test: the sitting $name, $first first, did not run" >&2; sed 's/^/  /' "$o/slice-$name-$first.txt" >&2; exit 2; }
-      n=$(grep -c "^quick-gate: $name, .* first" "$o/slice-$name-$first.txt")
-      [ "$n" = 1 ] && grep -q "^quick-gate: $name, $first first" "$o/slice-$name-$first.txt" \
-        || { echo "quick-gate self-test: QUICK_SITTING=$first ran $n sittings of $name" >&2; fails=1; }
+      PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=10 PERF_SLICE=$name PERF_SITTING=$first sh "$self" slice > "$o/slice-$name-$first.txt" 2>&1 \
+        || { echo "perf-gate self-test: the sitting $name, $first first, did not run" >&2; sed 's/^/  /' "$o/slice-$name-$first.txt" >&2; exit 2; }
+      n=$(grep -c "^perf-gate: $name, .* first" "$o/slice-$name-$first.txt")
+      [ "$n" = 1 ] && grep -q "^perf-gate: $name, $first first" "$o/slice-$name-$first.txt" \
+        || { echo "perf-gate self-test: PERF_SITTING=$first ran $n sittings of $name" >&2; fails=1; }
     done
   done
-  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 sh "$self" read > "$o/read.txt" 2>&1
-  [ $? -eq 0 ] || { echo "quick-gate self-test: sittings run apart were not read" >&2; sed 's/^/  /' "$o/read.txt" >&2; fails=1; }
+  PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=10 sh "$self" read > "$o/read.txt" 2>&1
+  [ $? -eq 0 ] || { echo "perf-gate self-test: sittings run apart were not read" >&2; sed 's/^/  /' "$o/read.txt" >&2; fails=1; }
   rm -rf "$o/slices/s2-head-first" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 sh "$self" read > "$o/read2.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=10 sh "$self" read > "$o/read2.txt" 2>&1
   [ $? -eq 2 ] && grep -q "the slice s2 has no sitting head first" "$o/read2.txt" \
-    || { echo "quick-gate self-test: a slice short of a sitting run apart was read" >&2; sed 's/^/  /' "$o/read2.txt" >&2; fails=1; }
-  QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=2 QUICK_SLICE=s2 QUICK_SITTING=both sh "$self" slice > "$o/slice-bad.txt" 2>&1
+    || { echo "perf-gate self-test: a slice short of a sitting run apart was read" >&2; sed 's/^/  /' "$o/read2.txt" >&2; fails=1; }
+  PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=2 PERF_SLICE=s2 PERF_SITTING=both sh "$self" slice > "$o/slice-bad.txt" 2>&1
   [ $? -eq 2 ] && grep -q "no sitting named 'both'" "$o/slice-bad.txt" && [ ! -d "$o/slices/s2-head-first" ] \
-    || { echo "quick-gate self-test: a sitting with no name ran" >&2; fails=1; }
-  grep -q "the slice s2 has no sitting" "$t/out-unrun/read.txt" || { echo "quick-gate self-test: the unrun slice not named" >&2; fails=1; }
+    || { echo "perf-gate self-test: a sitting with no name ran" >&2; fails=1; }
+  grep -q "the slice s2 has no sitting" "$t/out-unrun/read.txt" || { echo "perf-gate self-test: the unrun slice not named" >&2; fails=1; }
   # A rung past the row's top is a pair outside the row.
   printf 's1 10000 100000 supdb-a,lmdb-c\ns2 10000 100000 supdb-b\ns3 300000 1000000 supdb-a,supdb-b,lmdb-c\n' > "$t/outside"
   check outside 1000 "$t/outside" 2
-  grep -q "not of the row: .*supdb-a 1000000" "$t/out-outside/read.txt" || { echo "quick-gate self-test: the pair outside the row not named" >&2; fails=1; }
+  grep -q "not of the row: .*supdb-a 1000000" "$t/out-outside/read.txt" || { echo "perf-gate self-test: the pair outside the row not named" >&2; fails=1; }
   echo 2 > "$t/bin/head.gate"
   check unread 1000 "$t/slices" 2
   # A gate that ended any other way, as a kill's 137 or a panic's 101, did
   # not run either.
   echo 137 > "$t/bin/head.gate"
   check killed-gate 1000 "$t/slices" 2
-  grep -q "the series' gate exited 137" "$t/out-killed-gate/read.txt" || { echo "quick-gate self-test: a gate's 137 read" >&2; fails=1; }
+  grep -q "the series' gate exited 137" "$t/out-killed-gate/read.txt" || { echo "perf-gate self-test: a gate's 137 read" >&2; fails=1; }
   echo 1 > "$t/bin/head.gate"
   # The red input holds the read: a liar no slower than the head fails the
   # gate before any verdict, and no liar is no verdict.
   cp -r "$t/out-same" "$t/out-honest" && : > "$t/out-honest/bin/liar.honest" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-honest" sh "$self" read > "$t/honest.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$t/out-honest" sh "$self" read > "$t/honest.txt" 2>&1
   [ $? -eq 1 ] && grep -q "a head a tenth slower by hand exited 0" "$t/honest.txt" && ! grep -q "^drift" "$t/honest.txt" \
-    || { echo "quick-gate self-test: a liar no slower than the head passed the red input" >&2; sed 's/^/  /' "$t/honest.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a liar no slower than the head passed the red input" >&2; sed 's/^/  /' "$t/honest.txt" >&2; fails=1; }
   # A liar whose read dies does not pass the red input.
   cp -r "$t/out-same" "$t/out-broken" && : > "$t/out-broken/bin/liar.broken" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-broken" sh "$self" read > "$t/broken.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$t/out-broken" sh "$self" read > "$t/broken.txt" 2>&1
   st=$?
-  [ "$st" -eq 2 ] && grep -q "quick-gate red: a head a tenth slower by hand exited 2 with 0 of 1 engine cells worse" "$t/broken.txt" && ! grep -q "^drift" "$t/broken.txt" \
-    || { echo "quick-gate self-test: a liar whose read died passed the red input ($st)" >&2; sed 's/^/  /' "$t/broken.txt" >&2; fails=1; }
+  [ "$st" -eq 2 ] && grep -q "perf-gate red: a head a tenth slower by hand exited 2 with 0 of 1 engine cells worse" "$t/broken.txt" && ! grep -q "^drift" "$t/broken.txt" \
+    || { echo "perf-gate self-test: a liar whose read died passed the red input ($st)" >&2; sed 's/^/  /' "$t/broken.txt" >&2; fails=1; }
   cp -r "$t/out-same" "$t/out-noliar" && rm "$t/out-noliar/bin/liar" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-noliar" sh "$self" read > "$t/noliar.txt" 2>&1
-  [ $? -eq 2 ] && grep -q "no liar binary" "$t/noliar.txt" || { echo "quick-gate self-test: a read with no liar ran" >&2; fails=1; }
-  grep -q "quick-gate red: 3 rounds a sitting; a tenth slower by hand under a moved suite reads 1 of 1 worse, 0 the rounds cannot tell from none; two builds of one engine under a moved suite pass; the head against itself passes; a sound gate fails each part of this input in at most 1 x 2^-6 = 1.56% of runs" "$t/out-same/read.txt" || { echo "quick-gate self-test: the red input's rounds not its family's" >&2; fails=1; }
+  PERF_SLICES="$t/slices" PERF_OUT="$t/out-noliar" sh "$self" read > "$t/noliar.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "no liar binary" "$t/noliar.txt" || { echo "perf-gate self-test: a read with no liar ran" >&2; fails=1; }
+  grep -q "perf-gate red: 3 rounds a sitting; a tenth slower by hand under a moved suite reads 1 of 1 worse, 0 the rounds cannot tell from none; two builds of one engine under a moved suite pass; the head against itself passes; a sound gate fails each part of this input in at most 1 x 2^-6 = 1.56% of runs" "$t/out-same/read.txt" || { echo "perf-gate self-test: the red input's rounds not its family's" >&2; fails=1; }
   # Two builds of one engine under a moved suite that read worse are a
   # report and fail nothing (here a liar deaf to being told to report as
   # measured); a read of that part that did not run fails the red input.
   cp -r "$t/out-same" "$t/out-deaf" && : > "$t/out-deaf/bin/liar.deaf" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-deaf" sh "$self" read > "$t/deaf.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$t/out-deaf" sh "$self" read > "$t/deaf.txt" 2>&1
   [ $? -eq 0 ] && grep -q "two builds of one engine under a moved suite read 1 of 1 engine cells worse: a report" "$t/deaf.txt" \
     && grep -q "two builds of one engine under a moved suite read 1 of 1 worse, a report;" "$t/deaf.txt" && grep -q "^drift" "$t/deaf.txt" \
-    || { echo "quick-gate self-test: two builds of one engine read worse were not a report" >&2; sed 's/^/  /' "$t/deaf.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: two builds of one engine read worse were not a report" >&2; sed 's/^/  /' "$t/deaf.txt" >&2; fails=1; }
   cp -r "$t/out-same" "$t/out-movedbad" && : > "$t/out-movedbad/bin/liar.movedbad" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-movedbad" sh "$self" read > "$t/movedbad.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$t/out-movedbad" sh "$self" read > "$t/movedbad.txt" 2>&1
   [ $? -eq 2 ] && grep -q "two builds of one engine, the suite moved, exited 2: the read did not run" "$t/movedbad.txt" && ! grep -q "^drift" "$t/movedbad.txt" \
-    || { echo "quick-gate self-test: a moved suite's part that did not run passed the red input" >&2; sed 's/^/  /' "$t/movedbad.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a moved suite's part that did not run passed the red input" >&2; sed 's/^/  /' "$t/movedbad.txt" >&2; fails=1; }
   # The red input's liar is read as one suite, as the verdict's head is.
   grep -q "^one suite in both builds" "$t/out-same/red/liar.txt" \
-    || { echo "quick-gate self-test: the red input's liar was not read as one suite" >&2; fails=1; }
+    || { echo "perf-gate self-test: the red input's liar was not read as one suite" >&2; fails=1; }
   # The red input's self-pairing that does not run fails the red input.
   cp -r "$t/out-same" "$t/out-selfbad" && : > "$t/out-selfbad/bin/head.selfbad" || exit 2
-  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-selfbad" sh "$self" read > "$t/selfbad.txt" 2>&1
+  PERF_SLICES="$t/slices" PERF_OUT="$t/out-selfbad" sh "$self" read > "$t/selfbad.txt" 2>&1
   [ $? -eq 2 ] && grep -q "the head against itself exited 2" "$t/selfbad.txt" \
-    || { echo "quick-gate self-test: a red input whose self-pairing did not run passed" >&2; sed 's/^/  /' "$t/selfbad.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a red input whose self-pairing did not run passed" >&2; sed 's/^/  /' "$t/selfbad.txt" >&2; fails=1; }
   # A quantity the base measures and the head does not: did not run, but
   # where the change declares it removed with its reason.
   : > "$t/bin/base.gone"
   check gone 1000 "$t/slices" 2
-  grep -q "the head never did" "$t/out-gone/read.txt" || { echo "quick-gate self-test: a cell the head lost was read" >&2; fails=1; }
+  grep -q "the head never did" "$t/out-gone/read.txt" || { echo "perf-gate self-test: a cell the head lost was read" >&2; fails=1; }
   printf 'load commit_p50_us  # folded into the p99\n' > "$t/removed"
-  QUICK_REMOVED="$t/removed" QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-gone" sh "$self" read > "$t/gone.txt" 2>&1
-  [ $? -eq 0 ] || { echo "quick-gate self-test: a declared removal was refused" >&2; sed 's/^/  /' "$t/gone.txt" >&2; fails=1; }
+  PERF_REMOVED="$t/removed" PERF_SLICES="$t/slices" PERF_OUT="$t/out-gone" sh "$self" read > "$t/gone.txt" 2>&1
+  [ $? -eq 0 ] || { echo "perf-gate self-test: a declared removal was refused" >&2; sed 's/^/  /' "$t/gone.txt" >&2; fails=1; }
   rm "$t/bin/base.gone"
   # A row beyond its slice's plan is no verdict.
   : > "$t/bin/head.extra"
   check extra 1000 "$t/slices" 2
-  grep -q "is not the plan" "$t/out-extra/read.txt" || { echo "quick-gate self-test: a row beyond its plan was read" >&2; fails=1; }
+  grep -q "is not the plan" "$t/out-extra/read.txt" || { echo "perf-gate self-test: a row beyond its plan was read" >&2; fails=1; }
   rm "$t/bin/head.extra"
   # A head whose row holds a phase that did no operation is no verdict,
   # though the series' gate, whose refusal it is, is a report here.
   : > "$t/bin/head.idle"
   check idle 1000 "$t/slices" 2
-  grep -q "holds a phase that did no operation: read ops of supdb-a at 10000" "$t/out-idle/read.txt" || { echo "quick-gate self-test: a phase that did no operation was read" >&2; sed 's/^/  /' "$t/out-idle/read.txt" >&2; fails=1; }
+  grep -q "holds a phase that did no operation: read ops of supdb-a at 10000" "$t/out-idle/read.txt" || { echo "perf-gate self-test: a phase that did no operation was read" >&2; sed 's/^/  /' "$t/out-idle/read.txt" >&2; fails=1; }
   rm "$t/bin/head.idle"
   # A base that is the head, byte for byte, paired nothing: no verdict.
   o="$t/out-onebuild"
   mkdir -p "$o" && cp -r "$t/bin" "$o/bin" && cp "$o/bin/head" "$o/bin/base" && echo 1000 > "$o/bin/head.rate" || exit 2
-  for name in $(QUICK_SLICES="$t/slices" QUICK_OUT="$o" sh "$self" slices); do
-    QUICK_SLICES="$t/slices" QUICK_OUT="$o" QUICK_ROUNDS=10 QUICK_SLICE=$name sh "$self" slice > /dev/null 2>&1
+  for name in $(PERF_SLICES="$t/slices" PERF_OUT="$o" sh "$self" slices); do
+    PERF_SLICES="$t/slices" PERF_OUT="$o" PERF_ROUNDS=10 PERF_SLICE=$name sh "$self" slice > /dev/null 2>&1
   done
-  QUICK_SLICES="$t/slices" QUICK_OUT="$o" sh "$self" read > "$o/read.txt" 2>&1
-  [ $? -eq 2 ] && grep -q "paired one binary with itself" "$o/read.txt" || { echo "quick-gate self-test: one build paired with itself was read" >&2; sed 's/^/  /' "$o/read.txt" >&2; fails=1; }
+  PERF_SLICES="$t/slices" PERF_OUT="$o" sh "$self" read > "$o/read.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "paired one binary with itself" "$o/read.txt" || { echo "perf-gate self-test: one build paired with itself was read" >&2; sed 's/^/  /' "$o/read.txt" >&2; fails=1; }
   # A class short of its window is not judged (the gate's 3): a report
   # here, as its regression is, and no failure of the read.
   echo 3 > "$t/bin/head.gate"
@@ -664,21 +664,21 @@ STUB
   echo 1 > "$t/bin/head.gate"
   # A base that is the head's own commit is refused where the builds are
   # made, before anything is built.
-  QUICK_BASE=$(git rev-parse HEAD) QUICK_OUT="$t/out-basehead" sh "$self" build > "$t/basehead.txt" 2>&1
+  PERF_BASE=$(git rev-parse HEAD) PERF_OUT="$t/out-basehead" sh "$self" build > "$t/basehead.txt" 2>&1
   [ $? -eq 2 ] && grep -q "is the head: nothing to pair" "$t/basehead.txt" && [ ! -e "$t/out-basehead/bin" ] \
-    || { echo "quick-gate self-test: a base that is the head was built" >&2; sed 's/^/  /' "$t/basehead.txt" >&2; fails=1; }
+    || { echo "perf-gate self-test: a base that is the head was built" >&2; sed 's/^/  /' "$t/basehead.txt" >&2; fails=1; }
   # A red input's read that ended in no verdict of its own -- a kill, a
   # command not found -- did not run: 2, never the 1 of a liar read wrong.
   [ "$(red_exit 0)$(red_exit 1)$(red_exit 2)$(red_exit 137)$(red_exit 127)" = 11222 ] \
-    || { echo "quick-gate self-test: a red input's read that did not run is not told from one read wrong" >&2; fails=1; }
+    || { echo "perf-gate self-test: a red input's read that did not run is not told from one read wrong" >&2; fails=1; }
   # A head built before `--print-plan` is no plan, and no verdict.
   check same-again 1000 "$t/slices" 0
   : > "$t/out-same-again/bin/head.stale"
-  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-same-again" sh "$self" read > "$t/stale.txt" 2>&1
-  [ $? -eq 2 ] && grep -q "printed no plan" "$t/stale.txt" || { echo "quick-gate self-test: a binary with no plan was read" >&2; fails=1; }
+  PERF_SLICES="$t/slices" PERF_OUT="$t/out-same-again" sh "$self" read > "$t/stale.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "printed no plan" "$t/stale.txt" || { echo "perf-gate self-test: a binary with no plan was read" >&2; fails=1; }
   [ -n "${QUICK_KEEP:-}" ] && echo "kept $t" >&2 || rm -rf "$t"
   [ "$fails" -eq 0 ] || exit 1
-  echo "quick-gate self-test: ok"
+  echo "perf-gate self-test: ok"
   exit 0
 fi
 
@@ -690,12 +690,12 @@ for b in "$out/bin/base" "$out/bin/head" "$out/bin/liar"; do
 done
 case "${1:-}" in
   build)
-    [ -n "${QUICK_BASE:-}" ] || { echo "quick-gate: build needs QUICK_BASE" >&2; exit 2; }
+    [ -n "${PERF_BASE:-}" ] || { echo "perf-gate: build needs PERF_BASE" >&2; exit 2; }
     # A base that is the head pairs one build with itself: every slice
     # would run and read green over nothing (a run on the branch the base
     # is taken from, whose merge-base with itself is its head).
-    if [ "$(git rev-parse --verify --quiet "$QUICK_BASE^{commit}")" = "$(git rev-parse HEAD)" ]; then
-      echo "quick-gate: the base $QUICK_BASE is the head: nothing to pair, and no verdict" >&2
+    if [ "$(git rev-parse --verify --quiet "$PERF_BASE^{commit}")" = "$(git rev-parse HEAD)" ]; then
+      echo "perf-gate: the base $PERF_BASE is the head: nothing to pair, and no verdict" >&2
       exit 2
     fi
     mkdir -p "$out/bin" || exit 2
@@ -703,7 +703,7 @@ case "${1:-}" in
     # The red input's build: the head's suite reporting its engine arms a
     # tenth slower (feature `liar`), in a target of its own.
     CARGO_TARGET_DIR="$(pwd -P)/target-liar" cargo build --release --bin bench --features liar || exit 2
-    base=$(sh scripts/pair-gate.sh --build-base "$QUICK_BASE") || exit 2
+    base=$(sh scripts/pair-gate.sh --build-base "$PERF_BASE") || exit 2
     # Without their debug information, which nothing here reads: the
     # binaries travel between the jobs of CI, at a few hundred megabytes
     # each with it.
@@ -719,7 +719,7 @@ case "${1:-}" in
     # Whether the base can give its plan, read from the source of the suite
     # it carries and never by running it: a binary from before
     # `--print-plan` takes the flag for nothing and measures a whole row.
-    from=$QUICK_BASE
+    from=$PERF_BASE
     [ "$(suites_of "$out/bin/base.suite")" = same ] && from=HEAD
     src=$(git show "$from:bench/src/main.rs") || exit 2
     if printf '%s\n' "$src" | grep -q -- '--print-plan'; then
@@ -727,26 +727,26 @@ case "${1:-}" in
     else
       echo no > "$out/bin/base.plans"
     fi
-    echo "quick-gate: head $(git rev-parse HEAD), base $QUICK_BASE, base's plan: $(cat "$out/bin/base.plans"); the base's binary: $(cut -d' ' -f2- "$out/bin/base.suite")"
+    echo "perf-gate: head $(git rev-parse HEAD), base $PERF_BASE, base's plan: $(cat "$out/bin/base.plans"); the base's binary: $(cut -d' ' -f2- "$out/bin/base.suite")"
     ;;
   slices)
     sed -n 's/^\([a-z][a-z0-9-]*\) .*/\1/p' "$slices"
     ;;
   slice)
-    name=${QUICK_SLICE:-}
-    line=$(grep "^$name " "$slices") || { echo "quick-gate: no slice named '$name' in $slices" >&2; exit 2; }
-    # Both sittings, or the one QUICK_SITTING names, on a machine of its
+    name=${PERF_SLICE:-}
+    line=$(grep "^$name " "$slices") || { echo "perf-gate: no slice named '$name' in $slices" >&2; exit 2; }
+    # Both sittings, or the one PERF_SITTING names, on a machine of its
     # own: the read takes a slice's two sittings from wherever they ran.
-    case "${QUICK_SITTING:-}" in
+    case "${PERF_SITTING:-}" in
       '') sittings="base head" ;;
-      base | head) sittings=$QUICK_SITTING ;;
+      base | head) sittings=$PERF_SITTING ;;
       *)
-        echo "quick-gate: no sitting named '$QUICK_SITTING' (base or head, first)" >&2
+        echo "perf-gate: no sitting named '$PERF_SITTING' (base or head, first)" >&2
         exit 2
         ;;
     esac
     for b in base head; do
-      [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
+      [ -x "$out/bin/$b" ] || { echo "perf-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
     done
     # shellcheck disable=SC2086
     set -- $line
@@ -754,7 +754,7 @@ case "${1:-}" in
     all=$(paired "$out/bin/head" "$out/bin/base") || exit 2
     arms=$(within "$4" "$all")
     if [ -z "$arms" ]; then
-      echo "quick-gate: $name holds no arm of this row"
+      echo "perf-gate: $name holds no arm of this row"
       exit 0
     fi
     # The pairs every round's rows are held to: the slice's plan.
@@ -763,14 +763,14 @@ case "${1:-}" in
     # The head runs its row less the passes the base does not name
     # (`left_out`); the base runs its row.
     less=$(left_out "$out/bin/head" "$out/bin/base") || exit 2
-    [ -n "$less" ] && echo "quick-gate: $name: the head runs $less, which the base does not name" >&2
+    [ -n "$less" ] && echo "perf-gate: $name: the head runs $less, which the base does not name" >&2
     for first in $sittings; do
-      echo "quick-gate: $name, $first first, $(date -u +%T)" >&2
+      echo "perf-gate: $name, $first first, $(date -u +%T)" >&2
       # shellcheck disable=SC2086
       python3 scripts/alternate.py run "$out/bin/base" "$out/bin/head" "$out/slices/$name-$first-first" \
         --first "$first" --rounds "$rounds" --plan "$out/plans/$name.txt" --head-args "$less" \
         -- run $common --top "$top" --bottom "$bottom" --arms "$arms" \
-        || { echo "quick-gate: the sitting $name, $first first, did not run" >&2; exit 2; }
+        || { echo "perf-gate: the sitting $name, $first first, did not run" >&2; exit 2; }
     done
     ;;
   red)
@@ -787,7 +787,7 @@ case "${1:-}" in
     # the head's own row), so a red that passes is one the read's own
     # count let through.
     for b in head liar; do
-      [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
+      [ -x "$out/bin/$b" ] || { echo "perf-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
     done
     red="$out/red"
     rm -rf "$red" && mkdir -p "$red" || exit 2
@@ -796,7 +796,7 @@ case "${1:-}" in
     opts="--top 10000 --bottom 10000 --arms supdb"
     # shellcheck disable=SC2086
     "$out/bin/head" run $common $opts --out "$red/probe.row" > "$red/probe.out" 2> "$red/probe.err" \
-      || { echo "quick-gate red: the probe did not run; see $red/probe.err" >&2; exit 2; }
+      || { echo "perf-gate red: the probe did not run; see $red/probe.err" >&2; exit 2; }
     n=$(python3 scripts/alternate.py least "$red/probe.row") || exit 2
     # The engine cells the red's plan has, from the probe's row: the
     # family its line counts the liar's verdicts over.
@@ -820,7 +820,7 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
         # shellcheck disable=SC2086
         python3 scripts/alternate.py run "$out/bin/head" "$b" "$red/$pair-$first-first" --first "$first" \
           --rounds "$n" --plan "$red/plan.txt" $set -- run $common $opts \
-          || { echo "quick-gate red: the $pair sitting, $first first, did not run" >&2; exit 2; }
+          || { echo "perf-gate red: the $pair sitting, $first first, did not run" >&2; exit 2; }
       done
       # shellcheck disable=SC2086
       python3 scripts/alternate.py read $how "$red/$pair-base-first" "$red/$pair-head-first" > "$red/$pair.txt" 2> "$red/$pair.err"
@@ -849,9 +849,9 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
     # shellcheck disable=SC2154
     if [ "$liar_st" -ne 1 ] || [ "$within" -ne 0 ] || [ "$worse" -eq 0 ]; then
       if [ "$liar_st" -eq 1 ] && [ "$within" -ne 0 ] && [ "$worse" -ne 0 ]; then
-        echo "quick-gate red: the liar's part: $within of its $m engine cells read within a tenth, which a sound gate does in at most $half of runs" >&2
+        echo "perf-gate red: the liar's part: $within of its $m engine cells read within a tenth, which a sound gate does in at most $half of runs" >&2
       fi
-      echo "quick-gate red: a head a tenth slower by hand exited $liar_st with $worse of $m engine cells worse and $within within a tenth or better, where it must exit 1 with some worse and none within" >&2
+      echo "perf-gate red: a head a tenth slower by hand exited $liar_st with $worse of $m engine cells worse and $within within a tenth or better, where it must exit 1 with some worse and none within" >&2
       sed 's/^/  /' "$red/liar.txt" >&2
       # A read that did not run is told from one that read the liar
       # wrong: both fail (`red_exit`).
@@ -868,23 +868,23 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       1)
         mw=$(awk '$1 ~ /^supdb/ && $NF == "WORSE" {n++} END {print n + 0}' "$red/moved.txt")
         moved="read $mw of $m worse, a report"
-        echo "quick-gate red: two builds of one engine under a moved suite read $mw of $m engine cells worse: a report, which fails nothing until the binary of one engine source reads alike" >&2
+        echo "perf-gate red: two builds of one engine under a moved suite read $mw of $m engine cells worse: a report, which fails nothing until the binary of one engine source reads alike" >&2
         awk '$1 ~ /^supdb/ && $NF == "WORSE"' "$red/moved.txt" | sed 's/^/  /' >&2
         ;;
       *)
-        echo "quick-gate red: two builds of one engine, the suite moved, exited $moved_st: the read did not run" >&2
+        echo "perf-gate red: two builds of one engine, the suite moved, exited $moved_st: the read did not run" >&2
         sed 's/^/  /' "$red/moved.txt" >&2
         exit "$(red_exit "$moved_st")"
         ;;
     esac
     # shellcheck disable=SC2154
     if [ "$self_st" -ne 0 ]; then
-      [ "$self_st" -eq 1 ] && echo "quick-gate red: the head's part: a cell of the head against itself read worse, which a sound gate does in at most $half of runs" >&2
-      echo "quick-gate red: the head against itself exited $self_st, not 0" >&2
+      [ "$self_st" -eq 1 ] && echo "perf-gate red: the head's part: a cell of the head against itself read worse, which a sound gate does in at most $half of runs" >&2
+      echo "perf-gate red: the head against itself exited $self_st, not 0" >&2
       sed 's/^/  /' "$red/self.txt" >&2
       exit "$(red_exit "$self_st")"
     fi
-    echo "quick-gate red: $n rounds a sitting; a tenth slower by hand under a moved suite reads $worse of $m worse, $open the rounds cannot tell from none; two builds of one engine under a moved suite $moved; the head against itself passes; a sound gate fails each part of this input in at most $half of runs"
+    echo "perf-gate red: $n rounds a sitting; a tenth slower by hand under a moved suite reads $worse of $m worse, $open the rounds cannot tell from none; two builds of one engine under a moved suite $moved; the head against itself passes; a sound gate fails each part of this input in at most $half of runs"
     ;;
   read)
     # The red input first: a verdict the gate has not been shown to give
@@ -892,13 +892,13 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
     sh "$self" red || exit $?
     head="$out/bin/head"
     for b in base head; do
-      [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
+      [ -x "$out/bin/$b" ] || { echo "perf-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
     done
     suites=$(suites_of "$out/bin/base.suite") || exit 2
-    echo "quick-gate: the base's binary: $(cut -d' ' -f2- "$out/bin/base.suite")"
+    echo "perf-gate: the base's binary: $(cut -d' ' -f2- "$out/bin/base.suite")"
     all=$(paired "$head" "$out/bin/base") || exit 2
     while read -r a; do
-      [ -n "$a" ] && echo "quick-gate: $a is new, with no base to pair it with: judged by nothing"
+      [ -n "$a" ] && echo "perf-gate: $a is new, with no base to pair it with: judged by nothing"
     done < "$out/new.txt"
     # An arm the head lost is a removal the change declares, with its
     # reason, or a check that did not run: a head built without a
@@ -909,13 +909,13 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
     while read -r a; do
       [ -n "$a" ] || continue
       if grep -q "^arm $a[[:space:]][[:space:]]*#[[:space:]]*[^[:space:]]" "$removed" 2>/dev/null; then
-        echo "quick-gate: $a is removed, declared in $removed: judged by nothing"
+        echo "perf-gate: $a is removed, declared in $removed: judged by nothing"
       else
         undeclared="$undeclared $a"
       fi
     done < "$out/removed.txt"
     if [ -n "$undeclared" ]; then
-      echo "quick-gate: arms the base names and the head does not, declared removed nowhere ($removed, \`arm NAME  # why\`):$undeclared" >&2
+      echo "perf-gate: arms the base names and the head does not, declared removed nowhere ($removed, \`arm NAME  # why\`):$undeclared" >&2
       exit 2
     fi
     kept=""
@@ -923,15 +923,15 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       echo ",$all," | grep -q ",$a," && kept="$kept $a"
     done
     if [ -n "$kept" ]; then
-      echo "quick-gate: declared removed and still named by the head:$kept" >&2
+      echo "perf-gate: declared removed and still named by the head:$kept" >&2
       exit 2
     fi
-    [ -n "$all" ] || { echo "quick-gate: no arm of the row is in both builds" >&2; exit 2; }
+    [ -n "$all" ] || { echo "perf-gate: no arm of the row is in both builds" >&2; exit 2; }
     # The passes one build alone names: left out of every sitting, and
     # said here, since the pairing judges nothing of them.
     less=$(left_out "$head" "$out/bin/base") || exit 2
     while read -r p; do
-      [ -n "$p" ] && echo "quick-gate: the pass $p is the head's alone: left out of the pairing, which runs what both builds run, and judged by nothing"
+      [ -n "$p" ] && echo "perf-gate: the pass $p is the head's alone: left out of the pairing, which runs what both builds run, and judged by nothing"
     done < "$out/left-out.txt"
     plan "$head" --arms "$all" > "$out/want-plan.txt" || exit 2
     sort "$out/want-plan.txt" > "$out/want.txt" || exit 2
@@ -944,11 +944,11 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       plan "$head" --top "$top" --bottom "$bottom" --arms "$arms" >> "$out/got.txt" || exit 2
       for first in base head; do
         d="$out/slices/$name-$first-first"
-        [ -d "$d" ] || { echo "quick-gate: the slice $name has no sitting $first first ($d)" >&2; exit 2; }
+        [ -d "$d" ] || { echo "perf-gate: the slice $name has no sitting $first first ($d)" >&2; exit 2; }
         # The sitting ran the passes this read names, by its own record.
         ran=$(sed -n 's/^head_args //p' "$d/sitting.txt" 2>/dev/null)
         if [ "$ran" != "$less" ] || grep -q '^process .*--passes' "$d/sitting.txt"; then
-          echo "quick-gate: the sitting $d ran its head with '${ran:-the whole row}', where this read's builds want '${less:-the whole row}', or named its passes" >&2
+          echo "perf-gate: the sitting $d ran its head with '${ran:-the whole row}', where this read's builds want '${less:-the whole row}', or named its passes" >&2
           exit 2
         fi
         dirs="$dirs $d"
@@ -959,7 +959,7 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
     outside=$(sort -u "$out/got-sorted.txt" | comm -13 "$out/want.txt" -)
     doubled=$(uniq -d "$out/got-sorted.txt")
     if [ -n "$missing" ] || [ -n "$outside" ] || [ -n "$doubled" ]; then
-      echo "quick-gate: the slices are not the row" >&2
+      echo "perf-gate: the slices are not the row" >&2
       [ -n "$missing" ] && echo "  in no slice: $(echo "$missing" | paste -sd, -)" >&2
       [ -n "$outside" ] && echo "  not of the row: $(echo "$outside" | paste -sd, -)" >&2
       [ -n "$doubled" ] && echo "  in two: $(echo "$doubled" | paste -sd, -)" >&2
@@ -983,7 +983,7 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       case $g in
         0 | 1 | 3) ;;
         *)
-          echo "quick-gate: the series' gate exited $g on $row" >&2
+          echo "perf-gate: the series' gate exited $g on $row" >&2
           exit 2
           ;;
       esac
@@ -994,13 +994,13 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
   all)
     sh "$self" build || exit $?
     for name in $(sh "$self" slices); do
-      QUICK_SLICE=$name sh "$self" slice || exit $?
+      PERF_SLICE=$name sh "$self" slice || exit $?
     done
     sh "$self" read
     exit $?
     ;;
   *)
-    echo "usage: quick-gate.sh build|slices|slice|red|read|all" >&2
+    echo "usage: perf-gate.sh build|slices|slice|red|read|all" >&2
     exit 2
     ;;
 esac

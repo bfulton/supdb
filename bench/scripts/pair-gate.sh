@@ -91,7 +91,7 @@ base_tree() {
 # build_base BASE: BASE's engine built in a worktree of its own, outside
 # the head's tree (`base_tree`), with a target of its own (CLAUDE.md), the
 # head's tree and target untouched; the binary's path on stdout. One
-# definition, the quick gate's as well (`pair-gate.sh --build-base BASE`).
+# definition, the perf gate's as well (`pair-gate.sh --build-base BASE`).
 #
 # The suite over it is the head's: where `bench/` differs between BASE and
 # the head, the head's committed `bench/` takes the place of the base's in

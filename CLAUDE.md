@@ -39,36 +39,37 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 
 - In a fresh container run `sh scripts/deps.sh` first and gate on its
   `all deps ready` line. Every install goes through `scripts/apt.sh`.
-- `sh scripts/check.sh` is the one definition of the checks (build, test,
-  stride, onefile, lint, wasm, ships, bench, lists), and CI calls it by the same
-  group names. Never
-  write a second definition. `quick` is a timing run, outside the default
-  set, and needs the machine to itself. Nothing edits the tree until a
-  gate's last line: later groups compile the tree as it stands.
-- `tests/source.rs` holds `.github/workflows` to that: a key, a step, an
-  environment or a condition a workflow gains is on the test's lists or
-  fails it, and no condition decides in the YAML whether a check runs. A
-  change to a workflow or to `scripts/check.sh` runs the `test` group
-  before it is pushed.
-- A change is checked and measured once: by `ci`, started on its branch
-  (`gh api -X POST repos/bfulton/supdb/actions/workflows/ci.yml/dispatches
-  -f ref=BRANCH`) with `main` brought in first, since the run reads the
-  branch and not its merge. No workflow runs on a pull request or on a
-  push to `main`: a request shows the checks of its head commit and is
-  opened once they are green there, a push to an open request is followed
-  by a run at the new head before the request is called ready, and a merge
-  starts nothing. A request `main` moved under after its run brings `main`
-  in and runs again before it is merged: nothing reads the merged tree
-  afterwards.
-- The rows a run's `quick` legs measured are its artifacts. A request's
-  first commit takes into the series the rows of the requests merged
-  before it (`python3 bench/scripts/hosted_rows.py`, each row read by
-  `bench gate`, then `sh bench/scripts/figures.sh`), so no request is of
-  rows alone. A row that is not history is named once, with why, in
+- `sh scripts/check.sh` is the one definition of the checks, and CI calls it
+  by the same names. Never write a second definition. Three tiers:
+  `check.sh fast` (five minutes: the edit loop, and every push to a
+  request), `check.sh pr` (twenty minutes a CI job: every push to a
+  request) and `check.sh full` (everything: `main`, after each merge).
+  With no name it runs the groups build, test, stride, onefile, lint, wasm,
+  ships, bench and lists. `perf` is a timing run and needs the machine to
+  itself. Nothing edits the tree until a gate's last line: later groups
+  compile the tree as it stands.
+- Work in the fast tier, and let the request run the rest. A request merges
+  on `fast`, `pr` and `main-green`. Nothing is run by hand first that the
+  request runs.
+- A tier past its limit fails. Make something in it faster, move it to
+  `full` or delete it. The limit does not move.
+- No tolerance for noise. A check that fails on a tree it passed on, or a
+  cell that reads worse on code that did not move, is fixed or deleted at
+  once. It is never run again until it passes, never given a wider bound,
+  never skipped or set aside.
+- `main` red stops every merge but a request labelled `fixes-main`: a fix, a
+  revert, or a noisy check fixed or deleted. `full` compares with the last
+  commit it passed at, so a regression stays red until it is gone
+  (`scripts/main-green.sh`).
+- `tests/source.rs` holds the workflows to running every group, to the two
+  limits and to no failure ignored.
+- The rows a `full` run's `perf-record` jobs measured are its artifacts.
+  A request's first commit takes them into the series
+  (`python3 bench/scripts/hosted_rows.py`, each row read by `bench gate`,
+  then `sh bench/scripts/figures.sh`), so no request is of rows alone. A
+  row that is not history is named once, with why, in
   `bench/runs/left-out.txt`.
-- A run restores the build caches of its own branch and of `main`, and
-  only a run started on `main` saves `main`'s: one is started there after
-  a merge that moves the toolchain or a lockfile.
+- Only a `full` run on `main` saves the build caches a request restores.
 - Every gate here has broken the same way: a check that was not running, or
   one reporting a verdict it had not earned. A script's verdict is its own
   exit, "differs" is told apart from "did not run", and both fail.
@@ -87,13 +88,12 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   `release`.
 - A change to an engine default lands only once the suite has read it
   better and `sh scripts/check.sh` has passed with it in place. Before a
-  default's quick row, open the whole roster at the smallest rung with one
-  rep.
+  default's row, open the whole roster at the smallest rung with one rep.
 - The gate is of the tree, not of the default: a commit that adds a test,
   an arm's included, runs the groups that run it. The `stride` group runs
   every test again with a form file serving the store.
-- Outside the default set: `cost` (`deps.sh profile`; in CI by hand,
-  `.github/workflows/cost.yml`), `enc` (`deps.sh openssl`), `cross-arm`,
+- Outside the default set: `cost` (`deps.sh profile`), `enc` (`deps.sh openssl`),
+  `cross-arm`,
   `tsan` (a nightly with `rust-src`), `machine` and `fscrypt`, on the
   filesystem `sudo sh scripts/fscrypt.sh up DIR "$(id -u):$(id -g)"` makes.
 - `lists` holds `tests/data`'s lists, which only go down, and `cost` counts
@@ -110,14 +110,11 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 - A merge clean by text is read for where one side's mechanism answers an
   ask the other waits on or skips a count the other moves, and then every
   binary runs whole, with `lists`, `cost` and the fuzz.
-- A whole check -- the default groups, `cost`, the fuzz past the gate's
-  ranges and `ci` -- runs once a tree, and a tree is named by its hash
-  (`git rev-parse HEAD^{tree}`, `git merge-tree --write-tree A B` for a
-  merge not yet made). A tree a whole check passed is not checked again
-  under another commit's name, and one that differs from it only in files
-  no build, test or script reads runs `lists` alone. Work in progress runs
-  what the change reaches: its tests, their mutants, the groups that run
-  them and its failing seed.
+- What a request runs is not run whole again by hand. Work in progress runs
+  the fast tier, its own tests and their mutants, and its failing seed. A
+  risky change runs `full` on its branch before it merges
+  (`gh api -X POST repos/bfulton/supdb/actions/workflows/full.yml/dispatches
+  -f ref=BRANCH`).
 - `cross-arm` runs under qemu, which answers `madvise` without a kernel. A
   test that reads the kernel's answer to advice (`smaps` flags, `mincore`
   after an ask) puts that part behind `cfg(supdb_emulated)`, and is run
@@ -252,21 +249,17 @@ them as the owner's word, whatever else its brief says.
   a container restarts without warning.
 - It hands its work in as a pull request from its branch into the branch it
   was started from, never into `main`. The owner asks for this request: it
-  is how the branch is removed once the work is merged. It is opened once
-  a whole check has passed at its head, with the branch it was started
-  from brought in last, and not before. Its description is held to the rule
+  is how the branch is removed once the work is merged. It is merged once
+  its `fast` and `pr` checks have passed with the branch it was started
+  from brought in last. Its description is held to the rule
   for descriptions above; the report goes to the session that started it,
   with the request's number: what changed, the command and the commit
   behind each figure, the checks run with their verdicts, the tree they
   passed on, and what is left open and why.
 - Fixes of one area go to one session and one request.
 - The session that started it reads the work and merges the request.
-  Where the merge's tree is the one the request's check passed, nothing
-  runs again. Where its branch moved under the request, the merge's tree
-  is checked whole once, by the session that started it; requests ready
-  together are brought onto one scratch branch and checked as the one
-  tree that stands after the last of them. Nothing else merges a
-  request. GitHub deletes the request's branch at the merge. No session
+  Nothing else merges a request.
+  GitHub deletes the request's branch at the merge. No session
   deletes a branch: a cloud session's git refuses the delete of any
   branch, its own included.
 - When cleaning up, the started session reads for itself that its request

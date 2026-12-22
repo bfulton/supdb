@@ -1,7 +1,7 @@
 //! `bench run --print-plan`: the arms and the rungs a run would measure,
-//! as the run chooses them, and nothing measured. The quick gate splits a
+//! as the run chooses them, and nothing measured. The perf gate splits a
 //! row into slices by it and is held to covering the row
-//! (`scripts/quick-gate.sh`), so the plan it prints is the run's own.
+//! (`scripts/perf-gate.sh`), so the plan it prints is the run's own.
 
 use std::process::Command;
 use supdb_bench::engines;

@@ -1,4 +1,4 @@
-# The quick gate's slices (scripts/quick-gate.sh): NAME BOTTOM TOP ARMS.
+# The perf gate's slices (scripts/perf-gate.sh): NAME BOTTOM TOP ARMS.
 # Each slice is a pairing of its own, each of its two sittings on a runner
 # of its own, its rows the arms it names over the quick ladder's rungs
 # from BOTTOM to TOP; together they are the row, every arm at every rung

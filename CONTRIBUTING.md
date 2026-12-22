@@ -5,7 +5,8 @@
     git clone https://github.com/bfulton/supdb
     cd supdb
     cargo supdev setup             # what the checks need, installed where missing
-    cargo supdev check             # build, test, stride, onefile, lint, wasm, ships, bench, lists -- what CI runs
+    cargo supdev check fast        # the edit loop: five minutes at most
+    cargo supdev check pr          # what gates a merge; CI runs its parts side by side
     cargo supdev check lint        # or one group; `cargo supdev check --list` names them
 
 `supdev` is the developer command (`supdev/`), reached as `cargo supdev`
@@ -39,13 +40,11 @@ under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
 (`.gitattributes`), and `rg` passes over them unless the directory is named
 (`.ignore`). Two scales:
 
-- `quick` runs in every run of `ci`, on each of the three hosted
-  platforms, twenty to forty minutes. It gates the change against the last
-  ten rows of that runner's class in `bench/runs/`, and until a class has
-  ten rows it prints what it read against the rows there are and fails on
-  a killed pass alone.
+- `quick` is the small ladder. On `main`, after each merge, the `full`
+  workflow pairs it against the last green commit (`perf`) and takes one
+  row on each of the three hosted platforms (`perf-record`).
 - `full` sizes its ladder past the machine's memory and takes hours. Run it
-  on a quiet machine (`cargo supdev check quick` for the shape; `bench run
+  on a quiet machine (`bench run --scale quick` for the shape; `bench run
   --scale full` for the run), and commit the row if it is worth keeping:
 
       git add bench/runs/
@@ -60,19 +59,20 @@ moved and why in the description; the row's `sha` names the commit that
 produced it, so a suite change that moves a number draws a new band from
 the first rows after it and nothing has to be pinned.
 
-A change is checked and measured once, by `ci`, which runs where it is
-started on a branch and on a tag, and on no pull request and no push to
-`main`. Merge `main` into your branch, start `ci` on it (Actions, `ci`,
-"Run workflow", your branch) and open the pull request when the run is
-green: the request shows its head commit's checks and runs none of its
-own, and its merge starts nothing. A pull request from a fork is run by a
-maintainer, on a branch of this repository.
+Every push to a request runs two tiers, and both gate its merge: `fast`,
+five minutes, and `pr`, twenty. A tier past its limit fails. Each merge to
+`main` runs `full`: every platform, every shape a store is kept in, the race
+checkers, the long fuzz and the benchmarks. While the last `full` run is red
+nothing merges but a request labelled `fixes-main`.
 
-The rows the run measured are its artifacts, and they are committed with
-the next change, in its first commit: `python3 bench/scripts/hosted_rows.py`
-takes the rows of the requests merged since, and `sh
-bench/scripts/figures.sh` redraws the figures. A row from a machine that
-was disturbed is left out, by a line in `bench/runs/left-out.txt`.
+A check that fails without a cause in the change is fixed or deleted, not
+run again.
+
+A `full` run's rows are its artifacts, and they are committed with the next
+change, in its first commit: `python3 bench/scripts/hosted_rows.py` takes
+the rows of the requests merged since, and `sh bench/scripts/figures.sh`
+redraws the figures. A row from a machine that was disturbed is left out, by
+a line in `bench/runs/left-out.txt`.
 
 ## What goes where
 

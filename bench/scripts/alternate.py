@@ -634,7 +634,7 @@ def removed_of(path):
         with open(path) as f:
             for line in f:
                 body, _, why = line.partition("#")
-                # An arm's removal is the gate's to read (`quick-gate.sh`).
+                # An arm's removal is the gate's to read (`perf-gate.sh`).
                 if body.strip() and not body.strip().startswith("arm "):
                     if not why.strip():
                         raise Refused(f"{path}: `{body.strip()}` is declared removed with no reason")

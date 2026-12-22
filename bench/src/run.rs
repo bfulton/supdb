@@ -758,8 +758,8 @@ fn liar_honest() -> bool {
 /// `ab`'s tables (`reported`) and a row's samples (`Samples::push`) alike.
 /// Under `SUPDB_LIAR_HONEST` the liar build reports as measured: a second
 /// build of the head's engine whose suite differs from the head's by the
-/// liar's code, the quick gate's red input's other control
-/// (`bench/scripts/quick-gate.sh red`).
+/// liar's code, the perf gate's red input's other control
+/// (`bench/scripts/perf-gate.sh red`).
 pub fn lied(arm: &str, quantity: &str, v: f64) -> f64 {
     if !cfg!(feature = "liar") || gate::is_comparator(arm) || arm == FLOOR_ARM || liar_honest() {
         return v;
