@@ -1,8 +1,40 @@
 # Supdb
 
-Supdb is a storage engine that selects the fastest layout for each workload. It wins most performance benchmarks, at the cost of more stored bytes and more code. Coding agents manage the necessary complexity and hill climb toward a general engine that outperforms specialists on their own terrain.
+[![main](https://github.com/bfulton/supdb/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/bfulton/supdb/actions/workflows/main.yml)
+
+Supdb is an embedded storage engine for Rust that selects the fastest layout for each workload. It wins most performance benchmarks, at the cost of more stored bytes and more code. Coding agents manage the necessary complexity and hill climb toward a general engine that outperforms specialists on their own terrain.
+
+A key holds one value or an ordered list of them. The store is a log-structured merge-tree read through `mmap`, with one writer, any number of reader threads, snapshots, atomic batches, and a commit that is durable when it returns.
+
+## Usage
+
+```toml
+[dependencies]
+supdb = { git = "https://github.com/bfulton/supdb" }
+```
+
+```rust
+use supdb::{Db, Options};
+
+let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
+
+db.put(b"config", b"v2");                  // one value for a key
+db.append(b"user:42", b"logged in");       // or many
+db.append(b"user:42", b"opened report");
+db.commit()?;                              // durable when this returns
+
+db.read_all(b"user:42", |value| println!("{}", String::from_utf8_lossy(value)))?;
+db.scan_prefix(b"user:", 100, |key, value| println!("{key:?} {value:?}"))?;
+db.close()?;
+```
+
+The [usage guide](docs/rust.md) covers transactions, reader threads, snapshots, checkpoints, errors, and what each sync policy promises. A store can be [encrypted](docs/encryption.md).
+
+The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and macOS. Choosing a layout at run time and encrypting a live store need Linux. The reader alone also runs in a browser. C, Python, and JavaScript bindings are on the [roadmap](ROADMAP.md).
 
 ## Results
+
+![Supdb, LMDB and RocksDB from ten thousand to a million keys: loads, point reads, scans, three YCSB mixes and the open after a crash](docs/figures/full/latest/full-overview.svg)
 
 | Competitor | Won | Mixed win | Level | Mixed loss | Lost |
 |---|---|---|---|---|---|
@@ -33,35 +65,20 @@ On today's suite at 10K to 300K keys, the first version wins 8% of cells, and to
 
 Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands). It ensures that a change improves the cells it targets and hurts no other. The only things a change may spend are stored bytes and recovery time.
 
+## How it is tested
+
+- **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every acknowledged commit must be there after.
+- **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
+- **Damage:** files [altered with their checksums recomputed](tests/forged.rs) must be refused or read right, by every reader.
+- **Concurrency:** the thread sanitizer runs over the engine, and the tests also run on ARM's weaker memory order.
+
 ## Prior work
 
 The [RUM conjecture](https://openproceedings.org/2016/conf/edbt/paper-12.pdf) says an access method cannot minimize read, update, and memory overheads together, and names several layouts of the same data as a way to buy reads with updates and space. [Design Continuums](https://www.cidrdb.org/cidr2019/papers/p143-idreos-cidr19.pdf) and [Cosine](https://www.vldb.org/pvldb/vol15/p112-chatterjee.pdf) fit one parameterized key-value design to a stated workload with a cost model, and [RusKey](https://dl.acm.org/doi/10.1145/3617333) and [ArceKV](https://www.vldb.org/pvldb/vol19/p958-liu.pdf) retune an LSM-tree while it runs. [Fractured mirrors](https://www.vldb.org/conf/2002/S12P03.pdf), [Oracle Database In-Memory](https://docs.oracle.com/en/database/oracle/oracle-database/21/inmem/intro-to-in-memory-column-store.html), and [Vertica's projections](https://www.vldb.org/pvldb/vol5/p1790_andrewlamb_vldb2012.pdf) keep one table in several layouts and let the optimizer pick one per query, and [H2O](https://dl.acm.org/doi/10.1145/2588555.2610502) picks among row, column, and column-group layouts from the queries it sees. Berkeley DB and RocksDB ship several layouts, and the application picks one per database or column family; [OctopusDB](https://www.cidrdb.org/cidr2011/Papers/CIDR11_Paper25.pdf) and [Evolutionary Data Systems](https://arxiv.org/abs/1706.05714) proposed one engine that holds several at once. [Jitskit](https://arxiv.org/abs/2605.24096) fits the engine to the workload at build time, from a stated spec: coding agents write one new key-value store per workload. Supdb fits it at run time, in one engine, from what it measures, because a deployment rarely knows its workload and its workload changes. Nothing migrates between designs, and the price is the one the conjecture names: space and updates.
 
-## Usage
-
-```toml
-[dependencies]
-supdb = { git = "https://github.com/bfulton/supdb" }
-```
-
-```rust
-use supdb::{Db, Options};
-
-let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
-
-db.put(b"config", b"v2");                  // one value for a key
-db.append(b"user:42", b"logged in");       // or many
-db.append(b"user:42", b"opened report");
-db.commit()?;                              // durable when this returns
-
-db.read_all(b"user:42", |value| println!("{}", String::from_utf8_lossy(value)))?;
-db.close()?;
-```
-
-Usage guide: [Rust](docs/rust.md). C, Python, and JavaScript are on the [roadmap](ROADMAP.md).
-
 ## Documentation
 
+- [Usage](docs/rust.md) and [encryption](docs/encryption.md): the API and what it promises.
 - [Design](docs/design.md): how the engine works, and why.
 - [Measurements](docs/measurements.md): what each design decision stands on, each as a command at a commit.
 - [Benchmarks](bench/DESIGN.md): how each number is measured.

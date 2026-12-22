@@ -702,6 +702,7 @@ The browser reader is under `web/` and the suite under `bench/`.
 | file | what it holds |
 |---|---|
 | `src/lib.rs` | the crate's root: what is public, and on which target |
+| `src/not_lent.rs` | doctests: calls that must not compile |
 | `src/error.rs` | the error every public call answers, and the kinds it reads from what failed |
 | `src/sync.rs` | the atomics the lock-free protocols are written against: the standard library's, or the model checker's under `cfg(loom)` |
 | `src/format.rs` | the superblock's fixed quantities |

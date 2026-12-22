@@ -1461,8 +1461,9 @@ Out of core the comparison is LMDB with its readahead off
 (`lmdb-nordahead`), the configuration its documentation gives for a store
 larger than memory.
 
-At ten million keys every cell reads ahead of LMDB in both orders at both
-bounds, the loads among them. Under 1.25 GiB: E 1.65x and
+At ten million keys every cell of these pairings read ahead of LMDB in both
+orders at both bounds, the loads among them; the banked bounded rows say
+where a cell stands now (`bench cells`). Under 1.25 GiB: E 1.65x and
 1.50x, the scrambled D and E 1.8-2.2x, scans 2.1-3.0x, C 2.6x and 3.1x,
 one-thread reads 3.4x and 3.3x, threaded 5.4-5.9x, B and D 3.3-3.7x, A, F
 and their scrambled forms 9-17x. Under 1 GiB: E 2.2x and 1.7x, the scrambled D and E 2.6-3.3x, C 3.3x and 3.4x,

@@ -1898,12 +1898,15 @@ such citation to its commit.
   writes, and the default is the one the pairing reads better.
 - [ ] **A seal threshold that grows with the store.** The live table seals
   at a size that follows the store's data (`Db::seal_threshold`,
-  `DATA_PER_FILE`), which bounds write amplification with two levels, and
+  `DATA_PER_FILE`), which bounds write amplification with two levels until a
+  table is full (1 GiB of records, `recs_bound`, or the process's room), and
   with it the table, the log behind it and an open's replay follow the
   store's size too. Done when a store of a hundred times
   `Options::seal_bytes` is banked with its live table's bytes, its log's
   and its open after a kill beside its rates, and either the growth is
-  bounded or `bench/DESIGN.md` names it as the price of two levels.
+  bounded or `bench/DESIGN.md` names it as the price of two levels; and the
+  bytes written a byte stored are read past the store that fills a table,
+  where a third level or a partition's own trigger is priced against two.
 - [ ] **An open that reads what it needs.** `Options::key_check` is
   `KeyCheck::AtOpen` by default, so an open reads every segment whole. Done when an open's
   time and the bytes it reads are quantities of a row at every rung, with
@@ -1924,11 +1927,9 @@ such citation to its commit.
   every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
   host's heap from a thread of its own (`malloc_trim`); a segment is read
   through a mapping, so a file cut short under a running store ends the
-  process with `SIGBUS`, which `docs/rust.md` says and nothing answers; and
-  `MmapBytes::open` is a safe public function over a mapping another
-  process can change. Done when an idle store's thread sleeps until it is
-  woken, the trim is the caller's to turn on or is held to the store's own
-  memory, `MmapBytes::open` is `unsafe` or the crate's own, and a file cut
+  process with `SIGBUS`, which `docs/rust.md` says and nothing answers.
+  Done when an idle store's thread sleeps until it is woken, the trim is the
+  caller's to turn on or is held to the store's own memory, and a file cut
   short is an error at the read that reaches it, or stays `docs/rust.md`'s
   contract with the reason it costs a read to answer.
 - [ ] **A stopped store that cannot sleep.** Two shapes, found by reading
