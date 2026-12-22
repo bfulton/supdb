@@ -112,6 +112,21 @@
 //! }
 //! ```
 //!
+//! The writer's own handle is lent for reading and is not handed out to
+//! change: a `Db` whose handle could be taken from it and another's put in
+//! its place would write into that one's table.
+//!
+//! ```compile_fail
+//! fn swapped(db: &mut supdb::Db, other: &mut supdb::Reader) {
+//!     std::mem::swap(&mut **db, other);
+//! }
+//! ```
+//! ```
+//! fn read(db: &supdb::Db) -> &supdb::Reader {
+//!     db
+//! }
+//! ```
+//!
 //! What stands behind a paged mapping is the engine's to implement:
 //!
 //! ```compile_fail

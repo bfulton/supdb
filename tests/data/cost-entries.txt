@@ -16,7 +16,6 @@
 Reader::Drop::drop	-	a handle's end, once a handle
 Db::Drop::drop	-	the store's close, once a store
 Db::Deref::deref	-	the borrow of a Db as its Reader, a field's address taken once a call; the suite's reads take a &Reader, so the read probes count the read and not the borrow
-Db::DerefMut::deref_mut	-	the same borrow, mutable, once a call
 Reader::set_isolation	-	a handle's isolation, set once a handle
 Reader::isolation	-	a handle's isolation, read once a handle
 Reader::snapshot	-	pins a snapshot, once a snapshot, not an operation's step
@@ -86,8 +85,6 @@ Reader::hold_readable_landing_from_handle	-	a test seam or a counter: reads or s
 Reader::dir_prefetches	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::options	-	the options a handle was opened with, no key
 Reader::reader	-	makes a handle, once a handle
-Reader::drop_forms	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Reader::forget_forms_unretracted	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::one_names	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::one_place	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::one_read	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -226,6 +223,8 @@ Db::hold_idle_sleep	-	a test seam or a counter: reads or sets the store's bookke
 Db::hold_forms_position	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::pause_segment_work	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::emulate_unraised_deletes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::drop_forms	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::forget_forms_unretracted	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::panic_segment_work	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_merge_landing	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::hold_merge_start	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

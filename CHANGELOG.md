@@ -33,6 +33,8 @@ the open, and refuses a newer one by its version.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in.
 - An `open` checks a store's segments on every core.
+- A `Db` lends its `Reader` to read through and not to change: it no longer
+  implements `DerefMut`.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
 

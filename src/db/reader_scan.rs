@@ -919,26 +919,18 @@ impl Reader {
         (claimed, holds)
     }
 
-    /// A test's: the writer's block forms dropped as a look whose rebase
-    /// is refused drops them (`drop_blocks`), in an operation of its own.
+    /// `Db::drop_forms`.
     #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn drop_forms(&mut self) {
+    pub(super) fn drop_forms(&mut self) {
         std::mem::forget(self.entered());
         let op = Op(self);
         self.drop_blocks_for(9);
         drop(op);
     }
 
-    /// A test's: the writer's block forms dropped with the forms the
-    /// state publishes of them left standing, as a drop leaves them that
-    /// is made in an operation holding a state older than the one they
-    /// were published into -- the upkeep thread's pass publishing into a
-    /// landing's state the writer's operation had not reached -- and the
-    /// cache still in use, as the commit's fill after it marks it.
+    /// `Db::forget_forms_unretracted`.
     #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn forget_forms_unretracted(&mut self) {
+    pub(super) fn forget_forms_unretracted(&mut self) {
         std::mem::forget(self.entered());
         let op = Op(self);
         for t in self.fs().tables.borrow().iter() {

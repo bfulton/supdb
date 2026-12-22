@@ -2793,9 +2793,3 @@ impl std::ops::Deref for Db {
         &self.r
     }
 }
-
-impl std::ops::DerefMut for Db {
-    fn deref_mut(&mut self) -> &mut Reader {
-        &mut self.r
-    }
-}
