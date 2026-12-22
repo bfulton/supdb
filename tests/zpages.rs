@@ -6650,6 +6650,37 @@ fn an_attached_form_file_is_warmed_once_per_process_unless_the_warm_is_off() {
         assert_eq!(db.zpage_counts().warms, 1, "once per process");
         db.close().unwrap();
     }
+    // Files the page cache cannot hold are not read: at a budget a byte
+    // under the file the warm runs and reads nothing, counted.
+    evict(&file);
+    {
+        let len = std::fs::metadata(&file).unwrap().len();
+        let inject = std::sync::Arc::new(supdb::ZInject::new());
+        inject.set_budget(len - 1);
+        let mut db = Db::open(
+            &dir,
+            forced_files(|o| {
+                wide(o);
+                o.zpages_eager = false;
+                o.zpages_inject = Some(inject);
+            }),
+        )
+        .unwrap();
+        let before = resident(&file);
+        assert!(before.0 < before.1, "the attach left pages cold");
+        db.zpages_settle().unwrap();
+        let c = db.zpage_counts();
+        assert_eq!(
+            (c.warms, c.warms_unfit, c.warm_bytes, c.warm_skipped),
+            (1, 1, 0, len),
+            "{c:?}"
+        );
+        let after = resident(&file);
+        witness.holds("the file the warm left");
+        assert_eq!(after, before, "nothing read of a file past the budget");
+        check(&db, &model, &keys[..300], "unwarmed");
+        db.close().unwrap();
+    }
     evict(&file);
     // The warm off: the settle reads nothing ahead, and the file stays as
     // the attach left it.
@@ -17213,6 +17244,31 @@ fn numbered_load(db: &mut Db, n: usize, w: usize, seed: u64) -> Model {
     model
 }
 
+/// A value of `w` bytes, half random and half one byte repeated, as the
+/// suite's values are half a repeated phrase: the block form compresses it.
+fn compressible_value(rng: &mut Rng, w: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = (0..w / 2).map(|_| (rng.next() >> 24) as u8).collect();
+    v.resize(w, b'x');
+    v
+}
+
+/// `numbered_load` with values that compress (`compressible_value`).
+fn compressible_load(db: &mut Db, n: usize, w: usize, seed: u64) -> Model {
+    let mut rng = Rng(seed);
+    let mut model = Model::new();
+    for chunk in (0..n).collect::<Vec<_>>().chunks(500) {
+        for &i in chunk {
+            let v = compressible_value(&mut rng, w);
+            let k = numbered_key(i);
+            db.append(&k, &v);
+            model.insert(k, vec![v]);
+        }
+        db.commit().unwrap();
+    }
+    db.flush().unwrap();
+    model
+}
+
 /// `n` numbered keys from zero as `numbered_load` writes them, and a second
 /// value of the same width appended to every key from `n / 2` on, a batch
 /// after the first: partitions of the lower half the stride form holds and
@@ -19553,6 +19609,11 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
     const KEYS: usize = 6000;
     const WIDTH: usize = 100;
     let values = (KEYS * WIDTH) as u64;
+    // Values that compress, so that the block form is the smaller and the
+    // room says which to build; over values that do not, the stride form
+    // is built whatever the room
+    // (`a_store_whose_values_do_not_compress_is_built_in_the_stride_form`).
+    let load = compressible_load;
     let room = |budget: u64| {
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_budget(budget);
@@ -19577,7 +19638,7 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
                 },
             )
             .unwrap();
-            let model = numbered_load(&mut db, KEYS, WIDTH, 0x5EA7);
+            let model = load(&mut db, KEYS, WIDTH, 0x5EA7);
             db.settle().unwrap();
             db.close().unwrap();
             model
@@ -19627,7 +19688,7 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
     let dir = scratch("stride-room-moved");
     let (opts, inject) = room(u64::MAX);
     let mut db = Db::create(&dir, opts).unwrap();
-    let mut model = numbered_load(&mut db, KEYS / 2, WIDTH, 0x5EA8);
+    let mut model = load(&mut db, KEYS / 2, WIDTH, 0x5EA8);
     db.zpages_settle().unwrap();
     let first = db.zpage_counts();
     assert!(
@@ -19637,7 +19698,7 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
     inject.set_budget(1);
     let mut rng = Rng(0x5EA9);
     for i in KEYS / 2..KEYS {
-        let v: Vec<u8> = (0..WIDTH).map(|_| (rng.next() >> 24) as u8).collect();
+        let v = compressible_value(&mut rng, WIDTH);
         let k = numbered_key(i);
         db.append(&k, &v);
         model.insert(k, vec![v]);
@@ -19661,6 +19722,62 @@ fn a_build_asks_for_the_stride_form_only_where_the_store_in_it_fits_the_room() {
         c.stride_reads > 0 && c.reads > c.stride_reads && c.fallbacks == 0,
         "{what}: reads through both files: {c:?}"
     );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Over values that do not compress the block form is no smaller than the
+/// stride form, so the room does not say which to build
+/// (`Maint::z_block_no_smaller`): at a budget a byte under the stride form of
+/// the store, the builds after the first block ones ask for the stride form.
+/// The store is the test above's, its values random.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_whose_values_do_not_compress_is_built_in_the_stride_form() {
+    const KEYS: usize = 6000;
+    const WIDTH: usize = 100;
+    let dir = scratch("stride-incompressible");
+    let model = {
+        let mut db = Db::create(
+            &dir,
+            Options {
+                partition_bytes: Some(160 << 10),
+                ..off()
+            },
+        )
+        .unwrap();
+        let model = numbered_load(&mut db, KEYS, WIDTH, 0x5EA7);
+        db.settle().unwrap();
+        db.close().unwrap();
+        model
+    };
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_budget((KEYS * WIDTH) as u64 - 1);
+    let mut db = Db::open(
+        &dir,
+        stride_forced(move |o| {
+            o.partition_bytes = Some(160 << 10);
+            o.publish_in_background = true;
+            o.zpages_stride_room = true;
+            o.zpages_inject = Some(inject);
+        }),
+    )
+    .unwrap();
+    db.zpages_settle().unwrap();
+    let c = db.zpage_counts();
+    assert!(c.partitions > 2, "several partitions: {c:?}");
+    assert_eq!(c.form_files, c.partitions, "a form file each: {c:?}");
+    // The first block build is what says so; one more may have begun beside
+    // it before it was collected.
+    assert!(
+        (1..=2).contains(&c.stride_no_room) && c.stride_files + 2 >= c.partitions,
+        "the block form until one is built, the stride form after: {c:?}"
+    );
+    assert!(c.stride_files > 0, "{c:?}");
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    check(&db, &model, &keys, "incompressible");
+    let c = db.zpage_counts();
+    assert!(c.stride_reads > 0 && c.fallbacks == 0, "{c:?}");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

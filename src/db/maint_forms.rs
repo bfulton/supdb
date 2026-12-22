@@ -3810,13 +3810,28 @@ impl Maint {
         fits
     }
 
+    /// Whether the block builds so far came out no smaller than the stride
+    /// form of their partitions, as they do over values that do not
+    /// compress. The stride form then takes no more of the cache than the
+    /// block form, and its reads decode nothing, so the room does not say
+    /// which to build.
+    pub(super) fn z_block_no_smaller(&self) -> bool {
+        let (block, stride) = self.z_block_built;
+        stride > 0 && block >= stride
+    }
+
     /// What a build on this thread asks of the stride form now: what the
     /// options ask (`Options::z_stride_ask`), and nothing where they hold
-    /// the ask to the room and the store in the stride form does not fit it
-    /// (`Options::zpages_stride_room`), counted.
+    /// the ask to the room, the store in the stride form does not fit it
+    /// (`Options::zpages_stride_room`) and the block form is the smaller
+    /// (`z_block_no_smaller`), counted.
     pub(super) fn z_stride_ask_now(&self) -> zfile::StrideAsk {
         let ask = self.opts.z_stride_ask();
-        if ask == zfile::StrideAsk::No || !self.opts.zpages_stride_room || self.z_stride_fits() {
+        if ask == zfile::StrideAsk::No
+            || !self.opts.zpages_stride_room
+            || self.z_stride_fits()
+            || self.z_block_no_smaller()
+        {
             return ask;
         }
         zfile::ZEvents::add(&self.shared.z.stride_no_room, 1);
@@ -5165,6 +5180,14 @@ impl Maint {
         // its plan (`z_coded_record`), before the body was known: a stride
         // file is on no record (`z_coded_entry`).
         if let Ok(zfile::Outcome::Built(b)) = &outcome {
+            if b.coding != zfile::FileCoding::Stride && !convert {
+                let seg = live.as_ref().unwrap_or(&seg);
+                let (block, stride) = self.z_block_built;
+                self.z_block_built = (
+                    block.saturating_add(b.file_bytes.saturating_add(seg.ord.file_bytes())),
+                    stride.saturating_add(self.z_stride_bytes(seg)),
+                );
+            }
             if !z_on_record(b) {
                 self.z_ahead_coding.remove(&zfile::zpg_name(id, end));
             }
@@ -5392,9 +5415,24 @@ impl Maint {
     /// own at idle priority (`Options::zpages_warm`, `zfile::warm_file`),
     /// once per process: the segment is marked before the thread starts,
     /// so the next turn does not pick it again, and a merge that retires
-    /// the partition cancels the job as it cancels a build.
+    /// the partition cancels the job as it cancels a build. Where the form
+    /// files cannot all stand in the page cache at once (`z_cache_holds`)
+    /// none is read: each would push out one read before it, and the reads
+    /// running beside the warm would wait behind the whole of it.
     pub(super) fn z_warm(&mut self, seg: std::sync::Arc<Seg>, id: u64, end: u64) {
         seg.z_warmed.store(true, AtomicOrdering::Relaxed);
+        let all = {
+            let _op = self.op();
+            self.segs()
+                .iter()
+                .filter(|s| s.level > 0)
+                .filter_map(|s| Some(s.z.get()?.file_bytes()))
+                .fold(0u64, u64::saturating_add)
+        };
+        let fits = self.z_cache_holds(all);
+        if !fits {
+            zfile::ZEvents::add(&self.shared.z.warms_unfit, 1);
+        }
         let path = self.dir.join(zfile::zpg_name(id, end));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = cancel.clone();
@@ -5418,7 +5456,7 @@ impl Maint {
                 let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
                     Err(err("a warm held in a store that was crashed"))
                 } else {
-                    zfile::warm_file(&path, Some(&flag))
+                    zfile::warm_file(&path, Some(&flag), fits)
                 };
                 z_job_end(&shared, wake);
                 r

@@ -3110,7 +3110,7 @@ impl Db {
                         (Db::name_id(&seg.name), Db::name_end_seq(&seg.name))
                     {
                         let path = self.dir.join(zfile::zpg_name(id, end));
-                        if let Ok(w) = zfile::warm_file(&path, None) {
+                        if let Ok(w) = zfile::warm_file(&path, None, true) {
                             ev.warmed(&w);
                         }
                     }

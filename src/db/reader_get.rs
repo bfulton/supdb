@@ -690,6 +690,7 @@ impl Reader {
             warms: get(&ev.warms),
             warm_bytes: get(&ev.warm_bytes),
             warm_skipped: get(&ev.warm_skipped),
+            warms_unfit: get(&ev.warms_unfit),
             warm_us: get(&ev.warm_us),
             declined_small: get(&ev.declined_small),
             declined_small_bytes: get(&ev.declined_small_bytes),
