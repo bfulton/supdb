@@ -1276,7 +1276,20 @@ fn a_walks_length_covers_a_put_that_returned_above_a_claim_in_flight() {
 /// was missing from it.
 #[test]
 fn a_scan_holds_the_handles_own_put_beside_another_handles_claim() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-own-put-{}", std::process::id()));
+    own_put_beside_a_claim("first", false);
+}
+
+/// The same of a handle that has scanned before: the length its next scan
+/// asks whether anything was written by is past the entry not written too,
+/// or the scan answers from the keys it sorted before.
+#[test]
+fn a_later_scan_holds_the_handles_own_put_beside_another_handles_claim() {
+    own_put_beside_a_claim("later", true);
+}
+
+fn own_put_beside_a_claim(name: &str, scanned: bool) {
+    let dir =
+        std::env::temp_dir().join(format!("supdb-next-own-put-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let db = crate::db::Db::create(
         &dir,
@@ -1293,6 +1306,10 @@ fn a_scan_holds_the_handles_own_put_beside_another_handles_claim() {
     .unwrap();
     let gate = std::sync::Arc::new(ClaimGate::default());
     let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    if scanned {
+        assert!(b.put(b"before", b"0").unwrap());
+        assert_eq!(b.scan(b"", usize::MAX, |_, _| {}).unwrap(), 1);
+    }
     let keys = std::thread::scope(|s| {
         let _opens = OpensAtDrop(&gate);
         let held = s.spawn({
@@ -1308,7 +1325,7 @@ fn a_scan_holds_the_handles_own_put_beside_another_handles_claim() {
             st.claimed.load(Acquire)
         };
         let t = std::time::Instant::now();
-        while claimed() == 0 {
+        while claimed() == usize::from(scanned) {
             assert!(t.elapsed().as_secs() < 60, "the held writer never claimed");
             std::thread::yield_now();
         }

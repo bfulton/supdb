@@ -6911,7 +6911,7 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
             "MemTable::copy_chain",
         ),
         (
-            "self.vals.overwrite_racy(head as usize + CHUNK_HDR, value);",
+            "self.vals.overwrite_racy(head as usize, value);",
             "self.vals.fill(head as usize + CHUNK_HDR, value.len(), |b| b.copy_from_slice(value));",
             "MemTable::rewrite_in_place",
         ),

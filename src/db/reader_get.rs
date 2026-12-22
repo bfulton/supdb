@@ -3635,7 +3635,7 @@ impl Reader {
             }
         }
         let mem = &st.mem;
-        let mut n = mem.log_len().min(self.log_bound.get());
+        let mut n = mem.log_end(self.log_bound.get());
         let seen = self.fs().log_seen.get();
         // In steps of `UPKEEP_YIELD_ENTRIES` where the pass yields
         // (`Options::upkeep_yields`): the caller settles each step before

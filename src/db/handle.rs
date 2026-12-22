@@ -2760,9 +2760,10 @@ impl Reader {
 
     /// The live memtable's write log as far as this handle's upkeep may
     /// read it: all of it for the writer, to the named commit on the
-    /// upkeep thread.
+    /// upkeep thread, and of a shared table every write that returned
+    /// before the call.
     pub(super) fn log_end(&self) -> usize {
-        self.mem().log_len().min(self.log_bound.get())
+        self.mem().log_end(self.log_bound.get())
     }
 
     /// The live memtable's entries as far as this handle's upkeep may

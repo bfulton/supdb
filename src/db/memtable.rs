@@ -4581,6 +4581,21 @@ impl MemTable {
         }
     }
 
+    /// The log's length as a handle whose operation began at `bound` reads
+    /// it. A shared table's is every entry claimed before the call
+    /// (`len_written`), past the bound: that is the table's length as the
+    /// operation began, which stops below the first entry not yet written,
+    /// and the handle's own writes may stand above it.
+    pub(super) fn log_end(&self, bound: usize) -> usize {
+        if self.log_range || self.shared.is_some() {
+            return match self.shared.as_deref() {
+                Some(st) => self.len_claimed(st),
+                None => self.len().min(bound),
+            };
+        }
+        self.log.len().min(bound)
+    }
+
     /// The `i`th write: the entry it wrote and whether it made it.
     pub(super) fn log_at(&self, i: usize) -> (usize, bool) {
         // A shared table logs nothing: its writes are its entries' range,
@@ -4666,7 +4681,7 @@ impl MemTable {
             }
             #[cfg(test)]
             shared_table::length_waits();
-            std::thread::yield_now();
+            crate::sync::spin_loop();
         }
     }
 
