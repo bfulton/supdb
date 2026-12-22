@@ -5034,7 +5034,7 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
     if !check_list(sh, "FAST").is_subset(&check_list(sh, "PR")) {
         errs.push("the pr tier does not hold all that fast does".into());
     }
-    for want in ["tier fast 5 ", "tier pr 20 "] {
+    for want in ["\nUNIT_SECONDS=60\n", "tier pr 20 "] {
         if !sh.contains(want) {
             errs.push(format!("scripts/check.sh: no `{want}`"));
         }

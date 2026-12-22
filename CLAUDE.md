@@ -41,8 +41,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   `all deps ready` line. Every install goes through `scripts/apt.sh`.
 - `sh scripts/check.sh` is the one definition of the checks, and CI calls it
   by the same names. Never write a second definition. Three tiers:
-  `check.sh fast` (five minutes: the edit loop, run here and in no CI
-  job), `check.sh pr` (twenty minutes a CI job: every push to a request,
+  `check.sh fast` (the edit loop, run here and in no CI job: the unit
+  tests, a minute at most, and five minutes of `perf` once it is there), `check.sh pr` (twenty minutes a CI job: every push to a request,
   and all that `fast` holds) and `check.sh full` (everything: `main`, after each merge).
   With no name it runs the groups build, test, stride, onefile, lint, wasm,
   ships, bench and lists. `perf` is a timing run and needs the machine to
@@ -51,7 +51,7 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 - Work in the fast tier, and let the request run the rest. A request merges
   on `pr` and `main-green`. Nothing is run by hand first that the
   request runs.
-- A tier past its limit fails. Make something in it faster, move it to
+- The unit tests past a minute fail, and a `pr` job past twenty. Make something in it faster, move it to
   `full` or delete it. The limit does not move.
 - No tolerance for noise. A check that fails on a tree it passed on, or a
   cell that reads worse on code that did not move, is fixed or deleted at

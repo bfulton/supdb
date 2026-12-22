@@ -5,7 +5,7 @@
     git clone https://github.com/bfulton/supdb
     cd supdb
     cargo supdev setup             # what the checks need, installed where missing
-    cargo supdev check fast        # the edit loop: five minutes at most
+    cargo supdev check fast        # the edit loop
     cargo supdev check pr          # what gates a merge; CI runs its parts side by side
     cargo supdev check lint        # or one group; `cargo supdev check --list` names them
 
@@ -59,8 +59,8 @@ moved and why in the description; the row's `sha` names the commit that
 produced it, so a suite change that moves a number draws a new band from
 the first rows after it and nothing has to be pinned.
 
-`fast`, five minutes, is the edit loop. Every push to a request runs `pr`,
-twenty minutes, which holds all that `fast` does and gates the merge. A tier
+`fast` is the edit loop: the unit tests, which fail past a minute. Every push to a request runs `pr`,
+twenty minutes, which holds all that `fast` does and gates the merge. A job
 past its limit fails. Each merge to
 `main` runs `full`: every platform, every shape a store is kept in, the race
 checkers, the long fuzz and the benchmarks. While the last `full` run is red

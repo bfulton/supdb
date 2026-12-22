@@ -5,7 +5,7 @@
 #   sh scripts/check.sh lint     # one group
 #   sh scripts/check.sh test wasm
 #
-#   sh scripts/check.sh fast     # a tier: the edit loop, held to five minutes
+#   sh scripts/check.sh fast     # a tier: the edit loop
 #   sh scripts/check.sh pr       # a tier: what gates a merge
 #   sh scripts/check.sh pr lint  # some of a tier's groups, under its time limit
 #   sh scripts/check.sh full     # a tier: what main runs after a merge
@@ -17,8 +17,8 @@
 # A check defined in one place cannot be running in one of them and not the
 # other.
 #
-# A tier's limit is a check: `fast` over 5 minutes and a `pr` job over 20
-# fail (scripts/tier.py), and are made to fit by making something faster,
+# A limit is a check: the unit tests over a minute and a `pr` job over 20
+# (scripts/tier.py) fail, and are made to fit by making something faster,
 # moving it to `full` or deleting it, never by a longer limit. The whole of
 # `pr` on one machine is longer than its limit, which is each CI job's, so
 # there it is timed and not limited.
@@ -305,6 +305,7 @@ cd "$(dirname "$0")/.."
 ALL="build test stride onefile lint wasm ships bench lists"
 # The tiers (scripts/tier.py runs one, with its limit in minutes).
 FAST="unit"
+UNIT_SECONDS=60
 PR="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test"
 FULL="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
 tier() { # name minutes its-groups [group...]
@@ -324,7 +325,7 @@ tier() { # name minutes its-groups [group...]
   exec python3 scripts/tier.py "$name" "$limit" "$@"
 }
 case "${1:-}" in
-  fast) shift && tier fast 5 "$FAST" "$@" ;;
+  fast) shift && tier fast 0 "$FAST" "$@" ;;
   pr) shift && if [ $# -gt 0 ]; then tier pr 20 "$PR" "$@"; else tier pr 0 "$PR"; fi ;;
   full) shift && tier full 0 "$FULL" "$@" ;;
 esac
@@ -441,7 +442,17 @@ for g in $groups; do
       ;;
     unit)
       say "unit"
+      # A minute at most, of the tests and not of the build before them.
+      cargo test --profile checked --lib --no-run
+      began=$(date +%s)
       cargo test --profile checked --lib -- --skip db::quiet_litmus:: --skip db::room_order::
+      took=$(($(date +%s) - began))
+      echo "unit: $took s of $UNIT_SECONDS"
+      [ "$took" -le "$UNIT_SECONDS" ] || {
+        echo "unit: past its limit. Make a test faster, move it out of the library's" >&2
+        echo "unit tests or delete it; the limit does not move." >&2
+        exit 1
+      }
       ;;
     test-sync)
       say "test-sync"

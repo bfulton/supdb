@@ -1113,8 +1113,8 @@ such citation to its commit.
 - [ ] **A performance check before a merge.** The `fast` and `pr` tiers of
   `scripts/check.sh` time nothing: `perf` runs on `main` after a merge, for
   hours. Done when `perf` is one suite in one order, the tests that failed
-  most recently first, and a tier is how long it runs: the first five
-  minutes for `fast`, the first twenty for `pr`, and all of it for `full`.
+  most recently first, and a tier is how long it runs: five full
+  minutes for `fast`, after its unit tests, the first twenty for `pr`, and all of it for `full`.
   No tier has a list of its own. A test is paired against `main`'s last
   green commit to a verdict before the next one starts, a test the clock
   cuts has none, and one worse fails the tier. It needs tests smaller than
