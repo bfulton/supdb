@@ -2232,13 +2232,18 @@ of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their two.
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios: slower at one in a hundred thousand and by two in a
   hundred at least, or not slower by three in a hundred at one in a hundred.
+  Slower has to hold by the runs' signs as well, which takes 18: of one build
+  either side is as likely the lower, so the share of all choices of signs
+  that sum as low is exact whatever the ratios' shape. Two sides that wait on
+  one device part by a quarter, either way, and Student's t alone took eight
+  such runs that fell alike for a loss.
   A rate that is neither is run again, and after 40 is printed as not
   settled: a loss of three in a hundred was not ruled out. That fails
   nothing. A rate that reads slower on code that did not move is deleted.
 - **Counts** are judged beside the rates and are the same at every run of one
   build: the bytes a load hands to the files and those it leaves there, and
   the bytes an open reads and replays. One that grew by a hundredth is the
-  change's.
+  change's, and one that was not the same at every run is held to the signs.
 - **The order** is the tests that failed on GitHub most recently (each failed
   run leaves their names as its annotations), then those that failed most
   before there was that record (`scripts/duet-seed.txt`), then the rest, the

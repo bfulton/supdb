@@ -25,6 +25,7 @@ run in the same order.
 `collect` writes every pair, a line of JSON a run, and judges nothing.
 """
 import argparse
+import collections
 import concurrent.futures
 import contextlib
 import glob
@@ -52,8 +53,11 @@ class DidNotRun(Exception):
     """A side that failed: no verdict, exit 2."""
 
 
-# The runs after which a rate is judged, each with Student's t there at one
-# in a hundred thousand (slower) and at one in a hundred (not slower).
+# How often a rate of one build against itself may read slower, a look.
+CHANCE = 1e-5
+# The runs after which a rate is judged, each with Student's t there at
+# CHANCE (slower) and at one in a hundred (not slower). None reads slower
+# before 18, the fewest runs whose signs alone are rarer than CHANCE.
 LOOKS = {8: (10.1, 3.0), 12: (7.1, 2.72), 18: (5.83, 2.57), 27: (5.2, 2.48), 40: (4.85, 2.43)}
 # A rate is slower only by this much or more, and is settled as not slower
 # once a loss of MARGIN is ruled out. In logs, as every ratio here.
@@ -147,14 +151,40 @@ def run(bins, test, cpu, first, reps=REPS, pass_ms=PASS_MS):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def flipped(runs):
+    """How often runs as far below nothing as these come of one build.
+
+    Which side of a run is the base is then a coin's to say, so each ratio is
+    as likely its negative, and this is the share of every choice of signs
+    whose sum is as low. It asks nothing of the ratios' shape: two sides that
+    wait on one device part by a quarter, either way, and Student's t took
+    eight such runs that fell alike, one time in 256, for a certainty.
+    """
+    unit = max(map(abs, runs)) / 200
+    if not unit:
+        return 1.0
+    units = [round(x / unit) for x in runs]
+    ways = {0: 1}
+    for u in units:
+        after = collections.Counter()
+        for at, n in ways.items():
+            after[at + u] += n
+            after[at - u] += n
+        ways = after
+    return sum(n for at, n in ways.items() if at <= sum(units)) / 2 ** len(units)
+
+
 def verdict(q, runs):
     """`slower`, `clear` or None (not settled) from a mean log ratio a run."""
     mean = statistics.fmean(runs)
     if COUNTS.search(q):
-        return "slower" if max(runs) < -0.01 else "clear"
+        if max(runs) >= -0.01:
+            return "clear"
+        # One that is not the same at every run has to be more each time.
+        return "slower" if max(runs) - min(runs) < 0.002 or flipped(runs) < CHANCE else None
     slow, clear = LOOKS[len(runs)]
     off = max(statistics.stdev(runs), SPREAD) / math.sqrt(len(runs))
-    if mean <= -LEAST and mean + slow * off < 0:
+    if mean <= -LEAST and mean + slow * off < 0 and flipped(runs) < CHANCE:
         return "slower"
     return "clear" if mean - clear * off > -MARGIN else None
 
@@ -324,8 +354,17 @@ def self_test():
     # Under LEAST is not slower however sure, and noise alone settles nothing.
     assert "slower" not in of(-0.01, 0.001)
     assert of(0.0, 0.5).count(None) >= 170
+    # Two sides that part by a quarter, either way, however the runs fall.
+    assert verdict("load ops_per_s", [-0.25, -0.24] * 4) is None
+    assert verdict("load ops_per_s", [-0.25, -0.24] * 9) == "slower"
+    assert verdict("load ops_per_s", [0.25] + [-0.25] * 17) is None
+    assert flipped([-0.25] * 8) == 1 / 256 and flipped([-0.1, 0.1]) == 0.75
+    coin = lambda i: {"load ops_per_s": [rng.choice((-0.25, 0.25)) + rng.gauss(0, 0.02)]}
+    assert "slower" not in [settle(coin, lambda: False)[0]["load ops_per_s"][0] for _ in range(2000)]
     # A count of one more in a hundred is the change's; the same is not.
     assert verdict("load handed_bytes_per_byte", [-0.02] * 8) == "slower"
+    assert verdict("recover replayed_log_bytes", [-0.02, -0.5] * 4) is None
+    assert verdict("recover replayed_log_bytes", [-0.02, -0.5] * 9) == "slower"
     assert verdict("load handed_bytes_per_byte", [0.0] * 8) == "clear"
     assert verdict("load handed_bytes_per_byte", [0.0, -0.02, -0.02, -0.02, -0.02]) == "clear"
     assert judged("scan-lag entries_per_s_lag1pct") and not judged("scan-lag updates_per_s_lag1pct")

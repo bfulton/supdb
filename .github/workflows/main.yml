@@ -137,8 +137,8 @@ jobs:
     # building both. ci.yml runs the first twenty minutes of the same order.
     # The base is the last commit this workflow passed at, or the dispatch's.
     runs-on: ubuntu-24.04
-    # A share took 22 to 33 minutes of measuring, and the builds three.
-    timeout-minutes: 60
+    # A share took 20 to 47 minutes of measuring, and the builds three.
+    timeout-minutes: 90
     permissions:
       contents: read
       actions: read
