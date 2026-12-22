@@ -48,7 +48,8 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   engine against its base as duets for that long, the two builds aside, the
   tests that failed most recently first (`bench/DESIGN.md`, *The duet*).
   There is no list of tests to add to: a slower test puts itself first.
-  Linux alone. `perf` with no length is the pairing gate, in `main`.
+  Linux alone. `perf` with no length is every test, which `main` shares
+  among twelve machines.
   With no name it runs the groups build, test, stride, onefile, lint, wasm,
   ships, bench and lists. `perf` is a timing run and needs the machine to
   itself. Nothing edits the tree until a gate's last line: later groups

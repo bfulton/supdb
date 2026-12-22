@@ -5014,7 +5014,7 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
                 ));
             }
             let cond = body.iter().find_map(|l| l.strip_prefix("    if: "));
-            let verdict = [("ci.yml", "ci"), ("main.yml", "perf")].contains(&(*name, &job));
+            let verdict = (*name, job.as_str()) == ("ci.yml", "ci");
             // It runs where a part failed, and not where the run was cancelled.
             if verdict && cond != Some("${{ !cancelled() }}") {
                 errs.push(format!("{name}: {job}: its verdict is given on {cond:?}"));

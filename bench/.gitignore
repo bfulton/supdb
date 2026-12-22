@@ -37,10 +37,6 @@ perf.data*
 # The duet's builds (scripts/duet.sh).
 /target-duet
 
-# The perf gate's binaries, slices' sittings, drift row and figures
-# (scripts/perf-gate.sh).
-/perf-gate
-
 # The first engine's sources and build (`scripts/v0.sh`): only the shim, the
 # pin and the lockfile are this repository's.
 /vendor/v0-engine

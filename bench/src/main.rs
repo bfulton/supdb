@@ -1209,8 +1209,8 @@ fn cmd_run(a: Args) -> i32 {
         return 2;
     }
     // What the run would measure, and nothing measured: the arms and the
-    // rungs as this run chose them, for a pairing that splits a row into
-    // slices and is held to covering it (`scripts/perf-gate.sh`).
+    // rungs as this run chose them, which are the tests of the duet
+    // (`scripts/duet.py`).
     // The scan floor's file: the top rung's records as this run writes
     // them, the one figure the plan prints and the file is written to.
     let floor_bytes = run::scan_floor_bytes(top, keys.key_len() + value_size);

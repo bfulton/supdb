@@ -19,7 +19,8 @@ MARGIN. One that looks slower is run again, every run counted, and LOOKS is
 the last word. The clock stops the run between two processes, and the test it
 cuts has no verdict. Exit 1 where a test is slower, 2 where one did not run.
 
-A shard is every Nth test of the order from the Ith, for N machines to share it.
+A shard is every Nth test from the Ith, for N machines to share them, and is
+run in the same order.
 
 `collect` writes every pair, a line of JSON a run, and judges nothing.
 """
@@ -67,8 +68,10 @@ PASSES = (
     "scan lag scan-threaded scan-mixed read mixes beside mixes-scrambled load recover multi"
 ).split()
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
-# A burst of a few hundred updates, over before the two sides have shared it.
-UNPAIRED = re.compile(r"^scan-lag updates_per_s")
+# A burst of a few hundred updates, over before the two sides have shared it;
+# and readers beside writers on one CPU, whose rate is the kernel's division of
+# it between them.
+UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside|multi) reads_per_s")
 # Read off the store and the calls it made: the same at every run of one
 # build, so one that moved is the change's.
 COUNTS = re.compile(
@@ -245,12 +248,16 @@ def percent(x):
 
 
 def perf(a, sample=run):
-    tests = a.tests or in_order(every_test(build(a.head, 0)), failed_lately(), seed())
+    tests = a.tests or every_test(build(a.head, 0))
     if a.shard:
+        # Taken before the order, which asks GitHub: machines told different
+        # things there would share out different lists, and miss a test.
         i, n = map(int, a.shard.split("/"))
         if not 1 <= i <= n:
             raise DidNotRun(f"no shard {a.shard}")
         tests = tests[i - 1 :: n]
+    if not a.tests:
+        tests = in_order(tests, failed_lately(), seed())
     began = time.time()
 
     def over():
@@ -278,7 +285,7 @@ def perf(a, sample=run):
     if cut:
         print(f"perf: the clock cut {cut}, which has no verdict")
     for test, q, (_, m, n) in unsettled:
-        print(f"perf: not settled after {n} runs, a noisy rate to fix or delete: {test} {q} {percent(m)}")
+        print(f"perf: not settled after {n} runs, a loss of {100 * MARGIN:.0f}% not ruled out: {test} {q} {percent(m)}")
     for test, q, (_, m, n) in sorted(slower, key=lambda s: s[2][1]):
         print(f"perf: SLOWER {test} {q} {percent(m)} over {n} runs")
         if os.environ.get("GITHUB_ACTIONS"):
@@ -322,6 +329,7 @@ def self_test():
     assert verdict("load handed_bytes_per_byte", [0.0] * 8) == "clear"
     assert verdict("load handed_bytes_per_byte", [0.0, -0.02, -0.02, -0.02, -0.02]) == "clear"
     assert judged("scan-lag entries_per_s_lag1pct") and not judged("scan-lag updates_per_s_lag1pct")
+    assert judged("beside updates_per_s") and not judged("beside reads_per_s")
     # A total over as many loads as the run made, and the device's own.
     assert not judged("load secs") and not judged("load commits")
     assert not judged("load device_bytes_per_byte")

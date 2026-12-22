@@ -13,16 +13,11 @@
 #        draws from runs/ (scripts/figures.sh --check), and every figure
 #        in the README's results is what `bench cells` counts of the rows
 #        it names, a damaged copy of it refused first (`bench readme`)
-# perf   the suite at the head against the suite at its base (PERF_BASE),
-#        a quick row of one rep from each build a round, alternated a
-#        process at a time in two sittings with the order flipped, the row
-#        split into slices read as one family (scripts/perf-gate.sh, which
-#        says what it fails); then the head's rounds as one row against
-#        runs/, a report of drift, and the figures from it. A timing run:
-#        nothing else may be running on the machine. PERF_PHASE,
-#        PERF_SLICE and PERF_SITTING run one phase, as CI's jobs do; ARMS=a,b runs those
-#        arms alone, and KEYS=ids the row over random ids
-#        PERF_PHASE=row is the other measurement, apart from the gate:
+# perf   the engine as it stands against its base (PERF_BASE), every test of
+#        the duet's order (scripts/duet.sh), or PERF_MINUTES of them, or
+#        the share PERF_SHARD=I/N names. A timing run: nothing else may be
+#        running on the machine
+#        PERF_PHASE=row is the other measurement, apart from that:
 #        one quick-scale run of every arm on this host, written under
 #        runs-ci/ (ignored) as the row the series takes from a hosted run
 #        (scripts/hosted_rows.py), then the gate against runs/ as a report
@@ -108,7 +103,6 @@ for g in $groups; do
       python3 scripts/band_depth.py --self-test
       python3 scripts/alternate.py --self-test
       python3 scripts/duet.py --self-test
-      sh scripts/perf-gate.sh --self-test
       sh scripts/pair-gate.sh --self-test
       sh scripts/target.sh --self-test
       python3 scripts/rocksdb_platform.py
@@ -191,7 +185,7 @@ for g in $groups; do
         fi
         "$bin" run "$@"
         # Then the gate against the committed series, a report of drift as
-        # the pairing's is (scripts/perf-gate.sh): its 1, a regression, and
+        # it is no pairing: its 1, a regression, and
         # its 3, a class short of its window, are read and fail nothing;
         # its 2, or any other exit, is a gate that did not run. A row a kill
         # cut is not under runs-ci/quick/, and the gate reads none.
@@ -208,11 +202,8 @@ for g in $groups; do
         # exercised on every host the checks run on.
         "$bin" figures --runs runs-ci --out runs-ci/figures --scale quick
       else
-        # The head against its base, every arm of the quick row, its
-        # slices read as one family (scripts/perf-gate.sh); the phase and
-        # the slice from CI's jobs, every phase where none is named. The
-        # base is the engine's scripts/check.sh's to decide (PERF_BASE).
-        sh scripts/perf-gate.sh "${PERF_PHASE:-all}"
+        # The engine against its base, PERF_BASE, as duets.
+        sh scripts/duet.sh "${PERF_MINUTES:-all}"
       fi
       ;;
     *)

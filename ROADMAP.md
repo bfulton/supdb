@@ -1110,18 +1110,13 @@ such citation to its commit.
   implementer and part `/proc/cpuinfo` does print), the rows already
   banked keep the class they have, and a test holds both.
 
-- [ ] **One `perf`.** `dev` and `ci` run a length of one suite of duets
-  (`bench/scripts/duet.py`), and `main` runs the pairing gate, another suite,
-  for hours. Done when `perf` with no length is all of the duet's order, on
-  as many machines as it needs, and what a duet cannot time has a check of
-  its own there: threads that contend across cores, a cold read, and the
-  device's waits. A count of instructions an update would show what a
-  durable update costs in CPU, which its rate is too noisy to.
-- [ ] **`perf` red on code that did not move.** Two builds of one engine
-  read 9 of 2,168 cells worse (`ci` run 50566990350), so a `main` run is red
-  on such a cell whatever merged. Done when a `main` run at a commit against
-  itself is green, by each such cell fixed or deleted, and none by a wider
-  bound.
+- [ ] **What a duet cannot time.** `perf` runs both builds on one CPU
+  (`bench/DESIGN.md`, *The duet*), so nothing stops a merge that slows
+  threads that contend across cores, a cold read, readers beside a writer,
+  or a wait on the device; the rows `main` takes report the first three and
+  fail nothing. Done when each has a check that has caught a planted
+  slowdown and passes on code that did not move. A count of instructions an
+  update would hold a durable update's CPU, which its rate is too noisy to.
 - [ ] **The scales are named for their size.** `bench run --scale quick`
   takes most of an hour, and `full` is also a length of `perf`. Done when
   the two are `small` and `large`, and the tools read the rows and figures

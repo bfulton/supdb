@@ -1276,8 +1276,8 @@ cold opens straight after it were judged against a base that came to
 them from the threaded mixes: four red cells in one hosted run and one
 in the run before, no cell twice, with `recover-shuffled`, the same code
 one phase on, level in all 316 of its cells both times. The head's rounds
-run its row less the passes its base does not name now (`perf-gate.sh`,
-`left_out`; `bench run --without`) and the read says which. The first fix
+run its row less the passes its base does not name (`bench run --without`) and the read says
+which. The first fix
 handed both builds the list of names they shared, and a list of names is
 not the row: `--passes` turns on what it names, `mixes-threaded` for every
 arm among them, and cannot name the row's own threaded mixes at all, so

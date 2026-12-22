@@ -1,6 +1,6 @@
 #!/bin/sh
-# `scripts/check.sh perf 5m`: the engine as it stands against its base, one
-# suite over both, run as duets (scripts/duet.py) for that long.
+# `scripts/check.sh perf`, or `perf 5m`: the engine as it stands against its base, one
+# suite over both, run as duets (scripts/duet.py), all of it or for that long.
 #
 #   PERF_BASE=SHA sh scripts/duet.sh MINUTES|all [TEST...]
 #
@@ -26,7 +26,7 @@ bin=target-duet/bin
 mkdir -p "$bin"
 
 if [ "$(uname -sm)" != "Linux x86_64" ] || ! command -v taskset > /dev/null; then
-  echo "perf: a length of perf runs on Linux on x86-64, with taskset" >&2
+  echo "perf: perf runs on Linux on x86-64, with taskset" >&2
   exit 2
 fi
 # What the engine is built from. Where none of it moved the two builds are

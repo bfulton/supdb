@@ -122,21 +122,15 @@
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
-#   perf 5m  the engine as it stands against the base scripts/base.sh
-#            decides, for that many minutes of measuring, the builds aside:
-#            the two builds run as duets on one CPU, the tests that failed
-#            most recently first, each to a verdict before the next
-#            (bench/scripts/duet.sh). The dev tier takes five minutes of it
-#            and ci twenty. Linux alone
-#   perf  the suite at HEAD against the suite at the base scripts/base.sh
-#            decides, PERF_BASE the explicit override: every arm of the
-#            quick row, a row of one rep from each build a round, alternated
-#            a process at a time in two sittings with the order flipped, the
-#            row split into slices that CI runs on runners of their own and
-#            reads as one family (bench/scripts/perf-gate.sh); then the
-#            head's rounds as one row against bench/runs/, a report of
-#            drift, and the figures from it. Not in the default set: it is
-#            a timing run and needs the machine to itself
+#   perf     the engine as it stands against the base scripts/base.sh
+#            decides, PERF_BASE the explicit override: the two builds run as
+#            duets on one CPU, the tests that failed most recently first,
+#            each to a verdict before the next (bench/scripts/duet.sh).
+#            `perf 5m` is that many minutes of measuring, the builds aside:
+#            the dev tier takes five and ci twenty. With no length it is
+#            every test, hours of them on one machine, which main.yml shares
+#            among several (PERF_SHARD). Linux on x86-64 alone, not in the
+#            default set, and a timing run: it needs the machine to itself
 #   lists    the lists that only go down (tests/data's, registered in
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
@@ -771,22 +765,13 @@ for g in $groups; do
       ;;
     perf)
       say "perf"
-      if [ -n "$PERF_MINUTES" ]; then
-        echo "perf: $PERF_MINUTES minutes of measuring"
+      # The base the head is run against, decided here as the cost and pair
+      # groups' is; a row (PERF_PHASE=row) has none.
+      if [ "${PERF_PHASE:-}" != row ]; then
         PERF_BASE=$(SUPDB_BASE="${PERF_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 2
-        export PERF_BASE
-        sh bench/scripts/duet.sh "$PERF_MINUTES" || exit $?
-        continue
+        echo "perf: ${PERF_MINUTES:+$PERF_MINUTES minutes of measuring, }the base is $PERF_BASE"
+        export PERF_BASE PERF_MINUTES
       fi
-      # The base the head is paired against, decided here as the cost and
-      # pair groups' is; only the phases that build need it.
-      case "${PERF_PHASE:-all}" in
-        all | build)
-          PERF_BASE=$(SUPDB_BASE="${PERF_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
-          echo "perf: the base is $PERF_BASE"
-          export PERF_BASE
-          ;;
-      esac
       sh bench/scripts/check.sh perf || exit $?
       ;;
     enc)

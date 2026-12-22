@@ -22,11 +22,11 @@ on:
   workflow_dispatch:
     inputs:
       arms:
-        description: 'Arms for the perf job, comma-separated (empty runs every arm)'
+        description: 'Arms for the perf-record jobs, comma-separated (empty runs every arm)'
         required: false
         default: ''
       keys:
-        description: 'Keys for the perf job: numbered (the default) or ids, random 64-bit ids'
+        description: 'Keys for the perf-record jobs: numbered (the default) or ids, random 64-bit ids'
         required: false
         default: ''
       base:
@@ -131,165 +131,45 @@ jobs:
       - name: The machine, as a row records it
         run: ./bench/target/release/bench machine | tee -a "$GITHUB_STEP_SUMMARY"
 
-  perf-build:
-    # The perf gate's two builds (bench/scripts/perf-gate.sh): the suite
-    # at the run's head and at its base, built once here and handed to the
-    # slices, which pair them on runners of their own; the base is the one
-    # scripts/base.sh decides from the dispatch's `base` (main by default)
-    # or a tag's push, as the lists' and the cost job's is, and the step
-    # prints it.
+  perf:
+    # The engine at the run's head against its base: every test of the
+    # duet's order (bench/scripts/duet.py), shared by twelve machines, each
+    # building both. ci.yml runs the first twenty minutes of the same order.
+    # The base is the last commit this workflow passed at, or the dispatch's.
     runs-on: ubuntu-24.04
+    # A share took 22 to 33 minutes of measuring, and the builds three.
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: [1/12, 2/12, 3/12, 4/12, 5/12, 6/12, 7/12, 8/12, 9/12, 10/12, 11/12, 12/12]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      # The toolchain rust-toolchain.toml names, the one the local gate runs
-      # under; no workflow names a version or a channel of its own.
       - name: The pinned toolchain
         run: sh scripts/toolchain.sh
-      - name: libclang, for bindgen
-        run: sh bench/scripts/libclang.sh
-      # FASTER is a comparator too, and not a crate: the script fetches its
-      # sources at the pinned commit and installs the libraries they link.
-      # It does nothing off Linux x86-64, where there is no `faster` arm.
-      - name: FASTER, for the `faster` arm
-        run: sh bench/scripts/faster.sh
-      # `workspace -> target`, the target a path inside its workspace: see
-      # the `test` job. The key is shared.
-      # Every job that builds the suite's release binary and nothing else
-      # builds the same dependencies, and under the action's default, a key
-      # by the job's name, each kept a copy of them: one round of the
-      # workflows that run by hand saved that build four times, the
-      # repository passed GitHub's ten gigabytes, and what GitHub evicted,
-      # by last read, included two caches a pull request was using. Under
-      # one key the first of those jobs to run saves the cache and the rest
-      # restore it. A job that restores a key whole saves nothing, so a job
-      # that builds anything beside the binary keeps a key of its own, as
-      # `rocksdb-alloc` does, or what it alone builds would never be
-      # cached. `bench/scripts/workflows.sh` holds both.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: bench -> target
-          shared-key: bench
       - name: The base
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_BASE: ${{ inputs.base }}
         run: sh scripts/main-green.sh base >> "$GITHUB_ENV"
-      - name: The head's and the base's binaries
+      - name: This machine's share of the duets
         env:
-          PERF_PHASE: build
+          GH_TOKEN: ${{ github.token }}
+          PERF_SHARD: ${{ matrix.shard }}
           SUPDB_PUSH_BEFORE: ${{ github.event.before }}
         run: sh scripts/check.sh perf
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: perf-bin
-          path: bench/perf-gate/bin/
-
-  perf-slice:
-    # One sitting of one slice of the quick row, the two builds alternated
-    # a process at a time on this runner; the slice's other sitting, the
-    # order flipped, on a runner of its own, so that a sitting fits a job.
-    # Within a sitting both builds run on one host, so the host's speed is
-    # common to both sides of every round's ratio, and the read holds the
-    # two sittings to lean the same way.
-    needs: perf-build
-    runs-on: ubuntu-24.04
-    # Measured on run 48835100437, both builds running the threaded
-    # passes: a round took 1.8 minutes (low-buffered) to 8.3 (top-lmdb), and
-    # a sitting is about 21 rounds. The durable LMDB arm at 300,000 keys is
-    # about 200 s a process there, inferred as the slice's time less its
-    # supdb arms', not timed alone; its forty rounds would not fit one job.
-    # Expected minutes a job: top-lmdb 165, top-rocksdb 140, top-buffered
-    # 122, low-rocksdb 64, low-lmdb 42, low-buffered 38, as measured with
-    # supdb-forms in top-rocksdb and low-lmdb; with it out of the roster,
-    # top-rocksdb is inferred at about 128 (a supdb arm's 14-20 s a process,
-    # two processes a round, 21 rounds) and low-lmdb at under 42, not timed. A job past four fifths of the limit is a finding
-    # before it is a timeout.
-    timeout-minutes: 250
-    strategy:
-      fail-fast: false
-      max-parallel: 8
-      matrix:
-        # bench/scripts/perf-slices.txt's names: a name it lacks is refused
-        # by the slice, and a slice or a sitting of it missing here is a
-        # read refused for want of its sittings.
-        slice: [low-lmdb, low-rocksdb, low-buffered, top-lmdb, top-rocksdb, top-buffered]
-        sitting: [base, head]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The libraries FASTER's arm links, which the binaries need here.
-      - name: FASTER, for the `faster` arm
-        run: sh bench/scripts/faster.sh
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: perf-bin
-          path: bench/perf-gate/bin
-      - name: The slice's sitting
-        env:
-          PERF_PHASE: slice
-          PERF_SLICE: ${{ matrix.slice }}
-          PERF_SITTING: ${{ matrix.sitting }}
-          ARMS: ${{ inputs.arms }}
-          KEYS: ${{ inputs.keys }}
-        run: sh scripts/check.sh perf
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: perf-slice-${{ matrix.slice }}-${{ matrix.sitting }}
-          if-no-files-found: ignore
-          path: bench/perf-gate/slices/
-
-  perf:
-    # The perf gate's verdict: every slice's sittings read as one family
-    # (bench/scripts/perf-gate.sh), the slices first held to being the
-    # whole row; then the head's rounds as one row against the banked rows,
-    # a report of drift, and the figures drawn from it, published as
-    # artifacts. Committing a row is a person's decision. It runs where the
-    # build or a slice did not pass, and refuses there for want of their
-    # binaries or sittings: skipped, the verdict would be none and read as
-    # no failure.
-    needs: [perf-build, perf-slice]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: FASTER, for the `faster` arm
-        run: sh bench/scripts/faster.sh
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: perf-bin
-          path: bench/perf-gate/bin
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: perf-slice-*
-          merge-multiple: true
-          path: bench/perf-gate/slices
-      - name: The verdict, the drift and the figures
-        env:
-          PERF_PHASE: read
-          ARMS: ${{ inputs.arms }}
-          KEYS: ${{ inputs.keys }}
-        run: sh scripts/check.sh perf
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: perf-drift
-          if-no-files-found: ignore
-          path: |
-            bench/perf-gate/drift/
-            bench/perf-gate/figures/
 
   perf-record:
     # One quick-scale row on each hosted platform, the series'
-    # measurement beside the perf gate's pairing: read against the rows of
+    # measurement beside the duets: read against the rows of
     # this runner's class in bench/runs/ as a report of drift, failed on a
     # gate that could not read (a kill leaves no row to read), and proving
     # the runner, the gate and the renderer work end to end. Each leg's row
@@ -394,7 +274,7 @@ jobs:
     # commits no tree of main holds (scripts/cited.py). A run started on a
     # branch has no event's value to pass, and its base is where the branch
     # left main (scripts/base.sh), or the dispatch's `base` where it names
-    # one, as the perf gate reads it; a tag's push names its before.
+    # one, as the perf jobs read it; a tag's push names its before.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

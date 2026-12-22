@@ -41,8 +41,8 @@ under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
 (`.ignore`). Two scales:
 
 - `quick` is the small ladder. On `main`, after each merge, the `main`
-  workflow pairs it against the last green commit (`perf`) and takes one
-  row on each of the three hosted platforms (`perf-record`).
+  workflow takes one row of it on each of the three hosted platforms
+  (`perf-record`).
 - `full` sizes its ladder past the machine's memory and takes hours. Run it
   on a quiet machine (`bench run --scale quick` for the shape; `bench run
   --scale full` for the run), and commit the row if it is worth keeping:
