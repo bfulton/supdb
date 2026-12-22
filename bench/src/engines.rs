@@ -7525,7 +7525,7 @@ const ROCKS_WB_COMMITS: u64 = 4;
 
 /// The buffers RocksDB is given where a buffer is small: enough that a
 /// load at the suite's rate never has a buffer to wait for while the ones
-/// before it flush (`bench/DESIGN.md`, the stall count).
+/// before it flush (`bench/ARMS.md`, the stall count).
 #[cfg(feature = "rocksdb")]
 const ROCKS_BUFFERS: u64 = 32;
 
@@ -7857,7 +7857,7 @@ impl Rocks {
             // each merged alone (RocksDB's default), so a flush starts at
             // the first full buffer. Every other setting of it is
             // RocksDB's default but level 0's trigger, which a pairing in
-            // the suite's shape read faster at eight (`bench/DESIGN.md`).
+            // the suite's shape read faster at eight (`bench/ARMS.md`).
             let s = sizing();
             let key = if s.key == 0 {
                 crate::run::KEY_SIZE as u64

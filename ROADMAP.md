@@ -497,7 +497,7 @@ such citation to its commit.
   flush (`BuildPlan::sync`), so the next sync pays it: at ten million keys
   under 1.25 GiB the last builds leave 98 to 146 MB owed seven seconds
   before B's first commit, which is then 60 to 100 ms in some reps and 1 ms
-  in the rest, the host deciding (`bench/DESIGN.md`, "Scale"). With every
+  in the rest, the host deciding (`bench/EVIDENCE.md`). With every
   build syncing its own file (`plan.sync = true` at both sites that set it
   from `drop_output`, over `f3380150`) the device owes 0.05 to 0.14 MB at
   that commit in four passes of four and no read, scan or mix cell read
@@ -662,7 +662,7 @@ such citation to its commit.
   a partitioning that writes the store once. The read's p99 at three
   million keys is the divided pass's first touches of the store's mapping,
   about 5,730 of them whatever the count of reads, and reads 0.83 to 0.96
-  µs beside FASTER's 0.83 to 0.92 in a whole pass (`bench/DESIGN.md`);
+  µs beside FASTER's 0.83 to 0.92 in a whole pass (`bench/EVIDENCE.md`);
   which pages they are, and whether an ask at the open takes them off the
   reads, is not read yet. At ten million keys the p99 is a major fault,
   which the reading thread takes on 1.3% to 10% of its reads, and it lands
@@ -2209,12 +2209,12 @@ such citation to its commit.
   band, and whose engine cells were worse. Under the gate as it stands, a
   class short of a full window of ten is "not judged" (exit 3,
   `MIN_HISTORY = WINDOW`), so every depth below ten reads nothing. The
-  counts DESIGN.md cites (20, 9 and 7 rows of 46, comparators below their
+  counts EVIDENCE.md cites (20, 9 and 7 rows of 46, comparators below their
   last 3, 5 and 10) hold only at `0a502e0`. Done when the script replays
   the depth it is asked for through a gate that reads a short band as a
   report (a flag on `bench gate`, or the script holding the window
   itself), its self-test feeds it the gate's present answers, and its
-  counts at the default depths are printed beside DESIGN.md's at the
+  counts at the default depths are printed beside EVIDENCE.md's at the
   commit that prints them.
 - [ ] **An install ends where a refresh fails on a source it does not
   use.** `scripts/apt.sh` tries an install with the lists the host has

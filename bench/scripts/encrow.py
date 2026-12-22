@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A row of the encrypted roster, cell by cell.
 
-Reads a row `bench run --arms enc` wrote (DESIGN.md, the comparators
+Reads a row `bench run --arms enc` wrote (ARMS.md, the comparators
 encrypted) and prints, for the store under a cipher against each encrypted
 comparator and against its plain twin, in both guarantee groups: how many
 cells it is ahead in, behind in and unresolved in, and each cell it is
