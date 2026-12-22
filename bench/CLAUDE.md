@@ -26,6 +26,12 @@ changed, and because its largest run, at 100 MB, never left the page cache.
 
 ## Rules that stay, and why
 
+**A change to a comparator runs `comparators.yml`.** Its version, its
+options and its build flags are what that check reads, and nothing else
+runs it: it was red on `main` in runs where none of them had moved, since
+it reads each side once, minutes apart. A change that moves one of them
+dispatches it by hand on its branch and reads a failure over several runs.
+
 **Interleave the arms.** Every arm in one process, round-robin within a
 rep. Blocked execution confounds a comparison with anything that drifts
 across the run; two runs on instances of the same nominal machine have

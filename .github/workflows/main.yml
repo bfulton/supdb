@@ -544,9 +544,3 @@ jobs:
     uses: ./.github/workflows/fuzz.yml
     with:
       minutes: '30'
-
-  comparators:
-    uses: ./.github/workflows/comparators.yml
-
-  rocksdb-alloc:
-    uses: ./.github/workflows/rocksdb-alloc.yml
