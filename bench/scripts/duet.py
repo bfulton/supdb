@@ -72,7 +72,7 @@ UNPAIRED = re.compile(r"^scan-lag updates_per_s")
 # Read off the store and the calls it made: the same at every run of one
 # build, so one that moved is the change's.
 COUNTS = re.compile(
-    r"^(load|load-shuffled) (commits|handed_bytes_per_byte|bytes_on_disk_per_byte)$"
+    r"^load (handed_bytes_per_byte|bytes_on_disk_per_byte)$"
     r"|^recover\S* (\S*read_bytes|replayed_log_bytes|replayed_table_bytes)$"
     r"|^snapshot-hold held_disk_bytes_per_byte$"
 )
@@ -318,11 +318,13 @@ def self_test():
     assert "slower" not in of(-0.01, 0.001)
     assert of(0.0, 0.5).count(None) >= 170
     # A count of one more in a hundred is the change's; the same is not.
-    assert verdict("load commits", [-0.02] * 8) == "slower"
-    assert verdict("load commits", [0.0] * 8) == "clear"
-    assert verdict("load commits", [0.0, -0.02, -0.02, -0.02, -0.02]) == "clear"
+    assert verdict("load handed_bytes_per_byte", [-0.02] * 8) == "slower"
+    assert verdict("load handed_bytes_per_byte", [0.0] * 8) == "clear"
+    assert verdict("load handed_bytes_per_byte", [0.0, -0.02, -0.02, -0.02, -0.02]) == "clear"
     assert judged("scan-lag entries_per_s_lag1pct") and not judged("scan-lag updates_per_s_lag1pct")
-    assert not judged("load secs") and not judged("load device_bytes_per_byte")
+    # A total over as many loads as the run made, and the device's own.
+    assert not judged("load secs") and not judged("load commits")
+    assert not judged("load device_bytes_per_byte")
     assert in_order(["a", "b", "c"], ["c", "gone"], ["b", "c"]) == ["c", "b", "a"]
 
     # The whole of it over stand-in builds: a row a run, at a rate of theirs.

@@ -4061,7 +4061,9 @@ impl Built for (multi::Form, u64, f64) {
 /// since its count is the store; a second store of the same keys is the
 /// same build again, so the phase's rate is every build's keys over every
 /// build's seconds. Each store is dropped and its memory given back before
-/// the next is primed, as every pass's stores are.
+/// the next is primed, as every pass's stores are. The two sides of a duet
+/// start on it together, and neither stops before the other has made its
+/// minimum, or the slower would end its builds with the CPU to itself.
 fn repeat_until_min<B: Built>(
     dir: &Path,
     plan: &Plan,
@@ -4071,6 +4073,9 @@ fn repeat_until_min<B: Built>(
 ) -> Result<(Box<dyn Engine>, B, f64), String> {
     let mut sum: Option<B> = None;
     let mut prime = f64::NAN;
+    if min > 0.0 {
+        crate::duet::meet();
+    }
     loop {
         let p = prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
         prime = if prime.is_nan() { p } else { prime.max(p) };
@@ -4081,7 +4086,7 @@ fn repeat_until_min<B: Built>(
             Some(before) => before.then(got),
             None => got,
         };
-        if got.secs() >= min {
+        if got.secs() >= min && (min == 0.0 || crate::duet::made()) {
             return Ok((e, got, prime));
         }
         sum = Some(got);

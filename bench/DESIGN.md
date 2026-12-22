@@ -2317,8 +2317,7 @@ of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their two.
   A rate that is neither is run again, and after 40 is printed as too noisy
   to settle, which is a test to fix or delete.
 - **Counts** are judged beside the rates and are the same at every run of one
-  build: a load's commits, the bytes it hands to the files and those it
-  leaves, and the bytes an open reads and replays. One that grew by a
+  build: the bytes a load hands to the files and those it leaves there, and the bytes an open reads and replays. One that grew by a
   hundredth is the change's.
 - **The order** is the tests that failed on GitHub most recently (each failed
   run leaves their names as its annotations), then those that failed most
