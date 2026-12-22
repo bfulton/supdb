@@ -11519,7 +11519,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             inject.hold_asked(100);
         }
         if case == Case::Unfit {
-            inject.set_budget(size as u64 - 1);
+            inject.set_budget(size - 1);
         }
         db.settle().unwrap();
         let c = db.zpage_counts();
@@ -14706,7 +14706,7 @@ fn form_files_the_cache_cannot_hold_are_not_asked_for() {
         bytes > 1 << 20,
         "past the budget the store runs at: {bytes}"
     );
-    let mut quiet_then_a_scan = |budget: u64| {
+    let quiet_then_a_scan = |budget: u64| {
         inject.set_budget(budget);
         for p in form_files(&dir) {
             unmap_pages(&p);
