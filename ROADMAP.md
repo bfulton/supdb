@@ -558,6 +558,24 @@ such citation to its commit.
 
 ### Performance past memory
 
+- [ ] **Point reads of values that do not compress, beside LMDB.** At 4.3
+  times the bound the form is no smaller than LMDB's file at such values,
+  both take a fault a read, and LMDB leads the uniform reads by 6 to 14
+  percent, D by 6 and E by a quarter; at the suite's values the same cells
+  are level or ahead but the one-thread read (`docs/measurements.md`,
+  *Beside LMDB and RocksDB at four times the bound*). What is left is the
+  work a read does beside its fault, and the resident index and filters,
+  which take their share of the bound from the pages. Done when every
+  uniform read at `--compress 0` is level with `lmdb-nordahead` or ahead.
+- [ ] **The turn to scans, and to reads, on a pass that is short.** Under
+  the same bound the first pass of a new shape reads 0.7 to 1.5 GB in the
+  background while it runs: the one-thread scan pass, 2,273 scans, is over
+  before the conversion is and reads 0.46 to 0.62 of every comparator's
+  rate, and the first read pass's p99 is behind them all. Candidates: a
+  conversion paced by what the foreground's faults leave of the device, and
+  one a partition at a time in the order the scans meet them. Done when
+  both cells are level with the comparators at their first pass, with the
+  passes after them no slower.
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
   standing cost more than a table's share (`Db::pieces_over`;

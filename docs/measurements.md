@@ -1511,6 +1511,57 @@ Under 1 GiB every lag cell reads ahead, the pass after the full rewrite
 `pair.sh supdb lmdb-nordahead 10000000 --bound 1073741824 --passes load,lag
 --reps 2 --ops-div 10`, at `4fbfe69`.
 
+### Beside LMDB and RocksDB at four times the bound
+
+Ten million keys of 116 bytes are 1.16 GB, 4.3 times a bound of 256 MiB. The
+suite's values are half a repeated phrase, which the compact form compresses,
+so the comparison is made twice: at those values, and at values that do not
+compress (`--compress 0`). Each cell is supdb over the comparator, the
+geometric mean of three rounds, above one where supdb is ahead; for the p99 it
+is the comparator's latency over ours.
+
+| | LMDB | RocksDB | RocksDB, LZ4 | LMDB, `--compress 0` | RocksDB, `--compress 0` | RocksDB, LZ4, `--compress 0` |
+|---|---|---|---|---|---|---|
+| Point reads, 1 thread | 0.95 | 1.18 | 1.02 | 0.86 | 1.05 | 1.02 |
+| Point reads, 2 threads | 1.06 | 1.34 | 1.22 | 0.89 | 1.17 | 1.12 |
+| Point reads, 3 threads | 1.07 | 1.35 | 1.29 | 0.94 | 1.26 | 1.22 |
+| Point read p99 | 0.86 | 0.89 | 0.88 | 0.77 | 0.82 | 0.80 |
+| Scans of 100, 1 thread | 0.59 | 0.61 | 0.62 | 0.46 | 0.50 | 0.49 |
+| Scans of 100, 2 threads | 1.94 | 2.09 | 1.82 | 1.64 | 1.77 | 1.74 |
+| Scans of 100, 3 threads | 1.92 | 1.97 | 1.63 | 1.78 | 1.93 | 1.90 |
+| YCSB A | 3.77 | 1.85 | 1.64 | 3.34 | 1.65 | 1.74 |
+| YCSB B | 1.34 | 1.77 | 1.56 | 1.20 | 1.45 | 1.62 |
+| YCSB C | 1.19 | 1.60 | 1.43 | 1.05 | 1.44 | 1.52 |
+| YCSB D | 1.31 | 1.62 | 1.58 | 0.94 | 1.30 | 1.38 |
+| YCSB E | 0.99 | 2.51 | 2.27 | 0.74 | 2.14 | 2.21 |
+| YCSB F | 2.10 | 1.83 | 1.63 | 1.69 | 1.57 | 1.71 |
+| YCSB A, scrambled | 3.41 | 1.50 | 1.62 | 2.65 | 1.35 | 1.33 |
+| YCSB B, scrambled | 1.27 | 1.43 | 1.31 | 0.93 | 1.26 | 1.25 |
+| YCSB C, scrambled | 1.15 | 1.63 | 1.36 | 1.01 | 1.41 | 1.40 |
+| YCSB D, scrambled | 1.17 | 1.58 | 1.55 | 0.94 | 1.34 | 1.36 |
+| YCSB E, scrambled | 1.02 | 1.44 | 1.18 | 0.85 | 1.36 | 1.32 |
+| YCSB F, scrambled | 1.64 | 1.48 | 1.48 | 1.43 | 1.43 | 1.33 |
+
+Beside RocksDB every rate but the one-thread scan's is level or ahead, at
+either value. Beside LMDB most of the read lead is of values that compress.
+With values that do not, the bound holds no more of the form's pages than of
+LMDB's file, a read takes 0.86 major faults against 0.84, and LMDB leads the
+uniform reads, D and E in both key orders, and the scrambled B, while the mixes
+that write half their operations and the threaded scans stay ahead.
+
+The one-thread scan is lost in every column, and it is a pass of 2,273 scans
+that takes two thirds of a second: the store turns to scans inside it, reading
+0.7 to 1.1 GB in the background, and the passes after it on two and three
+threads read none or little and lead. The first pass of reads carries a
+conversion too, 1.1 to 1.5 GB of it, and its p99 is behind in every column.
+
+`sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000 --reps 3
+--arms supdb,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4 --passes
+read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, at `d8c6e453`,
+and with `--compress 0`, at `b5ee51c1`. In the first, another program held a
+core for part of the first round's LZ4 passes, whose point reads are within a
+tenth of the other rounds'.
+
 ### Beside LMDB over random ids
 
 Over random 64-bit ids (`--keys ids`) every stride build declines, the
