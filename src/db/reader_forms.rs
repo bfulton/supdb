@@ -978,7 +978,9 @@ impl Reader {
     /// of the commit its watermark names; the writer reads none, since
     /// it maintains them.
     pub(super) fn forms_bound(&self) -> Option<usize> {
-        self.slot.map(|_| self.log_bound.get())
+        self.slot
+            .map(|_| self.log_bound.get())
+            .filter(|&n| n != usize::MAX)
     }
 
     pub(super) fn forms_position_held(&self) -> bool {
