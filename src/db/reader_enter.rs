@@ -1756,7 +1756,7 @@ impl State {
         if !keep.is_some_and(|k| k.from != u64::MAX) {
             return false;
         }
-        let kept = self.replaced().len() as u64;
+        let kept = self.replaced_kept() as u64;
         if shared.kept_hold.load(AtomicOrdering::Relaxed) & KEPT_HOLD_ASK != 0 {
             Db::ask_held(shared, keep, self.lives);
         }
@@ -1764,9 +1764,16 @@ impl State {
         from != u64::MAX && self.lives.saturating_sub(from) > kept
     }
 
-    /// The tables kept for the upkeep's look, under their lock.
+    /// The tables kept for the upkeep's look, under their lock. The lock
+    /// is in the state, so its guard goes before the pin that keeps the
+    /// state does.
     pub(super) fn replaced(&self) -> std::sync::MutexGuard<'_, Vec<std::sync::Arc<MemTable>>> {
         self.replaced.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many `replaced` holds, with no guard handed out.
+    pub(super) fn replaced_kept(&self) -> usize {
+        self.replaced().len()
     }
 
     /// The level-0 pieces a read of a key in partition `at` consults.

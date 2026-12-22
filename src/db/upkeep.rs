@@ -1,5 +1,10 @@
 //! The upkeep thread: the writer's upkeep lent to it and taken back.
 
+// A temporary of a block's last expression outlives the block's locals in
+// this edition, and a guard of a lock inside a published state that
+// outlives the pin is given back into memory already freed.
+#![deny(tail_expr_drop_order)]
+
 use super::*;
 
 /// A commit the writer's upkeep is to be brought to, named by the writer
@@ -1049,7 +1054,8 @@ impl Reader {
                 // A test's failed pass: the upkeep taken as a pass takes
                 // it and put back with the failure, nothing of it done.
                 // Nothing lent yet, the loop parks below as it does.
-                if let Some((fs, _)) = lend.take_out() {
+                let taken = lend.take_out();
+                if let Some((fs, _)) = taken {
                     let _ = stop.compare_exchange(
                         UPKEEP_FAIL,
                         0,
@@ -1844,7 +1850,7 @@ impl Db {
         let (replaced_kept, table_lives) = {
             let _e = self.entered();
             let st = self.state();
-            (st.replaced().len(), st.lives)
+            (st.replaced_kept(), st.lives)
         };
         // A plain store's table is the store's own registration, and a
         // store under a cipher keeps its envelopes in its vault's, found
@@ -2378,7 +2384,7 @@ impl Db {
         let st = self.state();
         (
             self.shared.abandon_at.load(AtomicOrdering::Acquire) != u64::MAX,
-            st.replaced().len(),
+            st.replaced_kept(),
             st.lives,
             self.shared.upkeep_lives.load(AtomicOrdering::Relaxed),
         )
