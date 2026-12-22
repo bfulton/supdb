@@ -3960,6 +3960,10 @@ fn read_phase(
     )
 }
 
+/// What a load returns (`load`): its seconds, the bytes the process dirtied
+/// and its commits.
+type Load = (f64, u64, Hist);
+
 /// A load `run` makes, and what the store's device wrote for it
 /// (`bench/DESIGN.md`): the filesystem synced before the first batch, so
 /// that the window holds nothing an earlier pass left the kernel to write,
@@ -3976,8 +3980,8 @@ fn device_window(
     size: u64,
     counting: &Counting<'_>,
     owed: bool,
-    run: impl FnOnce(&mut dyn Engine) -> Result<(f64, u64, Hist), String>,
-) -> Result<((f64, u64, Hist), Option<LoadBytes>), String> {
+    run: impl FnOnce(&mut dyn Engine) -> Result<Load, String>,
+) -> Result<(Load, Option<LoadBytes>), String> {
     let dev = || {
         counting
             .store_dev
@@ -8407,7 +8411,7 @@ fn load_w<const N: usize>(
     payload: &Payload,
     flush: Flush,
     order: impl Fn(u64) -> u64,
-) -> Result<(f64, u64, Hist), String> {
+) -> Result<Load, String> {
     let mut vrng = Rng::new(0xE1);
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
     let mut kb = [0u8; N];
@@ -8534,7 +8538,7 @@ fn load(
     payload: &Payload,
     flush: Flush,
     order: impl Fn(u64) -> u64,
-) -> Result<(f64, u64, Hist), String> {
+) -> Result<Load, String> {
     by_width!(
         plan.keys.key_len(),
         load_w::<N>(e, size, plan, payload, flush, order)
