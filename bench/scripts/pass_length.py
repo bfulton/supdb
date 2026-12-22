@@ -11,8 +11,7 @@ over the rep's rate. Two tables from that:
           cell of every row read: what a longer pass buys
   cost    for one row, the seconds a rep of it would gain if every pass
           shorter than the minimum lasted it, summed over arms and rungs,
-          by workload and by the quick gate's slices
-          (`scripts/quick-slices.txt`): what it costs
+          by workload: what it costs
 
     python3 scripts/pass_length.py length [--runs runs] [--scale quick]
     python3 scripts/pass_length.py cost ROW.json [--min-ms 100]
@@ -111,15 +110,6 @@ def length(args):
     return 0
 
 
-def slices(path):
-    out = []
-    for line in open(path):
-        if line.strip() and not line.startswith("#"):
-            name, bottom, top, arms = line.split()
-            out.append((name, int(bottom), int(top), arms.split(",")))
-    return out
-
-
 def cost(args):
     row = json.load(open(args.row))
     floor = args.min_ms / 1e3
@@ -127,27 +117,17 @@ def cost(args):
     gain = collections.Counter()
     short = collections.Counter()
     cells = collections.Counter()
-    by_slice_now = collections.Counter()
-    by_slice_gain = collections.Counter()
-    sl = slices(os.path.join(os.path.dirname(os.path.abspath(__file__)), "quick-slices.txt"))
     for (workload, _, size, arm), secs in seconds(row).items():
         d = statistics.median(secs)
         now[workload] += d
         gain[workload] += max(0.0, floor - d)
         cells[workload] += 1
         short[workload] += d < floor
-        for name, bottom, top, arms in sl:
-            if bottom <= size <= top and arm in arms:
-                by_slice_now[name] += d
-                by_slice_gain[name] += max(0.0, floor - d)
     print(f"{args.row}: a rep at a minimum of {args.min_ms} ms, seconds summed over arms and rungs")
     print(f"{'workload':20} {'cells':>5} {'short':>5} {'timed now':>10} {'gained':>8}")
     for w in sorted(now):
         print(f"{w:20} {cells[w]:5d} {short[w]:5d} {now[w]:10.1f} {gain[w]:8.1f}")
     print(f"{'total':20} {sum(cells.values()):5d} {sum(short.values()):5d} {sum(now.values()):10.1f} {sum(gain.values()):8.1f}")
-    print("by the quick gate's slices, a process of one rep:")
-    for name, *_ in sl:
-        print(f"  {name:14} timed now {by_slice_now[name]:7.1f}  gained {by_slice_gain[name]:6.1f}")
     return 0
 
 

@@ -1,0 +1,5 @@
+# What a duet's builds have over the shipped profile (scripts/duet.sh): every
+# function starts on a cache line, so that one no edit touched lies in its
+# lines alike in both builds.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-Cllvm-args=-align-all-functions=6"]

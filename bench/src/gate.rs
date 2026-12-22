@@ -8,7 +8,7 @@
 //! factor was taken out, and the worst more than half
 //! (`bench/scripts/window_spread.py`). A change is the pairing's to
 //! judge, which alternates the two builds a process at a time
-//! (`scripts/check.sh quick` and `pair`); in CI this gate is a report of
+//! (`scripts/check.sh perf` and `pair`); in CI this gate is a report of
 //! drift.
 //!
 //! For each (class, workload, arm, size, quantity), take the last `WINDOW`

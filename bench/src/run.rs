@@ -648,9 +648,13 @@ pub fn stretch(
     let mut made = count;
     loop {
         let more = more_ops(made, start.elapsed().as_secs_f64(), min);
-        if more == 0 {
-            return Ok(made);
-        }
+        let more = match more {
+            0 if crate::duet::made() => return Ok(made),
+            // The other side of a duet is still at its pass: a hundredth
+            // more, which the rate counts as it counts the rest.
+            0 => (made / 100).max(1),
+            n => n,
+        };
         step(made, more)?;
         made += more;
     }
@@ -744,24 +748,13 @@ pub fn rung_div(base: u64, ratio: f64) -> u64 {
 /// --red`), made in the harness, so that the engine reads nothing of it.
 pub const LIAR_SCALE: f64 = 0.9;
 
-/// Whether the liar build was told to report as measured
-/// (`SUPDB_LIAR_HONEST`), read once.
-fn liar_honest() -> bool {
-    static HONEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HONEST.get_or_init(|| std::env::var_os("SUPDB_LIAR_HONEST").is_some())
-}
-
 /// A quantity as the build reports it: as measured, and in the liar build
 /// an engine arm's rates a tenth slower and its latencies a tenth longer
 /// (`LIAR_SCALE`); a comparator's and a floor's are as measured in either,
 /// being the control no change reaches. The one place the liar lies, for
 /// `ab`'s tables (`reported`) and a row's samples (`Samples::push`) alike.
-/// Under `SUPDB_LIAR_HONEST` the liar build reports as measured: a second
-/// build of the head's engine whose suite differs from the head's by the
-/// liar's code, the quick gate's red input's other control
-/// (`bench/scripts/quick-gate.sh red`).
 pub fn lied(arm: &str, quantity: &str, v: f64) -> f64 {
-    if !cfg!(feature = "liar") || gate::is_comparator(arm) || arm == FLOOR_ARM || liar_honest() {
+    if !cfg!(feature = "liar") || gate::is_comparator(arm) || arm == FLOOR_ARM {
         return v;
     }
     let rate = quantity.ends_with("_per_s") || quantity.contains("_per_s_");
@@ -1073,6 +1066,11 @@ pub fn mem_free_mb() -> u64 {
 /// `SUPDB_LAG_MARK`, as `lag_mark` stamps a lag point's: what a profile
 /// of the load is cut to, by thread.
 pub fn phase_mark(arm: &str, phase: &str, edge: &str) {
+    // Not a phase a run makes again until its time is up: the two sides of
+    // a duet make it a different number of times.
+    if edge == "start" && !["load", "rewarm", COLD_WORKLOAD].contains(&phase) {
+        crate::duet::meet();
+    }
     if std::env::var_os("SUPDB_LAG_MARK").is_none() {
         return;
     }
@@ -1481,6 +1479,9 @@ fn lag_touch(arm: &str, pct: u64, dir: &Path) {
 }
 
 pub fn lag_mark(arm: &str, pct: u64, edge: &str) {
+    if edge == "start" {
+        crate::duet::meet();
+    }
     if std::env::var_os("SUPDB_LAG_MARK").is_none() {
         return;
     }
@@ -2339,16 +2340,22 @@ pub fn run(
                 sittings + 1
             ));
         }
-        let floors = start_floors(
-            root,
-            plan,
-            &payload,
-            &floor,
-            floor_bytes,
-            &mut fresh,
-            log,
-            started,
-        )?;
+        // A duet's two sides are on one host at one moment, which no floor
+        // tells apart, so it reads none.
+        let floors = if crate::duet::on() {
+            Vec::new()
+        } else {
+            start_floors(
+                root,
+                plan,
+                &payload,
+                &floor,
+                floor_bytes,
+                &mut fresh,
+                log,
+                started,
+            )?
+        };
         if let Some(l) = &ledger {
             l.write_floors(sittings, &floors)
                 .map_err(|e| ledger_err("its floors", e))?;
@@ -2597,9 +2604,15 @@ pub fn run(
             // device the next pass reads from. The rep's fragment, and the
             // mark that the rep is whole.
             let mut after = Samples::new();
-            let (page, held) = page_floor()?;
-            hold_floor(plan, &mut fresh, held);
-            if rep > 0 {
+            let page = match crate::duet::on() {
+                true => None,
+                false => {
+                    let (page, held) = page_floor()?;
+                    hold_floor(plan, &mut fresh, held);
+                    Some(page)
+                }
+            };
+            if let Some(page) = page.filter(|_| rep > 0) {
                 after.push(
                     "page-floor",
                     None,
@@ -4037,7 +4050,9 @@ impl Built for (multi::Form, u64, f64) {
 /// since its count is the store; a second store of the same keys is the
 /// same build again, so the phase's rate is every build's keys over every
 /// build's seconds. Each store is dropped and its memory given back before
-/// the next is primed, as every pass's stores are.
+/// the next is primed, as every pass's stores are. The two sides of a duet
+/// start on it together, and neither stops before the other has made its
+/// minimum, or the slower would end its builds with the CPU to itself.
 fn repeat_until_min<B: Built>(
     dir: &Path,
     plan: &Plan,
@@ -4047,6 +4062,9 @@ fn repeat_until_min<B: Built>(
 ) -> Result<(Box<dyn Engine>, B, f64), String> {
     let mut sum: Option<B> = None;
     let mut prime = f64::NAN;
+    if min > 0.0 {
+        crate::duet::meet();
+    }
     loop {
         let p = prime_fresh_pool(prime_bytes_for(size, plan.bound_bytes()))?;
         prime = if prime.is_nan() { p } else { prime.max(p) };
@@ -4057,7 +4075,7 @@ fn repeat_until_min<B: Built>(
             Some(before) => before.then(got),
             None => got,
         };
-        if got.secs() >= min {
+        if got.secs() >= min && (min == 0.0 || crate::duet::made()) {
             return Ok((e, got, prime));
         }
         sum = Some(got);

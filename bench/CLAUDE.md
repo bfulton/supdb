@@ -79,7 +79,7 @@ which is how a prefetch span that summed a rank and a scan's limit of
 `usize::MAX` wrapped past a green engine test suite. There was no reason
 for the difference; nobody had written one down, which is the shape of a
 check that is not running rather than a decision. `[profile.checked]`
-inherits `release` and turns both on. The `quick` group's binary stays on
+inherits `release` and turns both on. The `perf` group's binary stays on
 `release`, because the checks cost time and time is what it measures. A
 profile is worth as much as the proof it is in effect: both flags were
 held to firing, a `usize::MAX + 1` that wraps silently under `release` and
@@ -1252,7 +1252,7 @@ enter; and the process's count is still printed beside the device's
 written twice.
 
 **A comparator the change redefined is no control, and the arm after it
-pays.** This request's own quick gate went red on one engine cell,
+pays.** This request's own perf gate went red on one engine cell,
 `supdb-settle`'s ordered load at three hundred thousand keys at 0.62x over
 forty rounds, with the arm and its clock unchanged and the four other
 arms on the same load path in the slice at 0.98-1.00x. The request had
@@ -1276,8 +1276,8 @@ cold opens straight after it were judged against a base that came to
 them from the threaded mixes: four red cells in one hosted run and one
 in the run before, no cell twice, with `recover-shuffled`, the same code
 one phase on, level in all 316 of its cells both times. The head's rounds
-run its row less the passes its base does not name now (`quick-gate.sh`,
-`left_out`; `bench run --without`) and the read says which. The first fix
+run its row less the passes its base does not name (`bench run --without`) and the read says
+which. The first fix
 handed both builds the list of names they shared, and a list of names is
 not the row: `--passes` turns on what it names, `mixes-threaded` for every
 arm among them, and cannot name the row's own threaded mixes at all, so
@@ -1343,7 +1343,7 @@ six.
 rows, at main's head and on the pull request that banked the next rows, one
 engine source under both: sixteen of 2,288 quantities, then fifteen, no
 cell in both, each sitting's cells at 0.94-0.98 of the three rows' median
-and read by the other at 0.99-1.08 (`bench gate ROW` over the `quick-row`
+and read by the other at 0.99-1.08 (`bench gate ROW` over the `perf-record`
 artifacts of `ci`'s runs 47367585233 and 47412032200). In the first sitting
 LMDB's same cells read 0.97 of their rows' median beside supdb's 0.96,
 inside their own three rows' error bars, so the control that reads the
@@ -1433,17 +1433,15 @@ the rows alone" is held to that by drawing on a build that differs, and
 a check that runs on three hosts is read on all three before a row's
 commit is called drawn.
 
-**Rows from the hosted runners.** `ci`'s `quick-row` job runs the quick ladder
-on each hosted runner in the one run a change gets, on its branch before
-its request is opened, and publishes each leg's row as an artifact. The
+**Rows from the hosted runners.** `main.yml`'s `perf-record` job runs the quick ladder
+on each hosted runner after each merge to `main`, and publishes each leg's row as an artifact. The
 next request's first commit takes the rows of the requests merged before
 it into the series (`python3 scripts/hosted_rows.py`), each read against
 the series first (`bench gate`) and the figures redrawn, and merging it is
 a person's decision, as `quiet-bench.yml`'s rule already says. A row read
 and found not to be history is named in `runs/left-out.txt` with why, so
 that it is decided once and the script does not offer it again. Nothing
-measures after a merge, and nothing on a pull request or a self-hosted
-runner. A workflow did measure after each merge (`bank-row.yml`), and
+measures on a self-hosted runner. A workflow did measure after each merge (`bank-row.yml`), and
 proposed its rows as a request of their own, which `ci` then checked and
 measured as it had the change, with a run on `main` after each of the two
 merges: every job ran four times a change and the quick ladder seven, for

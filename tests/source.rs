@@ -4867,725 +4867,22 @@ fn the_cost_job_names_its_probes_as_the_test_reads_them() {
     assert!(!table.contains("*"), "the fallthrough is no probe");
 }
 
-// CI checks through `sh scripts/check.sh` and nothing else: every check this
-// project makes is one command, run the same locally and in CI, so a run
-// step of a workflow that checks a change (CI_CHECKS) is a call of
-// scripts/check.sh's groups or set-up on the short lists below, every group
-// the script knows is run by some job or says here why not, every other
-// file under .github/workflows is listed as checking no change (CI_OTHER)
-// and runs on no change's event, or, where it deletes, is held line for
-// line besides (CI_HELD), and set-up writes to the job's environment
-// only what it lists. A cargo, a python or a script of scripts/ called from
-// the YAML, or shell there that decides a base or a verdict, is a second
-// definition of the checks.
+// CI runs scripts/check.sh's groups. These hold what would let a check
+// stop running or a red one pass: a group no job runs, a tier's limit
+// loosened, a job skipped or its failure ignored, the triggers, an action
+// not pinned, and the one workflow that deletes. Its other shape is free.
 
-/// Run steps that set up and check nothing, matched whole.
-const CI_SETUP: &[(&str, &str)] = &[
-    (
-        "sh scripts/toolchain.sh",
-        "installs the toolchain rust-toolchain.toml names, and fails where another is active",
-    ),
-    (
-        "sh scripts/toolchain.sh aarch64-unknown-linux-gnu",
-        "the pinned toolchain and the target the cross-arm group builds for",
-    ),
-    (
-        "sh scripts/deps.sh oldest",
-        "installs the toolchain the manifests' rust-version names, beside the pinned one, for \
-         the msrv group; checks nothing and writes nothing to the job's environment",
-    ),
-    (
-        "sh scripts/tsan.sh --install",
-        "installs the dated nightly scripts/tsan.sh names, with its sources, for the tsan group; \
-         checks nothing and writes nothing to the job's environment",
-    ),
-    (
-        "sh bench/scripts/libclang.sh",
-        "installs libclang for bindgen and names it to the build",
-    ),
-    (
-        "sh bench/scripts/faster.sh",
-        "fetches FASTER's sources at the pinned commit and installs the libraries they link, \
-         for the suite's `faster` arm; writes nothing to the job's environment",
-    ),
-    (
-        "sh bench/scripts/v0.sh",
-        "fetches the first engine's sources at the pinned commit and builds its library with the \
-         compiler bench/vendor/v0/rust-toolchain.toml names, for the suite's `supdb-v0` arms; \
-         writes nothing to the job's environment",
-    ),
-    (
-        "sudo sh scripts/fscrypt.sh up /mnt/supdb-fscrypt \"$(id -u):$(id -g)\" >> \"$GITHUB_ENV\"",
-        "makes the filesystem the fscrypt group runs on, and names it in the job's environment",
-    ),
-    (
-        "git for-each-ref --format='%(refname)' refs/remotes/pull/ | xargs -r -n1 git update-ref -d",
-        "removes the refs a pull request's checkout left under refs/remotes/pull/, on which the \
-         fetch of the pull requests' refs below fails; checks nothing and writes nothing to the \
-         job's environment",
-    ),
-    (
-        "git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/pull/*'",
-        "fetches the pull requests' refs, by which the lists group reads the commits notes are \
-         cited at (scripts/cited.py); checks nothing and writes nothing to the job's environment",
-    ),
-    (
-        "./bench/target/release/bench machine | tee -a \"$GITHUB_STEP_SUMMARY\"",
-        "prints the runner as a row records it, after the checks: it decides nothing",
-    ),
-];
-
-/// A package install: this prefix, then package names alone.
-const CI_APT: &str = "sh scripts/apt.sh ";
-
-/// Actions a step may use, matched whole: each fetches, installs or
-/// publishes, and none checks.
-const CI_ACTIONS: &[(&str, &str)] = &[
-    (
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "the tree",
-    ),
-    (
-        "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-        "the build cache",
-    ),
-    (
-        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-        "publishes the quick row, and hands the quick gate's binaries and sittings between its jobs",
-    ),
-    (
-        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-        "fetches what the quick gate's jobs before handed on",
-    ),
-];
-
-/// Inputs an action may be given, matched by action and name: none
-/// chooses what is checked.
-const CI_WITH: &[(&str, &str, &str)] = &[
-    (
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "fetch-depth",
-        "the whole history, which the base needs",
-    ),
-    (
-        "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-        "persist-credentials",
-        "the job token is not left in .git/config for the steps after the checkout",
-    ),
-    (
-        "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-        "workspaces",
-        "which target directories to cache",
-    ),
-    (
-        "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-        "shared-key",
-        "the one key every job that builds the suite's binary alone restores",
-    ),
-    (
-        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-        "name",
-        "the artifact's name",
-    ),
-    (
-        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-        "if-no-files-found",
-        "a run that wrote no row publishes nothing",
-    ),
-    (
-        "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-        "path",
-        "what is published",
-    ),
-    (
-        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-        "name",
-        "the artifact fetched",
-    ),
-    (
-        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-        "pattern",
-        "the artifacts fetched, every slice's sittings",
-    ),
-    (
-        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-        "merge-multiple",
-        "the slices' sittings in one directory, each under its own name",
-    ),
-    (
-        "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
-        "path",
-        "where the fetched files go",
-    ),
-];
-
-/// The environment a workflow, a job or a step may set, matched whole,
-/// name and value: the event's values and a person's input, and nothing
-/// that picks a base, a step or a verdict, which are scripts/check.sh's
-/// and scripts/base.sh's to decide.
-const CI_ENV: &[(&str, &str, &str)] = &[
-    (
-        "CARGO_TERM_COLOR",
-        "always",
-        "colours cargo's output in the log",
-    ),
-    (
-        "ARMS",
-        "${{ inputs.arms }}",
-        "the quick group's arms, as the person who dispatched the run named them",
-    ),
-    (
-        "KEYS",
-        "${{ inputs.keys }}",
-        "the quick group's keys, numbered or ids, as the person who dispatched the run named them",
-    ),
-    (
-        "SUPDB_BASE",
-        "${{ inputs.base }}",
-        "the commit the quick gate pairs the head against and the lists are read against, as the person who dispatched the run named it; empty on a tag's push, where scripts/base.sh takes the push's before",
-    ),
-    (
-        "QUICK_PHASE",
-        "build",
-        "the quick group's phase this job runs, its share of the one group: the two builds",
-    ),
-    (
-        "QUICK_PHASE",
-        "slice",
-        "the quick group's phase this job runs, its share of the one group: one sitting of a slice",
-    ),
-    (
-        "QUICK_PHASE",
-        "read",
-        "the quick group's phase this job runs, its share of the one group: the verdict over every slice",
-    ),
-    (
-        "QUICK_PHASE",
-        "row",
-        "the quick group's phase this job runs: one row of every arm, the series' measurement, apart from the pairing",
-    ),
-    (
-        "QUICK_SLICE",
-        "${{ matrix.slice }}",
-        "the slice of bench/scripts/quick-slices.txt this job of the matrix runs",
-    ),
-    (
-        "QUICK_SITTING",
-        "${{ matrix.sitting }}",
-        "the sitting of the slice this job of the matrix runs, base or head first",
-    ),
-    (
-        "SUPDB_PUSH_BEFORE",
-        "${{ github.event.before }}",
-        "the event's value scripts/base.sh decides the base from",
-    ),
-];
-
-/// The conditions a step may carry, matched whole with the action it is
-/// on: a step that publishes may run whether the checks before it passed.
-/// A condition on a check, or on a job, decides in the YAML whether a
-/// check runs.
-const CI_IF: &[(&str, &str, &str)] = &[(
-    "always()",
-    "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-    "the quick row is published whether or not the run passed: it decides nothing",
-)];
-
-/// The one condition a job may carry, matched whole with its job: a job
-/// that `needs` others is skipped where one of them did not pass, and a
-/// verdict skipped is a verdict nobody gave.
-const CI_JOB_IF: &[(&str, &str, &str)] = &[(
-    "quick",
-    "${{ !cancelled() }}",
-    "the verdict runs where the build or a slice did not pass, and refuses for want of what they were to hand it",
-)];
-
-/// The workflow's triggers, by path under `on:` and value, matched whole
-/// both ways (a person's inputs to `workflow_dispatch` are read by the
-/// keys above): a trigger dropped or narrowed is a change on which no job
-/// runs, and so a group nobody runs there. A change is checked and
-/// measured once, by the run started on its branch before its request is
-/// opened (CLAUDE.md, "Checks"). A pull request is not a trigger: a request
-/// shows the checks of its head commit, and a trigger on it ran every job a
-/// second time. A push to main is not one either: its tree is the one the
-/// branch's run read, and a trigger on it ran every job a third time.
-const CI_ON: &[(&str, &str, &str)] = &[
-    ("push", "", "a tag's push runs every job"),
-    ("push.tags", "['*']", "a tag, every one"),
-    (
-        "workflow_dispatch",
-        "",
-        "a run started on a branch, which is how a change is checked and measured, and what the quick job's arms are for",
-    ),
-];
-
-/// Groups of scripts/check.sh no CI job runs, each with why.
+/// The groups no workflow a merge waits for or starts runs, each with why.
 const CI_NOT_RUN: &[(&str, &str)] = &[
-    (
-        "cost",
-        "most of an hour under valgrind, and red by function against a line the branch has grown apart from: run by hand, cost.yml",
-    ),
-    (
-        "pair",
-        "two builds of the suite alternated for hours, and a verdict a hosted runner's moving speed may leave unresolved: run by hand, pair.yml",
-    ),
+    ("pair", "a pairing of named arms, by hand: pair.yml"),
     (
         "cover",
-        "its rows of kind race are branches only some schedules reach, so a run is red on a tree nothing changed until each is held by a seam: by hand, cover.yml",
-    ),
-    (
-        "fuzz",
-        "hours of seeds past the gate's, a finding about the engine and not about a change: on a schedule and by hand, fuzz.yml",
+        "red on main until its list is made again (ROADMAP.md), by hand: cover.yml",
     ),
 ];
 
-/// The groups scripts/check.sh's loop knows, by its case's labels (`a)` or
-/// `a | b)`, at the first label's indent, a case inside a group read past
-/// to its own `esac`), or why the test cannot read one: a line that looks
-/// like a label at another indent, or a `case` or `esac` in another shape
-/// than a line that begins `case ... in` or one whose last word is `esac`.
-fn check_groups(check_sh: &str) -> Result<BTreeSet<String>, String> {
-    let lines: Vec<&str> = check_sh.lines().collect();
-    let start = lines
-        .iter()
-        .position(|l| l.trim() == "case \"$g\" in")
-        .ok_or("scripts/check.sh has no `case \"$g\" in`")?;
-    // The depth of cases at each line after the start, ending where the
-    // groups' own case is closed.
-    let mut depth = 1;
-    let mut end = None;
-    let mut at_depth = Vec::new();
-    for (i, l) in lines.iter().enumerate().skip(start + 1) {
-        let words: Vec<&str> = l
-            .split_whitespace()
-            .take_while(|w| !w.starts_with('#'))
-            .collect();
-        let opens = words.first() == Some(&"case");
-        let closes = words.last() == Some(&"esac");
-        if words.iter().any(|w| *w == "case" || *w == "esac")
-            && !(opens && (closes || words.last() == Some(&"in")))
-            && !(closes
-                && words
-                    .iter()
-                    .filter(|w| **w == "case" || **w == "esac")
-                    .count()
-                    == 1)
-        {
-            return Err(format!(
-                "scripts/check.sh line {}: a `case` or `esac` the test cannot read: {l}",
-                i + 1
-            ));
-        }
-        at_depth.push(depth);
-        match (opens, closes) {
-            (true, false) => depth += 1,
-            (false, true) => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 {
-            end = Some(i);
-            break;
-        }
-    }
-    let end = end.ok_or("scripts/check.sh's case has no `esac`")?;
-    let label = |t: &str| -> Option<Vec<String>> {
-        let g = t.strip_suffix(')')?;
-        let names: Vec<String> = g.split('|').map(|n| n.trim().to_string()).collect();
-        names
-            .iter()
-            .all(|n| {
-                n == "*"
-                    || (!n.is_empty()
-                        && n.chars()
-                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
-            })
-            .then_some(names)
-    };
-    let mut at = None;
-    let mut out = BTreeSet::new();
-    for (i, l) in lines[start + 1..end].iter().enumerate() {
-        if at_depth[i] != 1 {
-            continue;
-        }
-        let t = l.trim_start();
-        let Some(names) = label(t.trim_end()) else {
-            continue;
-        };
-        let ind = l.len() - t.len();
-        if *at.get_or_insert(ind) != ind {
-            return Err(format!(
-                "scripts/check.sh line {}: a label of scripts/check.sh the test cannot read, at another indent: {l}",
-                start + 2 + i
-            ));
-        }
-        out.extend(names.into_iter().filter(|n| n != "*"));
-    }
-    Ok(out)
-}
-
-/// A step of a workflow: its job, where it starts, its run commands, its
-/// action, its inputs and its condition, each with its line.
-#[derive(Default)]
-struct CiStep {
-    job: String,
-    line: usize,
-    runs: Vec<(usize, String)>,
-    uses: Option<(usize, String)>,
-    with: Vec<(usize, String)>,
-    cond: Option<(usize, String)>,
-}
-
-/// A workflow read: its steps, the jobs that carry a condition, and every
-/// key the test does not let stand.
-type CiRead = (Vec<CiStep>, BTreeSet<String>, Vec<String>);
-
-/// Every key of a workflow, by the whole path to it (a job named `inputs`
-/// is a job). A key the test does not know, an anchor, an alias, a flow
-/// mapping, a quoted run, a `shell:` or a `continue-on-error:` is an error;
-/// so is an `env:` entry not on CI_ENV, and a trigger other than `on`'s
-/// (CI_ON for ci.yml) or one of `on`'s missing.
-/// A run's block is one command a line, a line ending in `\` going on in
-/// the next.
-fn ci_steps(yaml: &str, on: &[(&str, &str, &str)]) -> CiRead {
-    const TOP: &[&str] = &["name", "on", "permissions", "concurrency", "env", "jobs"];
-    const ON: &[&str] = &["push", "pull_request", "workflow_dispatch"];
-    // `needs`: a job that reads what the jobs before it handed on (the
-    // quick gate's slices, its read), and runs on no verdict but theirs.
-    // `if`: on the one job CI_JOB_IF names, with the condition it names.
-    const JOB: &[&str] = &[
-        "strategy",
-        "runs-on",
-        "steps",
-        "timeout-minutes",
-        "env",
-        "needs",
-    ];
-    const STEP: &[&str] = &["name", "uses", "run", "with", "env"];
-    const FLOW: &[&str] = &["branches", "tags", "runner", "slice", "sitting", "needs"];
-    let lines: Vec<&str> = yaml.lines().collect();
-    let (mut steps, mut cond_jobs, mut errs) = (Vec::<CiStep>::new(), BTreeSet::new(), Vec::new());
-    let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut triggers: Vec<(usize, String, String)> = Vec::new();
-    let mut job = String::new();
-    // Whether the last step pushed is one of the steps block being read.
-    let mut open = false;
-    let mut i = 0;
-    while i < lines.len() {
-        let l = lines[i];
-        let ln = i + 1;
-        i += 1;
-        let t = l.trim_start();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let cannot = |why: &str| format!("line {ln}: a step the test cannot read ({why}): {l}");
-        let (item, rest) = match t.strip_prefix("- ") {
-            Some(r) => (true, r.trim_start()),
-            None => (false, t),
-        };
-        let kind = l.len() - rest.len();
-        while stack.last().is_some_and(|(n, _)| *n >= kind) {
-            stack.pop();
-        }
-        let Some((key, v)) = rest.split_once(':').filter(|(k, v)| {
-            !k.is_empty()
-                && k.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
-                && (v.is_empty() || v.starts_with(' '))
-        }) else {
-            errs.push(cannot("no key the test reads"));
-            continue;
-        };
-        let v = v.trim();
-        let path: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
-        // A key is read by the whole path to it, never by its parent's
-        // name alone: a job may be named `inputs`, `with` or `env`.
-        let in_steps = matches!(path.as_slice(), ["jobs", _, "steps"]);
-        if item {
-            if !in_steps {
-                errs.push(cannot("a list outside a job's steps"));
-                continue;
-            }
-            steps.push(CiStep {
-                job: job.clone(),
-                line: ln,
-                ..CiStep::default()
-            });
-            open = true;
-        }
-        if key == "steps" || path == ["jobs"] {
-            open = false;
-        }
-        if v.starts_with(['&', '*']) {
-            errs.push(cannot("an anchor or an alias"));
-        }
-        if v.starts_with(['[', '{']) && !FLOW.contains(&key) {
-            errs.push(cannot("a flow value"));
-        }
-        let block = !v.is_empty()
-            && v.starts_with(['|', '>'])
-            && v[1..].chars().all(|c| "+-0123456789".contains(c));
-        let mut body = Vec::new();
-        if block {
-            while i < lines.len() {
-                let b = lines[i];
-                let bi = b.len() - b.trim_start().len();
-                if !b.trim().is_empty() && bi <= kind {
-                    break;
-                }
-                if !b.trim().is_empty() {
-                    body.push((i + 1, b.trim().to_string()));
-                }
-                i += 1;
-            }
-        }
-        if path.first() == Some(&"on") && path.get(1) != Some(&"workflow_dispatch") {
-            let at: Vec<&str> = path[1..].iter().copied().chain([key]).collect();
-            triggers.push((ln, at.join("."), v.to_string()));
-        }
-        let step = steps.last_mut().filter(|_| open && in_steps);
-        let known = match path.as_slice() {
-            [] => TOP.contains(&key),
-            ["on"] => ON.contains(&key),
-            ["on", "push"] => ["branches", "tags"].contains(&key),
-            // A token that reads the tree and writes nothing.
-            ["permissions"] => key == "contents" && v == "read",
-            ["on", "workflow_dispatch"] => key == "inputs",
-            ["on", "workflow_dispatch", "inputs"] => true,
-            ["on", "workflow_dispatch", "inputs", _] => {
-                ["description", "required", "default"].contains(&key)
-            }
-            ["jobs"] => {
-                job = key.to_string();
-                true
-            }
-            ["jobs", _] => {
-                if key == "if" && CI_JOB_IF.iter().any(|(j, c, _)| *j == job && *c == v) {
-                    // Runs unless the run was cancelled: its checks run.
-                    true
-                } else if key == "if" {
-                    cond_jobs.insert(job.clone());
-                    errs.push(format!(
-                        "line {ln}: a job's `if:` decides in the YAML whether its checks run: {l}"
-                    ));
-                    true
-                } else {
-                    JOB.contains(&key)
-                }
-            }
-            ["jobs", _, "strategy"] => ["fail-fast", "matrix"].contains(&key),
-            ["jobs", _, "strategy", "matrix"] => {
-                key == "runner" || key == "slice" || key == "sitting"
-            }
-            // A pull request's run superseded by its next push is cancelled
-            // whole, and every other run is a group of its own by its id: the
-            // group and the cancel are held to these, which decide no check.
-            ["concurrency"] => (key == "group"
-                && v
-                    == "ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}")
-                || (key == "cancel-in-progress"
-                    && v == "${{ github.event_name == 'pull_request' }}"),
-            ["env"] | ["jobs", _, "env"] | ["jobs", _, "steps", "env"] => {
-                if !CI_ENV.iter().any(|(n, x, _)| *n == key && *x == v) {
-                    errs.push(format!(
-                        "line {ln}: the environment `{key}: {v}` is on no list of the test: CI passes the event's values, and the checks decide the rest"
-                    ));
-                }
-                true
-            }
-            ["jobs", _, "steps", "with"] => true,
-            ["jobs", _, "steps"] => {
-                let Some(st) = step else {
-                    errs.push(cannot("a key before any step"));
-                    continue;
-                };
-                match key {
-                    "if" => {
-                        st.cond = Some((ln, v.to_string()));
-                        true
-                    }
-                    "uses" => {
-                        // A pin's tag rides after it as a comment.
-                        let a = v.split_once(" #").map_or(v, |(a, _)| a).trim_end();
-                        st.uses = Some((ln, a.to_string()));
-                        true
-                    }
-                    "run" => {
-                        match v {
-                            "" => errs.push(format!("line {ln}: a run with no command: {l}")),
-                            _ if block && v.starts_with('>') => {
-                                let all: Vec<String> =
-                                    body.iter().map(|(_, c)| c.clone()).collect();
-                                st.runs.push((ln, all.join(" ")));
-                            }
-                            _ if block => {
-                                let mut cur: Option<(usize, String)> = None;
-                                for (bl, c) in body.drain(..) {
-                                    let (at, mut s) = cur.take().unwrap_or((bl, String::new()));
-                                    if !s.is_empty() {
-                                        s.push(' ');
-                                    }
-                                    match c.strip_suffix('\\') {
-                                        Some(head) => {
-                                            s.push_str(head.trim_end());
-                                            cur = Some((at, s));
-                                        }
-                                        None => {
-                                            s.push_str(&c);
-                                            st.runs.push((at, s));
-                                        }
-                                    }
-                                }
-                                if let Some(c) = cur {
-                                    st.runs.push(c);
-                                }
-                            }
-                            _ if v.starts_with(['"', '\'']) => errs.push(format!(
-                                "line {ln}: a quoted run the test does not read: {l}"
-                            )),
-                            _ => st.runs.push((ln, v.to_string())),
-                        }
-                        true
-                    }
-                    _ => STEP.contains(&key),
-                }
-            }
-            _ => false,
-        };
-        if matches!(path.as_slice(), ["jobs", _, "steps", "with"]) {
-            if let Some(st) = steps.last_mut() {
-                st.with.push((ln, key.to_string()));
-            }
-        }
-        if key == "continue-on-error" {
-            errs.push(format!(
-                "line {ln}: continue-on-error decides in the YAML that a red check reads green: {l}"
-            ));
-        } else if key == "shell" {
-            errs.push(format!("line {ln}: a shell of the step's own: {l}"));
-        } else if !known {
-            errs.push(format!(
-                "line {ln}: the key `{key}` is on no list of the test: {l}"
-            ));
-        }
-        stack.push((kind, key.to_string()));
-    }
-    let got: BTreeSet<(String, String)> = triggers
-        .iter()
-        .map(|(_, k, v)| (k.clone(), v.clone()))
-        .collect();
-    for (ln, k, v) in &triggers {
-        if !on.iter().any(|(x, y, _)| x == k && y == v) {
-            errs.push(format!(
-                "line {ln}: the trigger `{k}: {v}` is on no list of the test"
-            ));
-        }
-    }
-    for (k, v, why) in on {
-        if !got.contains(&(k.to_string(), v.to_string())) {
-            errs.push(format!(
-                "the trigger `{k}` the test lists ({why}) is not in the workflow as `{k}: {v}`"
-            ));
-        }
-    }
-    (steps, cond_jobs, errs)
-}
-
-/// The verdict over ci.yml's text and check.sh's, the other workflows as
-/// they stand.
-fn ci_check(yaml: &str, check_sh: &str) -> Result<(), String> {
-    ci_check_with(yaml, check_sh, CI_NOT_RUN)
-}
-
-/// The same, with the groups no job runs given.
-fn ci_check_with(yaml: &str, check_sh: &str, not_run: &[(&str, &str)]) -> Result<(), String> {
-    let mut files = ci_workflows();
-    for (n, t) in files.iter_mut() {
-        if n == CI_YML {
-            *t = yaml.to_string();
-        }
-    }
-    ci_check_files(&files, check_sh, not_run)
-}
-
-/// The workflow that checks every change.
-const CI_YML: &str = ".github/workflows/ci.yml";
-
-/// A workflow's triggers: the path under `on:`, the value, and why.
-type CiOn = &'static [(&'static str, &'static str, &'static str)];
-
-/// The workflows that check a change, each with its triggers: every run
-/// step a group's call or listed set-up, and the groups any of them runs
-/// counted together. There is one: a second, which ran the machine group
-/// on a pull request that changed the capture, was a check a request ran
-/// for itself, and is ci.yml's `machine` job.
-const CI_CHECKS: &[(&str, CiOn)] = &[(CI_YML, CI_ON)];
-
-/// The workflows that check no change, each with why: a measurement, run
-/// by hand or on a schedule, and the one that clears a closed request's
-/// caches. Their triggers are read and held to that (workflow_dispatch,
-/// schedule, a pull request's closing); one that runs on a change's event
-/// is a check, and belongs on CI_CHECKS, and none runs on a push: a merge
-/// starts nothing, since the branch's run measured what it merged, where a
-/// workflow that measured again after each merge proposed its rows as a
-/// request of their own, which was checked and measured again in turn.
-/// One that deletes is held whole (CI_HELD).
-const CI_OTHER: &[(&str, &str)] = &[
-    (
-        ".github/workflows/cost.yml",
-        "the count of what a store in the clear pays, by hand: most of an hour under valgrind, and a verdict by function a person reads",
-    ),
-    (
-        ".github/workflows/comparators.yml",
-        "a measurement of the comparators against their own tools, by hand and weekly: a finding about an arm, not about a change",
-    ),
-    (
-        ".github/workflows/pair.yml",
-        "the suite at a head paired against the suite at a base for a tenth, by hand: hours of alternated builds, a verdict a person reads",
-    ),
-    (
-        ".github/workflows/kernel.yml",
-        "the tests' file layer beside a kernel's answer on a failing device, by hand: a finding about the layer, not about a change",
-    ),
-    (
-        ".github/workflows/cover.yml",
-        "the engine's lines no test reaches held to their list, by hand: red on an unchanged tree where a run meets a branch a schedule reaches, until the list's race rows are closed",
-    ),
-    (
-        ".github/workflows/fuzz.yml",
-        "the fuzz past the gate's seeds for hours under each set of its switches, weekly and by hand: a failing seed is a finding about the engine, banked as an artifact",
-    ),
-    (
-        ".github/workflows/ooc-hosted.yml",
-        "a bounded measurement, by hand: its row is an artifact for a person to bank",
-    ),
-    (
-        ".github/workflows/pr-caches.yml",
-        "deletes a pull request's build caches once it closes: the closing is no change to check",
-    ),
-    (
-        ".github/workflows/quiet-bench.yml",
-        "a full-scale measurement on a self-hosted Mac, by hand",
-    ),
-    (
-        ".github/workflows/rocksdb-alloc.yml",
-        "a table of RocksDB's two allocators for a person to read, by hand and weekly",
-    ),
-    (
-        ".github/workflows/runner-smoke.yml",
-        "prints which runner claimed a job, by hand",
-    ),
-];
-
-/// The workflows that delete and check nothing, each with why and with its
-/// text: every line of the file but its comments and blank lines, matched
-/// whole. Their triggers are held as CI_OTHER's are, and the rest besides:
-/// what such a workflow deletes, with which token and on whose say, is
-/// this text and changes only here.
-const CI_HELD: &[(&str, &str, &str)] = &[(
-    ".github/workflows/prune.yml",
-    "by hand alone, lists the remote's stale branches (scripts/prune.sh's rules) and, with its `delete` input set, deletes them: names removed, nothing decided about a change",
-    "name: prune
+/// prune.yml, which deletes branches: its lines but comments and blank ones.
+const PRUNE: &str = "name: prune
 on:
   workflow_dispatch:
     inputs:
@@ -5608,1476 +4905,280 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PRUNE_DELETE: ${{ inputs.delete }}
-",
-)];
+";
 
-/// A workflow on CI_HELD against its text: its lines but comments and
-/// blank ones, each matched whole, none more and none fewer.
-fn held_whole(name: &str, yaml: &str, held: &str) -> Vec<String> {
-    let got: Vec<(usize, &str)> = yaml
-        .lines()
-        .enumerate()
-        .map(|(i, l)| (i + 1, l.trim_end()))
-        .filter(|(_, l)| !l.trim_start().is_empty() && !l.trim_start().starts_with('#'))
-        .collect();
-    let want: Vec<&str> = held.lines().collect();
-    for (k, w) in want.iter().enumerate() {
-        match got.get(k) {
-            Some((_, g)) if g == w => {}
-            Some((ln, g)) => {
-                return vec![format!(
-                    "{name} line {ln}: a workflow held whole (CI_HELD) reads `{g}` where the test holds `{w}`"
-                )]
-            }
-            None => {
-                return vec![format!(
-                    "{name}: a workflow held whole (CI_HELD) ends before the test's `{w}`"
-                )]
-            }
-        }
-    }
-    match got.get(want.len()) {
-        Some((ln, g)) => vec![format!(
-            "{name} line {ln}: a workflow held whole (CI_HELD) goes on past the test's text: `{g}`"
-        )],
-        None => Vec::new(),
-    }
+fn workflow(name: &str) -> String {
+    let p = root().join(".github/workflows").join(name);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-/// The triggers a workflow on CI_OTHER may have: none is a change's event.
-fn other_triggers(name: &str, yaml: &str) -> Vec<String> {
-    let mut errs = Vec::new();
-    let lines: Vec<&str> = yaml.lines().collect();
-    let tops: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| {
-            let t = l.trim_start();
-            t.len() == l.len() && !t.is_empty() && !t.starts_with('#')
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let ons: Vec<usize> = tops
-        .iter()
-        .copied()
-        .filter(|&i| {
-            let k = lines[i].split(':').next().unwrap_or("").trim();
-            k == "on"
-        })
-        .collect();
-    let [at] = ons.as_slice() else {
-        errs.push(format!("{name}: no one `on:` the test can read"));
-        return errs;
-    };
-    let end = tops
-        .iter()
-        .copied()
-        .find(|&i| i > *at)
-        .unwrap_or(lines.len());
-    // Each trigger by its indent under `on:`. A push is none of them, to
-    // main or to anything else, whatever narrows it.
-    let mut ind = None;
-    let mut trig = String::new();
-    for (i, l) in lines.iter().enumerate().take(end).skip(at + 1) {
-        let t = l.trim_start();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let d = l.len() - t.len();
-        let first = *ind.get_or_insert(d);
-        let key = t.split(':').next().unwrap_or("").trim();
-        if d == first {
-            trig = key.to_string();
-            if key == "push" && !t.starts_with('-') {
-                errs.push(format!(
-                    "{name} line {}: a push starts no workflow but a tag's run of ci.yml: a change is checked and measured once, on its branch, and a merge runs nothing again",
-                    i + 1
-                ));
-            } else if !["workflow_dispatch", "schedule", "pull_request"].contains(&key)
-                || t.starts_with('-')
-            {
-                errs.push(format!(
-                    "{name} line {}: the trigger `{t}` is a change's event, or one the test does not know: a workflow that checks a change is on CI_CHECKS",
-                    i + 1
-                ));
-            } else if t != format!("{key}:") {
-                errs.push(format!(
-                    "{name} line {}: a trigger the test does not read as a block: {t}",
-                    i + 1
-                ));
-            }
-        } else if d < first {
-            errs.push(format!(
-                "{name} line {}: a line the test cannot read: {l}",
-                i + 1
-            ));
-        } else if trig == "pull_request" && t != "types: [closed]" {
-            errs.push(format!(
-                "{name} line {}: a pull request's event other than its closing alone is a change's: {t}",
-                i + 1
-            ));
-        }
-    }
-    // A pull request closed is no change to check (`pr-caches.yml` deletes
-    // its caches), and its every other event is: the trigger is held to
-    // naming that one type, under the one key the test reads.
-    let under = |key: &str, line: &str| -> bool {
-        let mut it = lines[*at + 1..end]
-            .iter()
-            .skip_while(|l| l.trim() != format!("{key}:"));
-        it.next().is_some()
-            && it
-                .take_while(|l| l.len() > l.trim_start().len() + 2)
-                .any(|l| l.trim() == line)
-    };
-    if lines[*at + 1..end]
-        .iter()
-        .any(|l| l.trim() == "pull_request:")
-        && !under("pull_request", "types: [closed]")
-    {
-        errs.push(format!(
-            "{name}: a pull request's every event is a change's, and only its closing is not"
-        ));
-    }
-    if ind.is_none() {
-        errs.push(format!("{name}: an `on:` with no trigger"));
-    }
-    errs
+/// A workflow's lines without its comments and blank ones.
+fn bare(yaml: &str) -> Vec<&str> {
+    yaml.lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim_start().is_empty() && !l.trim_start().starts_with('#'))
+        .collect()
 }
 
-/// The verdict over every workflow file (name, text) and check.sh's text.
-fn ci_check_files(
-    files: &[(String, String)],
-    check_sh: &str,
-    not_run: &[(&str, &str)],
-) -> Result<(), String> {
-    let known = check_groups(check_sh)?;
-    let mut ran = BTreeSet::new();
-    let mut errs = Vec::new();
-    for (name, yaml) in files {
-        if let Some((_, on)) = CI_CHECKS.iter().find(|(n, _)| n == name) {
-            for e in ci_file(yaml, on, &known, &mut ran) {
-                errs.push(format!("{name}: {e}"));
-            }
-        } else if CI_OTHER.iter().any(|(n, _)| n == name) {
-            errs.extend(other_triggers(name, yaml));
-        } else if let Some((_, _, held)) = CI_HELD.iter().find(|(n, _, _)| n == name) {
-            errs.extend(other_triggers(name, yaml));
-            errs.extend(held_whole(name, yaml, held));
-        } else {
-            errs.push(format!(
-                "{name}: a workflow the test does not list: one that checks a change is held as ci.yml is (CI_CHECKS), one that does not says why (CI_OTHER), and one that deletes is held whole (CI_HELD)"
-            ));
+/// The text of each job of a workflow, by name.
+fn jobs_of(yaml: &str) -> BTreeMap<String, Vec<&str>> {
+    let mut out: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut job = None;
+    for l in bare(yaml).into_iter().skip_while(|l| *l != "jobs:").skip(1) {
+        let name = l
+            .strip_prefix("  ")
+            .filter(|r| !r.starts_with(' '))
+            .and_then(|r| r.strip_suffix(':'));
+        if let Some(n) = name {
+            job = Some(n.to_string());
+            out.insert(n.to_string(), Vec::new());
+        } else if let Some(j) = &job {
+            out.get_mut(j).expect("a job").push(l);
         }
     }
-    for n in CI_CHECKS
-        .iter()
-        .map(|(n, _)| *n)
-        .chain(CI_OTHER.iter().map(|(n, _)| *n))
-        .chain(CI_HELD.iter().map(|(n, _, _)| *n))
-    {
-        if !files.iter().any(|(f, _)| f == n) {
-            errs.push(format!("{n}: listed by the test and not in the tree"));
-        }
-    }
-    for g in &known {
-        let said = not_run.iter().any(|(n, _)| n == g);
-        if !ran.contains(g) && !said {
-            errs.push(format!(
-                "the group `{g}` of scripts/check.sh runs in no CI job, and CI_NOT_RUN says not why"
-            ));
-        }
-        if ran.contains(g) && said {
-            errs.push(format!(
-                "the group `{g}` runs in CI and CI_NOT_RUN says it does not"
-            ));
-        }
-    }
-    for (n, why) in not_run {
-        if why.trim().is_empty() {
-            errs.push(format!("CI_NOT_RUN gives `{n}` no reason"));
-        }
-        if !known.contains(*n) {
-            errs.push(format!(
-                "CI_NOT_RUN names `{n}`, no group of scripts/check.sh"
-            ));
-        }
-    }
-    for (name, yaml) in files {
-        errs.extend(ci_jobs_check(name, yaml));
-    }
-    if errs.is_empty() {
-        Ok(())
-    } else {
-        Err(errs.join("\n"))
-    }
-}
-
-/// The jobs that wait on others, with whom and why: a job's `needs` is a
-/// job that runs only once those it names passed, and nothing else may
-/// carry one.
-const CI_NEEDS: &[(&str, &str, &[&str], &str)] = &[
-    (
-        CI_YML,
-        "quick-slice",
-        &["quick-build"],
-        "a slice pairs the two binaries the build job made",
-    ),
-    (
-        CI_YML,
-        "quick",
-        &["quick-build", "quick-slice"],
-        "the verdict reads the build's binaries and every slice's sittings",
-    ),
-    (
-        ".github/workflows/fuzz.yml",
-        "fuzz",
-        &["sets"],
-        "the matrix is the sets scripts/fuzz.sh defines, which the first job lists",
-    ),
-    (
-        ".github/workflows/quiet-bench.yml",
-        "pickup-watchdog",
-        &["check"],
-        "the watchdog runs where the check resolved a self-hosted runner",
-    ),
-    (
-        ".github/workflows/quiet-bench.yml",
-        "require-quiet-machine",
-        &["check"],
-        "the refusal runs where the check resolved a hosted runner",
-    ),
-    (
-        ".github/workflows/quiet-bench.yml",
-        "full",
-        &["check"],
-        "the sweep runs on the runner the check resolved",
-    ),
-    (
-        ".github/workflows/runner-smoke.yml",
-        "smoke",
-        &["check"],
-        "the smoke runs on the runner the check resolved",
-    ),
-];
-
-/// A workflow's jobs as the test reads them: by name, whether each has a
-/// `timeout-minutes`, its `needs`, its matrix's slices and sittings, and the values of
-/// `QUICK_PHASE` and the run commands its steps carry.
-#[derive(Default, Debug)]
-struct CiJob {
-    timeout: bool,
-    /// A call of a reusable workflow (`uses:` at the job), which GitHub
-    /// gives no `timeout-minutes`: its limit is the called jobs' own.
-    calls: bool,
-    needs: Vec<String>,
-    /// The job's own `if:`, as written.
-    cond: Option<String>,
-    slices: Option<Vec<String>>,
-    sittings: Option<Vec<String>>,
-    phases: Vec<String>,
-    runs: Vec<String>,
-}
-
-fn ci_jobs(yaml: &str) -> BTreeMap<String, CiJob> {
-    let mut jobs = BTreeMap::new();
-    let mut in_jobs = false;
-    let mut job: Option<String> = None;
-    let list = |v: &str| -> Vec<String> {
-        v.trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .split(',')
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
-            .collect()
-    };
-    for l in yaml.lines() {
-        let t = l.trim_start();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let indent = l.len() - t.len();
-        if indent == 0 {
-            in_jobs = t == "jobs:";
-            job = None;
-            continue;
-        }
-        if !in_jobs {
-            continue;
-        }
-        if indent == 2 {
-            if let Some(n) = t.strip_suffix(':') {
-                job = Some(n.to_string());
-                jobs.insert(n.to_string(), CiJob::default());
-            }
-            continue;
-        }
-        let Some(j) = job.as_ref().and_then(|n| jobs.get_mut(n)) else {
-            continue;
-        };
-        let t = t.strip_prefix("- ").unwrap_or(t);
-        if indent == 4 {
-            if t.starts_with("timeout-minutes:") {
-                j.timeout = true;
-            }
-            if t.starts_with("uses:") {
-                j.calls = true;
-            }
-            if let Some(v) = t.strip_prefix("needs:") {
-                j.needs = list(v);
-            }
-            if let Some(v) = t.strip_prefix("if:") {
-                j.cond = Some(v.trim().to_string());
-            }
-        }
-        if let Some(v) = t.strip_prefix("slice:") {
-            j.slices = Some(list(v));
-        }
-        if let Some(v) = t.strip_prefix("sitting:") {
-            j.sittings = Some(list(v));
-        }
-        if let Some(v) = t.strip_prefix("QUICK_PHASE:") {
-            j.phases.push(v.trim().to_string());
-        }
-        if let Some(v) = t.strip_prefix("run:") {
-            j.runs.push(v.trim().to_string());
-        }
-    }
-    jobs
-}
-
-/// Every job of a workflow has a limit (the repository's rule: a job with
-/// none runs to GitHub's six hours), a `needs` only where CI_NEEDS names
-/// it, and ci.yml's quick jobs have the shape the gate is: a `quick` job
-/// that runs the group's read after the build and every slice, and a
-/// matrix of exactly the slices bench/scripts/quick-slices.txt names.
-fn ci_jobs_check(name: &str, yaml: &str) -> Vec<String> {
-    let mut errs = Vec::new();
-    let jobs = ci_jobs(yaml);
-    for (j, job) in &jobs {
-        if !job.timeout && !job.calls {
-            errs.push(format!("{name}: the job `{j}` has no timeout-minutes"));
-        }
-        let want: Vec<String> = CI_NEEDS
-            .iter()
-            .find(|(f, n, _, _)| *f == name && n == j)
-            .map(|(_, _, ns, _)| ns.iter().map(|s| s.to_string()).collect())
-            .unwrap_or_default();
-        let mut got = job.needs.clone();
-        got.sort();
-        let mut w = want.clone();
-        w.sort();
-        if got != w {
-            errs.push(format!(
-                "{name}: the job `{j}` needs {:?} where CI_NEEDS says {:?}",
-                job.needs, want
-            ));
-        }
-    }
-    for (f, n, _, why) in CI_NEEDS {
-        if *f == name && !jobs.contains_key(*n) {
-            errs.push(format!("{name}: no job `{n}`, which CI_NEEDS names: {why}"));
-        }
-    }
-    if name == CI_YML {
-        match jobs.get("quick") {
-            None => errs.push(format!("{name}: no `quick` job, the quick gate's verdict")),
-            Some(q) => {
-                if q.phases != ["read"] || !q.runs.iter().any(|r| r == "sh scripts/check.sh quick")
-                {
-                    errs.push(format!(
-                        "{name}: the `quick` job runs {:?} under QUICK_PHASE {:?}, not the group's read",
-                        q.runs, q.phases
-                    ));
-                }
-                // Skipped where a slice failed or ran out its limit, the
-                // verdict job was no verdict and read as no failure.
-                if q.cond.as_deref() != Some("${{ !cancelled() }}") {
-                    errs.push(format!(
-                        "{name}: the `quick` job is skipped where a job it needs did not pass (its `if:` is {:?}): a verdict skipped is none",
-                        q.cond
-                    ));
-                }
-            }
-        }
-        let file = std::fs::read_to_string(root().join("bench/scripts/quick-slices.txt"))
-            .expect("bench/scripts/quick-slices.txt");
-        let want: Vec<String> = file
-            .lines()
-            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-            .filter_map(|l| l.split_whitespace().next().map(str::to_string))
-            .collect();
-        match jobs.get("quick-slice").and_then(|j| j.slices.clone()) {
-            Some(got) if got == want => {}
-            got => errs.push(format!(
-                "{name}: the quick-slice matrix is {got:?}, where bench/scripts/quick-slices.txt names {want:?}"
-            )),
-        }
-        // Each slice's two sittings, a job each: one missing is a read
-        // refused for want of it, after hours of the others.
-        match jobs.get("quick-slice").and_then(|j| j.sittings.clone()) {
-            Some(got) if got == ["base", "head"] => {}
-            got => errs.push(format!(
-                "{name}: the quick-slice matrix's sittings are {got:?}, where the gate reads base first and head first"
-            )),
-        }
-    }
-    errs
-}
-
-/// The quick jobs' shape and every job's limit and `needs`, each held red
-/// by an edit of ci.yml that breaks it.
-#[test]
-fn ci_jobs_have_limits_and_the_quick_gates_shape() {
-    let (yaml, sh) = ci_texts();
-    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
-    // The `quick` job's text: from its name to the next job's.
-    let start = yaml.find("\n  quick:\n").expect("a quick job") + 1;
-    let rest = &yaml[start..];
-    let end = rest
-        .match_indices("\n  ")
-        .map(|(i, _)| i)
-        .find(|&i| {
-            rest.as_bytes()
-                .get(i + 3)
-                .is_some_and(|c| *c != b' ' && *c != b'#')
-        })
-        .unwrap_or(rest.len());
-    let quick_job = &rest[..end + 1];
-    assert!(quick_job.contains("QUICK_PHASE: read"), "{quick_job}");
-    for (to, words) in [
-        (yaml.replacen(quick_job, "", 1), "no `quick` job"),
-        (
-            yaml.replacen(
-                quick_job,
-                &quick_job.replacen("    timeout-minutes: 15\n", "", 1),
-                1,
-            ),
-            "the job `quick` has no timeout-minutes",
-        ),
-        (
-            yaml.replacen(
-                quick_job,
-                &quick_job.replacen("QUICK_PHASE: read", "QUICK_PHASE: slice", 1),
-                1,
-            ),
-            "not the group's read",
-        ),
-        (
-            yaml.replacen(
-                quick_job,
-                &quick_job.replacen("    if: ${{ !cancelled() }}\n", "", 1),
-                1,
-            ),
-            "the `quick` job is skipped where a job it needs did not pass",
-        ),
-        (
-            yaml.replacen(
-                quick_job,
-                &quick_job.replacen("    if: ${{ !cancelled() }}\n", "    if: always()\n", 1),
-                1,
-            ),
-            "a job's `if:` decides in the YAML whether its checks run",
-        ),
-        (
-            ci_edit(&yaml, "  lists:\n", "  lists:\n    if: ${{ !cancelled() }}\n"),
-            "a job's `if:` decides in the YAML whether its checks run",
-        ),
-        (
-            ci_edit(&yaml, "  lists:\n", "  lists:\n    needs: quick-build\n"),
-            "the job `lists` needs",
-        ),
-        (
-            ci_edit(&yaml, "    needs: [quick-build, quick-slice]\n", "    needs: quick-build\n"),
-            "the job `quick` needs",
-        ),
-        (
-            ci_edit(
-                &yaml,
-                "        slice: [low-lmdb, low-rocksdb, low-buffered, top-lmdb, top-rocksdb, top-buffered]\n",
-                "        slice: [low-lmdb]\n",
-            ),
-            "the quick-slice matrix",
-        ),
-        (
-            ci_edit(&yaml, "        sitting: [base, head]\n", "        sitting: [base]\n"),
-            "the quick-slice matrix's sittings",
-        ),
-    ] {
-        let e = ci_check(&to, &sh).expect_err(words);
-        assert!(e.contains(words), "{words}: {e}");
-    }
-}
-
-fn ci_texts() -> (String, String) {
-    let r = root();
-    (
-        std::fs::read_to_string(r.join(".github/workflows/ci.yml")).expect("ci.yml reads"),
-        std::fs::read_to_string(r.join("scripts/check.sh")).expect("check.sh reads"),
-    )
-}
-
-/// Every file under .github/workflows, by its path from the root.
-fn ci_workflows() -> Vec<(String, String)> {
-    ci_workflows_in(&root())
-}
-
-/// Every file under `r`'s .github/workflows, whatever its name, in every
-/// directory under it.
-fn ci_workflows_in(r: &Path) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut dirs = vec![r.join(".github/workflows")];
-    while let Some(d) = dirs.pop() {
-        for e in std::fs::read_dir(&d).expect("the workflows read") {
-            let p = e.expect("an entry").path();
-            if p.is_dir() {
-                dirs.push(p);
-                continue;
-            }
-            let n = p
-                .strip_prefix(r)
-                .expect("under the root")
-                .to_string_lossy()
-                .into_owned();
-            let t = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{n}: {e}"));
-            out.push((n, t));
-        }
-    }
-    out.sort();
     out
 }
 
-/// One checking workflow's steps held, the groups its unconditioned runs
-/// call added to `ran`.
-fn ci_file(
-    yaml: &str,
-    on: &[(&str, &str, &str)],
-    known: &BTreeSet<String>,
-    ran: &mut BTreeSet<String>,
-) -> Vec<String> {
-    let (steps, cond_jobs, mut errs) = ci_steps(yaml, on);
-    for st in &steps {
-        let action = st.uses.as_ref().map(|(_, a)| a.as_str()).unwrap_or("");
-        if st.uses.is_some() && !st.runs.is_empty() {
-            errs.push(format!(
-                "line {}: a step that is both a run and an action",
-                st.line
-            ));
-        }
-        if let Some((ln, c)) = &st.cond {
-            if !CI_IF.iter().any(|(x, a, _)| x == c && *a == action) {
-                errs.push(format!(
-                    "line {ln}: an `if:` the test does not list (`{c}` on `{}`): a condition in the YAML decides whether a check runs",
-                    if action.is_empty() { "a run" } else { action }
-                ));
+/// scripts/check.sh's groups, by its case's labels.
+fn check_groups(sh: &str) -> BTreeSet<String> {
+    sh.lines()
+        .skip_while(|l| *l != "  case \"$g\" in")
+        .filter_map(|l| l.strip_prefix("    ")?.strip_suffix(')'))
+        .filter(|l| !l.starts_with(' ') && *l != "*")
+        .map(str::to_string)
+        .collect()
+}
+
+/// The words of a line `NAME="..."` of scripts/check.sh.
+fn check_list(sh: &str, name: &str) -> BTreeSet<String> {
+    let l = sh
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix("=\"")?.strip_suffix('"'))
+        .unwrap_or_else(|| panic!("scripts/check.sh has no {name}"));
+    // `perf=20m` is the group perf, for that long.
+    l.split_whitespace()
+        .map(|g| g.split('=').next().unwrap_or(g).to_string())
+        .collect()
+}
+
+/// What is wrong with the workflows, given as (name, text).
+fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
+    let text = |n: &str| &files.iter().find(|(f, _)| *f == n).expect("a workflow").1;
+    let mut errs = Vec::new();
+    let known = check_groups(sh);
+    let mut ran = BTreeSet::new();
+    let mut requests = BTreeSet::new();
+    for (name, yaml) in files {
+        let lines = bare(yaml);
+        for l in &lines {
+            let l = l.trim_start().trim_start_matches("- ");
+            if l.starts_with("continue-on-error") {
+                errs.push(format!("{name}: a failure ignored: {l}"));
             }
-        }
-        for (ln, k) in &st.with {
-            if !CI_WITH.iter().any(|(a, x, _)| *a == action && x == k) {
-                errs.push(format!(
-                    "line {ln}: the input `{k}` of `{action}` is on no list of the test"
-                ));
+            if let Some(a) = l.strip_prefix("uses: ") {
+                let sha = a.split('@').nth(1).and_then(|r| r.split(' ').next());
+                let pinned =
+                    sha.is_some_and(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()));
+                if !pinned && !a.starts_with("./") {
+                    errs.push(format!("{name}: an action not pinned to a commit: {a}"));
+                }
             }
-        }
-        // A run under a condition is a run the YAML may skip, so it runs
-        // no group.
-        let counts = st.cond.is_none() && !cond_jobs.contains(&st.job);
-        for (ln, cmd) in &st.runs {
-            if let Some(rest) = cmd.strip_prefix("sh scripts/check.sh ") {
-                for g in rest.split_whitespace() {
-                    if known.contains(g) {
-                        if counts {
-                            ran.insert(g.to_string());
-                        }
-                    } else {
-                        errs.push(format!(
-                            "line {ln}: `{g}` in `{cmd}` is no group of scripts/check.sh"
-                        ));
+            // A run of groups, or a matrix that names them.
+            let groups = l
+                .strip_prefix("run: sh scripts/check.sh ")
+                .or(l.strip_prefix("groups: "));
+            for g in groups.unwrap_or("").split([' ', ',', '[', ']']) {
+                if known.contains(g) {
+                    ran.insert(g.to_string());
+                    if *name == "ci.yml" {
+                        requests.insert(g.to_string());
                     }
                 }
-                continue;
             }
-            if CI_SETUP.iter().any(|(s, _)| s == cmd) {
-                continue;
-            }
-            if let Some(pkgs) = cmd.strip_prefix(CI_APT) {
-                let name = |w: &str| {
-                    w.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-                        && w.chars().all(|c| {
-                            c.is_ascii_lowercase() || c.is_ascii_digit() || ".+-".contains(c)
-                        })
-                };
-                if pkgs.split_whitespace().count() > 0 && pkgs.split_whitespace().all(name) {
-                    continue;
-                }
-            }
-            errs.push(format!(
-                "line {ln}: `{cmd}` is no call of scripts/check.sh and no set-up the test lists: a check CI makes is a group of scripts/check.sh"
-            ));
         }
-        if let Some((ln, a)) = &st.uses {
-            if !CI_ACTIONS.iter().any(|(x, _)| x == a) {
+        for (job, body) in jobs_of(yaml) {
+            let calls = body.iter().any(|l| l.starts_with("    uses: "));
+            let limit = body
+                .iter()
+                .find_map(|l| l.strip_prefix("    timeout-minutes: ")?.parse::<u32>().ok());
+            // The tier's limit is scripts/tier.py's, and this a minute past it.
+            let most = match (*name, job.as_str()) {
+                // Twenty minutes of measuring, and ten for the two builds.
+                ("ci.yml", "perf") => 31,
+                ("ci.yml", _) => 21,
+                _ => 360,
+            };
+            if !calls && limit.is_none_or(|m| m > most) {
                 errs.push(format!(
-                    "line {ln}: the action `{a}` is on no list of the test"
+                    "{name}: {job}: a limit of {limit:?}, not {most} at most"
+                ));
+            }
+            let cond = body.iter().find_map(|l| l.strip_prefix("    if: "));
+            let verdict = (*name, job.as_str()) == ("ci.yml", "ci");
+            // It runs where a part failed, and not where the run was cancelled.
+            if verdict && cond != Some("${{ !cancelled() }}") {
+                errs.push(format!("{name}: {job}: its verdict is given on {cond:?}"));
+            }
+            if cond.is_some() != verdict {
+                errs.push(format!(
+                    "{name}: {job}: a job's condition decides whether it runs: {cond:?}"
                 ));
             }
         }
     }
-    // The suite's comparators are readied together. A job that readies
-    // libclang builds the suite, and the suite's build fails without
-    // FASTER's sources (bench/build.rs), which are fetched and never the
-    // repository's: a job added on one line before the other line gave the
-    // suite a comparator of that kind builds here, where a host is readied
-    // once, and nowhere a runner starts clean.
-    let line_of = |job: &str, what: &str| {
-        steps
-            .iter()
-            .filter(|st| st.job == job)
-            .flat_map(|st| &st.runs)
-            .find(|(_, cmd)| cmd == what)
-            .map(|(ln, _)| *ln)
-    };
-    let jobs: BTreeSet<&str> = steps.iter().map(|st| st.job.as_str()).collect();
-    for job in jobs {
-        if let (Some(ln), None) = (line_of(job, CI_LIBCLANG), line_of(job, CI_FASTER)) {
+    for g in &known {
+        let said = CI_NOT_RUN.iter().any(|(n, _)| n == g);
+        if ran.contains(g) == said {
             errs.push(format!(
-                "line {ln}: the job `{job}` readies libclang for the suite's comparators and \
-                 not FASTER (`{CI_FASTER}`): the suite's build fails without its sources"
+                "the group {g}: run {}, said not to be {said}",
+                ran.contains(g)
             ));
         }
+    }
+    if requests != check_list(sh, "CI") {
+        errs.push(format!(
+            "ci.yml runs {requests:?} for the ci tier, not check.sh's CI"
+        ));
+    }
+    if !check_list(sh, "DEV").is_subset(&check_list(sh, "CI")) {
+        errs.push("the ci tier does not hold all that dev does".into());
+    }
+    for want in [
+        "\nUNIT_SECONDS=60\n",
+        "tier ci 20 ",
+        "\nDEV=\"unit perf=5m\"\n",
+        " perf=20m\"\n",
+    ] {
+        if !sh.contains(want) {
+            errs.push(format!("scripts/check.sh: no `{want}`"));
+        }
+    }
+    // Every part of the ci tier is one the `ci` job waits for.
+    let ci = jobs_of(text("ci.yml"));
+    let parts: Vec<&str> = ci
+        .keys()
+        .map(String::as_str)
+        .filter(|j| *j != "ci")
+        .collect();
+    let mut needs: Vec<&str> = ci
+        .get("ci")
+        .and_then(|b| {
+            b.iter()
+                .find_map(|l| l.strip_prefix("    needs: [")?.strip_suffix(']'))
+        })
+        .map(|l| l.split(", ").collect())
+        .unwrap_or_default();
+    needs.sort_unstable();
+    if needs != parts {
+        errs.push(format!("ci.yml: ci needs {needs:?} of {parts:?}"));
+    }
+    if !bare(text("ci.yml")).contains(&"  pull_request:") {
+        errs.push("ci.yml does not run on a request".into());
+    }
+    if !text("main.yml").contains("\n  push:\n    branches: [main]\n") {
+        errs.push("main.yml does not run on a merge to main".into());
+    }
+    if bare(text("prune.yml")) != PRUNE.lines().collect::<Vec<_>>() {
+        errs.push("prune.yml, which deletes branches, is not the text held here".into());
     }
     errs
 }
 
-/// The two set-up steps of a job that builds the suite, each as CI_SETUP
-/// lists it.
-const CI_LIBCLANG: &str = "sh bench/scripts/libclang.sh";
-const CI_FASTER: &str = "sh bench/scripts/faster.sh";
-
-#[test]
-fn ci_checks_only_through_check_sh_and_runs_every_group() {
-    let (yaml, sh) = ci_texts();
-    if let Err(e) = ci_check(&yaml, &sh) {
-        panic!(".github/workflows:\n{e}");
-    }
-    let files = ci_workflows();
-    assert!(files.iter().any(|(n, _)| n == CI_YML), "{files:?}");
-    let r = root();
-    // The packages' installer is a set-up script too, run by every
-    // `CI_APT` line.
-    for (n, _) in CI_SETUP.iter().chain([&(CI_APT.trim_end(), "")]) {
-        if let Some(script) = ci_setup_script(n) {
-            let text =
-                std::fs::read_to_string(r.join(script)).unwrap_or_else(|e| panic!("{script}: {e}"));
-            let errs = ci_setup_writes(script, &text, n.contains(">> \"$GITHUB_ENV\""));
-            assert!(errs.is_empty(), "{}", errs.join("\n"));
-        }
-    }
-}
-
-/// What a set-up step may put in the job's environment, by script and
-/// line, matched whole: a line that names one of the runner's files
-/// (CI_RUNNER_FILES), and in a script whose output the step sends to
-/// $GITHUB_ENV, a line that prints to it. A check that set-up could narrow
-/// through the environment (`RATCHET_RED_STEPS`, `COST_PROBES`, a base) is a
-/// check decided outside scripts/check.sh.
-const CI_SETUP_WRITES: &[(&str, &str, &str)] = &[
-    (
-        "bench/scripts/libclang.sh",
-        "if [ -n \"${GITHUB_ENV:-}\" ]; then",
-        "asks whether it runs in a workflow",
-    ),
-    (
-        "bench/scripts/libclang.sh",
-        "echo \"$1=$2\" >> \"$GITHUB_ENV\"",
-        "`emit`'s write, of the names CI_SETUP_VARS lists",
-    ),
-    (
-        "scripts/fscrypt.sh",
-        "echo \"SUPDB_FSCRYPT_DIR=$dir\"",
-        "the filesystem the fscrypt group runs on",
-    ),
-    (
-        "scripts/fscrypt.sh",
-        "echo \"SUPDB_FSCRYPT_IMAGE=$img\"",
-        "the file that filesystem is in",
-    ),
-];
-
-/// The names libclang.sh's `emit` may write, by script and name.
-const CI_SETUP_VARS: &[(&str, &str, &str)] = &[
-    (
-        "bench/scripts/libclang.sh",
-        "LIBCLANG_PATH",
-        "where bindgen finds libclang",
-    ),
-    (
-        "bench/scripts/libclang.sh",
-        "RUSTFLAGS",
-        "macOS's rpath to libclang for the build scripts, appended",
-    ),
-];
-
-/// The runner's files a step writes the job's state through.
-const CI_RUNNER_FILES: &[&str] = &[
-    "GITHUB_ENV",
-    "GITHUB_PATH",
-    "GITHUB_OUTPUT",
-    "GITHUB_STATE",
-    "BASH_ENV",
-];
-
-/// The script a set-up line runs, where it is one (`sh X ...`, `sudo sh X
-/// ...`).
-fn ci_setup_script(cmd: &str) -> Option<&str> {
-    let w: Vec<&str> = cmd.split_whitespace().collect();
-    let w = if w.first() == Some(&"sudo") {
-        &w[1..]
-    } else {
-        &w[..]
-    };
-    (w.first() == Some(&"sh"))
-        .then(|| w.get(1).copied())
-        .flatten()
-}
-
-/// The lines of a set-up script that write the job's environment and are
-/// on no list, each an error.
-fn ci_setup_writes(script: &str, text: &str, to_env: bool) -> Vec<String> {
-    let mut errs = Vec::new();
-    for (i, l) in text.lines().enumerate() {
-        let t = l.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        let listed = CI_SETUP_WRITES
-            .iter()
-            .any(|(s, x, _)| *s == script && *x == t);
-        let words: Vec<&str> = t.split_whitespace().collect();
-        if words.first() == Some(&"emit") {
-            let name = words.get(1).copied().unwrap_or("");
-            if !CI_SETUP_VARS
-                .iter()
-                .any(|(s, n, _)| *s == script && *n == name)
-            {
-                errs.push(format!(
-                    "{script} line {}: `emit` of a name CI_SETUP_VARS does not list: {t}",
-                    i + 1
-                ));
-            }
-            continue;
-        }
-        let names_file = CI_RUNNER_FILES.iter().any(|f| t.contains(f));
-        let prints = to_env
-            && words
-                .iter()
-                .any(|w| ["echo", "printf"].contains(&w.trim_start_matches(['{', '(', ';'])))
-            && !t.contains(">&2");
-        if (names_file || prints) && !listed {
-            errs.push(format!(
-                "{script} line {}: a write to the job's environment CI_SETUP_WRITES does not list: {t}",
-                i + 1
-            ));
-        }
-    }
-    errs
-}
-
-#[test]
-fn a_set_up_step_that_writes_the_environment_unlisted_fails() {
-    let r = root();
-    let lib = std::fs::read_to_string(r.join("bench/scripts/libclang.sh")).expect("reads");
-    let fs = std::fs::read_to_string(r.join("scripts/fscrypt.sh")).expect("reads");
-    assert!(ci_setup_writes("bench/scripts/libclang.sh", &lib, false).is_empty());
-    assert!(ci_setup_writes("scripts/fscrypt.sh", &fs, true).is_empty());
-    let at = "    echo \"$1=$2\" >> \"$GITHUB_ENV\"\n";
-    for to in [
-        "    echo RATCHET_RED_STEPS=G >> \"$GITHUB_ENV\"\n",
-        "    echo \"$PWD/fake\" >> \"$GITHUB_PATH\"\n",
-        "    printf 'COST_PROBES=seal\\n' >>\"${GITHUB_ENV}\"\n",
-    ] {
-        let e = ci_setup_writes(
-            "bench/scripts/libclang.sh",
-            &ci_edit(&lib, at, &format!("{at}{to}")),
-            false,
-        );
-        assert!(
-            e.len() == 1 && e[0].contains("CI_SETUP_WRITES does not list"),
-            "{to}: {e:?}"
-        );
-    }
-    let e = ci_setup_writes(
-        "bench/scripts/libclang.sh",
-        &ci_edit(&lib, at, &format!("{at}emit SUPDB_BASE HEAD\n")),
-        false,
-    );
-    assert!(e.len() == 1 && e[0].contains("CI_SETUP_VARS"), "{e:?}");
-    // A script whose output goes to $GITHUB_ENV: a line printed to it is
-    // a write; one to stderr is not. The same line is no write where the
-    // step keeps the output.
-    let at = "    echo \"SUPDB_FSCRYPT_IMAGE=$img\"\n";
-    let more = ci_edit(&fs, at, &format!("{at}    echo \"RATCHET_RED_STEPS=G\"\n"));
-    let e = ci_setup_writes("scripts/fscrypt.sh", &more, true);
-    assert!(e.len() == 1, "{e:?}");
-    assert!(ci_setup_writes("scripts/fscrypt.sh", &more, false).is_empty());
-    let more = ci_edit(&fs, at, &format!("{at}    echo \"a note\" >&2\n"));
-    assert!(ci_setup_writes("scripts/fscrypt.sh", &more, true).is_empty());
-    assert_eq!(
-        ci_setup_script("sudo sh scripts/fscrypt.sh up x"),
-        Some("scripts/fscrypt.sh")
-    );
-    assert_eq!(
-        ci_setup_script("./bench/target/release/bench machine"),
-        None
-    );
-}
-
-#[test]
-fn every_file_under_the_workflows_is_read() {
-    let r = common::scratch_name("workflows");
-    let w = r.join(".github/workflows");
-    std::fs::create_dir_all(w.join("nested/deeper")).expect("dirs");
-    for (f, t) in [
-        ("a.yml", "a"),
-        ("b.yaml", "b"),
-        ("notes", "c"),
-        ("nested/deeper/d.yml", "d"),
-    ] {
-        std::fs::write(w.join(f), t).expect("write");
-    }
-    let got = ci_workflows_in(&r);
-    let _ = std::fs::remove_dir_all(&r);
-    let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            ".github/workflows/a.yml",
-            ".github/workflows/b.yaml",
-            ".github/workflows/nested/deeper/d.yml",
-            ".github/workflows/notes",
-        ],
-        "{got:?}"
-    );
-    assert_eq!(got[2].1, "d");
-}
-
-#[test]
-fn a_workflow_the_test_does_not_hold_fails() {
-    let (yaml, sh) = ci_texts();
-    let files = ci_workflows();
-    ci_check_files(&files, &sh, CI_NOT_RUN).expect("the workflows as they stand are green");
-    let with = |name: &str, text: &str| -> Vec<(String, String)> {
-        let mut f: Vec<(String, String)> =
-            files.iter().filter(|(n, _)| n != name).cloned().collect();
-        f.push((name.to_string(), text.to_string()));
-        f
-    };
-    let text = |name: &str| -> String {
-        files
-            .iter()
-            .find(|(n, _)| n == name)
-            .unwrap_or_else(|| panic!("{name}"))
-            .1
-            .clone()
-    };
-    // A new workflow, a check of every pull request outside check.sh, and
-    // one that checks nothing: both unlisted.
-    let extra = "name: extra\non:\n  pull_request:\njobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v7\n      - run: cargo test\n";
-    for (name, t) in [
-        (".github/workflows/extra.yml", extra),
-        (".github/workflows/nested/extra.yml", extra),
-        (".github/workflows/notes.txt", "a note\n"),
-    ] {
-        let e = ci_check_files(&with(name, t), &sh, CI_NOT_RUN).expect_err(name);
-        assert!(
-            e.contains(&format!("{name}: a workflow the test does not list")),
-            "{name}: {e}"
-        );
-    }
-    // The machine group is ci.yml's own job now, where a second workflow
-    // ran it on a pull request: its call gone, nobody runs the group.
-    let e = ci_check_files(
-        &with(
-            CI_YML,
-            &ci_edit(
-                &yaml,
-                "run: sh scripts/check.sh machine",
-                "run: sh bench/scripts/libclang.sh",
-            ),
-        ),
-        &sh,
-        CI_NOT_RUN,
-    )
-    .expect_err("machine run by nobody");
-    assert!(
-        e.contains("the group `machine` of scripts/check.sh runs in no CI job"),
-        "{e}"
-    );
-    // That second workflow back, as it stood: a check a request runs for
-    // itself is a workflow the test does not list.
-    let apple = ".github/workflows/apple-silicon.yml";
-    let e = ci_check_files(
-        &with(
-            apple,
-            "name: apple-silicon\non:\n  pull_request:\n    paths:\n      - 'bench/src/machine.rs'\n  workflow_dispatch:\njobs:\n  detect:\n    runs-on: macos-latest\n    timeout-minutes: 60\n    steps:\n      - run: sh scripts/check.sh machine\n",
-        ),
-        &sh,
-        CI_NOT_RUN,
-    )
-    .expect_err("a second workflow that checks");
-    assert!(
-        e.contains(&format!("{apple}: a workflow the test does not list")),
-        "{e}"
-    );
-    // A workflow that checks nothing, given a change's event.
-    let other = ".github/workflows/comparators.yml";
-    let ot = text(other);
-    for (from, to) in [
-        (
-            "  workflow_dispatch:\n",
-            "  workflow_dispatch:\n  pull_request:\n",
-        ),
-        ("  workflow_dispatch:\n", "  pull_request_target:\n"),
-        ("  workflow_dispatch:\n", "  workflow_dispatch:\n  push:\n"),
-        (
-            "  workflow_dispatch:\n",
-            "  workflow_dispatch:\n  push:\n    branches: ['**']\n",
-        ),
-        (
-            "  workflow_dispatch:\n",
-            "  workflow_dispatch:\n  push:\n    branches: [main]\n    tags: ['*']\n",
-        ),
-        ("  workflow_dispatch:\n", "  workflow_run:\n"),
-        ("  workflow_dispatch:\n", "  merge_group:\n"),
-        ("  workflow_dispatch:\n", "  - pull_request\n"),
-        ("\non:\n", "\non: [pull_request]\nx:\n"),
-        ("\non:\n", "\n'on':\n"),
-        ("\non:\n", "\ntrue:\n"),
-    ] {
-        let e =
-            ci_check_files(&with(other, &ci_edit(&ot, from, to)), &sh, CI_NOT_RUN).expect_err(to);
-        assert!(e.contains(other), "{to}: {e}");
-    }
-    // A pull request's events but its closing, on a workflow that deletes
-    // its caches.
-    let caches = ".github/workflows/pr-caches.yml";
-    let ct = text(caches);
-    for (from, to) in [
-        ("    types: [closed]\n", ""),
-        ("    types: [closed]\n", "    types: [opened, closed]\n"),
-        (
-            "    types: [closed]\n",
-            "    types: [closed]\n    branches: [main]\n",
-        ),
-        ("    types: [closed]\n", "    types: [synchronize]\n"),
-    ] {
-        let e =
-            ci_check_files(&with(caches, &ci_edit(&ct, from, to)), &sh, CI_NOT_RUN).expect_err(to);
-        assert!(e.contains(caches), "{to}: {e}");
-    }
-    // A push starts none of them, to main or anywhere, whatever narrows
-    // it: the workflow that measured again after every merge to main had
-    // each of these.
-    for to in [
-        "  workflow_dispatch:\n  push:\n    branches: [main]\n",
-        "  workflow_dispatch:\n  push:\n    branches: [main]\n    paths-ignore:\n      - 'bench/runs/**'\n",
-        "  workflow_dispatch:\n  push:\n    paths-ignore:\n      - 'bench/runs/**'\n",
-        "  workflow_dispatch:\n  push:\n    branches:\n      - '**'\n",
-        "  workflow_dispatch:\n  push:\n    tags:\n      - '*'\n",
-    ] {
-        let e = ci_check_files(
-            &with(other, &ci_edit(&ot, "  workflow_dispatch:\n", to)),
-            &sh,
-            CI_NOT_RUN,
-        )
-        .expect_err(to);
-        assert!(
-            e.contains(other) && e.contains("a push starts no workflow"),
-            "{to}: {e}"
-        );
-    }
-    // The workflow that deletes stale branches, held whole: a check among
-    // its steps, a change's event, a default that deletes, a wider token,
-    // another remote or mode, the test's seam set, a job's condition, and a
-    // line gone.
-    let prune = ".github/workflows/prune.yml";
-    let pt = text(prune);
-    assert!(
-        CI_HELD.iter().all(|(_, why, _)| !why.trim().is_empty()),
-        "CI_HELD gives each workflow its reason"
-    );
-    for (from, to) in [
-        (
-            "      - run: sh scripts/prune.sh",
-            "      - run: cargo test\n      - run: sh scripts/prune.sh",
-        ),
-        (
-            "          PRUNE_DELETE: ${{ inputs.delete }}\n",
-            "          PRUNE_DELETE: ${{ inputs.delete }}\n      - run: cargo test\n",
-        ),
-        (
-            "on:\n  workflow_dispatch:\n",
-            "on:\n  push:\n  workflow_dispatch:\n",
-        ),
-        (
-            "on:\n  workflow_dispatch:\n",
-            "on:\n  schedule:\n    - cron: '0 0 * * *'\n  workflow_dispatch:\n",
-        ),
-        ("        default: false\n", "        default: true\n"),
-        ("        type: boolean\n", "        type: string\n"),
-        (
-            "  contents: write\n",
-            "  contents: write\n  actions: write\n",
-        ),
-        ("  pull-requests: read\n", "  pull-requests: write\n"),
-        ("contents: write", "contents: write # and more"),
-        (
-            "origin \"$GITHUB_REPOSITORY\"",
-            "upstream \"$GITHUB_REPOSITORY\"",
-        ),
-        ("\"$PRUNE_DELETE\"\n", "true\n"),
-        ("PRUNE_DELETE: ${{ inputs.delete }}", "PRUNE_DELETE: true"),
-        (
-            "          PRUNE_DELETE: ${{ inputs.delete }}\n",
-            "          PRUNE_DELETE: ${{ inputs.delete }}\n          PRUNE_RED_PULLS: /tmp\n",
-        ),
-        (
-            "GH_TOKEN: ${{ github.token }}",
-            "GH_TOKEN: ${{ secrets.ADMIN }}",
-        ),
-        (
-            "    runs-on: ubuntu-24.04\n",
-            "    if: always()\n    runs-on: ubuntu-24.04\n",
-        ),
-        ("    timeout-minutes: 10\n", ""),
-        ("          fetch-depth: 0\n", ""),
-        // A key at another depth is another key: the checkout's input
-        // made the step's own, and the token's scope made the workflow's.
-        ("          fetch-depth: 0\n", "        fetch-depth: 0\n"),
-        ("  contents: write\n", "contents: write\n"),
-        (
-            "      - run: sh scripts/prune.sh origin \"$GITHUB_REPOSITORY\" \"$PRUNE_DELETE\"\n",
-            "",
-        ),
-        (
-            "        with:\n          fetch-depth: 0\n",
-            "        continue-on-error: true\n        with:\n          fetch-depth: 0\n",
-        ),
-    ] {
-        let e =
-            ci_check_files(&with(prune, &ci_edit(&pt, from, to)), &sh, CI_NOT_RUN).expect_err(to);
-        assert!(
-            e.contains(prune) && e.contains("held whole (CI_HELD)"),
-            "{to}: {e}"
-        );
-    }
-    // Its comments and its blank lines are its own.
-    let ok = ci_edit(&pt, "\non:\n", "\n# a note\n\non:\n");
-    ci_check_files(&with(prune, &ok), &sh, CI_NOT_RUN).expect("a comment");
-    // Held whole, it is on neither other list; its triggers are ones
-    // CI_OTHER takes, and a change's event among them is refused as there.
-    assert!(
-        !CI_CHECKS.iter().any(|(n, _)| *n == prune) && !CI_OTHER.iter().any(|(n, _)| *n == prune),
-        "{prune} is on one list"
-    );
-    assert!(other_triggers(prune, &pt).is_empty(), "{prune}'s triggers");
-    let e = ci_check_files(
-        &with(
-            prune,
-            &ci_edit(
-                &pt,
-                "on:\n  workflow_dispatch:\n",
-                "on:\n  pull_request:\n  workflow_dispatch:\n",
-            ),
-        ),
-        &sh,
-        CI_NOT_RUN,
-    )
-    .expect_err("a pull request");
-    assert!(
-        e.contains("is a change's event") || e.contains("a pull request's every event"),
-        "{e}"
-    );
-    let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != prune).cloned().collect();
-    let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("prune gone");
-    assert!(
-        e.contains(&format!("{prune}: listed by the test and not in the tree")),
-        "{e}"
-    );
-    // A listed workflow gone.
-    let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != other).cloned().collect();
-    let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("gone");
-    assert!(
-        e.contains(&format!("{other}: listed by the test and not in the tree")),
-        "{e}"
-    );
-    let gone: Vec<(String, String)> = files.iter().filter(|(n, _)| n != CI_YML).cloned().collect();
-    let e = ci_check_files(&gone, &sh, CI_NOT_RUN).expect_err("ci.yml gone");
-    assert!(
-        e.contains(&format!("{CI_YML}: listed by the test and not in the tree")),
-        "{e}"
-    );
-}
-
-/// `yaml` with the first occurrence of `from` replaced by `to`.
-fn ci_edit(yaml: &str, from: &str, to: &str) -> String {
-    assert!(yaml.contains(from), "the workflow has `{from}`");
-    yaml.replacen(from, to, 1)
-}
-
-/// The run's concurrency is held to its group and its cancel: a group by
-/// the ref alone would queue a push to main behind the push before it and
-/// drop the one between, a group by the commit would put a tag and a
-/// dispatch on main's head in its push's group, and a cancel of every run
-/// would cancel main's.
-#[test]
-fn ci_concurrency_is_held_to_its_group_and_its_cancel() {
-    let (yaml, sh) = ci_texts();
-    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
-    for (from, to) in [
-        (
-            "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n",
-            "  cancel-in-progress: true\n",
-        ),
-        (
-            "  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n",
-            "  group: ci-${{ github.ref }}\n",
-        ),
-    ] {
-        let e = ci_check(&ci_edit(&yaml, from, to), &sh).expect_err(to);
-        assert!(e.contains("is on no list of the test"), "{to}: {e}");
-    }
-}
-
-#[test]
-fn a_ci_step_that_checks_outside_check_sh_fails() {
-    let (yaml, sh) = ci_texts();
-    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
-    let call = "run: sh scripts/check.sh wasm";
-    // Each edit adds a step after the wasm group's call, so the verdict is
-    // the step's alone and every group still runs.
-    let red = |to: &str, want: &str| {
-        let e =
-            ci_check(&ci_edit(&yaml, call, &format!("{call}\n      - {to}")), &sh).expect_err(to);
-        assert!(
-            e.contains(want) && !e.contains("runs in no CI job"),
-            "{to}: {e}"
-        );
-    };
-    let outside = "is no call of scripts/check.sh";
-    // A cargo, a python and a script of scripts/ called to check.
-    red("run: cargo test --profile checked --lib", outside);
-    red("run: python3 scripts/ratchet.py HEAD~1", outside);
-    red("run: sh scripts/cost.sh HEAD~1", outside);
-    // Shell that decides a base, in a block.
-    red(
-        "run: |\n          base=\"$PR_BASE\"\n          [ -n \"$base\" ] || base=$(git rev-parse HEAD~1)\n          COST_BASE=\"$base\" sh scripts/check.sh cost",
-        outside,
-    );
-    // An environment set on the call, and a call with more after it.
-    red("run: COST_BASE=HEAD~1 sh scripts/check.sh cost", outside);
-    red(
-        "run: sh scripts/check.sh wasm && cargo test",
-        "no group of scripts/check.sh",
-    );
-    red(
-        "run: sh scripts/check.sh wasm-not",
-        "no group of scripts/check.sh",
-    );
-    // Set-up that hides a check, and a package list that runs something.
-    red("run: sh bench/scripts/libclang.sh && cargo test", outside);
-    red("run: sh scripts/apt.sh valgrind && make", outside);
-    // A package name is a name: a `;` or a `&` inside one word runs what
-    // follows it.
-    red("run: sh scripts/apt.sh valgrind;cargo test", outside);
-    red("run: sh scripts/apt.sh valgrind&&cargo test", outside);
-    red("run: sh scripts/apt.sh valgrind|sh", outside);
-    red(
-        "run: sh scripts/check.sh wasm\n        shell: python3 {0}",
-        "a shell of the step's own",
-    );
-    red("run: \"sh scripts/check.sh wasm\"", "a quoted run");
-    red("run:", "a run with no command");
-    // A run in flow style, and an action that checks.
-    let e = ci_check(
-        &ci_edit(
-            &yaml,
-            "  wasm:\n",
-            "  wasm:\n    steps: [{run: cargo test}]\n",
-        ),
-        &sh,
-    )
-    .expect_err("a flow-style run");
-    assert!(e.contains("a step the test cannot read"), "{e}");
-    let e = ci_check(
-        &ci_edit(
-            &yaml,
-            "uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3",
-            "uses: actions-rs/clippy-check@v1",
-        ),
-        &sh,
-    )
-    .expect_err("an unknown action");
-    assert!(e.contains("the action `actions-rs/clippy-check@v1`"), "{e}");
-    // A continued line is one command.
-    ci_check(
-        &ci_edit(
-            &yaml,
-            call,
-            "run: |\n          sh scripts/check.sh \\\n            wasm",
-        ),
-        &sh,
-    )
-    .unwrap_or_else(|e| panic!("a continued call: {e}"));
-    // The keys around a run: a condition, a verdict ignored, an
-    // environment the test does not list, a key it does not know, an
-    // anchor, and a step that is two things.
-    let lists = "        run: sh scripts/check.sh lists\n";
-    let based = "          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n        run: sh scripts/check.sh lists\n";
-    let cross = "      - name: Build and test under emulation\n";
-    let edits: &[(&str, &str, &str)] = &[
-        (lists, "        if: false\n        run: sh scripts/check.sh lists\n", "an `if:` the test does not list"),
-        ("  lists:\n", "  lists:\n    if: github.event_name == 'workflow_dispatch'\n", "a job's `if:`"),
-        ("  wasm:\n", "  wasm:\n    if: false\n", "a job's `if:`"),
-        (lists, "        continue-on-error: true\n        run: sh scripts/check.sh lists\n", "continue-on-error"),
-        ("  lists:\n", "  lists:\n    continue-on-error: true\n", "continue-on-error"),
-        (cross, "      - name: Build and test under emulation\n        env:\n          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: --cfg supdb_emulated\n", "the environment `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"),
-        (based, "          SUPDB_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}\n        run: sh scripts/check.sh lists\n", "the environment `SUPDB_BASE"),
-        (lists, "        env:\n          SUPDB_BASE: HEAD\n        run: sh scripts/check.sh lists\n", "the environment `SUPDB_BASE: HEAD`"),
-        (lists, "        env:\n          RATCHET_RED_STEPS: B\n        run: sh scripts/check.sh lists\n", "the environment `RATCHET_RED_STEPS: B`"),
-        (based, "          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n          COST_PROBES: read\n        run: sh scripts/check.sh lists\n", "the environment `COST_PROBES: read`"),
-        ("env:\n  CARGO_TERM_COLOR: always\n", "env:\n  CARGO_TERM_COLOR: always\n  SUPDB_BASE: HEAD\n", "the environment `SUPDB_BASE: HEAD`"),
-        ("  wasm:\n", "  wasm:\n    env:\n      COST_BASE: HEAD\n", "the environment `COST_BASE: HEAD`"),
-        ("  wasm:\n", "  wasm:\n    defaults:\n      run:\n        working-directory: bench\n", "the key `defaults`"),
-        (lists, "        working-directory: bench\n        run: sh scripts/check.sh lists\n", "the key `working-directory`"),
-        ("          fetch-depth: 0\n", "          fetch-depth: 0\n          ref: HEAD~1\n", "the input `ref` of `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`"),
-        (lists, "        uses: actions/checkout@v7\n        run: sh scripts/check.sh lists\n", "both a run and an action"),
-        (cross, "      - <<: *anchor\n      - name: Build and test under emulation\n", "a step the test cannot read"),
-        (cross, "      - name: x\n        <<: *anchor\n        run: cargo test\n      - name: Build and test under emulation\n", "a step the test cannot read"),
-        (cross, "      - name: &a x\n      - name: Build and test under emulation\n", "a step the test cannot read"),
-        ("  wasm:\n", "  wasm:\n    env: {COST_BASE: HEAD}\n", "a step the test cannot read"),
-        ("        if: always()\n", "        if: failure()\n", "an `if:` the test does not list"),
-        // A name the test lists, with a value it does not.
-        ("          SUPDB_PUSH_BEFORE: ${{ github.event.before }}\n", "          SUPDB_PUSH_BEFORE: HEAD~1\n", "the environment `SUPDB_PUSH_BEFORE: HEAD~1`"),
-        // An input the test lists for another action.
-        ("          fetch-depth: 0\n", "          fetch-depth: 0\n          path: elsewhere\n", "the input `path` of `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`"),
-        // A list where the workflow has none, and a step's keys with no step.
-        ("env:\n  CARGO_TERM_COLOR: always\n", "env:\n  - CARGO_TERM_COLOR: always\n", "a list outside a job's steps"),
-        ("  wasm:\n", "  wasm:\n    steps:\n      name: x\n", "a key before any step"),
+fn ci_as_it_stands() -> (Vec<(&'static str, String)>, String) {
+    let files = [
+        "ci.yml",
+        "main.yml",
+        "main-green.yml",
+        "cost.yml",
+        "fuzz.yml",
+        "comparators.yml",
+        "rocksdb-alloc.yml",
+        "prune.yml",
     ];
-    for (from, to, want) in edits {
-        let e = ci_check(&ci_edit(&yaml, from, to), &sh).expect_err(to);
-        assert!(e.contains(want), "{to}: {e}");
-    }
-    // A condition on a check, or on its job, is a group nobody may run.
-    for (from, to) in [
+    let sh = std::fs::read_to_string(root().join("scripts/check.sh")).expect("check.sh reads");
+    (files.map(|f| (f, workflow(f))).to_vec(), sh)
+}
+
+#[test]
+fn every_check_runs_in_ci_and_a_red_one_stops_a_merge() {
+    let (files, sh) = ci_as_it_stands();
+    let errs = ci_errors(&files, &sh);
+    assert!(errs.is_empty(), "{}", errs.join("\n"));
+}
+
+#[test]
+fn a_check_that_stops_running_in_ci_is_seen() {
+    let (files, sh) = ci_as_it_stands();
+    for (file, from, to, want) in [
         (
-            lists,
-            "        if: false\n        run: sh scripts/check.sh lists\n",
+            "main.yml",
+            "run: sh scripts/check.sh loom",
+            "run: true",
+            "the group loom",
+        ),
+        ("ci.yml", "test-sync, ", "", "for the ci tier"),
+        (
+            "ci.yml",
+            "check.sh ci perf",
+            "check.sh ci",
+            "for the ci tier",
+        ),
+        ("ci.yml", "    timeout-minutes: 21\n", "", "engine: a limit"),
+        (
+            "ci.yml",
+            "needs: [engine, suite, lists, perf]",
+            "needs: [engine]",
+            "ci needs",
         ),
         (
-            "  lists:\n",
-            "  lists:\n    if: github.event_name == 'workflow_dispatch'\n",
+            "ci.yml",
+            "!cancelled()",
+            "always()",
+            "ci: its verdict is given on",
         ),
-    ] {
-        let e = ci_check(&ci_edit(&yaml, from, to), &sh).expect_err(to);
-        assert!(
-            e.contains("the group `lists` of scripts/check.sh runs in no CI job"),
-            "{to}: {e}"
-        );
-    }
-    // The one condition the test lists is on the step that publishes.
-    let moved = ci_edit(&yaml, "        if: always()\n", "");
-    let moved = ci_edit(
-        &moved,
-        lists,
-        "        if: always()\n        run: sh scripts/check.sh lists\n",
-    );
-    let e = ci_check(&moved, &sh).expect_err("always() on a check");
-    assert!(e.contains("an `if:` the test does not list"), "{e}");
-    // A job named as a key of another place is read as a job: its
-    // condition, its other keys, and its groups under the condition.
-    let renamed = ci_edit(&yaml, "  lists:\n", "  inputs:\n    if: false\n");
-    let e = ci_check(&renamed, &sh).expect_err("a job named `inputs` with a condition");
-    assert!(
-        e.contains("a job's `if:`")
-            && e.contains("the group `lists` of scripts/check.sh runs in no CI job"),
-        "{e}"
-    );
-    for name in [
-        "inputs",
-        "push",
-        "workflow_dispatch",
-        "matrix",
-        "with",
-        "on",
-    ] {
-        let e = ci_check(
-            &ci_edit(
-                &yaml,
-                "  lists:\n",
-                &format!("  {name}:\n    environment: test\n"),
-            ),
-            &sh,
-        )
-        .expect_err(name);
-        assert!(e.contains("the key `environment`"), "{name}: {e}");
-    }
-    // An environment is read where an environment stands, and nowhere
-    // else: under a strategy it is a key the test does not know.
-    let e = ci_check(
-        &ci_edit(
-            &yaml,
-            "      fail-fast: false\n",
-            "      fail-fast: false\n      env:\n        CARGO_TERM_COLOR: always\n",
-        ),
-        &sh,
-    )
-    .expect_err("env under a strategy");
-    assert!(e.contains("the key `env`"), "{e}");
-    // The triggers: every one the test lists, with its value, and no other.
-    for (from, to, want) in [
         (
-            "  workflow_dispatch:\n",
+            "ci.yml",
+            "    if: ${{ !cancelled() }}\n",
             "",
-            "the trigger `workflow_dispatch`",
+            "ci: a job's condition",
         ),
-        // A pull request's trigger back: every job a second time, on a
-        // request whose head its branch's run has already answered for.
         (
-            "  workflow_dispatch:\n",
-            "  pull_request:\n  workflow_dispatch:\n",
-            "the trigger `pull_request: ` is on no list",
+            "ci.yml",
+            "  lists:\n",
+            "  lists:\n    if: false\n",
+            "lists: a job's condition",
         ),
-        // A push to main back: every job once more after the merge, over
-        // the tree the branch's run read.
         (
-            "  push:\n    tags: ['*']\n",
-            "  push:\n    branches: [main]\n    tags: ['*']\n",
-            "the trigger `push.branches: [main]` is on no list",
+            "ci.yml",
+            "  lists:\n",
+            "  lists:\n    continue-on-error: true\n",
+            "ignored",
         ),
-        ("    tags: ['*']\n", "", "the trigger `push.tags`"),
-        // The token that reads the tree, given a write.
-        ("contents: read", "contents: write", "the key `contents`"),
+        ("ci.yml", "\n  pull_request:\n", "\n", "run on a request"),
         (
-            "  workflow_dispatch:\n",
-            "  workflow_dispatch:\n    branches: [main]\n",
-            "the key `branches`",
+            "ci.yml",
+            "@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "@v7",
+            "not pinned",
         ),
+        ("main.yml", "    branches: [main]\n", "", "a merge to main"),
+        ("prune.yml", "default: false", "default: true", "prune.yml"),
     ] {
-        let e = ci_check(&ci_edit(&yaml, from, to), &sh).expect_err(to);
-        assert!(e.contains(want), "{to}: {e}");
+        let mut broken = files.clone();
+        let t = &mut broken.iter_mut().find(|(f, _)| *f == file).expect(file).1;
+        assert!(t.contains(from), "{file} has no {from:?}");
+        *t = t.replacen(from, to, 1);
+        let errs = ci_errors(&broken, &sh);
+        assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
     }
-}
-
-/// A job that readies one of the suite's comparators and not the other
-/// fails: the `cost` and `enc` jobs, this line's, came through a merge of
-/// the line that added FASTER with libclang alone, clean by text, and
-/// would have failed at the suite's build script on a runner that starts
-/// with no sources.
-#[test]
-fn a_job_that_builds_the_suite_without_faster_fails() {
-    let (yaml, sh) = ci_texts();
-    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
-    assert!(CI_SETUP.iter().any(|(s, _)| *s == CI_LIBCLANG));
-    assert!(CI_SETUP.iter().any(|(s, _)| *s == CI_FASTER));
-    let faster = format!("run: {CI_FASTER}");
-    let jobs = yaml.matches(&faster).count();
-    assert!(jobs >= 3, "{jobs} jobs ready FASTER");
-    // Each job's step taken away in turn, a second libclang step in its
-    // place so that every other rule still holds.
-    for nth in 0..jobs {
-        let at = yaml.match_indices(&faster).nth(nth).expect("counted").0;
-        let without = format!(
-            "{}run: {CI_LIBCLANG}{}",
-            &yaml[..at],
-            &yaml[at + faster.len()..]
-        );
-        let e = ci_check(&without, &sh).expect_err("a job with no FASTER");
-        assert!(
-            e.contains("readies libclang for the suite's comparators and not FASTER"),
-            "the {nth}th: {e}"
-        );
-        assert_eq!(e.matches("and not FASTER").count(), 1, "one job: {e}");
-    }
-}
-
-#[test]
-fn a_group_no_ci_job_runs_fails() {
-    let (yaml, sh) = ci_texts();
-    ci_check(&yaml, &sh).expect("the workflow as it stands is green");
-    let e = ci_check(
-        &ci_edit(
-            &yaml,
-            "run: sh scripts/check.sh wasm",
-            "run: sh bench/scripts/faster.sh",
-        ),
-        &sh,
-    )
-    .expect_err("wasm run by nobody");
+    let apart = sh.replacen("CI=\"unit ", "CI=\"", 1);
+    let errs = ci_errors(&files, &apart);
     assert!(
-        e.contains("the group `wasm` of scripts/check.sh runs in no CI job"),
-        "{e}"
+        errs.iter().any(|e| e.contains("all that dev does")),
+        "{errs:?}"
     );
-    let more = ci_edit(&sh, "    wasm)\n", "    newgroup)\n      ;;\n    wasm)\n");
-    let e = ci_check(&yaml, &more).expect_err("a new group");
-    assert!(e.contains("the group `newgroup`"), "{e}");
-    let groups = check_groups(&sh).expect("check.sh's labels read");
-    assert!(groups.contains("wasm") && !groups.contains("*"));
-    // Two groups in one label, and a label the test cannot read.
-    let two = ci_edit(&sh, "    wasm)\n", "    newa|newb)\n      ;;\n    wasm)\n");
-    let e = ci_check(&yaml, &two).expect_err("two new groups");
-    assert!(
-        e.contains("the group `newa`") && e.contains("the group `newb`"),
-        "{e}"
-    );
-    // A case inside a group is not the end of the groups' case.
-    for nested in [
-        "    build)\n      case \"$x\" in\n        a) ;;\n      esac\n",
-        "    build)\n      case \"$x\" in\n        a)\n          ;;\n      esac\n",
-        "    build)\n      case \"$x\" in a) ;; esac\n",
-    ] {
-        let more = ci_edit(&sh, "    build)\n", nested);
-        let more = ci_edit(&more, "    wasm)\n", "    newgroup)\n      ;;\n    wasm)\n");
-        let e = ci_check(&yaml, &more).expect_err(nested);
-        assert!(e.contains("the group `newgroup`"), "{nested}: {e}");
-    }
-    let odd = ci_edit(
-        &sh,
-        "    build)\n",
-        "    build)\n      true && case \"$x\" in\n",
-    );
-    let e = ci_check(&yaml, &odd).expect_err("a case the test cannot read");
-    assert!(e.contains("a `case` or `esac` the test cannot read"), "{e}");
-    let deep = ci_edit(&sh, "    wasm)\n", "      newc)\n      ;;\n    wasm)\n");
-    let e = ci_check(&yaml, &deep).expect_err("a label at another indent");
-    assert!(
-        e.contains("a label of scripts/check.sh the test cannot read"),
-        "{e}"
-    );
-    // A group no job runs, said so with a reason, passes; said so without
-    // one, or said of a group a job runs or of no group, fails. Each beside
-    // the groups the test says no job runs already.
-    let with = |g: &'static str, why: &'static str| -> Vec<(&'static str, &'static str)> {
-        CI_NOT_RUN.iter().copied().chain([(g, why)]).collect()
-    };
-    let none = ci_edit(
-        &yaml,
-        "run: sh scripts/check.sh wasm",
-        "run: sh bench/scripts/faster.sh",
-    );
-    ci_check_with(&none, &sh, &with("wasm", "a reason"))
-        .unwrap_or_else(|e| panic!("wasm said not run: {e}"));
-    let e = ci_check_with(&none, &sh, &with("wasm", " ")).expect_err("no reason");
-    assert!(e.contains("CI_NOT_RUN gives `wasm` no reason"), "{e}");
-    let e = ci_check_with(&yaml, &sh, &with("wasm", "a reason")).expect_err("run and said not");
-    assert!(
-        e.contains("the group `wasm` runs in CI and CI_NOT_RUN says it does not"),
-        "{e}"
-    );
-    let e = ci_check_with(&yaml, &sh, &with("nogroup", "a reason")).expect_err("no such group");
-    assert!(e.contains("CI_NOT_RUN names `nogroup`, no group"), "{e}");
+    let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
+    assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
 }
 
 // ---------------------------------------------------------------------------

@@ -36,9 +36,9 @@ serde_json = "1"
 heed = { version = "0.20", optional = true }
 # Built with LZ4 alone of the compression libraries, for the arm that
 # compresses (`rocksdb-tuned-lz4`, the bounded roster's); every other arm
-# turns compression off explicitly. Not optional: RocksDB is a headline
-# comparator, and a comparison that is off by default is one that does not
-# get run. The allocator is the system's, RocksDB's own guidance being
+# turns compression off explicitly. On by default, a comparison that is off
+# by default being one that does not get run, and out of a duet's build
+# (`scripts/duet.sh`), which compares two builds of the engine alone. The allocator is the system's, RocksDB's own guidance being
 # jemalloc: the `rocksdb-jemalloc` feature below builds it on the prefixed
 # jemalloc the crate links, which touches no Rust allocation, and the
 # `rocksdb-alloc` workflow pairs the two builds. The build needs libclang
@@ -52,7 +52,7 @@ heed = { version = "0.20", optional = true }
 # seconds on a good day and five minutes on a slow mirror. Loaded at run
 # time, any libclang the loader can open will do; `scripts/libclang.sh`
 # names the directory holding one.
-rocksdb = { version = "0.23", default-features = false, features = ["lz4", "bindgen-runtime"] }
+rocksdb = { version = "0.23", default-features = false, features = ["lz4", "bindgen-runtime"], optional = true }
 # The cipher of the envelope arms (`supdb-segment-enc`): the engine takes
 # its cipher from the caller, and here the suite is the caller. `ring`'s
 # AES-GCM, as the engine's own tests and examples link.
@@ -103,7 +103,7 @@ lz4_flex = { version = "0.11", default-features = false, features = ["std", "fra
 cc = "1"
 
 [features]
-default = ["lmdb"]
+default = ["lmdb", "rocksdb", "faster"]
 # The engine with its tests' seams (`supdb`'s `testing`): for this
 # workspace's tests and its lint alone (scripts/check.sh), never for a
 # binary the suite times or a probe the count builds, which link the
@@ -118,6 +118,9 @@ testing = ["supdb/testing"]
 cipher = ["supdb/cipher"]
 # LMDB as released, through `heed`: the `lmdb` arms.
 lmdb = ["dep:heed"]
+# RocksDB, and FASTER where it builds (Linux on x86-64, `build.rs`).
+rocksdb = ["dep:rocksdb"]
+faster = []
 # The encrypted comparators, in LMDB's place: `lmdb3` and `lmdb3-enc` (LMDB
 # 1.0, plain and encrypted) and `rocksdb-tuned-enc`, with their buffered
 # twins. A build of its own, since LMDB's two lines cannot be linked
@@ -127,7 +130,7 @@ lmdb = ["dep:heed"]
 #
 # Every other arm is in that binary as it is in the default one, so a
 # pairing against `supdb-cipher`, or against the plain arms, is one process.
-enc = ["dep:lmdb-master3-sys", "dep:librocksdb-sys"]
+enc = ["dep:lmdb-master3-sys", "dep:librocksdb-sys", "rocksdb", "faster"]
 # The pairing gate's red input: a build whose `ab` reports every engine
 # arm's rates a tenth slower and its latencies a tenth longer, the
 # comparators' as measured (`run::LIAR_SCALE`). Built by
@@ -143,7 +146,7 @@ lz4-safe = ["lz4_flex/safe-encode", "lz4_flex/safe-decode"]
 lz4-c = ["dep:lz4"]
 # RocksDB on the jemalloc its own guidance names, prefixed, so that only
 # RocksDB's allocations change (`rocksdb-alloc.yml` pairs the builds).
-rocksdb-jemalloc = ["rocksdb/jemalloc"]
+rocksdb-jemalloc = ["rocksdb", "rocksdb/jemalloc"]
 # `zcodec` built with zstd, Snappy and LZAV (`vendor/lzav`, compiled by
 # `build.rs`) beside LZ4. Off for everything the suite measures.
 codecs = ["lz4-c", "dep:zstd", "dep:snap"]

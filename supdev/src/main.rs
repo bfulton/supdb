@@ -3,6 +3,7 @@
 //! runs the script that does, with the arguments it was given.
 //!
 //!     supdev setup [GROUP...]            sh scripts/deps.sh, gated on its last line
+//!     supdev check dev|ci|main          sh scripts/check.sh, a tier of it
 //!     supdev check [GROUP...]            sh scripts/check.sh
 //!     supdev check --list                the groups scripts/check.sh names
 //!     supdev measure A B SIZE [options]  sh bench/scripts/pair.sh
@@ -32,6 +33,7 @@ use std::process::{Command, ExitStatus, Stdio};
 
 const USAGE: &str = "\
 usage: supdev setup [GROUP...]            scripts/deps.sh, gated on its `all deps ready` line
+       supdev check dev|ci|main          scripts/check.sh, a tier of it
        supdev check [GROUP...]            scripts/check.sh
        supdev check --list                the groups scripts/check.sh names
        supdev measure A B SIZE [options]  bench/scripts/pair.sh

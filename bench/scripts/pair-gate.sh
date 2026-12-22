@@ -91,7 +91,7 @@ base_tree() {
 # build_base BASE: BASE's engine built in a worktree of its own, outside
 # the head's tree (`base_tree`), with a target of its own (CLAUDE.md), the
 # head's tree and target untouched; the binary's path on stdout. One
-# definition, the quick gate's as well (`pair-gate.sh --build-base BASE`).
+# definition, the duet's as well (`pair-gate.sh --build-base BASE`).
 #
 # The suite over it is the head's: where `bench/` differs between BASE and
 # the head, the head's committed `bench/` takes the place of the base's in
@@ -155,9 +155,10 @@ base_worktree() {
   return 0
 }
 
-# base_cargo WT: the suite in WT built, into the base's target.
+# base_cargo WT: the suite in WT built, into the base's target, with
+# PAIR_CARGO's options where it is set (scripts/duet.sh).
 base_cargo() {
-  (cd "$1/bench" && CARGO_TARGET_DIR="$here/target-pair-base/target" cargo build --release --bin bench) >&2
+  (cd "$1/bench" && CARGO_TARGET_DIR="$here/target-pair-base/target" cargo build --release ${PAIR_CARGO:-} --bin bench) >&2
 }
 
 if [ "${1:-}" = "--build-base" ]; then

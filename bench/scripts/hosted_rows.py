@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""The rows `ci` measured for the changes since merged, taken into the series.
+"""The rows CI measured for the changes since merged, taken into the series.
 
     python3 scripts/hosted_rows.py                 # the merged requests' rows
     python3 scripts/hosted_rows.py RUN [RUN ...]   # the rows of these runs
     python3 scripts/hosted_rows.py --self-test
         [--repo OWNER/NAME] [--runs runs]
 
-`ci` checks and measures a change once, by the run started on its branch
-before its request is opened, and each leg of its `quick-row` job publishes the
-row it took as the artifact `quick-row-<runner>`. Once the request is
-merged, the run at its head commit is the measurement of what main holds,
-and its rows belong in `runs/quick/`. Nothing runs after a merge to put them
+`main.yml` runs on main after each merge, and each leg of its `perf-record` job
+publishes the row it took as the artifact `perf-record-<runner>`. Its rows
+belong in `runs/quick/`, and nothing puts them
 there: the next request's first commit does, with this script and the
 figures redrawn (`sh scripts/figures.sh`).
 
 With no run named, the requests merged into main are read newest first, each
-for the last green run of `ci` at its head commit, and the reading stops at
+for the last green run of `main.yml` at its merge, or, where it merged before
+that workflow was, of `ci` at its head commit (`quick-row-<runner>`), and the reading
+stops at
 the first request the series already holds a row of: that one and every one
 before it were read when their rows were taken. A run named is read whatever
 its request.
@@ -30,7 +30,7 @@ commit give it, and only if:
   the run ended green, and was started on a branch or by a tag: a run on a
     pull request measures a merge commit nothing keeps;
   the artifact holds no `partial`, which a run of some arms leaves beside
-    its row (`scripts/check.sh quick`): that row is a look;
+    its row (`scripts/check.sh perf`): that row is a look;
   the row is of the quick scale and of the run's head commit, and none of
     its passes was killed;
   `runs/quick/` holds no file of that name, or holds these bytes already;
@@ -56,7 +56,8 @@ import tempfile
 import zipfile
 
 REPO = "bfulton/supdb"
-ARTIFACT = "quick-row-"
+# The second is the name under `ci`, before `main.yml`.
+ARTIFACTS = ("perf-record-", "quick-row-")
 ROW = re.compile(r"quick/(\d{8}T\d{6}Z-[0-9a-f]{7}\.json)")
 # A quick row is under a megabyte; a member far past that is no row.
 LARGEST = 64 << 20
@@ -103,10 +104,10 @@ def merged(hub):
     return sorted(done, key=lambda p: p["merged_at"], reverse=True)
 
 
-def green_run(hub, sha):
-    """The last green run of `ci` at a commit that a branch or a tag started."""
+def green_run(hub, sha, workflow):
+    """The last green run of a workflow at a commit that a branch or a tag started."""
     runs = hub.json(
-        f"actions/workflows/ci.yml/runs?head_sha={sha}&status=success&per_page=50"
+        f"actions/workflows/{workflow}/runs?head_sha={sha}&status=success&per_page=50"
     )["workflow_runs"]
     ours = [
         r
@@ -166,7 +167,7 @@ def rows_of(hub, run):
     arts = hub.json(f"actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
     for a in sorted(arts, key=lambda a: a["name"]):
         name = a["name"]
-        if not name.startswith(ARTIFACT):
+        if not name.startswith(ARTIFACTS):
             continue
         if a.get("expired"):
             notes.append(f"{name}: expired, and its row with it")
@@ -232,7 +233,7 @@ def take(runs, rows):
 def describe(artifact, name, row):
     m = row.get("machine", {})
     return (
-        f"  {name}  {artifact[len(ARTIFACT):]}: {m.get('arch')}, "
+        f"  {name}  {re.sub('^(' + '|'.join(ARTIFACTS) + ')', '', artifact)}: {m.get('arch')}, "
         f"{m.get('cpu_model')}, {m.get('cpus')} cores"
     )
 
@@ -248,17 +249,19 @@ def bank(hub, runs, named, say=print):
         for p in merged(hub):
             sha = p["head"]["sha"]
             tag = f"#{p['number']} ({sha[:7]})"
-            if held(runs, sha):
+            merge = p.get("merge_commit_sha")
+            if held(runs, sha) or (merge and held(runs, merge)):
                 say(f"{tag}: its rows are in the series; nothing merged before it is read")
                 break
-            run = green_run(hub, sha)
+            run = merge and green_run(hub, merge, "main.yml")
+            run = run or green_run(hub, sha, "ci.yml")
             if run is None:
                 none.append(f"#{p['number']}")
                 continue
             picked.append((f"{tag}, run {run['id']}", run))
         if none:
             say(
-                "no green run of ci that a branch started, at the head of: "
+                "no green run of main.yml at the merge, or of ci at the head, of: "
                 + ", ".join(none)
             )
     rows = []
@@ -302,7 +305,7 @@ class Fake:
         self.asked.append(path)
         if path.startswith("pulls?"):
             return self.pulls
-        m = re.fullmatch(r"actions/workflows/ci\.yml/runs\?head_sha=(\w+)&.*", path)
+        m = re.fullmatch(r"actions/workflows/(?:ci|main)\.yml/runs\?head_sha=(\w+)&.*", path)
         if m:
             return {"workflow_runs": [r for r in self.runs if r["head_sha"] == m.group(1)]}
         m = re.fullmatch(r"actions/runs/(\d+)/artifacts\?.*", path)
@@ -389,14 +392,14 @@ def self_test():
         ]
         artifacts = {
             80: [
-                {"id": 1, "name": "quick-row-ubuntu-24.04"},
-                {"id": 2, "name": "quick-row-ubuntu-24.04-arm"},
-                {"id": 3, "name": "quick-row-macos-latest"},
+                {"id": 1, "name": "perf-record-ubuntu-24.04"},
+                {"id": 2, "name": "perf-record-ubuntu-24.04-arm"},
+                {"id": 3, "name": "perf-record-macos-latest"},
                 {"id": 4, "name": "something-else"},
             ],
-            79: [{"id": 5, "name": "quick-row-ubuntu-24.04"}],
+            79: [{"id": 5, "name": "perf-record-ubuntu-24.04"}],
             78: [{"id": 7, "name": "quick-row-ubuntu-24.04"}],
-            60: [{"id": 6, "name": "quick-row-ubuntu-24.04"}],
+            60: [{"id": 6, "name": "perf-record-ubuntu-24.04"}],
         }
         zips = {
             1: _row_zip(x86),
@@ -461,6 +464,18 @@ def self_test():
         said = []
         assert bank(hub, root, [], say=said.append) == ["20260101T000000Z-ccccccc.json"]
         assert any("#8" in s and "no green run" in s for s in said), said
+
+        # A run of `main.yml` at the request's merge is the measurement, before
+        # any of `ci` at its head.
+        root = series(os.path.join(t, "full"), [old])
+        hub = world()
+        m = "f" * 40
+        hub.pulls[1]["merge_commit_sha"] = m
+        hub.runs.append(_run(90, m))
+        hub.artifacts[90] = [{"id": 9, "name": "perf-record-ubuntu-24.04"}]
+        hub.zips[9] = _row_zip(_row("20260104T000000Z", m))
+        assert bank(hub, root, [], say=lambda _: None) == ["20260104T000000Z-fffffff.json"]
+        assert bank(hub, root, [], say=lambda _: None) == []
 
         # A run named: its rows whatever its request; the row the series
         # holds is left as it is.
@@ -532,7 +547,7 @@ def self_test():
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("run", nargs="*", help="a run of ci, by its number")
+    ap.add_argument("run", nargs="*", help="a run of main.yml, by its number")
     ap.add_argument("--repo", default=REPO)
     ap.add_argument("--runs", default=os.path.join(here, "..", "runs"))
     ap.add_argument("--self-test", action="store_true")

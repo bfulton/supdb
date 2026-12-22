@@ -5,28 +5,23 @@
 #   sh scripts/check.sh lint     # one group
 #   sh scripts/check.sh test wasm
 #
-# CI calls the same groups, and nothing else: every check the workflow that
-# checks a change makes (.github/workflows/ci.yml) is
-# `sh scripts/check.sh <group>`, its other steps install or prepare, and
-# tests/source.rs holds it to that and to running every group below or
-# saying why not; every other workflow under .github/workflows is one it
-# lists as checking no change, held to triggers that are no change's (and
-# one that deletes, prune.yml, held line for line besides to the text the
-# test keeps), and a file it does not list is red. It reads every key of such a workflow by the whole
-# path to it, not the commands alone (a job named
-# `inputs` is a job): the triggers are the ones it lists, by value, so no
-# change goes unchecked for want of an event; an environment entry is one it
-# lists, name and value (the event's values, a person's input); an action's
-# input is one it lists; no step or job carries a condition but the
-# publishing step's `if: always()`, and none a `continue-on-error`; a key
-# it does not know, an anchor or a flow mapping is a step it cannot read,
-# and red. That is the whole
-# point: before this existed the checks were written down twice, once in a
-# contributor's habits and once in .github/workflows/ci.yml, and the two
-# drifted -- CI never built the wasm module at all, so a link break in
-# src/wasmapi.rs survived until a local toolchain update happened to surface
-# it. A check defined in one place cannot be running in one of them and not
-# the other.
+#   sh scripts/check.sh dev      # a tier: the edit loop
+#   sh scripts/check.sh ci       # a tier: what gates a merge
+#   sh scripts/check.sh ci lint  # some of a tier's groups, under its time limit
+#   sh scripts/check.sh main     # a tier: what main runs after a merge
+#
+# CI calls the same groups, and nothing else: every other step of
+# .github/workflows/ci.yml (a request's tier, ci) and
+# .github/workflows/main.yml (main's) installs or prepares, and
+# tests/source.rs holds every group below to a job of theirs or to a reason.
+# A check defined in one place cannot be running in one of them and not the
+# other.
+#
+# A limit is a check: the unit tests over a minute and a `ci` job over 20
+# (scripts/tier.py) fail, and are made to fit by making something faster,
+# moving it to `main` or deleting it, never by a longer limit. The whole of
+# `ci` on one machine is longer than its limit, which is each CI job's, so
+# there it is timed and not limited.
 #
 # Groups:
 #   build    the crate, release, and the developer command (supdev/, a
@@ -47,6 +42,17 @@
 #            segment on its checks or returned none to the plain mapping;
 #            and the developer command's tests (supdev/), each verb held to
 #            its child's verdict by stand-in children
+#   unit     the library's unit tests but its litmus tests, which wait
+#            for a race to show and take minutes: the `dev` tier
+#   test-sync, test-durable, test-rest, test-fuzz
+#            the test group in parts, each a CI job's worth: the sync and
+#            power-cut enumerations; the crash and store tests; every other
+#            target but the unit tests, one added included; and the fuzz's
+#            ranges
+#   modes    the tests of each other shape a store is kept in, once: under
+#            a cipher, with the stride form forced and in one file, and a
+#            range of the fuzz in each. The stride, onefile and cipher groups run
+#            everything in each, after a merge
 #   stride   on the library built with its cipher (`cipher`), where with
 #            onefile the tests of a store under a cipher run, each group
 #            held to having run three of tests/cipher.rs's by name: the
@@ -108,18 +114,23 @@
 #            again with the library's cipher, the store under a cipher of
 #            the workload's own. Its red input first: a model that loses an
 #            append in fifty fails the run
+#   cache-engine, cache-suite
+#            the builds the ci tier's jobs restore from main's cache, made
+#            and not run
+#   bench-lint, bench-test
+#            the bench group in two, each a CI job's worth
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
-#   quick    the suite at HEAD against the suite at the base scripts/base.sh
-#            decides, QUICK_BASE the explicit override: every arm of the
-#            quick row, a row of one rep from each build a round, alternated
-#            a process at a time in two sittings with the order flipped, the
-#            row split into slices that CI runs on runners of their own and
-#            reads as one family (bench/scripts/quick-gate.sh); then the
-#            head's rounds as one row against bench/runs/, a report of
-#            drift, and the figures from it. Not in the default set: it is
-#            a timing run and needs the machine to itself
+#   perf     the engine as it stands against the base scripts/base.sh
+#            decides, PERF_BASE the explicit override: the two builds run as
+#            duets on one CPU, the tests that failed most recently first,
+#            each to a verdict before the next (bench/scripts/duet.sh).
+#            `perf 5m` is that many minutes of measuring, the builds aside:
+#            the dev tier takes five and ci twenty. With no length it is
+#            every test, hours of them on one machine, which main.yml shares
+#            among several (PERF_SHARD). Linux on x86-64 alone, not in the
+#            default set, and a timing run: it needs the machine to itself
 #   lists    the lists that only go down (tests/data's, registered in
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
@@ -292,12 +303,67 @@ set -eu
 cd "$(dirname "$0")/.."
 
 ALL="build test stride onefile lint wasm ships bench lists"
+# The tiers (scripts/tier.py runs one, with its limit in minutes).
+DEV="unit perf=5m"
+UNIT_SECONDS=60
+CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test perf=20m"
+MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
+tier() { # name minutes its-groups [group...]
+  name=$1 limit=$2 has=$3
+  shift 3
+  picked=
+  for g in "$@"; do
+    got=
+    for h in $has; do
+      [ "${h%%=*}" != "$g" ] || got=$h
+    done
+    [ -n "$got" ] || {
+      echo "$g is no group of the tier $name: $has" >&2
+      exit 2
+    }
+    picked="$picked $got"
+  done
+  # A length of perf is of measuring: its builds have ten minutes beside it.
+  case "$picked" in
+    " perf="*) limit=${picked#*=} limit=$((${limit%m} + 10)) ;;
+  esac
+  # shellcheck disable=SC2086
+  set -- ${picked:-$has}
+  exec python3 scripts/tier.py "$name" "$limit" "$@"
+}
+case "${1:-}" in
+  dev) shift && tier dev 0 "$DEV" "$@" ;;
+  ci) shift && if [ $# -gt 0 ]; then tier ci 20 "$CI" "$@"; else tier ci 0 "$CI"; fi ;;
+  main) shift && tier main 0 "$MAIN" "$@" ;;
+esac
 # Lowercase because `GROUPS` is a built-in bash variable holding the current
 # user's group ids. Assigning to it does not take, so on any host where
 # /bin/sh is bash -- macOS ships bash 3.2 as /bin/sh -- this loop would have
 # iterated over group ids instead of over check groups. dash, which is
 # /bin/sh on the Linux runners, has no such variable and hid it.
 groups="${*:-$ALL}"
+# `perf 5m` is a length of perf, and `perf=5m` the same in a tier's list.
+PERF_MINUTES=
+picked=
+for g in $groups; do
+  case "$picked/$g" in
+    */perf=[1-9]*m) picked="$picked perf" ;;
+    *" perf/"[1-9]*m) ;;
+    */perf=* | */[0-9]*)
+      echo "$g: a length is minutes and follows perf, as in: perf 5m" >&2
+      exit 2
+      ;;
+    *)
+      picked="$picked $g"
+      continue
+      ;;
+  esac
+  PERF_MINUTES=${g#perf=} PERF_MINUTES=${PERF_MINUTES%m}
+  case "$PERF_MINUTES" in
+    *[!0-9]*) echo "$g: not a number of minutes" >&2 && exit 2 ;;
+  esac
+done
+groups=$picked
 
 say() { printf '\n=== %s ===\n' "$1"; }
 
@@ -326,6 +392,65 @@ cipher_ran() {
   done
 }
 
+# Every integration test but tests/source.rs, as cargo's options: that one
+# reads the tree's text, which no switch and no feature of the library moves,
+# so the groups that run the tests again in another shape leave it out. Names
+# after the function's are left out too.
+targets_but() { # name...
+  for f in tests/*.rs; do
+    n=$(basename "$f" .rs)
+    case " source $* " in
+      *" $n "*) ;;
+      *) printf ' --test %s' "$n" ;;
+    esac
+  done
+}
+fuzz_ranges() {
+  # The differential fuzz with handles that write, every seed's log
+  # held with no frames: the live table goes to the shared one and
+  # back many times a seed, the block cache on in every seed, and a
+  # range that reached no flip, or no close of a table by its scans,
+  # fails.
+  ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+    cargo test --profile checked --test fuzz fuzz_range -- --exact
+  # The differential fuzz with batches dropped: by a rollback, by a
+  # commit whose log write fails, and by a commit of a batch with a
+  # write refused for its size, under every sync policy, with the
+  # block cache on and the log held in the seeds that hold it; and
+  # with a step of the segment work failed, answered and the stores
+  # reopened. A range that dropped no batch out of a table, never came
+  # one of the three ways, or failed no step of a kind, fails.
+  ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
+    ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+    cargo test --profile checked --test fuzz fuzz_range -- --exact
+  # The same, the store under a cipher: its sealed log and runs fail
+  # and put back as a store in the clear does, each way counted. On
+  # Linux, the one platform a store under a cipher is made on (its
+  # plaintext is in memory files), as the fuzz's own ranges under a
+  # cipher are.
+  # The library built with its cipher (`cipher`), the stride and
+  # onefile groups' build, so that the gate builds the fuzz once more
+  # and no more.
+  if [ "$(uname -s)" = Linux ]; then
+    ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+      ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+      cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+  fi
+  # The differential fuzz with the `z` store's key sections checked as
+  # they are read (`KeyCheck::AtFirstRead`) against `r` checking them
+  # at its open, with the block cache on and the options varied. A
+  # range whose reopens left no segment on its checks, or returned
+  # none to the plain mapping, fails.
+  ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+    cargo test --profile checked --test fuzz fuzz_range -- --exact
+}
+supdev_tests() {
+  # The developer command's tests (supdev/): its verbs against
+  # stand-in children, and its reading of this script's groups.
+  cargo test --profile checked --no-fail-fast --manifest-path supdev/Cargo.toml \
+    --target-dir target/supdev
+}
+
 for g in $groups; do
   case "$g" in
     build)
@@ -341,47 +466,56 @@ for g in $groups; do
       # test` there, and the macOS leg's first run of this branch's tests
       # showed one binary's failures and nothing of the binaries after it.
       cargo test --profile checked --no-fail-fast
-      # The differential fuzz with handles that write, every seed's log
-      # held with no frames: the live table goes to the shared one and
-      # back many times a seed, the block cache on in every seed, and a
-      # range that reached no flip, or no close of a table by its scans,
-      # fails.
-      ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
-      # The differential fuzz with batches dropped: by a rollback, by a
-      # commit whose log write fails, and by a commit of a batch with a
-      # write refused for its size, under every sync policy, with the
-      # block cache on and the log held in the seeds that hold it; and
-      # with a step of the segment work failed, answered and the stores
-      # reopened. A range that dropped no batch out of a table, never came
-      # one of the three ways, or failed no step of a kind, fails.
-      ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
-        ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
-      # The same, the store under a cipher: its sealed log and runs fail
-      # and put back as a store in the clear does, each way counted. On
-      # Linux, the one platform a store under a cipher is made on (its
-      # plaintext is in memory files), as the fuzz's own ranges under a
-      # cipher are.
-      # The library built with its cipher (`cipher`), the stride and
-      # onefile groups' build, so that the gate builds the fuzz once more
-      # and no more.
-      if [ "$(uname -s)" = Linux ]; then
-        ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
-          ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-          cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
-      fi
-      # The differential fuzz with the `z` store's key sections checked as
-      # they are read (`KeyCheck::AtFirstRead`) against `r` checking them
-      # at its open, with the block cache on and the options varied. A
-      # range whose reopens left no segment on its checks, or returned
-      # none to the plain mapping, fails.
-      ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-        cargo test --profile checked --test fuzz fuzz_range -- --exact
-      # The developer command's tests (supdev/): its verbs against
-      # stand-in children, and its reading of this script's groups.
-      cargo test --profile checked --no-fail-fast --manifest-path supdev/Cargo.toml \
-        --target-dir target/supdev
+      fuzz_ranges
+      supdev_tests
+      ;;
+    unit)
+      say "unit"
+      # A minute at most, of the tests and not of the build before them.
+      cargo test --profile checked --lib --no-run
+      began=$(date +%s)
+      cargo test --profile checked --lib -- --skip db::quiet_litmus:: --skip db::room_order::
+      took=$(($(date +%s) - began))
+      echo "unit: $took s of $UNIT_SECONDS"
+      [ "$took" -le "$UNIT_SECONDS" ] || {
+        echo "unit: past its limit. Make a test faster, move it out of the library's" >&2
+        echo "unit tests or delete it; the limit does not move." >&2
+        exit 1
+      }
+      ;;
+    test-sync)
+      say "test-sync"
+      cargo test --profile checked --no-fail-fast --test everysync --test power
+      ;;
+    test-durable)
+      say "test-durable"
+      cargo test --profile checked --no-fail-fast --test durable --test db
+      ;;
+    test-rest)
+      say "test-rest"
+      # shellcheck disable=SC2046
+      cargo test --profile checked --no-fail-fast --bins --examples --test source \
+        $(targets_but everysync power durable db)
+      cargo test --profile checked --doc
+      supdev_tests
+      ;;
+    test-fuzz)
+      say "test-fuzz"
+      fuzz_ranges
+      ;;
+    modes)
+      say "modes"
+      cargo test --profile checked --features cipher --no-fail-fast \
+        --test cipher --test cipher_fds --test crypt --test dirkey
+      cipher_ran modes ""
+      SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
+        --test db --test zpages
+      SUPDB_TEST_ONEFILE=1 cargo test --profile checked --features cipher --no-fail-fast \
+        --test db --test onefile
+      ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
+      ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
+        cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ;;
     stride)
       say "stride"
@@ -389,7 +523,9 @@ for g in $groups; do
       # every test on the library as it ships, and this group and onefile
       # are where the tests of a store under a cipher run, each held to
       # having run (`cipher_ran`).
-      SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast
+      # shellcheck disable=SC2046
+      SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
+        --lib $(targets_but)
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 ZFUZZ_TO=24 \
         cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact
       ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_FROM=0 ZFUZZ_TO=4 \
@@ -415,7 +551,7 @@ for g in $groups; do
       one_tmp=$(mktemp -d "${TMPDIR:-/tmp}/supdb-onefile.XXXXXX")
       one_tmp=$(cd "$one_tmp" && pwd -P)
       TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 \
-        cargo test --profile checked --features cipher --no-fail-fast
+        cargo test --profile checked --features cipher --no-fail-fast --lib $(targets_but)
       # The fault binary builds on a helper of its own (tests/durable.rs,
       # `base`), its one link to the switch: its count that a store it
       # builds is in one file, asked for by name, so a helper gone back to
@@ -606,18 +742,37 @@ for g in $groups; do
       say "bench"
       sh bench/scripts/check.sh build test lint figures
       ;;
-    quick)
-      say "quick"
-      # The base the head is paired against, decided here as the cost and
-      # pair groups' is; only the phases that build need it.
-      case "${QUICK_PHASE:-all}" in
-        all | build)
-          QUICK_BASE=$(SUPDB_BASE="${QUICK_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
-          echo "quick: the base is $QUICK_BASE"
-          export QUICK_BASE
-          ;;
-      esac
-      sh bench/scripts/check.sh quick || exit $?
+    cache-engine)
+      # The builds the ci tier's jobs make, for the cache they restore
+      # (.github/workflows/main.yml): built, with nothing run.
+      say "cache-engine"
+      cargo test --profile checked --no-run --lib
+      cargo test --profile checked --no-run --lib --features cipher
+      cargo clippy --release --all-targets --features cipher -- -D warnings
+      ;;
+    cache-suite)
+      say "cache-suite"
+      sh bench/scripts/check.sh build
+      (cd bench && cargo test --profile checked --features testing --lib --no-run)
+      ;;
+    bench-lint)
+      say "bench-lint"
+      sh bench/scripts/check.sh build lint figures
+      ;;
+    bench-test)
+      say "bench-test"
+      sh bench/scripts/check.sh test
+      ;;
+    perf)
+      say "perf"
+      # The base the head is run against, decided here as the cost and pair
+      # groups' is; a row (PERF_PHASE=row) has none.
+      if [ "${PERF_PHASE:-}" != row ]; then
+        PERF_BASE=$(SUPDB_BASE="${PERF_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 2
+        echo "perf: ${PERF_MINUTES:+$PERF_MINUTES minutes of measuring, }the base is $PERF_BASE"
+        export PERF_BASE PERF_MINUTES
+      fi
+      sh bench/scripts/check.sh perf || exit $?
       ;;
     enc)
       say "enc"
@@ -646,6 +801,9 @@ for g in $groups; do
       ;;
     lists)
       say "lists"
+      # What holds a tier to its limit, and a merge to main's verdict.
+      python3 scripts/tier.py --self-test || exit 1
+      sh scripts/main-green.sh --self-test || exit 1
       # The red input first, as the cost group's: a check that has not
       # failed where it must has earned no verdict on the tree.
       sh scripts/ratchet-red.sh || exit 1
@@ -695,7 +853,8 @@ for g in $groups; do
       # test group's whole run on the other build, so that a test the
       # feature reaches into, a store in the clear's among them, is run on
       # both. Then the count that the build's own tests ran.
-      cargo test --profile checked --features cipher --no-fail-fast
+      # shellcheck disable=SC2046
+      cargo test --profile checked --features cipher --no-fail-fast --lib $(targets_but)
       cipher_ran cipher ""
       ;;
     msrv)
@@ -822,7 +981,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), quick cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test cache-engine cache-suite perf cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

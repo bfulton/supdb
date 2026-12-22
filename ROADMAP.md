@@ -1110,14 +1110,17 @@ such citation to its commit.
   implementer and part `/proc/cpuinfo` does print), the rows already
   banked keep the class they have, and a test holds both.
 
-- [ ] **The merged tree is read only as a branch's.** `ci` runs once a
-  change, on its branch with `main` brought in, and nothing runs after the
-  merge, so a request merged over a `main` that moved after its run leaves
-  a tree no run read. A rule holds it today: such a request brings `main`
-  in and runs again (`CLAUDE.md`, "Checks"). Done when the repository
-  refuses that merge itself: `main`'s ruleset requires `ci`'s checks at
-  the request's head commit and a branch that holds `main`'s head, and a
-  request made stale by another's merge is shown refused.
+- [ ] **What a duet cannot time.** `perf` runs both builds on one CPU
+  (`bench/DESIGN.md`, *The duet*), so nothing stops a merge that slows
+  threads that contend across cores, a cold read, readers beside a writer,
+  or a wait on the device; the rows `main` takes report the first three and
+  fail nothing. Done when each has a check that has caught a planted
+  slowdown and passes on code that did not move. A count of instructions an
+  update would hold a durable update's CPU, which its rate is too noisy to.
+- [ ] **The scales are named for their size.** `bench run --scale quick`
+  takes most of an hour, and `full` is also a length of `perf`. Done when
+  the two are `small` and `large`, and the tools read the rows and figures
+  saved under the old names.
 
 - [ ] **The paged log's walk at the plain walk's count.** An open walks a
   paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of

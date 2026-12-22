@@ -1,0 +1,34 @@
+name: main-green
+
+# The `main-green` status a merge waits for, on every open request: set when a
+# request opens, moves or is labelled, and on all of them again when a run
+# of main.yml on main ends (scripts/main-green.sh).
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled, unlabeled]
+  workflow_run:
+    workflows: [main]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  post:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The request whose event this is; empty where a run on main ended.
+          REQUEST: ${{ github.event.pull_request.number }}
+        run: sh scripts/main-green.sh post

@@ -7462,6 +7462,7 @@ impl Engine for Supdb {
 /// with one stated configuration (`create_tuned`) in both guarantees; the
 /// configuration it ships with is kept as `rocksdb-nosync`, for the rows
 /// that carry it.
+#[cfg(feature = "rocksdb")]
 pub struct Rocks {
     /// Shared with the reader threads: the handle is `Sync`, and a thread
     /// reads through this one with read options of its own.
@@ -7503,16 +7504,19 @@ pub fn multimap_form(arm: &str) -> bool {
 /// The commits a RocksDB write buffer holds at least: the count at which
 /// RocksDB's own stall time read zero at every quick rung, both loads and
 /// both guarantees, with the buffers merged alone (`bench/DESIGN.md`).
+#[cfg(feature = "rocksdb")]
 const ROCKS_WB_COMMITS: u64 = 4;
 
 /// The buffers RocksDB is given where a buffer is small: enough that a
 /// load at the suite's rate never has a buffer to wait for while the ones
 /// before it flush (`bench/DESIGN.md`, the stall count).
+#[cfg(feature = "rocksdb")]
 const ROCKS_BUFFERS: u64 = 32;
 
 /// The files level 0 holds before RocksDB compacts it, where its default is
 /// four: paired at three million keys, both loads of both arms read faster
 /// or level at eight in two sittings (`bench/DESIGN.md`).
+#[cfg(feature = "rocksdb")]
 const ROCKS_L0_TRIGGER: i32 = 8;
 
 /// The files level 0 takes past its compaction trigger before RocksDB slows
@@ -7521,11 +7525,14 @@ const ROCKS_L0_TRIGGER: i32 = 8;
 /// beside the trigger the suite moved, so the trigger narrows no headroom.
 /// At eight and RocksDB's 20, its buffered shuffled load met level 0's
 /// slowdown at three million keys.
+#[cfg(feature = "rocksdb")]
 const ROCKS_L0_SLOWDOWN_AFTER: i32 = 16;
+#[cfg(feature = "rocksdb")]
 const ROCKS_L0_STOP_AFTER: i32 = 32;
 
 /// The bytes RocksDB's buffers hold together at most in core: the four
 /// buffers of 128 MiB the base gave every store, which the full rows ran.
+#[cfg(feature = "rocksdb")]
 const ROCKS_BUFFERS_TOTAL: u64 = 4 * (128 << 20);
 
 /// RocksDB's write side for a store of `bytes` of records, committed
@@ -7541,6 +7548,7 @@ const ROCKS_BUFFERS_TOTAL: u64 = 4 * (128 << 20);
 /// buffer), beside the block cache's third (`rocks_block_cache`), as
 /// "Setup Options and Basic Tuning" budgets a block cache at "about 1/3 of
 /// your total memory budget". `None` where the pass said no size.
+#[cfg(feature = "rocksdb")]
 fn rocks_write_side(bytes: u64, bound: u64, batch_bytes: u64) -> Option<(u64, u64)> {
     if bytes == 0 {
         return None;
@@ -7636,6 +7644,7 @@ thread_local! {
 /// cache be of the memory budget, where supdb sizes its own from the group
 /// it runs in. In core, and with no bound said, the 256 MB the tuned arms
 /// have always had.
+#[cfg(feature = "rocksdb")]
 fn rocks_block_cache(bound: u64) -> u64 {
     if bound == 0 {
         256 << 20
@@ -7644,6 +7653,7 @@ fn rocks_block_cache(bound: u64) -> u64 {
     }
 }
 
+#[cfg(feature = "rocksdb")]
 impl Rocks {
     pub fn create(path: &Path, sync: bool) -> Res<Rocks> {
         Rocks::with(path, sync, false, false, false, false)
@@ -7798,6 +7808,7 @@ impl Rocks {
 /// the memtable carries nothing to check. What it still checks, and what
 /// the option reaches in the suite's shape, is `bench/DESIGN.md`'s, what
 /// each engine verifies.
+#[cfg(feature = "rocksdb")]
 fn rocks_read() -> rocksdb::ReadOptions {
     let mut read = rocksdb::ReadOptions::default();
     read.set_verify_checksums(false);
@@ -7805,6 +7816,7 @@ fn rocks_read() -> rocksdb::ReadOptions {
 }
 
 /// One read through whichever handle: the arm's own or a thread's.
+#[cfg(feature = "rocksdb")]
 fn rocks_get(db: &rocksdb::DB, read: &rocksdb::ReadOptions, key: &[u8]) -> Res<usize> {
     // Pinned: the value is lent from the block cache rather than copied
     // into an allocation of RocksDB's making, the same lend the other
@@ -7816,6 +7828,7 @@ fn rocks_get(db: &rocksdb::DB, read: &rocksdb::ReadOptions, key: &[u8]) -> Res<u
         .unwrap_or(0))
 }
 
+#[cfg(feature = "rocksdb")]
 fn rocks_range(db: &rocksdb::DB, from: &[u8], n: usize) -> Res<usize> {
     // By value, and `ReadOptions` does not clone: one per scan, which is
     // one small allocation against a walk of `n` entries.
@@ -7834,11 +7847,13 @@ fn rocks_range(db: &rocksdb::DB, from: &[u8], n: usize) -> Res<usize> {
 
 /// A reader thread's RocksDB: the shared handle, and read options of the
 /// thread's own.
+#[cfg(feature = "rocksdb")]
 struct RocksReader {
     db: std::sync::Arc<rocksdb::DB>,
     read: rocksdb::ReadOptions,
 }
 
+#[cfg(feature = "rocksdb")]
 impl ThreadReader for RocksReader {
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         rocks_get(&self.db, &self.read, key)
@@ -7850,12 +7865,14 @@ impl ThreadReader for RocksReader {
 
 /// A writer thread's RocksDB: the shared handle, read options of the
 /// thread's own, and the arm's write options.
+#[cfg(feature = "rocksdb")]
 struct RocksWriter {
     db: std::sync::Arc<rocksdb::DB>,
     read: rocksdb::ReadOptions,
     sync: bool,
 }
 
+#[cfg(feature = "rocksdb")]
 impl ThreadWriter for RocksWriter {
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         rocks_get(&self.db, &self.read, key)
@@ -7871,6 +7888,7 @@ impl ThreadWriter for RocksWriter {
     }
 }
 
+#[cfg(feature = "rocksdb")]
 impl Engine for Rocks {
     fn name(&self) -> &'static str {
         if self.lz4 {
@@ -8093,6 +8111,7 @@ impl Engine for Rocks {
 
 /// The conditions RocksDB counts a stall under, as its stats name them,
 /// and as the row names them.
+#[cfg(feature = "rocksdb")]
 const ROCKS_STALLS: [(&str, &str); 6] = [
     ("memtable-limit-delays", "memtable_delays"),
     ("memtable-limit-stops", "memtable_stops"),
@@ -8104,6 +8123,7 @@ const ROCKS_STALLS: [(&str, &str); 6] = [
 
 /// Each condition of `ROCKS_STALLS` with its count in RocksDB's
 /// `Write Stall (count): name: n, ...` line, zero for one it does not name.
+#[cfg(feature = "rocksdb")]
 fn rocks_stall_counts(text: &str) -> Vec<(&'static str, u64)> {
     let said: Vec<(&str, u64)> = text
         .split_once(':')
@@ -8130,6 +8150,7 @@ fn rocks_stall_counts(text: &str) -> Vec<(&'static str, u64)> {
 /// the sixth field from the row's end (`PrintLevelStats`: `Comp(cnt)`,
 /// then the average, the keys in and dropped and the blob reads and
 /// writes, none with a space in it), or none where there is no such row.
+#[cfg(feature = "rocksdb")]
 fn rocks_comp_count(text: &str) -> Option<u64> {
     let row = text.lines().find(|l| l.trim_start().starts_with("Sum "))?;
     let f: Vec<&str> = row.split_whitespace().collect();
@@ -8139,6 +8160,7 @@ fn rocks_comp_count(text: &str) -> Option<u64> {
 /// The microseconds of the `Cumulative stall:` line of RocksDB's DB stats,
 /// `H:M:S` with the seconds to the millisecond (`AppendHumanMicros`, fixed
 /// format), or none where the text holds no such line.
+#[cfg(feature = "rocksdb")]
 fn rocks_cumulative_stall_us(text: &str) -> Option<u64> {
     let line = text
         .lines()
@@ -9873,6 +9895,8 @@ pub fn open_sized(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>
 }
 
 fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+    #[cfg(not(feature = "lmdb"))]
+    let _ = map_gb;
     Ok(match arm {
         "supdb-v0" => Box::new(crate::v0::V0::create(dir, "supdb-v0", true)?),
         "supdb-v0held" => Box::new(crate::v0::V0::create(dir, "supdb-v0held", false)?),
@@ -10841,10 +10865,18 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         | "lmdb3-nosync-enc"
         | "rocksdb-tuned-enc"
         | "rocksdb-tuned-nosync-enc" => return Err(NO_ENC.to_string()),
+        #[cfg(feature = "rocksdb")]
         "rocksdb-tuned" => Box::new(Rocks::create_tuned(dir)?),
+        #[cfg(feature = "rocksdb")]
         "rocksdb-tuned-lz4" => Box::new(Rocks::create_tuned_lz4(dir)?),
+        #[cfg(feature = "rocksdb")]
         "rocksdb-nosync" => Box::new(Rocks::create(dir, false)?),
+        #[cfg(feature = "rocksdb")]
         "rocksdb-tuned-nosync" => Box::new(Rocks::create_tuned_nosync(dir)?),
+        #[cfg(not(feature = "rocksdb"))]
+        "rocksdb-tuned" | "rocksdb-tuned-lz4" | "rocksdb-nosync" | "rocksdb-tuned-nosync" => {
+            return Err("this build is without RocksDB (feature rocksdb)".to_string())
+        }
         #[cfg(faster)]
         "faster" => Box::new(Faster::create(dir)?),
         // The probe's live table shared by every writer thread, over a
@@ -10855,7 +10887,10 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             n => n,
         })),
         #[cfg(not(faster))]
-        "faster" => return Err("faster: FASTER's C++ store is built on Linux x86-64 alone".into()),
+        "faster" => return Err(
+            "faster: FASTER's C++ store is built on Linux x86-64 alone, under the feature faster"
+                .into(),
+        ),
         other => return Err(format!("no such arm: {other}")),
     })
 }
