@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use supdb_bench::bound::Bound;
 use supdb_bench::ledger::{self, Ledger};
-use supdb_bench::{engines, env, figures, gate, row, run, Scale};
+use supdb_bench::{cells, engines, env, figures, gate, readme, row, run, Scale};
 
 /// Every allocation counted by its thread (`alloc_census`), in a build
 /// made to ask whose memory the allocator kept and in no other.
@@ -17,13 +17,15 @@ usage:
   bench run --scale quick|full [--out DIR] [--arms a,b,...] [--top KEYS] [--bottom KEYS] [--reps N]
             [--keys numbered|ids|long] [--value-size BYTES] [--compress FRACTION]
             [--fresh-process|--one-process] [--passes a,b,...|--without a,b,...] [--release]
-            [--print-plan]
+            [--print-plan] [--min-pass-ms MS] [--pass-limit SECS]
   bench run --scale ooc --bound BYTES [--ops-div N] [the options above]
   bench run --resume DIR [--reps N] [--resume-passes]
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
            [--ops-div N] [--compress FRACTION] [--keys numbered|ids|long] [--fresh-process|--one-process]
+           [--min-pass-ms MS]
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
+  bench readme [README.md] [--red]
   bench machine
   bench stamp
 
@@ -52,6 +54,16 @@ run    measures every arm over the size ladder and writes runs/<scale>/<utc>-<sh
                no other row reads, so a default chosen on the rest is read on a shape it was
                not chosen on
        --print-plan print the arms and the rungs the run would measure, and measure nothing
+       --min-pass-ms the least a timed pass lasts, in milliseconds (default 100): a pass makes
+               its count and goes on with the same operations to it, and a store's load is
+               made again until its loads have lasted it. Lower is for a look that is not the
+               series' and for tests of small stores: `bench gate` refuses a row with a pass
+               under the default
+       --pass-limit the most a mix makes its operations for, in whole seconds, for every arm
+               alike: a mix past it stops at its next hundredth operation and its cell is the
+               operations it made over the seconds it ran; each pass cut is printed (passcut)
+               and named in the row, which records the limit and is written under
+               <out>/limited/<scale>/, where neither the gate nor the figures read
        --bound the memory the run may use, in bytes, enforced by a cgroup: required at ooc,
                refused at quick and full. Under cgroup v1 the run makes a group of its own
                and moves into it before anything is measured; under v2 alone it attaches to
@@ -90,6 +102,7 @@ ab     two arms in one process, alternating and paired rep by rep, for choosing
                for a question one phase answers at a rung where the whole pass is an hour.
        --ops-div as for run, here at any scale (default 1): the read passes' counts
                divided, for a pairing at a rung where the whole pass is an hour.
+       --min-pass-ms as for run: the least a timed pass lasts (default 100).
        --compress the fraction of each value that is a repeated phrase (default 0.5,
                the suite's); 0.0 is the incompressible control for a compact form.
        --keys  what the stores' keys are: numbered, db_bench's sixteen decimal digits of the
@@ -112,7 +125,44 @@ gate   compares ROW to the last ten rows of its class and scale under runs/ (--r
        row could not be read
 figures draws every figure for the latest row of each class at --scale (default full) into
        --out (default figures), from --runs (default runs)
+cells  where the engine stands against each comparator, from the rows the figures are drawn
+       from: for each class at --scale (default every scale) under --runs (default runs), the
+       guarantee's own engine arm against each comparator at every rung: won, a mixed win,
+       level, a mixed loss or lost over the reps' rounds, by the rule the figures' titles are
+       worded by (DESIGN.md, Figures), or unpaired where the arms' samples are not the same
+       rounds, counted by comparator and then listed a cell a line. The cells are the times
+       and three amplifications (read, write, space); a bounded row's other counts an
+       operation are diagnostics and are not listed. --counts for the counts alone. Reads
+       the rows and writes nothing
 machine prints the machine fields as a row records them, and its derived class";
+
+/// The least a timed pass lasts as `--min-pass-ms` names it, in seconds,
+/// or none where it is not named (`Plan::min_pass_secs`).
+fn min_pass_arg(a: &Args) -> Result<Option<f64>, String> {
+    let Some(text) = a.get("--min-pass-ms") else {
+        return Ok(None);
+    };
+    match a.num("--min-pass-ms") {
+        Some(ms) => Ok(Some(ms as f64 / 1e3)),
+        None => Err(format!(
+            "--min-pass-ms takes a whole number of milliseconds, not {text:?}"
+        )),
+    }
+}
+
+/// The limit on a mix's length as `--pass-limit` names it, in seconds, or
+/// none where it is not named (`Plan::pass_limit_secs`).
+fn pass_limit_arg(a: &Args) -> Result<Option<f64>, String> {
+    let Some(text) = a.get("--pass-limit") else {
+        return Ok(None);
+    };
+    match a.num("--pass-limit") {
+        Some(s) if s > 0 => Ok(Some(s as f64)),
+        _ => Err(format!(
+            "--pass-limit takes a whole number of seconds above zero, not {text:?}"
+        )),
+    }
+}
 
 /// The bound an argument names, checked and not yet entered: `None` with
 /// no `--bound`, the bytes otherwise, or the refusal. A bound below
@@ -246,6 +296,8 @@ fn main() {
         Some("ab") => cmd_ab(Args(args[1..].to_vec())),
         Some("gate") => cmd_gate(Args(args[1..].to_vec())),
         Some("figures") => cmd_figures(Args(args[1..].to_vec())),
+        Some("cells") => cmd_cells(Args(args[1..].to_vec())),
+        Some("readme") => cmd_readme(Args(args[1..].to_vec())),
         Some("machine") => cmd_machine(),
         // The binary's stamp of the engine it was built from, of its
         // compiler and of the flags its engines were compiled with, as every
@@ -280,6 +332,8 @@ fn cmd_machine() -> i32 {
         machine: m,
         killed: vec![],
         cold_refused: vec![],
+        cut: vec![],
+        pass_limit_secs: None,
         resumptions: vec![],
         keys: Default::default(),
         value_size: run::VALUE_SIZE,
@@ -320,6 +374,94 @@ fn cmd_figures(a: Args) -> i32 {
         }
         Err(e) => {
             eprintln!("figures: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_cells(a: Args) -> i32 {
+    let runs = PathBuf::from(a.get("--runs").unwrap_or("runs"));
+    let scales = match a.get("--scale") {
+        None => vec![Scale::Quick, Scale::Full, Scale::Ooc],
+        Some(s) => match Scale::parse(s) {
+            Some(s) => vec![s],
+            None => {
+                eprintln!("--scale quick|full|ooc\n\n{USAGE}");
+                return 2;
+            }
+        },
+    };
+    let mut any = false;
+    for scale in scales {
+        match cells::of_runs(&runs, scale) {
+            Ok(c) => {
+                any |= !c.is_empty();
+                print!("{}", cells::render(scale, &c, !a.has("--counts")));
+            }
+            Err(e) => {
+                eprintln!("cells: {e}");
+                return 1;
+            }
+        }
+    }
+    if !any {
+        println!(
+            "no rows under {} with a cell against a comparator",
+            runs.display()
+        );
+    }
+    0
+}
+
+/// The README's results against the rows it names (`readme::check`); with
+/// `--red`, its table damaged by one first, which has to fail.
+fn cmd_readme(a: Args) -> i32 {
+    let path = PathBuf::from(
+        a.0.iter()
+            .find(|s| !s.starts_with("--"))
+            .map_or("../README.md", String::as_str),
+    );
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("readme: {}: {e}", path.display());
+            return 1;
+        }
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let red = a.has("--red");
+    let text = if red {
+        match readme::damaged(&text) {
+            Some(t) => t,
+            None => {
+                eprintln!("readme --red: {} has no table to damage", path.display());
+                return 1;
+            }
+        }
+    } else {
+        text
+    };
+    match readme::check(&text, dir) {
+        Ok(wrong) if red && wrong.is_empty() => {
+            eprintln!("readme --red: a damaged table passed");
+            1
+        }
+        Ok(wrong) if red => {
+            println!("readme --red: the damaged table is refused ({})", wrong[0]);
+            0
+        }
+        Ok(wrong) if wrong.is_empty() => {
+            println!("readme: every figure is the rows' count");
+            0
+        }
+        Ok(wrong) => {
+            for w in &wrong {
+                eprintln!("readme: {w}");
+            }
+            1
+        }
+        Err(e) => {
+            eprintln!("readme: {e}");
             1
         }
     }
@@ -450,6 +592,14 @@ fn cmd_ab(a: Args) -> i32 {
     let _ballast = run::parent_ballast();
     if let Some(l) = a.num("--len") {
         plan.scan_len = (l as usize).max(1);
+    }
+    match min_pass_arg(&a) {
+        Ok(Some(m)) => plan.min_pass_secs = m,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            return 2;
+        }
     }
     if a.get("--ops-div").is_some() {
         match a.num("--ops-div") {
@@ -656,6 +806,8 @@ fn cmd_resume(dir: &Path, a: Args) -> i32 {
         "--release",
         "--fresh-process",
         "--one-process",
+        "--min-pass-ms",
+        "--pass-limit",
     ] {
         if a.has(flag) {
             eprintln!(
@@ -828,6 +980,20 @@ fn cmd_run(a: Args) -> i32 {
         }
         _ => {}
     }
+    let min_pass = match min_pass_arg(&a) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            return 2;
+        }
+    };
+    let pass_limit = match pass_limit_arg(&a) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            return 2;
+        }
+    };
     if !bounded && a.get("--ops-div").is_some() {
         eprintln!("--ops-div is for --scale ooc alone\n\n{USAGE}");
         return 2;
@@ -1133,8 +1299,26 @@ fn cmd_run(a: Args) -> i32 {
         plan.passes = p;
     }
     let out = if some_passes { out.join("passes") } else { out };
+    let out = if pass_limit.is_some() {
+        out.join(run::LIMITED_DIR)
+    } else {
+        out
+    };
     if let Some(f) = fresh {
         plan.fresh_process = f;
+    }
+    if let Some(m) = min_pass {
+        plan.min_pass_secs = m;
+    }
+    if let Some(l) = pass_limit {
+        if l < plan.min_pass_secs {
+            eprintln!(
+                "--pass-limit {l} is under the least a pass lasts, {} s\n\n{USAGE}",
+                plan.min_pass_secs
+            );
+            return 2;
+        }
+        plan.pass_limit_secs = Some(l);
     }
 
     // The rungs, not just the top: with a bottom set, the top alone does not
@@ -1142,7 +1326,7 @@ fn cmd_run(a: Args) -> i32 {
     // run that never finishes leaves behind.
     let rungs = supdb_bench::ladder_from(plan.bottom, top);
     eprintln!(
-        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{}{})",
+        "bench run: scale {} on {} ({} reps, rungs {}, arms {}{}{}{}{}{})",
         scale.as_str(),
         machine.cpu_model,
         plan.reps,
@@ -1160,11 +1344,39 @@ fn cmd_run(a: Args) -> i32 {
             supdb_bench::workload::KeyShape::Numbered => String::new(),
             k => format!(", {} for keys", k.name()),
         },
+        if plan.min_pass_secs == run::MIN_PASS_SECS {
+            String::new()
+        } else {
+            format!(
+                ", passes of at least {} ms where the series' are {} ms",
+                plan.min_pass_secs * 1e3,
+                run::MIN_PASS_SECS * 1e3
+            )
+        },
+        match plan.pass_limit_secs {
+            Some(l) => format!(", mixes cut at {l} s"),
+            None => String::new(),
+        },
         run::left_out(&plan)
             .iter()
             .map(|(a, why)| format!("; {a} left out: {why}"))
             .collect::<String>()
     );
+    // The first engine's library, which the run opens and does not link:
+    // what it was built from and by, before anything is measured.
+    if plan
+        .arms
+        .iter()
+        .any(|a| supdb_bench::cells::FIRST.contains(&a.as_str()))
+    {
+        match supdb_bench::v0::stamp() {
+            Ok(s) => eprintln!("bench run: the first engine's library is {s}"),
+            Err(e) => {
+                eprintln!("run failed: {e}");
+                return 1;
+            }
+        }
+    }
     let mut log = |s: &str| eprintln!("{s}");
     match run::run(&plan, machine, &mut log, Some(&out), &root, None) {
         Ok(row) => finish(row, &out),

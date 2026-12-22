@@ -184,6 +184,19 @@ impl Batch {
         self.put(key, value);
     }
 
+    /// `push` with the value's last byte made `mark`: the workload of
+    /// keys of several values marks each value with its round, so that no
+    /// key is given two equal values (`multi::append`). An empty value has
+    /// no byte to mark.
+    pub fn push_marked(&mut self, key: &[u8], value: &[u8], mark: u8) {
+        self.put(key, value);
+        if !value.is_empty() {
+            if let Some(b) = self.vals.last_mut() {
+                *b = mark;
+            }
+        }
+    }
+
     #[inline(always)]
     fn put(&mut self, key: &[u8], value: &[u8]) {
         self.keys.extend_from_slice(key);
@@ -758,7 +771,7 @@ pub type WriterOpener<'a> = Box<dyn FnOnce() -> Res<Box<dyn ThreadWriter + 'a>> 
 /// the two agree within a thousandth, so this is robustness against a
 /// sparse file rather than a correction to one -- but `du` is what a user
 /// checks, and `du` counts blocks.
-fn dir_size(p: &Path) -> u64 {
+pub(crate) fn dir_size(p: &Path) -> u64 {
     let mut seen = std::collections::HashSet::new();
     dir_size_into(p, &mut seen)
 }
@@ -9448,6 +9461,13 @@ pub fn write_once(arm: &str) -> bool {
 
 pub fn guarantee(arm: &str) -> Option<Guarantee> {
     Some(match arm {
+        // The first engine, checkpointed at every batch (`v0`).
+        "supdb-v0" => Guarantee::Durable,
+        // The first engine checkpointed at `sync` and where a read asks:
+        // its commit is in the process until then, FASTER's promise. It has
+        // no arm of the buffered group's, whose promise it cannot keep
+        // (`v0`).
+        "supdb-v0held" => Guarantee::Memory,
         "supdb"
         | "supdb-settle"
         | "supdb-noseal"
@@ -9854,6 +9874,8 @@ pub fn open_sized(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>
 
 fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
     Ok(match arm {
+        "supdb-v0" => Box::new(crate::v0::V0::create(dir, "supdb-v0", true)?),
+        "supdb-v0held" => Box::new(crate::v0::V0::create(dir, "supdb-v0held", false)?),
         "supdb" => supdb_arm(Supdb::create, dir)?,
         "supdb-settle" => supdb_arm(Supdb::create_settle, dir)?,
         "supdb-snapcarry" => supdb_arm(Supdb::create_snapcarry, dir)?,
@@ -10852,7 +10874,14 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
 /// does not keep (`bench/CLAUDE.md`); the axes are skipped for nobody
 /// now, and excused for the one arm that cannot have them, in the group
 /// whose promise is its own.
-const ALLOWED_GAPS: &[(&str, &[&str])] = &[("faster", &["ordered_scan", "reopen_for_write"])];
+///
+/// The first engine (`v0`) cannot reopen a store for writing: its
+/// `Store::create` truncates, and it has no open of a store that stands.
+const ALLOWED_GAPS: &[(&str, &[&str])] = &[
+    ("faster", &["ordered_scan", "reopen_for_write"]),
+    ("supdb-v0", &["reopen_for_write"]),
+    ("supdb-v0held", &["reopen_for_write"]),
+];
 
 /// The axes two arms of one guarantee differ on that `ALLOWED_GAPS` does
 /// not excuse.
@@ -11008,7 +11037,9 @@ mod tests {
         let mut seen: Vec<(String, String)> = Vec::new();
         let mut bad = Vec::new();
         for n in &names {
-            if n.starts_with("supdb-segment") {
+            // The segment arms, and the first engine's (`v0`), which is
+            // another engine and no policy of this one's.
+            if n.starts_with("supdb-segment") || n.starts_with("supdb-v0") {
                 continue;
             }
             if let Some((_, why)) = SAME_SHAPE_KEPT.iter().find(|(a, _)| a == n) {

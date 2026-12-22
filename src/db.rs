@@ -1,11 +1,12 @@
 //! The engine: a WAL, a memtable, and immutable segments.
 //!
-//! `docs/engine.md` is the design brief, and every load-bearing decision
-//! here cites a measurement there. A durable commit is one framed append
-//! to the log and one fdatasync. Sealed segments are the format `Blob`
-//! reads, the browser's reader included. Sealing is off the commit path,
-//! and a store killed before its first seal opens from the log alone.
-//! `Db::checkpoint` makes a store of its own from the store as of the call.
+//! `docs/design.md` is the design brief, and every load-bearing decision
+//! here cites a measurement in `docs/measurements.md`. A durable commit is
+//! one framed append to the log and one fdatasync. Sealed segments are the
+//! format `Blob` reads, the browser's reader included. Sealing is off the
+//! commit path, and a store killed before its first seal opens from the log
+//! alone. `Db::checkpoint` makes a store of its own from the store as of
+//! the call.
 //!
 //! A batch commits atomically behind a commit frame and `Txn` builds one.
 //! Deletes are tombstones that the merge collects. Segments are compacted
@@ -862,11 +863,12 @@ pub enum ZPages {
     /// and buys the form by the ski rental or on the model's prediction,
     /// builds or attaches its files (and, past the budget's share
     /// `Options::zpages_land_pct`, builds them ahead at the landings), and
-    /// leaves the form when the reads stop blocking (`docs/engine.md`, the
-    /// controller). The default: in memory it runs its tick on the segment
-    /// work's thread, counts nothing and builds nothing, and a read pays
-    /// the hooks' loads and branches, twelve instructions by callgrind
-    /// (`CLAUDE.md`, a hook priced behind its flag).
+    /// leaves the form when the reads stop blocking
+    /// (`docs/measurements.md`, "The controller"). The default: in memory
+    /// it runs its tick on the segment work's thread, counts nothing and
+    /// builds nothing, and a read pays the hooks' loads and branches,
+    /// twelve instructions by callgrind (`CLAUDE.md`, a hook priced behind
+    /// its flag).
     #[default]
     Auto,
 }
@@ -1160,6 +1162,21 @@ pub struct ZCounts {
     pub raw_redrops: u64,
     pub raw_redrop_before: u64,
     pub raw_redrop_after: u64,
+    /// The pages of those indexes left after their drop dirty or under
+    /// writeback, by the kernel's count (`cachestat`): pages the advice
+    /// skips for their writeback, and every page left where the kernel has
+    /// no such count. Where any is, the index's drop is owed again, after
+    /// twice the wait (`raw_redrops_owed`), `REDROP_ASKS` asks in all;
+    /// `raw_redrops_short` counts the indexes that met that bound with
+    /// such pages left.
+    pub raw_redrop_busy: u64,
+    pub raw_redrops_owed: u64,
+    pub raw_redrops_short: u64,
+    /// Looks at whether a partition's raw records are resident enough to
+    /// stand in for its form file (`Options::zpages_cover_resident`): each
+    /// a walk of the partition's records by the kernel's count, or the
+    /// test's seam in its place.
+    pub cover_looks: u64,
     /// Form files synced once named, on their build's thread.
     pub build_synced: u64,
     /// Drops of a build's own output held to the kernel's count and asked
@@ -1233,9 +1250,13 @@ pub struct ZCounts {
     pub sel_trials: u64,
     pub sel_trials_back: u64,
     /// The census (`ZWindow`), summed over the handles' slots: the
-    /// windows that counted, the ones with a commit inside, the ones
-    /// dropped as mixed and as moved, and by class the operations of the
-    /// windows that counted and their major faults; then the costs the
+    /// windows that counted, the ones with a commit inside, the ones of
+    /// both classes that counted for one (`census_mixed`: none of the
+    /// other's operations was stamped) and the ones dropped
+    /// as moved, and by class the
+    /// operations of the windows that counted and their major faults:
+    /// the stamped operations' own, scaled to the class's operations
+    /// where the draws skipped some; then the costs the
     /// tick last measured, nanoseconds (0: none): a fault, a point read
     /// and a scan that hit under the raw form, and a point read and a
     /// scan through the compact form; and what the selector holds of
@@ -1248,12 +1269,13 @@ pub struct ZCounts {
     pub census_read_faults: u64,
     pub census_scans: u64,
     pub census_scan_faults: u64,
-    /// Over the windows that counted: the operations whose wall was
-    /// stamped, and the busy wall of the
-    /// windows with no commit inside, nanoseconds, scaled where the stride
+    /// Over the windows that counted: the operations whose wall and CPU
+    /// were stamped, and the busy wall and the CPU of the
+    /// windows with no commit inside, nanoseconds, scaled where the draws
     /// skipped operations.
     pub census_stamped: u64,
     pub census_busy_ns: u64,
+    pub census_cpu_ns: u64,
     pub census_t_f_ns: u64,
     pub census_t_hit_ns: u64,
     pub census_t_hit_scan_ns: u64,
@@ -1540,7 +1562,8 @@ pub struct Stats {
     /// read when the rebase refused, 2 a settle's error, 3 a refill, 4 a
     /// direct run's close, 5 a freeze, 6 a freeze's carry, 7 the upkeep's
     /// abandon, 8 the forms given up, 10 a batch dropped, 11 a run's batch
-    /// cut out of a table that stands.
+    /// cut out of a table that stands, 12 a handle that had read the log
+    /// past where it reads now.
     pub forms_drops: [u64; 16],
     /// The rebase's refusals, by the check that made them.
     pub rebase_refusals: [u64; 16],
@@ -1925,9 +1948,9 @@ pub struct Options {
     /// ceiling: it prices what the freed, resident bytes cost the cells
     /// out of core (`bench/scripts/pair.sh supdb-mmapthr supdb 10000000
     /// --bound 1073741824` with the row's passes, `--keys ids --reps 2
-    /// --ops-div 10` at `b1ffdf6`, both orders; `docs/engine.md`), and is
-    /// no default, since an allocator's threshold is the process's to set
-    /// and not a store's. Zero; the arm is `supdb-mmapthr`.
+    /// --ops-div 10` at `b1ffdf6`, both orders; `docs/measurements.md`),
+    /// and is no default, since an allocator's threshold is the process's
+    /// to set and not a store's. Zero; the arm is `supdb-mmapthr`.
     #[doc(hidden)]
     pub malloc_mmap_threshold: usize,
     /// A merge under a cipher asks the kernel for each input's key section
@@ -2173,12 +2196,12 @@ pub struct Options {
     /// E mix's first scans at three million keys in core settled the
     /// 40,827 writes the scrambled write mixes before it left, scattered
     /// over 24,459 blocks, in 43 of its 235 ms of scans, for blocks most of
-    /// which E never builds (`docs/engine.md`). Paired in the row's whole
-    /// order at three million keys the scrambled E read 1.06x and 1.02x for
-    /// it in two sittings, every rep its way and both under what a pairing
-    /// resolves, with 44,000 keys a sitting filed so: unresolved, so the
-    /// exact resolve, the shape before, is the default and
-    /// `supdb-settlelazyraw` is the arm.
+    /// which E never builds (`docs/measurements.md`, "Reading"). Paired in
+    /// the row's whole order at three million keys the scrambled E read
+    /// 1.06x and 1.02x for it in two sittings, every rep its way and both
+    /// under what a pairing resolves, with 44,000 keys a sitting filed so:
+    /// unresolved, so the exact resolve, the shape before, is the default
+    /// and `supdb-settlelazyraw` is the arm.
     #[doc(hidden)]
     pub settle_lazy_raw: bool,
     /// A copy's claim that its entries are its partition's records
@@ -2228,9 +2251,9 @@ pub struct Options {
     /// handle's buffers stayed in its arena, resident and nobody's -- at
     /// ten million keys under 1 GiB the arenas of the threaded passes'
     /// readers held most of the 57-68 MB free beside a group at its limit
-    /// (`docs/engine.md`, which form a workload calls for). A group of one
-    /// record longer than a cell keeps a buffer of the allocator's. Off;
-    /// `supdb-zmemoslab` turns it on.
+    /// (`docs/measurements.md`, "The allocator's threshold is the process's").
+    /// A group of one record longer than a cell keeps a buffer of the
+    /// allocator's. Off; `supdb-zmemoslab` turns it on.
     #[doc(hidden)]
     pub zpages_memo_slab: bool,
     /// A point read's first touch of a block-coded group of a
@@ -2255,8 +2278,9 @@ pub struct Options {
     /// of the group for a key read again. A megabyte a handle that reads
     /// the compact form by key, asked at every such read: where no key is
     /// read again it is a probe of a table the core's cache does not
-    /// hold, for nothing, the pairing in `docs/engine.md`.
-    /// `supdb-znopointkeys` has no table.
+    /// hold, for nothing, the pairing in `docs/measurements.md`, "The
+    /// handle's memo of decoded groups". `supdb-znopointkeys` has no
+    /// table.
     #[doc(hidden)]
     pub zpages_point_keys: bool,
     /// A point read through a form file asks the form file's filter before
@@ -2346,10 +2370,12 @@ pub struct Options {
     /// after it, at once (`MADV_WILLNEED`, `zfile::ZPREFETCH_PAGES` of them
     /// at most, the keys still wanted over the mean a page), so that out
     /// of core the walk finds them coming in instead of faulting on each;
-    /// in core the advice is a syscall for pages that are there. The design
-    /// gates it on the census's fault rate, which is a later stage's, so it
-    /// is an option and an arm, `supdb-nocachezpagesprefetch`, counted
-    /// `prefetches`. Off. A form file that is read by asking for each
+    /// in core the advice is a syscall for pages that are there. Off, a
+    /// handle asks by its own census, as the design gates it: while the
+    /// last window it closed with scans in it counted a fault in twenty
+    /// scans or more (`ZSCAN_AHEAD_PER`), and not otherwise. On, every
+    /// such walk asks, the arm `supdb-nocachezpagesprefetch`'s shape. Both
+    /// counted `prefetches`. Off. A form file that is read by asking for each
     /// page, a store's under a cipher, asks whatever this says: its pages
     /// are bytes of an envelope mapped for reads far apart, so nothing
     /// reads ahead of its walk but the ask (`zfile::ZFile::attach`).
@@ -2461,7 +2487,8 @@ pub struct Options {
     /// last merge with two files of twenty-four and its first pass walked
     /// the raw form, and the full rewrite's pass read the merges' outputs
     /// back for their builds, a third of the 3.7 GB it read at the device
-    /// (`docs/engine.md`). On; off is a seam the tests set.
+    /// (`docs/measurements.md`, "Form files built at a merge's finish"). On;
+    /// off is a seam the tests set.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_build_at_finish: bool,
@@ -2541,14 +2568,15 @@ pub struct Options {
     /// cache whatever it is, came out short of the Zipfian's head
     /// partition by about that: no release in four reps of six where the
     /// block form's store released it in every one, and A 0.79x in six
-    /// pairs of six (`docs/engine.md`). The second drop is the file's
-    /// advice alone, and it is made of no partition the hot-raw policy has
-    /// asked for or released, whose seeks read the index, nor of a merge's
-    /// input or a build's. On the block form's engine alone it was a
-    /// trade, some mixes a tenth ahead and others a tenth behind in both
-    /// orders at each ten-million bound; beside the stride form it is what
-    /// lets the hot-raw policy make its release under 1 GiB, and it is on
-    /// with the form (`zpages_stride`, whose doc has the cells).
+    /// pairs of six (`docs/measurements.md`, "The raw files dropped once a
+    /// form serves"). The second drop is the file's advice alone, and it
+    /// is made of no partition the hot-raw policy has asked for or
+    /// released, whose seeks read the index, nor of a merge's input or a
+    /// build's. On the block form's engine alone it was a trade, some
+    /// mixes a tenth ahead and others a tenth behind in both orders at
+    /// each ten-million bound; beside the stride form it is what lets the
+    /// hot-raw policy make its release under 1 GiB, and it is on with the
+    /// form (`zpages_stride`, whose doc has the cells).
     /// `supdb-zstrideallcdrop` is the engine without it.
     #[doc(hidden)]
     pub zpages_drop_again: bool,
@@ -2585,8 +2613,8 @@ pub struct Options {
     /// (`zpages_stride_convert`) and every partition ends in the block
     /// form, the stand-down was what the arm read B at 0.76-0.84x of the
     /// default by, which serves its hottest partition raw there
-    /// (`docs/engine.md`). On with the form (`zpages_stride`);
-    /// `supdb-zstrideroomconvask` is the stand-down.
+    /// (`docs/measurements.md`, "The stride form"). On with the form
+    /// (`zpages_stride`); `supdb-zstrideroomconvask` is the stand-down.
     #[doc(hidden)]
     pub zpages_hot_raw_beside_stride: bool,
     /// A form file whose build dropped it from the page cache
@@ -2618,7 +2646,8 @@ pub struct Options {
     /// sittings, and level to a third faster under 1.25 GiB by which shape
     /// the default's pass took; no other cell was apart in both orders at
     /// either bound or at three million keys, the lag sweeps among them,
-    /// and in core none of the three acts (`docs/engine.md`). On;
+    /// and in core none of the three acts (`docs/measurements.md`, "The
+    /// load's end: dropped files asked back, the crossing's raw ask"). On;
     /// `supdb-znoaskdropped` leaves a dropped file to its faults, and
     /// `supdb-zblock` is the three off together.
     #[doc(hidden)]
@@ -2783,9 +2812,10 @@ pub struct Options {
     /// commits an inode change through the journal; an overwrite does not,
     /// and LMDB's commit is an overwrite. The write mixes' commits are where
     /// it pays, and the loads, whose commits are few and large, are where it
-    /// was first priced and read a tie (`docs/engine.md`, the open items).
-    /// Off is the log grown by its appends and a retired file removed: a
-    /// seam for the tests that build a log that is not recycled.
+    /// was first priced and read a tie (`docs/measurements.md`, "Recycled
+    /// log files, written ahead a run of small commits at a time"). Off is
+    /// the log grown by its appends and a retired file removed: a seam for
+    /// the tests that build a log that is not recycled.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub recycle_wal: bool,
@@ -2863,8 +2893,9 @@ pub struct Options {
     /// scans and the builder ahead built and built it again, 11,000 blocks
     /// in a pass of 3,000 scans with the allocator's arena locks between
     /// the threads, 450-560 ms where the arm with no budget read the pass in
-    /// 36-38 (`docs/engine.md`). A budget given (`scan_cache_auto_bytes`) is
-    /// held as given unless the test's seam gives the page cache's budget
+    /// 36-38 (`docs/measurements.md`, "The block cache's budget grows into
+    /// the room"). A budget given (`scan_cache_auto_bytes`) is held as given
+    /// unless the test's seam gives the page cache's budget
     /// (`zpages_inject`). Off, a test's: the eighth as it was.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -2950,7 +2981,8 @@ pub struct Options {
     /// while E, 1.6 million scans over one state, read 1.07-1.10x. A state
     /// scanned a hundred thousand times is one being scanned, and the
     /// builder's bet is placed where the scans that pay it are
-    /// (`docs/engine.md`). A test sets zero to start it at the first scan.
+    /// (`docs/measurements.md`, "The builder ahead, started by the scans
+    /// it serves"). A test sets zero to start it at the first scan.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub ahead_out_of_core_scans: u64,
@@ -2968,8 +3000,9 @@ pub struct Options {
     /// twelve without; in core at a hundred thousand to a million keys
     /// the builder moved no lag pass either way, and what it buys is E,
     /// a hundred thousand scans over one state and 1.22x at a million
-    /// keys (`docs/engine.md`). Out of core `ahead_out_of_core_scans` is
-    /// the count. Zero starts it at a state's first scan, a seam the tests
+    /// keys (`docs/measurements.md`, "The builder ahead, started by the
+    /// scans it serves"). Out of core `ahead_out_of_core_scans` is the
+    /// count. Zero starts it at a state's first scan, a seam the tests
     /// start the builder with.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -3142,7 +3175,8 @@ pub struct Options {
     /// 1.05-1.29x, where the scrambled A mix, whose commits do the filing,
     /// read 0.81-0.86x and the one-percent burst after a pass of scans at
     /// ten million keys 0.68x -- cells the comparators trail by three
-    /// times and more (`docs/engine.md`).
+    /// times and more (`docs/measurements.md`, "A commit near reads files
+    /// its batch and builds what it filed into").
     #[doc(hidden)]
     pub forms_settle_builds: bool,
     /// EXPERIMENT: a commit that files the first batch after a scan on the
@@ -3216,7 +3250,8 @@ pub struct Options {
     /// the share the thread filed beside the burst, which a durable
     /// commit keeps because its thread works through the fsync. Off,
     /// every commit lends, a seam the tests hold that shape with
-    /// (`docs/engine.md`).
+    /// (`docs/measurements.md`, "Bursts lent to the upkeep thread under
+    /// the held log").
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub upkeep_inline_bursts: bool,
@@ -3234,10 +3269,11 @@ pub struct Options {
     /// straight after a burst pay for it: the pass after a full rewrite
     /// runs at a tenth to a third of its rate behind a burst that was
     /// filed, and the burst and twice that pass together still take less
-    /// time (`docs/engine.md`, what a burst costs under the held log). A
-    /// batch too small to wake the thread for is handed as under every
-    /// policy. Off: a burst under the held log filed by its commits, as
-    /// under any other; `supdb-heldfiles` is the arm.
+    /// time (`docs/measurements.md`, "Bursts lent to the upkeep thread
+    /// under the held log"). A batch too small to wake the thread for is
+    /// handed as under every policy. Off: a burst under the held log
+    /// filed by its commits, as under any other; `supdb-heldfiles` is
+    /// the arm.
     #[doc(hidden)]
     pub held_bursts_lend: bool,
     /// A syncing commit's batch of a burst lent and paced, within this
@@ -3253,14 +3289,15 @@ pub struct Options {
     /// passes of 38-175 ms where LMDB's took 24. Paced at a quarter of a
     /// percent, that pass read 3.29x and 2.43x in two sittings, the tenth's
     /// and the hundredth's 1.02-1.41x, and the bursts 0.70-0.86x, above
-    /// RocksDB's in every point (`docs/engine.md`). Out of core a resolve
-    /// is a major fault, and paced at ten million keys under 1.25 GiB the
-    /// bursts ran at 0.29-0.86x, the writer held to the thread's faults, so
-    /// the share applies in core alone. At a twentieth of a percent the
-    /// passes after the bursts at three million keys read 1.09-1.75x and the
-    /// bursts 0.75-0.88x, the full rewrite's under RocksDB's, since every
-    /// batch was then a pass of the thread's (`supdb-pacesyncs5`). Zero
-    /// lends unpaced, the shape before: `supdb-nopacesyncs`.
+    /// RocksDB's in every point (`docs/measurements.md`, "A syncing commit
+    /// paced in core"). Out of core a resolve is a major fault, and paced at
+    /// ten million keys under 1.25 GiB the bursts ran at 0.29-0.86x, the
+    /// writer held to the thread's faults, so the share applies in core
+    /// alone. At a twentieth of a percent the passes after the bursts at
+    /// three million keys read 1.09-1.75x and the bursts 0.75-0.88x, the
+    /// full rewrite's under RocksDB's, since every batch was then a pass of
+    /// the thread's (`supdb-pacesyncs5`). Zero lends unpaced, the shape
+    /// before: `supdb-nopacesyncs`.
     #[doc(hidden)]
     pub upkeep_pace_syncs_bp: usize,
     /// EXPERIMENT: the head asks that are for a store out of core -- the
@@ -3317,8 +3354,9 @@ pub struct Options {
     /// the row's whole order over five sittings, the full rewrite's pass
     /// read 2.2-2.6x, the ten-percent pass 1.4-2.2x and the one-percent
     /// pass 1.3-1.5x, the bursts level or faster, ycsb-E level and
-    /// ycsbs-E about a twentieth slower (`docs/engine.md`). On;
-    /// `supdb-formson` keeps the forms on.
+    /// ycsbs-E about a twentieth slower (`docs/measurements.md`, "Scan
+    /// forms given up where blocks are not reused"). On; `supdb-formson`
+    /// keeps the forms on.
     #[doc(hidden)]
     pub scan_forms_off_unreused: bool,
     /// EXPERIMENT: `scan_forms_off_unreused`'s reading counts a scan that
@@ -3636,7 +3674,8 @@ pub struct Options {
     /// thousand (7/8), its pass 1.6x faster there with every dense form
     /// converted through the burst. A yield only while the thread is
     /// behind would take both; `supdb-noyield` and `supdb-ingestnoyield`
-    /// keep the fill that does not yield (`docs/engine.md`).
+    /// keep the fill that does not yield (`docs/measurements.md`, "The
+    /// fill gives the upkeep back").
     #[doc(hidden)]
     pub forms_convert_yield: bool,
     /// Whether a sparse form outlives the merge that rewrites its
@@ -3864,8 +3903,8 @@ pub struct Options {
     /// those fixed, at ten million keys under 1.25 GiB the full rewrite's
     /// pass read 1.56x and 1.88x in two sittings and the clean store's
     /// 1.14x and 1.53x, and in core at three million keys every lag pass
-    /// 1.13-1.80x and its bursts 1.05-1.11x (`docs/engine.md`). One, a
-    /// test's, is the shape before.
+    /// 1.13-1.80x and its bursts 1.05-1.11x (`docs/measurements.md`, "Two
+    /// merges in flight"). One, a test's, is the shape before.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_parallel: usize,
@@ -3883,10 +3922,10 @@ pub struct Options {
     /// 0.54x of LMDB's where the writer's stall had let it finish. Three
     /// merges at all times brought that pass level with the shipping
     /// engine and cost the mixes after it a tenth to a quarter, the third
-    /// merge running beside their reads (`docs/engine.md`, keys that are
-    /// no run of numbers); in a stretch nobody reads, the third merge's
-    /// device and CPU are no reader's. A merge started under the room
-    /// runs to its landing whatever comes after it. Three; zero is the
+    /// merge running beside their reads (`docs/measurements.md`, "A third
+    /// merge in quiet stretches"); in a stretch nobody reads, the third
+    /// merge's device and CPU are no reader's. A merge started under the
+    /// room runs to its landing whatever comes after it. Three; zero is the
     /// shape before, `supdb-quiet0`. The room rises only
     /// where the compact form is installed (`zselect::GATE_Z`), the store
     /// out of core by the controller's verdict: at any gate the third merge
@@ -3906,18 +3945,18 @@ pub struct Options {
     /// two sittings (488,000 and 443,000 entries a second against 157,000
     /// and 150,000), the burst it chains through 0.74x and 0.68x of the
     /// default's rate, twenty times LMDB's still, and undivided the pass
-    /// 1.47x with the suite's weighted sum level (`docs/engine.md`). No
-    /// merge lands in the suite's mixes, so they run the same code. An
-    /// earlier pairing, before the default's own loop planned a merge
-    /// when none is in flight (`merge_plan_idle`), read the undivided
-    /// weighted sum 1.06x of the default's time and kept it off. In core
-    /// the gate is at raw and nothing changes. The chain runs only where
-    /// the writer's block forms do not cover the store
-    /// (`Maint::forms_uncovered`): no block cache, a budget given or bound,
-    /// the forms given up for the merge path, scans far, or a point read
-    /// near, since a writer that holds a form for every block a piece
-    /// overlays walks no piece at all. Off, a test's: the chain only while
-    /// reads are around.
+    /// 1.47x with the suite's weighted sum level (`docs/measurements.md`,
+    /// "The merge chain runs through a burst's writes"). No merge lands in
+    /// the suite's mixes, so they run the same code. An earlier pairing,
+    /// before the default's own loop planned a merge when none is in flight
+    /// (`merge_plan_idle`), read the undivided weighted sum 1.06x of the
+    /// default's time and kept it off. In core the gate is at raw and
+    /// nothing changes. The chain runs only where the writer's block forms
+    /// do not cover the store (`Maint::forms_uncovered`): no block cache, a
+    /// budget given or bound, the forms given up for the merge path, scans
+    /// far, or a point read near, since a writer that holds a form for
+    /// every block a piece overlays walks no piece at all. Off, a test's:
+    /// the chain only while reads are around.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_chains_writes: bool,
@@ -3951,10 +3990,10 @@ pub struct Options {
     /// ten-percent burst took 76,000 major faults in five seconds and had
     /// not published, the tables frozen behind it stood with their
     /// snapshot copies, and the group killed the process in the full
-    /// rewrite (`docs/engine.md`, keys that are no run of numbers). The
-    /// bounds are the same vector either way. On; off, the record at every
-    /// boundary: `supdb-boundsbyrecord`, and `supdb-boundsold` with the
-    /// landing's walks.
+    /// rewrite (`docs/measurements.md`, "Block boundaries placed by the
+    /// ordered index's heads"). The bounds are the same vector either way.
+    /// On; off, the record at every boundary: `supdb-boundsbyrecord`, and
+    /// `supdb-boundsold` with the landing's walks.
     #[doc(hidden)]
     pub bounds_by_heads: bool,
     /// A landing takes its pieces' bounds before its publish
@@ -3982,8 +4021,9 @@ pub struct Options {
     /// and copied its key, hashed it and kept its spans as it went. The
     /// same bytes, a quarter fewer instructions on the seal's thread, and
     /// the shuffled load's drain at ten thousand keys 0.2 to 0.4 ms
-    /// shorter (`docs/engine.md`, the seal's record path). Off, the
-    /// record at a time: `supdb-sealputone` and `supdb-ingestsealputone`.
+    /// shorter (`docs/measurements.md`, "The seal lays runs a batch at a
+    /// time"). Off, the record at a time: `supdb-sealputone` and
+    /// `supdb-ingestsealputone`.
     #[doc(hidden)]
     pub seal_lays_runs: bool,
     /// Whether a segment's ordered index is fsynced when it is written. The
@@ -4175,9 +4215,10 @@ pub struct Options {
     /// million keys it read E 1.11x and 1.31x in two sittings, the
     /// point-read mixes 0.78-1.11x, unresolved, and the lag sweep's
     /// weighted sum 0.89x of the time with no compact form in either arm
-    /// (`docs/engine.md`, ycsb-E taken apart). Off: fitted only by
-    /// `forms_to_fit` or a bound budget; `supdb-nofitshort` is that shape,
-    /// and `supdb-nozpagesnofitshort` beside `supdb-nozpages`.
+    /// (`docs/measurements.md`, "Forms fitted when the store is short of
+    /// memory"). Off: fitted only by `forms_to_fit` or a bound budget;
+    /// `supdb-nofitshort` is that shape, and `supdb-nozpagesnofitshort`
+    /// beside `supdb-nozpages`.
     #[doc(hidden)]
     pub forms_fit_when_short: bool,
     /// Under `SyncPolicy::Explicit`, the most bytes of committed frames
@@ -4212,8 +4253,8 @@ pub struct Options {
     /// twenty-nine waited after the load for one builder at 0.25-0.6 s
     /// each, beside C's reads, and the install waited for them; with two
     /// the install came a second into C where it had come three to four,
-    /// and C read 1.46x and 1.39x in two sittings (`docs/engine.md`). 1 is
-    /// the one builder.
+    /// and C read 1.46x and 1.39x in two sittings (`docs/measurements.md`,
+    /// "Builds ahead at the landings"). 1 is the one builder.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_ahead_builders: usize,
@@ -4302,12 +4343,13 @@ pub struct Options {
     /// times the raw form's time, and the suite's Zipfian puts four fifths
     /// of its reads on one partition of twenty-nine at ten million keys, so
     /// under a bound LMDB's B-tree fits whole the form that fits the bound
-    /// lost the mixes to the decode (`docs/engine.md`). On as shipped;
-    /// off, every covered partition served from its form file, is a test's
-    /// seam. Stands down beside the stride form
-    /// (`zpages_stride`), whose files count no decode or open: rated at no
-    /// heat, each was a partition of the median a block file's skew is read
-    /// against at nothing, until the heat and the median are counted by form.
+    /// lost the mixes to the decode (`docs/measurements.md`, "The hot
+    /// partitions served raw"). On as shipped; off, every covered partition
+    /// served from its form file, is a test's seam. Stands down beside the
+    /// stride form (`zpages_stride`), whose files count no decode or open:
+    /// rated at no heat, each was a partition of the median a block file's
+    /// skew is read against at nothing, until the heat and the median are
+    /// counted by form.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub zpages_hot_raw: bool,
@@ -4322,15 +4364,16 @@ pub struct Options {
     /// budget: a model's share for the page cache's other tenants, which
     /// left three or four partitions raw at ten million keys under 1.25 GiB
     /// with 270-370 MB of the group unused through E, the tenants measuring
-    /// a quarter of the share (`docs/engine.md`). Where the platform gives
-    /// no page cache count the line stands. And the skew a candidate is
-    /// rated on is read over the last `HOT_RAW_WINDOW` looks' sampled
-    /// events and not the look's own: the Zipfian's fourth to eighth
-    /// partitions read forty to eighty samples a look under the point-read
-    /// mixes against the floor of `HOT_RAW_MIN_SAMPLES`, so under the line
-    /// nothing past the third was released before E's own scans made them
-    /// hot, and E's half second is too short for the asks to land. On;
-    /// `supdb-zhotline` is the line and the look's own window.
+    /// a quarter of the share (`docs/measurements.md`, "The hot partitions
+    /// served raw"). Where the platform gives no page cache count the line
+    /// stands. And the skew a candidate is rated on is read over the last
+    /// `HOT_RAW_WINDOW` looks' sampled events and not the look's own: the
+    /// Zipfian's fourth to eighth partitions read forty to eighty samples a
+    /// look under the point-read mixes against the floor of
+    /// `HOT_RAW_MIN_SAMPLES`, so under the line nothing past the third was
+    /// released before E's own scans made them hot, and E's half second is
+    /// too short for the asks to land. On; `supdb-zhotline` is the line and
+    /// the look's own window.
     #[doc(hidden)]
     pub zpages_hot_raw_slack: bool,
     /// With `zpages_hot_raw_slack`, the share of the budget a release leaves
@@ -4371,9 +4414,9 @@ pub struct Options {
     /// tenths of it on the two head loads. A seek from the top level
     /// reads one stride, eight lines, and pays their miss at the seek,
     /// which priced level against the gallop for keys two hundred ranks
-    /// apart (`docs/engine.md`); named a few keys ahead, the lines arrive
-    /// while the keys before are resolved. `supdb-settlegallop` is the
-    /// gallop.
+    /// apart (`docs/measurements.md`, "The settle's asks ahead"); named a
+    /// few keys ahead, the lines arrive while the keys before are
+    /// resolved. `supdb-settlegallop` is the gallop.
     #[doc(hidden)]
     pub settle_seek_ahead: usize,
     /// A settle's patch into a copy block asks for the lines it touches
@@ -4533,9 +4576,9 @@ pub struct Options {
     /// RocksDB's where the default is level with it, and the bursts level
     /// and 0.84-0.88x: the rewarm after the load trims the free chunks the
     /// bursts after it would have taken again, and every page they touch
-    /// is a fresh one the host prices (`docs/engine.md`). On the rewarm's
-    /// own thread; an arena's lock is held while its pages go. Off;
-    /// `supdb-rewarmtrim` trims.
+    /// is a fresh one the host prices (`docs/measurements.md`, "Files asked
+    /// back for the scans"). On the rewarm's own thread; an arena's lock is
+    /// held while its pages go. Off; `supdb-rewarmtrim` trims.
     #[doc(hidden)]
     pub zpages_rewarm_trims: bool,
     /// The rewarm's look (`Maint::z_rewarm_look`) is taken at every turn of
@@ -4596,18 +4639,18 @@ pub struct Options {
     /// it acts in the row's passes; in the lag sweep the builds ahead ask
     /// for the stride form and nothing installs one, the sweep's weighted
     /// sum level and the pass after the one-percent burst 0.88x and 0.82x.
-    /// In core nothing of it acts (`docs/engine.md` has the commands).
-    /// `supdb-zloadend` is the engine before them, `supdb-zstridealldropagain`
-    /// and `supdb-zstrideallcdrop` each take one back. Every read
-    /// path serves a stride partition from its file: the point reads, the
-    /// counts and a scan's walks by rank by its arms (`ZFile::stride`), and
-    /// the block cache's reads, the merge path's walks and the covered walk
-    /// of a scan over the partitions alone through the form file's cursor, which stands at a rank there
-    /// (`zfile::ZCursor`). Under a cipher the stride form is built from
-    /// its segment's records read by the piece and read back, attached and
-    /// served through the store's cache, a page of the file asked for
-    /// where a read holds it to its check, at every read
-    /// (`zfile::ZFile::asks`).
+    /// In core nothing of it acts (`docs/measurements.md`, "The stride form",
+    /// has the commands). `supdb-zloadend` is the engine before them,
+    /// `supdb-zstridealldropagain` and `supdb-zstrideallcdrop` each take one
+    /// back. Every read path serves a stride partition from its file: the point
+    /// reads, the counts and a scan's walks by rank by its arms
+    /// (`ZFile::stride`), and the block cache's reads, the merge path's walks
+    /// and the covered walk of a scan over the partitions alone through the
+    /// form file's cursor, which stands at a rank there (`zfile::ZCursor`).
+    /// Under a cipher the stride form is built from its segment's records read
+    /// by the piece and read back, attached and served through the store's
+    /// cache, a page of the file asked for where a read holds it to its check,
+    /// at every read (`zfile::ZFile::asks`).
     #[doc(hidden)]
     pub zpages_stride: ZStride,
     /// With `zpages_stride` at `Forced`, a build on the segment
@@ -4626,12 +4669,12 @@ pub struct Options {
     /// in two forms wherever the room has moved between its builds. The
     /// selector's own budget counts none of the page cache's other tenants,
     /// and its model predicted no fault for a stride form the pass after a
-    /// full rewrite found a quarter short of its pages (`docs/engine.md`,
-    /// which form a workload calls for); the pieces are the tenant a burst
-    /// adds, and the process's growth is in the budget read at the build.
-    /// On, priced with `zpages_stride`, whose doc has the cells;
-    /// `supdb-zstrideroom` is the arm beside `supdb-zstride`, which asks at
-    /// every build.
+    /// full rewrite found a quarter short of its pages
+    /// (`docs/measurements.md`, "The stride form"); the pieces are the
+    /// tenant a burst adds, and the process's growth is in the budget read
+    /// at the build. On, priced with `zpages_stride`, whose doc has the
+    /// cells; `supdb-zstrideroom` is the arm beside `supdb-zstride`, which
+    /// asks at every build.
     #[doc(hidden)]
     pub zpages_stride_room: bool,
     /// Under `zpages_stride` `Forced`, a stride file whose build
@@ -4722,12 +4765,12 @@ pub struct Options {
     /// kernel memory where the default's held 11, a hundred and eleven
     /// thousand buffer heads more by the kernel's own count: its group
     /// reached the limit a mix earlier, and the scrambled D and E mixes took
-    /// the major faults for it (`docs/engine.md`, the group's kernel memory;
-    /// `memory.kmem.usage_in_bytes` of the pass's group and `buffer_head` in
-    /// `/proc/slabinfo`, sampled beside one traced rep). By itself, beside
-    /// the stride form's other options, it read nothing behind in both
-    /// orders there and the threaded reads 1.2x to 1.3x, the scrambled E
-    /// 1.35x and 1.20x. On; `supdb-zstridealldropagain` keeps a
+    /// the major faults for it (`docs/measurements.md`, the group's kernel
+    /// memory; `memory.kmem.usage_in_bytes` of the pass's group and
+    /// `buffer_head` in `/proc/slabinfo`, sampled beside one traced rep). By
+    /// itself, beside the stride form's other options, it read nothing
+    /// behind in both orders there and the threaded reads 1.2x to 1.3x, the
+    /// scrambled E 1.35x and 1.20x. On; `supdb-zstridealldropagain` keeps a
     /// conversion's file in the cache as it is written.
     #[doc(hidden)]
     pub zpages_convert_drops_output: bool,
@@ -4787,8 +4830,8 @@ pub struct Options {
     /// beside the first readers -- and the worse where it does not: at ten
     /// million random ids under 1 GiB forty-four partitions were built
     /// sparse and twenty-four converted back through the read and scan
-    /// passes (`docs/engine.md`, keys that are no run of numbers). On;
-    /// `supdb-zsparsebuild` asks at the build.
+    /// passes (`docs/measurements.md`, "The sparse stride form, an arm").
+    /// On; `supdb-zsparsebuild` asks at the build.
     #[doc(hidden)]
     pub zpages_stride_sparse_waits: bool,
 }
@@ -6984,6 +7027,11 @@ const DIR_LOST_MARK: &str = "dir-lost";
 /// directory's fsync after the guards.
 const GUARD_FAIL_LINK: u8 = 1;
 const GUARD_FAIL_SYNC: u8 = 2;
+/// `Db::fail_guard`'s seams: a name the guards are for is taken away
+/// before its link, retired by the store as a landing retires it
+/// (`Shared::note_retired`), or removed by someone else.
+const GUARD_RETIRED: u8 = 3;
+const GUARD_REMOVED: u8 = 4;
 
 /// `Db::fail_log_sync`'s bits, a test's: which sync of the log fails next,
 /// and whether a test watches the live file's (`Db::watch_log_sync`).
@@ -7352,7 +7400,11 @@ impl Wal {
     /// fresh header over its old one. Everything after the header is the
     /// previous life's frames, written under another id, and is overwritten
     /// as this life appends; replay stops at the first frame whose CRC does
-    /// not verify under this id.
+    /// not verify under this id. Another id, since a spare is a file this
+    /// life rotated into, or the live one its open cut: a file the open
+    /// found before the live one can hold, past its walk's end, a lost
+    /// life's frames under an id this life gives out again, and is never
+    /// a spare (`RetiringWal::found`).
     ///
     /// Under a cipher the header is the file's own key, drawn for this
     /// life and wrapped (`begin`). What follows it is the last life's
@@ -8869,18 +8921,36 @@ impl Wal {
     }
 
     /// What log file `id` must follow, by the slot the open took, as a
-    /// walk of the log comes to it. The file the slot hands on to follows
-    /// what the slot says; any other follows the file before it, which
-    /// `link` holds already. A file the slot covers is held to nothing by
-    /// this: its records are all below what the slot covers, it applies
-    /// none, and a file that applies none is not held to its link
-    /// (`replay_view`).
-    fn link_from_slot<L>(slot: Option<(u64, L)>, id: u64, link: &mut Option<L>) {
-        if let Some((l, p)) = slot {
-            if id == l {
-                *link = Some(p);
+    /// walk of the log comes to it after `prev`, the file walked before
+    /// it. The file the slot hands on to follows what the slot says; any
+    /// other follows the file before it, which `link` holds already. A file
+    /// the slot covers is held to nothing by this: its records are all
+    /// below what the slot covers, it applies none, and a file that applies
+    /// none is not held to its link (`replay_view`). Past the file the slot
+    /// hands on to, a gap in the ids is a file of the history gone, and the
+    /// open is refused, naming it.
+    fn link_from_slot<L>(
+        slot: Option<(u64, L)>,
+        prev: Option<u64>,
+        id: u64,
+        link: &mut Option<L>,
+    ) -> std::io::Result<()> {
+        let Some((l, p)) = slot else {
+            return Ok(());
+        };
+        if id == l {
+            *link = Some(p);
+        } else if id > l {
+            let after = prev.filter(|&b| b >= l).map_or(l, |b| b + 1);
+            if after != id {
+                return Err(err(&format!(
+                    "refused: wal-{after:08} is missing from the log, which goes on at \
+                     wal-{id:08} past the file the manifest slot hands on to, wal-{l:08}: \
+                     a file of the history is gone; nothing was removed"
+                )));
             }
         }
+        Ok(())
     }
 
     /// A store whose history ends at `at`, behind the mark the caller
@@ -12995,50 +13065,6 @@ impl RunWalk {
         RunWalk::BASE as u64 + head.recs_len as u64 == self.end
     }
 
-    /// A run's committed records found by their lengths from the record
-    /// section's start, each marker held to the batch length and the
-    /// record count before it and to no CRC: the records' offsets, where
-    /// the last whole marker ends, and their payload; none where no marker
-    /// stands.
-    fn by_lengths(buf: &[u8]) -> Option<(Vec<u32>, usize, u64)> {
-        let base = RunWalk::BASE;
-        let (mut p, mut batch) = (base, base);
-        let mut offs: Vec<u32> = Vec::new();
-        let (mut committed, mut end, mut payload, mut kept) = (0usize, None, 0u64, 0u64);
-        while p + 4 <= buf.len() {
-            let klen = u16::from_le_bytes([buf[p], buf[p + 1]]);
-            let n = u16::from_le_bytes([buf[p + 2], buf[p + 3]]);
-            if klen == 0 && n == 0 {
-                if p + DIRECT_MARK_LEN > buf.len() || buf[p + 4..p + 8] != DIRECT_MARK_NAMED {
-                    break;
-                }
-                let word = |at: usize| {
-                    u32::from_le_bytes(buf[p + at..p + at + 4].try_into().expect("four"))
-                };
-                if word(12) as usize != p - batch || word(16) as usize != offs.len() {
-                    break;
-                }
-                p += DIRECT_MARK_LEN;
-                committed = offs.len();
-                kept = payload;
-                end = Some(p);
-                batch = p;
-                continue;
-            }
-            let Some((key, value, len)) = RunWalk::parse(&buf[p..]) else {
-                break;
-            };
-            let Ok(off) = u32::try_from(p - base) else {
-                break;
-            };
-            offs.push(off);
-            payload += (key.len() + value.len()) as u64;
-            p += len;
-        }
-        offs.truncate(committed);
-        end.map(|e| (offs, e, kept))
-    }
-
     /// Whether any marker standing whole in the file, inside the walk or
     /// past it, names bytes a returned sync had covered
     /// (`DIRECT_MARK_NAMED`): what says a run's file was synced once, and
@@ -13216,6 +13242,11 @@ pub struct SegmentWriter {
     /// block; one that does not shrink is written verbatim. Inline runs live
     /// in the key section and are untouched either way.
     compress: bool,
+    /// The chunk size its compressed blocks are cut at, and the one the
+    /// superblock's flags say at the finish (`format::chunk_flags`): one
+    /// quantity for both, `block::CHUNK` unless a test sets another
+    /// (`set_chunk_bytes`).
+    chunk: usize,
     /// Whether this writer's blocks carry checksums
     /// (`SegmentOptions::checksums`): this writer's alone, and recorded in
     /// the superblock's flags at the finish (`format::SB_NO_BLOCK_SUMS`), so
@@ -13515,6 +13546,7 @@ impl SegmentWriter {
             mark_start: 0,
             mark_synced: 0,
             compress: false,
+            chunk: block::CHUNK,
             checksums: opts.checksums,
             chunk_rows: Vec::new(),
             head_reserve: 0,
@@ -14118,29 +14150,11 @@ impl SegmentWriter {
         }
         offs.truncate(committed);
         // A file with no note to read holds no seed, so a seeded run's
-        // markers do not hold under the walk's CRCs. Where it is a finished
-        // run -- its key section's header standing, as its close wrote it --
-        // the records are found by their lengths, each marker held to the
-        // batch length and the count before it, and taken only where that
-        // walk ends exactly where the header says the records do.
-        if seed.is_none() && head_note_of(buf).is_none() {
-            if let Some((o, e, pl)) = RunWalk::by_lengths(buf) {
-                let whole = buf
-                    .get(crate::format::SUPER as usize..)
-                    .and_then(flatindex::Header::parse)
-                    .is_some_and(|h| base + h.recs_len == e);
-                if whole {
-                    return Ok(RunWalk {
-                        map: Some(map),
-                        offs: o,
-                        end: e as u64,
-                        payload: pl,
-                        named: 0,
-                        seed,
-                    });
-                }
-            }
-        }
+        // markers do not hold under the walk's CRCs, and nothing of it is
+        // taken: no checksum can see a sector of its records a tear laid
+        // as zeros, and none needs to, since the note is the file's first
+        // bytes, written again by the close, and any sync of the file that
+        // returned covered it (`Db::run_refusals`).
         // Where the walk stopped short of the file's end, what the
         // markers past that point name (`DIRECT_MARK`).
         let named = if end < buf.len() {
@@ -14380,6 +14394,23 @@ impl SegmentWriter {
     /// is materially smaller with it on. Must be set before the first key.
     pub fn set_compress(&mut self, on: bool) {
         self.compress = on;
+    }
+
+    /// A test's: the chunk size the compressed blocks are cut at, a power
+    /// of two from 512 bytes to 64 KiB, which the file's superblock then
+    /// names for its readers. Must be set before the first key. No writer
+    /// of the library's sets one: the size is `block::CHUNK` in every file
+    /// a store or a caller writes.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_chunk_bytes(&mut self, bytes: usize) -> crate::Result<()> {
+        if crate::format::chunk_flags(bytes).is_none() {
+            return Err(crate::Error::from(err(
+                "segment writer: a chunk size is a power of two from 512 bytes to 64 KiB",
+            )));
+        }
+        self.chunk = bytes;
+        Ok(())
     }
 
     /// Leave `bytes` free after the superblock page for the block table and
@@ -14960,9 +14991,9 @@ impl SegmentWriter {
         // which is what lets a reader fetch the chunks an extent spans
         // instead of the block.
         let uncompressed = payload.len() as u32;
-        let chunked = self.compress && payload.len() > block::CHUNK;
+        let chunked = self.compress && payload.len() > self.chunk;
         let stored: Option<Vec<u8>> = if chunked {
-            let c = block::write_chunked_sz(&payload, block::CHUNK, self.checksums);
+            let c = block::write_chunked_sz(&payload, self.chunk, self.checksums);
             if c.len() < payload.len() {
                 Some(c)
             } else {
@@ -15532,7 +15563,8 @@ impl SegmentWriter {
             0
         } else {
             crate::format::SB_NO_BLOCK_SUMS
-        };
+        } | crate::format::chunk_flags(self.chunk)
+            .ok_or_else(|| err("segment writer: a chunk size no file names"))?;
         let fields: [u64; 16] = [
             generation,
             generation,
@@ -15697,8 +15729,8 @@ pub struct SegmentOptions {
     /// (`flatindex::COMPACT`). Readers take either form. On by default:
     /// the suite's record is sixteen bytes smaller, its store a tenth, and
     /// a scan walks fewer bytes a key; off writes every record with its
-    /// extent, as before format 0007. `docs/engine.md` has the figures;
-    /// `supdb-fullrec` prices it.
+    /// extent, as before format 0007. `docs/measurements.md`, "The
+    /// segment", has the figures; `supdb-fullrec` prices it.
     pub compact_records: bool,
     /// The size of the pieces the writer hands the file, each written
     /// whole at a multiple of its size; the page cache sizes a folio by
@@ -15710,8 +15742,9 @@ pub struct SegmentOptions {
     /// address translation and was never measured to on this machine; a
     /// 2 MB folio takes a whole free 2 MB block, which a guest whose
     /// balloon reports free memory has handed back to its host, and the
-    /// write pays the host's fault for every page of it. `docs/engine.md`
-    /// has the figures; `supdb-pmd` and `supdb-ingestpmd` price 2 MB.
+    /// write pays the host's fault for every page of it.
+    /// `docs/measurements.md`, "Writing", has the figures; `supdb-pmd`
+    /// and `supdb-ingestpmd` price 2 MB.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long
     /// (`WriterHelper`): it syncs the file for every this many bytes the
@@ -16537,16 +16570,25 @@ impl Seg {
     /// The file's advice alone: the mapping's pages went at the first, and
     /// no read of a partition its form file serves has mapped one since.
     /// Answers the index's bytes the page cache held before the advice and
-    /// after it.
-    fn redrop_ord_pages(&self, dir: &Path) -> (u64, u64) {
+    /// after it, and the pages it held after that the advice skipped for
+    /// their writeback, dirty or under writeback, by the kernel's count
+    /// through the same open (`vault::File::cache_held`): where the kernel
+    /// keeps no such count, every page left, since nothing then tells a
+    /// writeback from another hold.
+    fn redrop_ord_pages(&self, dir: &Path) -> (u64, u64, u64) {
         let held = |s: &Seg| (s.ord.resident_share() * s.ord.file_bytes() as f64) as u64;
         let before = held(self);
+        let mut busy = 0;
         if let Some(name) = Db::ord_name_for(&self.name) {
             if let Ok(f) = vault::open(dir.join(&name)) {
                 f.drop_all();
+                busy = match f.cache_held(0, 0) {
+                    Some(c) => c.busy(),
+                    None => f.cached_pages(0, 0).unwrap_or(0),
+                };
             }
         }
-        (before, held(self))
+        (before, held(self), busy)
     }
 
     /// A read of this partition through the raw form while the hot-raw
@@ -20676,9 +20718,10 @@ impl pager::Grace for PagerGrace {
 /// store and makes a pinner's later load see the bump, so the pin is a
 /// plain store and a load; the sweep runs once a publish and the pin
 /// once a read. Priced as an arm pair, the fence's removal was not
-/// resolvable on a point read (`docs/engine.md`), so the fence is the
-/// default and the barrier the arm. Without `membarrier` the pin keeps
-/// its fence whatever the option says.
+/// resolvable on a point read (`docs/measurements.md`, "Threads and
+/// publishing"), so the fence is the default and the barrier the arm.
+/// Without `membarrier` the pin keeps its fence whatever the option
+/// says.
 pub(crate) struct Readers {
     epoch: crate::sync::AtomicU64,
     slots: Grown<Slot>,
@@ -20855,14 +20898,17 @@ struct Slot {
     /// and read by the controller's tick, which differences them. By
     /// class, the operations of the windows that counted and the major
     /// faults they took; over the windows with no commit inside, the
-    /// operations' busy wall and the thread's CPU, nanoseconds, and their
-    /// faults, for the price of a fault; the least CPU an operation took
+    /// operations' busy wall and their thread's CPU inside them,
+    /// nanoseconds, and their faults, for the price of a fault; the least
+    /// CPU an operation took
     /// in a window the raw form served and in one the compact form
     /// served, by class, as the bits of an `f64` of seconds (0: none);
-    /// then the windows that counted, the ones with a commit inside, and
-    /// the ones dropped: mixed (both classes), or moved (the thread or the
-    /// gate changed inside it); and over the windows that counted, the
-    /// operations whose wall was stamped.
+    /// then the windows that counted, the ones with a commit inside, the
+    /// ones of both classes that counted for one (mixed: the stride
+    /// stamped no operation of the other), and the ones dropped as moved
+    /// (the gate changed inside it, or a stamped operation's faults went
+    /// unread); and over the windows that counted, the operations that
+    /// were stamped.
     zcreads: AtomicU64,
     zcrflt: AtomicU64,
     zcscans: AtomicU64,
@@ -33196,6 +33242,14 @@ struct Shared {
     /// Names a failed directory barrier was for, given a guard
     /// (`Db::guard_names`), over the store's life.
     dir_guards: AtomicU64,
+    /// The names of the log files and run temp names the segment work
+    /// has retired (`Maint::retire_covered`), each noted before the file
+    /// is unlinked or renamed, since a durable manifest covers it: the
+    /// writer reads the absence of one it tracks as no name owed
+    /// (`Db::guard_names`), and any other absence as a name lost. Pruned
+    /// by the writer to the names it tracks (`Db::prune_retired`). A lock
+    /// the two take for a push or a look and nothing else, as `spare_run`.
+    retired_names: std::sync::Mutex<Vec<std::ffi::OsString>>,
     /// A test's: the segment work's next sync of the directory for a run's
     /// file made ahead fails (`Db::fail_next_spare_sync`).
     fail_spare_sync: std::sync::atomic::AtomicBool,
@@ -34261,6 +34315,29 @@ impl Shared {
         at != u64::MAX && at == self.scans_all()
     }
 
+    /// `path` noted retired, before it is unlinked or renamed: a durable
+    /// manifest covers it.
+    fn note_retired(&self, path: &Path) {
+        if let Some(n) = path.file_name() {
+            self.retired_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(n.to_os_string());
+        }
+    }
+
+    /// Whether `path`, found absent, is a name the segment work retired
+    /// (`note_retired`).
+    fn covered_retired(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|n| {
+            self.retired_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r == n)
+        })
+    }
+
     /// `spare` offered for the writer's next rotation; a spare already
     /// waiting keeps its place and this one is removed.
     fn offer_spare(&self, spare: PathBuf) {
@@ -34495,6 +34572,12 @@ pub struct Reader {
     /// the first unpinned when the second ends.
     depth: std::cell::Cell<u32>,
     isolation: std::cell::Cell<Isolation>,
+    /// The isolation the handle's caller last asked for
+    /// (`isolation_now`): `isolation`, or the one a call inside an
+    /// operation moved the handle to (`moved`), kept beside the two so
+    /// that a question of it is one load, as a question of `isolation`
+    /// was before a handle could be moved.
+    asked: std::cell::Cell<Isolation>,
     /// Whether this handle's snapshot is one its caller took
     /// (`snapshot`), in a store under a cipher: then the handle holds
     /// nothing of the store's files between its reads, and says so to the
@@ -34507,6 +34590,36 @@ pub struct Reader {
     /// says at once (`Reader::snapshot_settle`) is owed to the outermost
     /// operation's end (`leave_by`).
     snap_owed: std::cell::Cell<bool>,
+    /// What this handle's reads are to see from here on, where its caller
+    /// said so from inside one of its operations (`snapshot`, `release`,
+    /// `set_isolation` in a read's callback or while a cursor stands):
+    /// the isolation and the state, bounds and watermark taken at the
+    /// call. The operation in progress goes on under what it took; an
+    /// operation begun inside it reads under this (`enter_moved`), and the
+    /// outermost operation's end makes it the handle's (`leave_marked`).
+    /// `depth` carries `MOVED` while one is here.
+    moved: std::cell::Cell<Option<View>>,
+    /// What each operation that began under `moved` put aside to read
+    /// under it: the depth it began at and what the handle read under
+    /// there, taken back at its end.
+    moved_under: std::cell::RefCell<Vec<(u32, View)>>,
+    /// In a store under a cipher, the operations in progress that began
+    /// while this handle's slot said it held nothing of the store's files
+    /// -- a cursor of the handle's at rest between two pages
+    /// (`Cursor::rest`) -- by the depth each stands at: each said the
+    /// slot holds from its start (`break_rest`) and says it holds nothing
+    /// again at its end (`leave_marked`). `depth` carries `RESTED` while
+    /// one is here.
+    rests_broken: std::cell::RefCell<Vec<u32>>,
+    /// The cursors of this handle that stand (`Reader::cursor`), each one
+    /// of the operations `depth` counts. A cursor holds its copies and
+    /// nothing else between two calls, and ends when its caller lets it,
+    /// in any order with the operations begun while it stood; the others
+    /// are calls, which end in the order they began. So what an operation
+    /// puts aside at its start for its end (`moved_under`,
+    /// `rests_broken`) is kept by the calls in progress, `depth` less
+    /// this (`calls`), which no cursor's making or ending moves.
+    cursors: std::cell::Cell<u32>,
     /// The state pinned by `snapshot`, or null: what `state` answers
     /// instead of the writer's latest while it is held. An atomic only
     /// so the handle is `Send`; one thread touches it.
@@ -34708,56 +34821,86 @@ const AHEAD_REST: u8 = 2;
 /// bytes is a page fault inside `seg_read`, and it is inferred from
 /// outside, from the thread's own counters, and not by timing lookups
 /// against a threshold. A window brackets `n` operations, or as many as
-/// three census ticks hold for a sparse handle, between two readings of
-/// the thread's major faults, its CPU clock and the wall it spent inside
-/// the operations; it is opened by the first operation under a gate
-/// other than the raw one, closed by the first operation past its end,
-/// and its sums go onto the slot's census words if it counted: on one
-/// thread, under one gate, and of one class, since a scan of a hundred
-/// touches three pages where a read touches one. A window with a commit
-/// inside counts for the faults an operation and not for the price of a
-/// fault, which is `(busy wall - CPU) / faults` and would carry the
-/// commit's fsync. The busy wall is the operations' own and not the
-/// handle's: a handle idle between its calls would read its idleness as
-/// fault time otherwise. `n` is resized at each close so that a window
-/// lasts about [`ZWINDOW_TARGET`] of wall. In FITS (the raw gate) no
-/// window is opened and an operation pays a load and a branch.
+/// three census ticks hold for a sparse handle, and holds what the
+/// operations it stamped read at their own starts and ends: their
+/// thread's major faults, its CPU and the wall. It is opened by the first
+/// operation under a gate other than the raw one, closed by the first
+/// operation past its end, and its sums go onto the slot's census words
+/// if it counted: under one gate, and by class, since a scan of a hundred
+/// touches three pages where a read touches one. The three are the
+/// operations' own and not the handle's. A handle idle between its calls
+/// would read its idleness as fault time otherwise, and one whose thread
+/// works between them -- a store inside a server, a query's parse and its
+/// answer around each read -- would read that work as the cost of a read
+/// and take it out of the price of a fault. And the faults were the
+/// thread's between a window's two ends, which held whatever else the
+/// thread faulted on, and asked that one thread hold the handle from the
+/// one end to the other: a server gives a table's handle to whichever
+/// connection asks next, and at four connections three windows in four
+/// closed on a thread that had not opened them and counted for nothing,
+/// every one where the handle read by key and then by range (MySup's
+/// `bench/runs/m2`). An operation begins and ends on one thread, so what
+/// it reads at its two ends is of one counter whichever thread holds the
+/// handle before and after it. A window with a
+/// commit inside counts for the faults an operation and not for the price
+/// of a fault, which is `(busy wall - CPU) / faults` and would carry the
+/// commit's fsync. `n` is resized at each close so that a window lasts about
+/// [`ZWINDOW_TARGET`] of wall. In FITS (the raw gate) no window is opened
+/// and an operation pays a load and a branch.
 #[derive(Clone, Copy)]
 struct ZWindow {
     /// Operations to go before the window closes.
     down: u32,
     /// The window's length in operations, resized at each close.
     n: u32,
+    /// The window's operations by class, counted at their starts.
     reads: u32,
     scans: u32,
     /// The gate at the open.
     gate: u8,
-    /// The thread the window was opened on.
-    thread: std::thread::ThreadId,
-    /// The thread's major faults and CPU, and the controller's tick count,
-    /// at the open; the store's commit position (the state's generation
-    /// and the live table's committed log length, as `note_read` reads
-    /// it) at the open.
-    flt: u64,
-    cpu: u64,
+    /// The controller's tick count at the open; the store's commit
+    /// position (the state's generation and the live table's committed
+    /// log length, as `note_read` reads it) at the open.
     tick: u64,
     commit: (u64, usize),
+    /// The class of the operation in progress, a scan's or a read's.
+    scan: bool,
+    /// Whether a stamped operation's faults went unread, at either of its
+    /// ends: the window counts for nothing.
+    lost: bool,
     /// The keys the window's scans emitted, for the mean scan length.
     skeys: u64,
-    /// The wall at the open, and the operations' busy wall since, ns.
+    /// The wall at the open, and the stamped operations' sums, the
+    /// head's first and the tail's second (`head`): their busy wall, ns,
+    /// and, by class within each, a read's first and a scan's second,
+    /// their thread's CPU, ns, and their thread's major faults.
     opened: std::time::Instant,
-    busy: u64,
-    /// The operation in progress began at, and whether it is one the
-    /// window counted: the writer's operations end in the same hook as its
-    /// reads, and a put's or a commit's wall is no read's.
+    busy: [u64; 2],
+    opcpu: [[u64; 2]; 2],
+    opflt: [[u64; 2]; 2],
+    /// The operation in progress began at, by the wall, by its thread's
+    /// CPU clock and by its thread's major faults (`u64::MAX`: unread),
+    /// and whether it is one the window counted: the
+    /// writer's operations end in the same hook as its reads, and a put's
+    /// or a commit's wall is no read's.
     t0: std::time::Instant,
+    c0: u64,
+    f0: u64,
     counting: bool,
-    /// The stamps' stride this window:
-    /// one operation in `stride` has its wall stamped, `sdown` of them to
-    /// go before the next, and `sampled` stamped so far.
-    stride: u32,
-    sdown: u32,
-    sampled: u32,
+    /// The window's head and its tail. The head is the operations
+    /// stamped every one, their wall, their CPU and their faults read at
+    /// their two ends: all of a window under `ZBUSY_SAMPLED_FROM`
+    /// operations and the first `ZBUSY_HEAD` of a longer one. `head` of
+    /// them are still to come and `hops` have begun, by class. The tail
+    /// is a longer window's operations after its head, stamped one in
+    /// `ZBUSY_STRIDE`, each by a draw (`zdrawn`) from `draw`, the
+    /// handle's from its making; `sampled` of them are stamped so far, by
+    /// class, and `tail` says the operation in progress is one of them.
+    head: u32,
+    hops: [u32; 2],
+    tail: bool,
+    sampled: [u32; 2],
+    draw: u32,
 }
 
 /// A window's length in operations at first, and its bounds.
@@ -34769,11 +34912,78 @@ const ZWINDOW_TARGET: std::time::Duration = std::time::Duration::from_millis(100
 /// closes at its next operation whatever its countdown says: two to
 /// three hundred milliseconds, so a sparse handle's window closes too.
 const ZWINDOW_TICKS: u64 = 3;
-/// One operation in this many has its wall stamped onto a window of
-/// `ZBUSY_SAMPLED_FROM` operations or more;
-/// every operation of a shorter window is stamped.
+/// One operation in this many is stamped in the tail of a window of
+/// `ZBUSY_SAMPLED_FROM` operations or more, drawn and not counted off
+/// (`zdrawn`); every operation of a shorter window is stamped, and the
+/// first `ZBUSY_HEAD` of a longer one. A stamp is four calls into the
+/// kernel, two of the thread's CPU clock and two of its faults (`zstamp`,
+/// `Reader::zcensus_faults`): 191-200 ns a read of the clock and
+/// 160-165 ns a read of the faults where MySup was measured, 0.72 µs a
+/// stamp by their sum, which is under three quarters of a millisecond of
+/// the hundred a window of 1023 lasts, and for a longer one 46 µs for its
+/// head and 45 ns an operation after it.
 const ZBUSY_STRIDE: u32 = 16;
 const ZBUSY_SAMPLED_FROM: u32 = 1024;
+/// The operations a long window stamps every one before it draws: the
+/// least the controller takes for evidence (`zselect::MIN_EVIDENCE_OPS`),
+/// so that what it takes is operations read. A window sized for a
+/// thousand operations or more that the ticks close after a few, a
+/// handle's that slowed, drew one stamp in sixteen of them: four of
+/// sixty-five, and none of one such window in sixty-six, and a second of
+/// sixty-four operations counted was four read. The head and the tail
+/// are summed apart, the tail scaled by its own stamps, so the head's
+/// operations stand for themselves and no more (`zdrawn`).
+const ZBUSY_HEAD: u32 = zselect::MIN_EVIDENCE_OPS as u32;
+/// A handle's scans ask for the pages they will cross after their first
+/// (`zfile::ZMemo::asks_ahead`) where the scans of its last window that
+/// counted any took one fault in this many or more: the design's 3.5,
+/// 0.05 a scan. Out of core a walk through the compact form faults on
+/// each page it crosses in turn; asked for at once, the pages after the
+/// first come in while the walk decodes the first. MySup's ranges of a
+/// hundred rows under a gibibyte faulted 4.47 times a scan, and 0.75
+/// with every walk asking (its `bench/runs/m2-first`). In core the scans
+/// fault nothing and ask nothing, where the advice would be a call into
+/// the kernel a scan for pages that are there.
+const ZSCAN_AHEAD_PER: u64 = 20;
+
+/// Whether an operation of a long window's tail is stamped: one chance in
+/// `stride`, drawn for each operation by itself. Counted off one in
+/// sixteen, a handle
+/// whose operations repeat with a period sixteen divides -- a read by key
+/// and a range by turns, or three and one -- was stamped at one place of
+/// its period for as long as it ran, and the operations of its other
+/// class were never read at all. And a window's first operation, stamped
+/// always and scaled with the rest, stood for sixteen of them: the first
+/// operation of a handle that had sat idle, which faults where the ones
+/// after it do not, read as sixteen faults. `draw` is the handle's word,
+/// stepped at each draw (xorshift) and never zero.
+#[inline]
+fn zdrawn(draw: &mut u32, stride: u32) -> bool {
+    let mut x = *draw;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *draw = x;
+    (u64::from(x) * u64::from(stride)) >> 32 == 0
+}
+
+/// The two clocks a stamped operation reads at its start and again at its
+/// end: its thread's CPU, then the wall. One function for both ends, so
+/// that the order is one. Each of the operation's two spans then holds
+/// one read of the CPU clock, which is a call into the kernel, and the
+/// price of a fault, which is drawn from their difference, none: read in
+/// one order at the start and in the other at the end, an operation that
+/// did nothing read the length of that call between its wall and its CPU,
+/// either way round. The cost of a read carries the one call, a read
+/// through either form alike. The operation's faults are read outside
+/// both spans, before this at its start and after it at its end
+/// (`Reader::zcensus_faults`), so the two calls that read them are in
+/// neither.
+#[inline]
+fn zstamp() -> (u64, std::time::Instant) {
+    let cpu = thread_cpu_ns();
+    (cpu, std::time::Instant::now())
+}
 
 impl ZWindow {
     fn closed() -> ZWindow {
@@ -34784,19 +34994,24 @@ impl ZWindow {
             reads: 0,
             scans: 0,
             gate: zselect::GATE_RAW,
-            thread: std::thread::current().id(),
-            flt: 0,
-            cpu: 0,
             tick: 0,
             commit: (0, 0),
+            scan: false,
+            lost: false,
             skeys: 0,
             opened: now,
-            busy: 0,
+            busy: [0; 2],
+            opcpu: [[0; 2]; 2],
+            opflt: [[0; 2]; 2],
             t0: now,
+            c0: 0,
+            f0: 0,
             counting: false,
-            stride: 1,
-            sdown: 0,
-            sampled: 0,
+            head: 0,
+            hops: [0; 2],
+            tail: false,
+            sampled: [0; 2],
+            draw: 0x9e37_79b9,
         }
     }
 }
@@ -34909,6 +35124,11 @@ impl<const N: usize> Counts<N> {
 /// and the positions all of them are current to. Apart from the
 /// `Reader` that holds it because the writer's can be lent: see
 /// `FormsCell`.
+/// What a snapshot kept for the scans inside a scan's callback is of
+/// (`FormsState::nested_keys`): the state's generation, its live table by
+/// address, and how many of the table's entries the handle reads.
+type NestedOf = (u64, usize, usize);
+
 struct FormsState {
     /// PROTOTYPE: the block cache's table for each segment, by position
     /// in `segs`, made on first use and dropped whenever the segments
@@ -34921,6 +35141,13 @@ struct FormsState {
     /// ext-kv scan phase spent 15 minutes a rep in that walk, twice -- once
     /// through the live table and once through the frozen one.
     scan_keys: std::cell::RefCell<Option<(u64, std::sync::Arc<Snapshot>)>>,
+    /// The unsealed keys for a scan made from inside a scan's callback
+    /// (`Reader::scan_nested`), with the state's generation, its live
+    /// table and the entries of it the snapshot covers: an order of the
+    /// keys and nothing copied of their values, built at the first such
+    /// scan of a state as far as the handle reads it and taken by every
+    /// one after. Borrowed for a look and never across a callback.
+    nested_keys: std::cell::RefCell<Option<(NestedOf, std::sync::Arc<Snapshot>)>>,
     /// The refusal a snapshot's build met (`Reader::refresh_snapshot_to`),
     /// with `scan_keys` left empty for it: what the read that finds the
     /// cache empty answers.
@@ -35201,6 +35428,7 @@ impl FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
             scan_keys: std::cell::RefCell::new(None),
+            nested_keys: std::cell::RefCell::new(None),
             snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
             cache_bytes: std::cell::Cell::new(0),
@@ -35883,6 +36111,11 @@ pub struct Cursor<'a> {
     /// the read.
     rest: Option<Unlent>,
     r: &'a Reader,
+    /// What the handle read under at the cursor's making: the isolation,
+    /// state, bounds and watermark every page is walked under, where the
+    /// handle's caller has moved what its reads see since
+    /// (`Reader::moved`).
+    view: View,
     /// The read the cursor is, ended at its last page or its drop.
     entered: Option<Entered<'a>>,
     /// Where the next page starts, `None` once the walk has ended.
@@ -35990,7 +36223,22 @@ impl Cursor<'_> {
             return self.end(Ok(()));
         };
         let r = self.r;
-        self.rest = None;
+        // What the page is read from is held from here: by the end of this
+        // cursor's own rest, or, where the handle's slot says it holds
+        // nothing for another cursor's, said so for this walk and given
+        // back after it.
+        let rested = self.rest.take().is_some();
+        let borrowed = !rested && r.lent_nothing();
+        if borrowed {
+            r.shared.readers.page_back_at(r.own());
+        }
+        // Under what the cursor took at its making, where the handle has
+        // been moved since.
+        let moved = (r.depth.get() & MOVED != 0).then(|| {
+            let was = r.view();
+            r.set_view(self.view);
+            was
+        });
         let want = self.left.min(SCAN_REST);
         let CursorBufs { buf, items } = &mut self.bufs;
         // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
@@ -36020,15 +36268,24 @@ impl Cursor<'_> {
                 value: v.len() as u32,
             });
         });
+        if let Some(was) = moved {
+            r.set_view(was);
+        }
         let n = match walked {
             Ok(n) => n,
             Err(e) => {
+                if borrowed {
+                    r.shared.readers.page_idle_at(r.own());
+                }
                 self.bufs.items.clear();
                 return self.end(Err(e));
             }
         };
         self.left -= n;
         if n < want || self.left == 0 {
+            if borrowed {
+                r.shared.readers.page_idle_at(r.own());
+            }
             return Ok(());
         }
         // The least key above the last: the last with a zero after it.
@@ -36036,7 +36293,13 @@ impl Cursor<'_> {
         let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
         next.push(0);
         self.next = Some(next);
-        self.rest = Some(r.unlend());
+        // A rest, where nothing but cursors is in progress on the handle
+        // (`Reader::only_cursors`).
+        if r.only_cursors() {
+            self.rest = Some(r.unlend());
+        } else if borrowed {
+            r.shared.readers.page_idle_at(r.own());
+        }
         Ok(())
     }
 
@@ -36045,7 +36308,12 @@ impl Cursor<'_> {
     fn end(&mut self, r: Result<()>) -> Result<()> {
         self.next = None;
         match self.entered.take() {
-            Some(e) => e.finish_apart(r).inspect_err(|_| self.bufs.items.clear()),
+            Some(e) => {
+                // Counted out before its end, which then reads the calls
+                // in progress as they are (`Reader::cursors`).
+                self.r.cursors.set(self.r.cursors.get() - 1);
+                e.finish_apart(r).inspect_err(|_| self.bufs.items.clear())
+            }
             None => r,
         }
     }
@@ -36053,6 +36321,12 @@ impl Cursor<'_> {
 
 impl Drop for Cursor<'_> {
     fn drop(&mut self) {
+        // A cursor dropped before its end: counted out before the guard's
+        // drop ends its read (`Cursor::end`), with its rest ended first.
+        if self.entered.is_some() {
+            self.rest = None;
+            self.r.cursors.set(self.r.cursors.get() - 1);
+        }
         CursorBufs::give(std::mem::take(&mut self.bufs));
     }
 }
@@ -36092,7 +36366,7 @@ impl<'a> Entered<'a> {
     #[inline(always)]
     fn finish_apart<T>(self, r: Result<T>) -> Result<T> {
         let (rd, r) = self.look(r);
-        rd.leave_by(1, false);
+        rd.leave_by(1, false, true);
         r
     }
 
@@ -36118,6 +36392,42 @@ impl<'a> Entered<'a> {
 /// in `Reader::depth` (`Reader::enter_writer`): above any depth reads
 /// nested in callbacks reach.
 const WRITER_OP: u32 = 1 << 16;
+
+/// The bit `Reader::depth` carries while the handle's caller has moved
+/// what its reads see from inside one of its operations
+/// (`Reader::moved`): above `WRITER_OP` and any depth beside it. With it
+/// the outermost operation's end reads as a nested one's, which is the
+/// test every end makes already, and finds the move there
+/// (`Reader::leave_marked`): a move costs an operation that makes none
+/// nothing.
+const MOVED: u32 = 1 << 30;
+
+/// The bit `Reader::depth` carries while an operation is in progress that
+/// began inside a cursor's rest, in a store under a cipher
+/// (`Reader::rests_broken`): as `MOVED`, so that the operation's end,
+/// however it is reached, finds the rest to give back.
+const RESTED: u32 = 1 << 29;
+
+/// The bits `Reader::depth` carries beside the depth.
+const MARKS: u32 = MOVED | RESTED;
+
+/// What a handle's reads see: the isolation, and under it the state, the
+/// bounds on the live table's log and entries, and the watermark, as
+/// `Reader::enter_by` takes them at an operation's start and `snapshot`
+/// holds them.
+#[derive(Clone, Copy, PartialEq)]
+struct View {
+    isolation: Isolation,
+    held: *mut State,
+    log: usize,
+    len: usize,
+    wm: u64,
+}
+
+// SAFETY: the pointer is the one `Reader::held` keeps in an atomic so that
+// the handle is `Send`: a word of the handle's, read and followed only by
+// the one thread that has the handle, under the pin that keeps its state.
+unsafe impl Send for View {}
 
 /// One of the writer's operations in progress: its slot pinned and the
 /// state held from here until the guard drops. A pointer and not a
@@ -36276,7 +36586,7 @@ impl Reader {
             },
         )?;
         self.may_write_shared()?;
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         if st.mem.shared.is_none() {
             // As `write_shared` answers a put to the one writer's table.
@@ -36562,7 +36872,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn sharing_read(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.sharing()
     }
 
@@ -36603,7 +36913,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn rewrite_holding(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.state().mem.rewrite_hold.load(AtomicOrdering::Acquire) & 2 != 0
     }
 
@@ -36614,7 +36924,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_rewrites(&self, on: bool) {
-        let _e = self.enter();
+        let _e = self.entered();
         Db::set_hold_bit(&self.state().mem.rewrite_hold, 1, on);
     }
 
@@ -36623,7 +36933,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn live_settled(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.state().mem.settled.load(AtomicOrdering::Acquire)
     }
 
@@ -36663,7 +36973,7 @@ impl Reader {
         };
         write_fits(key, value)?;
         self.may_write_shared()?;
-        let _e = self.enter();
+        let _e = self.entered();
         let mem = &self.state().mem;
         if mem.shared.is_none() {
             // The one writer's table, in a store that shares on demand
@@ -36760,7 +37070,7 @@ impl Reader {
         // As `put` refuses a key or a value past its limit.
         write_fits(key, value)?;
         self.may_write_shared()?;
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         let mem = &st.mem;
         if mem.shared.is_none() {
@@ -36838,7 +37148,7 @@ impl Reader {
         };
         // A handle holding a snapshot is pinned for as long as it holds it,
         // and a freeze waits for every writer's pin to move on.
-        if self.isolation.get() == Isolation::Snapshot {
+        if self.isolation_now() == Isolation::Snapshot {
             return Err(err(
                 "a handle holding a snapshot does not write: a freeze would wait for it",
             ));
@@ -38465,22 +38775,55 @@ impl Reader {
     /// were fixed at the snapshot. The writer's own handle pins nothing
     /// and holds nothing: it publishes nothing while a borrow of itself
     /// is out. The guard ends the read.
-    fn enter(&self) -> Entered<'_> {
-        self.enter_by(1)
-    }
-
-    /// `enter` for one of the writer's own operations (`Db::op`): deeper
-    /// by `WRITER_OP`, which is how the handle knows it is in one, at the
-    /// cost of the constant it adds and nothing counted beside it.
-    fn enter_writer(&self) -> Entered<'_> {
-        self.enter_by(1 + WRITER_OP)
-    }
-
+    ///
+    /// The guard is made here, in the caller, of the handle the caller
+    /// has, and the start itself answers nothing (`enter`): an operation
+    /// begun under a move of the handle's isolation leaves the start by a
+    /// jump (`enter_moved`), and a start that answered the guard either
+    /// kept the handle across a call for it, a register saved and
+    /// restored at every operation's start, or answered what the jump
+    /// did, which each caller then took from the answer, an instruction
+    /// an operation (`scripts/cost.sh`, read by instruction).
     #[inline(always)]
-    fn enter_by(&self, by: u32) -> Entered<'_> {
+    fn entered(&self) -> Entered<'_> {
+        // The start's own guard given up unended: this one ends the
+        // operation.
+        std::mem::forget(self.enter());
+        Entered { r: self }
+    }
+
+    /// `entered`'s start, out of line, which answers the guard: of the
+    /// jump where the handle was moved (`enter_moved`), and of its own
+    /// handle otherwise. A caller may take it from the answer or make it
+    /// of the handle it has (`entered`), whichever keeps its registers
+    /// as they were before a start could jump.
+    #[inline(never)]
+    fn enter(&self) -> Entered<'_> {
+        self.enter_by(1, true)
+    }
+
+    /// `entered` for one of the writer's own operations (`Db::op`):
+    /// deeper by `WRITER_OP`, which is how the handle knows it is in one,
+    /// at the cost of the constant it adds and nothing counted beside it.
+    /// The writer's handle is never moved (`move_to` is a handle's with a
+    /// slot), so its start asks nothing of a move.
+    fn enter_writer(&self) -> Entered<'_> {
+        self.enter_by(1 + WRITER_OP, false)
+    }
+
+    /// An operation's start, `by` deep; `moves` where the handle may
+    /// have been moved (`moved`), which a nested start asks by the bit
+    /// `depth` carries, in the branch only a nested start takes.
+    #[inline(always)]
+    fn enter_by(&self, by: u32, moves: bool) -> Entered<'_> {
         let depth = self.depth.get();
         self.depth.set(depth + by);
         if depth > 0 {
+            if moves && depth >= MOVED {
+                // A jump, and nothing kept across it (`entered`).
+                return self.enter_moved(depth & !MARKS);
+            }
+            debug_assert!(moves || depth < MOVED, "the writer's handle is never moved");
             return Entered { r: self };
         }
         if self.pin_slot.is_some() {
@@ -38539,29 +38882,48 @@ impl Reader {
 
     /// The end of an operation the guard ends (`Entered`, `Op`).
     fn leave(&self) {
-        self.leave_by(1, true);
+        self.leave_by(1, true, true);
     }
 
     /// `leave` for a read that has made the end's look itself, inline,
     /// since the look may change what the read answers (`Entered::finish`).
     fn leave_looked(&self) {
-        self.leave_by(1, false);
+        self.leave_by(1, false, true);
     }
 
     /// `leave` for one of the writer's own operations (`Db::op`), which
     /// stands deeper by `WRITER_OP` so that the handle knows it is in one.
+    /// Nothing marks the depth there: the writer's handle is never moved,
+    /// and its operations take `&mut` of the store, so none begins while
+    /// a cursor of its rests (`break_rest`) or inside a read.
     fn leave_writer(&self) {
-        self.leave_by(1 + WRITER_OP, true);
+        self.leave_by(1 + WRITER_OP, true, false);
     }
 
     /// An operation's end, `by` deep, with the census's look at an open
-    /// window where `census` says it is still to make. Inlined into each
-    /// of the three, so neither is a test at run time.
+    /// window where `census` says it is still to make, and the marks
+    /// `depth` may carry asked where `marks` says the end can meet them.
+    /// Inlined into each of the three, so none is a test at run time.
     #[inline(always)]
-    fn leave_by(&self, by: u32, census: bool) {
+    fn leave_by(&self, by: u32, census: bool, marks: bool) {
         let depth = self.depth.get() - by;
         self.depth.set(depth);
+        if depth > 0 && !marks {
+            debug_assert!(depth < RESTED, "a writer's operation ends under a mark");
+            return;
+        }
         if depth > 0 {
+            // The depth read again, by a load of its own: tested on the
+            // value just stored, the count was kept in a register for it
+            // and every operation's end was a load, a decrement and a
+            // store where it had been a decrement in place, two
+            // instructions (`scripts/cost.sh`, read by instruction).
+            // SAFETY: a read of a field of `self`, which is borrowed;
+            // volatile only so that it is a load of its own.
+            let depth = unsafe { std::ptr::read_volatile(self.depth.as_ptr()) };
+            if depth >= RESTED {
+                self.leave_marked(depth, by, census);
+            }
             return;
         }
         if self.pin_slot.is_some() {
@@ -38634,7 +38996,7 @@ impl Reader {
     /// plain store's read three instructions for a branch it never takes.
     #[inline(never)]
     fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
-        if self.depth.get() == 1
+        if self.depth_plain() == 1
             && (self.page_snap.get() || self.attn_open.get() & ATTN_COUNTING != 0)
         {
             self.leave_slow();
@@ -38755,7 +39117,9 @@ impl Reader {
     /// raw gate any window in progress is abandoned, since the census is
     /// FITS's to stop and a window across the gate's change would be of
     /// two forms; otherwise a window due to close is closed, one is opened
-    /// where none is, and the operation is counted by its class.
+    /// where none is, and the operation is counted by its class. The
+    /// handle's outermost operation alone: one begun inside it is part of
+    /// it (`zcensus_outermost`).
     #[inline(always)]
     fn zcensus_begin(&self, scan: bool) -> bool {
         // The flag, the open word and the gate inlined into the operation
@@ -38806,6 +39170,12 @@ impl Reader {
                         );
                     }
                 }
+            } else if !self.page_snap.get()
+                && self.slot.or(self.pin_slot).is_some()
+                && self.shared.readers.page_is_idle_at(self.own())
+            {
+                // Inside a cursor's rest (`break_rest`).
+                self.break_rest();
             }
             // Every read of a store under a cipher comes here, for the
             // cipher's looks, so the census is asked here what the inline
@@ -38828,6 +39198,16 @@ impl Reader {
 
     #[inline(never)]
     fn zcensus_begin_slow(&self, scan: bool) {
+        // An operation begun inside another -- a read in a scan's
+        // callback, a read while a cursor stands -- is the outermost
+        // one's, as its end is (`leave_slow`): counted, it was an
+        // operation with a start and no end, and where it was stamped the
+        // outermost's stamp was taken again at its start, so that the
+        // outermost's end read the span since the last operation inside
+        // it and the window divided that by all of them.
+        if !self.zcensus_outermost() {
+            return;
+        }
         if self.shared.idle_asleep.0.load(AtomicOrdering::Relaxed) {
             self.wake_idle_work();
         }
@@ -38868,22 +39248,35 @@ impl Reader {
         if self.attn_open.get() & ATTN_OPEN == 0 {
             self.zwindow_open(&mut w, gate);
         }
+        w.scan = scan;
         if scan {
             w.scans += 1;
         } else {
             w.reads += 1;
         }
         w.down -= 1;
-        // One operation in the window's stride has its wall stamped: the
-        // window's first, and every `stride`th after it.
-        if w.sdown == 0 {
-            w.sdown = w.stride - 1;
-            w.sampled += 1;
-            w.t0 = std::time::Instant::now();
-            w.counting = true;
+        // The head's operations are stamped every one, and one in
+        // `ZBUSY_STRIDE` of the tail's, drawn (`zdrawn`). A stamped
+        // operation's thread's faults are read here and again at its end,
+        // outside the two clocks' spans (`zstamp`).
+        w.tail = w.head == 0;
+        w.counting = if w.tail {
+            let drawn = zdrawn(&mut w.draw, ZBUSY_STRIDE);
+            w.sampled[usize::from(scan)] += u32::from(drawn);
+            drawn
         } else {
-            w.sdown -= 1;
-            w.counting = false;
+            w.head -= 1;
+            w.hops[usize::from(scan)] += 1;
+            true
+        };
+        if w.counting {
+            w.f0 = self.zcensus_faults().unwrap_or(u64::MAX);
+            (w.c0, w.t0) = zstamp();
+        }
+        // A test's faults for this operation fall inside it: past the
+        // reading at its start, whether it is stamped or not.
+        if let Some(i) = self.opts.inject() {
+            i.take_faults();
         }
         if w.counting {
             self.attn_open.set(self.attn_open.get() | ATTN_COUNTING);
@@ -38891,6 +39284,17 @@ impl Reader {
             self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         }
         self.zwin.set(w);
+    }
+
+    /// Whether the operation that asks is the handle's outermost, at its
+    /// start: a caller's, one deep, or one the writer's own operation
+    /// makes, a conditional write's read, which stands deeper than any
+    /// read in a callback does and under which no caller's callback runs
+    /// (`WRITER_OP`).
+    #[inline]
+    fn zcensus_outermost(&self) -> bool {
+        let depth = self.depth.get();
+        depth == 1 || depth > WRITER_OP
     }
 
     /// The segment work woken from its sleep with no deadline
@@ -38917,20 +39321,41 @@ impl Reader {
     }
 
     /// The census's hook at an operation's end: the operation's wall goes
-    /// onto the window's busy wall. Called behind the flag and the stamp
-    /// word, which the begin hook sets for the operations the stride
-    /// stamps and for no other.
+    /// onto the window's busy wall, its thread's CPU onto the window's
+    /// CPU and its thread's major faults onto the window's faults, its
+    /// class's, by what the start read (`zstamp`, `zcensus_faults`). Called
+    /// behind the flag
+    /// and the stamp word, which the begin hook sets for the operations
+    /// the stride stamps and for no other.
     #[inline(never)]
     fn zcensus_end(&self) {
         let mut w = self.zwin.get();
         debug_assert!(w.counting);
+        let (c1, t1) = zstamp();
+        let f1 = self.zcensus_faults();
+        let cpu = match self.opts.inject().and_then(|i| i.op_cpu()) {
+            Some(d) => d.as_nanos().min(u64::MAX as u128) as u64,
+            None => c1.saturating_sub(w.c0),
+        };
         let wall = match self.opts.inject().and_then(|i| i.op_wall()) {
             Some(d) => d,
-            None => w.t0.elapsed(),
+            None => t1.saturating_duration_since(w.t0),
         };
-        w.busy = w
-            .busy
-            .saturating_add(wall.as_nanos().min(u64::MAX as u128) as u64);
+        // The operation that ends is the handle's outermost: one begun
+        // inside it began nothing of the census's (`zcensus_outermost`).
+        let (h, c) = (usize::from(w.tail), usize::from(w.scan));
+        w.busy[h] = w.busy[h].saturating_add(wall.as_nanos().min(u64::MAX as u128) as u64);
+        w.opcpu[h][c] = w.opcpu[h][c].saturating_add(cpu);
+        // The operation's faults: its thread's at its end less its
+        // thread's at its start, one thread's, since an operation holds
+        // the handle from the one to the other. Unread at either end, the
+        // window has a stamped operation whose faults nobody knows.
+        match f1 {
+            Some(f1) if w.f0 != u64::MAX => {
+                w.opflt[h][c] = w.opflt[h][c].saturating_add(f1.saturating_sub(w.f0));
+            }
+            _ => w.lost = true,
+        }
         w.counting = false;
         self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         self.zwin.set(w);
@@ -38946,38 +39371,42 @@ impl Reader {
     }
 
     /// The thread's major faults, from the seam where a test injects them
-    /// and from the platform otherwise; `None` where neither has them, and
-    /// a window without a reading is dropped as moved.
+    /// and from the platform otherwise; `None` where the one asked has
+    /// none, and a window with a stamped operation unread is dropped as
+    /// moved.
     fn zcensus_faults(&self) -> Option<u64> {
-        if let Some(f) = self.opts.inject().and_then(|i| i.faults()) {
-            return Some(f);
+        match self.opts.inject() {
+            Some(i) => i.faults(),
+            None => zfile::thread_major_faults(),
         }
-        zfile::thread_major_faults()
     }
 
-    /// Opens a window at this operation: the readings before it.
+    /// Opens a window at this operation.
     fn zwindow_open(&self, w: &mut ZWindow, gate: u8) {
         let now = std::time::Instant::now();
         self.attn_open.set(self.attn_open.get() | ATTN_OPEN);
+        if let Some(n) = self.opts.inject().and_then(|i| i.window_ops()) {
+            w.n = n.clamp(ZWINDOW_MIN, ZWINDOW_MAX);
+        }
         w.down = w.n;
-        w.stride = if w.n >= ZBUSY_SAMPLED_FROM {
-            ZBUSY_STRIDE
+        w.head = if w.n >= ZBUSY_SAMPLED_FROM {
+            ZBUSY_HEAD
         } else {
-            1
+            w.n
         };
-        w.sdown = 0;
-        w.sampled = 0;
+        w.hops = [0; 2];
+        w.sampled = [0; 2];
         w.reads = 0;
         w.scans = 0;
         w.gate = gate;
-        w.thread = std::thread::current().id();
-        w.flt = self.zcensus_faults().unwrap_or(u64::MAX);
-        w.cpu = thread_cpu_ns();
         w.tick = self.shared.z.ticks.load(AtomicOrdering::Relaxed);
         w.commit = (self.state().gen, self.mem().committed_log());
+        w.lost = false;
         w.skeys = 0;
         w.opened = now;
-        w.busy = 0;
+        w.busy = [0; 2];
+        w.opcpu = [[0; 2]; 2];
+        w.opflt = [[0; 2]; 2];
         w.t0 = now;
     }
 
@@ -38995,8 +39424,8 @@ impl Reader {
         }
     }
 
-    /// Closes the window before this operation: the readings after its
-    /// last, and the sums onto the slot's census words if it counted. The
+    /// Closes the window before this operation: its sums onto the slot's
+    /// census words if it counted. The
     /// next window's length is this one's resized toward
     /// `ZWINDOW_TARGET` of wall.
     fn zwindow_close(&self, w: &mut ZWindow, gate: u8) {
@@ -39018,49 +39447,98 @@ impl Reader {
             let scaled = f64::from(w.n) * target / (wall.as_nanos() as f64).max(1.0);
             w.n = (scaled as u32).clamp(ZWINDOW_MIN, ZWINDOW_MAX);
         }
-        let flt1 = self.zcensus_faults();
-        let moved = w.thread != std::thread::current().id()
-            || gate != w.gate
-            || w.flt == u64::MAX
-            || flt1.is_none();
+        let moved = gate != w.gate || w.lost;
         if moved {
             bump(&s.zcmoved, 1);
             return;
         }
-        if w.reads > 0 && w.scans > 0 {
-            bump(&s.zcmixed, 1);
-            return;
-        }
+        // A window with no operation has nothing read and counts for
+        // nothing; one with any has its first stamped (`ZBUSY_HEAD`).
         if ops == 0 {
             return;
         }
-        let flt = flt1.unwrap_or(0).saturating_sub(w.flt);
-        let cpu = thread_cpu_ns().saturating_sub(w.cpu);
+        // A sum over `of` stamped operations, scaled to the `to`
+        // operations they stand for where the draws skipped some.
+        let scale = |sum: u64, to: u64, of: u64| {
+            if of > 0 && of < to {
+                (u128::from(sum) * u128::from(to) / u128::from(of)).min(u128::from(u64::MAX)) as u64
+            } else {
+                sum
+            }
+        };
+        // The tail's operations, by class and together, and its stamps:
+        // what the window began less its head. The window's stamps are
+        // the head's operations and the tail's stamps.
+        let tops = [
+            u64::from(w.reads - w.hops[0]),
+            u64::from(w.scans - w.hops[1]),
+        ];
+        let tail = tops[0] + tops[1];
+        let drawn = u64::from(w.sampled[0]) + u64::from(w.sampled[1]);
+        let stamped = u64::from(w.hops[0]) + u64::from(w.hops[1]) + drawn;
+        // By class, the operations and their faults: the head's, which
+        // are read every one, and the tail's where the draws stamped any
+        // of the class, its stamps' faults scaled to its operations. A
+        // class's operations in a tail that stamped none of them have no
+        // faults read and count for nothing; the window counts for the
+        // rest, and is of both classes and counts for one where a class
+        // had operations and none of them read.
+        let by_class = |c: usize| {
+            let of = u64::from(w.sampled[c]);
+            let (n, flt) = if of == 0 {
+                (0, 0)
+            } else {
+                (tops[c], scale(w.opflt[1][c], tops[c], of))
+            };
+            (u64::from(w.hops[c]) + n, w.opflt[0][c].saturating_add(flt))
+        };
+        let (rops, rflt) = by_class(0);
+        let (sops, sflt) = by_class(1);
+        let partial = (w.reads > 0 && rops == 0) || (w.scans > 0 && sops == 0);
+        // The handle's scans ask ahead from here on where this window's
+        // scans, as it counted them, took a fault in `ZSCAN_AHEAD_PER` or
+        // more, and ask nothing where they took fewer; a window that
+        // counted no scan says nothing of them, and the word stands.
+        if sops > 0 {
+            self.zmemo
+                .set_ahead(sflt.saturating_mul(ZSCAN_AHEAD_PER) >= sops);
+        }
+        // The stamped operations' sums over the window: the head's, and
+        // the tail's scaled to its operations where the draws skipped
+        // some. Their wall, their CPU and their faults alike, which are
+        // of the same operations and so of the same span. The tail is
+        // scaled of both classes together: a draw takes an operation
+        // whatever its class, so the sum of the tail's stamps over their
+        // count is the tail's mean, where a class with a few operations
+        // and no stamp among them would have no mean of its own.
+        let whole = |head: u64, of_tail: u64| head.saturating_add(scale(of_tail, tail, drawn));
+        let both = |x: &[u64; 2]| x[0].saturating_add(x[1]);
+        let flt = whole(both(&w.opflt[0]), both(&w.opflt[1]));
+        // The CPU of the window's operations, and of nothing their thread
+        // did between them: read over the window whole, it was the
+        // caller's work too, and a store inside a server, whose query is
+        // tens of microseconds around a read of one, priced a read that
+        // hit at the query and a fault at nothing, the busy wall less a
+        // CPU that was mostly not its own.
+        let cpu = whole(both(&w.opcpu[0]), both(&w.opcpu[1]));
         // The busy wall, or, under the seam's price of a fault, what the
         // operations would have spent faulting at that price.
         let busy = match self.opts.inject().and_then(|i| i.fault_cost()) {
             Some(cost) => {
                 cpu.saturating_add(flt.saturating_mul(cost.as_nanos().min(u64::MAX as u128) as u64))
             }
-            // The stamped operations' wall, scaled to the window's
-            // operations where the stride skipped some.
-            None if w.sampled > 0 && u64::from(w.sampled) < ops => {
-                (u128::from(w.busy) * u128::from(ops) / u128::from(w.sampled))
-                    .min(u128::from(u64::MAX)) as u64
-            }
-            None => w.busy,
+            None => whole(w.busy[0], w.busy[1]),
         };
-        let scan = w.scans > 0;
-        if scan {
-            bump(&s.zcscans, ops);
-            bump(&s.zcsflt, flt);
-            bump(&s.zcskeys, w.skeys);
-        } else {
-            bump(&s.zcreads, ops);
-            bump(&s.zcrflt, flt);
+        if partial {
+            bump(&s.zcmixed, 1);
         }
+        bump(&s.zcreads, rops);
+        bump(&s.zcrflt, rflt);
+        bump(&s.zcscans, sops);
+        bump(&s.zcsflt, sflt);
+        bump(&s.zcskeys, w.skeys);
         bump(&s.zcwindows, 1);
-        bump(&s.zcstamped, u64::from(w.sampled));
+        bump(&s.zcstamped, stamped);
         if gate == zselect::GATE_Z {
             s.zcpages
                 .store(self.zmemo.footprint_pages(), AtomicOrdering::Relaxed);
@@ -39072,8 +39550,19 @@ impl Reader {
             bump(&s.zcfcpu, cpu);
             bump(&s.zcfflt, flt);
         }
-        if cpu > 0 {
-            let per = cpu as f64 * 1e-9 / ops as f64;
+        // The least CPU an operation took, by class: the class's stamps'
+        // CPU over their count, which is the window's CPU over its
+        // operations where it is of one class.
+        for scan in [false, true] {
+            let c = usize::from(scan);
+            let (n, cpu) = (
+                w.hops[c] + w.sampled[c],
+                w.opcpu[0][c].saturating_add(w.opcpu[1][c]),
+            );
+            if n == 0 || cpu == 0 {
+                continue;
+            }
+            let per = cpu as f64 * 1e-9 / f64::from(n);
             let word = match (gate == zselect::GATE_Z, scan) {
                 (false, false) => &s.zchit,
                 (false, true) => &s.zchitscan,
@@ -39089,12 +39578,18 @@ impl Reader {
 
     /// What this handle's reads see of the writer's work; `Latest` to
     /// begin with. Setting it releases a snapshot held.
+    ///
+    /// Set from inside an operation of this handle's -- a read's callback,
+    /// or while a cursor stands -- it is the isolation of every read begun
+    /// after the call, inside the operation and after it, each reading the
+    /// store as a read begun at the call would have. The operation in
+    /// progress goes on as it began.
     pub fn set_isolation(&self, isolation: Isolation) {
         if self.slot.is_none() {
             // The writer's own handle reads its own writes, always.
             return;
         }
-        if self.isolation.get() == Isolation::Snapshot {
+        if self.isolation_now() == Isolation::Snapshot {
             self.release();
         }
         // A snapshot is taken, pinned and held, as `snapshot` takes it: set
@@ -39104,11 +39599,328 @@ impl Reader {
             self.snapshot();
             return;
         }
-        self.isolation.set(isolation);
+        if self.depth.get() > 0 {
+            if isolation != self.isolation_now() {
+                self.move_to(isolation);
+            }
+            return;
+        }
+        self.isolation_to(isolation);
+        self.asked.set(isolation);
     }
 
     pub fn isolation(&self) -> Isolation {
-        self.isolation.get()
+        self.isolation_now()
+    }
+
+    /// The isolation the handle's caller last asked for: the handle's, or
+    /// the one a call inside the operation in progress moved it to
+    /// (`moved`).
+    #[inline]
+    fn isolation_now(&self) -> Isolation {
+        let asked = self.asked.get();
+        debug_assert!(
+            asked
+                == match self.moved.get() {
+                    Some(to) => to.isolation,
+                    None => self.isolation.get(),
+                },
+            "the isolation asked is the move's, or the handle's"
+        );
+        asked
+    }
+
+    /// What the handle reads under now, out of its cells.
+    fn view(&self) -> View {
+        View {
+            isolation: self.isolation.get(),
+            held: self.held.load(AtomicOrdering::Relaxed),
+            log: self.log_bound.get(),
+            len: self.len_bound.get(),
+            wm: self.wm.get(),
+        }
+    }
+
+    fn set_view(&self, v: View) {
+        self.isolation_to(v.isolation);
+        self.held.store(v.held, AtomicOrdering::Relaxed);
+        self.log_bound.set(v.log);
+        self.len_bound.set(v.len);
+        self.wm.set(v.wm);
+    }
+
+    /// The handle's own isolation set to `to`, every change of it made
+    /// here. Out of `Dirty`, the handle's forms are past where its reads
+    /// read from here (`forms_past`).
+    #[inline(always)]
+    fn isolation_to(&self, to: Isolation) {
+        if self.isolation.get() == Isolation::Dirty && to != Isolation::Dirty {
+            self.forms_past();
+        }
+        self.isolation.set(to);
+    }
+
+    /// The handle leaves `Dirty` for a view a commit bounds: what its
+    /// block cache and its scan snapshot hold, and how far it says it
+    /// read the log for them (`FormsState::log_seen`), are dropped at its
+    /// next read of the log, which reads the log again from its start
+    /// (`log_behind`).
+    ///
+    /// A read under `Dirty` reads the log once, at its start, and walks
+    /// on under no watermark: a block it builds after that holds every
+    /// write made by then, past the position the forms name, and nothing
+    /// says which -- a write made inside the read's callback, or by a
+    /// writer on another thread, whose write is seen before it is logged.
+    /// A page under `Dirty` built the rest of its blocks after its
+    /// callback had taken a snapshot and the writer committed past it,
+    /// and the snapshot's reads, which found the log where the forms said
+    /// they were, answered the writes after it out of those blocks. Read
+    /// to the log's end, as a scan under `Dirty` with a batch staged
+    /// reads it, the forms said so, and the next read found them ahead
+    /// of it; read short of a write the walk saw, they said nothing.
+    ///
+    /// Said where the isolation changes, outside every read's walk, and
+    /// taken at the log's read (`sync_log`), which finds the forms ahead
+    /// of any position it reads to: no read under one isolation pays for
+    /// it. Out of line, as every change of isolation is.
+    #[cold]
+    #[inline(never)]
+    fn forms_past(&self) {
+        if self.slot.is_some() {
+            self.fs().log_seen.set(usize::MAX);
+        }
+    }
+
+    /// The handle's caller moves what its reads see to `isolation`, from
+    /// inside one of the handle's operations: the store as a read begun
+    /// here under `isolation` would take it (`enter_by`), kept beside the
+    /// operation in progress, which reads on under what it took
+    /// (`moved`).
+    ///
+    /// The handle's cells are the operation's for its length. The move
+    /// was once written into them where it was asked: a snapshot taken in
+    /// a scan's callback gave the scan another state and another
+    /// watermark for the rest of its walk, and a release left it the
+    /// writer's latest state under the snapshot's watermark, as it left
+    /// every read made after it inside the callback.
+    #[cold]
+    #[inline(never)]
+    fn move_to(&self, isolation: Isolation) {
+        debug_assert!(self.slot.is_some() && self.depth.get() > 0);
+        let p = self.shared.state.load(AtomicOrdering::Acquire);
+        // SAFETY: inside an operation of this handle's its slot is pinned
+        // from the operation's start, or from the snapshot it began under,
+        // before this state was published: not freed under this handle.
+        let mem = &unsafe { &*p }.mem;
+        let (log, len, wm) = match isolation {
+            Isolation::Dirty => (usize::MAX, usize::MAX, SEE_ALL),
+            Isolation::Latest if mem.shared.as_deref().is_some_and(|st| st.lazy_len) => {
+                (usize::MAX, usize::MAX, SEE_ALL)
+            }
+            Isolation::Latest | Isolation::Snapshot => mem.committed_at(),
+        };
+        self.moved.set(Some(View {
+            isolation,
+            held: p,
+            log,
+            len,
+            wm,
+        }));
+        self.asked.set(isolation);
+        self.depth.set(self.depth.get() | MOVED);
+    }
+
+    /// An operation begun inside another after the handle's caller moved
+    /// what its reads see (`moved`): it reads under the move, and what
+    /// the handle read under at its start is put aside for its end
+    /// (`leave_marked`), under the calls in progress where it began
+    /// (`cursors`); `depth` is the depth it began at. An operation
+    /// begun where the handle reads under the move already puts nothing
+    /// aside.
+    #[cold]
+    #[inline(never)]
+    fn enter_moved(&self, depth: u32) -> Entered<'_> {
+        if let Some(to) = self.moved.get() {
+            let was = self.view();
+            if was != to {
+                self.moved_under
+                    .borrow_mut()
+                    .push((depth - self.cursors.get(), was));
+                self.set_view(to);
+            }
+        }
+        // Through `black_box`, so that the start answers what the jump
+        // answers and leaves by it: known to be the handle, the answer
+        // was the handle kept across a call, a register saved and
+        // restored at every operation's start.
+        Entered {
+            r: std::hint::black_box(self),
+        }
+    }
+
+    /// An operation's end while `depth` carries a mark, `depth` being
+    /// what is left of it. Under `RESTED`, the end of an operation that
+    /// began inside a cursor's rest gives the rest back (`break_rest`).
+    /// Under `MOVED`, a nested operation's end gives back what it put
+    /// aside at its start, and the outermost one's makes the move the
+    /// handle's.
+    ///
+    /// The outermost: the handle is put where a caller who had made the
+    /// same calls outside any operation would have left it, through the
+    /// code that serves those calls. Moved to a snapshot, the handle takes
+    /// the snapshot's view, and the operation's pin, which is older than
+    /// the snapshot's state, is the snapshot's from here
+    /// (`snapshot_settle`, owed unless the operation began under a
+    /// snapshot, whose pin and whose words it keeps). Moved from a
+    /// snapshot to none, the operation ends under the snapshot it began
+    /// under and the snapshot is released after it. Otherwise the
+    /// operation ends as it began and the next begins under the new
+    /// isolation.
+    #[cold]
+    #[inline(never)]
+    fn leave_marked(&self, depth: u32, by: u32, census: bool) {
+        let plain = depth & !MARKS;
+        // The calls in progress once this one has ended: what each put
+        // aside at its start is under the count it began at.
+        let calls = plain.saturating_sub(self.cursors.get());
+        if depth & RESTED != 0 {
+            let mut broken = self.rests_broken.borrow_mut();
+            // The operation that began inside a cursor's rest ends: the
+            // slot holds nothing again, as the rest left it.
+            if broken.last().is_some_and(|&at| at == calls) {
+                broken.pop();
+                self.shared.readers.page_idle_at(self.own());
+            }
+            if broken.is_empty() || plain == 0 {
+                broken.clear();
+                self.depth.set(self.depth.get() & !RESTED);
+            }
+        }
+        if depth & MOVED == 0 {
+            if plain == 0 {
+                // The outermost operation's end, with the bit that hid it
+                // gone.
+                self.depth.set(by);
+                self.leave_by(by, census, true);
+            }
+            return;
+        }
+        if plain > 0 {
+            let mut under = self.moved_under.borrow_mut();
+            if under.last().is_some_and(|&(at, _)| at == calls) {
+                let (_, was) = under.pop().expect("just seen");
+                self.set_view(was);
+            }
+            return;
+        }
+        debug_assert!(self.moved_under.borrow().is_empty());
+        // As it stood before this end, less the bit.
+        self.depth.set(by);
+        let Some(to) = self.moved.take() else {
+            return self.leave_by(by, census, true);
+        };
+        // The move taken: what was asked is the handle's own until the
+        // arms below make the move so.
+        self.asked.set(self.isolation.get());
+        match (self.isolation.get(), to.isolation) {
+            (was, Isolation::Snapshot) => {
+                self.set_view(to);
+                self.asked.set(Isolation::Snapshot);
+                self.snap_owed.set(was != Isolation::Snapshot);
+                self.leave_by(by, census, true);
+            }
+            (Isolation::Snapshot, _) => {
+                self.leave_by(by, census, true);
+                self.release();
+                self.isolation.set(to.isolation);
+                self.asked.set(to.isolation);
+            }
+            _ => {
+                self.isolation_to(to.isolation);
+                self.asked.set(to.isolation);
+                self.leave_by(by, census, true);
+            }
+        }
+    }
+
+    /// An operation of a store under a cipher begins inside another of
+    /// this handle's whose slot says it holds nothing of the store's
+    /// files: a cursor at rest between two pages, which holds its copies
+    /// alone. What this operation is lent it holds, so the slot says it
+    /// holds from here, and at the operation's end says it holds nothing
+    /// again (`leave_marked`). A read made while a cursor stood read the
+    /// store's files with nothing said: the cache gives back what no slot
+    /// holds, under the read.
+    #[cold]
+    #[inline(never)]
+    fn break_rest(&self) {
+        // Under the calls in progress where this one began (`cursors`).
+        let calls = self.depth_plain() - 1 - self.cursors.get();
+        self.rests_broken.borrow_mut().push(calls);
+        self.depth.set(self.depth.get() | RESTED);
+        self.shared.readers.page_back_at(self.own());
+    }
+
+    /// A cursor made (`cursor`): one more of the operations in progress
+    /// that is no call (`cursors`). A cursor reads nothing at its making
+    /// and reads each page under what it took here (`Cursor::view`), so
+    /// what its start put aside as a call's start does -- what the handle
+    /// read under before a move (`enter_moved`), a rest (`break_rest`) --
+    /// is given back here and not at its end, which comes when its caller
+    /// likes: left for the end, the operation the cursor was made inside
+    /// went on under the cursor's view, and under a cipher with the slot
+    /// saying it held what the cursor did.
+    #[inline]
+    fn cursor_made(&self) {
+        if self.depth.get() >= RESTED {
+            self.cursor_made_marked();
+        }
+        self.cursors.set(self.cursors.get() + 1);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cursor_made_marked(&self) {
+        let calls = self.depth_plain() - 1 - self.cursors.get();
+        let mut under = self.moved_under.borrow_mut();
+        if under.last().is_some_and(|&(at, _)| at == calls) {
+            let (_, was) = under.pop().expect("just seen");
+            self.set_view(was);
+        }
+        let mut broken = self.rests_broken.borrow_mut();
+        if broken.last().is_some_and(|&at| at == calls) {
+            broken.pop();
+            self.shared.readers.page_idle_at(self.own());
+            if broken.is_empty() {
+                self.depth.set(self.depth.get() & !RESTED);
+            }
+        }
+    }
+
+    /// Whether every operation in progress on this handle is a cursor:
+    /// then nothing the handle was lent of the store's files is held, a
+    /// cursor holding its copies alone, and a cursor may rest
+    /// (`Cursor::rest`). A cursor made inside a read's callback rested as
+    /// one made outside does, and its handle's slot said it held nothing
+    /// while the read whose callback it was went on reading what it had
+    /// been lent.
+    fn only_cursors(&self) -> bool {
+        self.depth_plain() == self.cursors.get()
+    }
+
+    /// Whether this handle's slot says it holds nothing of the store's
+    /// files, in a store under a cipher: a cursor's rest.
+    fn lent_nothing(&self) -> bool {
+        attn_paged(self.attn.get())
+            && !self.page_snap.get()
+            && self.slot.or(self.pin_slot).is_some()
+            && self.shared.readers.page_is_idle_at(self.own())
+    }
+
+    /// The handle's depth in its own operations, less what `depth`
+    /// carries beside it (`MARKS`).
+    fn depth_plain(&self) -> u32 {
+        self.depth.get() & !MARKS
     }
 
     /// Hold the store as it is now -- the segments, the memtables and
@@ -39117,44 +39929,41 @@ impl Reader {
     /// nothing else: the writer never waits for it.
     ///
     /// Taken inside an operation of this handle's (a read's callback, a
-    /// write's), the snapshot reads as of its taking, as one taken outside
-    /// does: the store and the last commit at the call. Its pin is the
-    /// operation's, which is older, so it keeps in memory, for as long as
-    /// it is held, every state the writer replaced between the operation's
-    /// start and the snapshot as well: the price of a snapshot that never
-    /// leaves what the operation walks unpinned.
+    /// write's, or while a cursor stands), the snapshot reads as of its
+    /// taking, as one taken outside does: the store and the last commit at
+    /// the call, for every read begun after it. The operation it was taken
+    /// inside goes on as it began. Its pin is the operation's, which is
+    /// older, so it keeps in memory, for as long as it is held, every
+    /// state the writer replaced between the operation's start and the
+    /// snapshot as well: the price of a snapshot that never leaves what
+    /// the operation walks unpinned.
     pub fn snapshot(&self) {
         let Some(slot) = self.slot else { return };
-        if self.isolation.get() == Isolation::Snapshot {
+        if self.isolation_now() == Isolation::Snapshot {
             return;
         }
         // Inside an operation of this handle's the slot is pinned from the
         // operation's start, which holds the state it took and every state
-        // published since: the snapshot's pin is that one. Pinned again
-        // here, at the epoch of a publish since, the slot held nothing of
-        // the operation's own state, which the next sweep freed under it.
-        if self.depth.get() == 0 {
-            self.shared.readers.pin_at(self.own());
+        // published since: the snapshot's pin is that one, and the
+        // snapshot is the handle's at the operation's end (`move_to`).
+        // Pinned again here, at the epoch of a publish since, the slot
+        // held nothing of the operation's own state, which the next sweep
+        // freed under it.
+        if self.depth.get() > 0 {
+            return self.move_to(Isolation::Snapshot);
         }
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
-        // SAFETY: pinned above, or from the operation's start, before this
-        // state was replaced, so not freed under this handle.
+        // SAFETY: pinned above, so not freed under this handle.
         let mem = &unsafe { &*p }.mem;
         let (log, len, wm) = mem.committed_at();
         self.log_bound.set(log);
         self.len_bound.set(len);
         self.wm.set(wm);
-        self.isolation.set(Isolation::Snapshot);
-        // Inside an operation of this handle's, a write's callback among
-        // them, the pin is that operation's too, and lent what a read is
-        // lent: what the snapshot says of itself waits for the outermost
-        // operation's end (`leave_by`).
-        if self.depth.get() == 0 {
-            self.snapshot_settle(slot);
-        } else {
-            self.snap_owed.set(true);
-        }
+        self.isolation_to(Isolation::Snapshot);
+        self.asked.set(Isolation::Snapshot);
+        self.snapshot_settle(slot);
     }
 
     /// What a snapshot held outside any operation of its handle's says of
@@ -39199,19 +40008,33 @@ impl Reader {
         self.len_bound.set(len);
         self.wm.set(wm);
         self.isolation.set(Isolation::Snapshot);
+        self.asked.set(Isolation::Snapshot);
         true
     }
 
     /// Let the snapshot go: reads see the latest commit again.
+    ///
+    /// Inside an operation of this handle's, every read begun after the
+    /// call sees the last commit before the call, and the operation in
+    /// progress goes on as it began; the snapshot's pin is given up at
+    /// the operation's end.
     pub fn release(&self) {
         let Some(slot) = self.slot else { return };
-        if self.isolation.get() != Isolation::Snapshot {
+        if self.isolation_now() != Isolation::Snapshot {
             return;
+        }
+        // Inside an operation of this handle's the pin is that operation's
+        // too, which walks what it took under it, a snapshot it began
+        // under included: the handle reads under `Latest` from here
+        // (`move_to`), and the operation's end releases what it began
+        // under (`leave_marked`).
+        if self.depth.get() > 0 {
+            return self.move_to(Isolation::Latest);
         }
         self.held
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.isolation.set(Isolation::Latest);
-        // Released inside the operation it was taken in: nothing owed.
+        self.asked.set(Isolation::Latest);
         self.snap_owed.set(false);
         let snap = attn_paged(self.attn.get()) && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle_at(self.own()) {
@@ -39222,17 +40045,6 @@ impl Reader {
         self.shared.write_counts[slot]
             .1
             .store(false, AtomicOrdering::SeqCst);
-        // Inside an operation of this handle's the pin is that operation's
-        // too, which walks what it took under it: the operation's end,
-        // under `Latest` now, unpins (`leave_by`), and the quiet sweep
-        // takes what waited on it. The slot's word for the cache says its
-        // pin speaks again, as after the unpin below.
-        if self.depth.get() > 0 {
-            if snap {
-                self.shared.readers.page_set_at(self.own(), 0);
-            }
-            return;
-        }
         // The unpin and what the snapshot held swept by its end: a
         // handle's operations unpin and sweep nothing, and the segment
         // work, gone quiet with only snapshots' pins holding what waits,
@@ -39856,6 +40668,7 @@ impl Reader {
     /// its partitions' key and value bytes in file bytes at the calibrated
     /// ratio (`DATA_PER_FILE`).
     pub fn seal_threshold(&self) -> usize {
+        let _e = self.entered();
         self.threshold_for(false)
     }
 
@@ -39865,10 +40678,16 @@ impl Reader {
     /// and would only cut the pieces finer. While the store is read by key
     /// the idle seals are off and the cap stands, so a backlog a
     /// point-read phase leaves is the cap's and not `seal_bytes` of one;
-    /// see `Options::seal_idle`.
+    /// see `Options::seal_idle`. Inside an operation of the caller's,
+    /// which holds the state it reads: the commit's own (`Db::op`), where
+    /// a start of its own was a nested one's and its end a nested one's,
+    /// each asking the depth's marks for nothing.
     #[inline(never)]
     fn threshold_for(&self, idle: bool) -> usize {
-        let _e = self.enter();
+        debug_assert!(
+            self.depth.get() > 0,
+            "the threshold is read inside an operation"
+        );
         let st = self.state();
         // The store's size over `4 * l0_trigger`, through the divisor the
         // open made of the two (`Shared::seal_div`).
@@ -39902,7 +40721,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn sized_bytes(&self) -> (u64, u64) {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         (st.store_bytes, st.data_bytes)
     }
@@ -40172,7 +40991,7 @@ impl Reader {
     /// Whether reads route to the pieces over their range, for a test to
     /// know which path it is on: `false` whenever a piece spans ranges.
     pub fn pieces_aligned(&self) -> bool {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.state().l0_aligned
     }
 
@@ -40182,7 +41001,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_ranked(&self) -> (usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let (mut ranked, mut n) = (0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
             let mut any = false;
@@ -40200,7 +41019,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_with_ranks(&self) -> (usize, usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let (mut ranked, mut bounded, mut n) = (0, 0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
             let (mut r, mut b) = (false, false);
@@ -40277,7 +41096,7 @@ impl Reader {
     /// nothing anywhere said so -- the only symptom was a scan that lost 12%
     /// out of core. A check needs to be able to ask.
     pub fn ords_advised(&self) -> (usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         (
             self.segs().iter().filter(|s| s.ord.advised()).count(),
             self.segs().len(),
@@ -40299,7 +41118,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpages_advised(&self) -> (usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let (mut advised, mut total) = (0, 0);
         for z in self.segs().iter().filter_map(|s| s.z.get()) {
             total += 1;
@@ -40330,7 +41149,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_touches(&self) -> u64 {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs()
             .iter()
             .map(|s| {
@@ -40351,7 +41170,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_raw_heat(&self) -> Vec<(Vec<u8>, u64)> {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs()
             .iter()
             .filter(|s| {
@@ -40371,7 +41190,7 @@ impl Reader {
     /// partitions the reads go to, which allocates and pins the state for
     /// its walk, so it is read between passes and not inside one.
     pub fn zpage_heat(&self) -> Vec<ZHeat> {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let mut out = Vec::new();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
             if let Some(z) = seg.z.get() {
@@ -40408,7 +41227,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_bounds(&self) -> Vec<(usize, usize, Vec<u32>)> {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
         let mut out = Vec::new();
@@ -40423,7 +41242,7 @@ impl Reader {
     }
 
     pub fn zpage_counts(&self) -> ZCounts {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let rd = &self.shared.readers;
         let ev = &self.shared.z;
         let get = |c: &AtomicU64| c.load(AtomicOrdering::Relaxed);
@@ -40519,6 +41338,10 @@ impl Reader {
             raw_redrops: get(&ev.raw_redrops),
             raw_redrop_before: get(&ev.raw_redrop_before),
             raw_redrop_after: get(&ev.raw_redrop_after),
+            raw_redrop_busy: get(&ev.raw_redrop_busy),
+            raw_redrops_owed: get(&ev.raw_redrops_owed),
+            raw_redrops_short: get(&ev.raw_redrops_short),
+            cover_looks: get(&ev.cover_looks),
             build_synced: get(&ev.build_synced),
             drops_again: get(&ev.drops_again),
             drops_short: get(&ev.drops_short),
@@ -40556,6 +41379,7 @@ impl Reader {
             census_scan_faults: rd.stat(|s| &s.zcsflt),
             census_stamped: rd.stat(|s| &s.zcstamped),
             census_busy_ns: rd.stat(|s| &s.zcfwall),
+            census_cpu_ns: rd.stat(|s| &s.zcfcpu),
             census_t_f_ns: get(&ev.census_costs[0]),
             census_t_hit_ns: get(&ev.census_costs[1]),
             census_t_hit_scan_ns: get(&ev.census_costs[2]),
@@ -40687,7 +41511,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn shared_len_carried(&self) -> usize {
-        let _e = self.enter();
+        let _e = self.entered();
         self.state().mem.entries.len()
     }
 
@@ -41746,7 +42570,7 @@ impl Reader {
     /// written. Returns the number of values handed: zero for a key that
     /// holds none, absent or deleted.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)
             .map_err(crate::Error::from)
     }
@@ -42567,6 +43391,11 @@ impl Reader {
     /// `live_len` entries: the count is the caller's, taken once, since
     /// the writer may be appending while this builds, and what the
     /// snapshot covers is what the log replay must not file again.
+    /// Inline in each of its two callers, `snapshot_to` as before the
+    /// second and the nested scan's, so the scans' path holds it as it
+    /// did with one: out of line, it was a function of its own every
+    /// scan that refreshes called, and `snapshot_to` around it moved.
+    #[inline(always)]
     fn build_snapshot(&self, live_len: usize) -> std::io::Result<Snapshot> {
         self.shared
             .snap_builds
@@ -42728,14 +43557,23 @@ impl Reader {
     /// handed over. A key counts toward the limit only where it holds a
     /// value: a key a delete left no value of is no key of a scan's,
     /// wherever the delete and the values it took lie.
+    ///
+    /// `f` may call this handle: see the crate's "Calls from inside a
+    /// callback".
     pub fn scan<F: FnMut(&[u8], &[u8])>(
         &self,
         from: &[u8],
         limit: usize,
         f: F,
     ) -> crate::Result<usize> {
+        // The guard as the start answers it, and the walk made through it,
+        // so that one register holds the handle across the walk: made of
+        // the handle here, the scan kept one register more across its walk,
+        // three instructions a scan, and walked through the handle beside
+        // the answer, four a key of the work probe's (`scripts/cost.sh`,
+        // read by instruction).
         let entered = self.enter();
-        let r = self.scan_in(from, limit, f);
+        let r = entered.r.scan_in(from, limit, f);
         entered.finish(r).map_err(crate::Error::from)
     }
 
@@ -42784,12 +43622,15 @@ impl Reader {
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
-        let entered = self.enter();
+        let entered = self.entered();
         self.note_read(true);
         self.zcensus_begin(true);
+        let view = self.view();
+        self.cursor_made();
         Cursor {
             r: self,
             rest: None,
+            view,
             entered: Some(entered),
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
@@ -43081,7 +43922,22 @@ impl Reader {
         let _ = self.fs();
         self.scan_tick(0, t);
         let t = self.tick_start();
-        let moved = self.sync_log() || self.fs().scan_keys.borrow().is_none();
+        // A scan from inside a scan's callback: the scan it is inside
+        // holds the handle's snapshot until its walk ends (`cache` below),
+        // which is how this one knows, and walks by it and by the handle's
+        // tables, which nothing from here may then move, the log's read
+        // first. Asked by the borrow of the snapshot every scan takes, made
+        // before the log's read and as one that may write, where it fails
+        // for this one: by a test of its own, the question was five
+        // instructions a scan (`scripts/cost.sh`, read by instruction).
+        // The log's read can only drop the snapshot, and then answers that
+        // it has moved as well, so whether there is one is asked here.
+        let Ok(keys) = self.fs().scan_keys.try_borrow_mut() else {
+            return self.scan_nested_of(from, limit, f);
+        };
+        let none = keys.is_none();
+        drop(keys);
+        let moved = self.sync_log() || none;
         // On the merge paths the keys created since the snapshot are filed
         // into its side runs by the scan, from the list the log read
         // keeps, and the log may have been read by another of this
@@ -43151,6 +44007,103 @@ impl Reader {
         self.scan_merged(from, limit, mc, unsealed, f)
     }
 
+    /// The handle has read the log past where it reads to now: it read
+    /// under `Dirty`, to the log's end, and reads under a commit again,
+    /// or it began an operation under a commit, read on from inside it
+    /// after its caller moved its isolation (`moved`), and is back in
+    /// the operation. Its snapshot, its tables and what it filed toward
+    /// them hold writes it no longer reads, a staged one among them, and
+    /// nothing in them says which: all of it is dropped and the log read
+    /// again from its start, as far as the handle reads. A scan under
+    /// `Latest` after one under `Dirty` answered the writer's staged
+    /// values out of the forms the first had built.
+    #[cold]
+    #[inline(never)]
+    fn log_behind(&self) -> bool {
+        self.fs().log_seen.set(0);
+        self.fs().snap_entries.set(0);
+        *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().snap_added.borrow_mut().clear();
+        self.fs().snap_stale.borrow_mut().clear();
+        self.drop_blocks_for(12);
+        self.sync_log();
+        true
+    }
+
+    /// A scan made from inside a scan's callback through the same handle
+    /// (`scan_body`).
+    ///
+    /// The scan it is inside is in the middle of its walk: it holds the
+    /// handle's snapshot of the unsealed keys and, where it walks by the
+    /// block cache, the table of the partition it is in, and it goes on
+    /// by both when the callback returns. So this scan reads the log no
+    /// further, settles nothing, refreshes no snapshot and makes no table
+    /// (each of those moved what the other held, and the first ended the
+    /// process: "RefCell already borrowed"). It walks the merge of the
+    /// sources, which holds nothing of the handle's across a callback,
+    /// over an order of the unsealed keys of its own
+    /// (`nested_snapshot`), with every value read where it lies under
+    /// the handle's watermark. It answers what the scan would outside the
+    /// callback, at the state and the commit the handle reads there; what
+    /// it gives up is the block cache's forms, and the advice, which stays
+    /// the outer scan's.
+    ///
+    /// Its callback is walked as a trait object, so that the walks below
+    /// are compiled for it once, here, and a scan outside any callback
+    /// keeps the one call of each that the compiler writes into it:
+    /// called from here as well with the caller's own type,
+    /// `scan_partitions` stood apart from every scan, thirty-five
+    /// instructions a scan (`scripts/cost.sh`).
+    #[inline(never)]
+    fn scan_nested(
+        &self,
+        from: &[u8],
+        limit: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<usize> {
+        let unsealed = self.nested_snapshot()?;
+        let mc = unsealed.cursor(from);
+        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
+            return self.scan_partitions(from, limit, mc, &unsealed, f);
+        }
+        self.scan_merged(from, limit, mc, &unsealed, f)
+    }
+
+    /// `scan_nested` for a callback of the caller's type, which it takes
+    /// by value, out of line and off the scan's path.
+    #[cold]
+    #[inline(never)]
+    fn scan_nested_of<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        self.scan_nested(from, limit, &mut f)
+    }
+
+    /// The unsealed keys in order for `scan_nested`: the frozen tables'
+    /// and the live one's as far as this handle reads it, with no value
+    /// copied, so that nothing in it is ever behind a write -- each key's
+    /// values are read through its table under the handle's watermark.
+    /// Kept for the state, the table and the length it was built over,
+    /// and built again where any of the three has moved.
+    fn nested_snapshot(&self) -> Result<std::sync::Arc<Snapshot>> {
+        let of: NestedOf = (
+            self.state().gen,
+            std::sync::Arc::as_ptr(self.mem()) as usize,
+            self.mem_len(),
+        );
+        if let Some((at, snap)) = self.fs().nested_keys.borrow().as_ref() {
+            if *at == of {
+                return Ok(snap.clone());
+            }
+        }
+        let snap = std::sync::Arc::new(self.build_snapshot(of.2)?);
+        *self.fs().nested_keys.borrow_mut() = Some((of, snap.clone()));
+        Ok(snap)
+    }
+
     /// PROTOTYPE: every cached block dropped, and the flag that says a
     /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
@@ -43173,6 +44126,8 @@ impl Reader {
             // A new state counts its own scans from zero, so the count
             // this handle last maintained at belongs to the old one.
             self.fs().scans_seen.set(0);
+            // The keys kept for scans inside a scan are the old state's.
+            *self.fs().nested_keys.borrow_mut() = None;
             if !stands {
                 self.fs().log_seen.set(0);
                 self.fs().snap_entries.set(0);
@@ -43196,8 +44151,11 @@ impl Reader {
         if self.understudy && self.opts.upkeep_yields {
             n = n.min(seen.saturating_add(UPKEEP_YIELD_ENTRIES));
         }
-        if seen >= n {
+        if seen == n {
             return moved;
+        }
+        if seen > n {
+            return self.log_behind();
         }
         let file = self.fs().cache_used.get();
         // A handle with no snapshot and no tables has nothing to file: the
@@ -43834,9 +44792,10 @@ impl Reader {
     /// walks every block of every partition at every pass a table is
     /// incomplete, a millisecond a pass at three million keys, and a
     /// burst's passes come a few batches apart; left while a commit is
-    /// posted, the burst held the writer for nothing (`docs/engine.md`). A
-    /// fill left is owed to the next pass (`FormsState::fill_owed`), which
-    /// is due by it whatever its commit added to the log.
+    /// posted, the burst held the writer for nothing
+    /// (`docs/measurements.md`, "The fill gives the upkeep back"). A fill
+    /// left is owed to the next pass (`FormsState::fill_owed`), which is
+    /// due by it whatever its commit added to the log.
     fn fill_deferred(&self) -> bool {
         self.understudy && self.shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_POSTED != 0
     }
@@ -43848,7 +44807,8 @@ impl Reader {
     /// before it standing and the pass published; the fill goes on at the
     /// thread's next pass. Waited out, the fill built 143 forms a pass at
     /// ten million keys under 1.25 GiB, and E's scans waited 735 ms of
-    /// 6.7 s on them (`docs/engine.md`). Off the thread, never.
+    /// 6.7 s on them (`docs/measurements.md`, "The fill gives the upkeep
+    /// back"). Off the thread, never.
     fn fill_wanted(&self) -> bool {
         self.understudy
             && !self.opts.upkeep_yields
@@ -43919,9 +44879,9 @@ impl Reader {
             return true;
         }
         if !self.understudy {
-            if self.depth.get() >= WRITER_OP {
+            if self.depth_plain() >= WRITER_OP {
                 let _ = self.build_rest();
-            } else if self.depth.get() == 1 {
+            } else if self.depth_plain() == 1 {
                 self.rest_ahead();
             }
             return false;
@@ -45139,7 +46099,7 @@ impl Reader {
     /// whether the block is held as a copy too, the entries reads have
     /// taken from it since it was written, and the cheap form's shape.
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
-        let _e = self.enter();
+        let _e = self.entered();
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
@@ -45169,7 +46129,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forget_form_unretracted(&self, key: &[u8]) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
@@ -45198,7 +46158,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn published_kind(&self, key: &[u8]) -> Option<&'static str> {
-        let _e = self.enter();
+        let _e = self.entered();
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
@@ -45224,7 +46184,7 @@ impl Reader {
     /// EXPERIMENT: the canonical forms table's size: forms held, their
     /// bytes, how many walks took one, and whether the table is complete.
     pub fn canonical_forms(&self) -> (usize, usize, usize, bool) {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         let forms = st
             .forms
@@ -45249,7 +46209,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn published_form_bytes(&self) -> [usize; 4] {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         let (mut recorded, mut len, mut cap) = (0, 0, 0);
         for slot in st.forms.iter().flat_map(|f| f.iter()) {
@@ -48953,7 +49913,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn holders_of(&self, key: &[u8]) -> [bool; 3] {
-        let _e = self.enter();
+        let _e = self.entered();
         let unsealed = self.mem().slot_of(key, usize::MAX).is_some()
             || self
                 .frozen()
@@ -48977,7 +49937,7 @@ impl Reader {
     #[doc(hidden)]
     pub fn debug_key(&self, key: &[u8]) -> String {
         use std::fmt::Write as _;
-        let _e = self.enter();
+        let _e = self.entered();
         let mut out = String::new();
         let mem = self.mem();
         let live = mem.slot_of(key, usize::MAX);
@@ -49131,7 +50091,7 @@ impl Reader {
     }
 
     pub fn block_cache_kinds(&self) -> (usize, usize, usize, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut clean, mut sparse, mut copies, mut wide) = (0usize, 0usize, 0usize, 0usize);
         for t in self.fs().tables.borrow().iter() {
             for c in t.borrow().iter().flat_map(|t| t.slots.iter()).flatten() {
@@ -49154,7 +50114,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_packed(&self) -> (usize, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut packed, mut copies) = (0usize, 0usize);
         for t in self.fs().tables.borrow().iter() {
             for c in t.borrow().iter().flat_map(|t| t.slots.iter()).flatten() {
@@ -49170,7 +50130,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_identity(&self) -> (usize, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut claimed, mut holds) = (0usize, 0usize);
         for t in self.fs().tables.borrow().iter() {
             for t in t.borrow().iter() {
@@ -49190,7 +50150,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn drop_forms(&mut self) {
-        std::mem::forget(self.enter());
+        std::mem::forget(self.entered());
         let op = Op(self);
         self.drop_blocks_for(9);
         drop(op);
@@ -49205,7 +50165,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forget_forms_unretracted(&mut self) {
-        std::mem::forget(self.enter());
+        std::mem::forget(self.entered());
         let op = Op(self);
         for t in self.fs().tables.borrow().iter() {
             *t.borrow_mut() = None;
@@ -49221,7 +50181,7 @@ impl Reader {
     /// PROTOTYPE: the cache's size, for a measurement: blocks held and
     /// bytes of keys and values in them.
     pub fn block_cache_size(&self) -> (usize, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut clean, mut sparse, mut copies, mut wide, mut bytes) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
         // The bytes the cache counts itself holding are the contents', or
@@ -49273,7 +50233,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_mapped_share(&self) -> Option<(f64, f64)> {
-        let _e = self.enter();
+        let _e = self.entered();
         let (mut recs_at, mut recs_of) = (0f64, 0f64);
         let (mut ord_at, mut ord_of) = (0f64, 0f64);
         for s in self.segs().iter().filter(|s| s.level > 0) {
@@ -49304,7 +50264,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn cache_place(&self, page_cache: u64) -> (u64, u64, i64, usize) {
-        let _e = self.enter();
+        let _e = self.entered();
         let (place, copies) = self.copies_place(page_cache);
         (
             place,
@@ -49327,12 +50287,12 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_tables_complete(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.fs().tables_complete.get()
     }
 
     pub fn block_cache_bytes(&self) -> usize {
-        let _e = self.enter();
+        let _e = self.entered();
         self.fs().cache_bytes.get()
     }
 
@@ -49342,14 +50302,14 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_binds(&self) -> bool {
-        let _e = self.enter();
+        let _e = self.entered();
         self.cache_binds()
     }
 
     /// PROTOTYPE: the most bytes any one built block holds, the slack a
     /// budget allows since the block in hand is never shed.
     pub fn block_cache_largest(&self) -> usize {
-        let _e = self.enter();
+        let _e = self.entered();
         self.fs()
             .tables
             .borrow()
@@ -49371,7 +50331,7 @@ impl Reader {
     /// PROTOTYPE: how many blocks the cache holds as wide, for a test to
     /// hold the count that makes one to its definition.
     pub fn block_cache_wide(&self) -> usize {
-        let _e = self.enter();
+        let _e = self.entered();
         self.fs()
             .tables
             .borrow()
@@ -49416,7 +50376,7 @@ impl Reader {
     /// as the census does, so it is read where a pass is not timed, or
     /// where the pass it precedes is a probe's.
     pub fn forms_by_partition(&self) -> Vec<String> {
-        let _e = self.enter();
+        let _e = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
         let fs = self.fs();
@@ -49460,7 +50420,7 @@ impl Reader {
     }
 
     fn memory_census_with(&self, handed: &[std::sync::Arc<MemTable>]) -> Vec<(String, u64)> {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         let fs = self.fs();
         let mut seen = CensusSeen::default();
@@ -49479,7 +50439,12 @@ impl Reader {
         );
         let (mut tables, mut blocks, mut aux) = (0u64, 0u64, 0u64);
         for cell in fs.tables.borrow().iter() {
-            let held = cell.borrow();
+            // A table a scan's walk holds, where the census is taken from
+            // its callback (`scan_body`), is not counted: tried, where a
+            // borrow ended the process.
+            let Ok(held) = cell.try_borrow() else {
+                continue;
+            };
             let Some(t) = held.as_ref() else { continue };
             tables += 1;
             blocks += t.slots.len() as u64;
@@ -50390,7 +51355,7 @@ impl Reader {
     /// each extent carries its record count (`Ext::count`, format v5), so no
     /// block is read. The memtable keeps a live count per key.
     pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
-        let entered = self.enter();
+        let entered = self.entered();
         let r = self.count_in(key);
         entered.finish(r).map_err(crate::Error::from)
     }
@@ -50502,12 +51467,12 @@ impl Reader {
     /// Keys held by the unsealed sources: the live memtable and, while a
     /// seal is in flight, the frozen one. A key in both counts twice.
     pub fn unsealed_keys(&self) -> usize {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.mem().len() + self.frozen().iter().map(|f| f.len()).sum::<usize>()
     }
 
     pub fn levels(&self) -> (usize, usize) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         (self.segs().len() - self.l0_len(), self.l0_len())
     }
 
@@ -50948,7 +51913,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_hot_asks_in(&self) -> bool {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs().iter().filter(|s| s.level > 0).all(|seg| {
             match seg.z_hot_asked.load(AtomicOrdering::Relaxed) {
                 HOT_ASKED_RAW => seg.records_resident() >= HOT_RAW_RESIDENT,
@@ -50975,7 +51940,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn drop_record_pages(&self) -> u64 {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let mut dropped = 0u64;
         for seg in self.segs() {
             let Some((_, len)) = seg.blob.0.record_region_place() else {
@@ -51139,6 +52104,7 @@ impl Db {
         );
         SealCounts::add(&self.shared.seal_counts.wal_rotations, 1);
         self.closed_wals.push(old_wal.path.clone());
+        self.prune_retired();
         if unsynced {
             // Pruned of the files the landings have retired, so a store
             // whose policy never syncs keeps a name per closed file still
@@ -51238,7 +52204,12 @@ impl Db {
                     }
                     SealCounts::add(&self.shared.seal_counts.loose_synced, 1);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Retired by a landing: covered by a durable manifest.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && self.shared.covered_retired(&p) => {}
+                // Gone and covered by nothing: the log lost frames it held.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(self.keep_lost(e)),
                 Err(e) => return Err(e),
             }
             self.loose_wals.remove(0);
@@ -51382,6 +52353,24 @@ impl Db {
         Ok(())
     }
 
+    /// The segment work's notes of what it retired (`Shared::note_retired`)
+    /// cut to the names the writer tracks, the loose log files and loose
+    /// runs': a note of any other name answers no look of the writer's.
+    fn prune_retired(&self) {
+        let mut r = self
+            .shared
+            .retired_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if r.is_empty() {
+            return;
+        }
+        r.retain(|n| {
+            self.loose_wals.iter().any(|p| p.file_name() == Some(n))
+                || self.loose_runs.iter().any(|l| l.tmp.file_name() == Some(n))
+        });
+    }
+
     /// The names a failed directory barrier was for, each given a guard,
     /// and the directory synced again: where a rotation owes its barrier,
     /// the live log file and the files rotations closed loose, any of
@@ -51416,15 +52405,32 @@ impl Db {
         let mut made = 0u64;
         let r = (|| -> Result<()> {
             for n in &names {
-                // A loose file or run a landing has retired since is
-                // covered by a durable segment, and needs no name.
-                if !vault::exists(n) {
-                    continue;
-                }
                 if fail == GUARD_FAIL_LINK {
                     return Err(err("injected: a guard's link failed"));
                 }
-                vault::guard(n)?;
+                // A test's: the file taken away between the list and the
+                // link, by a landing or by someone else.
+                if (fail == GUARD_RETIRED || fail == GUARD_REMOVED)
+                    && (self.loose_wals.contains(n) || self.loose_runs.iter().any(|r| r.tmp == *n))
+                {
+                    if fail == GUARD_RETIRED {
+                        self.shared.note_retired(n);
+                    }
+                    let _ = vault::remove_file(n);
+                }
+                // A loose file or run a landing retired, before the link or
+                // while it was made, is covered by a durable manifest and
+                // needs no name; one the segment work's mark does not cover
+                // is a name lost, whoever took it, and kept.
+                match vault::guard(n) {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && self.shared.covered_retired(n) =>
+                    {
+                        continue;
+                    }
+                    r => r?,
+                }
                 made += 1;
             }
             if fail == GUARD_FAIL_SYNC {
@@ -52302,6 +53308,7 @@ impl Db {
                 fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
                 fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
                 dir_guards: AtomicU64::new(0),
+                retired_names: std::sync::Mutex::new(Vec::new()),
                 fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
                 maint_err: AtomicPtr::new(std::ptr::null_mut()),
                 maint_stop: std::sync::atomic::AtomicBool::new(false),
@@ -52412,8 +53419,13 @@ impl Db {
                 line,
                 depth: std::cell::Cell::new(0),
                 isolation: std::cell::Cell::new(Isolation::Dirty),
+                asked: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
+                moved: std::cell::Cell::new(None),
+                moved_under: std::cell::RefCell::new(Vec::new()),
+                rests_broken: std::cell::RefCell::new(Vec::new()),
+                cursors: std::cell::Cell::new(0),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts,
@@ -53283,8 +54295,10 @@ impl Db {
             }
             replay_log_bytes += tmp_len.unwrap_or(0);
             let named = live.iter().any(|n| Db::name_id(n) == Some(id));
-            // A run whose note does not read is placed by the piece name its close linked to it
-            // where one stands -- the close rewrites the note's page -- and
+            // A run whose note does not read is placed by the piece name its
+            // close linked to it where one stands and its walk, held to its
+            // markers' CRCs, read its section whole -- never a seeded run's,
+            // whose seed was in the note (`SegmentWriter::walk_run`) -- and
             // otherwise held nothing a returned sync covered
             // (`run_refusals`): it stands past where the history ends, and
             // goes with the runs that stand past it, once every run is
@@ -53529,6 +54543,10 @@ impl Db {
         // out of the page cache, after a process kill, as readily as off
         // the device, so none of them is known durable.
         let mut applied: Vec<bool> = Vec::with_capacity(wal_ids.len());
+        // The sequence each file's records end below, as the walk leaves
+        // it: what a slot must cover before it says the file is not needed
+        // (`Maint::retiring_wals`).
+        let mut file_ends: Vec<u64> = Vec::with_capacity(wal_ids.len());
         // The commits replay applied of each file, for the count
         // `SyncPolicy::EveryN` keeps (`Db::unsynced`): a commit's frame
         // takes the number behind its last record's, so a record whose
@@ -53566,7 +54584,12 @@ impl Db {
         let mut link = None;
         let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
         for (i, &id) in wal_ids.iter().enumerate() {
-            Wal::link_from_slot(slot_link, id, &mut link);
+            Wal::link_from_slot(
+                slot_link,
+                i.checked_sub(1).map(|b| wal_ids[b]),
+                id,
+                &mut link,
+            )?;
             let mut commits = 0u32;
             let (next, valid, ended) = Wal::replay(
                 &Db::wal_path(dir, id),
@@ -53628,6 +54651,7 @@ impl Db {
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
+            file_ends.push(next);
             replayed_commits.push(commits);
             from = next;
             valid_len = valid;
@@ -53900,12 +54924,19 @@ impl Db {
             .collect();
         // Older WALs are kept, not swept: their records are in the
         // memtable and the memtable is not durable. They retire at the
-        // next seal, when a named segment covers them.
-        let retiring: Vec<PathBuf> = wal_ids
+        // next seal, when a named segment covers them; each with the
+        // sequence its records end below, which a slot covers before it
+        // says the file is not needed.
+        let retiring: Vec<RetiringWal> = wal_ids
             .iter()
+            .zip(&file_ends)
             .rev()
             .skip(1)
-            .map(|&id| Db::wal_path(dir, id))
+            .map(|(&id, &end)| RetiringWal {
+                path: Db::wal_path(dir, id),
+                end,
+                found: true,
+            })
             .collect();
         let wal_id = wal_ids.last().copied().unwrap_or(0);
         let wal_path = Db::wal_path(dir, wal_id);
@@ -54240,6 +55271,7 @@ impl Db {
             fail_seal_sync: std::sync::atomic::AtomicBool::new(false),
             fail_dir_barrier: std::sync::atomic::AtomicBool::new(false),
             dir_guards: AtomicU64::new(0),
+            retired_names: std::sync::Mutex::new(Vec::new()),
             fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
             maint_err: AtomicPtr::new(std::ptr::null_mut()),
             maint_stop: std::sync::atomic::AtomicBool::new(false),
@@ -54348,8 +55380,13 @@ impl Db {
             line,
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
+            asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            moved: std::cell::Cell::new(None),
+            moved_under: std::cell::RefCell::new(Vec::new()),
+            rests_broken: std::cell::RefCell::new(Vec::new()),
+            cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts,
@@ -55482,7 +56519,7 @@ impl Db {
         // before anything is removed.
         let mut link = None;
         for (i, &id) in chain.iter().enumerate() {
-            Wal::link_from_slot(slot_link, id, &mut link);
+            Wal::link_from_slot(slot_link, i.checked_sub(1).map(|b| chain[b]), id, &mut link)?;
             let (next, _, e) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
@@ -57876,8 +58913,18 @@ impl Db {
     fn note_loose_run(&mut self, run: LooseRun) -> Result<()> {
         self.loose_runs.retain(|r| vault::exists(&r.tmp));
         if !vault::exists(&run.tmp) {
-            // Landed and named already: durable, and nothing's to sync.
-            return Ok(());
+            // Landed and named already: durable, and nothing's to sync. A
+            // name the landing did not retire is one lost.
+            if self.shared.covered_retired(&run.tmp) {
+                return Ok(());
+            }
+            return Err(self.keep_lost(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "{}: a run's temp name gone that no landing retired",
+                    run.tmp.display()
+                ),
+            )));
         }
         self.loose_runs.push(run);
         self.wal_after_loose_run()
@@ -58707,7 +59754,7 @@ impl Db {
                 // Published as what a state with this frozen table reads:
                 // no live entry over the copies as its bases, this one and
                 // every other frozen table's, so only once each has one.
-                let entered = r.enter();
+                let entered = r.entered();
                 let st = r.state();
                 let bases: Option<Vec<_>> =
                     if st.frozen.iter().any(|f| std::sync::Arc::ptr_eq(f, &mem)) {
@@ -60180,7 +61227,7 @@ impl Db {
     /// was committed, and stays as it read it.
     pub fn reader(&self) -> crate::Result<Reader> {
         if self.opts.put_in_place {
-            let _e = self.enter();
+            let _e = self.entered();
             let mem = self.mem();
             if !mem.ordered && mem.log_len() > mem.committed_at().0 {
                 return Err(crate::Error::from(err(
@@ -60511,7 +61558,7 @@ impl Reader {
     /// own asks for its own. The table grows past its first 256 slots as
     /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
     pub fn reader(&self) -> crate::Result<Reader> {
-        let _e = self.enter();
+        let _e = self.entered();
         self.new_reader(true).map_err(crate::Error::from)
     }
 
@@ -60553,8 +61600,13 @@ impl Reader {
             line: SlotLine::of(&self.shared.readers, None, pin_slot),
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
+            asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            moved: std::cell::Cell::new(None),
+            moved_under: std::cell::RefCell::new(Vec::new()),
+            rests_broken: std::cell::RefCell::new(Vec::new()),
+            cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -60614,8 +61666,13 @@ impl Reader {
                 line: SlotLine::of(&self.shared.readers, Some(slot), None),
                 depth: std::cell::Cell::new(0),
                 isolation: std::cell::Cell::new(Isolation::Dirty),
+                asked: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
+                moved: std::cell::Cell::new(None),
+                moved_under: std::cell::RefCell::new(Vec::new()),
+                rests_broken: std::cell::RefCell::new(Vec::new()),
+                cursors: std::cell::Cell::new(0),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts: self.opts.clone(),
@@ -60745,8 +61802,13 @@ impl Reader {
             line: SlotLine::of(&self.shared.readers, Some(slot), None),
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Latest),
+            asked: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            moved: std::cell::Cell::new(None),
+            moved_under: std::cell::RefCell::new(Vec::new()),
+            rests_broken: std::cell::RefCell::new(Vec::new()),
+            cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -62286,6 +63348,21 @@ impl Db {
             GUARD_FAIL_LINK
         } else {
             GUARD_FAIL_SYNC
+        };
+    }
+
+    /// A test's: at the next guarding of the names a failed directory
+    /// barrier was for, each loose log file and loose run's temp name, the
+    /// names a landing retires, is taken away
+    /// before its link: retired as a landing retires it (`by_store`), or
+    /// removed by someone else (`Db::guard_names`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn take_guarded_names(&mut self, by_store: bool) {
+        self.fail_guard = if by_store {
+            GUARD_RETIRED
+        } else {
+            GUARD_REMOVED
         };
     }
 
@@ -64939,7 +66016,7 @@ const UPKEEP_ALERT: std::time::Duration = std::time::Duration::from_millis(100);
 /// after a lent batch it files and builds, against how often its passes
 /// re-read the entries the writer is rewriting, each re-read an ownership
 /// the writer's next update pays for. Priced in one process over a sweep
-/// of lengths (`docs/engine.md`).
+/// of lengths (`docs/measurements.md`, "Threads and publishing").
 const UPKEEP_ALERT_POLL_US: u32 = 200;
 const UPKEEP_WAKE_WRITES: usize = 256;
 /// How long the upkeep thread finds nothing lent to file before it sleeps
@@ -65715,8 +66792,13 @@ impl Reader {
             line: SlotLine::of(&self.shared.readers, None, pin_slot),
             depth: std::cell::Cell::new(0),
             isolation: std::cell::Cell::new(Isolation::Dirty),
+            asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            moved: std::cell::Cell::new(None),
+            moved_under: std::cell::RefCell::new(Vec::new()),
+            rests_broken: std::cell::RefCell::new(Vec::new()),
+            cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -65906,7 +66988,7 @@ impl Reader {
         // Pinned, and the state held, for the pass: what it walks is not
         // freed under it, and one state answers for all of it. A table a
         // landing retires from here on is this pass's to hold.
-        std::mem::forget(self.enter());
+        std::mem::forget(self.entered());
         let op = Op(self);
         self.fs()
             .pass_landed
@@ -66551,7 +67633,7 @@ impl Db {
             out
         };
         let (replaced_kept, table_lives) = {
-            let _e = self.enter();
+            let _e = self.entered();
             let st = self.state();
             (st.replaced().len(), st.lives)
         };
@@ -66615,7 +67697,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn level0_facts_walked(&self) -> (u64, u64) {
-        let _entered = self.enter();
+        let _entered = self.entered();
         let l0 = self.segs().iter().filter(|s| s.level == 0);
         let (walked, all) = l0.fold((0u64, 0u64), |(w, a), s| {
             (
@@ -66631,7 +67713,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn segments_checked_as_read(&self) -> u64 {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs()
             .iter()
             .filter(|s| s.lazy.as_ref().is_some_and(|l| l.keys.is_some()))
@@ -66666,7 +67748,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn key_piece_asks(&self) -> u64 {
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.segs()
             .iter()
             .filter_map(|s| s.lazy.as_ref().and_then(|l| l.keys.as_ref()))
@@ -66786,7 +67868,7 @@ impl Db {
     /// the store's life, copies given back, and the bytes of the copies
     /// the live segments hold now (`Options::heads_owned`).
     pub fn heads_owned_counts(&self) -> (u64, u64, u64) {
-        let _e = self.r.enter();
+        let _e = self.r.entered();
         let bytes: usize = self.r.segs().iter().map(|s| s.heads_bytes()).sum();
         (
             self.shared.heads_events[0].load(AtomicOrdering::Relaxed),
@@ -67083,7 +68165,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn upkeep_abandon_state(&self) -> (bool, usize, u64, u64) {
-        let _e = self.enter();
+        let _e = self.entered();
         let st = self.state();
         (
             self.shared.abandon_at.load(AtomicOrdering::Acquire) != u64::MAX,
@@ -68646,9 +69728,9 @@ impl<'s> BuildCtx<'s> {
         let floor = BuildCtx::overlay_count(table, b);
         // The runs cover the block when their entries over it are most of
         // its keys: three quarters, a fraction the walk-against-copy
-        // pricing in `docs/engine.md` puts between. The snapshot has to
-        // carry its chains for the walk to stream them, and so does each
-        // base that has keys over the block.
+        // pricing in `docs/measurements.md`, "Reading", puts between. The
+        // snapshot has to carry its chains for the walk to stream them,
+        // and so does each base that has keys over the block.
         let over: usize = live
             + frozen
             + table
@@ -70418,6 +71500,19 @@ const HOT_RAW_ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// again (`Options::zpages_drop_again`): time for the writeback the first
 /// advice started to end, a few megabytes a file.
 const REDROP_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+/// The second drops an ordered index is asked at the most: the first, and
+/// one again, after twice the last wait, each time the kernel's count after
+/// finds the index's pages dirty or under writeback (`Seg::redrop_ord_pages`),
+/// which the advice skips. Under another process's writes the device's queue
+/// can hold the first advice's writeback past a second. The bound is drawn
+/// from the kernel's writeback clock: a dirty page is started by the
+/// flusher once it is `dirty_expire_centisecs` old, at a flusher's wake
+/// every `dirty_writeback_centisecs`, 30 s and 5 s by default, so the sixth
+/// ask, 1 + 2 + 4 + 8 + 16 + 32 = 63 s after the first drop, comes past
+/// every page's start whatever the advice did, and a page still so held
+/// then waits for nothing the store can outwait. A page held for another
+/// reason -- mapped, or locked by a read -- owes nothing.
+const REDROP_ASKS: u32 = 6;
 const HOT_RAW_HOLD: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The share of a partition's records the page cache must hold for a build
@@ -70546,6 +71641,30 @@ impl Drop for SyncHelper {
     }
 }
 
+/// A log file waiting to retire (`Maint::retiring_wals`).
+struct RetiringWal {
+    path: PathBuf,
+    /// The sequence its records end below: zero for a seal's, which the
+    /// slot its landing writes covers, and for a file the open left, where
+    /// the open's walk ended it.
+    end: u64,
+    /// Whether the open found it, before the live file: removed at its
+    /// retirement, never kept as the spare. Past where the open's walk of
+    /// such a file ended, its bytes are no history this open read, and
+    /// they can be a life's that a power cut took back: that life retired
+    /// the file, rotated the log into it under the next id and wrote
+    /// frames there, and the cut lost the renames and kept the bytes,
+    /// under the file's old name. This life gives out the same ids, and a
+    /// rotation into the file as the spare made those frames this log's,
+    /// under that id's seed, which a cut that lost the rotation's header
+    /// then read as history: commits no returned call made, or a run's
+    /// numbers taken twice. The live file is cut at its walk's end and
+    /// synced at the open, and a file this life rotated into holds this
+    /// life's frames and the ones of the file's own id before them, which
+    /// no later id's seed verifies.
+    found: bool,
+}
+
 struct Maint {
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
@@ -70623,14 +71742,22 @@ struct Maint {
     /// replayed them into a memtable that lives only in memory. Both were
     /// the same mistake: treating "the data is somewhere" as "the data is
     /// durable somewhere a reopen can find".
-    retiring_wals: Vec<PathBuf>,
+    ///
+    /// Each with the sequence its records end below, and whether the
+    /// open found it (`RetiringWal`). A slot says a file is not needed
+    /// only once it covers that sequence (`slot_needs_log`).
+    retiring_wals: Vec<RetiringWal>,
     /// The log file the next slot needs (`Manifest::needs_log`): one past
-    /// every log file that has retired or waits to, raised at each slot's
-    /// write before the retirement that slot licenses (`slot_needs_log`).
-    /// Raised past a file that waits for a later slot it says only that
-    /// the file is not needed, which weakens the open's check and never
-    /// refuses a store; left below one a slot licenses, an open after the
-    /// retirement would refuse the store that slot is.
+    /// every log file that has retired or waits to behind a slot that
+    /// covers its records, raised at each slot's write before the
+    /// retirement that slot licenses (`slot_needs_log`). Left below one a
+    /// slot licenses, an open after the retirement would refuse the store
+    /// that slot is. Raised past a file whose records the slot does not
+    /// cover -- one the open left, its replayed table not yet sealed --
+    /// the slot hands the walk on to a file after it, and the file is held
+    /// to the history walked before it, which a lost removal and a spare
+    /// taken leave as another file's: the open refused a store the engine
+    /// wrote (seed 20010071 under a cipher).
     needs_log: u64,
     /// The WAL sequence every live segment covers between them: the live
     /// set's bound, raised when a seal's segments are published to readers
@@ -70897,9 +72024,10 @@ struct Maint {
     /// has come, whatever the census counted (`z_sparse_now`).
     z_form_read: bool,
     /// The partitions owed a second drop of their ordered index
-    /// (`Options::zpages_drop_again`), by name, and when each is due on the
-    /// controller's clock (`z_redrop_look`).
-    z_redrop: Vec<(String, std::time::Duration)>,
+    /// (`Options::zpages_drop_again`), by name, when each is due on the
+    /// controller's clock, and the second drops it has been asked
+    /// (`z_redrop_look`, `REDROP_ASKS`).
+    z_redrop: Vec<(String, std::time::Duration, u32)>,
     /// When the conversion's last look ended and how long it took, by the
     /// wall: the next waits a hundred times that, so that a look, which
     /// solves the model once for each move it prices, is a hundredth of a
@@ -72376,7 +73504,7 @@ impl Maint {
         r: Reader,
         dir: &Path,
         covered_seq: u64,
-        retiring_wals: Vec<PathBuf>,
+        retiring_wals: Vec<RetiringWal>,
         manifest_seq: u64,
         slot: SlotChoice,
         needs_log: u64,
@@ -72602,7 +73730,7 @@ impl Maint {
 
     /// The guard of one of this handle's operations: see `Op`.
     fn op(&self) -> Op {
-        std::mem::forget(self.r.enter());
+        std::mem::forget(self.r.entered());
         Op(&self.r)
     }
 
@@ -73173,7 +74301,7 @@ impl Maint {
     ) -> Result<()> {
         // The log files this landing retires counted before the slot that
         // licenses their retirement is written.
-        self.slot_needs_log(&wal);
+        self.slot_needs_log(&wal, self.covered_seq);
         if self.pending_on() && !self.pending.is_empty() {
             // The slot named this seal's segments at its readable landing
             // (`land_readable`); they are durable now, and the next publish
@@ -73203,7 +74331,12 @@ impl Maint {
         // publish, whose slot names the segments durable (`retire_covered`):
         // a slot that still says pending with the WAL gone would leave the
         // open's fallback nothing to replay.
-        self.retiring_wals.extend(wal);
+        self.retiring_wals
+            .extend(wal.into_iter().map(|path| RetiringWal {
+                path,
+                end: 0,
+                found: false,
+            }));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
             self.retire_covered();
@@ -73219,7 +74352,25 @@ impl Maint {
     /// one WAL kept as the spare where the writer recycles one.
     fn retire_covered(&mut self) {
         let _io = self.r.unlend();
-        for old in std::mem::take(&mut self.retiring_wals) {
+        for RetiringWal {
+            path: old,
+            end,
+            found,
+        } in std::mem::take(&mut self.retiring_wals)
+        {
+            debug_assert!(
+                end <= self.covered_seq,
+                "a log file retires ahead of the seal that covers it: {} ends at {end}, the live set covers {}",
+                old.display(),
+                self.covered_seq
+            );
+            self.shared.note_retired(&old);
+            // A file the open found before the live one is no spare
+            // (`RetiringWal::found`).
+            if found {
+                let _ = vault::remove_file(old);
+                continue;
+            }
             // One spare is enough for the common shape, a seal landed
             // before the next rotation; a table handed beside a seal in
             // flight retires two WALs at one landing, and the second is
@@ -73246,6 +74397,7 @@ impl Maint {
             let _ = vault::remove_file(old);
         }
         for tmp in std::mem::take(&mut self.retiring_tmps) {
+            self.shared.note_retired(&tmp);
             let _ = vault::remove_file(tmp);
         }
     }
@@ -74569,7 +75721,7 @@ impl Maint {
                 |n| n.checked_sub(1),
             );
         }
-        let needs_log = self.slot_needs_log(&[]);
+        let needs_log = self.slot_needs_log(&[], covered);
         let f = manifest_write_slot_unsynced(
             &self.dir,
             to,
@@ -74586,10 +75738,17 @@ impl Maint {
     }
 
     /// The log file the slot about to be written needs (`needs_log`),
-    /// raised past every log file waiting to retire and past `also`, the
-    /// ones the caller is about to hand to the retirement.
-    fn slot_needs_log(&mut self, also: &[PathBuf]) -> u64 {
-        for p in self.retiring_wals.iter().chain(also) {
+    /// raised past every log file waiting to retire whose records
+    /// `covered`, what the slot covers, reaches, and past `also`, the ones
+    /// the caller is about to hand to the retirement, which its landing
+    /// covers.
+    fn slot_needs_log(&mut self, also: &[PathBuf], covered: u64) -> u64 {
+        let waiting = self
+            .retiring_wals
+            .iter()
+            .filter(|w| w.end <= covered)
+            .map(|w| &w.path);
+        for p in waiting.chain(also) {
             if let Some(id) = Db::wal_id_of(p) {
                 self.needs_log = self.needs_log.max(id + 1);
             }
@@ -75182,15 +76341,15 @@ impl Maint {
     /// keys under 1 GiB began six seconds into its reads, the builder at
     /// the load's last five builds and then the warms of 29 files, with no
     /// look made until it was through and no rent before the second look
-    /// (`docs/engine.md`). The look prices and names the partition whose
-    /// move is due, and the build is started here, outside what the look is
-    /// timed by, where the builder is free and has nothing of the store's
-    /// own due it. A move left due -- the builder busy, or the look having
-    /// started another -- looks again at the first turn that could start
-    /// it, without waiting out the period (`z_conv_waits`). At that store a
-    /// look over 29 partitions took half a millisecond at the median and
-    /// 2.4 at the most, the thread's CPU the same, and a start 0.07
-    /// (`SUPDB_ZPAGES_TRACE`, the `look` line).
+    /// (`docs/measurements.md`, "The stride form"). The look prices and
+    /// names the partition whose move is due, and the build is started
+    /// here, outside what the look is timed by, where the builder is free
+    /// and has nothing of the store's own due it. A move left due -- the
+    /// builder busy, or the look having started another -- looks again at
+    /// the first turn that could start it, without waiting out the period
+    /// (`z_conv_waits`). At that store a look over 29 partitions took half
+    /// a millisecond at the median and 2.4 at the most, the thread's CPU
+    /// the same, and a start 0.07 (`SUPDB_ZPAGES_TRACE`, the `look` line).
     fn z_convert_tick(&mut self) {
         let now = self.z_now();
         let may_start = self.zbuild.is_none() && {
@@ -75745,13 +76904,13 @@ impl Maint {
         for s in &segs {
             let noted = s.z_drop_noted.swap(false, AtomicOrdering::AcqRel);
             if noted || (owe_all && s.z.get().is_some()) {
-                self.z_redrop.retain(|(name, _)| *name != s.name);
+                self.z_redrop.retain(|(name, _, _)| *name != s.name);
                 self.z_redrop
-                    .push((s.name.clone(), now.saturating_add(REDROP_AFTER)));
+                    .push((s.name.clone(), now.saturating_add(REDROP_AFTER), 0));
             }
         }
         let mut left = Vec::with_capacity(self.z_redrop.len());
-        for (name, due) in std::mem::take(&mut self.z_redrop) {
+        for (name, due, asked) in std::mem::take(&mut self.z_redrop) {
             let Some(seg) = segs.iter().find(|s| s.name == name) else {
                 continue;
             };
@@ -75764,21 +76923,37 @@ impl Maint {
                 || self.z_hot_fill_asks.iter().any(|(lo, _)| *lo == seg.lo)
                 || self.z_hot_ask.as_ref().is_some_and(|(lo, _)| *lo == seg.lo);
             if now < due || held {
-                left.push((name, due));
+                left.push((name, due, asked));
                 continue;
             }
-            let (before, after) = seg.redrop_ord_pages(&self.dir);
+            let (before, after, mut busy) = seg.redrop_ord_pages(&self.dir);
+            if self.opts.inject().is_some_and(|i| i.take_redrop_busy()) {
+                busy = busy.max(1);
+            }
+            let asked = asked + 1;
             let ev = &self.shared.z;
             zfile::ZEvents::add(&ev.raw_redrops, 1);
             zfile::ZEvents::add(&ev.raw_redrop_before, before);
             zfile::ZEvents::add(&ev.raw_redrop_after, after);
+            zfile::ZEvents::add(&ev.raw_redrop_busy, busy);
+            if busy > 0 {
+                if asked < REDROP_ASKS {
+                    zfile::ZEvents::add(&ev.raw_redrops_owed, 1);
+                    let wait = REDROP_AFTER.saturating_mul(1 << asked);
+                    left.push((name, now.saturating_add(wait), asked));
+                } else {
+                    zfile::ZEvents::add(&ev.raw_redrops_short, 1);
+                }
+            }
             if self.z_trace {
                 eprintln!(
-                    "zredrop t={:.1} {} ord_kb {} -> {}",
+                    "zredrop t={:.1} {} ord_kb {} -> {} busy {} ask {}",
                     now.as_secs_f64(),
                     seg.name,
                     before >> 10,
-                    after >> 10
+                    after >> 10,
+                    busy,
+                    asked
                 );
             }
         }
@@ -77048,7 +78223,7 @@ impl Maint {
             let _op = self.op();
             (
                 self.z_generation(),
-                self.z_report_take(),
+                self.z_report_take(self.zsel.reads_coverage()),
                 self.z_footprint(),
             )
         };
@@ -77234,11 +78409,15 @@ impl Maint {
     /// ten million keys under 1.25 GiB the drain's last two builds ahead
     /// were a ninth of the footprint and held the install 0.6 s.
     /// Read under the caller's pin.
-    fn z_report_take(&mut self) -> zselect::Build {
+    fn z_report_take(&mut self, stand_ins: bool) -> zselect::Build {
         let mut b = std::mem::take(&mut self.z_report);
-        let (mut attached, mut stand_in, mut coverable) = (0u64, 0u64, 0u64);
-        for s in self.segs().iter().filter(|s| s.level > 0) {
-            if s.z_declined.load(AtomicOrdering::Relaxed) != 0 {
+        let (mut attached, mut coverable) = (0u64, 0u64);
+        // The partitions with no form file attached, each of which may
+        // stand in for one: kept only where the step reads the coverage.
+        let stand_ins = stand_ins && self.opts.zpages_cover_resident();
+        let mut open: Vec<(usize, u64)> = Vec::new();
+        for (i, s) in self.segs().iter().enumerate() {
+            if s.level == 0 || s.z_declined.load(AtomicOrdering::Relaxed) != 0 {
                 continue;
             }
             let (h, r) = s.foot();
@@ -77246,17 +78425,27 @@ impl Maint {
             coverable = coverable.saturating_add(bytes);
             if s.z.get().is_some() {
                 attached = attached.saturating_add(bytes);
-            } else if self.opts.zpages_cover_resident()
-                && (self.z_building_ahead(&s.name) || self.z_covers_resident(s))
-            {
-                stand_in = stand_in.saturating_add(bytes);
+            } else if stand_ins {
+                open.push((i, bytes));
             }
         }
-        let covered = if stands_in(attached, coverable) {
-            attached.saturating_add(stand_in)
-        } else {
-            attached
-        };
+        // Whether a partition stands in is asked once the sums say the
+        // answer counts: beside form files attached for half the footprint
+        // (`stands_in`), in a step that reads the coverage. Asked of every
+        // partition at every step, as it was, the look at what is resident
+        // (`z_covers_resident`) walked the records of a store whose form
+        // files had gone, all of them ten times a second for an answer
+        // nothing read.
+        let mut stand_in = 0u64;
+        if stands_in(attached, coverable) {
+            for (i, bytes) in open {
+                let s = &self.segs()[i];
+                if self.z_building_ahead(&s.name) || self.z_covers_resident(s) {
+                    stand_in = stand_in.saturating_add(bytes);
+                }
+            }
+        }
+        let covered = attached.saturating_add(stand_in);
         b.coverage = if coverable == 0 {
             0.0
         } else {
@@ -77410,8 +78599,8 @@ impl Maint {
         // taken again once their files had landed, since the partitions had
         // not changed, so the store read the whole of C and B raw.
         let mut missing_keys = 0u64;
-        let mut uncovered_keys = 0u64;
         let mut on_disk_keys = 0u64;
+        let mut missing: Vec<(std::sync::Arc<Seg>, u64)> = Vec::new();
         for (seg, r, r2) in results {
             zfile::ZEvents::add(&ev.sampled, 1);
             let s = match r {
@@ -77434,22 +78623,19 @@ impl Maint {
             }
             let on = Db::z_on_disk(&self.dir, &seg.name);
             on_disk += usize::from(on);
+            let keys = seg.blob.keys() as u64;
             if !on {
-                missing_keys = missing_keys.saturating_add(seg.blob.keys() as u64);
-                let in_flight = self.z_finishing(&seg.name)
-                    || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
-                if !in_flight && !self.z_covers_resident(&seg) {
-                    uncovered_keys = uncovered_keys.saturating_add(seg.blob.keys() as u64);
-                }
+                missing_keys = missing_keys.saturating_add(keys);
+                missing.push((seg, keys));
             } else {
-                on_disk_keys = on_disk_keys.saturating_add(seg.blob.keys() as u64);
+                on_disk_keys = on_disk_keys.saturating_add(keys);
             }
         }
         // The stand-ins count beside a form mostly on disk, as the install
         // counts them beside one mostly attached (`stands_in`).
-        if !stands_in(on_disk_keys, on_disk_keys.saturating_add(missing_keys)) {
-            uncovered_keys = missing_keys;
-        }
+        let missing: Vec<(&std::sync::Arc<Seg>, u64)> =
+            missing.iter().map(|(seg, keys)| (seg, *keys)).collect();
+        let uncovered_keys = self.z_uncovered_keys(on_disk_keys, missing_keys, &missing);
         // The coding, where the selector chooses it: the raw tails where the
         // model predicts that form faults nothing against the fill share of
         // the budget, the block coding otherwise (`zselect::choose_coding`,
@@ -77863,6 +79049,7 @@ impl Maint {
     fn z_files_cover(&self) -> ZCover {
         let mut c = ZCover::default();
         let _op = self.op();
+        let mut missing: Vec<(&std::sync::Arc<Seg>, u64)> = Vec::new();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
             if self.in_flight_input(&seg.name) {
                 continue;
@@ -77888,20 +79075,38 @@ impl Maint {
                 c.on_disk_keys = c.on_disk_keys.saturating_add(keys);
             } else {
                 c.missing_keys = c.missing_keys.saturating_add(keys);
-                let in_flight = self.z_finishing(&seg.name)
-                    || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
-                if !in_flight && !self.z_covers_resident(seg) {
-                    c.uncovered_keys = c.uncovered_keys.saturating_add(keys);
-                }
+                missing.push((seg, keys));
             }
         }
-        if !stands_in(
-            c.on_disk_keys,
-            c.on_disk_keys.saturating_add(c.missing_keys),
-        ) {
-            c.uncovered_keys = c.missing_keys;
-        }
+        c.uncovered_keys = self.z_uncovered_keys(c.on_disk_keys, c.missing_keys, &missing);
         c
+    }
+
+    /// Of the keys of the partitions with no form file on disk, `missing`,
+    /// the ones nothing covers: every one where the files on disk are
+    /// under half the keys, since the stand-ins count only beside a form
+    /// mostly on disk (`stands_in`), and otherwise those of the partitions
+    /// neither built in flight nor resident. The looks at what is
+    /// resident are taken only in the second case, where their answer
+    /// counts.
+    fn z_uncovered_keys(
+        &self,
+        on_disk_keys: u64,
+        missing_keys: u64,
+        missing: &[(&std::sync::Arc<Seg>, u64)],
+    ) -> u64 {
+        if !stands_in(on_disk_keys, on_disk_keys.saturating_add(missing_keys)) {
+            return missing_keys;
+        }
+        let mut uncovered = 0u64;
+        for (seg, keys) in missing {
+            let in_flight = self.z_finishing(&seg.name)
+                || (self.opts.zpages_cover_resident() && self.z_building_ahead(&seg.name));
+            if !in_flight && !self.z_covers_resident(seg) {
+                uncovered = uncovered.saturating_add(*keys);
+            }
+        }
+        uncovered
     }
 
     /// The attach's reading, where the form files on disk cover the keys the
@@ -78240,6 +79445,7 @@ impl Maint {
         if !self.opts.zpages_cover_resident() {
             return false;
         }
+        zfile::ZEvents::add(&self.shared.z.cover_looks, 1);
         let share = self
             .opts
             .inject()
@@ -78361,11 +79567,12 @@ impl Maint {
     /// built raw-tailed at its finish, 1.14 GB of them asked for at the
     /// crossing, and the install served a form the size of the raw records
     /// through the whole sweep, its passes two to three times the other
-    /// reps' (`docs/engine.md`). Only the raw tails are taken back: a form
-    /// that faults loses more than a form that decodes, and a block pick
-    /// the store has shrunk under is the next reading's to change. Counted
-    /// (`ZCounts::coding_repicks`), with the files on record in the coding
-    /// it refuses (`ZCounts::finish_refused`).
+    /// reps' (`docs/measurements.md`, "The coding is the selector's"). Only
+    /// the raw tails are taken back: a form that faults loses more than a
+    /// form that decodes, and a block pick the store has shrunk under is the
+    /// next reading's to change. Counted (`ZCounts::coding_repicks`), with
+    /// the files on record in the coding it refuses
+    /// (`ZCounts::finish_refused`).
     fn z_repick(&mut self) {
         self.z_take_finish_codings();
         if self.z_coding_pick != Some(zselect::Coding::RawTails) {
@@ -81987,7 +83194,7 @@ mod piece_words {
         // The two-source read over the partition alone, by the word it
         // takes itself and by the one the ask ahead took (`Fell`).
         {
-            let _e = db.enter();
+            let _e = db.entered();
             let st = db.state();
             let mut lone = 0;
             for p in &probes {
@@ -82032,7 +83239,7 @@ mod piece_words {
         // partition's word from the ask ahead (`Fell`).
         let check =
             |db: &Db, model: &std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>, when: &str| {
-                let _e = db.enter();
+                let _e = db.entered();
                 let st = db.state();
                 let (mut placed, mut layered) = (0u32, 0u32);
                 for p in &probes {
@@ -82093,7 +83300,7 @@ mod piece_words {
         // The premise: five pieces over the one range, a seed each, and
         // keys that several of them hold.
         {
-            let _e = db.enter();
+            let _e = db.entered();
             let st = db.state();
             let l0 = st.pieces_over(st.parts, 0);
             assert_eq!((st.parts, l0.len()), (1, 5));
@@ -82126,7 +83333,7 @@ mod piece_words {
         db.settle().unwrap();
         assert_eq!(db.levels(), (1, 6), "the piece of tombstones");
         {
-            let _e = db.enter();
+            let _e = db.entered();
             assert!(db.state().has_tombstones(), "a tombstone stands");
         }
         assert_eq!(
@@ -83292,11 +84499,11 @@ mod cipher_looks {
             (&db.r, db.r.pin_slot.unwrap(), "the writer in a read"),
         ] {
             let page = || readers.slots[slot].page.load(AtomicOrdering::SeqCst);
-            let outer = r.enter();
+            let outer = r.entered();
             let epoch = readers.bump();
             assert!(page() < epoch, "{who}: nothing has rested yet");
             {
-                let inner = r.enter();
+                let inner = r.entered();
                 assert!(!r.abandon_asked(), "{who}: a look gives nothing up");
                 assert!(page() < epoch, "{who}: a look inside a nested read rested");
                 drop(inner);
@@ -89907,6 +91114,23 @@ mod merges_refused {
     }
 }
 
+#[cfg(test)]
+mod stand_ins {
+    use super::stands_in;
+
+    /// The stand-ins count beside a form at least half there: at half and
+    /// past it, and not a part short of half, by whatever the two are
+    /// counted in; and beside nothing of nothing, a store with no
+    /// partition to cover, where there is nothing to stand in.
+    #[test]
+    fn the_stand_ins_count_from_half_the_form() {
+        assert!(stands_in(1, 2) && stands_in(50, 100) && stands_in(51, 100));
+        assert!(!stands_in(49, 100) && !stands_in(1, 3) && !stands_in(0, 1));
+        assert!(stands_in(100, 100) && stands_in(0, 0));
+        assert!(stands_in(u64::MAX, u64::MAX) && !stands_in(u64::MAX / 2, u64::MAX));
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod platform_reading {
     use super::*;
@@ -90733,13 +91957,14 @@ mod cipher_holes {
         drop(db);
         // The power cut after the seal's manifest slot and before the
         // first file's retirement was made durable: the first file stands
-        // under its name, as the cut left it.
+        // under its name, as the cut left it. Retired, it was removed and
+        // kept as no spare, the open having found it before the live file
+        // (`RetiringWal::found`).
         let spare = dir.join("spare-00000000");
         assert!(
-            !first.exists() && spare.exists(),
-            "the premise: the seal retired the first file"
+            !first.exists() && !spare.exists(),
+            "the premise: the seal retired the first file, and kept no spare of it"
         );
-        std::fs::remove_file(&spare).unwrap();
         std::fs::write(&first, &bytes).unwrap();
 
         // The opens after.

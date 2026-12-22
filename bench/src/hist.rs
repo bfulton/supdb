@@ -20,7 +20,7 @@ const SUB: usize = 1 << SUB_BITS;
 /// exercise, so they are not optional.
 pub const REPORTED: &[f64] = &[50.0, 90.0, 99.0, 99.9, 99.99];
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Hist {
     counts: Vec<u64>,
     total: u64,

@@ -436,12 +436,12 @@ same_as_head B
 # B. A load and a branch at the top of the point read.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
-    '        let _entered = self.enter();
+    '        let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)' \
     '        if std::hint::black_box(&self.shared.pager).is_some() {
             std::hint::black_box(());
         }
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)'
 st=$(job "$R/h" B)
 if anchored; then echo "cost-red: B's edits apply"; rm -rf "$R/h"; return 0; fi
@@ -458,13 +458,13 @@ same_as_head W
 # W. A clear read that pays work in the build with the cipher alone.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
-    '        let _entered = self.enter();
+    '        let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)' \
     '        #[cfg(feature = "cipher")]
         for i in 0..64u32 {
             std::hint::black_box(i);
         }
-        let _entered = self.enter();
+        let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)'
 st=$(job "$R/h" W)
 if anchored; then echo "cost-red: W's edits apply"; rm -rf "$R/h"; return 0; fi

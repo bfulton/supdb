@@ -32,7 +32,7 @@ splitmix(x):
   return z ^ (z >> 31)
 ```
 
-**Superblock FNV** (`superblock` checksum; also the key hash of older segments). This is FNV-1a with the multiplier `0x00001000000001B3`, which is not the standard FNV-64 prime `0x00000100000001B3`. A library FNV-1a gives other values.
+**Superblock FNV** (`superblock` checksum; also the key hash of a section-version-3 segment, section 11). This is FNV-1a with the multiplier `0x00001000000001B3`, which is not the standard FNV-64 prime `0x00000100000001B3`. A library FNV-1a gives other values.
 
 ```
 h = 0xCBF29CE484222325
@@ -89,7 +89,7 @@ For seed words `[1, 2]`: `s0 = 0x910A2DEC89025CC1`, `s1 = 0xC6CCE9D9074559BF`, `
 
 ### 1.2 LZ4
 
-Compressed bytes are in the LZ4 **block** format of the LZ4 project: no frame, no size prefix, no checksum. A block is a series of sequences. Each sequence is:
+Compressed bytes are in the [LZ4](https://github.com/lz4/lz4) **block** format of the LZ4 project: no frame, no size prefix, no checksum. A block is a series of sequences. Each sequence is:
 
 1. A token byte. The high nibble is the literal length and the low nibble is the match length minus 4.
 2. If the literal nibble is 15, further bytes follow, each added to the length, until one is not 255.
@@ -126,7 +126,7 @@ The last sequence has literals only and no offset. The container always gives th
 | `dir-lost` | literal | Marks a failed directory sync. Empty. | directory |
 | `<name>.guard` | any name | A hard link made after a failed directory sync. | directory |
 | `store.one` | literal | The data file of a store in one file (section 4). In a store of files, the open removes it. | directory |
-| `manifest.prev-*` | prefix | An old shape's spare slot. The open removes it. | directory |
+| `manifest.prev-*` | prefix | A spare slot of a manifest shape this release does not write. The open removes it. | directory |
 
 A name in the "extent" column is a file in format 4. In format 5 it is an extent of `store.one`, found through the manifest's table (section 3.4). Everything else is a file of the directory in both formats.
 
@@ -462,7 +462,7 @@ Each superblock slot holds 16 `u64` fields followed by a magic and a checksum:
 | 48 | 8 | u64 | 6 `blk_off` | Block table offset, a multiple of 8 | Used. |
 | 56 | 8 | u64 | 7 `blk_stored` | `16 + 96·nblocks` | Used. |
 | 64 | 8 | u64 | 8 `blk_uncompressed` | = field 7 | Must equal field 7. |
-| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. 0 in a store. | Any other bit set: the segment is refused. |
+| 72 | 8 | u64 | 9 `flags` | Bit 0 (`SB_NO_BLOCK_SUMS`): blocks carry no CRCs. Bits 8-15: the chunk size of the file's chunked blocks (section 6.11) as a power of two, 9 to 16, and 0 for 4096; 12 is not written. 0 in a store. | Any other bit set, or a chunk size the reader does not know: the segment is refused. |
 | 80 | 8 | u64 | 10 | 0 | Ignored. |
 | 88 | 8 | u64 | 11 | 0 | Ignored. |
 | 96 | 8 | u64 | 12 `high_water` | File length | A file shorter than this is refused. |
@@ -598,7 +598,7 @@ Every record starts:
 
 If bit 15 of `n` is set and `n` is not exactly `0x8000`, the record is malformed.
 
-**Compact form** (`n == 0x8000`). One run, inline, shorter than 16384 bytes. Nearly every record a store writes takes this form.
+**Compact form** (`n == 0x8000`). One run, inline, shorter than 16384 bytes. A record whose one run is inline and under 16384 bytes takes this form.
 
 | Position | Size | Type | Field |
 |---|---|---|---|
@@ -705,11 +705,11 @@ The table entry tells the block's form. There is no codec byte.
 | LZ4 | `stored ≠ uncompressed`, flag bit 1 clear | One LZ4 block (section 1.2) of `stored` bytes, decoding to `uncompressed` bytes |
 | chunked | `stored ≠ uncompressed`, flag bit 1 set | Chunk header, then chunks (below) |
 
-Chunked layout, with `n` = ⌈uncompressed / 4096⌉:
+Chunked layout, with `cs` the file's chunk size (superblock flags bits 8-15; 4096 in a store) and `n` = ⌈uncompressed / cs⌉:
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 4 | `chunk_size` = 4096 (read from here; 0 is refused) |
+| 0 | 4 | `chunk_size` = `cs`; any other value is refused |
 | 4 | 4 | `n`, 1..2²⁰ |
 | 8 | 4·(n + 1) | `start[0..=n]`: chunk `i`'s offset from the end of this header. `start[n]` is the chunk bytes' total. Must not decrease. |
 | 8 + 4(n + 1) | 4·n | `crc[i]`: CRC-32C of chunk `i`'s stored bytes, or 0 when block CRCs are off |
@@ -935,7 +935,7 @@ Each trailer also carries the segment's identity, which must equal the segment's
 | `file_len` | The segment file's length |
 | `row_crc` | Section 6.10 |
 | `rec_version` | 3 (`flatindex::REC_VERSION`) |
-| `rec_magic` | `0x5355504442000007`, for every segment |
+| `rec_magic` | `0x5355504442000007`, for every segment: the record layout's magic, which the superblock's does not move |
 
 ### 9.2 Block form
 

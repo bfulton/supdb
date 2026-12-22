@@ -175,20 +175,29 @@ fn key_of(km: &KeyMap, k: u64, r: Option<u32>, buf: &mut [u8; COMPOSITE_MAX]) ->
 /// The longest key `key_of` writes: the long keys and a round.
 const COMPOSITE_MAX: usize = KEY_MAX + 4;
 
-/// Run `shape` over a fresh store `e` of `size` values: the appends in
-/// rounds, then `reads` point reads of a key's every value, each read's
-/// bytes held to what the key was given.
+/// How a store holds the keys of several values its appends gave it
+/// (`append`), which its reads follow (`read`): appended to a key the
+/// engine keeps whole, in a comparator's own form for them, or else each
+/// value under the key and its round.
+#[derive(Clone, Copy, Debug)]
+pub struct Form {
+    native: bool,
+    own: bool,
+}
+
+/// The appends of `shape` over a fresh store `e` of `size` values, in
+/// rounds, the closing sync inside the window: the store's form, the
+/// values appended and their seconds.
 /// The plan gives the batch, the keys' shape where the shape names none,
 /// and the values' compressibility.
-pub fn run(
+pub fn append(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
-    reads: u64,
     plan: &crate::run::Plan,
     shape: &Shape,
     own_form: bool,
-) -> Result<Multi, String> {
+) -> Result<(Form, u64, f64), String> {
     let (batch, plan_keys, compress) = (plan.batch, plan.keys, plan.compress);
     let native = e.appends();
     let can_scan = e.features().ordered_scan;
@@ -210,6 +219,7 @@ pub fn run(
     let mut buf = Batch::with_capacity(batch, shape.longest());
     let mut kb = [0u8; COMPOSITE_MAX];
     let mut values = 0u64;
+    debug_assert!(shape.most() <= 256, "a round is marked in one byte");
     let t = Instant::now();
     for r in 0..shape.most() {
         let perm = Permutation::new(keys, shape.salt ^ ((r as u64 + 1) << 20));
@@ -219,7 +229,18 @@ pub fn run(
                 continue;
             }
             let n = key_of(&km, k, rounds.then_some(r), &mut kb);
-            buf.push(&kb[..n], &payload.get(&mut vrng)[..shape.size(k, r)]);
+            // Its last byte the round's: two draws of the pool can be the
+            // same bytes, and an engine that keeps a key's values as a set
+            // (LMDB's duplicates) keeps one of two equal values, so a key
+            // is never given two. The last and not the first, since LMDB
+            // keeps a key's values sorted: a round in the first byte would
+            // give it every key's values in order, an append at the end,
+            // where the draws give them in an order of their own.
+            buf.push_marked(
+                &kb[..n],
+                &payload.get(&mut vrng)[..shape.size(k, r)],
+                r as u8,
+            );
             values += 1;
             if buf.len() == batch {
                 buf.flush(e)?;
@@ -229,28 +250,52 @@ pub fn run(
     buf.flush(e)?;
     e.sync()?;
     let append_s = t.elapsed().as_secs_f64();
+    Ok((Form { native, own }, values, append_s))
+}
 
+/// `reads` point reads of a key's every value over the store `append`
+/// left in `form`, and on to `min` seconds (`run::stretch`), each read's
+/// bytes held to what the key was given: the reads made, their seconds and
+/// the p99 of a read in microseconds.
+#[allow(clippy::too_many_arguments)]
+pub fn read(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    reads: u64,
+    plan: &crate::run::Plan,
+    shape: &Shape,
+    form: Form,
+    min: f64,
+) -> Result<(u64, f64, f64), String> {
+    let Form { native, own } = form;
+    let keys = shape.keys_for(size);
+    let km = KeyMap::new(shape.keys.unwrap_or(plan.keys), keys);
+    let mut kb = [0u8; COMPOSITE_MAX];
     let seed = shape.salt ^ 0x2EAD;
     let mut g = KeyGen::new(KeyDist::Uniform, keys, seed);
     let mut h = Hist::new();
     let mut got = 0u64;
     let t = Instant::now();
-    for _ in 0..reads {
-        let k = g.next();
-        let t0 = Instant::now();
-        let bytes = if native {
-            let n = key_of(&km, k, None, &mut kb);
-            e.get(&kb[..n])?
-        } else if own {
-            let n = key_of(&km, k, None, &mut kb);
-            e.read_all(&kb[..n])?
-        } else {
-            let n = key_of(&km, k, Some(0), &mut kb);
-            e.range(&kb[..n], shape.count(k) as usize)?
-        };
-        h.record(t0.elapsed().as_nanos() as u64);
-        got += bytes as u64;
-    }
+    let reads = crate::run::stretch(t, reads, min, |_, more| {
+        for _ in 0..more {
+            let k = g.next();
+            let t0 = Instant::now();
+            let bytes = if native {
+                let n = key_of(&km, k, None, &mut kb);
+                e.get(&kb[..n])?
+            } else if own {
+                let n = key_of(&km, k, None, &mut kb);
+                e.read_all(&kb[..n])?
+            } else {
+                let n = key_of(&km, k, Some(0), &mut kb);
+                e.range(&kb[..n], shape.count(k) as usize)?
+            };
+            h.record(t0.elapsed().as_nanos() as u64);
+            got += bytes as u64;
+        }
+        Ok(())
+    })?;
     let read_s = t.elapsed().as_secs_f64();
     // What the reads should have handed back, from the same draws again,
     // outside the clock.
@@ -262,10 +307,27 @@ pub fn run(
              where the keys were given {want}; a read of another store is not a measurement"
         ));
     }
+    Ok((reads, read_s, h.percentile(99.0) as f64 / 1e3))
+}
+
+/// Run `shape` over a fresh store `e` of `size` values: the appends in
+/// rounds (`append`), then `reads` point reads of a key's every value and
+/// on to the plan's minimum (`read`).
+pub fn run(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    reads: u64,
+    plan: &crate::run::Plan,
+    shape: &Shape,
+    own_form: bool,
+) -> Result<Multi, String> {
+    let (form, values, append_s) = append(e, arm, size, plan, shape, own_form)?;
+    let (reads, read_s, p99) = read(e, arm, size, reads, plan, shape, form, plan.min_pass_secs)?;
     Ok(Multi {
         appends_s: values as f64 / append_s,
         reads_s: reads as f64 / read_s,
-        read_p99_us: h.percentile(99.0) as f64 / 1e3,
+        read_p99_us: p99,
     })
 }
 
@@ -313,9 +375,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Its reads are their count alone, no minimum stretching them
+    /// (`run::stretch`), so that a read's bytes are held to the count's.
     fn plan() -> crate::run::Plan {
         let mut p = crate::run::Plan::new(crate::Scale::Quick, vec![], 4_000, 4);
         p.batch = 100;
+        p.min_pass_secs = 0.0;
         p
     }
 
@@ -420,6 +485,98 @@ mod tests {
             drop(e);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// No key is given two equal values, in either shape, at a size where
+    /// two of a key's draws of the pool were once the same bytes (key
+    /// 39669 of a million values): LMDB's duplicates keep one copy of an
+    /// equal pair, and its reads came back a value short. And the mark
+    /// leaves the values' order the draws': LMDB keeps a key's values
+    /// sorted, and a round marked in the first byte gave it every key's
+    /// values in order.
+    #[test]
+    fn no_key_is_given_two_equal_values() {
+        use std::collections::HashMap;
+        use std::hash::{Hash, Hasher};
+        // Each value's hash and its first eight bytes, in the order given.
+        #[derive(Default)]
+        struct Given(HashMap<Vec<u8>, Vec<(u64, u64)>>);
+        impl Engine for Given {
+            fn name(&self) -> &'static str {
+                "given"
+            }
+            fn features(&self) -> crate::engines::Features {
+                crate::engines::Features {
+                    durable_commit: false,
+                    transactions: false,
+                    checksums: false,
+                    reopen_for_write: false,
+                    read_your_writes: true,
+                    ordered_scan: true,
+                    write_calls: true,
+                }
+            }
+            fn appends(&self) -> bool {
+                true
+            }
+            fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> crate::engines::Res<()> {
+                for (k, v) in items {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    v.hash(&mut h);
+                    let mut head = [0u8; 8];
+                    head.copy_from_slice(&v[..8]);
+                    let head = u64::from_be_bytes(head);
+                    self.0
+                        .entry(k.to_vec())
+                        .or_default()
+                        .push((h.finish(), head));
+                }
+                Ok(())
+            }
+            fn get(&mut self, _: &[u8]) -> crate::engines::Res<usize> {
+                Ok(0)
+            }
+            fn range(&mut self, _: &[u8], _: usize) -> crate::engines::Res<usize> {
+                Ok(0)
+            }
+            fn sync(&mut self) -> crate::engines::Res<()> {
+                Ok(())
+            }
+            fn size_bytes(&self) -> u64 {
+                0
+            }
+            fn thread_reader(&self) -> crate::engines::Res<crate::engines::ReaderOpener> {
+                Err("no readers".into())
+            }
+        }
+        for (shape, size) in [(multi(100), 1_000_000), (HELDOUT, 1_000_000)] {
+            let mut e = Given::default();
+            let (_, values, _) = append(&mut e, "given", size, &plan(), &shape, false).unwrap();
+            let (mut seen, mut several, mut in_order) = (0u64, 0u64, 0u64);
+            for (k, vs) in &e.0 {
+                let mut hashes: Vec<u64> = vs.iter().map(|v| v.0).collect();
+                hashes.sort_unstable();
+                hashes.dedup();
+                assert_eq!(
+                    hashes.len(),
+                    vs.len(),
+                    "{shape:?}: key {k:?} given equal values"
+                );
+                seen += vs.len() as u64;
+                if vs.len() > 1 {
+                    several += 1;
+                    in_order += vs.windows(2).all(|w| w[0].1 <= w[1].1) as u64;
+                }
+            }
+            assert_eq!(seen, values, "{shape:?}");
+            // In the draws' order, a key of eight values is given them
+            // sorted once in 8! and the held-out keys of several values one
+            // in about twenty.
+            assert!(
+                in_order * 10 < several,
+                "{shape:?}: {in_order} of {several} keys given their values sorted"
+            );
+        }
     }
 
     /// The roster's shape gives every key eight values of the plan's

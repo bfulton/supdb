@@ -21,6 +21,8 @@ compile_error!("the suite's tests need the engine's seams: build them with `--fe
 #[cfg(feature = "alloc-census")]
 pub mod alloc_census;
 pub mod bound;
+pub mod cells;
+pub mod cut;
 pub mod engines;
 pub mod env;
 pub mod figures;
@@ -30,9 +32,11 @@ pub mod ledger;
 pub mod machine;
 pub mod multi;
 pub mod proto;
+pub mod readme;
 pub mod row;
 pub mod run;
 pub mod stats;
+pub mod v0;
 pub mod workload;
 
 /// How big a run is. Chosen by whoever starts it; it is in the row's path.

@@ -120,10 +120,11 @@ window-floor was 0.92 and the default supdb arm's 0.86 on six
 quantities, the fewest of any arm. The class is keyed on the CPU model,
 the core count, the memory and virtualisation, which does not pin the
 host a guest lands on, and the engine's own probes see the same
-host-to-host spread (`docs/engine.md` on memory placement). So a row
-whose comparators moved is a row about the machine: it cannot adjudicate
-the change beside it, whichever way it reads, and the change is priced
-within one sitting instead, and do not read its verdict as the change's.
+host-to-host spread (`CLAUDE.md`, "Measuring", on memory placement). So a
+row whose comparators moved is a row about the machine: it cannot
+adjudicate the change beside it, whichever way it reads, and the change is
+priced within one sitting instead, and do not read its verdict as the
+change's.
 
 Whether to bank it is a different question from whether to believe it. A
 row from a machine that was *disturbed* -- its floors dipping while its
@@ -1292,6 +1293,29 @@ what is taken from it, never by restating it; and a change to what a run
 does is held to the run's own plan printed both ways, on the real binary,
 before it is pushed.
 
+**A suite's change read as the engine's.** The pairing built the base's
+own suite over the base's engine, so a change that moved the suite was
+read as the engine's on every cell the suite's change reached. Between
+`main` at `4e65e9f7` and `c7c85406` the suite moved twice, a minimum time
+for each timed pass (`6591477c`) and each of a key's values marked with
+its round (`fa177bc8`), and ci's `quick` at `c7c85406` read 161 of 2,168
+engine cells worse and 93 control cells worse, LMDB's `ycsbs-A` at ten
+thousand keys at 0.216x (run 50592262719), and every request after it
+read so against `main`; with one suite at both commits, `f790d65c`
+against `20e03ad1` read none of the engine's cells worse (run
+50573050828). The base is the head's suite over the base's engine now
+(`pair-gate.sh --build-base`), the base's own only where the head's does
+not build over it, and the read is told which. One suite made the
+comparators one code, and the read then holds an engine cell to their
+lean in its pass: over the tables of nine pairings of changes that put
+nothing on a scan's path, it held 94 of their 191 worse engine cells, and
+left cells at 0.938x to 0.996x that no comparator of their slice leaned as
+far (`DESIGN.md`, the pairing gate). The rules: a pairing holds fixed everything but what
+it judges, the harness above all, since the harness is where every cell
+is taken; a control is read for its lean once it is known to be one
+code, and not before; and a gate's red input pairs the builds a request
+gives it, here two of one engine under a moved suite.
+
 **A mix's first commit pays the flush of what the passes before it
 wrote.** The bounded rows' B at ten million keys under 1.25 GiB read
 2.24, 1.76 and 0.91 million a second in one row's three reps
@@ -1380,8 +1404,8 @@ repeated in `Cargo.toml` and cargo warns on every build that it is ignoring
 the engine's -- the warning is expected, the repetition is what keeps the
 measured engine the shipped one.
 
-**A picture in a document is a figure that cannot go stale.** The README
-carries three of the suite's figures, and the whole set is committed under
+**A picture in a document is a figure that cannot go stale.** A document
+may embed the suite's figures, and the whole set is committed under
 `docs/figures/`, which breaks the rule that a figure is drawn and never
 stored -- unless the stored copy is held to its source the way a formatted
 file is held to the formatter. `bench/scripts/figures.sh --check` draws the

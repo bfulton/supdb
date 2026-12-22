@@ -67,6 +67,20 @@ red_exit() {
   esac
 }
 
+# suites_of FILE: `same` or `differ`, the first word of the base's suite
+# record (`pair-gate.sh --build-base`), or nothing and 2 where the file
+# says neither.
+suites_of() {
+  so=$(sed -n '1s/ .*//p' "$1" 2>/dev/null)
+  case "$so" in
+    same | differ) echo "$so" ;;
+    *)
+      echo "quick-gate: $1 does not say which suite the base's binary carries (the build phase)" >&2
+      return 2
+      ;;
+  esac
+}
+
 # plan BIN [OPTIONS]: the pairs `ARM RUNG` a run with OPTIONS would measure.
 plan() {
   b=$1
@@ -257,16 +271,23 @@ case $cmd in
       exit 2
     fi
     rate=$(cat "$0.rate")
-    # The liar: the head's rate a tenth lower.
-    if [ "$(basename "$0")" = liar ] && [ ! -e "$0.honest" ]; then
-      rate=$(( $(cat "$(dirname "$0")/head.rate") * 9 / 10 ))
-    elif [ "$(basename "$0")" = liar ]; then
+    # The red input's rows, which hold no slice's quirks.
+    red=0
+    case "$out" in */red/*) red=1 ;; esac
+    # The liar: the head's rate, its engine arms' a tenth lower, unless it
+    # is told to report as measured, by a file or as `bench` is
+    # (`SUPDB_LIAR_HONEST`), and is not deaf to it.
+    lie=0
+    if [ "$(basename "$0")" = liar ]; then
       rate=$(cat "$(dirname "$0")/head.rate")
+      lie=1
+      [ -e "$0.honest" ] && lie=0
+      [ -n "${SUPDB_LIAR_HONEST:-}" ] && [ ! -e "$0.deaf" ] && lie=0
     fi
     # A head whose rate swings a sixth either way, round by round, on
     # every arm but the red input's, or on the one arm its file names.
     swung=$rate swings=""
-    if [ -e "$0.swing" ] && [ "$arms" != supdb ]; then
+    if [ -e "$0.swing" ] && [ "$red" = 0 ]; then
       n=$(cat "$0.n" 2>/dev/null || echo 0)
       echo $((n + 1)) > "$0.n"
       swung=$((rate + (n % 2) * rate / 3 - rate / 6))
@@ -279,27 +300,50 @@ case $cmd in
     # there hold a pass the bound killed.
     killed=""
     case "$out" in */self-*) [ -e "$0.selfbad" ] && killed=', "killed": [{"arm": "supdb", "size": 10000, "rep": 1}]' ;; esac
+    # Its moved suite's part that does not run: the honest liar's rows hold
+    # a pass the bound killed.
+    case "$out" in */moved-*) [ -e "$0.movedbad" ] && killed=', "killed": [{"arm": "supdb", "size": 10000, "rep": 1}]' ;; esac
     {
       printf '{"sha": "s"%s, "measurements": [{"workload": "mem-floor", "arm": "floor", "size": null, "quantity": "ops_per_s", "samples": [9.0]}' "$killed"
       # A cell the base measures and the head does not: a removal.
       [ -e "$0.gone" ] && printf ', {"workload": "load", "arm": "%s", "size": %s, "quantity": "commit_p50_us", "samples": [3.0]}' "${arms%%,*}" "${rungs%%,*}"
       # A phase that did no operation: its rate beside it reads as one
       # that did.
-      [ -e "$0.idle" ] && [ "$arms" != supdb ] && printf ', {"workload": "read", "arm": "%s", "size": %s, "quantity": "ops", "samples": [0.0]}' "${arms%%,*}" "${rungs%%,*}"
+      [ -e "$0.idle" ] && [ "$red" = 0 ] && printf ', {"workload": "read", "arm": "%s", "size": %s, "quantity": "ops", "samples": [0.0]}' "${arms%%,*}" "${rungs%%,*}"
       # A rung no plan names.
-      [ -e "$0.extra" ] && [ "$arms" != supdb ] && printf ', {"workload": "read", "arm": "supdb-a", "size": 1000000, "quantity": "reads_per_s", "samples": [5.0]}'
+      [ -e "$0.extra" ] && [ "$red" = 0 ] && printf ', {"workload": "read", "arm": "supdb-a", "size": 1000000, "quantity": "reads_per_s", "samples": [5.0]}'
       # A pass of its own, where the run takes it: a cell no build
       # without the pass has, and a slower read after it.
+      lied=$rate
+      case ${arms%%,*} in supdb*) [ "$lie" = 1 ] && lied=$((rate * 9 / 10)) ;; esac
       case ",$ran," in *,threads-all,*)
-        printf ', {"workload": "threads-A", "arm": "%s", "size": %s, "quantity": "ops_per_s", "samples": [%s]}' "${arms%%,*}" "${rungs%%,*}" "$rate" ;;
+        printf ', {"workload": "threads-A", "arm": "%s", "size": %s, "quantity": "ops_per_s", "samples": [%s]}' "${arms%%,*}" "${rungs%%,*}" "$lied" ;;
       esac
       case ",$ran," in *,multi,*)
-        printf ', {"workload": "multi", "arm": "%s", "size": %s, "quantity": "reads_per_s", "samples": [%s]}' "${arms%%,*}" "${rungs%%,*}" "$rate"
+        printf ', {"workload": "multi", "arm": "%s", "size": %s, "quantity": "reads_per_s", "samples": [%s]}' "${arms%%,*}" "${rungs%%,*}" "$lied"
         rate=$((rate * 8 / 10)) ;;
       esac
       for a in $(echo "$arms" | tr ',' ' '); do
         for r in $(echo "$rungs" | tr ',' ' '); do
+          # A comparator is one code in both builds: the base's rate,
+          # whatever the head's is made, but where a swing takes it.
           v=$rate
+          case $a in
+            supdb*) ;;
+            *)
+              if [ ! -e "$0.swing" ] || { [ -n "$swings" ] && [ "$a" != "$swings" ]; }; then
+                v=$(cat "$(dirname "$0")/base.rate")
+              fi
+              ;;
+          esac
+          # A sitting's lean at one rung (`PCT RUNG`), every arm of the
+          # head's rows there alike, engine and comparator; and the
+          # engine's arms there a percentage of the lean of their own.
+          if [ -e "$0.lean" ] && [ "$red" = 0 ] && [ "$r" = "$(cut -d' ' -f2 "$0.lean")" ]; then
+            v=$((v * $(cut -d' ' -f1 "$0.lean") / 100))
+            case $a in supdb*) [ -e "$0.engine" ] && v=$((v * $(cat "$0.engine") / 100)) ;; esac
+          fi
+          case $a in supdb*) [ "$lie" = 1 ] && v=$((v * 9 / 10)) ;; esac
           [ "$a" = "$swings" ] && v=$swung
           printf ', {"workload": "read", "arm": "%s", "size": %s, "quantity": "reads_per_s", "samples": [%s]}' "$a" "$r" "$v"
         done
@@ -327,6 +371,7 @@ STUB
   echo 1000 > "$t/bin/base.rate"
   echo 1 > "$t/bin/head.gate"
   echo yes > "$t/bin/base.plans"
+  echo "same the base's suite is the head's, bench/ one tree at both" > "$t/bin/base.suite"
   printf 's1 10000 100000 supdb-a,lmdb-c\ns2 10000 100000 supdb-b\n# a comment\ns3 300000 300000 supdb-a,supdb-b,lmdb-c,zz\n' > "$t/slices"
   fails=0
   # case NAME RATE SLICES WANT [SLICE TO SKIP]: the phases over the stand-ins.
@@ -353,6 +398,42 @@ STUB
   # every slice's.
   [ "$n" = "[20, 60]" ] || { echo "quick-gate self-test: the drift's row holds $n samples a cell" >&2; fails=1; }
   check slower 850 "$t/slices" 1
+  grep -q "^quick-gate: the base's binary: the base's suite is the head's" "$t/out-same/read.txt" \
+    || { echo "quick-gate self-test: the read does not say which suite the base carries" >&2; fails=1; }
+  # One suite in both builds: the comparators are one code, and a lean of
+  # the sitting at a rung, every arm alike, is no loss of the engine's;
+  # an engine past the lean is worse; and under two suites, where the
+  # head's suite did not build over the base's engine, no lean holds.
+  echo "96 300000" > "$t/bin/head.lean"
+  echo 101 > "$t/bin/head.engine"
+  check leaned 1000 "$t/slices" 0
+  grep -q "leaned, no further than lmdb-c's read reads_per_s at 0.960x in its pass" "$t/out-leaned/read.txt" \
+    && grep -q "; 2 within their pass's lean" "$t/out-leaned/read.txt" \
+    || { echo "quick-gate self-test: a lean of the sitting was not held" >&2; sed 's/^/  /' "$t/out-leaned/read.txt" >&2; fails=1; }
+  # A comparator of another slice, on machines of its own, holds nothing:
+  # at ten thousand keys supdb-b's slice has none.
+  echo "96 10000" > "$t/bin/head.lean"
+  check other-slice 1000 "$t/slices" 1
+  grep -q "^supdb-b .* 10000 .*WORSE" "$t/out-other-slice/read.txt" && grep -q "^supdb-a .* 10000 .*leaned" "$t/out-other-slice/read.txt" \
+    || { echo "quick-gate self-test: a comparator of another slice held a cell" >&2; sed 's/^/  /' "$t/out-other-slice/read.txt" >&2; fails=1; }
+  echo "96 300000" > "$t/bin/head.lean"
+  echo 90 > "$t/bin/head.engine"
+  check past-lean 1000 "$t/slices" 1
+  echo 101 > "$t/bin/head.engine"
+  echo "differ the base's own suite, since the head's does not build over the base's engine" > "$t/bin/base.suite"
+  check two-suites 1000 "$t/slices" 1
+  grep -q "^quick-gate: the base's binary: the base's own suite" "$t/out-two-suites/read.txt" && ! grep -q "leaned" "$t/out-two-suites/read.txt" \
+    || { echo "quick-gate self-test: two suites were held to a lean" >&2; sed 's/^/  /' "$t/out-two-suites/read.txt" >&2; fails=1; }
+  rm "$t/bin/head.lean" "$t/bin/head.engine"
+  echo "same the base's suite is the head's, bench/ one tree at both" > "$t/bin/base.suite"
+  # No word of the suite, or a word the read has none for, is no verdict.
+  for word in none bogus; do
+    cp -r "$t/out-same" "$t/out-suite-$word" || exit 2
+    if [ "$word" = none ]; then rm "$t/out-suite-$word/bin/base.suite"; else echo "one suite" > "$t/out-suite-$word/bin/base.suite"; fi
+    QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-suite-$word" sh "$self" read > "$t/suite-$word.txt" 2>&1
+    [ $? -eq 2 ] && grep -q "does not say which suite the base's binary carries" "$t/suite-$word.txt" \
+      || { echo "quick-gate self-test: a read with $word word of the base's suite ran" >&2; sed 's/^/  /' "$t/suite-$word.txt" >&2; fails=1; }
+  done
   # A pass the head alone names, which slows the read after it: the
   # head's rounds run its row less that pass, the base's its row, the
   # read says so, and the read after it is paired like for like. No
@@ -527,7 +608,22 @@ STUB
   cp -r "$t/out-same" "$t/out-noliar" && rm "$t/out-noliar/bin/liar" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-noliar" sh "$self" read > "$t/noliar.txt" 2>&1
   [ $? -eq 2 ] && grep -q "no liar binary" "$t/noliar.txt" || { echo "quick-gate self-test: a read with no liar ran" >&2; fails=1; }
-  grep -q "quick-gate red: 3 rounds a sitting; a tenth slower by hand reads 1 of 1 worse, 0 the rounds cannot tell from none; the head against itself passes; a sound gate fails each half of this input in at most 1 x 2^-6 = 1.56% of runs" "$t/out-same/read.txt" || { echo "quick-gate self-test: the red input's rounds not its family's" >&2; fails=1; }
+  grep -q "quick-gate red: 3 rounds a sitting; a tenth slower by hand under a moved suite reads 1 of 1 worse, 0 the rounds cannot tell from none; two builds of one engine under a moved suite pass; the head against itself passes; a sound gate fails each part of this input in at most 1 x 2^-6 = 1.56% of runs" "$t/out-same/read.txt" || { echo "quick-gate self-test: the red input's rounds not its family's" >&2; fails=1; }
+  # Two builds of one engine under a moved suite that read worse are a
+  # report and fail nothing (here a liar deaf to being told to report as
+  # measured); a read of that part that did not run fails the red input.
+  cp -r "$t/out-same" "$t/out-deaf" && : > "$t/out-deaf/bin/liar.deaf" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-deaf" sh "$self" read > "$t/deaf.txt" 2>&1
+  [ $? -eq 0 ] && grep -q "two builds of one engine under a moved suite read 1 of 1 engine cells worse: a report" "$t/deaf.txt" \
+    && grep -q "two builds of one engine under a moved suite read 1 of 1 worse, a report;" "$t/deaf.txt" && grep -q "^drift" "$t/deaf.txt" \
+    || { echo "quick-gate self-test: two builds of one engine read worse were not a report" >&2; sed 's/^/  /' "$t/deaf.txt" >&2; fails=1; }
+  cp -r "$t/out-same" "$t/out-movedbad" && : > "$t/out-movedbad/bin/liar.movedbad" || exit 2
+  QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-movedbad" sh "$self" read > "$t/movedbad.txt" 2>&1
+  [ $? -eq 2 ] && grep -q "two builds of one engine, the suite moved, exited 2: the read did not run" "$t/movedbad.txt" && ! grep -q "^drift" "$t/movedbad.txt" \
+    || { echo "quick-gate self-test: a moved suite's part that did not run passed the red input" >&2; sed 's/^/  /' "$t/movedbad.txt" >&2; fails=1; }
+  # The red input's liar is read as one suite, as the verdict's head is.
+  grep -q "^one suite in both builds" "$t/out-same/red/liar.txt" \
+    || { echo "quick-gate self-test: the red input's liar was not read as one suite" >&2; fails=1; }
   # The red input's self-pairing that does not run fails the red input.
   cp -r "$t/out-same" "$t/out-selfbad" && : > "$t/out-selfbad/bin/head.selfbad" || exit 2
   QUICK_SLICES="$t/slices" QUICK_OUT="$t/out-selfbad" sh "$self" read > "$t/selfbad.txt" 2>&1
@@ -615,16 +711,23 @@ case "${1:-}" in
     objcopy --strip-debug "$t/release/bench" "$out/bin/head" || exit 2
     objcopy --strip-debug target-liar/release/bench "$out/bin/liar" || exit 2
     objcopy --strip-debug "$base" "$out/bin/base" || exit 2
-    # Whether the base can give its plan, read from its source and never
-    # by running it: a binary from before `--print-plan` takes the flag for
-    # nothing and measures a whole row.
-    src=$(git show "$QUICK_BASE:bench/src/main.rs") || exit 2
+    # Which suite the base's binary carries, as its build says: the head's
+    # over the base's engine (`same`), or the base's own where the head's
+    # does not build over it (`differ`). The read holds the comparators to
+    # what it says.
+    cp target-pair-base/suite.txt "$out/bin/base.suite" || exit 2
+    # Whether the base can give its plan, read from the source of the suite
+    # it carries and never by running it: a binary from before
+    # `--print-plan` takes the flag for nothing and measures a whole row.
+    from=$QUICK_BASE
+    [ "$(suites_of "$out/bin/base.suite")" = same ] && from=HEAD
+    src=$(git show "$from:bench/src/main.rs") || exit 2
     if printf '%s\n' "$src" | grep -q -- '--print-plan'; then
       echo yes > "$out/bin/base.plans"
     else
       echo no > "$out/bin/base.plans"
     fi
-    echo "quick-gate: head $(git rev-parse HEAD), base $QUICK_BASE, base's plan: $(cat "$out/bin/base.plans")"
+    echo "quick-gate: head $(git rev-parse HEAD), base $QUICK_BASE, base's plan: $(cat "$out/bin/base.plans"); the base's binary: $(cut -d' ' -f2- "$out/bin/base.suite")"
     ;;
   slices)
     sed -n 's/^\([a-z][a-z0-9-]*\) .*/\1/p' "$slices"
@@ -671,18 +774,25 @@ case "${1:-}" in
     done
     ;;
   red)
-    # The red input, before the verdict as the pair group's is: the head's
-    # suite against itself made a tenth slower by hand (`liar`), at the
-    # smallest rung over one engine arm, reads worse with not one engine
-    # cell within a tenth, and the head against itself passes. Its rounds
-    # are the fewest its family can resolve at all (`alternate.py least`,
-    # over a probe of the head's own row), so a red that passes is one
-    # the read's own count let through.
+    # The red input, before the verdict as the pair group's is, at the
+    # smallest rung over one engine arm, both builds held to one suite's
+    # read (`--suites same`): the head's engine made a tenth slower by hand under a moved
+    # suite (`liar`, whose suite is the head's and the liar's code) reads
+    # worse with not one engine cell within a tenth; the same two builds of
+    # one engine with the liar told to report as measured
+    # (`SUPDB_LIAR_HONEST`), the suite moved and nothing else, are read as
+    # a report of their worse cells, failing only where the read did not
+    # run; and the head against itself passes. Its rounds are the fewest
+    # its family can resolve at all (`alternate.py least`, over a probe of
+    # the head's own row), so a red that passes is one the read's own
+    # count let through.
     for b in head liar; do
       [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
     done
     red="$out/red"
     rm -rf "$red" && mkdir -p "$red" || exit 2
+    # One arm and no comparator: the three parts fit the job's limit, and
+    # the lean is held to firing by the self-test's stand-ins.
     opts="--top 10000 --bottom 10000 --arms supdb"
     # shellcheck disable=SC2086
     "$out/bin/head" run $common $opts --out "$red/probe.row" > "$red/probe.out" 2> "$red/probe.err" \
@@ -699,19 +809,21 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
 ' "$red/probe.row") || exit 2
     # shellcheck disable=SC2086
     plan "$out/bin/head" $opts > "$red/plan.txt" || exit 2
-    for pair in liar self; do
-      if [ "$pair" = liar ]; then b="$out/bin/liar"; else b="$out/bin/head"; fi
+    for pair in liar moved self; do
+      b="$out/bin/liar" set="" how="--suites same"
+      # The liar told to report as measured: two builds of one engine, the
+      # suite moved, read as a control (`--control`).
+      [ "$pair" = moved ] && set="--set SUPDB_LIAR_HONEST=1" how="--suites same --control"
+      # The head against itself is one binary on purpose, and read so.
+      [ "$pair" = self ] && b="$out/bin/head" how="--itself"
       for first in base head; do
         # shellcheck disable=SC2086
         python3 scripts/alternate.py run "$out/bin/head" "$b" "$red/$pair-$first-first" --first "$first" \
-          --rounds "$n" --plan "$red/plan.txt" -- run $common $opts \
+          --rounds "$n" --plan "$red/plan.txt" $set -- run $common $opts \
           || { echo "quick-gate red: the $pair sitting, $first first, did not run" >&2; exit 2; }
       done
-      # The head against itself is one binary on purpose, and read so.
-      itself=""
-      [ "$pair" = self ] && itself="--itself"
       # shellcheck disable=SC2086
-      python3 scripts/alternate.py read $itself "$red/$pair-base-first" "$red/$pair-head-first" > "$red/$pair.txt" 2> "$red/$pair.err"
+      python3 scripts/alternate.py read $how "$red/$pair-base-first" "$red/$pair-head-first" > "$red/$pair.txt" 2> "$red/$pair.err"
       eval "${pair}_st=\$?"
       cat "$red/$pair.err" >&2
     done
@@ -725,18 +837,19 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
     open=$(awk '$1 ~ /^supdb/ && $NF == "unresolved" {n++} END {print n + 0}' "$red/liar.txt")
     # What a sound gate fails this input by chance, written down so that a
     # red here is read against it. At the fewest rounds a cell's interval
-    # is the range of its 2n pooled ratios. The head against itself reads
-    # a cell worse where all 2n lie under one, 2^-2n a cell; the liar sits
-    # on the tenth itself, so a cell of its reads within where all 2n lie
-    # above its own centre and not all under one, 2^-2n a cell at the
-    # most. Over the m cells, at most m x 2^-2n each half. More rounds
+    # is the range of its 2n pooled ratios. The head against itself, and
+    # two builds of one engine that differ in nothing the engine runs,
+    # read a cell worse where all 2n lie under one, 2^-2n a cell; the liar
+    # sits on the tenth itself, so a cell of its reads within where all 2n
+    # lie above its own centre and not all under one, 2^-2n a cell at the
+    # most. Over the m cells, at most m x 2^-2n each part. More rounds
     # would not lower it: past the fewest the interval spends its whole
-    # level, a fortieth each half.
+    # level, a fortieth each part.
     half=$(python3 -c 'import sys; m, n = int(sys.argv[1]), int(sys.argv[2]); print(f"{m} x 2^-{2 * n} = {100 * m * 2.0 ** (-2 * n):.2f}%")' "$m" "$n") || exit 2
     # shellcheck disable=SC2154
     if [ "$liar_st" -ne 1 ] || [ "$within" -ne 0 ] || [ "$worse" -eq 0 ]; then
       if [ "$liar_st" -eq 1 ] && [ "$within" -ne 0 ] && [ "$worse" -ne 0 ]; then
-        echo "quick-gate red: the liar's half: $within of its $m engine cells read within a tenth, which a sound gate does in at most $half of runs" >&2
+        echo "quick-gate red: the liar's part: $within of its $m engine cells read within a tenth, which a sound gate does in at most $half of runs" >&2
       fi
       echo "quick-gate red: a head a tenth slower by hand exited $liar_st with $worse of $m engine cells worse and $within within a tenth or better, where it must exit 1 with some worse and none within" >&2
       sed 's/^/  /' "$red/liar.txt" >&2
@@ -744,14 +857,34 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       # wrong: both fail (`red_exit`).
       exit "$(red_exit "$liar_st")"
     fi
+    # The moved suite's part is a report until two builds of one engine read
+    # alike (ROADMAP.md, "Engine cells that move with a binary of one engine
+    # source"): its worse cells are printed and counted, and fail nothing.
+    # A read of it that did not run fails as ever.
+    moved="pass"
+    # shellcheck disable=SC2154
+    case "$moved_st" in
+      0) ;;
+      1)
+        mw=$(awk '$1 ~ /^supdb/ && $NF == "WORSE" {n++} END {print n + 0}' "$red/moved.txt")
+        moved="read $mw of $m worse, a report"
+        echo "quick-gate red: two builds of one engine under a moved suite read $mw of $m engine cells worse: a report, which fails nothing until the binary of one engine source reads alike" >&2
+        awk '$1 ~ /^supdb/ && $NF == "WORSE"' "$red/moved.txt" | sed 's/^/  /' >&2
+        ;;
+      *)
+        echo "quick-gate red: two builds of one engine, the suite moved, exited $moved_st: the read did not run" >&2
+        sed 's/^/  /' "$red/moved.txt" >&2
+        exit "$(red_exit "$moved_st")"
+        ;;
+    esac
     # shellcheck disable=SC2154
     if [ "$self_st" -ne 0 ]; then
-      [ "$self_st" -eq 1 ] && echo "quick-gate red: the head's half: a cell of the head against itself read worse, which a sound gate does in at most $half of runs" >&2
+      [ "$self_st" -eq 1 ] && echo "quick-gate red: the head's part: a cell of the head against itself read worse, which a sound gate does in at most $half of runs" >&2
       echo "quick-gate red: the head against itself exited $self_st, not 0" >&2
       sed 's/^/  /' "$red/self.txt" >&2
       exit "$(red_exit "$self_st")"
     fi
-    echo "quick-gate red: $n rounds a sitting; a tenth slower by hand reads $worse of $m worse, $open the rounds cannot tell from none; the head against itself passes; a sound gate fails each half of this input in at most $half of runs"
+    echo "quick-gate red: $n rounds a sitting; a tenth slower by hand under a moved suite reads $worse of $m worse, $open the rounds cannot tell from none; two builds of one engine under a moved suite $moved; the head against itself passes; a sound gate fails each part of this input in at most $half of runs"
     ;;
   read)
     # The red input first: a verdict the gate has not been shown to give
@@ -761,6 +894,8 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
     for b in base head; do
       [ -x "$out/bin/$b" ] || { echo "quick-gate: no $b binary at $out/bin/$b (the build phase)" >&2; exit 2; }
     done
+    suites=$(suites_of "$out/bin/base.suite") || exit 2
+    echo "quick-gate: the base's binary: $(cut -d' ' -f2- "$out/bin/base.suite")"
     all=$(paired "$head" "$out/bin/base") || exit 2
     while read -r a; do
       [ -n "$a" ] && echo "quick-gate: $a is new, with no base to pair it with: judged by nothing"
@@ -831,7 +966,7 @@ print(sum(1 for x in row["measurements"] if A.engine(x["arm"]) and A.higher_is_b
       exit 2
     fi
     # shellcheck disable=SC2086
-    python3 scripts/alternate.py read --removed "$removed" $dirs
+    python3 scripts/alternate.py read --suites "$suites" --removed "$removed" $dirs
     verdict=$?
     # The drift: the head's rounds as rows, one a machine, each against
     # the banked rows of its own class. The gate's 1 is its regression and

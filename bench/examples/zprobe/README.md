@@ -9,7 +9,7 @@ for what the engine keeps beside its cache.
 
 It is the physics of the page cache and nothing else: fixed-size records, no tombstones, no multi-value keys,
 no overlay of unsealed keys, one thread. What it decided, and the numbers, are in `prereg.md`; the design
-that follows from it is `docs/engine.md`'s out-of-core section.
+that follows from it is `docs/design.md`'s "Forms" section.
 
 ```sh
 cargo build --release --example zprobe

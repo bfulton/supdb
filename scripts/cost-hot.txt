@@ -1021,13 +1021,20 @@ scan_at_probe::scans
 # Source::alloc (merge), the merge's own sum on a whole probe: 71 calls on
 # each side, the base's charge of each block and the branch's role asked
 # of the store's refusal (e242edd1 +776 and 54013813 +754 over 80ca119).
-# The pool holds its blocks by length (`blocks::Held`), so a take walks the
-# few lengths given, not the blocks held: the head reads 6,429 at both of
-# two sittings of one binary (6a2797d6c, `sh scripts/cost.sh 80ca119 merge
-# land commit_durable commit_buffered`), where the merged tree read 7,838
-# to 8,492 over eleven. 80ca119's take still walks its list, so the base
-# moves between sittings: 5,825 to 6,514 over ten. The line is at the
-# widest gain, 604 over the run.
+# The pool enters a length at its first ask and holds its lengths by the
+# class of their bit length (`blocks::Held`), so a take walks one length,
+# and where each length stands, and whether a take finds it, follows the
+# takes alone: at 1d36465b the head read 6,652 and 6,645 in two counts
+# (`COST_BASE=4e65e9f7 sh scripts/check.sh cost`), where 4e65e9f7, whose
+# pool entered a length at its first give and so walked as far as the
+# segment work's thread had given back, read 6,493 and 6,429; 80ca119
+# read 5,825 to 6,514 over ten. The head's seven are one take of 49 that
+# found a block the segment work's thread had given back in one run and
+# mapped one fresh in the other (`--dump-instr=yes` over two runs of one
+# binary): whether a block is back in the pool when the writer asks
+# follows when the other thread gives it, and the reuse and the mapping
+# are each the store's work. The line is at the widest gain over a base
+# that enters its lengths at their first give, 604 over the run.
 ~merge: supdb::db::blocks::Source::alloc 0.0032
 # The library as it ships, without the `cipher` and `testing` features
 # (this branch). Read by instruction (`--dump-instr=yes`, the probes
@@ -1211,3 +1218,45 @@ scan_at_probe::scans
 # Against 80ca119 +3.001 an op on scan_z and scan_s, +2.916 on
 # scan_long_z and scan_long_s; every probe's whole under 80ca119's.
 ~scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::scan 3.21
+# Calls from inside a callback (#108: the nested scan 0ea48c38, a handle
+# moved inside its own read fd4bef64, a file's chunk size 29dcb79f), as
+# `sh scripts/cost.sh bbe924ff` reads this tree against main, where the
+# fixes and what was taken back of them are the engine's whole difference:
+# what still reads above main and is still to be taken back (ROADMAP.md),
+# each line with its counts at both sides and the commit that leaves it,
+# read by instruction (`--dump-instr=yes`).
+#
+# `refresh_snapshot_to`: its source and every line it inlines are main's,
+# by `addr2line -i` over the whole function, with the same call targets;
+# moved by 0ea48c38, by a bisect of the fixes' src onto main counted on
+# land and work (none at 2edacf89, all of it at 0ea48c38). On land
+# 149,628 -> 159,826, one load more a turn of a loop of 10,169 turns (a
+# constant main held in `%rbx` reloaded from its stack slot before `cmp
+# %rcx,0x10(%rax)`), the function laid out apart from main's; on work
+# 100,332 -> 105,342, two more a call over 2,500 calls (a constant stored
+# to a stack slot at entry). The same with the nested scan's keys taken
+# out of `FormsState` and with `build_snapshot` inline again.
+~land: supdb::db::Reader::refresh_snapshot_to 0.11
+~work: supdb::db::Reader::refresh_snapshot_to 0.02
+# An open reads its file's chunk size from the superblock's flags and
+# keeps it in the reader (29dcb79f): eleven an open, 3,478 -> 3,588 over
+# land's ten, moves and spills around the field `Blob` gained. The same
+# (3,584) with the size's test folded into the flags' test main makes
+# and the size read with no test of its own.
+~land: supdb::blob::Blob::open_with 0.004
+# `Db::seal_table` on land, read by its count over the run (eight seals
+# in 100,000 operations: per operation the move prints as +0.000): 5,308
+# -> 5,364, seven a seal, not isolated to a commit.
+~land: supdb::db::Db::seal_table 0.002
+# A scan asks whether it runs inside a scan of its own handle by the
+# borrow of the handle's snapshot (this branch's take-back of 0ea48c38's
+# question): tried as one that may write, before the log's read, where
+# main borrowed it after the read and only where the read had moved
+# nothing. On scan and scan_long two a scan, 206,018 -> 208,027 and
+# 206,026 -> 208,035: whether there is a snapshot kept across the log's
+# read and joined to its answer (`sete`, `or`) where main tested the
+# answer first, and the borrow's flag tested ahead of the call. Asked
+# after the read by the same borrow, the scans read -3 but the read
+# itself, which must then refuse inside a walk, moved a register in its
+# walk of the log: +87,482 over land's run, +32,522 over work's.
+~scan,scan_long: supdb::db::Reader::scan 2.02

@@ -6,7 +6,8 @@ process at a time. The pairing gate's one implementation
     alternate.py run BASE_BIN HEAD_BIN OUT [--first base|head]
                      [--rounds N] [--plan FILE] [--set VAR=VALUE ...]
                      [--head-args "ARGS"] -- ab|run ARGS...
-    alternate.py read [--removed FILE] [--itself] OUT1 OUT2 [...]
+    alternate.py read --suites same|differ [--removed FILE] [--itself | --control]
+                      OUT1 OUT2 [...]
     alternate.py widths OUT1 OUT2 [...]
     alternate.py rows base|head OUTDIR OUT1 [...]
     alternate.py least ROWDIR
@@ -63,11 +64,24 @@ gives the median and the widest half-width of the unresolved ones; the
 line after it is the verdict's. A pass (0) claims that the rounds saw no
 loss, and a tenth only of the cells the count line holds.
 
-The comparators are the pairing's control only while they are one code in
-both builds. A change that redefines a comparator's arm moves its cells
-between the builds, and with one rep a round every arm's first timed
-phase, its ordered load, runs straight after one other arm's whole pass
-in every round of both builds (`run::rep_order`; the first arm's after
+--suites says what the two builds carry. `same`: one suite over each
+engine, as `pair-gate.sh --build-base` builds a base wherever the head's
+suite builds over the base's engine, so the comparators are one code in
+both builds and whatever their cells read is the sitting's. An engine cell
+is held to the lean of the comparators in its pass: the lowest median of
+the comparators' cells of its workload, its rung and its direction (a rate
+apart from a latency) read in the same sittings, capped at one. A cell whose interval lies below one
+and not below that lean is `leaned`, printed with the comparator's cell it
+leaned no further than, counted apart and judged neither way; a cell
+wholly below the lean is worse as ever. `differ`: each build carries its
+own suite, the comparators are not known to be one code, no lean is taken
+from them, and what follows holds.
+
+Under `differ` the comparators are the pairing's control only while they
+are one code in both builds. A change that redefines a comparator's arm
+moves its cells between the builds, and with one rep a round every arm's
+first timed phase, its ordered load, runs straight after one other arm's
+whole pass in every round of both builds (`run::rep_order`; the first arm's after
 the last arm's warmup). So where a comparator has a cell at a rung that
 reads worse, the read says that the comparators are no control of this
 pairing, and an engine cell of the ordered load of the arm that follows
@@ -88,7 +102,8 @@ verdict: a sitting with no record, a row cut short, with no measurements
 or naming a cell twice, a row that is not its sitting's plan or holds a
 killed pass, a phase that did no operation or a load's count of bytes that
 read none, a sitting whose two binaries are one (but under --itself, the
-red input's control, which refuses two), a sitting short of the rounds it
+red input's control, which refuses two; --control, two builds of one
+engine, refuses one), no --suites, a sitting short of the rounds it
 recorded or of the other's
 count, a cell not in sittings of both orders, a cell both builds measured
 with a ratio in fewer rounds than recorded (but the rounds a row says it
@@ -96,8 +111,8 @@ refused the cold reads in), a cold cell refused in every round, a
 declared removal still measured or with no reason, no engine cell, a
 family whose rounds give no interval at its level (the fewest that do
 named), or, with no cell worse, not one engine cell held within a tenth
-or better ("not judged to a tenth"; but under --itself, a control, whose
-pass claims a tenth of no cell). Anything else that stops the script is 2 as well (`entry`),
+or better ("not judged to a tenth"; but under --itself or --control, a
+control, whose pass claims a tenth of no cell). Anything else that stops the script is 2 as well (`entry`),
 never the 1 of a traceback. `widths` prints the half-widths the
 signed-rank and the order statistics' intervals give the engine cells,
 by kind of quantity: the count the estimator was chosen by. `least`
@@ -132,6 +147,12 @@ COLD_WORKLOAD = "read-cold"
 # after the pass of the arm before it (`run::pass_w`).
 FIRST_PHASE = "load"
 ALPHA = 0.05
+# The arm of the floors, the machine's controls (`run::FLOOR_ARM`).
+FLOOR_ARM = "floor"
+# What the two builds of a pairing carry: one suite over each engine
+# (`same`), as `pair-gate.sh --build-base` builds a base, or each its own
+# (`differ`).
+SUITES = ("same", "differ")
 
 
 def parse(path):
@@ -211,9 +232,14 @@ def row_of(stem):
     refusal that says what is wrong with it."""
     # A run of some passes files its row under passes/ (`bench run
     # --passes`), as a pairing of two builds that do not name the same
-    # passes is run.
-    found = glob.glob(os.path.join(stem + ".row", "*", "*.json")) + glob.glob(
-        os.path.join(stem + ".row", "passes", "*", "*.json"))
+    # passes is run, and a run under a limit on a mix's length under
+    # limited/ beneath that (`bench run --pass-limit`), as the pricing of
+    # the limit's check runs.
+    found = [
+        p
+        for sub in ([], ["passes"], ["limited"], ["passes", "limited"])
+        for p in glob.glob(os.path.join(stem + ".row", *sub, "*", "*.json"))
+    ]
     if len(found) != 1:
         raise Refused(f"{stem}.row holds {len(found)} rows, not one")
     try:
@@ -667,9 +693,12 @@ def held_cells(dirs, removed=None, itself=None):
     if len(counts) > 1:
         raise Refused("the sittings ran different counts of rounds: " + ", ".join(f"{s.out} {s.rounds}" for s in sittings))
     held = {}
+    # The sittings each cell was read in: a slice's, on machines of its own.
+    sources = {}
     for s in sittings:
         for k, v in s.ratios.items():
             held.setdefault(k, []).append((s.first, v))
+            sources.setdefault(k, set()).add(s.out)
     # Every cell in a sitting of each order: a cell one order alone has
     # read is the order's as much as the change's.
     lone = [k for k, v in held.items() if {f for f, _ in v} != {"base", "head"}]
@@ -708,12 +737,30 @@ def held_cells(dirs, removed=None, itself=None):
         "new": sorted(head - base),
         "removed": sorted(k for k in base - head),
         "excused": excused,
+        "sources": {k: frozenset(v) for k, v in sources.items()},
     }
     return held, notes
 
 
-def read(dirs, removed_path=None, itself=False):
+def lean_key(k, sources):
+    """The pass a cell is of, for the lean it is held to: its workload, its
+    rung and its direction, a rate apart from a latency, in the sittings it
+    was read in, since a comparator read on another machine leaned with
+    that machine."""
+    return k[1].split(" ", 1)[0], k[2], higher_is_better(k[1]), sources[k]
+
+
+def comparator(arm):
+    """An arm of the control that runs the passes the engine's arms do:
+    neither the engine's nor a floor, whose workloads are its own."""
+    return not engine(arm) and arm != FLOOR_ARM
+
+
+def read(dirs, removed_path=None, itself=False, suites="differ", control=False):
     estimator = "signed-rank"
+    if suites not in SUITES:
+        print(f"alternate: the builds' suites are {' or '.join(SUITES)}, not {suites!r}", file=sys.stderr)
+        return EXIT_ERROR
     try:
         held, notes = held_cells(dirs, removed_of(removed_path), itself)
     except Refused as e:
@@ -736,11 +783,35 @@ def read(dirs, removed_path=None, itself=False):
         if not engine(k[0]):
             verd = "control " + verd
         rows_out.append((median([x for r in rs for x in r]), k, verd, iv, sum(len(r) for r in rs)))
-    # A comparator with a cell worse at a rung is not one code in both
-    # builds there, and the ordered load of the engine arm that follows it
-    # in a sitting's order ran after a different pass in each build:
-    # withheld, and named with the comparator.
-    moved = {(k[0], k[2]) for _, k, verd, _, _ in rows_out if verd == "control worse" and k[2]}
+    # Where both builds carry one suite, a comparator is one code in both,
+    # so whatever its cells read is the sitting's: each engine cell is held
+    # to the lean of the comparators in its pass, the lowest median of
+    # their cells of its workload, rung and direction, and a loss no larger
+    # than that lean is no loss the rounds resolved (`leaned`). A lean
+    # above one holds nothing.
+    lean = {}
+    if suites == "same":
+        for med, k, verd, iv, n in rows_out:
+            if comparator(k[0]) and k[2]:
+                key = lean_key(k, notes["sources"])
+                if key not in lean or (med, k[0], k[1]) < lean[key]:
+                    lean[key] = (med, k[0], k[1])
+    leaned = {}
+    for i, (med, k, verd, iv, n) in enumerate(rows_out):
+        by = lean.get(lean_key(k, notes["sources"])) if verd == "worse" else None
+        # (A cell worse lies below one, so a lean at one or above holds
+        # it nowhere.)
+        if by and iv[1] >= by[0]:
+            leaned[k] = by
+            rows_out[i] = (med, k, "leaned", iv, n)
+    # Where the builds carry two suites, a comparator with a cell worse at
+    # a rung is not one code in both builds there, and the ordered load of
+    # the engine arm that follows it in a sitting's order ran after a
+    # different pass in each build: withheld, and named with the
+    # comparator.
+    moved = set()
+    if suites == "differ":
+        moved = {(k[0], k[2]) for _, k, verd, _, _ in rows_out if verd == "control worse" and k[2]}
     after = {}
     for order in notes["orders"]:
         if not order or len(order) < 2:
@@ -759,6 +830,11 @@ def read(dirs, removed_path=None, itself=False):
     rows_out.sort(key=lambda r: (r[0], r[1]))
     print(f"{len(family)} engine cells, each interval at {conf:.7f} (family-wise {ALPHA}, {estimator}); "
           f"{len(held) - len(family)} control cells beside them at the same level")
+    if suites == "same":
+        print("one suite in both builds: the comparators are one code, and an engine cell is held to the lean of "
+              "the comparators in its pass")
+    else:
+        print("two suites, one a build: a comparator is not known to be one code in both, and is held to that")
     print(f"{'arm':<22} {'quantity':<40} {'size':>8} {'median':>8} {'interval':>17} {'half':>7} {'n':>4}  verdict")
     tally = {}
     # The half-widths of the engine cells the rounds left unresolved: what
@@ -773,6 +849,9 @@ def read(dirs, removed_path=None, itself=False):
         mark = {"worse": "  WORSE", "better": "  BETTER BY A TENTH"}.get(verd, "")
         if verd == "withheld":
             mark = f", its load after {', '.join(withheld[k])}'s pass"
+        if verd == "leaned":
+            by = leaned[k]
+            mark = f", no further than {by[1]}'s {by[2]} at {by[0]:.3f}x in its pass"
         print(f"{k[0]:<22} {k[1]:<40} {k[2]:>8} {med:7.3f}x {ivs:>17} {hw:>7} {n:>4}  {verd}{mark}")
     for word, ks in (("new, with no base to pair it with", notes["new"]), ("removed, declared", notes["removed"])):
         if ks:
@@ -795,6 +874,9 @@ def read(dirs, removed_path=None, itself=False):
                 print(f"  {k[0]:<22} {k[1]:<40} {k[2]:>8}  after {', '.join(withheld[k])}")
         if not all(notes["orders"]):
             print("a sitting recorded no order of its arms: nothing of it is withheld")
+    if leaned:
+        print(f"\n{len(leaned)} engine cells below one no further than the lean of the comparators in their pass, "
+              f"one code in both builds: the sitting's lean, judged neither way")
     print()
     pct = lambda h: "no interval" if h == math.inf else f"{100 * h:.1f}%"
     widths_said = ""
@@ -804,6 +886,7 @@ def read(dirs, removed_path=None, itself=False):
                        f"widest {pct(loose[-1])}")
     print(f"{len(family)} engine cells: {tally.get('worse', 0)} worse; {tally.get('within', 0)} held within a tenth, "
           f"{tally.get('better', 0)} better by more than a tenth; {tally.get('unresolved', 0)} unresolved{widths_said}"
+          + (f"; {len(leaned)} within their pass's lean" if leaned else "")
           + (f"; {len(withheld)} withheld" if withheld else ""))
     if tally.get("worse"):
         return EXIT_WORSE
@@ -815,6 +898,11 @@ def read(dirs, removed_path=None, itself=False):
     # five worse.
     if itself:
         print("no cell worse, one build against itself: a control, which claims a tenth of no cell")
+        return 0
+    # Two builds of one engine, the suite moved between them (`control`),
+    # are a control of the same kind: no cell worse, and a tenth of none.
+    if control:
+        print("no cell worse, two builds of one engine: a control, which claims a tenth of no cell")
         return 0
     # What a pass claims is that the rounds saw no loss, and of the cells
     # it counted, that they held within a tenth. Where it held not one
@@ -1213,6 +1301,56 @@ def self_test():
         open(os.path.join(x, "sitting.txt"), "w").write(t)
     assert quiet(read, d) == 0
 
+    # One suite in both builds: a comparator is one code, so its lean is
+    # the sitting's, and an engine cell of its pass, rung and direction
+    # below one no further than the lowest such lean is leaned: printed
+    # with the comparator's cell, counted apart, judged neither way. Past
+    # the lean it is worse; and a lean in another pass, at another rung,
+    # of the other direction, a floor's, or one above one holds nothing.
+    # Under two suites no lean is taken, and the comparator's move
+    # withholds the load after it instead, which one suite does not.
+    lat = ("read", "supdb", 10000, "p99_us")
+    ctl_lat = ("read", "lmdb", 10000, "p99_us")
+    ctl_scan = ("scan", "lmdb", 10000, "entries_per_s")
+    flo = ("read", "floor", 10000, "reads_per_s")
+    ctl2 = ("read", "rocksdb", 10000, "reads_per_s")
+    lb = {cell: 1000.0, rd2: 1000.0, ctl: 500.0, ctl_far: 500.0, ctl_scan: 500.0, ctl_lat: 10.0, lat: 10.0,
+          flo: 9.0, ctl2: 400.0}
+    def lh(cell_x=1.0, ctl_x=1.0, far_x=1.0, scan_x=1.0, lat_x=1.0, flo_x=1.0, ctl2_x=1.0):
+        return lambda r: {cell: 1000.0 * cell_x * jit(r), rd2: 1000.0 * jit(r), ctl: 500.0 * ctl_x * jit(r),
+                          ctl2: 400.0 * ctl2_x * jit(r),
+                          ctl_far: 500.0 * far_x * jit(r), ctl_scan: 500.0 * scan_x * jit(r),
+                          ctl_lat: 10.0 * lat_x / jit(r), lat: 10.0 / jit(r), flo: 9.0 * flo_x * jit(r)}
+    leans = row_sittings(lb, lh(cell_x=0.97, ctl_x=0.96))
+    said = said_by(read, leans, None, False, "same")
+    assert quiet(read, leans, None, False, "same") == 0, said
+    assert "leaned, no further than lmdb's read reads_per_s at 0.960x in its pass" in said, said
+    assert "1 engine cells below one no further than the lean" in said and "; 1 within their pass's lean" in said, said
+    assert "one suite in both builds" in said and "0 worse" in said, said
+    said = said_by(read, leans)
+    assert quiet(read, leans) == EXIT_WORSE and "two suites, one a build" in said and "leaned" not in said, said
+    # The lowest lean of the pass's comparators, whichever arm has it.
+    for kw, by in (({"ctl_x": 0.96, "ctl2_x": 0.99}, "lmdb's"), ({"ctl_x": 0.99, "ctl2_x": 0.96}, "rocksdb's")):
+        said = said_by(read, row_sittings(lb, lh(cell_x=0.97, **kw)), None, False, "same")
+        assert f"no further than {by} read reads_per_s at 0.960x" in said and "0 worse" in said, said
+    for h in (lh(cell_x=0.90, ctl_x=0.96), lh(cell_x=0.97, scan_x=0.96), lh(cell_x=0.97, far_x=0.96),
+              lh(cell_x=0.97, lat_x=1 / 0.96), lh(cell_x=0.97, flo_x=0.96), lh(cell_x=0.97, ctl_x=1.03)):
+        said = said_by(read, row_sittings(lb, h), None, False, "same")
+        assert quiet(read, row_sittings(lb, h), None, False, "same") == EXIT_WORSE, said
+        assert "1 worse" in said and "leaned" not in said, said
+    # A comparator read in other sittings, a slice of its own on another
+    # machine, holds nothing: its lean was that machine's.
+    eng_only = row_sittings({cell: 1000.0, rd2: 1000.0}, lambda r: {cell: 970.0 * jit(r), rd2: 1000.0 * jit(r)})
+    comp_only = row_sittings({ctl: 500.0}, lambda r: {ctl: 480.0 * jit(r)})
+    said = said_by(read, eng_only + comp_only, None, False, "same")
+    assert quiet(read, eng_only + comp_only, None, False, "same") == EXIT_WORSE and "leaned" not in said, said
+    # A latency is held to the comparators' latencies of its pass.
+    lat_h = lambda r: {**lh(lat_x=1 / 0.96)(r), lat: 10.0 / 0.97 / jit(r)}
+    assert quiet(read, row_sittings(lb, lat_h), None, False, "same") == 0
+    assert quiet(read, row_sittings(lb, lat_h)) == EXIT_WORSE
+    said = said_by(read, row_sittings(wb, wh(ctl_x=0.5, ld_x=0.6), order=o), None, False, "same")
+    assert "withheld" not in said and "1 worse" in said, said
+
     # Against the plan the sitting recorded, a row without the arm is not
     # the plan, in either build.
     said = said_by(read, row_sittings(both, {ctl: 500.0}))
@@ -1291,11 +1429,11 @@ def self_test():
     # arm, a plan that is not ARM:SIZE, and `widths` over no engine cell.
     noarm = row_sittings(both, head, plan=False,
                          text=lambda n, r: json.dumps({"measurements": [{"workload": "read", "size": 1, "quantity": "reads_per_s", "samples": [1.0]}]}) if (n, r) == ("head", 1) else None)
-    assert quiet(entry, ["alternate.py", "read"] + noarm) == EXIT_ERROR
+    assert quiet(entry, ["alternate.py", "read", "--suites", "differ"] + noarm) == EXIT_ERROR
     badplan = row_sittings(both, head)
     text = open(os.path.join(badplan[0], "sitting.txt")).read().replace("plan ", "plan supdb ", 1)
     open(os.path.join(badplan[0], "sitting.txt"), "w").write(text)
-    assert quiet(entry, ["alternate.py", "read"] + badplan) == EXIT_ERROR
+    assert quiet(entry, ["alternate.py", "read", "--suites", "differ"] + badplan) == EXIT_ERROR
     nofam = row_sittings({ctl: 500.0}, {ctl: 500.0}, plan=False)
     assert quiet(entry, ["alternate.py", "widths"] + nofam) == EXIT_ERROR
     # A row cut mid-line, a row with no measurements and a row that names
@@ -1398,6 +1536,27 @@ def self_test():
         assert quiet(run, stub, twin, os.path.join(other, first), first, 9, [], ["ab"]) == 0
     assert quiet(read, both_dirs) == 0
     assert "paired two binaries" in said_by(read, both_dirs, None, True)
+    # Two builds of one engine, the suite moved between them, are the red
+    # input's other control (--control): two binaries, no cell worse, and
+    # a tenth of no cell; one binary is refused there, and a cell worse
+    # fails it still.
+    assert quiet(read, both_dirs, None, False, "same", True) == 0
+    assert "two builds of one engine: a control" in said_by(read, both_dirs, None, False, "same", True)
+    assert quiet(entry, ["alternate.py", "read", "--control", "--suites", "same"] + both_dirs) == 0
+    assert quiet(read, wide, None, False, "same", True) == EXIT_ERROR
+    assert "paired one binary with itself" in said_by(read, wide, None, False, "same", True)
+    wide2 = sittings(1.0, 0.2)
+    assert quiet(read, wide2, None, False, "same", True) == 0
+    assert quiet(read, sittings(0.85, 0.01), None, False, "same", True) == EXIT_WORSE
+    # The read says what the builds carry, or is no verdict: no --suites,
+    # a word it has none for, and one binary that is two controls.
+    said = said_by(entry, ["alternate.py", "read"] + both_dirs)
+    assert "read needs --suites same|differ" in said, said
+    assert quiet(entry, ["alternate.py", "read"] + both_dirs) == EXIT_ERROR
+    assert quiet(entry, ["alternate.py", "read", "--suites", "one"] + both_dirs) == EXIT_ERROR
+    assert "not 'one'" in said_by(read, both_dirs, None, False, "one")
+    assert quiet(entry, ["alternate.py", "read", "--itself", "--control"] + both_dirs) == EXIT_ERROR
+    assert quiet(entry, ["alternate.py", "read", "--suites", "differ"] + both_dirs) == 0
     assert "held 9 rounds of another pairing; removed" in said_by(
         run, stub, slow, os.path.join(other, "base"), "base", 9, [], ["ab"])
     assert quiet(run, stub, slow, os.path.join(other, "head"), "head", 9, [], ["ab"]) == 0
@@ -1506,15 +1665,30 @@ def main(argv):
         return self_test()
     if argv[1:2] == ["read"] and len(argv) >= 3:
         rest = argv[2:]
-        removed, itself = None, False
-        while rest[:1] in (["--removed"], ["--itself"]):
+        removed, itself, control, suites = None, False, False, None
+        while rest[:1] in (["--removed"], ["--itself"], ["--control"], ["--suites"]):
             if rest[0] == "--itself":
                 itself, rest = True, rest[1:]
+            elif rest[0] == "--control":
+                control, rest = True, rest[1:]
+            elif len(rest) >= 2 and rest[0] == "--suites":
+                suites, rest = rest[1], rest[2:]
             elif len(rest) >= 2:
                 removed, rest = rest[1], rest[2:]
             else:
                 break
-        return read(rest, removed, itself)
+        # One binary carries one suite. Two builds say which they carry:
+        # a read that guessed would hold the engine to a control it does
+        # not know is one.
+        if itself:
+            suites = suites or "same"
+        if suites is None:
+            print("alternate: read needs --suites same|differ: whether the two builds carry one suite", file=sys.stderr)
+            return EXIT_ERROR
+        if itself and control:
+            print("alternate: --itself is one binary and --control two: not both", file=sys.stderr)
+            return EXIT_ERROR
+        return read(rest, removed, itself, suites, control)
     if argv[1:2] == ["least"] and len(argv) == 3:
         try:
             print(least(argv[2]))

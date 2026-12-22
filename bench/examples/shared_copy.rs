@@ -239,12 +239,9 @@ fn rmws_of(
     }
 }
 
-/// The engine's defaults with the count's pins (scripts/cost.sh) where the
-/// engine takes them as options (`cfg(supdb_testing)`): every seed the
-/// store draws (`SUPDB_HASH_SEED`) and its threads kept from sleeping
-/// (`SUPDB_IDLE_SLEEP=off`), read by the suite. A tree before it reads
-/// both from the environment in the library.
-#[cfg(supdb_testing)]
+/// The engine's defaults with the count's pins (scripts/cost.sh) as
+/// options: every seed the store draws (`SUPDB_HASH_SEED`) and its threads
+/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`), read by the suite.
 fn pinned() -> Options {
     Options {
         hash_seed: supdb_bench::engines::hash_seed_env(),
@@ -252,18 +249,10 @@ fn pinned() -> Options {
         ..Options::default()
     }
 }
-#[cfg(not(supdb_testing))]
-fn pinned() -> Options {
-    Options::default()
-}
 
-/// The process's sleeps said at its end, where the engine takes the count's
-/// pins as options (`cfg(supdb_testing)`, which scripts/cost.sh sets on a
-/// tree whose library has the `testing` feature): its stores' threads kept
-/// from sleeping by the suite (`engines::idle_sleep_env`), and the count
-/// held to none. A tree before it reads the switch in the library, which
-/// says so at each close.
-#[cfg(supdb_testing)]
+/// The process's sleeps said at its end: its stores' threads kept from
+/// sleeping by the suite (`engines::idle_sleep_env`, scripts/cost.sh), and
+/// the count held to none.
 fn idle_said() {
     if !supdb_bench::engines::idle_sleep_env() {
         eprintln!(
@@ -272,31 +261,17 @@ fn idle_said() {
         );
     }
 }
-#[cfg(not(supdb_testing))]
-fn idle_said() {}
 
 /// The read-modify-writes the table overwrote where the value lay, read
-/// through the store's one reader of its counts (`Reader::stats`), on a tree
-/// with the tests' seams behind a feature (`cfg(supdb_testing)`, which
-/// scripts/cost.sh sets on such a tree). A tree before it, counted as the
-/// base, is not asked: its reader's own counter is gone from this one,
-/// which the suite builds without the cfg, and the head's run holds the
-/// probe to its path.
-#[cfg(supdb_testing)]
-fn lean_ops(r: &supdb::Reader) -> Option<u64> {
-    Some(r.stats().shared_lean_ops)
-}
-#[cfg(not(supdb_testing))]
-fn lean_ops(_: &supdb::Reader) -> Option<u64> {
-    None
+/// through the store's one reader of its counts (`Reader::stats`).
+fn lean_ops(r: &supdb::Reader) -> u64 {
+    r.stats().shared_lean_ops
 }
 
 /// Holds a phase to its path: `want` overwrites in place since `before`,
 /// where the count is read.
-fn held(r: &supdb::Reader, before: Option<u64>, want: u64, what: &str) {
-    if let (Some(a), Some(b)) = (before, lean_ops(r)) {
-        assert_eq!(b - a, want, "{what}");
-    }
+fn held(r: &supdb::Reader, before: u64, want: u64, what: &str) {
+    assert_eq!(lean_ops(r) - before, want, "{what}");
 }
 
 fn main() {

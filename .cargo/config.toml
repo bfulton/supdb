@@ -1,0 +1,6 @@
+# `cargo supdev <verb>`, from the root: the developer command (`supdev/`),
+# built and run from its own package. An alias and nothing else: this file
+# is read by every build under the tree, the suite's included, and sets no
+# flag of any.
+[alias]
+supdev = ["run", "--quiet", "--release", "--manifest-path", "supdev/Cargo.toml", "--target-dir", "target/supdev", "--"]

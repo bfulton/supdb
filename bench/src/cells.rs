@@ -1,0 +1,1766 @@
+//! Where the engine stands against each comparator, cell by cell: the one
+//! definition of a cell's verdict against a comparator, which the figures'
+//! titles and `bench cells` both read.
+//!
+//! A cell is a workload's quantity at a rung within a guarantee. The
+//! guarantee's own engine arm (`OWN`) is held against each comparator the
+//! row has beside it (`COMPARATORS`), and the rule is `standing`. The
+//! figures say it at the top rung, in their titles; `bench cells` lists it
+//! at every rung and counts it by comparator. Both are of the same rows:
+//! a class's newest that carries the guarantee (`figures::newest_rows`).
+
+use crate::figures::{comparisons, newest_rows, Curve};
+use crate::gate::higher_is_better;
+use crate::row::{Guarantee, Row};
+use crate::stats::Samples;
+use crate::Scale;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io;
+use std::path::Path;
+
+/// A guarantee's own engine arm, the first of these a comparison has at a
+/// rung: the default where it is durable, and the one arm the engine has
+/// in each of the other two.
+pub const OWN: [&str; 5] = [
+    "supdb",
+    "supdb-ingest",
+    "supdb-heldnoframes",
+    "supdb-held",
+    "supdb-heldpart",
+];
+
+/// The first version's arms (`v0`): the engine at `19131fa`, read in the
+/// same cells as today's against the same comparators, each in the
+/// guarantee it keeps, the durable one's first. In no roster.
+pub const FIRST: [&str; 2] = ["supdb-v0", "supdb-v0held"];
+
+/// Where the row the README's two shares are read from is kept, beside
+/// the series and in none of its scales (`bench cells --runs`): a row of
+/// today's roster and the first version's arms, under a limit on a mix's
+/// length, which the series does not take.
+pub const FIRST_RUNS: &str = "runs/first-version";
+
+/// The comparators a cell is read against, in the order they are said.
+pub const COMPARATORS: [&str; 8] = [
+    "lmdb",
+    "lmdb-nordahead",
+    "lmdb-nosync",
+    "rocksdb-tuned",
+    "rocksdb-tuned-lz4",
+    "rocksdb-tuned-nosync",
+    "rocksdb-nosync",
+    "faster",
+];
+
+/// What the rounds' mean factor has to be over for the cell to be won.
+pub const AHEAD: f64 = 1.05;
+
+/// What no round's factor may be under for the cell to be won.
+pub const NO_ROUND_UNDER: f64 = 0.95;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Verdict {
+    Won,
+    /// Ahead on average, with a round far behind.
+    MixedWin,
+    Level,
+    /// Behind on average, with a round far ahead.
+    MixedLoss,
+    Lost,
+    /// The two arms' samples are not the same rounds, so none is given.
+    Unpaired,
+}
+
+impl Verdict {
+    pub fn word(self) -> &'static str {
+        match self {
+            Verdict::Won => "won",
+            Verdict::MixedWin => "mixed win",
+            Verdict::Level => "level",
+            Verdict::MixedLoss => "mixed loss",
+            Verdict::Lost => "lost",
+            Verdict::Unpaired => "unpaired",
+        }
+    }
+}
+
+/// One arm's samples of a cell, and the reps the arm ran at the rung
+/// (`figures::reps_run`): the samples are the arm's rounds, sample i of
+/// rep i, where they are as many as the reps.
+#[derive(Clone, Copy, Debug)]
+pub struct Reps<'a> {
+    pub samples: &'a [f64],
+    pub whole: usize,
+}
+
+/// A cell against one comparator: the verdict; the ratio of the two
+/// medians in whichever direction the quantity is good, over one where
+/// the engine is the better, which is the factor a title prints; and the
+/// geometric mean of the rounds' factors, where the arms have rounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Standing {
+    pub verdict: Verdict,
+    pub factor: f64,
+    pub mean: Option<f64>,
+    /// The samples each arm holds, the engine's first.
+    pub samples: (usize, usize),
+}
+
+/// Read amplification: every byte the device reads an operation, on
+/// every thread, the background's included. A bounded row records it as
+/// two counts, the operating threads' own and the rest of the process's
+/// (`READ_PARTS`, `run::COUNTS`), and this is their sum round by round,
+/// under the parts' own suffix (`_3t`, `_lag10pct`): derived where a row
+/// is read (`figures::comparisons`), so every row gives it one way.
+pub const READ_AMPLIFICATION: &str = "device_read_bytes_per_op";
+
+/// The two counts read amplification is the sum of.
+pub const READ_PARTS: [&str; 2] = ["read_bytes_per_op", "bg_read_bytes_per_op"];
+
+/// The suffix of a quantity that is read amplification, or none.
+fn read_amplification(quantity: &str) -> Option<&str> {
+    quantity.strip_prefix(READ_AMPLIFICATION)
+}
+
+/// The amplifications a row records under their own names: write, the
+/// load's device bytes written a byte stored; space, the store's files a
+/// byte stored; and space under a held snapshot.
+pub const AMPLIFICATIONS: [&str; 3] = [
+    "device_bytes_per_byte",
+    "bytes_on_disk_per_byte",
+    "held_disk_bytes_per_byte",
+];
+
+/// A quantity's name less the suffix of its threads (`_3t`) or of its lag
+/// (`_lag10pct`).
+fn base(quantity: &str) -> &str {
+    let Some((head, tail)) = quantity.rsplit_once('_') else {
+        return quantity;
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let threads = tail.strip_suffix('t').is_some_and(number);
+    let lag = tail
+        .strip_prefix("lag")
+        .and_then(|s| s.strip_suffix("pct"))
+        .is_some_and(number);
+    if threads || lag {
+        head
+    } else {
+        quantity
+    }
+}
+
+/// The one place that says what is a cell (DESIGN.md, "Figures"). A
+/// quantity is a cell only where it is a time, by its name a rate
+/// (`_per_s`) or a duration (`_us`, `_ms`), or one of three
+/// amplifications: read (`READ_AMPLIFICATION`), write and space
+/// (`AMPLIFICATIONS`). Anything else is a diagnostic, recorded and drawn,
+/// with no verdict against a comparator and in no count: a bounded row's
+/// counts an operation (which thread read, the faults, the refaults, the
+/// device's latency an I/O), the parts of the load's device bytes, the
+/// memory a held snapshot kept, the batches a kill took, the bytes an
+/// open read and the records. So a quantity the suite gains is a
+/// diagnostic until it is named here.
+pub fn diagnostic(quantity: &str) -> bool {
+    let base = base(quantity);
+    let time = base.ends_with("_per_s") || base.ends_with("_us") || base.ends_with("_ms");
+    !(time || base == READ_AMPLIFICATION || AMPLIFICATIONS.contains(&base))
+}
+
+/// What a sample of the quantity is raised to before it is read, where
+/// the quantity has such a floor: read amplification under one byte an
+/// operation is one byte, so that a cell both arms read next to nothing
+/// in is level and a round with a zero in it has a factor.
+fn near_zero(quantity: &str) -> Option<f64> {
+    read_amplification(quantity).map(|_| 1.0)
+}
+
+/// Whether more of the quantity is better, as the gate has it, read
+/// amplification by its parts; a quantity the gate does not name is read
+/// as a rate.
+pub fn up(quantity: &str) -> bool {
+    let named = match read_amplification(quantity) {
+        Some(suffix) => higher_is_better(&format!("{}{suffix}", READ_PARTS[0])),
+        None => higher_is_better(quantity),
+    };
+    named.unwrap_or(true)
+}
+
+/// Whether `a` is ahead of `b` on average over their rounds, and if so
+/// whether in every round: each round's factor is `a`'s sample against
+/// `b`'s in the direction the quantity is good; ahead on average is their
+/// geometric mean over `AHEAD`, and in every round is none of them under
+/// `NO_ROUND_UNDER`. The mean is held in logarithms against the
+/// threshold's own, a round at a time, so rounds all at the threshold are
+/// not over it. A round with a zero on both sides has no factor, and
+/// leaves neither arm ahead on average.
+fn ahead(up: bool, a: &[f64], b: &[f64]) -> Option<bool> {
+    let factor = |(a, b): (&f64, &f64)| if up { a / b } else { b / a };
+    let rounds = || a.iter().zip(b).map(factor);
+    (rounds().map(|f| f.ln() - AHEAD.ln()).sum::<f64>() > 0.0)
+        .then(|| rounds().all(|f| f >= NO_ROUND_UNDER))
+}
+
+/// The rule, and the one place it is written (DESIGN.md, "Figures"): the
+/// engine's reps of a cell against a comparator's. A round is a rep, in
+/// which every arm ran once, so sample i of each arm is one round. Won:
+/// ahead by more than five percent on average, the geometric mean of the
+/// rounds' factors, and behind by more than five percent in no round. A
+/// mixed win: ahead so on average, with a round behind by more than five
+/// percent. Lost and a mixed loss: the same with the arms exchanged.
+/// Level otherwise, the average within five percent either way. Unpaired,
+/// and no verdict, where the samples are not the same rounds: the arms
+/// hold different counts, or one holds fewer than the reps it ran, a rep
+/// left out that the samples do not name. No standing at all where either
+/// arm has no median above zero. A quantity with a floor (`near_zero`)
+/// has every sample under it raised to it first, and is level where both
+/// medians are under it.
+pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
+    let up = up(quantity);
+    let floor = near_zero(quantity);
+    let raised = |r: Reps| -> Vec<f64> {
+        r.samples
+            .iter()
+            .map(|v| floor.map_or(*v, |f| v.max(f)))
+            .collect()
+    };
+    let (a, b) = (raised(mine), raised(theirs));
+    let (a, b) = (a.as_slice(), b.as_slice());
+    let samples = (a.len(), b.len());
+    if let Some(f) = floor {
+        let under = |r: Reps| Samples::new(r.samples.to_vec()).median() < f;
+        if under(mine) && under(theirs) {
+            return Some(Standing {
+                verdict: Verdict::Level,
+                factor: 1.0,
+                mean: None,
+                samples,
+            });
+        }
+    }
+    let m = Samples::new(a.to_vec()).median();
+    let c = Samples::new(b.to_vec()).median();
+    if !(c > 0.0 && m > 0.0) {
+        return None;
+    }
+    let factor = if up { m / c } else { c / m };
+    if a.len() != b.len() || a.len() != mine.whole || b.len() != theirs.whole {
+        return Some(Standing {
+            verdict: Verdict::Unpaired,
+            factor,
+            mean: None,
+            samples,
+        });
+    }
+    let logs: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(a, b)| if up { a / b } else { b / a }.ln())
+        .sum();
+    let verdict = match (ahead(up, a, b), ahead(up, b, a)) {
+        (Some(true), _) => Verdict::Won,
+        (Some(false), _) => Verdict::MixedWin,
+        (None, Some(true)) => Verdict::Lost,
+        (None, Some(false)) => Verdict::MixedLoss,
+        (None, None) => Verdict::Level,
+    };
+    Some(Standing {
+        verdict,
+        factor,
+        mean: Some((logs / a.len() as f64).exp()),
+        samples,
+    })
+}
+
+/// A comparison's cell at one rung: the guarantee's own arm there, and
+/// its standing against each comparator that has the rung beside it. None
+/// where no arm of the engine's has the rung.
+pub(crate) fn at_rung(
+    quantity: &str,
+    curves: &[Curve],
+    size: u64,
+) -> Option<(&'static str, Vec<(&'static str, Standing)>)> {
+    let at = |arm: &str| {
+        curves
+            .iter()
+            .find(|c| c.arm == arm)
+            .and_then(|c| c.at(size))
+    };
+    let (own, mine) = OWN.iter().find_map(|a| Some((*a, at(a)?)))?;
+    let against = COMPARATORS
+        .iter()
+        .filter_map(|comp| Some((*comp, standing(quantity, mine, at(comp)?)?)))
+        .collect();
+    Some((own, against))
+}
+
+/// One cell against one comparator, with the row it was read from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub class: String,
+    /// The row: when it was banked and the commit it measured.
+    pub utc: String,
+    pub sha: String,
+    pub guarantee: Guarantee,
+    pub workload: String,
+    pub quantity: String,
+    pub size: u64,
+    /// The engine's arm, and the comparator it is held against.
+    pub own: String,
+    pub comparator: String,
+    pub standing: Standing,
+    /// The first version in the same cell against the same comparator,
+    /// where the row holds the first version's arms (`FIRST`); none where
+    /// the row holds no arm of it at all.
+    pub first: Option<First>,
+}
+
+/// The first version in one of today's cells.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum First {
+    /// Its arm of the cell's guarantee, and its standing.
+    Ran(&'static str, Standing),
+    /// Its arm has the cell and no standing in it: no median above zero
+    /// (`standing`), as a snapshot that held nothing reads.
+    NoStanding(&'static str),
+    /// It has no arm of the cell's guarantee, or its arm no samples at the
+    /// rung, or too few for the tail the cell is (`figures::tail_holds`):
+    /// a cell it cannot run.
+    CannotRun,
+}
+
+impl First {
+    /// Its standing, where it has one.
+    pub fn standing(self) -> Option<(&'static str, Standing)> {
+        match self {
+            First::Ran(arm, st) => Some((arm, st)),
+            _ => None,
+        }
+    }
+
+    /// Its arm, where it has the cell.
+    pub fn arm(self) -> Option<&'static str> {
+        match self {
+            First::Ran(arm, _) | First::NoStanding(arm) => Some(arm),
+            First::CannotRun => None,
+        }
+    }
+}
+
+/// The share of today's cells each engine won: of every cell of today's
+/// engine's (`Cell`), the ones it won and the ones the first version won,
+/// the cells the first version cannot run among the cells. A mixed win is
+/// not a win here. None where no cell carries the first version, which is
+/// a row with no arm of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shares {
+    pub cells: usize,
+    pub today: usize,
+    pub first: usize,
+}
+
+impl Shares {
+    /// `n` of the cells in whole percent, a half rounded up: the figure
+    /// `bench cells` prints and the README says.
+    pub fn percent(&self, n: usize) -> usize {
+        (200 * n + self.cells) / (2 * self.cells)
+    }
+}
+
+/// The shares of `cells` (`Shares`): the one count `bench cells` prints
+/// and the README is held to.
+pub fn shares<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Option<Shares> {
+    let mut sh = Shares {
+        cells: 0,
+        today: 0,
+        first: 0,
+    };
+    let mut any = false;
+    for c in cells {
+        any |= c.first.is_some();
+        sh.cells += 1;
+        sh.today += usize::from(c.standing.verdict == Verdict::Won);
+        sh.first += usize::from(
+            c.first
+                .and_then(First::standing)
+                .is_some_and(|(_, st)| st.verdict == Verdict::Won),
+        );
+    }
+    (any && sh.cells > 0).then_some(sh)
+}
+
+/// The first version at a rung of a comparison, against `comparator`,
+/// which has the rung (`First`).
+fn first_at(quantity: &str, curves: &[Curve], size: u64, comparator: &str) -> First {
+    let at = |arm: &str| {
+        curves
+            .iter()
+            .find(|c| c.arm == arm)
+            .and_then(|c| c.at(size))
+    };
+    let Some((arm, mine)) = FIRST.iter().find_map(|a| Some((*a, at(a)?))) else {
+        return First::CannotRun;
+    };
+    let Some(theirs) = at(comparator) else {
+        return First::CannotRun;
+    };
+    match standing(quantity, mine, theirs) {
+        Some(st) => First::Ran(arm, st),
+        None => First::NoStanding(arm),
+    }
+}
+
+/// The row's cells at every rung, but for the guarantees in `taken`, which
+/// a newer row of its class gave; and the guarantees this row gave, as
+/// the figures count them: the ones it has a comparison in.
+pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Guarantee>) {
+    let (comparisons, _) = comparisons(row, taken);
+    let has_first = row
+        .measurements
+        .iter()
+        .any(|m| FIRST.contains(&m.arm.as_str()));
+    let mut cells = Vec::new();
+    let mut gave = Vec::new();
+    for c in &comparisons {
+        if !gave.contains(&c.guarantee) {
+            gave.push(c.guarantee);
+        }
+        if diagnostic(&c.quantity) {
+            continue;
+        }
+        let mut sizes: Vec<u64> = c
+            .curves
+            .iter()
+            .flat_map(|k| k.points.iter().map(|p| p.size))
+            .collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        for size in sizes {
+            let Some((own, against)) = at_rung(&c.quantity, &c.curves, size) else {
+                continue;
+            };
+            for (comparator, standing) in against {
+                cells.push(Cell {
+                    class: class.to_string(),
+                    utc: row.utc.clone(),
+                    sha: row.sha.clone(),
+                    guarantee: c.guarantee,
+                    workload: c.workload.clone(),
+                    quantity: c.quantity.clone(),
+                    size,
+                    own: own.to_string(),
+                    comparator: comparator.to_string(),
+                    standing,
+                    first: has_first.then(|| first_at(&c.quantity, &c.curves, size, comparator)),
+                });
+            }
+        }
+    }
+    (cells, gave)
+}
+
+/// Every cell of `scale` under `runs/`, each class's from the rows its
+/// figures are drawn from.
+pub fn of_runs(runs: &Path, scale: Scale) -> io::Result<Vec<Cell>> {
+    let mut cells = Vec::new();
+    newest_rows(runs, scale, |class, row, taken| {
+        let (c, gave) = of_row(class, row, taken);
+        cells.extend(c);
+        Ok(gave)
+    })?;
+    Ok(cells)
+}
+
+fn guarantee_word(g: Guarantee) -> &'static str {
+    match g {
+        Guarantee::Durable => "durable",
+        Guarantee::Buffered => "buffered",
+        Guarantee::Memory => "memory",
+    }
+}
+
+/// The cells of one scale as `bench cells` prints them: class by class,
+/// the rows read, the counts by comparator, and with `list` every cell on
+/// a line of its own. A diagnostic (`diagnostic`) is no cell and is not
+/// here.
+pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
+    let mut by_class: BTreeMap<&str, Vec<&Cell>> = BTreeMap::new();
+    for c in cells {
+        by_class.entry(&c.class).or_default().push(c);
+    }
+    let mut s = String::new();
+    for (class, cells) in by_class {
+        let _ = writeln!(s, "{} {class}", scale.as_str());
+        let mut rows: Vec<(Guarantee, &str, &str)> = cells
+            .iter()
+            .map(|c| (c.guarantee, c.utc.as_str(), c.sha.as_str()))
+            .collect();
+        rows.sort();
+        rows.dedup();
+        for (g, utc, sha) in rows {
+            let _ = writeln!(
+                s,
+                "  {} from the row {utc}-{}",
+                guarantee_word(g),
+                &sha[..sha.len().min(7)]
+            );
+        }
+        // By comparator in the order they are said, each with its own arm.
+        for comp in COMPARATORS {
+            let of: Vec<&&Cell> = cells.iter().filter(|c| c.comparator == comp).collect();
+            if of.is_empty() {
+                continue;
+            }
+            let n = |v: Verdict| of.iter().filter(|c| c.standing.verdict == v).count();
+            let mut own: Vec<&str> = of.iter().map(|c| c.own.as_str()).collect();
+            own.sort_unstable();
+            own.dedup();
+            let _ = writeln!(
+                s,
+                "  {} against {comp}: won {}, mixed win {}, level {}, mixed loss {}, lost {}, \
+                 unpaired {}, of {} cells",
+                own.join(" and "),
+                n(Verdict::Won),
+                n(Verdict::MixedWin),
+                n(Verdict::Level),
+                n(Verdict::MixedLoss),
+                n(Verdict::Lost),
+                n(Verdict::Unpaired),
+                of.len()
+            );
+        }
+        // The first version in the same cells, by comparator, and the
+        // share of the cells each engine won, where the row holds it.
+        if cells.iter().any(|c| c.first.is_some()) {
+            for comp in COMPARATORS {
+                let of: Vec<&&Cell> = cells.iter().filter(|c| c.comparator == comp).collect();
+                if of.is_empty() {
+                    continue;
+                }
+                let n = |v: Verdict| {
+                    of.iter()
+                        .filter(|c| {
+                            c.first
+                                .and_then(First::standing)
+                                .is_some_and(|(_, st)| st.verdict == v)
+                        })
+                        .count()
+                };
+                let none = of
+                    .iter()
+                    .filter(|c| matches!(c.first, Some(First::NoStanding(_))))
+                    .count();
+                let cannot = of
+                    .iter()
+                    .filter(|c| matches!(c.first, Some(First::CannotRun)))
+                    .count();
+                let mut own: Vec<&str> = of
+                    .iter()
+                    .filter_map(|c| c.first.and_then(First::arm))
+                    .collect();
+                own.sort_unstable();
+                own.dedup();
+                let own = if own.is_empty() {
+                    "no arm of it".to_string()
+                } else {
+                    own.join(" and ")
+                };
+                let _ = writeln!(
+                    s,
+                    "  the first version, {own}, against {comp}: won {}, mixed win {}, level {}, \
+                     mixed loss {}, lost {}, unpaired {}, no standing {none}, cannot run \
+                     {cannot}, of {} cells",
+                    n(Verdict::Won),
+                    n(Verdict::MixedWin),
+                    n(Verdict::Level),
+                    n(Verdict::MixedLoss),
+                    n(Verdict::Lost),
+                    n(Verdict::Unpaired),
+                    of.len()
+                );
+            }
+            if let Some(sh) = shares(cells.iter().copied()) {
+                let _ = writeln!(
+                    s,
+                    "  of the {} cells, today's engine won {}, {}%, and the first version won {}, \
+                     {}%",
+                    sh.cells,
+                    sh.today,
+                    sh.percent(sh.today),
+                    sh.first,
+                    sh.percent(sh.first)
+                );
+            }
+        }
+        if !list {
+            continue;
+        }
+        let mut cells = cells;
+        cells.sort_by(|a, b| {
+            (a.guarantee, &a.workload, &a.quantity, a.size, &a.comparator).cmp(&(
+                b.guarantee,
+                &b.workload,
+                &b.quantity,
+                b.size,
+                &b.comparator,
+            ))
+        });
+        for c in cells {
+            // The rounds' mean where the arms have rounds, and the reps
+            // each holds where they have not.
+            let by = match c.standing.mean {
+                Some(mean) => format!("{mean:>8.3}x over {} rounds", c.standing.samples.0),
+                None if c.standing.verdict == Verdict::Level => {
+                    "next to nothing on both sides".to_string()
+                }
+                None => format!(
+                    "{} and {} samples, no rounds",
+                    c.standing.samples.0, c.standing.samples.1
+                ),
+            };
+            let first = match c.first {
+                None => String::new(),
+                Some(First::CannotRun) => "; the first version cannot run it".to_string(),
+                Some(First::NoStanding(arm)) => {
+                    format!("; the first version has no standing, {arm}")
+                }
+                Some(First::Ran(arm, st)) => format!(
+                    "; the first version {}, medians {:.3}x, {arm}",
+                    st.verdict.word(),
+                    st.factor
+                ),
+            };
+            let _ = writeln!(
+                s,
+                "  {:<10} {by}, medians {:.3}x  {} against {}  {}  {} {} at {} keys{first}",
+                c.standing.verdict.word(),
+                c.standing.factor,
+                c.own,
+                c.comparator,
+                guarantee_word(c.guarantee),
+                c.workload,
+                c.quantity,
+                c.size
+            );
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::row::{MachineInfo, Measurement};
+
+    fn machine() -> MachineInfo {
+        MachineInfo {
+            arch: "x86_64".into(),
+            cpu_model: "Test CPU".into(),
+            cpus: 4,
+            mem_total_kb: 16_000_000,
+            page_size: 4096,
+            cache_line: 64,
+            cache_line_detected: true,
+            l1d: 0,
+            l2: 0,
+            l3: 0,
+            kernel: "k".into(),
+            governor: "unknown".into(),
+            thp: "never".into(),
+            smt_on: false,
+            pmu_available: false,
+            aslr_disabled: false,
+            virtualised: "none".into(),
+            mem_limit_bytes: None,
+            read_ahead_kb: None,
+            rotational: None,
+            write_cache: None,
+            device: None,
+        }
+    }
+
+    /// One arm's reps of a cell: (arm, guarantee, workload, quantity,
+    /// rung, reps).
+    type M<'a> = (&'a str, Guarantee, &'a str, &'a str, u64, &'a [f64]);
+
+    fn row(utc: &str, measurements: &[M]) -> Row {
+        Row {
+            utc: utc.into(),
+            sha: format!("{utc}sha"),
+            rustc: "r".into(),
+            scale: Scale::Quick,
+            machine: machine(),
+            killed: vec![],
+            cold_refused: vec![],
+            cut: vec![],
+            pass_limit_secs: None,
+            resumptions: vec![],
+            keys: Default::default(),
+            value_size: crate::run::VALUE_SIZE,
+            compress: crate::run::COMPRESS,
+            build: String::new(),
+            left_out: Vec::new(),
+            measurements: measurements
+                .iter()
+                .map(
+                    |&(arm, guarantee, workload, quantity, size, samples)| Measurement {
+                        workload: workload.into(),
+                        arm: arm.into(),
+                        guarantee,
+                        size: Some(size),
+                        quantity: quantity.into(),
+                        unit: "u".into(),
+                        samples: samples.to_vec(),
+                    },
+                )
+                .collect(),
+        }
+    }
+
+    use Guarantee::{Buffered, Durable, Memory};
+
+    /// The standing of two arms that each hold every rep they ran.
+    fn whole(up: bool, mine: &[f64], theirs: &[f64]) -> Option<Standing> {
+        let reps = |samples| Reps {
+            samples,
+            whole: samples.len(),
+        };
+        standing(named(up), reps(mine), reps(theirs))
+    }
+
+    /// A quantity of each direction: a rate and a cost.
+    fn named(up: bool) -> &'static str {
+        if up {
+            "reads_per_s"
+        } else {
+            "p50_us"
+        }
+    }
+
+    fn word(up: bool, mine: &[f64], theirs: &[f64]) -> &'static str {
+        whole(up, mine, theirs).map_or("none", |s| s.verdict.word())
+    }
+
+    const C: [f64; 5] = [100.0; 5];
+
+    /// Won is ahead by more than five percent on average and behind by
+    /// more than five percent in no round: rounds a hundredth behind and
+    /// a fifth ahead by turns are won, and with one round six percent
+    /// behind the win is a mixed one.
+    #[test]
+    fn a_cell_is_won_by_its_mean_and_by_no_round_far_behind() {
+        assert_eq!(word(true, &[99.0, 120.0, 99.0, 120.0, 99.0], &C), "won");
+        assert_eq!(
+            word(true, &[94.0, 130.0, 130.0, 130.0, 130.0], &C),
+            "mixed win"
+        );
+        // The cell the owner named: rounds at 7.3, 0.59, 36.6, 5.8 and 6.8.
+        assert_eq!(
+            word(true, &[730.0, 59.0, 3660.0, 580.0, 680.0], &C),
+            "mixed win"
+        );
+        // The medians alone would have said level of the first of these
+        // and won of the second.
+        assert_eq!(word(true, &[103.0, 103.0, 103.0, 200.0, 200.0], &C), "won");
+        assert_eq!(
+            word(true, &[94.0, 94.0, 130.0, 130.0, 130.0], &C),
+            "mixed win"
+        );
+        // A round is the two arms' samples of one rep: the same samples
+        // in another order are other rounds.
+        let c = [100.0, 200.0, 100.0];
+        assert_eq!(word(true, &[110.0, 220.0, 110.0], &c), "won");
+        assert_eq!(word(true, &[220.0, 110.0, 110.0], &c), "mixed win");
+    }
+
+    /// Each threshold's edge, from both sides: the mean has to be over
+    /// 1.05, and a round at 0.95 is not under it.
+    #[test]
+    fn the_edges_of_won_are_a_mean_over_and_a_round_not_under() {
+        assert_eq!(word(true, &[105.0; 5], &C), "level");
+        assert_eq!(word(true, &[105.01; 5], &C), "won");
+        assert_eq!(word(true, &[104.99; 5], &C), "level");
+        assert_eq!(word(true, &[95.0, 130.0, 130.0, 130.0, 130.0], &C), "won");
+        assert_eq!(
+            word(true, &[94.99, 130.0, 130.0, 130.0, 130.0], &C),
+            "mixed win"
+        );
+        // A round far behind, and the mean either side of the mark: a
+        // mixed win is a win on average, and short of one the cell is
+        // level whatever its rounds.
+        assert_eq!(word(true, &[90.0, 122.6], &[100.0; 2]), "mixed win");
+        assert_eq!(word(true, &[90.0, 122.4], &[100.0; 2]), "level");
+        assert_eq!(word(true, &[50.0, 200.0, 100.0], &[100.0; 3]), "level");
+        // The mean is the geometric one: four rounds at 0.96 and one at
+        // 1.5 average 1.068 and multiply out to under 1.05.
+        assert_eq!(word(true, &[96.0, 96.0, 96.0, 96.0, 150.0], &C), "level");
+        assert_eq!(word(true, &[96.0, 96.0, 96.0, 96.0, 151.0], &C), "won");
+        // Every round within the floor and the mean short of the mark.
+        assert_eq!(word(true, &[96.0, 104.0, 100.0, 108.0, 101.0], &C), "level");
+        assert_eq!(word(true, &C, &C), "level");
+    }
+
+    /// Lost is won with the arms exchanged, edge for edge.
+    #[test]
+    fn lost_is_the_mirror_of_won() {
+        assert_eq!(word(true, &C, &[99.0, 120.0, 99.0, 120.0, 99.0]), "lost");
+        assert_eq!(
+            word(true, &C, &[94.0, 130.0, 130.0, 130.0, 130.0]),
+            "mixed loss"
+        );
+        assert_eq!(word(true, &C, &[105.0; 5]), "level");
+        assert_eq!(word(true, &C, &[105.01; 5]), "lost");
+        assert_eq!(word(true, &C, &[95.0, 130.0, 130.0, 130.0, 130.0]), "lost");
+        assert_eq!(
+            word(true, &C, &[94.99, 130.0, 130.0, 130.0, 130.0]),
+            "mixed loss"
+        );
+        assert_eq!(word(true, &[100.0; 2], &[90.0, 122.6]), "mixed loss");
+        assert_eq!(word(true, &[100.0; 2], &[90.0, 122.4]), "level");
+        let (a, b) = ([4.0, 9.0, 8.0], [5.0, 8.0, 6.0]);
+        assert_eq!(
+            (word(true, &a, &b), word(true, &b, &a)),
+            ("mixed win", "mixed loss")
+        );
+        assert_eq!(
+            (word(false, &a, &b), word(false, &b, &a)),
+            ("mixed loss", "mixed win")
+        );
+        // And any two arms either way round: won one way is lost the other.
+        let (a, b) = ([7.0, 9.0, 8.0], [5.0, 8.0, 6.0]);
+        assert_eq!((word(true, &a, &b), word(true, &b, &a)), ("won", "lost"));
+        assert_eq!((word(false, &a, &b), word(false, &b, &a)), ("lost", "won"));
+    }
+
+    /// A cost is good the other way: a round's factor is the comparator's
+    /// sample over the engine's, and the same edges stand on it.
+    #[test]
+    fn a_cost_is_won_where_the_engines_is_the_lower() {
+        assert_eq!(word(false, &C, &[99.0, 120.0, 99.0, 120.0, 99.0]), "won");
+        assert_eq!(
+            word(false, &C, &[94.0, 130.0, 130.0, 130.0, 130.0]),
+            "mixed win"
+        );
+        assert_eq!(word(false, &C, &[105.0; 5]), "level");
+        assert_eq!(word(false, &C, &[105.01; 5]), "won");
+        assert_eq!(word(false, &[105.01; 5], &C), "lost");
+        assert_eq!(word(false, &C, &[95.0, 130.0, 130.0, 130.0, 130.0]), "won");
+        assert_eq!(
+            word(false, &C, &[94.99, 130.0, 130.0, 130.0, 130.0]),
+            "mixed win"
+        );
+        assert_eq!(
+            word(false, &[94.99, 130.0, 130.0, 130.0, 130.0], &C),
+            "mixed loss"
+        );
+        // And the direction is the gate's, by the quantity's name.
+        assert!(up("reads_per_s") && !up("p50_us") && !up("bytes_on_disk_per_byte"));
+    }
+
+    /// What a standing carries beside its verdict: the ratio of the
+    /// medians, which a title prints, and the rounds' geometric mean.
+    #[test]
+    fn a_standing_carries_the_medians_ratio_and_the_rounds_mean() {
+        let s = whole(true, &[100.0, 400.0, 400.0], &[100.0; 3]).expect("a standing");
+        assert_eq!(
+            (s.verdict, s.factor, s.samples),
+            (Verdict::Won, 4.0, (3, 3))
+        );
+        let mean = s.mean.expect("the arms have rounds");
+        assert!((mean - 16f64.powf(1.0 / 3.0)).abs() < 1e-12, "{mean}");
+        let s = whole(false, &[200.0; 3], &[100.0; 3]).expect("a standing");
+        assert_eq!(
+            (s.verdict, s.factor, s.mean),
+            (Verdict::Lost, 0.5, Some(0.5))
+        );
+    }
+
+    /// No verdict where the samples are not the same rounds: the arms
+    /// hold different counts, or as many as each other and fewer than
+    /// the reps one ran. Counted apart from level, with the medians'
+    /// ratio still said.
+    #[test]
+    fn arms_whose_samples_are_not_the_same_rounds_are_unpaired() {
+        let reps = |samples, whole| Reps { samples, whole };
+        let (m, c) = ([300.0; 5], [100.0; 5]);
+        let unpaired = |mine, theirs| {
+            let s = standing("reads_per_s", mine, theirs).expect("a standing");
+            assert_eq!(
+                (s.verdict, s.factor, s.mean),
+                (Verdict::Unpaired, 3.0, None)
+            );
+            s.samples
+        };
+        assert_eq!(unpaired(reps(&m[..4], 5), reps(&c, 5)), (4, 5));
+        assert_eq!(unpaired(reps(&m, 5), reps(&c[..3], 5)), (5, 3));
+        // As many as each other, each a rep short: which rep is not said.
+        assert_eq!(unpaired(reps(&m[..4], 5), reps(&c[..4], 5)), (4, 4));
+        assert_eq!(unpaired(reps(&m[..4], 4), reps(&c[..4], 5)), (4, 4));
+        assert_eq!(unpaired(reps(&m[..4], 5), reps(&c[..4], 4)), (4, 4));
+        // And whole on both sides, it has its rounds.
+        let s = standing("reads_per_s", reps(&m[..4], 4), reps(&c[..4], 4)).expect("a standing");
+        assert_eq!(s.verdict, Verdict::Won);
+    }
+
+    #[test]
+    fn an_arm_with_no_median_above_zero_has_no_standing() {
+        assert_eq!(word(true, &[0.0; 3], &[100.0; 3]), "none");
+        assert_eq!(word(true, &[100.0; 3], &[0.0; 3]), "none");
+        assert_eq!(word(false, &[0.0; 3], &[0.0; 3]), "none");
+        assert_eq!(word(true, &[], &[]), "none");
+        // A round with a zero in it, the medians above zero: a round the
+        // engine's cost was nothing in is no round behind, one both were
+        // nothing in is ahead for neither, and one the comparator's rate
+        // was nothing in is no round behind either.
+        assert_eq!(word(false, &[0.0, 50.0, 50.0], &[100.0; 3]), "won");
+        assert_eq!(
+            word(false, &[0.0, 50.0, 50.0], &[0.0, 100.0, 100.0]),
+            "level"
+        );
+        assert_eq!(word(true, &[100.0; 3], &[0.0, 50.0, 50.0]), "won");
+        assert_eq!(word(true, &[0.0, 50.0, 50.0], &[100.0; 3]), "lost");
+    }
+
+    /// The cells are the times and three amplifications; a bounded
+    /// row's counts an operation are diagnostics, under any suffix, and
+    /// read amplification, their sum, is not.
+    #[test]
+    fn a_count_an_operation_is_a_diagnostic_and_an_amplification_is_a_cell() {
+        for q in [
+            "read_bytes_per_op",
+            "bg_read_bytes_per_op",
+            "bg_read_bytes_per_op_3t",
+            "majfaults_per_op",
+            "refaults_per_op_lag10pct",
+            "read_us_per_io",
+        ] {
+            assert!(diagnostic(q), "{q}");
+        }
+        for q in [
+            "reads_per_s",
+            "p99_us",
+            "open_ms",
+            "device_bytes_per_byte",
+            "bytes_on_disk_per_byte",
+            READ_AMPLIFICATION,
+            "device_read_bytes_per_op_3t",
+        ] {
+            assert!(!diagnostic(q), "{q}");
+        }
+        // Every one of the five counts is a diagnostic, and so is what
+        // the list of cells does not name: a quantity the suite gains is
+        // one until it is named a cell.
+        assert!(crate::run::COUNTS.iter().all(|(q, _)| diagnostic(q)));
+        for q in [
+            "handed_bytes_per_byte",
+            "fs_bytes_per_byte",
+            "held_memory_bytes_per_byte",
+            "unrecovered_batches",
+            "cold_open_read_bytes",
+            "cold_open_noverify_read_bytes",
+            "replayed_log_bytes",
+            "seal_threshold_bytes",
+            "read_us_per_io_3t",
+            "a_quantity_nobody_named",
+            "ops",
+        ] {
+            assert!(diagnostic(q), "{q}");
+        }
+        // The times, by their names, under any suffix; and space under
+        // a held snapshot.
+        for q in [
+            "ops_per_s_1t",
+            "entries_per_s_lag100pct",
+            "updates_per_s",
+            "p50_us",
+            "p999_us",
+            "commit_p99_us",
+            "first_read_us",
+            "cold_open_ms",
+            "cold_open_noverify_first_read_us",
+            "held_disk_bytes_per_byte",
+        ] {
+            assert!(!diagnostic(q), "{q}");
+        }
+        assert!(!up("held_disk_bytes_per_byte"));
+        // An amplification is a cost, read amplification by its parts'
+        // direction under its suffix.
+        for q in [
+            "device_bytes_per_byte",
+            "bytes_on_disk_per_byte",
+            READ_AMPLIFICATION,
+            "device_read_bytes_per_op_lag1pct",
+        ] {
+            assert!(!up(q), "{q}");
+        }
+    }
+
+    /// Read amplification under one byte an operation is one byte: a cell
+    /// both arms read next to nothing in is level, by their medians, and
+    /// a round with nothing read in it still has its factor.
+    #[test]
+    fn read_amplification_next_to_nothing_on_both_sides_is_level() {
+        let read = |mine: &[f64], theirs: &[f64]| {
+            let reps = |samples| Reps { samples, whole: 3 };
+            standing(READ_AMPLIFICATION, reps(mine), reps(theirs)).expect("a standing")
+        };
+        let s = read(&[0.0, 0.0, 0.004], &[0.9, 0.0, 0.5]);
+        assert_eq!(
+            (s.verdict, s.mean, s.samples),
+            (Verdict::Level, None, (3, 3))
+        );
+        // Both medians under a byte, whatever one round read.
+        assert_eq!(read(&[0.5, 0.5, 900.0], &[0.9; 3]).verdict, Verdict::Level);
+        // A median at the byte is not under it, and the rounds are read,
+        // each side's under a byte as a byte.
+        let s = read(&[1.0, 1.0, 900.0], &[0.9; 3]);
+        assert_eq!(s.verdict, Verdict::Lost);
+        assert!((s.mean.expect("rounds") - 900f64.powf(-1.0 / 3.0)).abs() < 1e-12);
+        // Nothing read against something read is a factor, not no cell.
+        let s = read(&[0.0; 3], &[500.0, 0.0, 500.0]);
+        assert_eq!((s.verdict, s.factor), (Verdict::Won, 500.0));
+        assert_eq!(read(&[500.0; 3], &[0.0; 3]).verdict, Verdict::Lost);
+        // And no other quantity has the floor: a cost of nothing on both
+        // sides has no standing, as before.
+        let reps = |samples| Reps { samples, whole: 3 };
+        assert!(standing("p50_us", reps(&[0.0; 3]), reps(&[0.0; 3])).is_none());
+    }
+
+    /// A bounded row's read amplification is its two read counts summed
+    /// round by round, under their suffix, and is the cell; the counts
+    /// themselves are in no cell. The owner's example: RocksDB's
+    /// background read next to nothing and its own threads the most.
+    #[test]
+    fn read_amplification_is_the_two_counts_summed_and_the_counts_are_no_cells() {
+        let r = row(
+            "20260101T000000Z",
+            &[
+                (
+                    "supdb",
+                    Durable,
+                    "read",
+                    "read_bytes_per_op",
+                    10_000,
+                    &[121.0, 125.0, 140.0],
+                ),
+                (
+                    "supdb",
+                    Durable,
+                    "read",
+                    "bg_read_bytes_per_op",
+                    10_000,
+                    &[57.0, 52.0, 73.0],
+                ),
+                (
+                    "rocksdb-tuned-lz4",
+                    Durable,
+                    "read",
+                    "read_bytes_per_op",
+                    10_000,
+                    &[440.0, 415.0, 505.0],
+                ),
+                (
+                    "rocksdb-tuned-lz4",
+                    Durable,
+                    "read",
+                    "bg_read_bytes_per_op",
+                    10_000,
+                    &[0.004, 0.0, 0.004],
+                ),
+                (
+                    "supdb",
+                    Durable,
+                    "read",
+                    "majfaults_per_op",
+                    10_000,
+                    &[0.5; 3],
+                ),
+                (
+                    "rocksdb-tuned-lz4",
+                    Durable,
+                    "read",
+                    "majfaults_per_op",
+                    10_000,
+                    &[0.1; 3],
+                ),
+                // Under a suffix, and an arm that holds one part of the
+                // two, or the two for different rounds, has no sum.
+                (
+                    "supdb",
+                    Durable,
+                    "scan",
+                    "read_bytes_per_op_3t",
+                    10_000,
+                    &[10.0; 3],
+                ),
+                (
+                    "supdb",
+                    Durable,
+                    "scan",
+                    "bg_read_bytes_per_op_3t",
+                    10_000,
+                    &[30.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "scan",
+                    "read_bytes_per_op_3t",
+                    10_000,
+                    &[80.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "scan",
+                    "bg_read_bytes_per_op_3t",
+                    10_000,
+                    &[0.0; 3],
+                ),
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "scan",
+                    "read_bytes_per_op_3t",
+                    10_000,
+                    &[80.0; 3],
+                ),
+                (
+                    "lmdb-nordahead",
+                    Durable,
+                    "scan",
+                    "read_bytes_per_op_3t",
+                    10_000,
+                    &[80.0; 3],
+                ),
+                (
+                    "lmdb-nordahead",
+                    Durable,
+                    "scan",
+                    "bg_read_bytes_per_op_3t",
+                    10_000,
+                    &[1.0; 2],
+                ),
+            ],
+        );
+        let (cells, _) = of_row("c", &r, &[]);
+        let got: Vec<String> = cells
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {} {} {} {:.3}",
+                    c.comparator,
+                    c.workload,
+                    c.quantity,
+                    c.standing.verdict.word(),
+                    c.standing.mean.unwrap_or(f64::NAN)
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "rocksdb-tuned-lz4 read device_read_bytes_per_op won 2.395",
+                "lmdb scan device_read_bytes_per_op_3t won 2.000",
+            ]
+        );
+        // And in the figures: read amplification's title says the
+        // verdict, a diagnostic's says what it shows and no more.
+        let dir =
+            std::env::temp_dir().join(format!("supdb-bench-cells-amp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        r.write(&dir).expect("the row is written");
+        let drawn = crate::figures::render_all(&dir, &dir.join("figures"), Scale::Quick)
+            .expect("the figures draw");
+        let title = |name: &str| {
+            let of: Vec<&str> = drawn
+                .iter()
+                .filter(|d| d.path.file_name().is_some_and(|f| f == name))
+                .map(|d| d.title.as_str())
+                .collect();
+            // The class's own and the copy under `latest`.
+            assert!(
+                !of.is_empty() && of.iter().all(|t| *t == of[0]),
+                "{name}: {of:?}"
+            );
+            of[0].to_string()
+        };
+        assert_eq!(
+            title("quick-read-device_read_bytes_per_op-durable.svg"),
+            "At 10⁴ keys supdb is 2.4× ahead of RocksDB (LZ4)"
+        );
+        for name in [
+            "quick-read-read_bytes_per_op-durable.svg",
+            "quick-read-bg_read_bytes_per_op-durable.svg",
+            "quick-read-majfaults_per_op-durable.svg",
+        ] {
+            let t = title(name);
+            assert!(
+                !t.contains("ahead") && !t.contains("behind") && !t.contains("level"),
+                "{t}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first version is read in today's cells against the same
+    /// comparators, its arm the one in the cell's guarantee: a cell where
+    /// it has no arm, or its arm no samples, is one it cannot run, and
+    /// `bench cells` prints both engines' counts and each one's share of
+    /// the cells won. A row with no arm of it reads as before.
+    #[test]
+    fn the_first_version_is_counted_in_todays_cells() {
+        let mut ms: Vec<M> = vec![
+            ("supdb", Durable, "read", "reads_per_s", 10_000, &[200.0; 3]),
+            ("lmdb", Durable, "read", "reads_per_s", 10_000, &[100.0; 3]),
+            ("supdb", Durable, "load", "ops_per_s", 10_000, &[100.0; 3]),
+            ("lmdb", Durable, "load", "ops_per_s", 10_000, &[100.0; 3]),
+            (
+                "supdb",
+                Durable,
+                "scan",
+                "entries_per_s",
+                10_000,
+                &[100.0; 3],
+            ),
+            (
+                "lmdb",
+                Durable,
+                "scan",
+                "entries_per_s",
+                10_000,
+                &[100.0; 3],
+            ),
+            (
+                "supdb-ingest",
+                Buffered,
+                "read",
+                "reads_per_s",
+                10_000,
+                &[200.0; 3],
+            ),
+            (
+                "lmdb-nosync",
+                Buffered,
+                "read",
+                "reads_per_s",
+                10_000,
+                &[100.0; 3],
+            ),
+            (
+                "supdb-heldnoframes",
+                Memory,
+                "read",
+                "reads_per_s",
+                10_000,
+                &[100.0; 3],
+            ),
+            ("faster", Memory, "read", "reads_per_s", 10_000, &[200.0; 3]),
+        ];
+        let (before, _) = of_row("c", &row("20260101T000000Z", &ms), &[]);
+        assert!(before.iter().all(|c| c.first.is_none()));
+        let text = render(Scale::Quick, &before, false);
+        assert!(!text.contains("first version"), "{text}");
+        assert_eq!(shares(&before), None);
+
+        ms.push((
+            "supdb-v0",
+            Durable,
+            "read",
+            "reads_per_s",
+            10_000,
+            &[50.0; 3],
+        ));
+        // A cell it has with no median above zero: no standing.
+        ms.push((
+            "supdb-v0",
+            Durable,
+            "scan",
+            "entries_per_s",
+            10_000,
+            &[0.0; 3],
+        ));
+        ms.push((
+            "supdb-v0held",
+            Memory,
+            "read",
+            "reads_per_s",
+            10_000,
+            &[300.0; 3],
+        ));
+        let (cells, _) = of_row("c", &row("20260101T000000Z", &ms), &[]);
+        let got: Vec<String> = cells
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {} {}: {} / {}",
+                    c.comparator,
+                    c.workload,
+                    c.quantity,
+                    c.standing.verdict.word(),
+                    match c.first {
+                        None => "no row of it".to_string(),
+                        Some(First::CannotRun) => "cannot run".to_string(),
+                        Some(First::NoStanding(arm)) => format!("{arm} no standing"),
+                        Some(First::Ran(arm, st)) => format!("{arm} {}", st.verdict.word()),
+                    }
+                )
+            })
+            .collect();
+        let mut got = got;
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "faster read reads_per_s: lost / supdb-v0held won",
+                "lmdb load ops_per_s: level / cannot run",
+                "lmdb read reads_per_s: won / supdb-v0 lost",
+                "lmdb scan entries_per_s: level / supdb-v0 no standing",
+                "lmdb-nosync read reads_per_s: won / cannot run",
+            ]
+        );
+        let sh = shares(&cells).unwrap();
+        assert_eq!(
+            sh,
+            Shares {
+                cells: 5,
+                today: 2,
+                first: 1
+            }
+        );
+        // A half is rounded up, and the shares are whole percent.
+        assert_eq!((sh.percent(2), sh.percent(1), sh.percent(0)), (40, 20, 0));
+        let three = Shares {
+            cells: 8,
+            today: 0,
+            first: 0,
+        };
+        assert_eq!((three.percent(1), three.percent(3)), (13, 38));
+        let text = render(Scale::Quick, &cells, false);
+        assert!(
+            text.contains(
+                "  the first version, supdb-v0, against lmdb: won 0, mixed win 0, level 0, \
+                 mixed loss 0, lost 1, unpaired 0, no standing 1, cannot run 1, of 3 cells"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  the first version, no arm of it, against lmdb-nosync: won 0, mixed win 0, \
+                 level 0, mixed loss 0, lost 0, unpaired 0, no standing 0, cannot run 1, of 1 \
+                 cells"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  of the 5 cells, today's engine won 2, 40%, and the first version won 1, 20%"
+            ),
+            "{text}"
+        );
+    }
+
+    /// A row's cells: every rung, each guarantee's own arm against the
+    /// comparators the rung has, and nothing where a side is missing.
+    #[test]
+    fn a_rows_cells_are_its_own_arm_against_each_comparator_at_every_rung() {
+        let r = row(
+            "20260101T000000Z",
+            &[
+                ("supdb", Durable, "read", "reads_per_s", 10_000, &[200.0; 3]),
+                ("supdb", Durable, "read", "reads_per_s", 30_000, &[100.0; 3]),
+                ("lmdb", Durable, "read", "reads_per_s", 10_000, &[100.0; 3]),
+                ("lmdb", Durable, "read", "reads_per_s", 30_000, &[200.0; 3]),
+                // A comparator with one rung of the two, and one with a
+                // rung the engine has not.
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "read",
+                    "reads_per_s",
+                    10_000,
+                    &[199.0; 3],
+                ),
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "read",
+                    "reads_per_s",
+                    100_000,
+                    &[1.0; 3],
+                ),
+                // An arm that is neither the guarantee's own nor a
+                // comparator is in no cell.
+                (
+                    "supdb-nocache",
+                    Durable,
+                    "read",
+                    "reads_per_s",
+                    10_000,
+                    &[900.0; 3],
+                ),
+                // A cost, and the buffered guarantee's own arm.
+                ("supdb", Durable, "read", "p50_us", 10_000, &[2.0; 3]),
+                ("lmdb", Durable, "read", "p50_us", 10_000, &[4.0; 3]),
+                (
+                    "supdb-ingest",
+                    Buffered,
+                    "load",
+                    "ops_per_s",
+                    10_000,
+                    &[50.0; 3],
+                ),
+                (
+                    "lmdb-nosync",
+                    Buffered,
+                    "load",
+                    "ops_per_s",
+                    10_000,
+                    &[100.0; 3],
+                ),
+                // Two of the engine's arms in one guarantee: the first of
+                // `OWN` is the guarantee's own.
+                (
+                    "supdb-held",
+                    Memory,
+                    "read",
+                    "reads_per_s",
+                    10_000,
+                    &[100.0; 3],
+                ),
+                (
+                    "supdb-heldnoframes",
+                    Memory,
+                    "read",
+                    "reads_per_s",
+                    10_000,
+                    &[300.0; 3],
+                ),
+                ("faster", Memory, "read", "reads_per_s", 10_000, &[100.0; 3]),
+                // A workload the engine alone ran.
+                ("supdb", Durable, "scan", "entries_per_s", 10_000, &[7.0; 3]),
+                // A round far behind among rounds far ahead.
+                (
+                    "supdb",
+                    Durable,
+                    "ycsb-A",
+                    "ops_per_s",
+                    10_000,
+                    &[90.0, 300.0, 300.0],
+                ),
+                ("lmdb", Durable, "ycsb-A", "ops_per_s", 10_000, &[100.0; 3]),
+                // The disk's bytes: a cell, and here a lost one.
+                (
+                    "supdb",
+                    Durable,
+                    "load",
+                    "bytes_on_disk_per_byte",
+                    10_000,
+                    &[3.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "load",
+                    "bytes_on_disk_per_byte",
+                    10_000,
+                    &[1.5; 3],
+                ),
+                // A cell the comparator holds two of its three reps of.
+                (
+                    "supdb",
+                    Durable,
+                    "read-cold",
+                    "reads_per_s",
+                    10_000,
+                    &[400.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "read-cold",
+                    "reads_per_s",
+                    10_000,
+                    &[100.0; 2],
+                ),
+            ],
+        );
+        let (cells, gave) = of_row("c", &r, &[]);
+        let got: Vec<String> = cells
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {} {} {} {} {} {:.2}",
+                    c.own,
+                    c.comparator,
+                    c.workload,
+                    c.quantity,
+                    c.size,
+                    c.standing.verdict.word(),
+                    c.standing.factor
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "supdb lmdb load bytes_on_disk_per_byte 10000 lost 0.50",
+                "supdb-ingest lmdb-nosync load ops_per_s 10000 lost 0.50",
+                "supdb lmdb read p50_us 10000 won 2.00",
+                "supdb lmdb read reads_per_s 10000 won 2.00",
+                "supdb rocksdb-tuned read reads_per_s 10000 level 1.01",
+                "supdb lmdb read reads_per_s 30000 lost 0.50",
+                "supdb-heldnoframes faster read reads_per_s 10000 won 3.00",
+                "supdb lmdb read-cold reads_per_s 10000 unpaired 4.00",
+                "supdb lmdb ycsb-A ops_per_s 10000 mixed win 3.00",
+            ]
+        );
+        assert_eq!(gave, [Durable, Buffered, Memory]);
+        assert!(cells
+            .iter()
+            .all(|c| c.class == "c" && c.utc == r.utc && c.sha == r.sha));
+        // The stored bytes are a cell like any other, here a lost one,
+        // and the counts are of every cell.
+        let text = render(Scale::Quick, &cells, true);
+        assert!(
+            text.contains(
+                "  supdb against lmdb: won 2, mixed win 1, level 0, mixed loss 0, lost 2, unpaired 1, of 6 cells\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  lost          0.500x over 3 rounds, medians 0.500x  supdb against lmdb  durable  load \
+                 bytes_on_disk_per_byte at 10000 keys\n"
+            ),
+            "{text}"
+        );
+        // A guarantee a newer row gave is not read from this one.
+        let (cells, gave) = of_row("c", &r, &[Durable]);
+        assert_eq!(gave, [Buffered, Memory]);
+        assert_eq!(cells.len(), 2);
+    }
+
+    /// Of a class's rows the newest is read, and an older one only for a
+    /// guarantee the newer rows have not: the figures' rows.
+    #[test]
+    fn a_classs_cells_are_its_newest_rows_and_an_older_rows_for_what_that_lacks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-bench-cells-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old = row(
+            "20260101T000000Z",
+            &[
+                ("supdb", Durable, "read", "reads_per_s", 10_000, &[50.0; 3]),
+                ("lmdb", Durable, "read", "reads_per_s", 10_000, &[100.0; 3]),
+                (
+                    "supdb-ingest",
+                    Buffered,
+                    "load",
+                    "ops_per_s",
+                    10_000,
+                    &[300.0; 3],
+                ),
+                (
+                    "lmdb-nosync",
+                    Buffered,
+                    "load",
+                    "ops_per_s",
+                    10_000,
+                    &[100.0; 3],
+                ),
+            ],
+        );
+        let new = row(
+            "20260102T000000Z",
+            &[
+                ("supdb", Durable, "read", "reads_per_s", 10_000, &[200.0; 3]),
+                ("lmdb", Durable, "read", "reads_per_s", 10_000, &[100.0; 3]),
+                (
+                    "supdb",
+                    Durable,
+                    "read-cold",
+                    "reads_per_s",
+                    10_000,
+                    &[500.0; 3],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "read-cold",
+                    "reads_per_s",
+                    10_000,
+                    &[100.0; 2],
+                ),
+            ],
+        );
+        // Written newest first, so that the order read is not the order
+        // written.
+        new.write(&dir).expect("the newer row is written");
+        old.write(&dir).expect("the older row is written");
+        let cells = of_runs(&dir, Scale::Quick).expect("the rows read");
+        let got: Vec<(&str, &str, Verdict, f64)> = cells
+            .iter()
+            .map(|c| {
+                (
+                    c.utc.as_str(),
+                    c.comparator.as_str(),
+                    c.standing.verdict,
+                    c.standing.factor,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("20260102T000000Z", "lmdb", Verdict::Won, 2.0),
+                ("20260102T000000Z", "lmdb", Verdict::Unpaired, 5.0),
+                ("20260101T000000Z", "lmdb-nosync", Verdict::Won, 3.0),
+            ]
+        );
+        assert_eq!(cells[0].class, new.class());
+        // No row of another scale, and none at all where the directory
+        // is not there.
+        assert!(of_runs(&dir, Scale::Full).expect("no rows").is_empty());
+        let text = render(Scale::Quick, &cells, true);
+        assert_eq!(
+            text,
+            format!(
+                "quick {class}\n  durable from the row 20260102T000000Z-2026010\n  buffered from the row \
+                 20260101T000000Z-2026010\n  supdb against lmdb: won 1, mixed win 0, level 0, mixed loss 0, lost 0, unpaired 1, of 2 \
+                 cells\n  supdb-ingest against lmdb-nosync: won 1, mixed win 0, level 0, mixed loss 0, lost 0, unpaired 0, of 1 \
+                 cells\n  won           2.000x over 3 rounds, medians 2.000x  supdb against lmdb  durable  read \
+                 reads_per_s at 10000 keys\n  unpaired   3 and 2 samples, no rounds, medians 5.000x  supdb \
+                 against lmdb  durable  read-cold reads_per_s at 10000 keys\n  won           3.000x over 3 \
+                 rounds, medians 3.000x  supdb-ingest against lmdb-nosync  buffered  load ops_per_s at \
+                 10000 keys\n",
+                class = new.class()
+            )
+        );
+        assert_eq!(render(Scale::Quick, &cells, false).lines().count(), 5);
+        assert_eq!(render(Scale::Quick, &cells, true).lines().count(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A figure's title words a comparator as the cell at its top rung
+    /// stands, with the same factor: one rule, read twice.
+    #[test]
+    fn the_rung_a_figures_title_reads_is_the_cells_own() {
+        let r = row(
+            "20260101T000000Z",
+            &[
+                ("supdb", Durable, "read", "reads_per_s", 10_000, &[100.0; 3]),
+                ("lmdb", Durable, "read", "reads_per_s", 10_000, &[400.0; 3]),
+                ("supdb", Durable, "read", "reads_per_s", 30_000, &[300.0; 3]),
+                ("lmdb", Durable, "read", "reads_per_s", 30_000, &[100.0; 3]),
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "read",
+                    "reads_per_s",
+                    30_000,
+                    &[297.0; 3],
+                ),
+                // A comparator a rep short at the top rung is in no title.
+                (
+                    "lmdb-nordahead",
+                    Durable,
+                    "read",
+                    "reads_per_s",
+                    30_000,
+                    &[1.0; 2],
+                ),
+                // One round far behind among rounds far ahead: a mixed win.
+                (
+                    "supdb",
+                    Durable,
+                    "scan",
+                    "entries_per_s",
+                    30_000,
+                    &[90.0, 300.0, 300.0],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "scan",
+                    "entries_per_s",
+                    30_000,
+                    &[100.0; 3],
+                ),
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "scan",
+                    "entries_per_s",
+                    30_000,
+                    &[600.0; 3],
+                ),
+                (
+                    "supdb",
+                    Durable,
+                    "ycsb-A",
+                    "ops_per_s",
+                    30_000,
+                    &[100.0, 100.0, 130.0],
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "ycsb-A",
+                    "ops_per_s",
+                    30_000,
+                    &[100.0, 101.0, 100.0],
+                ),
+                (
+                    "rocksdb-tuned",
+                    Durable,
+                    "ycsb-A",
+                    "ops_per_s",
+                    30_000,
+                    &[200.0, 200.0, 100.0],
+                ),
+            ],
+        );
+        let (comparisons, _) = comparisons(&r, &[]);
+        let (own, against) =
+            at_rung("reads_per_s", &comparisons[0].curves, 30_000).expect("the top rung");
+        assert_eq!(own, "supdb");
+        let said: Vec<(&str, Verdict)> = against.iter().map(|(c, s)| (*c, s.verdict)).collect();
+        assert_eq!(
+            said,
+            [
+                ("lmdb", Verdict::Won),
+                ("lmdb-nordahead", Verdict::Unpaired),
+                ("rocksdb-tuned", Verdict::Level)
+            ]
+        );
+        let dir =
+            std::env::temp_dir().join(format!("supdb-bench-cells-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        r.write(&dir).expect("the row is written");
+        let out = dir.join("figures");
+        let drawn = crate::figures::render_all(&dir, &out, Scale::Quick).expect("the figures draw");
+        assert_eq!(
+            drawn[0].title,
+            "At 3×10⁴ keys supdb is 3.0× ahead of LMDB, level with RocksDB"
+        );
+        assert_eq!(
+            drawn[1].title,
+            "At 3×10⁴ keys supdb is 2.0× ahead of LMDB on mixed rounds, 3.0× behind RocksDB"
+        );
+        // The number beside the word is the rounds' mean, the average the
+        // word is taken on: a cell won by its rounds with medians that
+        // are equal is not said as 1.0× ahead.
+        assert_eq!(
+            drawn[2].title,
+            "At 3×10⁴ keys supdb is 1.1× ahead of LMDB, 1.5× behind RocksDB on mixed rounds"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

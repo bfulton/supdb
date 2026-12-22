@@ -1562,7 +1562,9 @@ impl<'a> ZCursor<'a> {
             if !self.asked {
                 self.asked = true;
                 let past = (limit - n).saturating_sub(self.page_end - self.rank);
-                if self.zfile.ask_ahead(self.page, past) {
+                if self.zfile.scan_asks(self.memo)
+                    && self.zfile.ask_ahead(self.memo, self.page, past)
+                {
                     self.prefetches += 1;
                 }
             }
@@ -2286,9 +2288,10 @@ impl<'a> ZCursor<'a> {
         let to = if by_until { ur } else { cap };
         if !self.asked {
             self.asked = true;
-            if zfile
-                .stride_ask_ahead(body, rank as u64, (cap - rank) as u64)
-                .is_some()
+            if zfile.scan_asks(self.memo)
+                && zfile
+                    .stride_ask_ahead(self.memo, body, rank as u64, (cap - rank) as u64)
+                    .is_some()
             {
                 self.prefetches += 1;
             }
@@ -3126,6 +3129,12 @@ pub(super) struct ZMemo {
     /// through the form with the borrow, counted, against the three the
     /// flag costs.
     track: Cell<bool>,
+    /// Whether this handle's scans ask for the pages they will cross after
+    /// their first (`ZFile::ask_ahead`, the design's 3.5): the scans of
+    /// its last census window that counted any took a fault in
+    /// `ZSCAN_AHEAD_PER` or more (`Reader::zwindow_close`). Off in a
+    /// handle with no census, which asks by the file's own word alone.
+    ahead: Cell<bool>,
     /// A point read's first touch of a block-coded group decodes it in
     /// part and the memo takes a group at its second
     /// (`Options::zpages_point_part`); the key table is kept and asked
@@ -3197,6 +3206,7 @@ impl ZMemo {
         ZMemo {
             memo: RefCell::new(memo),
             track: Cell::new(false),
+            ahead: Cell::new(false),
             point_part: false,
             point_keys: false,
             point_filter: true,
@@ -3470,6 +3480,17 @@ impl ZMemo {
     /// the compact form serving.
     pub(super) fn tracking(&self) -> bool {
         self.track.get()
+    }
+
+    /// Whether the handle's scans ask ahead, and the census's word of it
+    /// at a window's close (`ZMemo::ahead`).
+    #[inline]
+    pub(super) fn asks_ahead(&self) -> bool {
+        self.ahead.get()
+    }
+
+    pub(super) fn set_ahead(&self, on: bool) {
+        self.ahead.set(on);
     }
 
     pub(super) fn track(&self, on: bool) {
@@ -5134,7 +5155,7 @@ impl ZFile {
                     if !asked {
                         asked = true;
                         let past = (limit - out.seen).saturating_sub(end - rank);
-                        if self.ask_ahead(p, past) {
+                        if self.scan_asks(memo) && self.ask_ahead(memo, p, past) {
                             out.prefetches += 1;
                         }
                     }
@@ -5178,7 +5199,7 @@ impl ZFile {
                 if !asked {
                     asked = true;
                     let past = (limit - out.seen).saturating_sub(end - rank);
-                    if self.ask_ahead(p, past) {
+                    if self.scan_asks(memo) && self.ask_ahead(memo, p, past) {
                         out.prefetches += 1;
                     }
                 }
@@ -5275,17 +5296,34 @@ impl ZFile {
         }
     }
 
-    /// The pages a walk will cross after page `p`, asked for at once
-    /// (`Options::zpages_scan_prefetch`): `past` the keys still wanted past
-    /// the page's entry, over the mean records a page, at most
-    /// `ZPREFETCH_PAGES` and never past the last page. `MADV_WILLNEED`
-    /// reads them in the background; a page the walk never reaches was a
-    /// read the device made for nothing, which is the bound's reason.
-    /// Whether it asked: nothing with the option off, nothing wanted past
-    /// the page, or no page after it.
-    fn ask_ahead(&self, p: usize, past: usize) -> bool {
+    /// Whether a walk asks for the pages it will cross: where its handle's
+    /// scans have been faulting (`ZMemo::asks_ahead`) or the file asks
+    /// whatever its handle says (`Options::zpages_scan_prefetch`). Asked
+    /// by each walk before it works out what it would ask for, so a walk
+    /// that asks nothing pays two loads and no call (`ZFile::ask_ahead`,
+    /// `ZFile::stride_ask_ahead`).
+    #[inline(always)]
+    fn scan_asks(&self, memo: &ZMemo) -> bool {
+        self.prefetch || memo.asks_ahead()
+    }
+
+    /// The pages a walk will cross after page `p`, asked for at once:
+    /// `past` the keys still wanted past the page's entry, over the mean
+    /// records a page, at most `ZPREFETCH_PAGES` and never past the last
+    /// page. `MADV_WILLNEED` reads them in the background; a page the walk
+    /// never reaches was a read the device made for nothing, which is the
+    /// bound's reason. A walk asks where its handle's scans have been
+    /// faulting (`ZMemo::asks_ahead`, the census's word: out of core the
+    /// walk finds the pages coming in instead of faulting on each, and in
+    /// core, where the advice is a call into the kernel for pages that
+    /// are there, a handle's scans fault nothing and ask nothing), or
+    /// where the file asks whatever its handle says
+    /// (`Options::zpages_scan_prefetch`, and a store under a cipher).
+    /// Whether it asked: nothing where neither says to, nothing wanted
+    /// past the page, or no page after it.
+    fn ask_ahead(&self, memo: &ZMemo, p: usize, past: usize) -> bool {
         debug_assert!(!self.is_stride(), "a block-only helper over a stride file");
-        if !self.prefetch || past == 0 {
+        if !self.scan_asks(memo) || past == 0 {
             return false;
         }
         let mean = (self.nkeys / self.n_pages.max(1)).max(1);
@@ -6092,7 +6130,7 @@ impl ZFile {
             return out;
         }
         let want = (limit as u64).min(n - from);
-        if self.stride_ask_ahead(body, from, want).is_some() {
+        if self.scan_asks(memo) && self.stride_ask_ahead(memo, body, from, want).is_some() {
             out.prefetches += 1;
         }
         let len = body.codec().key_len();
@@ -6159,19 +6197,26 @@ impl ZFile {
 
     /// The pages a stride walk of `want` ranks from `from` will cross after
     /// its first, asked for at once, at most `ZPREFETCH_PAGES` of them
-    /// (`Options::zpages_scan_prefetch`, the block walk's `ask_ahead`): the
+    /// (the block walk's `ask_ahead`, and its rule for when): the
     /// slots' span is arithmetic, so the ask is exact. What it asked, as the
-    /// first page and the count: nothing with the option off, or for a walk
-    /// inside one page.
+    /// first page and the count: nothing where neither the handle nor the
+    /// file says to ask, or for a walk inside one page.
     ///
-    /// Behind the block walk's gate, which is off by default, so under
-    /// `ZPages::Always` and `ZStride::Forced`, whose install drops the raw
-    /// pages (`Options::zpages_drop_raw`), a stride walk faults its value
-    /// pages one at a time. Whether a stride walk asks with the gate off is
-    /// the open question this leaves to the forced pairing, which decides it
-    /// from the faults a scan takes by form.
-    fn stride_ask_ahead(&self, body: &StrideBody, from: u64, want: u64) -> Option<(u32, usize)> {
-        if !self.prefetch || want == 0 {
+    /// Behind the block walk's gate, which is the census's word of the
+    /// handle's scans, so under `ZPages::Always` and `ZStride::Forced`,
+    /// which run no census and whose install drops the raw pages
+    /// (`Options::zpages_drop_raw`), a stride walk faults its value pages
+    /// one at a time unless the option asks. Whether a stride walk asks
+    /// there is the open question this leaves to the forced pairing, which
+    /// decides it from the faults a scan takes by form.
+    fn stride_ask_ahead(
+        &self,
+        memo: &ZMemo,
+        body: &StrideBody,
+        from: u64,
+        want: u64,
+    ) -> Option<(u32, usize)> {
+        if !self.scan_asks(memo) || want == 0 {
             return None;
         }
         let (first, last) = body.span_pages(from, want);
@@ -6588,6 +6633,15 @@ pub(super) struct ZEvents {
     pub raw_redrops: AtomicU64,
     pub raw_redrop_before: AtomicU64,
     pub raw_redrop_after: AtomicU64,
+    /// Of the indexes' pages left after those drops, those dirty or under
+    /// writeback, the second drops owed again for them, and the indexes
+    /// that met the bound with such pages left (`ZCounts::raw_redrop_busy`).
+    pub raw_redrop_busy: AtomicU64,
+    pub raw_redrops_owed: AtomicU64,
+    pub raw_redrops_short: AtomicU64,
+    /// Looks at whether a partition's records stand in for its form file
+    /// (`ZCounts::cover_looks`).
+    pub cover_looks: AtomicU64,
     /// Form files synced once named (`ZCounts::build_synced`).
     pub build_synced: AtomicU64,
     /// Drops of a build's own output asked again, and held drops that met
@@ -10100,6 +10154,15 @@ use super::zselect::{
 use std::time::Duration;
 
 #[cfg(feature = "testing")]
+thread_local! {
+    /// What the calling thread's readings of the seam's faults stand
+    /// above the seam's count (`ZInject::set_thread_faults_base`): the
+    /// platform's count is a thread's, and a test gives two threads two
+    /// counters this way.
+    static FAULTS_BASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "testing")]
 /// A test's seam for the quantities the controller reads from the platform
 /// (`Options::zpages_inject`), one per store and never a process-wide
 /// static, since a test binary runs many stores as threads of one process:
@@ -10119,15 +10182,25 @@ pub struct ZInject {
     /// The clock, nanoseconds since the store's epoch; 0 for the monotonic
     /// clock.
     pub clock_ns: AtomicU64,
-    /// The major faults a handle's window reads, a count the test moves,
-    /// in place of the thread's own, from the seam's creation: zero until
-    /// the test adds some. It began as a sentinel for "the thread's" until
-    /// the first add, so a window opened before a test's first fault and
-    /// closed after it took the thread's count as its baseline and the
-    /// seam's as its end, and read one fault short whenever the thread had
-    /// taken one real major fault before the test's first read -- the test
-    /// binary's own text paged in after a large build, once in a gate run.
+    /// The major faults a stamped operation reads at its two ends, a
+    /// count the test moves, in place of the thread's own, from the seam's
+    /// creation: zero until the test adds some. It began as a sentinel for
+    /// "the thread's" until the first add, so a window opened before a
+    /// test's first fault and closed after it took the thread's count as
+    /// its baseline and the seam's as its end, and read one fault short
+    /// whenever the thread had taken one real major fault before the
+    /// test's first read -- the test binary's own text paged in after a
+    /// large build, once in a gate run.
     pub faults: AtomicU64,
+    /// The faults a test has added for the next operation under the
+    /// census (`add_faults`), which go onto `faults` inside it.
+    pub faults_pending: AtomicU64,
+    /// Nonzero: a reading of the faults fails, as the platform's does
+    /// where it has none.
+    pub faults_unread: AtomicU64,
+    /// The length in operations of the windows opened from here on, in
+    /// place of the one the last close resized; 0 for the resized one.
+    pub window_ops: AtomicU64,
     /// The price of a fault, nanoseconds: a window's busy wall is then its
     /// CPU plus its faults at that price, so a test needs no bound to
     /// have faults cost anything; 0 for the wall as spent.
@@ -10140,9 +10213,11 @@ pub struct ZInject {
     /// that sat on a threshold held in one profile and not the other.
     pub decode_cost_ns: AtomicU64,
     /// The share of a partition's records the page cache holds, as the
-    /// bits of an `f64`, which a build ahead at landing reads in place of
-    /// `mincore`'s (`Options::zpages_land_pct`); `u64::MAX` for the
-    /// kernel's. A test's files are small and fresh, and resident.
+    /// bits of an `f64`, which a build ahead at landing
+    /// (`Options::zpages_land_pct`) and the look at whether a partition
+    /// stands in for its form file (`Options::zpages_cover_resident`) read
+    /// in place of `mincore`'s; `u64::MAX` for the kernel's. A test's
+    /// files are small and fresh, and resident.
     pub records_resident: AtomicU64,
     /// The group's unused memory less the margin, as `Budget::slack` reads
     /// it, for the hot-raw policy's room (`Options::zpages_hot_raw_slack`);
@@ -10172,10 +10247,20 @@ pub struct ZInject {
     /// and the test that holds the scaling to the wall every stamp gives
     /// failed under the gate's load, once in several runs.
     pub op_wall_ns: AtomicU64,
+    /// The CPU of an operation the census stamps, nanoseconds, in place of
+    /// what its thread's clock read; 0 for the measured one. With the wall
+    /// priced beside it, a window's sums are the scaling's and the test's
+    /// to the nanosecond, as the wall's alone are.
+    pub op_cpu_ns: AtomicU64,
     /// Drops of a build's own output that are not asked, counted down by
     /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
     /// over pages dirty, under writeback, locked or mapped leaves its range.
     pub drop_skips: AtomicU64,
+    /// Second drops of an ordered index whose count after is read as every
+    /// page the cache held under writeback, counted down by the drops
+    /// (`ZInject::redrop_busy`): the kernel's answer under another
+    /// process's writes, a liar to the count the repeat is owed by.
+    pub redrop_busies: AtomicU64,
     /// The group's limit the seal's room reads (`Options::room_top`), bytes;
     /// 0 for the platform's reading, and with it the two below, and
     /// `u64::MAX` for a platform that says nothing.
@@ -10200,8 +10285,12 @@ impl Default for ZInject {
             refault_rate: AtomicU64::new(u64::MAX),
             clock_ns: AtomicU64::new(0),
             faults: AtomicU64::new(0),
+            faults_pending: AtomicU64::new(0),
+            faults_unread: AtomicU64::new(0),
+            window_ops: AtomicU64::new(0),
             fault_cost_ns: AtomicU64::new(0),
             op_wall_ns: AtomicU64::new(0),
+            op_cpu_ns: AtomicU64::new(0),
             decode_cost_ns: AtomicU64::new(0),
             records_resident: AtomicU64::new(u64::MAX),
             slack: AtomicU64::new(u64::MAX),
@@ -10209,6 +10298,7 @@ impl Default for ZInject {
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
+            redrop_busies: AtomicU64::new(0),
             room_limit: AtomicU64::new(0),
             room_others: AtomicU64::new(0),
             room_kernel: AtomicU64::new(0),
@@ -10296,6 +10386,19 @@ impl ZInject {
         self.drop_skips.store(drops, Ordering::Release);
     }
 
+    /// The next `drops` second drops of an ordered index
+    /// (`Options::zpages_drop_again`) read the index's pages the cache held
+    /// after them as under writeback, at least one where it held none: a
+    /// drop the device's queue kept the pages from, which owes another.
+    pub fn redrop_busy(&self, drops: u64) {
+        self.redrop_busies.store(drops, Ordering::Release);
+    }
+
+    /// One busy second drop taken, if any is left (`redrop_busy`).
+    pub(crate) fn take_redrop_busy(&self) -> bool {
+        take_one(&self.redrop_busies)
+    }
+
     /// The next `looks` looks of a settle's wait for the asked form files
     /// read nothing resident.
     pub fn hold_asked(&self, looks: u64) {
@@ -10371,10 +10474,30 @@ impl ZInject {
         }
     }
 
-    /// `n` more faults for the windows to read.
+    /// `n` major faults for the next operation under the census to take:
+    /// they fall inside it (`take_faults`), where a stamped operation's
+    /// two readings find them and an operation the stride skipped takes
+    /// them unread.
     pub fn add_faults(&self, n: u64) {
+        let was = self.faults_pending.load(Ordering::Acquire);
+        self.faults_pending
+            .store(was.saturating_add(n), Ordering::Release);
+    }
+
+    /// `n` major faults of the thread's between two operations: the
+    /// caller's own work, which no operation's readings hold.
+    pub fn add_faults_between(&self, n: u64) {
         let was = self.faults.load(Ordering::Acquire);
         self.faults.store(was.saturating_add(n), Ordering::Release);
+    }
+
+    /// The faults added for this operation fall: the census's call inside
+    /// an operation, past the reading at its start.
+    pub(crate) fn take_faults(&self) {
+        let n = self.faults_pending.swap(0, Ordering::AcqRel);
+        if n > 0 {
+            self.add_faults_between(n);
+        }
     }
 
     /// The price of a fault the windows charge, in place of the wall.
@@ -10383,13 +10506,36 @@ impl ZInject {
         self.fault_cost_ns.store(ns, Ordering::Release);
     }
 
-    /// The injected fault count: the seam's from its creation, so that a
-    /// window's two readings are of one counter.
+    /// The injected fault count: the seam's from its creation, so that an
+    /// operation's two readings are of one counter. `None` while a test
+    /// has the reading fail (`faults_unread`).
     pub fn faults(&self) -> Option<u64> {
-        Some(self.faults.load(Ordering::Acquire))
+        if self.faults_unread.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        Some(
+            self.faults
+                .load(Ordering::Acquire)
+                .saturating_add(FAULTS_BASE.with(|b| b.get())),
+        )
     }
 
-    /// The injected price of a fault, if one is set.
+    /// The calling thread's readings of the seam's faults stand `n` above
+    /// the seam's count from here on: a thread's own counter, as the
+    /// platform's is, so that a reading on one thread less a reading on
+    /// another is no count of anything.
+    pub fn set_thread_faults_base(n: u64) {
+        FAULTS_BASE.with(|b| b.set(n));
+    }
+
+    /// The seam's length of a window, or `None` for the resized one.
+    pub fn window_ops(&self) -> Option<u32> {
+        match self.window_ops.load(Ordering::Acquire) {
+            0 => None,
+            n => Some(u32::try_from(n).unwrap_or(u32::MAX)),
+        }
+    }
+
     /// The seam's wall of a stamped operation, or `None` for the measured.
     pub fn op_wall(&self) -> Option<Duration> {
         match self.op_wall_ns.load(Ordering::Acquire) {
@@ -10398,6 +10544,15 @@ impl ZInject {
         }
     }
 
+    /// The seam's CPU of a stamped operation, or `None` for the measured.
+    pub fn op_cpu(&self) -> Option<Duration> {
+        match self.op_cpu_ns.load(Ordering::Acquire) {
+            0 => None,
+            ns => Some(Duration::from_nanos(ns)),
+        }
+    }
+
+    /// The injected price of a fault, if one is set.
     pub fn fault_cost(&self) -> Option<Duration> {
         match self.fault_cost_ns.load(Ordering::Acquire) {
             0 => None,
@@ -10477,6 +10632,9 @@ impl ZInject {
     pub(super) fn take_drop_skip(&self) -> bool {
         match *self {}
     }
+    pub(crate) fn take_redrop_busy(&self) -> bool {
+        match *self {}
+    }
     pub(crate) fn slack(&self) -> Option<u64> {
         match *self {}
     }
@@ -10492,7 +10650,16 @@ impl ZInject {
     pub(crate) fn faults(&self) -> Option<u64> {
         match *self {}
     }
+    pub(crate) fn take_faults(&self) {
+        match *self {}
+    }
+    pub(crate) fn window_ops(&self) -> Option<u32> {
+        match *self {}
+    }
     pub(crate) fn op_wall(&self) -> Option<Duration> {
+        match *self {}
+    }
+    pub(crate) fn op_cpu(&self) -> Option<Duration> {
         match *self {}
     }
     pub(crate) fn fault_cost(&self) -> Option<Duration> {
@@ -11318,7 +11485,35 @@ mod tests {
         i.add_faults(4);
         i.set_fault_cost(Duration::from_micros(40));
         i.set_decode_cost(Duration::from_micros(5));
+        // Faults added are the next operation's, and fall inside it: the
+        // count holds them once the operation has taken them and not
+        // before, where the reading at its start would hold them too.
+        assert_eq!(i.faults(), Some(0));
+        i.take_faults();
         assert_eq!(i.faults(), Some(7));
+        i.take_faults();
+        assert_eq!(i.faults(), Some(7), "taken once");
+        // The thread's own between two operations are on the count at
+        // once.
+        i.add_faults_between(2);
+        assert_eq!(i.faults(), Some(9));
+        // A thread reads its own counter: the seam's count above the
+        // thread's base, and another thread's readings above its own.
+        ZInject::set_thread_faults_base(1000);
+        assert_eq!(i.faults(), Some(1009));
+        std::thread::scope(|s| {
+            s.spawn(|| assert_eq!(i.faults(), Some(9)));
+        });
+        ZInject::set_thread_faults_base(0);
+        // A reading that fails, and reads again.
+        i.faults_unread.store(1, Ordering::Release);
+        assert_eq!(i.faults(), None);
+        i.faults_unread.store(0, Ordering::Release);
+        assert_eq!(i.faults(), Some(9));
+        // The length of a window, the resized one until set.
+        assert_eq!(i.window_ops(), None);
+        i.window_ops.store(4096, Ordering::Release);
+        assert_eq!(i.window_ops(), Some(4096));
         assert_eq!(i.fault_cost(), Some(Duration::from_micros(40)));
         assert_eq!(i.decode_cost(), Some(Duration::from_micros(5)));
     }
@@ -18570,14 +18765,24 @@ mod tests {
                 (2900, 100),
             ] {
                 assert_eq!(
-                    on.stride_ask_ahead(body, from, want),
+                    on.stride_ask_ahead(&fx.memo, body, from, want),
                     want_ask(from, want),
                     "a walk of {want} from {from}"
                 );
                 assert_eq!(
-                    off.stride_ask_ahead(body, from, want),
+                    off.stride_ask_ahead(&fx.memo, body, from, want),
                     None,
-                    "the option off"
+                    "the option off, and a handle whose scans have not faulted"
+                );
+                // The handle's word asks as the option does, through a
+                // file that does not.
+                fx.memo.set_ahead(true);
+                let asked = off.stride_ask_ahead(&fx.memo, body, from, want);
+                fx.memo.set_ahead(false);
+                assert_eq!(
+                    asked,
+                    want_ask(from, want),
+                    "a handle whose scans fault: a walk of {want} from {from}"
                 );
             }
         }
@@ -19672,12 +19877,17 @@ mod tests {
         let on_last = ((value_pages - 1) * ZPAGE).div_ceil(w);
         assert!(on_last < n, "a run whose last value page holds slots");
         assert_eq!(
-            on.stride_ask_ahead(body, (on_last - 1) as u64, (n - on_last + 1) as u64),
+            on.stride_ask_ahead(
+                &fx.memo,
+                body,
+                (on_last - 1) as u64,
+                (n - on_last + 1) as u64
+            ),
             Some(((value_pages - 1) as u32, 1)),
             "the run's last value page"
         );
         assert_eq!(
-            on.stride_ask_ahead(body, on_last as u64, (n - on_last) as u64),
+            on.stride_ask_ahead(&fx.memo, body, on_last as u64, (n - on_last) as u64),
             None
         );
         for (from, asks) in [(on_last, 0u64), (on_last - 1, 1)] {

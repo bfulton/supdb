@@ -6,9 +6,9 @@ name: comparators
 # version Cargo.lock pins) with the tuned arm's options, and a C program
 # against the LMDB `lmdb-master-sys` vendors; then the suite's own
 # `rocksdb-tuned` and `lmdb` arms over the quick ladder, and the table of the
-# suite's cell against the tool's. The rule is registered in docs/engine.md:
-# the suite's cell is at least 0.7x the tool's on every quantity the tool
-# measures, or the job fails naming the quantity. A failure is a finding
+# suite's cell against the tool's. The rule is registered in bench/DESIGN.md,
+# "Arms": the suite's cell is at least 0.7x the tool's on every quantity the
+# tool measures, or the job fails naming the quantity. A failure is a finding
 # about an arm's configuration, not about the engine. The flags live in
 # bench/scripts/comparators.sh; the table is the step summary and the
 # artifact.

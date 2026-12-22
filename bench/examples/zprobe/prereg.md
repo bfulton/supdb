@@ -58,4 +58,4 @@ where the two together are 89% of the cache.
 Command lines: `build $D 10000000 190`, then for each ballast `drop.py` over the three files and
 `BALLAST_MB=b sh bound.sh 1073741824 zprobe read $D 10000000 z H 1000000 4` with H 0 and, on a directory whose `hash.bin` is its
 first 80 MB, 1; the raw run was `... raw 1 ...` at ballast 100. The suite's ooc rows for the same cell are in
-`docs/engine.md`.
+`docs/measurements.md`, "The compact form, out of core and in core".

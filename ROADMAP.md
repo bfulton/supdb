@@ -14,6 +14,32 @@ such citation to its commit.
 
 ## High priority
 
+- [ ] **A read-modify-write inside a read-modify-write's closure, through
+  another handle, leaves the thread waiting on its own hold.**
+  (`Options::shared_writers`, experimental.) A thread says which stripe it
+  holds across a closure in one word (`STRIPE_MARK`), by which a write of
+  its own under the hold is refused and a read of its own served. A
+  `Reader::rmw` made from inside the closure through a second handle, of a
+  key on another stripe, writes its stripe into the word and clears the
+  word at its end, and the outer hold is then nobody's: the closure's next
+  write of the key it holds, through the second handle, waits for the
+  stripe the thread itself holds, for good, where it is refused before the
+  inner call (seen at `b8468908`: `a.rmw(k20, .., |_| { b.rmw(k21, .., |_| {}); b.put(k20, ..) })`
+  gives no answer in ten seconds). Through the handle the outer call was
+  made on, the inner one is refused (`Reader::held_local`), which
+  `tests/handle.rs` holds. Done when a second hold begun under a hold is
+  refused or kept beside the first, with the litmus that waits without it,
+  and the shared writes' probes counted (`scripts/check.sh cost`).
+- [ ] **The instructions the fixes for calls inside a callback added,
+  taken back.** A handle called from inside its own callback answers
+  right (`tests/handle.rs`), and four functions that hold it so still
+  read above main's count by `scripts/check.sh cost`, still to be taken
+  back: `Reader::refresh_snapshot_to` (on land and work),
+  `Blob::open_with`, `Db::seal_table` (on land) and `Reader::scan` (on
+  scan and scan_long). Each is a `~` line of `scripts/cost-hot.txt`,
+  under "Calls from inside a callback", with its counts and the commit
+  that leaves it. Done when those lines are gone and `cost` is green
+  without them.
 - [ ] **A hole in a sealed log that swallowed more than one record, under
   the nonces the kernel's generator draws.** The look past a record that
   failed its check (`LogCipher::by_nonce`) finds the record behind it by
@@ -121,7 +147,11 @@ such citation to its commit.
   (`SUPDB_TEST_ONEFILE=1 <lib test binary>
   db::race_held::an_install_that_finds_the_builder_ended_joins_it
   --exact`, each copy with a TMPDIR of its own): red 2 of 120 at
-  bbe924ff and 0 of 120 at 8ddb87a5, with the same words. Done when the
+  bbe924ff and 0 of 120 at 8ddb87a5, with the same words. Under
+  `SUPDB_TEST_STRIDE=1` too: the `stride` group of `sh scripts/check.sh`
+  at 0218c18f read it red once, "waited a minute for: the builder's
+  thread ended, unjoined: done true, handle joined", and the group read
+  whole again at 0218c18f and at 6c069e71 green. Done when the
   test's premise is asserted at the fixture through a seam, and its
   placing run reads 0 at a count where base read red.
 
@@ -397,7 +427,7 @@ such citation to its commit.
   operations and bring them back when scans come. Done when A, B and F read
   level with `supdb-heldinplace` in both orders at a hundred and three
   hundred thousand keys, with E and the scan passes no slower. Design:
-  `docs/engine.md`, "The point mixes on one thread, by what is taken away".
+  `docs/measurements.md`, "Beside FASTER in memory".
 - [ ] **The upkeep thread's alertness beside point writes.** Backed off,
   the thread costs A a sixth less and E an unresolved amount. Done when E's
   price is counted at ten, a hundred and three hundred thousand keys and
@@ -413,8 +443,8 @@ such citation to its commit.
   Done when F's gets read level or ahead in both orders of a pairing at a
   hundred thousand keys, which "The forms stood down through point
   operations" closes with it if it stands
-  the forms down onto the shared table. Design: `docs/engine.md`, "Past
-  FASTER: what an operation costs".
+  the forms down onto the shared table. Design: `docs/measurements.md`, "The
+  shared table's operations".
 - [ ] **The held log's small bursts.** The one-percent burst at ten
   thousand keys reads 0.85x of FASTER and the full rewrite at a hundred
   thousand 0.96x in the quick row at `33bc663`. Done when both read level
@@ -485,7 +515,7 @@ such citation to its commit.
 - [ ] **The ordered load beside the builds ahead.** It reads 0.85x to
   0.88x of `supdb-nozpages` at ten million keys under both bounds. Done when
   it reads level, or the trade is priced against `supdb-noland` in the
-  roster. Design: `docs/engine.md`, "Out of core: the second form".
+  roster. Design: `docs/measurements.md`, "Builds ahead at the landings".
 - [ ] **A build's flush left to the next commit.** A form build that keeps
   its file in the page cache writes it back and asks the device for no
   flush (`BuildPlan::sync`), so the next sync pays it: at ten million keys
@@ -547,7 +577,7 @@ such citation to its commit.
   at 3.7e5 to 4.9e5 updates a second where the default's is 2.3e5 and
   RocksDB's 2.4e5. Done when it is ahead in both orders at both, with the
   burst no slower. Design:
-  `docs/engine.md`, "Out of core: keys that are no run of numbers".
+  `docs/measurements.md`, "Beside LMDB over random ids".
 - [ ] **The crossing off the landings' thread.** The crossing's asks run
   on the thread every landing goes through, beside the first reads. Done
   when they run off it and the read pass after the load reads one shape.
@@ -632,7 +662,7 @@ such citation to its commit.
   against, and a store holds the cipher
   it is given to the first of those where it takes it.
 - [ ] **An export and an import in a standard format.** A store under a
-  cipher keeps no reader of an earlier layout (`README.md`), so the way
+  cipher keeps no reader of an earlier layout (`docs/rust.md`), so the way
   across a release that moves the layout is the caller's own scan and load.
   Wanted: one call that writes every key with its values, in key order, as
   JSON Lines, a key a line, streamed; and one that loads such a file into
@@ -751,7 +781,7 @@ such citation to its commit.
   they show is of a copy that fits beside a file that does not. The suite
   now divides a bounded rung's read passes by ten times its ratio to the
   bound (`Plan::at_rung`) and draws a point read against that ratio
-  across rows (`figures::render_ratios`), README's bounded figure. At ten
+  across rows (`figures::render_ratios`), the bounded figure. At ten
   times its bound supdb was killed, its own anonymous memory at 282 MB of
   a 332 MiB bound at thirty million keys (`sh bench/scripts/ooc.sh
   348127232 --arms supdb,lmdb-nordahead --top 30000000 --bottom 30000000
@@ -762,7 +792,7 @@ such citation to its commit.
   `faster` where FASTER is built) is banked at the final tree at twice the
   bound at ten million keys and at five and ten times it at thirty
   million, each at the suite's values and at values that do not compress
-  (`--compress 0`), three reps, and README's bounded figure is drawn from
+  (`--compress 0`), three reps, and the bounded figure is drawn from
   that set.
 - [ ] **RocksDB read as a tree of levels.** The tuned RocksDB arms size
   their write buffers to the store and their `sync` waits for the
@@ -785,30 +815,120 @@ such citation to its commit.
   of ids, a quick row of 1 KB values (`--value-size 1024`) and a release's
   row (`--release`) are banked at the final tree, and every figure of
   numbered keys has its figure of ids beside it.
+- [ ] **A burst and a cold round that ride out one stall.** Every timed
+  pass lasts at least the minimum (`bench/DESIGN.md`, "The minimum pass")
+  but two whose length is their definition (`run::min_pass_governs`): a
+  lag point's burst, the point's share of the store once, which a longer
+  burst would make another point, and a cold read's round of a few hundred
+  gets after a churn, which a longer round reads warm. At the small rungs a
+  burst of one percent is one commit, and a cold cell's 32 rounds together
+  are a millisecond or two, so one stall of the host is most of either
+  cell. Done when each of the two is a cell one stall cannot be most of,
+  by its length or its statistic, held by `bench gate` as the minimum
+  holds the other passes.
 - [ ] **Latency past one quantity.** Each load records the p99 of its
   commits, and `beside` the p50, p99 and p99.9 of a read and the p99 and
   p99.9 of a commit while the arm's own handle rewrites the store, every
   arm's, the comparators' included; no banked row has them yet. Done when
   a full row at the final tree carries them, drawn as figures with the
   comparators' beside them.
-- [ ] **A handle's scan behind a run's batch a kept failure cut.** A commit
-  on an open ordered run that answers a kept failure cuts its batch out of
-  the run's table and leaves the table live (`Db::cut_run_at_mark`,
-  `Db::drop_staged_run`). The writer drops its own scan forms there
-  (`Db::forget_cut_entries`); a handle under `Isolation::Dirty` that scanned
-  the staged batch before the cut keeps its snapshot, the state's generation
-  unmoved and the table's log no longer than the handle last read it
-  (`Reader::sync_log`), and its next scan hands the dropped batch back. Its
-  point reads, and a scan begun by a handle that had not scanned the batch,
-  read none of it (`tests/durable.rs`, `a_cut_run`). Two ways in: the cut
-  publishes a state the handle's snapshot does not stand in, or `sync_log`
-  reads a log shorter than it has seen as a cut, which is a branch on the
-  scan's path and is counted (`scripts/check.sh cost`) before it lands. Done
-  when `a_cut_run_scanned_first`, which pins the handle's scan at the whole
-  batch today, holds it to what it holds the writer to.
+- [ ] **An open tells a synced run's damaged note from an unsynced
+  run's.** A run of ordered ingest whose note's two sectors both read as
+  zeros held nothing a sync covered under a power cut, since its first sync
+  covered the note and its close writes the same note again, and the open
+  takes nothing of it (`SegmentWriter::walk_run`). Where its markers name
+  a sync, the note was on the device and is damaged since, and the open
+  refuses (`a_closed_run_whose_synced_note_is_damaged_is_refused`); a run
+  of one commit synced has no marker before it that names one, and with
+  its note damaged it is dropped as an unsynced run is: damage read as
+  absence. Done when the open has a witness that a sync covered such a run
+  -- one in the run's own first page or a mark of the log's -- and refuses
+  it, with a test that damages the note of a run of one synced commit.
 
 ## Low priority
 
+- [ ] **A store opened from C.** The library exports no C interface to a
+  store: `src/wasmapi.rs` is the browser reader's, over a finished
+  segment. `experiments/ffi/capi/` is a C ABI over a store, written for a
+  measurement and built by no check: it opens under one arm's options,
+  restated there, and it appends, commits, flushes and reads a key. Done
+  when a header and a library built from this repository open a store
+  under the caller's options and write, commit, read, scan and close it,
+  with a handle for a second thread's reads, a group of
+  `scripts/check.sh` builds and tests them, and a usage guide for C
+  stands.
+- [ ] **A store opened from Python.** `experiments/ffi/supdbpy.c` is a
+  CPython type over the experiment's C ABI that reads a key, as bytes or
+  as a view of the store's own, and writes nothing; no check builds it.
+  Done when a Python package opens, writes, commits, reads and scans a
+  store, a group of `scripts/check.sh` builds and tests it, and a usage
+  guide for Python stands.
+- [ ] **A store opened from JavaScript.** `web/` reads a finished segment
+  through the wasm module, in a browser and, in its tests, under Node,
+  and opens no store: nothing in JavaScript writes or commits. Done when
+  a package for a JavaScript runtime outside the browser opens, writes,
+  commits, reads and scans a store, a group of `scripts/check.sh` builds
+  and tests it, and a usage guide for JavaScript stands.
+- [ ] **`sup`, a command that opens a store.** The crate builds a library
+  and no binary. `examples/crypt.rs` encrypts, decrypts and reads the
+  header of a finished file from a command line, and `scripts/layout.py`
+  reads every file of a store from `docs/layout.md`. No call checks every
+  block of a store: a block is checked by the read that reaches it. And
+  `Db::stats` counts the store's work, not its keys and bytes. Ubuntu's
+  `sup` package (the Software Upgrade Protocol) installs a command of
+  that name. Done when `sup`, a binary built from this repository, gets,
+  puts, deletes and scans a store's keys, checkpoints it, says what it
+  holds (its format, its keys, its bytes), verifies every block of it,
+  and encrypts and decrypts a finished file, a group of
+  `scripts/check.sh` tests it, and `README.md` shows it.
+- [ ] **`supdev`, one command for the work on the tree.** `supdev`
+  (`supdev/`, `cargo supdev` at the root) sets up, checks, prices a
+  pairing and lists the banked cells against each comparator, each verb a
+  front over one command and exiting with its exit: `setup` over
+  `scripts/deps.sh`, `check` over `scripts/check.sh` and its groups,
+  `measure` over `bench/scripts/pair.sh`, `cells` over the suite's `bench
+  cells`. It measures no row and
+  holds no change: a change is held against its base by two of the
+  groups, `pair` and `quick`, which `bench/scripts/alternate.py` reads;
+  sixty scripts stand under `scripts/` and `bench/scripts/`, and what a
+  change is held to on its way to `main` is told in `bench/DESIGN.md`
+  (the pairing gate) and again in `CONTRIBUTING.md`, both `CLAUDE.md` and
+  `ci.yml`. Done when `supdev` measures a row as
+  it does a pairing, and holds a change at each of three events (a
+  default changed, a request opened, a merge to `main`) to one rule read
+  from one place: the cells
+  the change names are better, no other cell is worse, and the disk's
+  bytes and the recovery's time are shown and judged by nothing. The
+  events run tiers of the cells by time (under ten minutes, under thirty,
+  all of them), a tier's cells chosen by what is lost, what moved lately
+  and what a cell costs to run; and `README.md`, `CONTRIBUTING.md`, both
+  `CLAUDE.md` and the workflows name that command and restate none of
+  it.
+- [ ] **A check that has run answers from its record.** A whole check
+  runs once a tree (`CLAUDE.md`), and a tree is named by hand: which
+  checks a change reaches, and whether a tree was checked under another
+  commit's name, is read by whoever runs them, and a check is run again
+  where nobody read it. One tree today takes about four hours of wall
+  time (the gate, `cost`, the fuzz past the gate's ranges and `ci`). Done
+  when each group of `sh scripts/check.sh` is keyed by a hash of what it
+  reads (its definition, the code and the configuration, the toolchain,
+  and for the fuzz its seeds), records its exit code and its numbers
+  under that key where every session and `ci` read them, and exits at
+  once with the recorded code where the key has run. A group's inputs are
+  held to their list by a test that moves a file outside them and finds
+  the key unmoved, and one inside and finds it moved. A timing group's
+  rates are samples of the machine and are recorded, never answered from
+  the record. A cached pass stands only on tests that do not flake: a
+  test that has failed once on a tree it passed on is a defect, fixed
+  before its group's record is trusted again.
+- [ ] **The tools in Rust.** Under `scripts/` and `bench/scripts/` stand
+  38 shell scripts and 22 Python programs, sixteen thousand lines, the
+  gates against a base among them (`bench/scripts/quick-gate.sh`,
+  `bench/scripts/alternate.py`). Done when `supdev` and `sup` are Rust
+  and nothing under either directory is shell or Python but what installs
+  the toolchain a Rust build needs (`scripts/toolchain.sh`), with the
+  second reader (`scripts/layout.py`), written from `docs/layout.md`
+  alone, still linking nothing of the crate.
 - [ ] **The cover group's list is behind main.**
   `tests/data/unreached.txt` was last made at `9d8b2249`, before the
   merges that brought `main` the error kinds (`745f3e83`) and the `cipher`
@@ -874,7 +994,16 @@ such citation to its commit.
   `26ffb003`), where all five engine arms of its slice read that cell
   0.993-1.000x in that run and the one before, each with a half-width near
   one percent: a difference of the size a rebuild's layout makes
-  (`bench/CLAUDE.md`, one profile, two builds). Done when the rule says
+  (`bench/CLAUDE.md`, one profile, two builds). Two builds of one source
+  read so whole: the `quick` job of `ci` run 50566990350 (job
+  156088037794) paired `99a8443a` against `689bf2c0`, which differ in
+  rows and figures alone (`git diff --stat 689bf2c0 99a8443a -- .
+  ':!docs/figures' ':!bench/runs'` is empty), and read 9 of 2,168 engine
+  cells worse, 0.929x to 0.995x, the worst `supdb-heldnoframes`'s
+  threads-A on one thread at thirty thousand keys, 0.929x [0.897, 0.996];
+  4 control cells, of `lmdb-nosync` and `rocksdb-tuned-nosync`, read
+  worse beside them, and were taken for comparators that moved between
+  the builds. Done when the rule says
   what a resolved loss under the size identical code reads at is, from a
   count of what two builds of one source read, and not from a typed
   floor.
@@ -928,13 +1057,13 @@ such citation to its commit.
   what the store acknowledged after a device error" (`KEPT_LOG`, through
   `Db::keep_lost`), whatever the commit's error was and though no sync of a
   log failed. Done when it is kept in words that say a write could not be
-  put back, as the README names the case, and a test reads them.
+  put back, as `docs/rust.md` names the case, and a test reads them.
 - [ ] **The owed slot after a kept failure, held by a test.** A slot a drain
   wrote and left unsynced is synced after a failure is kept, at the drain's
   answer, a settle's and the close, and the logs it covers are retired
-  behind it (`Maint::sync_owed_slot`; `docs/engine.md`, a failure the store
-  keeps). No test builds that state. Done when one holds a slot owed
-  (`Db::hold_owed_slot`), keeps a failure of another seal's, and reads the
+  behind it (`Maint::sync_owed_slot`; `docs/design.md`, "Crashes"). No test
+  builds that state. Done when one holds a slot owed (`Db::hold_owed_slot`),
+  keeps a failure of another seal's, and reads the
   slot synced, its logs retired and the store reopened whole, with the
   slot's own failed sync beside it retiring nothing.
 - [ ] **The wait for forced forms under a kept failure.** `Db::zpages_settle`
@@ -1086,25 +1215,78 @@ such citation to its commit.
   pass in flight and settles what the thread trailed by, and a merge the
   idle plan starts can run beside it. Done when that scan costs what the
   scans behind it do, at three million keys in memory and under both
-  bounds, with no burst slower. Design: `docs/engine.md`, "The first scan
-  after the buffered burst".
+  bounds, with no burst slower. Design: `docs/measurements.md`, "Threads and
+  publishing".
 - [ ] **The settle's cost a key.** Filing a write into its block's form
   is what E's commit and a burst's first scan pay. The buffered scrambled E
   at ten thousand keys reads level with LMDB and E's commit costs twice
   LMDB's. Done when both are ahead under both policies. Design:
-  `docs/engine.md`, "What filing a write costs".
+  `docs/measurements.md`, "What filing a write costs".
 - [ ] **A light form's conversion with a trigger of its own.** A form under
   the dense count is converted only on a walk something else started, so a
   store of light forms converts none. Done when the conversion is started
   by scans reading the form, priced on the scrambled E at every rung.
-  Design: `docs/engine.md`, "A settle's conversion leaves the fill its
-  walk".
+  Design: `docs/measurements.md`, "A settle's conversion leaves the fill
+  its walk".
 - [ ] **The index layouts the study found.** Done when one is built behind
   an option and priced in the suite's shape, or refuted there. Design:
-  `docs/index-theory.md`.
+  `docs/design.md`, "The segment".
 - [ ] **The writer's reads in the census.** No arm differs from the
   default in `zpages_writer_census` alone. Done when one does and the A and
   F mixes are priced with it.
+- [ ] **A scan's length in the census.** A window's close puts the keys
+  its scans handed over onto the slot (`ZWindow::skeys`) and nothing adds
+  to them, so the mean scan length the sampler prices a scan through the
+  form by (`Maint::z_scan_len`) is 0, and a scan is priced as one group's
+  decode and one page's fault whatever its length. Done when a scan adds
+  the keys it handed over, a test holds the mean, and the suite's scan
+  cells are read with it.
+- [ ] **A fault's own CPU in its price.** The price of a fault is the busy
+  wall less the CPU, over the faults, and the kernel's work for a major
+  fault is on the thread's CPU clock: it is left out of the price and
+  taken into the cost of the operation. Where every window the raw form
+  served faulted, the least CPU a raw read took carries it: MySup under a
+  1 GiB limit read 17-19 us for a raw read that hit beside 1.9 us through
+  the form (`bench/runs/m2-first` of that repository at `76d9bda`; the
+  thresholds sat at their floor either way). Done when the cost of a read
+  that hit is taken from operations that took no fault, or the fault's CPU
+  is priced with the fault, and a store under a limit is held to it.
+- [ ] **The stamps' readings of the faults, priced.** A stamped operation
+  reads its thread's faults at its two ends, two calls into the kernel
+  beside the two of its CPU clock: every operation of a window under 1024,
+  and of a longer one its first sixty-four and one in sixteen of the rest
+  (`ZBUSY_HEAD`, `ZBUSY_STRIDE`, `ZBUSY_SAMPLED_FROM`). The suite has not
+  read a store under the census with them. Done when its out-of-core
+  cells are read with the readings against the engine before them, in
+  both orders.
+- [ ] **A long window's scans and the ask ahead.** A handle's walks ask
+  by the scans its last window counted (`ZSCAN_AHEAD_PER`): of a long
+  window, those among its first sixty-four operations and one in sixteen
+  of the scans after them, so a window with a few scans among many reads
+  decides by one or two of them, or stamps none and says nothing. Done
+  when the ask is decided over enough stamped scans to tell a fault in
+  twenty from none, held by a test, or the windows inside a server are
+  shown to be under the length the stride skips from.
+- [ ] **An operation that reads more than once under the census.** A
+  conditional write that reads again after another writer's write came
+  between (`Reader::rmw_spread`), and an operation of the writer's with
+  more than one read, start a stamp at each read and end one. Done when
+  each is one operation of the census's, held by a test.
+- [ ] **The scans' ask ahead where the ask takes the faults away.** A
+  handle's walks ask while the scans of its last window faulted one in
+  twenty, and a page asked for is no fault of the walk that reaches it:
+  where asking takes the scans under the line, the handle asks in every
+  other window
+  (`a_scans_ask_fed_back_holds_at_the_line_and_alternates_under_it`) and
+  half its walks fault as before. Done when a store whose walks fault only
+  past their first page is measured both ways, and the ask is held there
+  by a count it does not move, or the alternation is priced and kept.
+- [ ] **A cursor under the census.** A cursor's operation runs from its
+  making to its end: its stamps hold what the caller did between its
+  steps, a read made while it stands is part of it
+  (`Reader::zcensus_outermost`), and no window closes under it. Done when
+  a cursor's steps are the census's operations and a test with reads
+  between the steps holds their costs.
 - [ ] **A store past its budget that is only scanned.** The controller
   buys on point reads' faults, and a sweep of bursts and scans has none.
   The banked rows show no sweep starting raw; the pairings did. Done when
@@ -1134,7 +1316,7 @@ such citation to its commit.
   --reps 10`, and at 30000, at `4485d54e` and with the suite at
   `b3a043dc`). Done when each lead a comparator holds in those rows has its
   pairing, and the scrambled E leads over ids under both policies.
-  Design: `docs/engine.md`, "Out of core: keys that are no run of numbers".
+  Design: `docs/measurements.md`, "Beside LMDB over random ids".
 - [ ] **A budget read where the load ends.** The selector's buy reads the
   budget with the process at its smallest. Done when it counts what the
   engine's structures are set to hold, as the stride choices do.
@@ -1364,8 +1546,15 @@ such citation to its commit.
   drop that took nothing). The first prints the counts that tell its causes
   apart (`drops_again`, `drops_short`). At #35's head the ARM leg had failed
   a `tests/durable.rs` case not reached. The door's libc test fails a
-  vendored or offline registry. Done when every job of `ci.yml` passes at
-  main's head; a failure of either test before then is read by its counts.
+  vendored or offline registry. On macOS the bare room-order litmus
+  (`db::room_order::a_reading_and_an_ask_without_the_fences_can_miss_each_other`),
+  which fails when the processors never show the pair's outcome, failed
+  once in the `onefile` group at `46f480b7` (20,000,000 rounds, 0 missed),
+  where the same job's `test` group read 12 missed in 3,000,000 and
+  `stride` 20 in 1,000,000; the job passed when run again. Done when every
+  job of `ci.yml` passes at main's head, the litmus with a number of rounds
+  under which its outcome not showing is measured rare; a failure of any
+  of these tests before then is read by its counts.
 - [ ] **The count's verdict by function.** `sh scripts/cost.sh` exits red by
   function, so a function the other build inlines reads as a gain beside the
   caller that lost more; loop-head padding counts as instructions
@@ -1375,16 +1564,6 @@ such citation to its commit.
   `scripts/cost-diff.py` holds declared groups of functions to their net
   against one named base, sums leave padding out, each with a red input, and
   a tree that pays nothing reads green.
-- [ ] **A count that moves between two runs of one source.**
-  `AlignedWriter::stream_hash` reads a few hundred instructions apart
-  between two counts of one binary in the loads and the commits
-  (`cost-red`'s K step read +414 head against head at `4036f56d`), over the
-  64 a function the cost group allows a toggled probe, so a head counted
-  against a base near it can read red on it while every count against
-  `80ca119` reads it about 128,000 down. Done when the instructions that
-  move are named (`--dump-instr=yes` over two runs of one binary) and the
-  count is made the same run to run, or the function is held to a bound of
-  its measured spread.
 - [ ] **A count that moves with its source unchanged.** In `land`,
   `Reader::patch_block` reads one instruction a call over 283d193e's
   (+12,465 in 12,5xx calls) with its source and the source of every
@@ -1411,7 +1590,16 @@ such citation to its commit.
   `scripts/cost-diff.py` allows a library function (`LIB_SLACK`, `LIB_REL`).
   One whole `cost` of `51cbf0b17` against `80ca119` read red by this line
   alone; `read_z` of the same pair counted on another machine read
-  green. Done when placement cannot move a
+  green. The same source reads both shapes on either side: `read_z`'s
+  toggle total, base to head, was 827,738,115 to 827,154,922 for
+  0218c18f against its merge-base with main, 4e65e9f7 (`sh scripts/check.sh
+  cost`); 827,151,407 to 827,154,439 for 0218c18f against 20e03ad1
+  (`COST_BASE=20e03ad1 sh scripts/check.sh cost`); 827,152,337 to
+  827,770,085, red by this line at +3.011 an op, for 8e864f77 against
+  c7c85406, whose library sources are 0218c18f's and 20e03ad1's
+  (`COST_BASE=c7c85406 sh scripts/check.sh cost`); and for that pair
+  again 827,722,109 to 827,102,413 and 827,722,109 to 827,722,124 (`sh
+  scripts/cost.sh c7c85406 read_z`, twice). Done when placement cannot move a
   library function's verdict under a toggle, either because it is read
   from its calls and the lengths it is handed or because the script counts
   both sides at a placement it fixes. The guard is a red input: one binary
@@ -1733,12 +1921,12 @@ such citation to its commit.
   every 10 ms for the life of a store (`MAINT_POLL`); the store trims the
   host's heap from a thread of its own (`malloc_trim`); a segment is read
   through a mapping, so a file cut short under a running store ends the
-  process with `SIGBUS`, which `README.md` says and nothing answers; and
+  process with `SIGBUS`, which `docs/rust.md` says and nothing answers; and
   `MmapBytes::open` is a safe public function over a mapping another
   process can change. Done when an idle store's thread sleeps until it is
   woken, the trim is the caller's to turn on or is held to the store's own
   memory, `MmapBytes::open` is `unsafe` or the crate's own, and a file cut
-  short is an error at the read that reaches it, or stays the README's
+  short is an error at the read that reaches it, or stays `docs/rust.md`'s
   contract with the reason it costs a read to answer.
 - [ ] **A stopped store that cannot sleep.** Two shapes, found by reading
   at `98277838` and not counted, keep the segment work's loop polling for
@@ -1777,7 +1965,7 @@ such citation to its commit.
   kept. The source answers a failed directory barrier for a new log or run
   name with a `.guard` link to each name and the directory synced again,
   and keeps the failure only where that fails too (`Db::guard_names`);
-  `docs/engine.md` and `docs/design.md` say so. Done when the owner's rule
+  `docs/design.md`, "Crashes", says so. Done when the owner's rule
   and the source say the same.
 - [ ] **The crate's opening docs as current as the design.** The head of
   `src/lib.rs` keeps the findings of the first design document, with their
@@ -1904,17 +2092,57 @@ such citation to its commit.
   shortfall is made by its phase (memory pressure held across the settle,
   with `memory.stat` and `smaps` read beside it), and the engine either
   asks again up to the count or the floor is shown to be the test's.
-- [ ] **A comparator that leans with its code unchanged.** The quick read
-  (`scripts/alternate.py read`) withholds an engine cell only behind a
-  comparator whose ordered load moved between the builds. When the
-  comparator's code is the same in both builds and its cells lean in a
-  pass, that is a lean of the sitting, and the engine cells of the same
-  pass are no more resolved than the lean. Today they are judged worse:
-  one hosted pairing with no engine code changed between its builds
-  called three threaded-scan cells worse at 0.97-0.98x, while
-  rocksdb-tuned leaned 0.97-0.98x in the same passes. Done when the read
-  holds an engine cell to the lean of the comparators in its pass, and a
-  red input pairs two builds of one engine and a moved suite.
+- [ ] **A snapshot set by its isolation whose held states did not grow.**
+  `setting_snapshot_isolation_holds_the_store_as_snapshot_does`
+  (`tests/db.rs`) failed once in hosted CI, in job 156179386965 (the macOS
+  `test` job) at `c7a787d9`, in the third of that job's three passes of
+  the binary, at its assert that `db.retired_states() > before`: "the
+  state the snapshot holds was freed: no pin held it". It did not fail
+  alone here on Linux (0 of 200). `retired_states` is the length of one
+  list, and the segment work's sweep can free the states retired before
+  the snapshot's pin between the two reads while the pin holds the ones
+  retired after it, so the count need not grow with the pin doing its
+  work. Done when the phase is chosen (a sweep held between the count
+  before and the count after), and either the test reads a quantity no
+  other thread moves, or the engine is shown to free a state a pin
+  holds.
+- [ ] **Engine cells that move with a binary of one engine source.** With
+  one suite at both commits and each engine cell held to the lean of the
+  comparators in its pass (`alternate.py read --suites same`), the tables
+  of nine hosted pairings of changes that put nothing on a scan's path
+  still read 97 of their 191 worse engine cells beyond every comparator of
+  their slice, at 0.938x to 0.996x: 27 of 31 at `4e3907cf` against
+  `b32fbb3c` (run 50677604973), scans and the lag sweep, where its second
+  sitting, `f5a0cb93` against `7ba330bb` (run 50698999131), read two
+  cells worse and the lean held both; 20 at `9727c985` (run 50607758747),
+  threaded scans at a hundred thousand keys among them at 0.938x to
+  0.954x; 20 at `8e864f77` (run 50601595819), scans, E and the lag sweep;
+  13 at `c7a787d9` (run 50614905598) and 13 at `9727c985`'s second sitting
+  (run 50634741154); 3 at `49354915` (run 50663268810); one at `f23802e3`
+  (run 50611546921). Such a request reads red on a cell its change does
+  not reach. The quick gate's red input pairs two such builds, the head's
+  and the liar told to report as measured, and at `91b90240` (run
+  50830715296) read 2 of their 59 engine cells worse, `multi reads_per_s`
+  at 0.976x and `scan-mixed entries_per_s_3t` at 0.982x at ten thousand
+  keys; that part is a report until this entry is done, its worse cells
+  printed and failing nothing, and a read of it that did not run failing
+  as ever (`quick-gate.sh red`). Done when the cell's move is named by a count taken in both
+  binaries (the scan's instructions by function, its first-touch pages,
+  the layout of what it reads), and either the engine holds it still
+  across an unrelated change, or the read holds the cell to a control
+  that differs from the default arm in the one thing the move is, with a
+  red input that still fails a scan made slower by hand, and the red
+  input's moved-suite part fails again on a cell worse.
+- [ ] **A mix that made its count named cut.** At `49354915`, in
+  `sh scripts/check.sh`'s `bench` group, `bench/tests/cut.rs`'s
+  `a_mix_past_the_limit_is_cut_and_named_in_the_row` failed on
+  `Cut { arm: "lmdb", size: 10000, rep: 1, phase: "threads-A-uniform_1t",
+  ops: 10000, count: 10000, secs: 0.054111837 }`: under the test's limit
+  of 50 ms an LMDB mix made all 10,000 of its operations in 54 ms, and the
+  row named it cut. Alone (`cargo test --profile checked --test cut
+  a_mix_past_the_limit` in `bench/`) it passed three runs of three. Done
+  when a mix that made its count is never named cut, held by a test that
+  hands the cut a mix finishing just past the limit.
 - [ ] **band_depth.py at the gate's depth.** `bench/scripts/band_depth.py`
   replays `bench gate` over the banked rows with each row held to only its
   last N rows of its class, N=3,5,10 by default. By depth, it counts the
@@ -1931,7 +2159,7 @@ such citation to its commit.
   commit that prints them.
 - [ ] **A keyed read's cost a source.** Every hash of a key is under a
   seed, a table's its own and a file's drawn when the file is written
-  (`docs/engine.md`, hashes keyed against chosen keys). A point read with
+  (`docs/design.md`, "The segment"). A point read with
   one segment is cheaper for it than under FNV-1a, 439 instructions
   against 482 at a hundred thousand keys, and each piece beyond it dearer
   by about 47: 19 for the piece's word (`Seg::word`) and the rest its
@@ -2001,3 +2229,67 @@ such citation to its commit.
   fsync slowed 30 ms. Done when the test runs a second store in
   partitions small enough to split inside its five cycles, with what it
   asserts of the pieces standing said per partition.
+- [ ] **Doc comments that describe the forms' and the reader's old shape.**
+  `ZPages::Always` and `Options::zpages` say a scan of a covered partition
+  walks the raw form, where `Reader::part_scan_z` serves it from the form
+  file; the header of `src/db/zpages.rs` says the module waits for a
+  reader of the form file, and its stride table gives version 1's regions
+  alone. In `src/blob.rs`, `index_checksummed` names an in-place index
+  that carries no row, where a section that names none is refused;
+  `Super::log_off` names `Store::close`, which is gone; and `ranges_for`
+  says a plan's unit is the stored block, where `chunk_span` plans the
+  chunks a run spans. Done when each says what the code does.
+- [ ] **Code comments that cite figures no document holds.** Comments
+  repointed to `docs/measurements.md` cite figures it does not hold, for
+  want of a command or a commit: `src/db/zselect.rs` (the banked rung's
+  rates, and "rounds them to 54 thousand"), `src/db.rs` at
+  `compact_records` and `write_piece` ("has the figures"), the doc
+  comments of `recycle_wal`, `forms_convert_yield` and
+  `UPKEEP_ALERT_POLL_US`, `src/flatindex.rs` (C at 0.85x),
+  `bench/examples/zsize.rs`, `bench/examples/formfit.rs`, and
+  `tests/alloc_peaks.rs`. Done when each figure is cited as a command at
+  a commit or taken out of the comment.
+- [ ] **The block cache given back under pressure.** Two targets, hard and
+  soft, as a byte count or a share of what the platform says is
+  available, in place of `scan_cache_bytes`: regions freed with
+  `MADV_FREE` behind a validity word, or a watcher that sheds to a
+  target. Done when a bounded row reads the cache shrinking under
+  another tenant's growth and no scan cell moves.
+- [ ] **A published snapshot that is not copied whole at a merge.** A
+  merge into the published run copies its key bytes, so it is linear in
+  the run. Done when runs stand side by side and are folded rarely, and
+  the scan passes read no slower.
+- [ ] **Ordered ingest priced in the clear.** No arm runs
+  `direct_ingest: false` in the clear beside the default; only the cipher
+  and shared-writer arms run it off. Done when the arm is in the roster
+  and its row is read.
+- [ ] **Writers that share a barrier.** Whether concurrent writers share
+  one sync (group commit), or each has a log and a live table of its own.
+  Done when the design is chosen against a pairing of each with
+  RocksDB's group commit.
+- [ ] **Seals below 32 MB.** Below that a seal's merges rewrite more of
+  the live set than a seal saves. Done when a smaller seal is paired at
+  the row's rungs and the threshold is chosen by it.
+- [ ] **The compact form's other layouts.** Raw records read through a
+  page fence (L2), the ordered index's read as a third value of the gate
+  (L1, today the manual arm `supdb-nocacheordread`), a warm sized to the
+  cache's headroom, and a page size other than 4 KiB. The design that
+  names them is `docs/zpages-design.md` at `6889cc8`. Done when each is
+  priced against the compact form under a bound, or set aside here with
+  its price.
+- [ ] **A form for keys with gaps and runs of several values.** The stride
+  form holds one value of one width a key; a partition of variable-width
+  values, several values a key, or numbers the codec cannot render reads
+  raw or compact. A runs form (value offsets as monotone columns,
+  presence as bitmaps, listed segments) is designed in
+  `docs/runs-form-design.md` at `6889cc8`. Done when it is built and
+  paired against the sparse stride form and LMDB over random ids.
+- [ ] **The hash table at an exact load.** The table is sized to the next
+  power of two at or under three-quarters load, which costs bytes a key at
+  the sawtooth's top. An exact load lengthens misses unless a probe ends
+  them early (Robin Hood), a format change. Done when it is priced in
+  bytes and in a miss's time.
+- [ ] **The fault model and the cache's other tenants.** The controller's
+  model of faults a read takes ignores the other tenants of the cache and
+  the reads' skew. Done when the model's prediction is printed beside the
+  measured faults over a skewed mix under a bound with a second tenant.

@@ -2235,3 +2235,648 @@ fn a_reader_checked_as_read_lends_by_the_piece_and_is_not_authenticated() {
     assert!(!blob.source().authenticated(), "checks of one section");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+/// One key's values through a reader, whichever of the three it is: what
+/// the tests of a read inside a read and of a damaged chunk directory ask
+/// of each, so that each is held to the others' answers.
+trait KeyRead: Sync {
+    fn name(&self) -> &'static str;
+    /// `key`'s values, each handed to `f`.
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64>;
+    /// Every key from `from` on in key order, each value handed to `f`
+    /// with its key from inside the reader's walk.
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()>;
+    /// `key`'s values, copied out.
+    fn get(&self, key: &[u8]) -> supdb::Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        self.values(key, &mut |v| out.push(v.to_vec()))?;
+        Ok(out)
+    }
+}
+
+impl KeyRead for Blob<MmapBytes> {
+    fn name(&self) -> &'static str {
+        "mapped"
+    }
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64> {
+        self.read_all(key, common::vf(f))
+    }
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()> {
+        self.scan(from, usize::MAX, common::kv(f)).map(|_| ())
+    }
+}
+
+impl KeyRead for Blob<Copying> {
+    fn name(&self) -> &'static str {
+        "copying"
+    }
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64> {
+        self.read_all(key, common::vf(f))
+    }
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()> {
+        self.scan(from, usize::MAX, common::kv(f)).map(|_| ())
+    }
+}
+
+impl KeyRead for supdb::SparseBlob<VecBytes> {
+    fn name(&self) -> &'static str {
+        "sparse"
+    }
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64> {
+        let mut found: Option<(Vec<supdb::index::Ext>, Vec<u8>)> = None;
+        let mut next = key.to_vec();
+        next.push(0);
+        self.dictionary_walk(key, Some(&next), |_, e, t| {
+            found = Some((e.to_vec(), t.to_vec()));
+            false
+        })?;
+        match found {
+            Some((exts, tail)) => self.read_exts(&exts, &tail, common::vf(f)),
+            None => Ok(0),
+        }
+    }
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()> {
+        let mut failed = None;
+        self.dictionary_walk(from, None, |k, e, t| {
+            failed = self.read_exts(e, t, common::vf(&mut |v| f(k, v))).err();
+            failed.is_none()
+        })?;
+        failed.map_or(Ok(()), Err)
+    }
+}
+
+/// The three readers over one file.
+fn three_readers(path: &Path) -> Option<[Box<dyn KeyRead>; 3]> {
+    let raw = std::fs::read(path).unwrap();
+    Some([
+        Box::new(Blob::open(unsafe { MmapBytes::open(path) }.expect("map")).ok()?),
+        Box::new(Blob::open(Copying(raw.clone())).ok()?),
+        Box::new(supdb::SparseBlob::open(VecBytes(raw)).ok()?),
+    ])
+}
+
+/// A segment of compressed blocks whose every run lies in a block: `keys`
+/// keys of one value each, five thousand bytes that say which key and which
+/// offset they are, so that a chunk of another key, or of another place in
+/// this one, reads as wrong. A value spans two chunks and a block holds
+/// thirteen of them, so the keys lie in several blocks.
+fn build_chunked(path: &Path, keys: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    build_blocks(path, keys, true)
+}
+
+/// `build_chunked`, the blocks compressed or stored as they are.
+fn build_blocks(path: &Path, keys: usize, compress: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
+    build_chunks_of(path, keys, compress, None)
+}
+
+/// `build_blocks`, its compressed blocks cut at `chunk` bytes where one is
+/// given, and at the writer's own size otherwise.
+fn build_chunks_of(
+    path: &Path,
+    keys: usize,
+    compress: bool,
+    chunk: Option<usize>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut w = SegmentWriter::create(path, &SegmentOptions::default()).expect("create");
+    if let Some(chunk) = chunk {
+        w.set_chunk_bytes(chunk).expect("a chunk size");
+    }
+    w.set_compress(compress);
+    w.set_inline_max(0);
+    let mut want = Vec::new();
+    for i in 0..keys {
+        let key = format!("key{i:04}").into_bytes();
+        let value: Vec<u8> = (0..5000usize).map(|at| (i * 37 + at / 96) as u8).collect();
+        w.begin(&key).unwrap();
+        w.value(&value);
+        w.end().unwrap();
+        want.push((key, value));
+    }
+    w.finish(1).expect("finish");
+    want
+}
+
+/// A read made from inside a read's callback leaves every later read right.
+///
+/// The thread's decompression buffer is taken for the length of a read and
+/// put back after its callback, and it says which block's chunks it holds.
+/// A read from inside the callback found the buffer gone, decoded into one
+/// of its own and said so, and the outer read then put its buffer back
+/// under what the inner one had said of the other: the next read of the
+/// inner read's key was served the outer buffer's bytes at that place, which
+/// nothing had decoded, with `Ok`.
+///
+/// Every nesting of two and of three reads over keys of one chunk, of one
+/// block and of two blocks, on each reader and across two readers, and
+/// after each one every key read again: against what was written, and
+/// against a reader of another kind that a thread of its own has read
+/// nothing but that key through.
+#[test]
+fn a_read_inside_a_read_leaves_every_later_read_right() {
+    let path = common::scratch("reenter").join("segment.supdb");
+    let want = build_chunked(&path, 40);
+    let readers = three_readers(&path).expect("open");
+    {
+        let blob = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
+        assert!(
+            blob.blocks() >= 3,
+            "{} blocks: no two keys lie apart",
+            blob.blocks()
+        );
+        let before = blob.decodes();
+        blob.read_all(&want[0].0, common::vf(&mut |_| {})).unwrap();
+        assert!(
+            blob.decodes() > before,
+            "the fixture's blocks are not compressed"
+        );
+    }
+    // Keys of one block's first chunks, of its later ones, and of others.
+    let picks = [0usize, 1, 2, 5, 11, 13, 14, 27, 39];
+    let all_right = |r: &dyn KeyRead, after: &str| {
+        for (i, (key, value)) in want.iter().enumerate() {
+            let got = r.get(key).expect("read");
+            assert!(
+                got.len() == 1 && &got[0] == value,
+                "{}: key {i} reads wrongly with Ok after {after}",
+                r.name()
+            );
+            let other = &readers[(picks.len() + i) % 3];
+            let theirs = std::thread::scope(|s| s.spawn(|| other.get(key)).join().unwrap());
+            assert_eq!(
+                got,
+                theirs.expect("read"),
+                "{} against {}",
+                r.name(),
+                other.name()
+            );
+        }
+    };
+    for (ri, r) in readers.iter().enumerate() {
+        let r: &dyn KeyRead = &**r;
+        let other: &dyn KeyRead = &*readers[(ri + 1) % 3];
+        for &a in &picks {
+            for &b in &picks {
+                // b inside a.
+                let mut inner = Vec::new();
+                r.values(&want[a].0, &mut |_| {
+                    inner = r.get(&want[b].0).expect("inner")
+                })
+                .expect("outer");
+                assert_eq!(inner, [want[b].1.clone()], "{}: {b} inside {a}", r.name());
+                all_right(r, &format!("{b} inside {a}"));
+                // b through another reader inside a.
+                r.values(&want[a].0, &mut |_| {
+                    inner = other.get(&want[b].0).expect("inner")
+                })
+                .expect("outer");
+                assert_eq!(inner, [want[b].1.clone()]);
+                all_right(r, &format!("{b} of {} inside {a}", other.name()));
+                all_right(other, &format!("{b} inside {a} of {}", r.name()));
+            }
+        }
+        // Three deep, and the outer read's own bytes after the inner ones.
+        for w in picks.windows(3) {
+            let (a, b, c) = (w[0], w[2], w[1]);
+            let mut outer = Vec::new();
+            r.values(&want[a].0, &mut |v| {
+                r.values(&want[b].0, &mut |_| {
+                    assert_eq!(r.get(&want[c].0).expect("innermost"), [want[c].1.clone()]);
+                    assert_eq!(r.get(&want[b].0).expect("innermost"), [want[b].1.clone()]);
+                })
+                .expect("inner");
+                outer = v.to_vec();
+            })
+            .expect("outer");
+            assert_eq!(outer, want[a].1, "{}: the outer read's bytes", r.name());
+            all_right(r, &format!("{c} inside {b} inside {a}"));
+        }
+        // A read of another key, and a walk, inside each step of a walk.
+        let mut walked = Vec::new();
+        r.walk(b"", &mut |k, v| {
+            let b = (walked.len() * 7 + 3) % want.len();
+            assert_eq!(r.get(&want[b].0).expect("inner"), [want[b].1.clone()]);
+            if walked.len() % 9 == 4 {
+                let mut inner = Vec::new();
+                r.walk(&want[b].0, &mut |k, v| inner.push((k.to_vec(), v.to_vec())))
+                    .expect("a walk inside a walk");
+                assert_eq!(inner, want[b..], "{}: a walk inside a walk", r.name());
+            }
+            walked.push((k.to_vec(), v.to_vec()));
+        })
+        .expect("walk");
+        assert_eq!(walked, want, "{}: a walk with reads inside it", r.name());
+        all_right(r, "reads inside a walk");
+    }
+}
+
+/// Where each compressed block of the file lies and how long it is stored,
+/// which for a block compressed in chunks is where its chunk directory
+/// begins: the stored bytes a read of each key's run fetches.
+fn stored_blocks(path: &Path, keys: &[(Vec<u8>, Vec<u8>)]) -> Vec<(usize, usize)> {
+    let blob = Blob::open(unsafe { MmapBytes::open(path) }.expect("map")).expect("open");
+    let mut blocks = std::collections::BTreeSet::new();
+    for (key, _) in keys {
+        let (exts, _) = blob.lookup_full(key).expect("the key");
+        for e in exts.iter().filter(|e| !e.is_inline()) {
+            for (off, len) in blob.ranges_for_exts(&[*e]).expect("plan") {
+                blocks.insert((off as usize, len as usize));
+            }
+        }
+    }
+    blocks.into_iter().collect()
+}
+
+/// Each field of a block's chunk directory, damaged one at a time, fails
+/// the reads that reach it or leaves them right: never `Ok` with other
+/// bytes.
+///
+/// The directory is the chunk size, the count of chunks, where each chunk's
+/// stored bytes begin and end, and each chunk's checksum, which covers the
+/// chunk's stored bytes and nothing of the directory. A count made smaller
+/// than the chunks a read asked for was clamped to: the read decoded the
+/// chunks the count allowed, none where its own lay past them, and handed
+/// out whatever the buffer held there, with `Ok`.
+///
+/// Every field of every block's directory, each to a handful of other
+/// values, through the three readers: each read is refused or is the bytes
+/// written, and each field's damage is seen to reach a read, by a refusal.
+#[test]
+fn a_damaged_chunk_directory_fails_the_read_or_answers_right() {
+    let dir = common::scratch("chunk-directory");
+    let path = dir.join("segment.supdb");
+    let want = build_chunked(&path, 15);
+    let raw = std::fs::read(&path).unwrap();
+    let blocks = stored_blocks(&path, &want);
+    assert!(blocks.len() >= 2, "{} blocks", blocks.len());
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let damaged = dir.join("damaged.supdb");
+    let (mut files, mut most) = (0usize, 0usize);
+    for &(at, stored) in &blocks {
+        let (size, n) = (word(&raw, at), word(&raw, at + 4) as usize);
+        assert_eq!(
+            size, 4096,
+            "the block at {at} is not one compressed in chunks"
+        );
+        assert!(
+            n >= 2 && 8 + 4 * (2 * n + 1) < stored,
+            "a directory of {n} chunks"
+        );
+        most = most.max(n);
+        // The size, the count, n + 1 starts, n checksums.
+        for field in 0..2 + (n + 1) + n {
+            let at = at + 4 * field;
+            let was = word(&raw, at);
+            let mut to = vec![
+                was ^ 1,
+                was ^ 0x100,
+                was ^ 0x8000_0000,
+                was.wrapping_add(1),
+                was.wrapping_sub(1),
+                was.wrapping_mul(2),
+                was / 2,
+                0,
+                1,
+                u32::MAX,
+            ];
+            to.sort_unstable();
+            to.dedup();
+            to.retain(|&v| v != was);
+            let mut refused = 0usize;
+            for v in to {
+                let mut bytes = raw.clone();
+                bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                std::fs::write(&damaged, &bytes).unwrap();
+                files += 1;
+                let Some(readers) = three_readers(&damaged) else {
+                    refused += 1;
+                    continue;
+                };
+                for r in readers.iter() {
+                    for (i, (key, value)) in want.iter().enumerate() {
+                        match r.get(key) {
+                            Err(_) => refused += 1,
+                            Ok(got) => assert!(
+                                got.len() == 1 && &got[0] == value,
+                                "{}: key {i} reads wrongly with Ok, word {field} of the \
+                                 directory of {n} chunks at {at} moved from {was} to {v}",
+                                r.name()
+                            ),
+                        }
+                    }
+                }
+            }
+            assert!(
+                refused > 0,
+                "word {field} of the directory of {n} chunks: no damage to it reached a read"
+            );
+        }
+    }
+    assert!(
+        most >= 14 && files > 300,
+        "{files} files, {most} chunks at most"
+    );
+}
+
+/// A block table that names a block at the end of 64 bits fails the reads
+/// of the block, for a block stored as it is and one compressed. The
+/// table's words are covered by no checksum, and the place of a run in a
+/// block stored as it is, is the block's offset and the run's chunk
+/// summed: the sum passed the end of its word, which a build with overflow
+/// checks stopped the process at. It wraps, and what is read there fails
+/// the block's checksums.
+#[test]
+fn a_block_offset_at_the_end_of_its_word_is_refused() {
+    for compress in [false, true] {
+        let dir = common::scratch(&format!("block-offset-{compress}"));
+        let path = dir.join("segment.supdb");
+        let want = build_blocks(&path, 15, compress);
+        let raw = std::fs::read(&path).unwrap();
+        let blocks = stored_blocks(&path, &want);
+        // The last block's offset. A read of a block stored as it is
+        // fetches the chunks its run spans, so what is planned for the last
+        // key begins some chunks into its block: the block's offset is the
+        // one such number that is no multiple of a chunk, since the blocks
+        // before it are not, and that the file holds, in its block table
+        // and in each copy of it.
+        let (start, _) = *blocks.last().unwrap();
+        let (last, places) = (0..=16)
+            .filter_map(|chunks| start.checked_sub(chunks * 4096))
+            .filter(|at| at % 4096 != 0)
+            .find_map(|at| {
+                let word = (at as u64).to_le_bytes();
+                let places: Vec<usize> = (0..raw.len() - 8)
+                    .filter(|&i| raw[i..i + 8] == word)
+                    .collect();
+                (!places.is_empty()).then_some((at, places))
+            })
+            .expect("the table's word for the last block");
+        assert!(
+            compress || start > last,
+            "the last key's run begins in its block's first chunk, and its place is no sum"
+        );
+        let damaged = dir.join("damaged.supdb");
+        let mut refused = 0;
+        for at in places.iter().map(|&p| vec![p]).chain([places.clone()]) {
+            let mut bytes = raw.clone();
+            for p in at {
+                bytes[p..p + 8].copy_from_slice(&(u64::MAX - 100).to_le_bytes());
+            }
+            std::fs::write(&damaged, &bytes).unwrap();
+            let Some(readers) = three_readers(&damaged) else {
+                refused += 1;
+                continue;
+            };
+            for r in readers.iter() {
+                for (i, (key, value)) in want.iter().enumerate() {
+                    match r.get(key) {
+                        Err(_) => refused += 1,
+                        Ok(got) => assert!(
+                            got.len() == 1 && &got[0] == value,
+                            "{}: key {i} reads wrongly with Ok",
+                            r.name()
+                        ),
+                    }
+                }
+            }
+        }
+        assert!(
+            refused > 0,
+            "compress {compress}: the damage reached no read"
+        );
+    }
+}
+
+/// A file whose compressed blocks are cut at another chunk size than the
+/// writer's own reads right through every reader: the size is the file's,
+/// said once in its superblock, and each reader takes it from there.
+#[test]
+fn a_file_at_another_chunk_size_reads_right_on_every_reader() {
+    // Sizes under a block's, so that a block is cut at them.
+    for chunk in [512usize, 1024, 2048, 8192, 16_384] {
+        let path = common::scratch(&format!("chunks-of-{chunk}")).join("segment.supdb");
+        let want = build_chunks_of(&path, 30, true, Some(chunk));
+        let raw = std::fs::read(&path).unwrap();
+        // Premise: the blocks are cut at the size asked, by their own word.
+        let blocks = stored_blocks(&path, &want);
+        let cut = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap()) as usize;
+        assert!(
+            blocks.len() >= 2 && blocks.iter().all(|&(at, _)| cut(at) == chunk),
+            "chunks of {chunk}: the blocks' own words"
+        );
+        let readers = three_readers(&path).expect("open");
+        for (i, (key, value)) in want.iter().enumerate() {
+            for r in readers.iter() {
+                let got = r.get(key).expect("read");
+                assert!(
+                    got.len() == 1 && &got[0] == value,
+                    "{}: key {i} of a file in chunks of {chunk}",
+                    r.name()
+                );
+            }
+        }
+        // A read inside a read, at this size as at the writer's own.
+        for r in readers.iter() {
+            let mut inner = Vec::new();
+            r.values(&want[1].0, &mut |_| {
+                inner = r.get(&want[20].0).expect("inner")
+            })
+            .expect("outer");
+            assert_eq!(inner, [want[20].1.clone()]);
+            assert_eq!(r.get(&want[20].0).expect("after"), [want[20].1.clone()]);
+            assert_eq!(r.get(&want[2].0).expect("after"), [want[2].1.clone()]);
+        }
+    }
+    // A size no file names is refused by the writer.
+    let path = common::scratch("chunks-of-none").join("segment.supdb");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+    for bytes in [0usize, 1, 256, 1000, 4097, 131_072] {
+        let e = w.set_chunk_bytes(bytes).expect_err("a size no file names");
+        assert!(
+            e.to_string().contains("a chunk size is a power of two"),
+            "{e}"
+        );
+    }
+}
+
+/// A block whose chunk size word is not its file's is refused, by its
+/// words, whatever the word was moved to.
+///
+/// A chunk is stored as it is where its stored length is its place's
+/// length and compressed otherwise, and its place's length follows the
+/// chunk size, which the block says in a word no checksum covers. Moved to
+/// a size that keeps the count of chunks and makes the compressed last
+/// chunk's place exactly as long as its stored bytes, the word had those
+/// bytes handed out as the chunk, their checksum matching: `Ok`, with
+/// other bytes. The file says its chunk size in its superblock, under the
+/// superblock's checksum, and the block's word is held to it.
+#[test]
+fn a_block_whose_chunk_size_is_not_its_files_is_refused() {
+    let dir = common::scratch("chunk-size-word");
+    let path = dir.join("segment.supdb");
+    // Thirteen keys fill a block. The block after it is two chunks, and
+    // its last chunk ends in four hundred bytes that do not compress and
+    // then the last key, three hundred bytes that do: the key's run lies
+    // inside the last chunk's stored bytes, wherever a chunk size that
+    // keeps two chunks puts that chunk's place, and those stored bytes
+    // are not the key's.
+    let mut want = build_chunked(&dir.join("first.supdb"), 13);
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut before = vec![7u8; 4200];
+    before.extend((0..400).map(|_| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as u8
+    }));
+    want.push((b"key0013".to_vec(), before));
+    want.push((b"key0014".to_vec(), vec![9u8; 300]));
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+    w.set_compress(true);
+    w.set_inline_max(0);
+    for (key, value) in &want {
+        w.begin(key).unwrap();
+        w.value(value);
+        w.end().unwrap();
+    }
+    w.finish(1).expect("finish");
+    let raw = std::fs::read(&path).unwrap();
+    let blocks = stored_blocks(&path, &want);
+    let &(at, _) = blocks.last().unwrap();
+    let word = |i: usize| u32::from_le_bytes(raw[at + 4 * i..at + 4 * i + 4].try_into().unwrap());
+    let payload = 4900usize;
+    assert_eq!((word(0), word(1)), (4096, 2), "a block of two chunks");
+    // The last chunk's stored length, and the size under which its place
+    // is that long.
+    let last = (word(4) - word(3)) as usize;
+    let fits = payload - last;
+    assert!(
+        (300..payload - 4096).contains(&last) && payload.div_ceil(fits) == 2,
+        "the last chunk is compressed, {last} bytes, and a size of {fits} keeps two chunks"
+    );
+    let damaged = dir.join("damaged.supdb");
+    for size in [fits, 4097, 4999, 2501, 8192, 1024, 1, 0, u32::MAX as usize] {
+        let mut bytes = raw.clone();
+        bytes[at..at + 4].copy_from_slice(&(size as u32).to_le_bytes());
+        std::fs::write(&damaged, &bytes).unwrap();
+        let readers = three_readers(&damaged).expect("the block is read at a read, not the open");
+        for r in readers.iter() {
+            for key in [&want[14].0, &want[13].0] {
+                let e = match r.get(key) {
+                    Err(e) => e,
+                    Ok(got) => panic!(
+                        "{}: a size word of {size}: Ok, and the bytes written: {}",
+                        r.name(),
+                        got == [want[14].1.clone()] || got == [want[13].1.clone()]
+                    ),
+                };
+                assert!(
+                    e.to_string()
+                        .contains("the block's chunk size is not its file's")
+                        || (size == 0 && e.to_string().contains("implausible chunk directory")),
+                    "{}: a size word of {size}: {e}",
+                    r.name()
+                );
+            }
+            // The blocks it did not reach read as they did.
+            assert_eq!(
+                r.get(&want[3].0).expect("another block"),
+                [want[3].1.clone()]
+            );
+        }
+    }
+}
+
+/// A superblock's fields with field 9, the flags, set to `flags`, and its
+/// checksum made again: the file as a writer that set those flags left it.
+fn with_flags(raw: &[u8], flags: u64) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    let mut slots = 0;
+    for slot in [0usize, 512] {
+        let fnv = |b: &[u8]| {
+            b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
+                (h ^ u64::from(x)).wrapping_mul(0x1000_0000_01b3)
+            })
+        };
+        let sum = |b: &[u8]| u64::from_le_bytes(b[slot + 136..slot + 144].try_into().unwrap());
+        // A slot the writer wrote, by its checksum; the other is zeroes.
+        if fnv(&raw[slot..slot + 136]) != sum(raw) {
+            continue;
+        }
+        slots += 1;
+        out[slot + 72..slot + 80].copy_from_slice(&flags.to_le_bytes());
+        let h = fnv(&out[slot..slot + 136]);
+        out[slot + 136..slot + 144].copy_from_slice(&h.to_le_bytes());
+    }
+    assert!(slots > 0, "no superblock slot carries its checksum");
+    out
+}
+
+/// What a superblock says of the chunk size is believed, and refused where
+/// it names a size no reader knows: a file at the writer's own size sets
+/// nothing, a power this build has no size for is refused at the open, and
+/// so is the writer's own size said by its power, which no writer writes;
+/// and a file whose superblock is made to name another size than its
+/// blocks are cut at opens and has those blocks refused.
+#[test]
+fn a_superblock_naming_a_chunk_size_is_believed_or_refused() {
+    let dir = common::scratch("chunk-size-header");
+    let path = dir.join("segment.supdb");
+    let want = build_chunked(&path, 14);
+    let raw = std::fs::read(&path).unwrap();
+    let flags = u64::from_le_bytes(raw[72..80].try_into().unwrap());
+    assert_eq!(
+        flags, 0,
+        "a file at the writer's own chunk size sets no flag"
+    );
+    assert_eq!(
+        with_flags(&raw, 0),
+        raw,
+        "the superblock's checksum, made again"
+    );
+    let forged = dir.join("forged.supdb");
+    let refusal = |flags: u64| -> Vec<String> {
+        std::fs::write(&forged, with_flags(&raw, flags)).unwrap();
+        let mapped = Blob::open(unsafe { MmapBytes::open(&forged) }.expect("map")).err();
+        let bytes = std::fs::read(&forged).unwrap();
+        let copying = Blob::open(Copying(bytes.clone())).err();
+        let sparse = supdb::SparseBlob::open(VecBytes(bytes)).err();
+        [
+            mapped.map(|e| e.to_string()),
+            copying.map(|e| e.to_string()),
+            sparse.map(|e| e.to_string()),
+        ]
+        .into_iter()
+        .map(|e| e.expect("every reader refuses the open"))
+        .collect()
+    };
+    // Powers no size is known for, the writer's own by its power, and a
+    // bit past the size's.
+    for power in [1u64, 8, 12, 17, 20, 255] {
+        for e in refusal(power << 8) {
+            assert!(
+                e.contains("a chunk size this reader does not know"),
+                "power {power}: {e}"
+            );
+        }
+    }
+    for e in refusal(1 << 16) {
+        assert!(e.contains("flags") && e.contains("does not know"), "{e}");
+    }
+    // Another size than the blocks are cut at, one a reader knows: the
+    // superblock is the file's word, and the blocks are not of it.
+    std::fs::write(&forged, with_flags(&raw, 10 << 8)).unwrap();
+    let readers = three_readers(&forged).expect("a size a reader knows opens");
+    for r in readers.iter() {
+        for (key, _) in &want {
+            let e = r
+                .get(key)
+                .expect_err("blocks cut at 4,096 in a file that says 1,024");
+            assert!(
+                e.to_string()
+                    .contains("the block's chunk size is not its file's"),
+                "{}: {e}",
+                r.name()
+            );
+        }
+    }
+}

@@ -290,9 +290,12 @@ fn cold_samples(dir: &Path) -> std::collections::BTreeMap<String, Vec<f64>> {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|m| m["workload"] == "read-cold" && m["quantity"] != "ops")
+        .filter(|m| {
+            m["workload"] == "read-cold" && m["quantity"] != "ops" && m["quantity"] != "secs"
+        })
         .map(|m| {
-            // Beside the phase's operations (`ops`), its one quantity.
+            // Beside the phase's operations (`ops`) and seconds (`secs`),
+            // its one quantity.
             assert_eq!(m["quantity"], "reads_per_s", "the cold reads' one quantity");
             (
                 m["arm"].as_str().unwrap().to_string(),

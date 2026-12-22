@@ -27516,7 +27516,24 @@ fn a_snapshot_taken_inside_a_read_lets_the_store_sleep() {
 #[test]
 fn a_snapshot_taken_inside_a_read_keeps_the_reads_state() {
     let d = scratch("snap-inside-read-state");
-    let mut db = Db::create(&d, common::options()).unwrap();
+    // The segment work inside the writer's operations, so the read's is
+    // the one pin the counts below read: on a thread of its own it pins
+    // for each of its operations, and under the compact form forced (the
+    // stride group's `SUPDB_TEST_STRIDE`) one of them stood across the
+    // read's start in a run in three hundred, holding the three states the
+    // flush above replaced. The callback's flush freed those as it retired
+    // three of its own, and the premise read three and three: on a hosted
+    // macOS runner once, and here in 28 runs of 8,000. The same pin held
+    // the read's state through the writer's sweep in a third of the runs
+    // where the slot was pinned again, which the last count then passed.
+    let mut db = Db::create(
+        &d,
+        Options {
+            publish_in_background: false,
+            ..common::options()
+        },
+    )
+    .unwrap();
     for i in 0..2_000u32 {
         db.put(&i.to_be_bytes(), b"value");
     }
