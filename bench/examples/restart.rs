@@ -147,12 +147,12 @@ fn main() {
             let reads_mb = IoCounters::read_now().since(&io1).read_bytes as f64 / 1e6;
             let io2 = IoCounters::read_now();
             let t = Instant::now();
-            let mut entries = 0usize;
+            let mut bytes = 0usize;
             for _ in 0..size / 1000 {
                 db_key_into(g.next(), &mut kb);
-                entries += e.range(&kb, 100).unwrap();
+                bytes += e.range(&kb, 100).unwrap();
             }
-            let scan_s = entries as f64 / t.elapsed().as_secs_f64();
+            let scan_s = (bytes / supdb_bench::run::VALUE_SIZE) as f64 / t.elapsed().as_secs_f64();
             let scan_mb = IoCounters::read_now().since(&io2).read_bytes as f64 / 1e6;
             let io3 = IoCounters::read_now();
             let t = Instant::now();

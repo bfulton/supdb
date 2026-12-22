@@ -17,8 +17,7 @@ ladder of store sizes in memory and under a memory bound set on each pass's
 process, and against floors that read the host with no engine in the way.
 Every comparison is matched in what it guarantees, durable against durable
 and buffered against buffered. A run writes one row of raw samples, `bench
-figures` draws every figure from the committed rows into `docs/figures/`,
-and `bench gate` reads a row against the last rows of its machine class. A
+figures` draws every figure from the committed rows, and `bench gate` reads a row against the last rows of its machine class. A
 change is held after its merge by `sh scripts/check.sh perf`, which pairs every arm of
 the quick row in the suite built at the change against the suite built at
 its base ([The pairing gate](#the-pairing-gate)).
@@ -51,6 +50,7 @@ The workloads below, plus four floors. Each yields one or more quantities.
 |---|---|---|
 | `load` | n keys in key order, 100-byte values, a commit per batch under the arm's guarantee | ops/s, device bytes written per byte stored, bytes on disk per byte stored, p99 µs of a commit |
 | `load-shuffled` | the same keys in shuffled order | ops/s, p99 µs of a commit |
+| `load-put` | the `load` workload on a store of its own, each key written by the call that replaces a key's value: supdb's `put` where `load` appends, LMDB's and RocksDB's `put`, and LMDB's without `MDB_APPEND` | ops/s, p99 µs of a commit |
 | `read` | uniform point reads over the loaded set, on one thread and again on each of the class's reader-thread counts: two, doubling, one fewer than its cores | reads/s, p99 µs; reads/s per thread count |
 | `scan` | `size/100` scans of 100 entries, from uniform random starts, on one thread; `size` scans a thread again on each of the class's reader-thread counts | entries/s; entries/s per thread count |
 | `ycsb` | mixes A–F in YCSB's core proportions but not its key distributions, on the loaded store: a Zipfian over the key space itself (the hot keys the lowest, contiguous) and D's reads uniform, a sixth of the keys in operations per mix | ops/s per mix |
@@ -1751,7 +1751,10 @@ quantity cannot be won; a cell a comparator wins is an open target in
   level-0 pieces rewrites the partitions they reach, so a seal that stayed
   one size as the partitions grew would rewrite more of the store for each
   byte it took, and the threshold in step with the store is what holds the
-  bytes written a byte stored to a bound at every size. The recoveries at
+  bytes written a byte stored to a bound. It holds it while the table can
+  grow: a table is full at 1 GiB of records (`recs_bound`) or at the room
+  its process has left (`Options::room_top`), and past the store that fills
+  one the bytes written rise with the store again (`ROADMAP.md`). The recoveries at
   thirty million keys, after the ordered load and after the shuffled one,
   are the rows that read what the price is.
 - **The durable shuffled recovery's two syncs.** Under
@@ -2354,20 +2357,23 @@ where the eye lands first, and remove anything the reader would not miss.
 Every figure is SVG, drawn from `runs/` by one program, so a figure that
 disagrees with the data is a bug in that program and not a stale file.
 
-The set it draws is committed under `docs/figures/<scale>/<class>/`, each
-guarantee's figures from the class's newest row that draws any: a row is
-of the arms it ran, and a row of some of the roster's is the newest of
-the guarantees it carries and of no other. `latest/` is a copy of each
-guarantee's figures from the class whose row of them is the newest, so
-a document can embed a figure by a path that survives a change of host,
-and the checks hold the committed set to the rows:
-`bench/scripts/figures.sh --check` (the `figures` group) draws the set
-again and fails where the committed one differs, or where a figure a
-document embeds is not in it (`scripts/embeds.py`), so a committed figure
-is never older than its rows and never edited by hand. A row's banking
-commit redraws them
-(`sh bench/scripts/figures.sh`), and a change to the renderer redraws
-every one, which is the diff that shows what the change did.
+The figures the documents embed are committed under `docs/figures/`, and no
+other: `bench figures --runs runs --out DIR --scale SCALE` draws the rest,
+one directory a class, each guarantee's figures from the class's newest row
+that has any. `latest/` is a copy of each guarantee's figures from the class
+whose row of them is the newest, so a document can embed a figure by a path
+that survives a change of host. The checks hold the committed set to the
+rows: `bench/scripts/figures.sh --check` (the `figures` group) draws it
+again and fails where the committed one differs, or where a document embeds
+a figure the rows do not draw, so a committed figure is never older than its
+rows and never edited by hand. A row's banking commit redraws them (`sh
+bench/scripts/figures.sh`).
+
+The overview is the durable engines over the ladder, a panel a workload,
+from the newest full row that holds every rung for each of them, so that it
+is of one machine and one sitting:
+
+![Supdb, LMDB and RocksDB over the ladder, every commit durable](../docs/figures/full/latest/full-overview.svg)
 
 One figure is drawn across rows rather than from one: a bounded point
 read against the store's records over its bound
@@ -2380,15 +2386,6 @@ reach the rest. The one below is drawn from the two rows of numbered keys
 at `5488cd3`, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
 its bound; no row of values that do not compress is banked, so no `-c0`
 figure is drawn beside it.
-
-Four of the set, from the newest row of each scale, on the host class
-each names:
-
-![Point reads across the ladder, durable](../docs/figures/full/latest/full-read-reads_per_s-durable.svg)
-
-![Ordered loads across the ladder, durable](../docs/figures/full/latest/full-load-ops_per_s-durable.svg)
-
-![Shuffled loads across the ladder, durable](../docs/figures/full/latest/full-load-shuffled-ops_per_s-durable.svg)
 
 ![Point reads against the store's ratio to its bound](../docs/figures/ooc/latest/ooc-read-reads_per_s-by-ratio.svg)
 

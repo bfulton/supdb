@@ -290,6 +290,10 @@ pub struct Passes {
     /// from a plan written before it, where it reads as off.
     #[serde(default)]
     pub multi: bool,
+    /// The ordered load written as puts (`load-put`), on a store of its
+    /// own. Absent from a plan written before it, where it reads as off.
+    #[serde(default)]
+    pub load_put: bool,
     /// The held-out workload (`multi::HELDOUT`), on a store of its own:
     /// never in a pairing nor in a row but a release's (`--release`), and
     /// not a name `--passes` takes.
@@ -298,7 +302,7 @@ pub struct Passes {
 }
 
 impl Passes {
-    pub const NAMES: [&'static str; 14] = [
+    pub const NAMES: [&'static str; 15] = [
         "load",
         "read",
         "read-threaded",
@@ -313,6 +317,7 @@ impl Passes {
         "mixes-threaded",
         "beside",
         "multi",
+        LOAD_PUT_WORKLOAD,
     ];
 
     pub fn all() -> Passes {
@@ -332,6 +337,7 @@ impl Passes {
             read_cold: true,
             beside: true,
             multi: true,
+            load_put: true,
             heldout: false,
         }
     }
@@ -403,6 +409,7 @@ impl Passes {
         self.recover &= !named.recover;
         self.beside &= !named.beside;
         self.multi &= !named.multi;
+        self.load_put &= !named.load_put;
         Ok(self)
     }
 
@@ -426,6 +433,7 @@ impl Passes {
             (self.threads_held, "threads-held"),
             (self.beside, "beside"),
             (self.multi, "multi"),
+            (self.load_put, LOAD_PUT_WORKLOAD),
             (self.heldout, "heldout"),
         ]
         .into_iter()
@@ -452,6 +460,7 @@ impl Passes {
             read_cold: false,
             beside: false,
             multi: false,
+            load_put: false,
             heldout: false,
         };
         let mut any = false;
@@ -472,6 +481,7 @@ impl Passes {
                 "mixes-threaded" => p.mixes_threaded = true,
                 "beside" => p.beside = true,
                 "multi" => p.multi = true,
+                LOAD_PUT_WORKLOAD => p.load_put = true,
                 "heldout" => {
                     return Err(
                         "the held-out workload is read only at a release (bench run --release), \
@@ -1978,6 +1988,12 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             s.push(BESIDE_WORKLOAD, sz, arm, g, (q, unit), x);
         }
     }
+    if let Some(p) = &one.load_put {
+        let w = LOAD_PUT_WORKLOAD;
+        s.push(w, sz, arm, g, ("ops_per_s", "ops/s"), p.ops_s);
+        s.push(w, sz, arm, g, ("commit_p99_us", "µs"), p.commit_p99_us);
+        s.push(w, sz, arm, g, ("commits", "commits"), p.commits as f64);
+    }
     for (w, m) in [
         (MULTI_WORKLOAD, &one.multi),
         (HELDOUT_WORKLOAD, &one.heldout),
@@ -2993,6 +3009,10 @@ pub struct OnePass {
     /// where the pass left them out.
     #[serde(default)]
     multi: Option<Multi>,
+    /// The ordered load written as puts (`LOAD_PUT_WORKLOAD`), its rate and
+    /// its commits' tail, none where the pass left it out.
+    #[serde(default)]
+    load_put: Option<LoadPut>,
     #[serde(default)]
     heldout: Option<Multi>,
     /// Under a bound, the store's ratio to it and the divisor its read
@@ -3248,6 +3268,12 @@ impl OnePass {
         }
         for (q, x) in self.beside.iter().flat_map(Beside::quantities) {
             v.push((format!("{BESIDE_WORKLOAD} {q}"), x));
+        }
+        if let Some(p) = &self.load_put {
+            let w = LOAD_PUT_WORKLOAD;
+            v.push((format!("{w} ops_per_s"), p.ops_s));
+            v.push((format!("{w} commit_p99_us"), p.commit_p99_us));
+            v.push((format!("{w} commits"), p.commits as f64));
         }
         for (w, m) in [
             (MULTI_WORKLOAD, &self.multi),
@@ -3949,7 +3975,7 @@ fn ordered_load(
     let d0 = dev();
     let h0 = env::IoCounters::read_now();
     e.ordered_load(true)?;
-    let (secs, process, commits) = load(e, size, plan, payload, |i| i)?;
+    let (secs, process, commits) = load(e, size, plan, payload, Batch::flush, |i| i)?;
     e.ordered_load(false)?;
     let d1 = dev();
     env::sync_filesystem(&counting.store_dir)?;
@@ -4125,7 +4151,7 @@ fn shuffled_load(
     payload: &Payload,
 ) -> Result<Loaded, String> {
     let perm = Permutation::new(size, 0x5EED);
-    let (secs, _, commits) = load(e, size, plan, payload, |i| perm.at(i))?;
+    let (secs, _, commits) = load(e, size, plan, payload, Batch::flush, |i| perm.at(i))?;
     zpages_refusal(arm, size, ZStage::Shuffled, e.zpages_state())?;
     Ok(Loaded {
         loads: 1,
@@ -4134,6 +4160,19 @@ fn shuffled_load(
         commits,
         stall_us: None,
     })
+}
+
+/// The ordered load made by the call that replaces a key's value
+/// (`Engine::update_batch`): what a caller who puts gets, where `load`
+/// writes each key as new.
+pub const LOAD_PUT_WORKLOAD: &str = "load-put";
+
+/// What the ordered load written as puts measured (`LOAD_PUT_WORKLOAD`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LoadPut {
+    ops_s: f64,
+    commit_p99_us: f64,
+    commits: u64,
 }
 
 /// The workload of the tails beside the segment work (`beside_rewrite`).
@@ -5169,7 +5208,7 @@ fn one_pass(
             dir,
             &pass_sizing(plan, size, map_gb, plan.value_size as u64),
         )?;
-        load(e.as_mut(), size, plan, payload, |i| i)?;
+        load(e.as_mut(), size, plan, payload, Batch::flush, |i| i)?;
         release_freed_memory();
         let per_thread = plan.divided(size);
         for (i, &(name, mix, dist)) in THREADED.iter().enumerate() {
@@ -5304,6 +5343,47 @@ fn one_pass(
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // The ordered load as puts, on a store of its own, made again until the
+    // loads together have lasted the minimum as the first store's are.
+    let mut load_put_got = None;
+    if passes.load_put && !engines::write_once(arm) {
+        let c0 = counting.begin();
+        let (e, loaded, _) = repeat_until_min(dir, plan, size, plan.min_pass_secs, |dir| {
+            let mut e = engines::open_sized(
+                arm,
+                dir,
+                &pass_sizing(plan, size, map_gb, plan.value_size as u64),
+            )?;
+            let (secs, _, commits) =
+                load(e.as_mut(), size, plan, payload, Batch::flush_updates, |i| i)?;
+            let got = Loaded {
+                loads: 1,
+                secs,
+                device: None,
+                commits,
+                stall_us: None,
+            };
+            Ok((e, got))
+        })?;
+        counting.end(
+            c0,
+            LOAD_PUT_WORKLOAD,
+            "",
+            None,
+            size * loaded.loads,
+            loaded.secs,
+        );
+        let tail = Tail::of(&loaded.commits);
+        load_put_got = Some(LoadPut {
+            ops_s: (size * loaded.loads) as f64 / loaded.secs,
+            commit_p99_us: tail.p99_us,
+            commits: tail.n,
+        });
+        drop(e);
+        release_freed_memory();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     // The recovery workloads, each on a store of its own: the ordered
     // load's batches and then the shuffled load's, committed by a process
     // that is killed where the last was acknowledged, and the store it
@@ -5359,6 +5439,7 @@ fn one_pass(
         },
         beside,
         multi: multi_got,
+        load_put: load_put_got,
         heldout: heldout_got,
         store_to_bound: plan.store_to_bound(size),
         ops_div: plan.bound.is_some().then_some(plan.ops_div),
@@ -8263,6 +8344,10 @@ fn replay_row_w<const N: usize, E: Engine>(
     Ok(())
 }
 
+/// How a load hands a batch over: as keys written new (`Batch::flush`) or
+/// as puts that replace (`Batch::flush_updates`).
+type Flush = fn(&mut Batch, &mut dyn Engine) -> engines::Res<()>;
+
 /// Load `size` keys through `order`, batched, ending with one `sync` so a
 /// buffered arm's number includes getting its tail to the device once. Returns
 /// (seconds, the bytes the process dirtied, from `/proc/self/io`'s
@@ -8276,6 +8361,7 @@ fn load_w<const N: usize>(
     size: u64,
     plan: &Plan,
     payload: &Payload,
+    flush: Flush,
     order: impl Fn(u64) -> u64,
 ) -> Result<(f64, u64, Hist), String> {
     let mut vrng = Rng::new(0xE1);
@@ -8311,7 +8397,7 @@ fn load_w<const N: usize>(
         buf.push_key(&kb, payload.get(&mut vrng));
         if buf.len() == plan.batch {
             let t0 = Instant::now();
-            buf.flush(e)?;
+            flush(&mut buf, e)?;
             let el = t0.elapsed();
             commits.record(el.as_nanos() as u64);
             let d = el.as_secs_f64();
@@ -8328,7 +8414,7 @@ fn load_w<const N: usize>(
     }
     let t0 = Instant::now();
     let last = !buf.is_empty();
-    buf.flush(e)?;
+    flush(&mut buf, e)?;
     let el = t0.elapsed();
     if last {
         commits.record(el.as_nanos() as u64);
@@ -8402,11 +8488,12 @@ fn load(
     size: u64,
     plan: &Plan,
     payload: &Payload,
+    flush: Flush,
     order: impl Fn(u64) -> u64,
 ) -> Result<(f64, u64, Hist), String> {
     by_width!(
         plan.keys.key_len(),
-        load_w::<N>(e, size, plan, payload, order)
+        load_w::<N>(e, size, plan, payload, flush, order)
     )
 }
 
@@ -10268,7 +10355,7 @@ mod tests {
             let dir = root.join(arm);
             std::fs::create_dir_all(&dir).unwrap();
             let mut e = engines::open(arm, &dir, 1).unwrap();
-            load(e.as_mut(), size, &plan, &payload, |i| i).unwrap();
+            load(e.as_mut(), size, &plan, &payload, Batch::flush, |i| i).unwrap();
             // The threads' own counters are Linux's `/proc` files, read by
             // the runner only for a bounded pass, whose bound is a
             // cgroup's; elsewhere the pass counts nothing, as the runner's
@@ -11182,19 +11269,19 @@ mod tests {
         let plan = Plan::new(Scale::Quick, vec![], 2_500, 4);
         let payload = Payload::new(100, 0.5, 0xE1);
         let mut e = rewriting(100, false);
-        let (_, _, h) = load(&mut e, 2_500, &plan, &payload, |i| i).unwrap();
+        let (_, _, h) = load(&mut e, 2_500, &plan, &payload, Batch::flush, |i| i).unwrap();
         let Tail { p99_us: p99, n } = Tail::of(&h);
         assert_eq!(e.batches, 3);
         assert_eq!(n, 3, "a sample a commit");
         assert!(p99 >= 12_000.0, "the slowest of three: {p99}");
         // Full batches alone.
         let mut e = rewriting(100, false);
-        let (_, _, h) = load(&mut e, 2_000, &plan, &payload, |i| i).unwrap();
+        let (_, _, h) = load(&mut e, 2_000, &plan, &payload, Batch::flush, |i| i).unwrap();
         let p99 = Tail::of(&h).p99_us;
         assert_eq!(e.batches, 2);
         assert!(p99 >= 2_000.0, "{p99}");
         let mut e = rewriting(100, false);
-        let (_, _, h) = load(&mut e, 10, &plan, &payload, |i| i).unwrap();
+        let (_, _, h) = load(&mut e, 10, &plan, &payload, Batch::flush, |i| i).unwrap();
         let p99 = Tail::of(&h).p99_us;
         assert_eq!(e.batches, 1);
         assert!(p99 >= 2_000.0, "a load of one short batch times it: {p99}");
@@ -11640,7 +11727,7 @@ mod tests {
         assert_eq!(plan.min_pass_secs, MIN_PASS_SECS);
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         plan.passes = Passes::parse(
-            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,beside,multi,mixes-threaded",
+            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,beside,multi,load-put,mixes-threaded",
         )
         .unwrap();
         let one = one_pass("supdb", &root.join("one"), 2_000, 1, &plan, &payload, None).unwrap();
@@ -11655,6 +11742,7 @@ mod tests {
             "scan-lag",
             "beside",
             "multi",
+            "load-put",
         ] {
             assert!(secs.iter().any(|m| m.workload == w), "no seconds of {w}");
         }
@@ -11739,7 +11827,7 @@ mod tests {
             ..crate::engines::Sizing::map(1)
         };
         let mut e = crate::engines::open_sized("supdb", &root.join("lag"), &sizing).unwrap();
-        load(e.as_mut(), 2_000, &plan, &payload, |i| i).unwrap();
+        load(e.as_mut(), 2_000, &plan, &payload, Batch::flush, |i| i).unwrap();
         let (mut scan_lag, mut burst_lag) = (Vec::new(), Vec::new());
         let mut counting = Counting::new(None, &root.join("lag"), None).unwrap();
         let n = lag_sweep(

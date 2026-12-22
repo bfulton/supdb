@@ -1327,6 +1327,9 @@ pub struct Supdb {
     /// off): `supdb-indexzeropage`, and `supdb-heldindexzeropage` under
     /// the held log with no frames.
     indexzeropage: bool,
+    /// Every put through the log (`Options::direct_puts` off), so a load of
+    /// puts in key order is no run of ordered ingest: `supdb-putlog`.
+    put_log: bool,
     /// Each segment's key section verified at a piece's first read and not
     /// at the open (`Options::key_check` at `KeyCheck::AtFirstRead`):
     /// `supdb-keyfirstread`, the pair against `supdb` that prices the
@@ -1865,6 +1868,9 @@ struct Policy {
     /// (`Options::index_populated` off): `supdb-indexzeropage`,
     /// `supdb-heldindexzeropage`.
     indexzeropage: bool,
+    /// Puts above the greatest key left to the log
+    /// (`Options::direct_puts` off): `supdb-putlog`.
+    put_log: bool,
     /// The key sections verified at a piece's first read
     /// (`Options::key_check` at `KeyCheck::AtFirstRead`):
     /// `supdb-keyfirstread`.
@@ -2023,6 +2029,7 @@ impl Default for Policy {
             holdcap: None,
             noframes: false,
             indexzeropage: false,
+            put_log: false,
             key_firstread: false,
             inplace: false,
             shared: false,
@@ -4571,6 +4578,7 @@ impl Supdb {
             holdcap,
             noframes,
             indexzeropage,
+            put_log,
             key_firstread,
             inplace,
             shared,
@@ -4899,6 +4907,7 @@ impl Supdb {
             // A run of ordered ingest is the one writer's table, which the
             // shared mode has none of.
             direct_ingest: !shared,
+            direct_puts: !put_log,
             ..Default::default()
         };
         let opts = match advice {
@@ -5096,6 +5105,7 @@ impl Supdb {
             holdcap,
             noframes,
             indexzeropage,
+            put_log,
             key_firstread,
             inplace,
             shared,
@@ -5923,6 +5933,9 @@ impl Engine for Supdb {
         }
         if self.indexzeropage {
             return "supdb-indexzeropage";
+        }
+        if self.put_log {
+            return "supdb-putlog";
         }
         if self.key_firstread {
             return "supdb-keyfirstread";
@@ -9502,6 +9515,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-advicerandom"
         | "supdb-indexzeropage"
         | "supdb-keyfirstread"
+        | "supdb-putlog"
         | "supdb-nocache"
         | "supdb-dirkey"
         | "supdb-cipher"
@@ -10044,6 +10058,18 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                     d,
                     Policy {
                         indexzeropage: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-putlog" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        put_log: true,
                         ..Policy::default()
                     },
                 )

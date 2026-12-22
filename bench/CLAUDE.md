@@ -2,8 +2,8 @@
 
 This directory is the benchmark suite for the engine in the directory
 above, and its own cargo workspace so the engine's builds never pay for the
-comparators. `DESIGN.md` is the specification and is short; read it first. This file is notes to whoever
-picks the work up next with no memory of it: the rules, and the failure that
+comparators. `DESIGN.md` is the specification; read it first. This file is notes to
+whoever picks the work up next with no memory of it: the rules, and the failure that
 produced each one.
 
 ## What the suite is
