@@ -5232,6 +5232,54 @@ fn an_empty_key_may_be_the_first_write_into_a_memtable() {
     assert_eq!(read_vec(&db, b"after"), vec![Vec::<u8>::new()]);
 }
 
+/// A committed empty value whose chunk ends the live table's 4 MiB arena
+/// block is a value like another: read by the writer, by a handle and by a
+/// scan, sealed, and replayed into the same place by an open. The bytes it
+/// has none of were looked for at the next block's first offset, which no
+/// write had made, and each of those panicked.
+#[test]
+fn a_committed_empty_value_that_ends_an_arena_block_is_read_and_sealed() {
+    let d = scratch("empty-value-block-end");
+    // The live table's own puts, whose chunks are two headers of 12 bytes
+    // and the value.
+    let write = |db: &mut Db| {
+        for i in 0..1023u32 {
+            db.put(format!("fill-{i:06}").as_bytes(), &[b'f'; 4096 - 24]);
+        }
+        db.put(b"gap", &[b'g'; 4096 - 48]);
+        db.put(b"last", b"");
+        db.commit().unwrap();
+    };
+    let check = |db: &Db, what: &str| {
+        assert_eq!(read_vec(db, b"last"), [b""], "{what}: the writer");
+        let r = db.reader().unwrap();
+        assert_eq!(read_vec(&r, b"last"), [b""], "{what}: a handle");
+        for s in [db as &Reader, &r] {
+            let mut got = Vec::new();
+            s.scan(b"last", 1, kv(&mut |k, v| got.push((k.to_vec(), v.len()))))
+                .unwrap();
+            assert_eq!(got, [(b"last".to_vec(), 0)], "{what}: a scan");
+        }
+    };
+    let mut db = Db::create(&d, common::options()).unwrap();
+    write(&mut db);
+    check(&db, "live");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    check(&db, "sealed");
+    drop(db);
+    // Replayed with no write after it, and sealed as it was replayed.
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, common::options()).unwrap();
+    write(&mut db);
+    db.crash();
+    let mut db = Db::open(&d, common::options()).unwrap();
+    check(&db, "replayed");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    check(&db, "sealed after a replay");
+}
+
 #[test]
 fn a_delete_ends_older_values_and_later_appends_start_fresh() {
     let d = scratch("delete");

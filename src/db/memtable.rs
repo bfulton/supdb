@@ -1871,7 +1871,8 @@ impl ByteArena {
         cap: usize,
         refused: impl FnOnce(std::io::Error),
     ) -> Option<usize> {
-        if stride.0 + n <= stride.1 && stride.1 > 0 {
+        // The second test is of a reservation of nothing, as in `fits`.
+        if stride.0 + n <= stride.1 && stride.0 < stride.1 {
             let off = stride.0;
             stride.0 += n;
             return Some(off);
@@ -2084,14 +2085,14 @@ impl ByteArena {
         self.tail.with(w, |t| self.reserve_tail(t, n))
     }
 
-    /// Whether `n` bytes fit at the tail with no block made. An arena with
-    /// no block yet has `block_end` zero, and a reservation of nothing fits
-    /// in no room: it still makes the block, since the write of nothing at
-    /// the offset returned asks for the block that offset is in
+    /// Whether `n` bytes fit at the tail with no block made. A reservation
+    /// of nothing, the empty key's, does not fit where the tail is at its
+    /// block's end, an arena with no block yet among them: the offset
+    /// returned names a block, and the one past the end is not made
     /// (`reserve_contig` is guarded the same way).
     #[inline(always)]
     pub(super) fn fits(t: &ArenaTail, n: usize) -> bool {
-        t.at + n <= t.block_end && t.block_end != 0
+        t.at + n <= t.block_end && t.at < t.block_end
     }
 
     /// Writer: room for a reservation of `n` bytes (`reserve`): the next
@@ -2356,14 +2357,27 @@ impl ByteArena {
         f(unsafe { std::slice::from_raw_parts_mut(p.add(w), len) })
     }
 
-    /// Shared, under a record's lock: `bytes` over published bytes at
-    /// `off`, which readers copy as they are written (`racy_copy_out`).
-    pub(super) fn overwrite_racy(&self, off: usize, bytes: &[u8]) {
-        let (p, w) = self.block(off, bytes.len());
+    /// Shared, under a record's lock: `value` over the value of the chunk
+    /// at `off`, which is of its length and which readers copy as it is
+    /// written (`racy_copy_out`). The block is found by the chunk's header:
+    /// an empty value that ends its block has no byte in it, and its own
+    /// offset is the next block's.
+    pub(super) fn overwrite_racy(&self, off: usize, value: &[u8]) {
+        let (p, w) = self.block(off, CHUNK_HDR + value.len());
         // SAFETY: inside the block, as `block` checked; the caller holds
         // the lock that makes this thread the range's one writer, and
         // every reader of it copies it by atomic loads.
-        unsafe { racy_copy_in(bytes.as_ptr(), p.add(w), bytes.len()) }
+        unsafe { racy_copy_in(value.as_ptr(), p.add(w + CHUNK_HDR), value.len()) }
+    }
+
+    /// Writer: `value` over the value of the chunk at `off`, which is of
+    /// its length, while nothing else reads the table's values; the block
+    /// found as `overwrite_racy` finds it.
+    pub(super) fn overwrite(&self, _: Writing<'_>, off: usize, value: &[u8]) {
+        let (p, w) = self.block(off, CHUNK_HDR + value.len());
+        // SAFETY: inside the block, as `block` checked; the caller is the
+        // table's one writer, and no other thread reads its values.
+        unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), p.add(w + CHUNK_HDR), value.len()) }
     }
 
     /// Writer: `bytes` into a reserved range at `off`.
@@ -5071,7 +5085,7 @@ impl MemTable {
     /// threads that read a live table's values (`check_options`).
     pub(super) fn overwrite(
         &self,
-        _: Writing<'_>,
+        w: Writing<'_>,
         head: u64,
         value: &[u8],
         undo: &mut Undo,
@@ -5093,7 +5107,7 @@ impl MemTable {
             undo.heads.push((head, undo.bytes.len()));
             undo.bytes.extend_from_slice(self.value_at(head as usize));
         }
-        self.vals.write(head as usize + CHUNK_HDR, value);
+        self.vals.overwrite(w, head as usize, value);
         true
     }
 
@@ -5101,11 +5115,11 @@ impl MemTable {
     /// where they lay, the last overwrite first, so that a value
     /// overwritten twice in the batch ends as its commit left it.
     #[cold]
-    pub(super) fn put_back(&self, _: Writing<'_>, undo: &Undo) {
+    pub(super) fn put_back(&self, mut w: Writing<'_>, undo: &Undo) {
         let mut end = undo.bytes.len();
         for &(head, at) in undo.heads.iter().rev() {
             self.vals
-                .write(head as usize + CHUNK_HDR, &undo.bytes[at..end]);
+                .overwrite(w.by_ref(), head as usize, &undo.bytes[at..end]);
             end = at;
         }
     }
@@ -6124,8 +6138,6 @@ impl MemTable {
             !self.rewrites_now(),
             "a value of a table that rewrites in place read without its record's lock"
         );
-        let len = self.chunk_len(off as u64);
-        debug_assert_ne!(len, TOMB_LEN, "a tombstone has no value");
         if self.stream {
             let off = off as u64;
             let at = ((off & !REF_TAGS & !REF_STREAM) >> REF_LEN_BITS) as usize;
@@ -6134,7 +6146,12 @@ impl MemTable {
             }
             return self.stream_bytes(at, len as usize);
         }
-        self.vals.slice(off + CHUNK_HDR, len as usize)
+        // In the block the header is in: an empty value that ends its block
+        // has no byte in it, and its own offset is the next block's, which
+        // may not be made.
+        let c = self.vals.chunk(off);
+        debug_assert_ne!(c.len, TOMB_LEN, "a tombstone has no value");
+        c.value()
     }
 
     /// No bound on the entries a lookup may answer: the writer's own, and
@@ -6162,6 +6179,8 @@ impl MemTable {
     }
 
     /// The entry number holding `key`, if the table has it among the
+            let len = self.chunk_len(off as u64);
+            debug_assert_ne!(len, TOMB_LEN, "a tombstone has no value");
     /// first `upto`; see `get`.
     ///
     /// An ordered table's entries are in key order, so its first and
@@ -6771,7 +6790,7 @@ impl MemTable {
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
             self.hold_rewrite();
         }
-        self.vals.overwrite_racy(head as usize + CHUNK_HDR, value);
+        self.vals.overwrite_racy(head as usize, value);
         true
     }
 

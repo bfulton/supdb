@@ -637,6 +637,96 @@ fn claims_across_the_slabs_blocks_under_contention_write_every_number() {
                         .unwrap());
                 }
             });
+/// An empty value whose chunk ends the arena's last made block, in a table
+/// that rewrites in place, put over by another put of nothing on condition,
+/// which takes the locked path (a put of its own copies by the address the
+/// record gave it). The value has no byte in the block, and looked for at
+/// the next block's first offset it was a panic under the record's lock:
+/// the word stayed odd, and every later write and read of the key waited on
+/// it for good.
+#[test]
+fn an_empty_value_that_ends_its_block_is_rewritten_under_its_lock() {
+    ends("the empty value put over", || {
+        let block = 1usize << super::ARENA_SHIFT;
+        let m = rewriting(block);
+        let mut l = TableLocal::default();
+        // A key whose record, chunks included, is whole words, so that one
+        // laid down in the block's last bytes ends it.
+        let rec = |klen: usize, v: usize| super::REC_HDR + klen + 2 * super::CHUNK_HDR + v;
+        let last = vec![b'l'; 8 + (8 - rec(8, 0) % 8) % 8];
+        let put = |l: &mut TableLocal, k: &[u8], v: &[u8]| {
+            assert!(m
+                .write_shared(l, None, m.hash(k), k, SharedWrite::Put(v))
+                .unwrap())
+        };
+        let mut i = 0u64;
+        while l.vals.1 != block || l.vals.1 - l.vals.0 >= 16 << 10 {
+            put(&mut l, &key(i), &[b'f'; 4000]);
+            i += 1;
+        }
+        let gap = l.vals.1 - l.vals.0 - rec(last.len(), 0) - rec(16, 0);
+        put(&mut l, &key(i), &vec![b'g'; gap]);
+        put(&mut l, &last, b"");
+        assert_eq!(l.vals, (block, block), "premise: the record ends the block");
+        assert!(
+            m.vals.blocks[1].load(Acquire).is_null(),
+            "premise: the block after it is not made"
+        );
+        assert_eq!(copied(&m, &last), Some((vec![vec![]], true)));
+        let before = l.rewrites;
+        let done = m.write_shared_if(
+            &mut l,
+            None,
+            m.hash(&last),
+            &last,
+            SharedWrite::Put(b""),
+            Some(b""),
+        );
+        assert!(
+            matches!(done, super::SharedIf::Done(super::CondWrite::Applied)),
+            "applied"
+        );
+        assert_eq!(l.rewrites, before + 1, "premise: rewritten in place");
+        assert_eq!(copied(&m, &last), Some((vec![vec![]], true)));
+        // The record's lock is down: another write of the key ends.
+        let k = &last;
+        assert!(m
+            .write_shared(&mut l, None, m.hash(k), k, SharedWrite::Delete)
+            .is_ok());
+    });
+}
+
+/// The empty key in a shared table that keeps its keys in an arena of their
+/// own, claimed where the writer's stride is spent to the byte: the
+/// reservation of nothing takes a stride of its own, not the offset past
+/// the stride, which where the stride ended its block is in a block nobody
+/// has made.
+#[test]
+fn the_empty_key_past_a_spent_stride_takes_the_next() {
+    let block = 1usize << super::ARENA_SHIFT;
+    let m = table(4 * block);
+    assert!(!m.records, "premise: the keys in an arena of their own");
+    let mut l = TableLocal::default();
+    let mut i = 0u64;
+    while l.keys != (block, block) {
+        let mut k = vec![b'k'; 4096];
+        k[..8].copy_from_slice(&i.to_be_bytes());
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b""))
+            .unwrap());
+        i += 1;
+        assert!(i <= 1024, "premise: the keys end the first block");
+    }
+    assert!(
+        m.keys.blocks[1].load(Acquire).is_null(),
+        "premise: the block after it is not made"
+    );
+    assert!(m
+        .write_shared(&mut l, None, m.hash(b""), b"", SharedWrite::Put(b"value"))
+        .unwrap());
+    assert_eq!(head_value(&m, b""), Some(Some(b"value".to_vec())));
+}
+
         }
     });
     let st = m.shared.as_deref().unwrap();
