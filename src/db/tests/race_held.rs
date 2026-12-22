@@ -1,0 +1,577 @@
+use super::*;
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    static ID_CACHE_SWAP: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    /// Each copy `BuildCtx::copy_from_deltas` made on this thread:
+    /// whether it was asked to fit, and the room its buffers hold past
+    /// what they hold.
+    static DELTA_COPIES: RefCell<Vec<(bool, usize)>> = const { RefCell::new(Vec::new()) };
+    #[allow(clippy::type_complexity)]
+    static LEND_SEAM: RefCell<Option<Box<dyn FnMut(&Lend, TakeAt)>>> =
+        const { RefCell::new(None) };
+}
+
+/// `BuildCtx::copy_from_deltas`'s: the copy it is about to return.
+pub(super) fn copied_from_deltas(fit: bool, blk: &CachedBlock) {
+    let slack = (blk.keys.capacity() - blk.keys.len())
+        + (blk.vals.capacity() - blk.vals.len())
+        + (blk.ents.capacity() - blk.ents.len()) * std::mem::size_of::<[u32; 4]>();
+    DELTA_COPIES.with(|c| c.borrow_mut().push((fit, slack)));
+}
+
+/// A copy made from a sparse form's deltas, where the forms are kept to
+/// fit (`Options::forms_to_fit`), is fitted: its buffers hold no room
+/// past what they hold. In a whole run a copy was asked to fit only
+/// where the store's bound or a shortage of memory made the forms fit.
+#[test]
+fn a_copy_from_deltas_where_forms_fit_holds_no_room() {
+    let d = std::env::temp_dir().join(format!("supdb-next-race-held-fit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(64 << 10),
+        scan_block_cache: true,
+        upkeep: Upkeep::Inline,
+        forms_to_fit: true,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let key = |k: u32| format!("key-{k:05}").into_bytes();
+    for k in (0..1200).step_by(3) {
+        db.append(&key(k), format!("p{k}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    DELTA_COPIES.with(|c| c.borrow_mut().clear());
+    let before = db.forms_events()[13];
+    for off in [0u32, 3, 6, 9, 12] {
+        for k in (off..1200).step_by(15) {
+            db.append(&key(k), format!("u{k}").as_bytes());
+            if k % 45 == off {
+                db.append(&key(k), format!("v{k}").as_bytes());
+            }
+            if k % 75 == off {
+                db.append(&key(k + 1), b"new");
+            }
+        }
+        db.commit().unwrap();
+        db.scan(&key(0), usize::MAX, |_, _| ()).unwrap();
+    }
+    assert!(
+        db.forms_events()[13] > before,
+        "premise: dense forms were converted from their own deltas"
+    );
+    let copies = DELTA_COPIES.with(|c| c.borrow().clone());
+    assert!(
+        !copies.is_empty() && copies.iter().all(|&(fit, _)| fit),
+        "premise: the copies made here, each asked to fit: {copies:?}"
+    );
+    assert!(
+        copies.iter().all(|&(_, slack)| slack == 0),
+        "a copy kept to fit holds room past what it holds: {copies:?}"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `IdCache::put`'s: the hook set on this thread, once, between the
+/// read of the head and the swap.
+pub(super) fn id_cache_before_swap() {
+    if let Some(f) = ID_CACHE_SWAP.with(|c| c.take()) {
+        f();
+    }
+}
+
+/// Where `Lend::take_back` stands when it calls the hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TakeAt {
+    /// The word read, before the swap that takes the upkeep.
+    Read,
+    /// A pass in flight, before the ask that the thread stop.
+    Ask,
+    /// The ask found the pass still in flight: before the park.
+    Park,
+}
+
+/// `Lend::take_back`'s: the hook set on this thread, taken out while
+/// it runs so that nothing it calls reaches it again.
+pub(super) fn lend_seam(lend: &Lend, at: TakeAt) {
+    let Some(mut f) = LEND_SEAM.with(|c| c.borrow_mut().take()) else {
+        return;
+    };
+    f(lend, at);
+    LEND_SEAM.with(|c| *c.borrow_mut() = Some(f));
+}
+
+fn with_lend_seam<R>(f: impl FnMut(&Lend, TakeAt) + 'static, body: impl FnOnce() -> R) -> R {
+    LEND_SEAM.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+    let r = body();
+    LEND_SEAM.with(|c| *c.borrow_mut() = None);
+    r
+}
+
+/// `f` on a thread of its own, its answer or its panic, and a panic of
+/// the test's own where it has not ended in a minute: a swap or a take
+/// back that loops for good is a failure with an end.
+fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(p)) => std::panic::resume_unwind(p),
+        Err(_) => panic!("{what}: still waiting a minute on"),
+    }
+}
+
+fn to() -> UpkeepTo {
+    UpkeepTo {
+        gen: 1,
+        log: 0,
+        len: 0,
+        wm: 0,
+        force: false,
+        lent: 0,
+        big: 0,
+        lives: 0,
+    }
+}
+
+/// Two puts of one cache that read the same head: the second lands
+/// between the first's read and its swap, the first's swap fails and
+/// is made again over the head that stands, and both entries are
+/// found. With the failed swap's head not taken again (`Err(now)`
+/// dropped), the first's node points past the second's and the second
+/// is lost, which the read of it here says.
+#[test]
+fn a_put_whose_swap_another_put_beat_puts_over_the_head_that_stands() {
+    ends("the put another put beat", put_beaten);
+}
+
+fn put_beaten() {
+    let cache: &'static IdCache<u32> = Box::leak(Box::default());
+    cache.put(1, std::sync::Arc::new(10));
+    let beaten = std::rc::Rc::new(Cell::new(false));
+    let b = beaten.clone();
+    ID_CACHE_SWAP.with(|c| {
+        c.set(Some(Box::new(move || {
+            cache.put(2, std::sync::Arc::new(20));
+            b.set(true);
+        })))
+    });
+    cache.put(3, std::sync::Arc::new(30));
+    assert!(beaten.get(), "premise: the second put came between");
+    let mut ids = Vec::new();
+    let mut p = cache.head.load(AtomicOrdering::Acquire);
+    while !p.is_null() {
+        // SAFETY: the cache's, published whole.
+        let n = unsafe { &*p };
+        ids.push(n.id);
+        p = n.next;
+    }
+    assert_eq!(ids, vec![3, 2, 1], "every put stands, the last first");
+    for (id, v) in [(1, 10), (2, 20), (3, 30)] {
+        assert_eq!(cache.get(id).map(|a| *a), Some(v), "id {id}");
+    }
+}
+
+/// The writer's take back of a lent upkeep, at each place the thread
+/// can move under it, the thread's moves made by the seam:
+///
+/// - the thread goes to sleep between the writer's read of the word and
+///   its swap: the swap fails, is made again over the word that stands,
+///   and keeps the sleep for the lend after;
+/// - the thread's pass ends between the writer's read and its ask: the
+///   ask finds no pass and the writer takes the upkeep without a park;
+/// - the pass is still in flight at the ask: the writer parks until the
+///   pass puts the upkeep back and wakes it.
+///
+/// The places reached are the hook's account, and a wait is counted
+/// where the writer met a pass.
+#[test]
+fn a_take_back_holds_each_move_the_thread_makes_under_it() {
+    ends("the take backs", take_backs);
+}
+
+fn take_backs() {
+    // The sleep between the read and the swap.
+    let lend = Lend::default();
+    lend.lend(FormsState::new(), to());
+    let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    let fs = with_lend_seam(
+        move |l, at| {
+            s.borrow_mut().push(at);
+            if s.borrow().len() == 1 {
+                l.state.fetch_or(LEND_ASLEEP, AtomicOrdering::AcqRel);
+            }
+        },
+        || lend.take_back(),
+    );
+    drop(fs);
+    assert_eq!(
+        *seen.borrow(),
+        vec![TakeAt::Read, TakeAt::Read],
+        "the swap failed once and was made again"
+    );
+    assert_eq!(
+        lend.state.load(AtomicOrdering::Acquire),
+        LEND_ASLEEP,
+        "the word clear but for the sleep, kept for the lend after"
+    );
+    assert_eq!(lend.waits.load(AtomicOrdering::Relaxed), 0);
+
+    // The pass ends between the read and the ask.
+    let lend = std::rc::Rc::new(Lend::default());
+    lend.lend(FormsState::new(), to());
+    let (out, _) = lend.take_out().expect("premise: the thread takes it out");
+    let out = Cell::new(Some(out));
+    let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    let fs = with_lend_seam(
+        move |l, at| {
+            s.borrow_mut().push(at);
+            if at == TakeAt::Ask {
+                l.put_back(out.take(), None, None);
+            }
+        },
+        || lend.take_back(),
+    );
+    drop(fs);
+    assert_eq!(
+        *seen.borrow(),
+        vec![TakeAt::Read, TakeAt::Ask, TakeAt::Read],
+        "the ask found the pass over and took the upkeep without a park"
+    );
+    assert_eq!(lend.state.load(AtomicOrdering::Acquire), 0);
+    assert_eq!(
+        lend.waits.load(AtomicOrdering::Relaxed),
+        1,
+        "a wait counted"
+    );
+
+    // The pass still in flight at the ask: put back from another
+    // thread once the ask is made, which the ask itself found busy, so
+    // the writer parks whenever the put back comes.
+    let lend: &'static Lend = Box::leak(Box::default());
+    lend.lend(FormsState::new(), to());
+    let (out, _) = lend.take_out().expect("premise: the thread takes it out");
+    struct SendFs(FormsState);
+    // SAFETY: the upkeep crosses to the thread that puts it back, as
+    // the store's own hand-over makes it cross (`Lend`).
+    unsafe impl Send for SendFs {}
+    let out = SendFs(out);
+    let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    let fs = with_lend_seam(
+        move |_, at| s.borrow_mut().push(at),
+        || {
+            let h = std::thread::spawn(move || {
+                let out = out;
+                crate::bytes::wait_for("the writer waits on the pass", || {
+                    lend.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0
+                });
+                lend.put_back(Some(out.0), None, None);
+            });
+            let fs = lend.take_back();
+            h.join().unwrap();
+            fs
+        },
+    );
+    drop(fs);
+    assert_eq!(
+        seen.borrow()[..3],
+        [TakeAt::Read, TakeAt::Ask, TakeAt::Park],
+        "the ask met the pass and the writer parked"
+    );
+    assert_eq!(lend.state.load(AtomicOrdering::Acquire), 0);
+    assert_eq!(lend.waits.load(AtomicOrdering::Relaxed), 1);
+}
+
+/// The builder ahead's keys settled in each order a key filed since the
+/// last settle can stand against the run settled before: below every
+/// key there, between two, equal to one -- a key written again after an
+/// install, filed at its new place, which the settle keeps over the old
+/// -- and past every one; a key filed twice since folded to one. Held
+/// here on the keys themselves, where a whole run's builder reached the
+/// one key written again only where a commit fell after its install.
+#[test]
+fn a_settle_keeps_each_key_once_at_its_newest_filing() {
+    let mut since = Since::default();
+    let file = |since: &mut Since, k: &[u8]| {
+        let at = since.keys.len() as u32;
+        since.keys.extend_from_slice(k);
+        since.fresh.push((at, k.len() as u32));
+        (at, k.len() as u32)
+    };
+    let b = file(&mut since, b"b");
+    let d = file(&mut since, b"d");
+    since.settle();
+    assert_eq!(since.sorted, vec![b, d], "premise: a settled run");
+    assert!(since.fresh.is_empty());
+    let a = file(&mut since, b"a");
+    let d2 = file(&mut since, b"d");
+    let c = file(&mut since, b"c");
+    let e = file(&mut since, b"e");
+    let e2 = file(&mut since, b"e");
+    since.settle();
+    let keys: Vec<&[u8]> = since.sorted.iter().map(|&x| since.key(x)).collect();
+    assert_eq!(
+        keys,
+        vec![&b"a"[..], b"b", b"c", b"d", b"e"],
+        "each key once, in order"
+    );
+    assert_eq!(since.sorted[0], a);
+    assert_eq!(since.sorted[1], b, "a key not filed again keeps its place");
+    assert_eq!(since.sorted[2], c);
+    assert_eq!(
+        since.sorted[3], d2,
+        "the key filed again is its newest filing"
+    );
+    assert!(
+        since.sorted[4] == e || since.sorted[4] == e2,
+        "a key filed twice since is one"
+    );
+    // Settled again with nothing filed, the run stands.
+    let before = since.sorted.clone();
+    since.settle();
+    assert_eq!(since.sorted, before);
+}
+
+/// The layered read-modify-write of a table that recycles what a put
+/// replaces, through a handle's readers as `Reader::rmw` calls it: the
+/// chain the put replaced, one put over its tombstone, is retired for
+/// reuse by the writer that replaced it. In a whole run only a
+/// handle's rmw the lean path declined came here, which a schedule
+/// decided; here the table that does not rewrite in place is called
+/// directly. With the retire taken out, nothing is kept, which the
+/// count of retired ranges says.
+#[test]
+fn a_layered_rmw_over_a_recycling_table_retires_the_chain_it_replaced() {
+    let m = MemTable::new_shared(
+        BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        },
+        1 << 20,
+        0,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    let st = m.shared.as_deref().unwrap();
+    assert!(
+        st.recycles && !m.rewrites,
+        "premise: the table this path is for"
+    );
+    let rd = Readers::new(false);
+    let mut l = TableLocal::default();
+    let k = b"the key".to_vec();
+    let h = m.hash(&k);
+    assert!(m
+        .write_shared(&mut l, Some(&rd), h, &k, SharedWrite::Put(b"first"))
+        .unwrap());
+    assert!(
+        l.retired.is_empty(),
+        "premise: the first put replaced nothing"
+    );
+    let mut given = Vec::new();
+    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, b"second, longer", &mut |v| {
+        given.push(v.to_vec())
+    });
+    assert!(matches!(done, SharedRmw::Whole(true)));
+    assert_eq!(given, vec![b"first".to_vec()]);
+    assert_eq!(
+        l.retired.len(),
+        1,
+        "the replaced chain retired by the writer that replaced it"
+    );
+}
+
+/// A shared read-modify-write of a key the table lacks is the spread
+/// path's (the read takes sources past the live table), and one whose
+/// new value finds no room in a full table is refused whole, the key's
+/// old value standing. Both are decided by what the table holds, which
+/// a whole run reached by whichever writes came first.
+#[test]
+fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
+    let m = MemTable::new_shared(
+        BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        },
+        1 << 20,
+        0,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    let st = m.shared.as_deref().unwrap();
+    assert!(
+        st.recycles && !m.rewrites,
+        "premise: the table this path is for"
+    );
+    let rd = Readers::new(false);
+    let mut l = TableLocal::default();
+    let absent = b"a key never written".to_vec();
+    let mut given = Vec::new();
+    let done = m.rmw_shared(
+        &mut l,
+        Some(&rd),
+        m.hash(&absent),
+        &absent,
+        b"v",
+        &mut |v| given.push(v.to_vec()),
+    );
+    assert!(matches!(done, SharedRmw::Spread), "the key the table lacks");
+    assert!(given.is_empty(), "nothing read for it");
+    // A key with a value, then the table filled until it refuses.
+    let k = b"the key".to_vec();
+    let h = m.hash(&k);
+    assert!(m
+        .write_shared(&mut l, Some(&rd), h, &k, SharedWrite::Put(b"old"))
+        .unwrap());
+    let big = vec![7u8; 64 << 10];
+    let mut filled = 0u32;
+    loop {
+        let f = format!("fill-{filled:06}").into_bytes();
+        if !m
+            .write_shared(&mut l, Some(&rd), m.hash(&f), &f, SharedWrite::Put(&big))
+            .unwrap()
+        {
+            break;
+        }
+        filled += 1;
+        assert!(filled < 1 << 12, "the table never filled");
+    }
+    assert!(
+        filled > 0,
+        "premise: the table took writes before it filled"
+    );
+    let mut given = Vec::new();
+    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &big, &mut |v| {
+        given.push(v.to_vec())
+    });
+    assert!(
+        matches!(done, SharedRmw::Whole(false)),
+        "a full table refuses the new value"
+    );
+}
+
+/// The builder ahead's install at a scan that finds the builder ended
+/// and nobody having joined it: the channel drained to its end, the
+/// builder joined by the install, its keys since given up, and the
+/// builder marked done. In a whole run the install met the ended
+/// builder unjoined only where its thread had ended before the scan
+/// and no settle came between; here the scan waits for the thread's
+/// end. Its forms are installed with the keys written since spliced in,
+/// which the reads after say.
+#[test]
+fn an_install_that_finds_the_builder_ended_joins_it() {
+    let d = std::env::temp_dir().join(format!("supdb-next-race-held-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(2 << 10),
+        l0_trigger: 64,
+        scan_block_cache: true,
+        scan_cache_ahead: true,
+        scan_cache_ahead_min_blocks: 0,
+        ahead_in_core_scans_div: 0,
+        // No upkeep thread: a pass of its in the window between the
+        // builder's end and the look stopped or installed the builder
+        // first, and the window is the test's alone.
+        upkeep: Upkeep::Inline,
+        zpages: ZPages::Auto,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let key = |k: u32| format!("key-{k:05}").into_bytes();
+    for k in (0..1200).step_by(3) {
+        db.append(&key(k), b"p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for k in (0..1200).step_by(3) {
+        db.append(&key(k), b"r1");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let installed0 = db.forms_events()[4];
+    let started0 = db.forms_events()[2];
+    db.scan(&key(0), 3, |_, _| ()).unwrap();
+    assert_eq!(
+        db.forms_events()[2],
+        started0 + 1,
+        "premise: the scan started a builder"
+    );
+    let ended =
+        || {
+            db.take_back_upkeep();
+            db.r.fs().ahead.borrow().as_ref().is_some_and(|a| {
+                !a.done.get() && a.handle.as_ref().is_some_and(|h| h.is_finished())
+            })
+        };
+    crate::bytes::wait_for_with(ended, || {
+        db.take_back_upkeep();
+        let ahead = db.r.fs().ahead.borrow();
+        format!(
+            "the builder's thread ended, unjoined: {}",
+            match ahead.as_ref() {
+                None => "no builder ahead".to_string(),
+                Some(a) => format!(
+                    "done {}, handle {}",
+                    a.done.get(),
+                    match &a.handle {
+                        None => "joined",
+                        Some(h) if h.is_finished() => "finished",
+                        Some(_) => "running",
+                    }
+                ),
+            }
+        )
+    });
+    for k in (1..1200).step_by(50) {
+        db.append(&key(k), b"since");
+    }
+    db.commit().unwrap();
+    db.scan(&key(0), 3, |_, _| ()).unwrap();
+    {
+        db.take_back_upkeep();
+        let ahead = db.r.fs().ahead.borrow();
+        let a = ahead.as_ref().expect("the builder stays, as the mark");
+        assert!(a.done.get(), "the install met the channel's end");
+        assert!(a.handle.is_none(), "and joined the builder");
+        assert!(a.since.borrow().is_empty(), "the keys since given up");
+    }
+    assert!(
+        db.forms_events()[4] > installed0,
+        "forms installed from the builder"
+    );
+    for k in (1..1200).step_by(50) {
+        let mut got = Vec::new();
+        db.read_all(&key(k), |v| got.push(v.to_vec())).unwrap();
+        assert_eq!(
+            got.last().map(|v| v.as_slice()),
+            Some(&b"since"[..]),
+            "key {k}"
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

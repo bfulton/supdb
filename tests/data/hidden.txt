@@ -34,6 +34,7 @@ Options::commit_forms_build	arm	supdb-settle
 Options::copy_packed	arm	supdb-copythree, supdb-ingestcopythree
 Options::copy_prefetch_span	arm	supdb-copyspan, supdb-ingestcopyspan
 Options::direct_ingest	arm	supdb-advicerandom, supdb-cipher, supdb-cipher64
+Options::direct_puts	arm	supdb-putlog
 Options::drain_answers_readable	arm	supdb-drainstrict
 Options::drain_syncs_beside	arm	supdb-ingestsyncbeside
 Options::flush_schedules	arm	supdb-ingestleave

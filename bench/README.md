@@ -14,7 +14,7 @@ error bars and the machine class are computed when the series is read.
 ```sh
 cd bench
 cargo build --release
-./target/release/bench run --scale quick        # tens of minutes; gates a PR
+./target/release/bench run --scale quick        # tens of minutes
 ./target/release/bench run --scale full         # hours, on a quiet machine
 sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux, cgroup v1
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
@@ -56,32 +56,15 @@ host, installs the libraries they link (libaio, TBB, uuid); the build fails
 until it has run. CI and `scripts/deps.sh` run it too. The arm is built on
 Linux x86-64 alone, and the script does nothing anywhere else.
 
-## What is measured
+## The documents
 
-| workload | shape |
-|---|---|
-| `load` | keys in order, 100-byte values, durable per batch |
-| `load-shuffled` | the same keys in a shuffled order |
-| `read` | uniform point reads over the loaded set, on one thread and on each of the class's reader-thread counts |
-| `scan` | ordered scans of 100 entries from uniform starts, on one thread and on each of the class's reader-thread counts |
-| `scan-lag` | scans after a burst of updates over 1%, 10% and 100% of the keys, before the engine has caught up, and the bursts' own rates |
-| `ycsb-A` … `ycsb-F` | the YCSB core mixes on the loaded store |
-| `scan-mixed` | threaded scans on the store the mixes leave |
-| `threads-A`, `threads-RMW` | point reads and updates from several threads at once, with Zipfian and uniform keys; only where `--passes mixes-threaded` asks |
-| `wal-floor`, `scan-floor`, `mem-floor`, `page-floor` | what the host does with no engine in the way |
-
-`DESIGN.md` has every workload and quantity, and the bounded scale's
-floors.
-
-Arms: `supdb`, `supdb-settle`, `supdb-nosnap`,
-`supdb-noadvice`, `supdb-nocache`, `supdb-cache256`, `lmdb`, `rocksdb-tuned`
-(durable per batch); `supdb-ingest`, `lmdb-nosync`, `rocksdb-tuned-nosync`
-(buffered); `supdb-heldnoframes`, `faster` (in memory until a checkpoint; both
-where `faster` is built, Linux x86-64). Every comparison is within a
-guarantee, and a comparator differs between the first two groups in the
-sync alone; in the third, `faster` has no ordered scan and reopens no
-store, so the pair is compared over the workloads both run (`DESIGN.md`,
-Arms).
+- [`DESIGN.md`](DESIGN.md): the specification. Every workload and what it
+  yields, the rosters and how a group is matched, the scales, the gates and
+  the figures.
+- [`ARMS.md`](ARMS.md): each arm's configuration, and why each setting is what
+  it is.
+- [`EVIDENCE.md`](EVIDENCE.md): the measurements the method's choices rest on.
+- [`CLAUDE.md`](CLAUDE.md): the rules for working on the suite.
 
 ## Checks
 

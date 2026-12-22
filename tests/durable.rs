@@ -34,6 +34,8 @@ use common::{kv, scratch, seg_names, vf};
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
+        // A put here is a write to the log (`common::options`).
+        direct_puts: false,
         ..Options::default()
     }
 }

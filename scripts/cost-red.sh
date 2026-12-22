@@ -16,6 +16,7 @@
 #      an `@` line takes one out with no toggle alone, and out of the total
 #      the cipher's build is held by;
 #      a line is no prefix of a name, so `read_all` is not `read_all_untimed`.
+#      A function moved into a part of `src/db.rs` is the function it was.
 #      The slacks: with no toggle, an instruction every sixty-four operations
 #      is red and one every two hundred green; under a toggle, a hundred
 #      instructions over the run are red and thirty-two green, whatever the
@@ -189,6 +190,23 @@ o='<supdb::blob::Blob<supdb::bytes::MmapBytes>>::read_exts_inline::<supdb_bench:
 cp "$R/fx/a7" "$R/fx/base"
 [ "$(diffs a7 whole "$LIST")" = 1 ] && grep -q 'NO HOT' "$R/fx/a7.out" ||
     fail "A: a probe in which no hot line names a function was not red"
+# A function moved into a part of `src/db.rs` is the function it was: the same
+# count is green, a gain is red under its old name, and a module of the
+# engine that is no part keeps its own.
+printf '%s\n' 'supdb::db::Reader::read_all' 'supdb::db::copy_out' >"$hot"
+{ row 4,000,000 '<supdb::db::Reader>::read_all'; row 1,000,000 'supdb::db::copy_out'; } >"$R/fx/base"
+{ row 4,000,000 '<supdb::db::handle::Reader>::read_all' src/db/reader_get.rs
+  row 1,000,000 'supdb::db::memtable::copy_out' src/db/memtable.rs; } >"$R/fx/a37"
+{ row 4,800,000 '<supdb::db::handle::Reader>::read_all' src/db/reader_get.rs
+  row 1,000,000 'supdb::db::memtable::copy_out' src/db/memtable.rs; } >"$R/fx/a38"
+{ row 4,000,000 '<supdb::db::handle::Reader>::read_all' src/db/reader_get.rs
+  row 1,000,000 'supdb::db::zfile::copy_out' src/db/zfile.rs; } >"$R/fx/a39"
+[ "$(diffs a37 toggle "$OWN")" = 0 ] ||
+    fail "A: a function moved into a part of the engine was not the function it was: $(cat "$R/fx/a37.out")"
+[ "$(diffs a38 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::Reader::read_all' "$R/fx/a38.out" ||
+    fail "A: a gain in a function moved into a part of the engine was not red"
+[ "$(diffs a39 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::zfile::copy_out' "$R/fx/a39.out" ||
+    fail "A: a function of a module that is no part was read as the engine's own"
 # A line ending in `::` takes in its module, and a `!` line takes a
 # function back out of it.
 printf '%s\n' 'supdb::db::zfile::' '!supdb::db::zfile::read_budget' >"$hot"
@@ -384,15 +402,8 @@ copy() { # dest
     (cd "$ROOT" && git ls-files -co --exclude-standard -- . ':!scratch' ':!bench/runs' ':!docs/figures' |
         tar -cf - -T -) | (cd "$1" && tar -xf -)
 }
-edit() { # file old new: replace the one occurrence or fail
-    python3 - "$1" "$2" "$3" <<'PY' || fail "the edit of $1 did not apply"
-import sys
-path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
-s = open(path).read()
-if s.count(old) != 1:
-    sys.exit(f"{path}: {s.count(old)} occurrences of the text to replace")
-open(path, "w").write(s.replace(old, new))
-PY
+edit() { # file old new: replace the one occurrence, in the file or a part of its module, or fail
+    python3 "$ROOT/scripts/edit.py" "$1" "$2" "$3" || fail "the edit of $1 did not apply"
 }
 # Every step's copy is made at $R/h and removed when the step ends; the job
 # builds both its sides at the count's fixed paths whatever the copy's.
@@ -593,9 +604,9 @@ same_as_head U
 # scan, on no line of the list.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
-    '    fn install_ahead(&self, unsealed: &Snapshot) -> Result<()> {
+    'fn install_ahead(&self, unsealed: &Snapshot) -> Result<()> {
 ' \
-    '    fn install_ahead(&self, unsealed: &Snapshot) -> Result<()> {
+    'fn install_ahead(&self, unsealed: &Snapshot) -> Result<()> {
         if std::hint::black_box(&self.shared.pager).is_some() {
             std::hint::black_box(());
         }

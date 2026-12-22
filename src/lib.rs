@@ -1,181 +1,55 @@
-//! Supdb -- a read-optimized store for append-heavy, deep-key workloads.
+//! Supdb is an embedded key-multivalue store: a key holds an ordered list of
+//! values. It is a log-structured merge-tree with one writer and any number
+//! of reader threads, read through `mmap`, that picks the layout of its data
+//! at run time from what it measures of the workload.
 //!
-//! The four findings below are the *design document's*, taken against Uppend,
-//! RocksDB, LMDB and MapDB, and they are kept because they explain why the
-//! code is shaped as it is. Two have since been overtaken by the project's
-//! own measurements, which is why the line above no longer says
-//! ingest-optimized:
-//!
-//! - Finding 1's "nothing here may compromise the ingest path" did not survive
-//!   measurement: the durable ordered load is behind both LMDB and tuned
-//!   RocksDB. What the engine wins is reads against that same pair.
-//! - Finding 4's choice between size and warm reads was made, and it was made
-//!   for reads: blocks are stored uncompressed by default, so a point read
-//!   decompresses nothing and the file is the larger for it. Compression is
-//!   per segment rather than global, and is measured on a real index.
-//!
-//! The live measurements are in `bench/`. The four as stated:
-//!
-//! 1. Append throughput and flush cost are what an append-only log actually
-//!    wins (2-2.6x and 17-39x respectively), and they survived every
-//!    correction made to the benchmark. Nothing here may compromise the
-//!    ingest path.
-//! 2. Compressing one key's values alone accomplishes nothing when a key
-//!    holds only a kilobyte: 960 MB of data became 1,245 MB stored, versus
-//!    1,242 MB with compression switched off. A compressor needs a window, so
-//!    extents from many keys are packed into a shared block and compressed
-//!    together.
-//! 3. The position catalog cost 402 bytes per key to record ten 30-bit file
-//!    offsets -- 107x the information-theoretic floor. Index compactness is a
-//!    first-class concern, not an afterthought.
-//! 4. A store that compresses has to choose between size and warm reads
-//!    unless it caches *decompressed* blocks. RocksDB gets both for exactly
-//!    this reason; Uppend has no cache layer and so must pick one.
-//!
-//! Sealing is also where the data is sorted by key, because the batch is
-//! already in hand and being copied. That produces sorted runs, which is what
-//! ordered scans will need later, at close to no cost.
-//!
-//! ## What the read path does not hand out
-//!
-//! A reader asks its byte source for the bytes it is about to read
-//! (`Bytes::slice_at`, `Bytes::read_at`), which every kind of source
-//! answers. The read path's own borrows of a section whole -- a section
-//! lent on the bounds check alone, which a source that lends by the piece
-//! refuses, and the record regions as slices -- and the address behind a
-//! paged mapping are not reachable from outside the crate. The examples
-//! that do not compile come in groups, and each group is followed, or
-//! preceded where it continues the one before, by an example that does:
-//! the call a caller outside the crate makes instead.
-//!
-//! A mapping is not lent as it lies by a call of its own:
-//!
-//! ```compile_fail
-//! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     // SAFETY: nothing changes the file while it is mapped.
-//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.as_slice().len())
-//! }
-//! ```
-//! ```compile_fail
-//! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     // SAFETY: nothing changes the file while it is mapped.
-//!     Ok(unsafe { supdb::MmapBytes::open(p) }?.lend_whole_map().len())
-//! }
-//! ```
 //! ```no_run
-//! fn whole(p: &std::path::Path) -> std::io::Result<usize> {
-//!     // SAFETY: nothing changes the file while it is mapped.
-//!     Ok(supdb::Bytes::len(&unsafe { supdb::MmapBytes::open(p) }?) as usize)
-//! }
+//! # fn main() -> supdb::Result<()> {
+//! use supdb::{Db, Options};
+//!
+//! let mut db = Db::create(std::path::Path::new("./store"), Options::default())?;
+//!
+//! db.put(b"config", b"v2"); // one value for a key
+//! db.append(b"user:42", b"logged in"); // or many
+//! db.append(b"user:42", b"opened report");
+//! db.commit()?; // durable when this returns
+//!
+//! db.read_all(b"user:42", |value| println!("{value:?}"))?;
+//! db.scan_prefix(b"user:", 100, |key, value| println!("{key:?} {value:?}"))?;
+//! db.close()?;
+//! # Ok(())
+//! # }
 //! ```
 //!
-//! A section lent on the bounds check alone, which answers nothing for a
-//! source that lends by the piece, is the read path's own; it is not called
-//! from outside the crate, and a caller asks instead:
+//! ## Where to start
 //!
-//! ```compile_fail
-//! fn section<B: supdb::Bytes>(b: &B) -> Option<&[u8]> {
-//!     b.lend_at(0, 1)
-//! }
-//! ```
-//! ```no_run
-//! fn section<B: supdb::Bytes>(b: &B) -> Option<&[u8]> {
-//!     b.slice_at(0, 1)
-//! }
-//! ```
+//! - [`Db`] is the store and its one writer: `create` and `open`, `put`,
+//!   `append`, `delete`, `commit`, and [`Txn`] for a batch built apart.
+//! - [`Reader`] is a handle for another thread (`Db::reader`), and has the
+//!   reads: `read_all`, `count`, `scan`, `scan_range`, `scan_prefix` and
+//!   `cursor`. A `Db` dereferences to one. [`Isolation`] says what it sees.
+//! - [`Options`] configures a store. The defaults are the ones to start
+//!   with: a commit is durable when it returns ([`SyncPolicy::Always`]), and
+//!   the layout is the store's to pick.
+//! - [`Error`] carries an [`ErrorKind`] to match on.
+//! - [`SegmentWriter`] writes one immutable file from sorted input, with no
+//!   store around it, and [`Blob`] reads it from any [`Bytes`]: a mapping, a
+//!   buffer, or ranges fetched over a network ([`SparseBlob`]).
+//! - [`crypt`] encrypts such a file, and [`Encryption`] a live store.
 //!
-//! nor with the token it takes, which only the read path makes, whether it
-//! is named or inferred (a call whose argument diverges compiles, and never
-//! reaches the method; one made in unsafe code is outside what a type can
-//! refuse):
+//! The [usage guide](https://github.com/bfulton/supdb/blob/main/docs/rust.md)
+//! goes through each,
+//! [encryption](https://github.com/bfulton/supdb/blob/main/docs/encryption.md)
+//! has the last two, and the
+//! [design](https://github.com/bfulton/supdb/blob/main/docs/design.md) says
+//! how the engine works.
 //!
-//! ```compile_fail
-//! fn section<B: supdb::Bytes>(b: &B) -> Option<&[u8]> {
-//!     b.lend_at(0, 1, supdb::blob::lend_seal::Token::new())
-//! }
-//! ```
-//! ```compile_fail
-//! fn section<B: supdb::Bytes>(b: &B) -> Option<&[u8]> {
-//!     b.lend_at(0, 1, Default::default())
-//! }
-//! ```
+//! ## Platforms and features
 //!
-//! and a source outside the crate keeps the default lend, since it cannot
-//! write the method's signature:
-//!
-//! ```compile_fail
-//! struct Mine(Vec<u8>);
-//! impl supdb::Bytes for Mine {
-//!     fn len(&self) -> u64 {
-//!         self.0.len() as u64
-//!     }
-//!     fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
-//!         dst.copy_from_slice(&self.0[off as usize..off as usize + dst.len()]);
-//!         Ok(())
-//!     }
-//!     fn lend_at(&self, off: u64, len: usize, _: supdb::blob::lend_seal::Token) -> Option<&[u8]> {
-//!         self.0.get(off as usize..off as usize + len)
-//!     }
-//! }
-//! ```
-//! ```compile_fail
-//! struct Mine(Vec<u8>);
-//! impl supdb::Bytes for Mine {
-//!     fn len(&self) -> u64 {
-//!         self.0.len() as u64
-//!     }
-//!     fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
-//!         dst.copy_from_slice(&self.0[off as usize..off as usize + dst.len()]);
-//!         Ok(())
-//!     }
-//!     fn lend_at(&self, off: u64, len: usize) -> Option<&[u8]> {
-//!         self.0.get(off as usize..off as usize + len)
-//!     }
-//! }
-//! ```
-//! ```
-//! struct Mine(Vec<u8>);
-//! impl supdb::Bytes for Mine {
-//!     fn len(&self) -> u64 {
-//!         self.0.len() as u64
-//!     }
-//!     fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
-//!         dst.copy_from_slice(&self.0[off as usize..off as usize + dst.len()]);
-//!         Ok(())
-//!     }
-//!     fn slice_at(&self, off: u64, len: usize) -> Option<&[u8]> {
-//!         self.0.get(off as usize..off as usize + len)
-//!     }
-//! }
-//! ```
-//!
-//! What stands behind a paged mapping is the engine's to implement:
-//!
-//! ```compile_fail
-//! fn named<T: supdb::bytes::Paging>(_: &T) {}
-//! ```
-//! ```
-//! fn named<T: supdb::bytes::Bytes>(_: &T) {}
-//! ```
-//!
-//! A segment's record regions are not handed out as slices; where they lie
-//! is:
-//!
-//! ```compile_fail
-//! fn regions(b: &supdb::Blob<supdb::MmapBytes>) -> usize {
-//!     b.record_regions().map_or(0, |(r, _)| r.len())
-//! }
-//! ```
-//! ```compile_fail
-//! fn regions(b: &supdb::Blob<supdb::MmapBytes>) -> usize {
-//!     usize::from(b.record_pieces().is_some())
-//! }
-//! ```
-//! ```
-//! fn regions(b: &supdb::Blob<supdb::MmapBytes>) -> usize {
-//!     b.record_region_place().map_or(0, |(_, n)| n)
-//! }
-//! ```
+//! The engine runs on little-endian Unix. Picking a layout at run time and
+//! encrypting a live store need Linux. The reader alone also builds for
+//! `wasm32-unknown-unknown`. The `cipher` feature adds a live store under a
+//! cipher the caller supplies.
 //!
 //! ## Calls from inside a callback
 //!
@@ -198,7 +72,8 @@
 //! # }
 //! ```
 //!
-//! - A read (`Reader::read_all`, `count`, `scan`, `scan_page`, `cursor`)
+//! - A read (`Reader::read_all`, `count`, `scan`, `scan_range`, `scan_prefix`,
+//!   `scan_page`, `cursor`)
 //!   made from inside a read's callback, or while a [`Cursor`] of the handle
 //!   stands, answers what it would outside one. It reads under the
 //!   isolation, and at the state and the commit, the outermost read began
@@ -298,6 +173,10 @@ pub mod reserve;
 /// the size of what ships is budgeted.
 #[cfg(target_family = "wasm")]
 pub mod wasmapi;
+
+/// What does not compile outside the crate, held by doctests.
+#[cfg(doctest)]
+mod not_lent;
 
 pub use blob::{Blob, BlobOptions, SparseBlob};
 #[cfg(not(target_family = "wasm"))]

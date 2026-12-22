@@ -1,0 +1,513 @@
+//! What a store is opened as, one choice to a type: when a commit reaches the
+//! device, who does the background work, and which forms its reads may take.
+
+use super::*;
+
+/// When a commit reaches the device. Under `Always` and `EveryN` a commit
+/// is WRITTEN at the commit, to the WAL or, for a run of ordered ingest, to
+/// the run's own file, so a process's death takes nothing a commit
+/// returned for, and the policy decides only the barrier; `Explicit` is the
+/// one policy that writes nothing at a commit. `EveryN(n)` bounds loss at n
+/// batches: on a crash, replay stops at the first frame that is torn or
+/// missing and the sequence-gap check refuses anything past a hole, so an
+/// unsynced tail is lost whole and never served in part. A run's records
+/// stand in the same sequence as the frames, and the open takes a run only
+/// where the log reaches it (`Db::open`), so the tail is one tail whichever
+/// files it was in; and a sync, the policy's or `Db::sync`, covers every
+/// file written before it.
+///
+/// It exists because the device was measured serving ~2,700 barriers a
+/// second however they are issued -- sharding cannot scale past 1.6x --
+/// so on a barrier-bound device the lever is fewer barriers per record.
+///
+/// Frames an open replays count as unsynced under every policy, since a
+/// process kill leaves them in the page cache alone: the next sync the
+/// policy makes of the log, a `sync`, a `flush`, the durable landing of
+/// the seal they go to, or the first sync the policy makes of an ordered
+/// run's file, which syncs the log first, makes them durable.
+///
+/// A commit that answers `Err` has committed none of its batch and left
+/// none of it staged (`Db::commit`). A write of the log the device refuses
+/// fails the commit that made it: whatever reached the file is cut back
+/// off it, the batch's frames are dropped with the batch, and the next
+/// commit writes its own batch where this one's would have stood, with no
+/// gap in the sequence. So does a `sync`, a `flush` or a `seal` that finds
+/// a batch staged and fails to commit it. A handle reads a batch from the
+/// table's mark, which a commit that syncs writes once its sync has
+/// returned: under `Always`, and at the commit `EveryN` syncs, no handle
+/// reads a batch the device does not hold, and between the syncs of
+/// `EveryN` and under `Explicit` a handle reads a batch from its commit.
+/// A failed sync of the log -- its
+/// fdatasync or a closed file's -- is never retried, since Linux reports a
+/// writeback error once and a later sync of the same file answers `Ok` over
+/// bytes the device does not hold: every commit, `sync` and `flush` after it
+/// answers with that error until the store is reopened, while reads go on,
+/// and the open finds a prefix of what was acknowledged before the failure
+/// and whatever the device kept of the rest. The batch whose commit made
+/// the failed sync is the one batch whose fate a commit's `Err` leaves
+/// open: this process reads none of it from then on, and whether a
+/// reopened store holds it is the device's to say. So does a failed write
+/// whose bytes cannot be cut back off the log. Nor is the directory's fsync a new
+/// name needs -- a log file a rotation began, a run's temp name -- retried
+/// where it fails: each name it was for is given a second entry, a hard
+/// link beside it under the name with `.guard` after it, and the directory
+/// is synced again, which makes durable what was done after the failure,
+/// and the call goes on. The guard stands until its file goes, and an open
+/// that finds a guard whose file is not there -- the entry a power cut
+/// took -- gives the file its name back. Where the guard cannot be made
+/// either, the failure is kept as a failed sync of the log is.
+///
+/// An ordered run's file is its own log in the clear, and the same rules
+/// hold of it. A run's commit writes its batch to the file whatever the
+/// policy; a commit the policy syncs -- every one under `Always`, the due
+/// one under `EveryN` -- syncs whatever was written before the run and
+/// left unsynced first (frames of tables frozen before it or replayed by
+/// the open, a file a rotation left loose, a run that closed with commits
+/// no sync covered) and then the run's file; and a `sync` does the same,
+/// whatever the policy. A run in the clear closed under `EveryN` -- by
+/// any write the run cannot take (an `append` of a key at or below its
+/// greatest, of an empty key or one longer than `u16::MAX` bytes, or of a
+/// value that does not inline; any `put`; any `delete`), or by a seal
+/// (`Db::seal`, or the one a commit makes at the seal threshold) -- with
+/// commits no sync covered is synced by the next sync, before the log,
+/// whether or not its seal has landed. The run's file reaches the device
+/// by other ways as well: the thread behind the run's writer fdatasyncs
+/// it once the file is `SegmentOptions::sync_ahead` long, the kernel
+/// writes back its pages, and a run that closes has its records synced by
+/// the flush that closes it and its whole file
+/// by its seal. A crash that keeps such bytes and loses older frames of
+/// the log keeps none of them: a run's records take sequence numbers as
+/// frames do, its file says where it began and whether everything before
+/// it was synced, and the open removes a run that begins past where the
+/// history it finds ends, or refuses the store where the run says nothing
+/// before it could be lost. Its table marks a
+/// batch once the commit has written it, and synced it where the policy
+/// syncs, so a reader sees no batch of a run whose commit failed. A write
+/// of the run's file the device refuses fails the commit it is made in,
+/// under every policy, and that commit drops its batch as a refused write
+/// of the log drops one: the file, which holds every commit before it, is
+/// cut back to the run's last commit, behind a sync where anything was
+/// cut, the run is closed there, the batch is read by no handle and
+/// written by no later call, and the next commit commits
+/// (`Db::unwrite_run_batch`). Under a cipher the same holds of a write of
+/// the log that was to carry the run's batch. Nothing of a refused write
+/// is held for a later commit or sync; a step of the cut that fails is
+/// kept as a failed sync is.
+/// A failed fdatasync of the run's file, the commit's own or the one a
+/// thread makes behind the writer, is kept as the log's is, and the run is
+/// never closed into a segment over it. The batch of the commit that
+/// answers it is cut out of the run's table at the table's mark
+/// (`Db::cut_run_at_mark`), which stands until the store is reopened: no
+/// handle reads the batch, a handle that reads what is staged included,
+/// nor the writer, while the run stands or once a write has left it. What
+/// a reopened store holds of it is the device's to say.
+///
+/// A seal that fails to make its segments durable -- a failed fsync of
+/// their data or of the directory that names them, a failed envelope
+/// under a cipher, a failed presync of a closing run's records -- a
+/// manifest slot whose write or fdatasync fails, and any other failed sync
+/// or barrier of the store's files, a merge's or a promotion's among them,
+/// is never tried again and is kept, as a failed sync of the log is: the
+/// seal queue stops, no seal lands and no manifest is written, nothing
+/// names the failed seal's segments durable or covers their sequence, and
+/// the log that holds their writes stays; a merge in flight finishes and
+/// is held, and its outputs are swept at the open. From the failure on,
+/// every commit, `sync`, `flush` and `settle` (and so `Db::zpages_settle`
+/// under `ZPages::Always`, which settles first) answers it, of its kind
+/// and in its own words after words that say the store refuses them until
+/// it is reopened. A commit is refused before anything of its batch
+/// reaches the log, and its batch is dropped. A commit made before the
+/// failure stays as its policy made it: one whose sync returned is durable
+/// in the log, which the open replays. The store keeps the first failure
+/// it meets and answers that one. Every party that syncs the store's
+/// directory -- the writer, the segment work, each merge -- does so
+/// through a handle of its own held from before the names it covers, so a
+/// failure one reports is reported to each other's next fsync, and kept by
+/// whichever hears it. Reads go on. A write the store takes before the
+/// commit that refuses it is dropped where it needs room in the frozen
+/// tables and the stopped queue leaves none: a write that ends an ordered
+/// run, whose close freezes the run's table, and the first write after a
+/// `sync` handed the live table to a seal (`Options::adaptive_shape`, with
+/// the segment work on a thread of its own), which freezes the handed
+/// table. A failed write that is put back -- the log's, a run's, a merge's
+/// whose output is dropped with its inputs standing -- is answered once,
+/// by the call that met it or by the next commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncPolicy {
+    /// One fdatasync per commit. Durable per batch, LMDB's boundary. An
+    /// open returns with what it replayed durable: it syncs each log file
+    /// it replayed a commit from, and the directory, before it returns.
+    Always,
+    /// One sync per `n` commits, of everything committed so far, and
+    /// always at `sync`, flush and close. What an open replayed after a
+    /// process's death is promised by the next of those, as a commit is:
+    /// the open counts the commits it replayed from files of the log it
+    /// did not sync, so the loss stays bounded at `n` batches whichever
+    /// life wrote them, and the first sync after such an open can come
+    /// sooner than `n` commits.
+    EveryN(u32),
+    /// Nothing at a commit: the commit's frames stay in the process, and
+    /// nothing is promised of it until a `sync`, a `flush` or the close,
+    /// each of which promises everything committed before it as it does
+    /// under the other policies. A process's death, like a machine's,
+    /// takes at most the commits since the last of those, the newest
+    /// first and each whole, never in part, so what reopens is a prefix
+    /// of what was committed: what FASTER promises between two
+    /// checkpoints, for the caller who would otherwise pick it. What an
+    /// open replayed after a process's death is promised by the next
+    /// `sync`, `flush` or close, as a commit is.
+    ///
+    /// The frames the log holds (`Options::wal_hold_bytes` of them at
+    /// most) are written to its file by a `sync`, which syncs them, and
+    /// unsynced at a rotation, at the cap and where the store is dropped;
+    /// and the frames whose records a seal has made durable meanwhile, in
+    /// a segment a manifest on the device names, are dropped and never
+    /// written, so a store that seals as it goes and is flushed at its
+    /// end writes its log to no file at all. A run of ordered ingest
+    /// writes each commit to its own file as it does under `EveryN`,
+    /// unsynced, and stands or falls with the frames before it.
+    ///
+    /// Its failures are the other policies' wherever the log is written.
+    /// A write of the held batches the device refuses is put back: every
+    /// batch held before it stays held, and the next write of the log
+    /// writes them again. At the cap, the commit that crossed it answers
+    /// the error and commits nothing: its own batch is not held, and is
+    /// dropped, seen by no handle and carried by no later commit, as a
+    /// failed commit's batch is under `Always` (`Db::commit`). At a `sync`
+    /// the sync answers the error and has promised
+    /// nothing; the next `sync` writes the batches again and promises
+    /// them. At a rotation the log stays on the file the batches committed
+    /// under, and the next commit, `sync` or `flush` answers the error. A
+    /// failed fdatasync of the log at a `sync`, after the held batches were
+    /// written, is kept as under the other policies: every commit, `sync`
+    /// and `flush` after it answers it until the store is reopened, and the
+    /// open finds a prefix of what a `sync` acknowledged and whatever the
+    /// device kept of the rest; so is a failed write whose bytes cannot be
+    /// cut back off the log. A seal that fails drops no held batch: only a
+    /// manifest on the device covers one, and none names the failed seal's
+    /// segments, so its batches stay held, and are written to the log's
+    /// file where the store is dropped; a `sync` after the failure answers
+    /// it and promises nothing.
+    Explicit,
+}
+
+/// What a log that holds its commits in the process is holding, and what
+/// its holding has come to (`Db::wal_held`, `SyncPolicy::Explicit`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalHeld {
+    /// Bytes of committed batches in the process now, in no file.
+    pub held: u64,
+    /// Bytes dropped unwritten, their records durable in a segment.
+    pub dropped: u64,
+    /// Bytes written to the log's file by a spill, and the spills.
+    pub spilled: u64,
+    pub spills: u64,
+    /// The page headers the log's writes laid (`WAL_PAGED`), under every
+    /// policy: a file's page 0 header, written with the file's own, is
+    /// not among them.
+    pub pages: u64,
+}
+
+/// The window a merge under a cipher asks ahead of its second pass
+/// (`Options::merge_read_ahead_cipher`): four mebibytes, the
+/// device's largest request here and the window the controller's build asks
+/// ahead of its walk (`ZBUILD_AHEAD`).
+pub const MERGE_AHEAD_WINDOW: usize = 4 << 20;
+
+/// The bytes of a partition's raw records a build asks the kernel for
+/// ahead of its walk, a window at a time (`MADV_WILLNEED`). Asking
+/// nothing, the walk's page faults fetched the device's readahead, 128 KB
+/// here, one window a wait; under a bound the walk's waits queued behind
+/// the readers' faults, and a build of a gigabyte ran at 5-15 MB/s
+/// whatever its I/O class, where four mebibytes asked ahead took its wall
+/// to a little over half. The bytes asked are counted
+/// (`ZCounts::build_ahead_bytes`).
+pub(super) const ZBUILD_AHEAD: usize = 4 << 20;
+
+/// I/O priority for the seal and merge threads. `Low` asks the block layer
+/// for the best-effort class at its lowest level, seven, so that a
+/// scheduler that weighs levels serves the store's other I/O -- the commit
+/// path's barrier above all -- before these threads' pages; the commit
+/// phase was measured slowing whenever a seal ran beside it. On a
+/// scheduler that queues by class alone (mq-deadline) it reads as
+/// `Normal`. No thread of the store asks for the idle class: these
+/// threads take locks every file operation of the process can wait on,
+/// whenever a store kept in one file or under a cipher is open in it, and
+/// an idle-class request waits behind everyone's (`onefile::idle_class_refused`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundIo {
+    Normal,
+    Low,
+}
+
+/// Ask the block layer for the best-effort class at its lowest level,
+/// seven, for the calling thread's I/O: served after the store's other
+/// threads' requests where a scheduler weighs levels, and never starved by
+/// one, as the idle class can be -- served behind everything else, under
+/// mq-deadline for as long as its aging allows, ten seconds by default, and
+/// under BFQ with no bound. The form builder, the warm thread, and the seal
+/// and merge threads under `BackgroundIo::Low` take the store's locks
+/// across the I/O they issue -- a store kept in one file holds its table
+/// across a growth's `fallocate` and copy (`onefile::ExtFile::grow`) -- so
+/// a writer waiting on one of those locks waits for I/O the device serves.
+/// Linux only; elsewhere a no-op. A failure is ignored on purpose: a
+/// scheduler that does not honour classes leaves the writes where they
+/// were, which is a fact about the host that the measurement records
+/// rather than an error.
+// The door (tests/data/door.txt): not a file: a thread's I/O class.
+#[allow(clippy::disallowed_methods)]
+pub(super) fn low_io_priority() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a call that takes no pointer, on the calling thread's own
+    // I/O priority (IOPRIO_WHO_PROCESS = 1, who = 0 is this thread): the
+    // class in bits 13 and up, best effort 2, and the level below them.
+    unsafe {
+        let _ = libc::syscall(
+            libc::SYS_ioprio_set,
+            1 as libc::c_int,
+            0 as libc::c_int,
+            ((2 << 13) | 7) as libc::c_int,
+        );
+    }
+}
+
+/// The form builder's or the warm thread's I/O asked for, where `low`
+/// says (`Options::zpages_build_low_io`), and the class and level the
+/// kernel then reports kept in `class` and `level`.
+pub(super) fn low_background(low: bool, class: &AtomicU64, level: &AtomicU64) {
+    if low {
+        low_io_priority();
+    }
+    let (c, l) = io_priority_class();
+    class.store(c, AtomicOrdering::Relaxed);
+    level.store(l, AtomicOrdering::Relaxed);
+}
+
+/// The calling thread's I/O class and its level as the kernel reports
+/// them: the class 3 idle, 2 best effort, 1 real time, 0 none, which the
+/// kernel serves as best effort at the thread's nice level, and the level
+/// within it. Zeros where the call is not had or fails.
+// The door (tests/data/door.txt): not a file: a thread's I/O class.
+#[allow(clippy::disallowed_methods)]
+pub(super) fn io_priority_class() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let v = libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int);
+        if v < 0 {
+            (0, 0)
+        } else {
+            ((v as u64) >> 13, (v as u64) & 0x1fff)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (0, 0)
+    }
+}
+
+/// Who keeps the writer's upkeep current: the block forms its range
+/// reads walk and the scan snapshot of the unsealed keys, both filed with
+/// every commit's writes. `Background(1)` by default.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Upkeep {
+    /// The writer, on its own thread: a commit files its writes when a
+    /// scan preceded it or the backlog passes `forms_settle_backlog_pct`,
+    /// and the first read after a burst files what the last commits left.
+    Inline,
+    /// A thread of the store's own, while the writer is elsewhere. A
+    /// commit hands the upkeep over, before its barrier so the work runs
+    /// while the device syncs, and the writer takes it back at the next
+    /// thing that needs it -- a scan through the writer, a publish, a
+    /// handle -- waiting only for a pass in flight. Puts, point reads and
+    /// commits do not take it back, so the thread works beside the next
+    /// batch. The level is how eagerly it files:
+    ///
+    /// - 1: what a commit would have filed, by the same rules, and no
+    ///   commit waits for it: the default, so a write never waits on work
+    ///   done for the reads -- except that a commit with no fsync to work
+    ///   beside files a burst's batch itself when reads are around
+    ///   (`Options::upkeep_inline_bursts`).
+    /// - 2: what `Inline` does, except that while reads are around -- a
+    ///   scan over the store within the last two stores' worth of writes
+    ///   -- a commit whose own rules would leave its batch to the next
+    ///   read hands it to the thread and holds until the thread has filed
+    ///   everything, so that read finds nothing left. It lends nothing
+    ///   else, and a store whose commits never hold runs no thread.
+    /// - 3: everything, at every commit, whoever reads; and while reads
+    ///   are around a commit holds for every batch, however small, where
+    ///   level 2 files a small one itself.
+    ///
+    /// Whatever the level, the thread takes the latest commit at each
+    /// pass rather than one pass per commit, is woken only for a batch
+    /// worth waking it for or a commit that holds, and a read that arrives
+    /// before it has begun takes the upkeep back untouched.
+    Background(u8),
+}
+
+impl Default for Upkeep {
+    fn default() -> Upkeep {
+        Upkeep::Background(1)
+    }
+}
+
+/// How a store advises the kernel about its segment mappings.
+///
+/// Once a store outgrows the page cache the kernel's default readahead is
+/// the whole out-of-core cliff: cold point reads run 75.8x and 78.9x faster
+/// under `MADV_RANDOM`, at 1.0x read amplification against 1800x -- the
+/// default fetched 157 GB off the device to serve 89 MB anybody asked for.
+/// It is a trade rather than a win, because an ordered scan wants exactly
+/// the pages a point read does not and pays 2.3x to 2.5x for losing them.
+///
+/// A mapping's advice applies to the reader that set it and not to the file,
+/// so a compaction streams its inputs under the kernel's default however
+/// this is set: `compact` opens them through its own `MmapBytes`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ReadAdvice {
+    /// The kernel's own readahead, for every access -- `MADV_NORMAL`, and
+    /// what the engine did before there was a choice.
+    ///
+    /// Named for the `madvise` mode rather than called `Default`, because
+    /// `ReadAdvice::default()` is `Adaptive`: a variant of that name would
+    /// read as the type's default while meaning the opposite of it, and
+    /// somebody reaching for one would silently get the other.
+    Normal,
+    /// `MADV_RANDOM` for the life of the store. For one whose working set
+    /// outgrows memory and whose reads are points.
+    Random,
+    /// Follow the workload: `MADV_RANDOM` while the store is answering point
+    /// reads, the kernel's default while it is scanning, switched on the
+    /// first call of the other kind.
+    ///
+    /// The store does not have to infer which it is doing -- `read_all` and
+    /// `scan` are different calls -- so the phase signal is free and exact.
+    /// There is no threshold to tune: a sweep of one found that waiting for
+    /// a second consecutive scan before switching falls to 33.2% and 30.8% of
+    /// the better fixed advice on a workload with no phases, where switching
+    /// on the first is 1.5x it. A switch is a `madvise` in microseconds and
+    /// one cold scan in the wrong mode is milliseconds, so there is nothing
+    /// to be gained by waiting.
+    ///
+    /// The default, because it wins where the advice matters and costs
+    /// nothing where it does not. Out-of-core it is 4.3-4.4x the kernel's
+    /// default and 6.5-6.6x a fixed `MADV_RANDOM` over a store of several
+    /// segments, and 2.0-2.1x the better of the two on a workload with no
+    /// phases. On a store that fits in memory, where it can win nothing and
+    /// can only cost, it is a tie -- as it is on the canonical comparison
+    /// this project quotes.
+    #[default]
+    Adaptive,
+    /// Never leave `MADV_RANDOM`, and prefetch the value bytes a scan is
+    /// about to walk before walking them.
+    ///
+    /// The other three tell the kernel what kind of access to expect and let
+    /// it decide what to fetch. This one stops guessing: the reader is handed
+    /// a `limit`, so it knows the span, plans the exact ranges its records
+    /// name and asks for those. There is no phase to detect and no mode to
+    /// switch, which makes it the simplest of the four rather than the most
+    /// elaborate -- whether it is also the fastest is a question for the
+    /// measurement.
+    Prefetch,
+}
+
+impl ReadAdvice {
+    /// The mode a store's mappings start in.
+    ///
+    /// `Adaptive` starts advised because it leaves that mode on the first
+    /// scan and being wrong in the other direction is the expensive one:
+    /// measured, a cold point read under the kernel's default ran at about
+    /// a seventy-fifth of an advised one, against 2.4x for a scan under
+    /// `MADV_RANDOM`.
+    pub(super) fn starts_random(self) -> bool {
+        matches!(
+            self,
+            ReadAdvice::Random | ReadAdvice::Adaptive | ReadAdvice::Prefetch
+        )
+    }
+}
+
+/// Whether a partition's records are also kept in a second form, a form file
+/// of the same records packed into groups that each compress into one 4 KiB
+/// page, and read from it (`zpages`).
+///
+/// Out of core a point read of the raw form touches the hash region, which
+/// every read does and which therefore stays resident, and the record, which
+/// is the page a read misses on; the cache holds both, and the records do
+/// not fit beside it. The form file is smaller than the records it copies, so
+/// a store whose raw form misses on nearly every read can hold the form file
+/// whole, and a read then takes one page of it at most. Both forms answer
+/// every read identically, and the form file is derived data: deleting its
+/// files and setting `Off` is the whole of the undo.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ZPages {
+    /// No form file is built, read or attached. One already on disk is not
+    /// read, and goes with its segment when the store retires the segment.
+    /// The raw form alone, the shape the engine shipped before the
+    /// controller was its default; `supdb-nozpages` is its arm.
+    Off,
+    /// Every partition has a form file, and every read, count and scan of a
+    /// partition is answered from it. Built on demand by
+    /// `Db::zpages_settle` and attached at open. A partition that has none -- being
+    /// built, declined, damaged -- is read from the raw form and counted.
+    /// This is the arm that prices the form: it is built and read whether
+    /// or not the store needs it.
+    Always,
+    /// The controller (`zselect`): the form is entered when the store's
+    /// reads block past the cache and left when they do not, the gate word
+    /// saying which form a read takes. Inert where it cannot run -- the
+    /// segment work without a thread of its own, an unpinned writer, a
+    /// platform that is not Linux -- behaving as `Off` there, counted
+    /// (`ZCounts::auto_inert`) and never refusing the open. It reads the
+    /// model (the cache budget against the partitions' footprint) once a
+    /// second, moves between FITS and SUSPECT on it, samples the partitions
+    /// and buys the form by the ski rental or on the model's prediction,
+    /// builds or attaches its files (and, past the budget's share
+    /// `Options::zpages_land_pct`, builds them ahead at the landings), and
+    /// leaves the form when the reads stop blocking
+    /// (`docs/measurements.md`, "The controller"). The default: in memory
+    /// it runs its tick on the segment work's thread, counts nothing and
+    /// builds nothing, and a read pays the hooks' loads and branches,
+    /// twelve instructions by callgrind.
+    #[default]
+    Auto,
+}
+
+/// Whether a partition's form file may be the stride form
+/// (`zpages::StrideTrailer`): a partition whose keys are an exact run of
+/// numbers at one width and whose every record is one inline fixed value,
+/// held as its values alone, value `r` at `r * W`, so that a point read is
+/// a key's parse and one or two pages with nothing searched.
+///
+/// No `Auto`: under `Forced` the choice is the room's at a build
+/// (`Options::zpages_stride_room`) and the conversion's while the partition
+/// serves (`Options::zpages_stride_convert`).
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ZStride {
+    /// Nothing is built in the stride form, and a stride file found under a
+    /// partition's name is refused at its attach as another engine's
+    /// (`zfile::Reject::Identity`) and built again in the block coding:
+    /// what an engine from before the form does with it, which refuses it
+    /// at the trailer's magic. The engine as it was but for that refusal's
+    /// account: counted as an identity rejection (`ZCounts::rejected_identity`)
+    /// where an engine from before counts damage at the magic, and named so
+    /// in the reject's text.
+    Off,
+    /// Every build of a partition's form file asks for the stride form and
+    /// builds the block body in the same call where the partition does not
+    /// qualify (`zfile::StrideAsk::OrBlock`), the reason kept on the
+    /// segment (`Seg::z_stride_no`); a stride file on disk is attached. The
+    /// engine's (`Options::zpages_stride`), with the room deciding which
+    /// builds ask (`Options::zpages_stride_room`).
+    #[default]
+    Forced,
+    /// No build of a partition's own asks for the stride form: a partition
+    /// is built in the block form as under `Off`, and a stride file on disk
+    /// is attached as under `Forced`. The builds that ask are a
+    /// conversion's of a served partition
+    /// (`Options::zpages_stride_convert`), for the stride form alone, and a
+    /// merge output's in a key range the stride form served as the merge
+    /// began, while the forms as they stand fit the room
+    /// (`Maint::z_stride_ask_finish`).
+    Chosen,
+}

@@ -54,7 +54,12 @@ worth keeping.
 
 ## How a change lands
 
-One pull request. If it changes the engine and the suite together, say what
+One pull request, every commit in it signed (GitHub shows each as
+*Verified*; the `lists` group refuses one that is not). `git config
+commit.gpgsign true` signs each as it is made, and GitHub's documentation
+covers setting up a key.
+
+If it changes the engine and the suite together, say what
 moved and why in the description; the row's `sha` names the commit that
 produced it, so a suite change that moves a number draws a new band from
 the first rows after it and nothing has to be pinned.
@@ -83,3 +88,6 @@ and the crate docs to what is true now and likely to stay so: no standing
 figures, a figure attached to a change goes in the pull request that made
 it, rounded. The rules go in `CLAUDE.md` on each side; the measurement or
 incident behind a new rule goes in the pull request that adds it.
+
+What a caller of the crate meets goes in `CHANGELOG.md`, under
+*Unreleased*. A security problem goes by `SECURITY.md`, not by an issue.

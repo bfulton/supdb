@@ -6252,9 +6252,7 @@ mod tests {
         // million keys under a gibibyte the point read pass of the banked rep
         // ran 53,642 a second and took 0.4625 faults a read, every one a
         // refault, and the scan pass 7,634 scans a second at 3.04 faults a
-        // scan (`docs/measurements.md`, "The controller", rounds them to 54
-        // thousand, 0.46, 0.76 million entries and 3.0). The compact form's
-        // rates are the sampler's. At three million keys the same arm read
+        // scan. The compact form's rates are the sampler's. At three million keys the same arm read
         // 1,367,050 a second and took none.
         let recorded = |class, ops_per_s, phi| Load::Rated {
             class,

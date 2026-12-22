@@ -3017,10 +3017,7 @@ impl FlatIndex {
     /// returned: a compact record's extent is rebuilt on this frame and
     /// lent, as `with_record_at` lends it to a scan, where `lookup_full`
     /// returns it by value through every layer above. The point read is
-    /// the most frequent call this index takes, and the shape that
-    /// returned the rebuilt extent read the C mix at about 0.85x of the
-    /// shape before compact records (`docs/measurements.md`,
-    /// "The segment").
+    /// the most frequent call this index takes.
     #[inline]
     pub fn with_lookup<'a, R, S: Sect<'a>>(
         &self,

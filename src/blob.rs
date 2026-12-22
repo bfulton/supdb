@@ -261,25 +261,11 @@ struct Super {
     blk_stored: u64,
     blk_uncompressed: u64,
     high_water: u64,
-    /// The redo log arena (fields 13 and 14). `log_len` is the arena's
-    /// *capacity*, not its used bytes -- a mid-life full rewrite allocates a
-    /// fresh arena with a single zero length-word at its head, which is how
-    /// replay knows to stop immediately. A cleanly *closed* store records no
-    /// arena at all: `Store::close` drops it, because a store nothing will
-    /// append to again has no use for 4 MB of reserved zeroes that every
-    /// download of the file pays for.
-    ///
-    /// `store::Reader` replays the log; this reader does not, deliberately --
-    /// replay is a write-path concern and the wasm build exists to not carry
-    /// one. That is only sound when the log holds no records, so where an
-    /// arena exists, `open` probes its first length word and refuses a
-    /// nonzero one: those records are newer than everything in the index by
-    /// construction, and a reader that ignored them would quietly serve the
-    /// previous state. A sealed object -- one written by a segment writer
-    /// and closed -- never trips this, having no arena to probe; the
-    /// probe fires only for a store that was never cleanly closed, a
-    /// writer's working file or a crash leftover, which was never this
-    /// reader's contract to serve.
+    /// A redo log arena (fields 13 and 14), which no writer makes now: a
+    /// file with one was a store's working file, whose records are newer than
+    /// everything in the index. This reader replays no log, so where an arena
+    /// is named `open` probes its first length word and refuses one that is
+    /// not zero, rather than answer from the state before it.
     log_off: u64,
     log_len: u64,
     /// The file's flags (`format::SB_FLAGS`), every bit one this reader
@@ -1508,8 +1494,8 @@ impl<B: Bytes> Blob<B> {
 
     // ------------------------------------------------------------ diagnostics --
 
-    /// Whether the key index carries a checksum row (segments do; a store's
-    /// in-place-editable index does not).
+    /// Whether the key index carries a checksum row, as every index a
+    /// segment writer makes does.
     pub fn index_checksummed(&self) -> bool {
         match &self.index {
             Index::Flat { idx, .. } => idx.crc_off != 0,
@@ -2247,7 +2233,8 @@ impl<B: Bytes> Blob<B> {
     }
 
     /// The data ranges these extents reach: every block a non-inline one
-    /// names, as the whole stored block. For a caller that already holds a
+    /// names, as the chunks its run spans where the block carries a checksum a
+    /// chunk, and else the whole stored block (`chunk_span`). For a caller that already holds a
     /// key's extents -- a dictionary range walk -- and wants its values next.
     pub fn ranges_for_exts(&self, exts: &[Ext]) -> crate::Result<Vec<(u64, u64)>> {
         let mut v = Vec::new();

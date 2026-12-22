@@ -22,7 +22,9 @@ OUT holds one row a function with unreached lines, tab separated:
     file  function  unreached  of  lines
 
 where `of` is the function's counted lines and `lines` the unreached ones
-as ranges, then one `#` line a file and a total.
+as ranges, then one `#` line a file and a total. The engine's parts are read
+as the one module they are: a function of any is under `src/db.rs`, with its
+lines after its part's name.
 
 LIST is the list the counts are held to (tests/data/unreached.txt: file,
 function, count, kind, reason). A function with more unreached lines than
@@ -296,6 +298,22 @@ def ranges(lines):
     return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
 
 
+def engine_parts(root):
+    """The files `src/db.rs` is made of: its parts, which it declares under
+    "The engine, by part.", and its tests' modules (`src/db/tests/`), as two
+    sets. Empty where the tree has no such module."""
+    try:
+        with open(os.path.join(root, "src/db.rs"), encoding="utf-8") as f:
+            src = f.read()
+    except OSError:
+        return set(), set()
+    parts = src.partition("\n// The engine, by part.")[2].partition("\n\n")[0]
+    return (
+        {f"src/db/{m}.rs" for m in re.findall(r"^mod (\w+);$", parts, re.M)},
+        {f"src/{m}" for m in re.findall(r'^#\[path = "(db/tests/\w+\.rs)"\]$', src, re.M)},
+    )
+
+
 def report(root, lcov):
     root = os.path.realpath(root)
     src_root = os.path.join(root, "src")
@@ -305,9 +323,12 @@ def report(root, lcov):
         raise Unreadable(f"{lcov}: {e}")
     if not files:
         raise Unreadable(f"{lcov} has no record of a source under {src_root}")
-    rows, per_file = [], []
+    parts, tests = engine_parts(root)
+    found, per_file = {}, []
     for path in sorted(files):
         rel = os.path.relpath(path, root)
+        if rel in tests:
+            continue
         try:
             with open(path, encoding="utf-8") as f:
                 src = f.read()
@@ -340,8 +361,15 @@ def report(root, lcov):
             raise Unreadable(f"no line of {rel} was reached: its counts were not read")
         per_file.append((rel, counted, missed))
         for name, (of, miss) in funcs.items():
+            # A part of the engine is a file and not a module: its function
+            # is the engine's, and its lines say which file they are in.
+            part = rel in parts
+            row = found.setdefault(("src/db.rs" if part else rel, name), [0, 0, []])
+            row[0] += len(miss)
+            row[1] += of
             if miss:
-                rows.append((rel, name, len(miss), of, ranges(miss)))
+                row[2].append((os.path.basename(rel) + ":" if part else "") + ranges(miss))
+    rows = [(rel, name, miss, of, " ".join(at)) for (rel, name), (miss, of, at) in found.items() if miss]
     rows.sort(key=lambda r: (r[0], -r[2], r[1]))
     return rows, per_file
 

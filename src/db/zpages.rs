@@ -95,6 +95,11 @@
 //! | R, CRC row | `res_off = 4096 * V` | a u32 a value page, page `p`'s [`stride_page_crc`], zeros to the page's end |
 //! | trailer | `len - 4096` | [`StrideTrailer`], magic [`STRIDE_MAGIC`] |
 //!
+//! That is version 1 ([`STRIDE_VERSION`]). Version 2
+//! ([`STRIDE_VERSION_SPARSE`]) is of keys that are no whole run, and holds the
+//! keys as well as the values; `docs/layout.md`, *Stride form*, has the
+//! regions of both.
+//!
 //! [`stride_layout`] is the arithmetic of the three. A slot is at most a
 //! page and spans at most two; the slots are not padded to a divisor of
 //! the page, which for a hundred-byte value is 128 bytes a slot and the
@@ -113,8 +118,8 @@
 //! visibility. The items here are public for the reason `flatindex`'s are:
 //! the tools in `bench/` price the layout they link, and a copy of it in an
 //! example is the second definition. The module is hidden from the crate's
-//! documentation until a reader of the form file exists, since a layout nothing
-//! reads is not yet an interface anyone is promised.
+//! documentation, since the layout is the engine's own and nobody outside it
+//! is promised one.
 
 use super::key_cmp;
 use crate::block::crc32;
@@ -3395,12 +3400,11 @@ impl ZFence {
     /// `from` was found for -- a batch of keys in key order, each resolved
     /// from the entry before -- so a run of keys that share an entry costs a
     /// compare or two each where the search from the top costs the fence's
-    /// depth in cold lines (`CLAUDE.md`, a batch resolved in arrival
-    /// order): `from` itself where the key is still at or above its key and
-    /// below the next entry's, else a gallop forward from `from` and a
-    /// search over the span the gallop bracketed. A key below entry `from`'s,
-    /// or a `from` past the last entry, is searched from the top. The same
-    /// answer as `entry_of` for every key and every `from`.
+    /// depth in cold lines: `from` itself where the key is still at or above
+    /// its key and below the next entry's, else a gallop forward from `from`
+    /// and a search over the span the gallop bracketed. A key below entry
+    /// `from`'s, or a `from` past the last entry, is searched from the top.
+    /// The same answer as `entry_of` for every key and every `from`.
     pub fn entry_of_from(&self, key: &[u8], from: usize) -> Option<usize> {
         let n = self.len();
         if from >= n || key.is_empty() {

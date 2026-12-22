@@ -138,9 +138,15 @@ pub fn with_stride(mut o: supdb::Options) -> supdb::Options {
 /// partition a test can afford to write, and the stride form asked for. A
 /// test that names a form keeps it: the switch moves what a test builds on
 /// and nothing it says, so a field a test sets is the test's.
+///
+/// `direct_puts` is off: a test that puts keys in order to have them in the
+/// live table and the log has them there. A test of the puts that are
+/// ordered ingest, the differential fuzz, the kills and the power cuts
+/// name the default's.
 pub fn options() -> supdb::Options {
     let o = supdb::Options {
         one_file: one_file_switch(),
+        direct_puts: false,
         ..supdb::Options::default()
     };
     if !stride_switch() {

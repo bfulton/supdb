@@ -81,13 +81,14 @@ class Source:
         scope = list(self.rust)
         for i, seg in enumerate(segs):
             here = [p for p in scope if self.defines(seg, self.rust[p])]
+            impls = re.compile(rf"^impl\b[^{{;\n]*\b{re.escape(seg)}\b", re.M)
             mods = self.module(seg)
             if not here and not (i == 0 and mods):
-                where = "the Rust source" if i == 0 else f"a file that defines `{segs[i - 1]}`"
+                where = "the Rust source" if i == 0 else f"a file that defines `{segs[i - 1]}` or has an impl of it"
                 return f"`{seg}` is defined in no file of {where}"
             # What follows a module is in its file; what follows a type is
-            # in a file that defines the type.
-            scope = mods if mods else here
+            # in a file that defines the type or has an impl of it.
+            scope = mods if mods else [p for p in self.rust if p in here or impls.search(self.rust[p])]
         return None
 
     def holds(self, span):
@@ -128,12 +129,16 @@ def check_names(name, text, src):
 
 
 def check_table(name, text, src):
-    """The design's table of the source names each file under src/ once."""
+    """The design's table of the source names each file under src/ once, one
+    file or several of one part to a row, but for the engine's tests
+    (`src/db/tests/`), which are the tests of what is in it."""
     m = re.search(r"^## The source by file\n(.*?)(?=^## |\Z)", text, re.M | re.S)
     if not m:
         return [f"named: {name}: no section \"The source by file\""]
-    rows = re.findall(r"^\| `(src/[^`]+)` \|", m.group(1), re.M)
-    want = sorted(p for p in src.files if p.startswith("src/") and p.endswith(".rs"))
+    cells = re.findall(r"^\| (`src/[^|]+`) \|", m.group(1), re.M)
+    rows = [p for cell in cells for p in re.findall(r"`(src/[^`]+)`", cell)]
+    want = sorted(p for p in src.files
+                  if p.startswith("src/") and p.endswith(".rs") and not p.startswith("src/db/tests/"))
     out = [f"named: {name}: the table names `{p}` {rows.count(p)} times" for p in sorted(set(rows)) if rows.count(p) > 1]
     out += [f"named: {name}: the table names `{p}`, which is no file under src/" for p in sorted(set(rows) - set(want))]
     out += [f"named: {name}: the table does not name `{p}`" for p in sorted(set(want) - set(rows))]
@@ -166,12 +171,13 @@ def red():
             "src/lib.rs": "pub mod alpha;\npub struct Outer {\n    pub field: u32,\n}\n",
             "src/alpha.rs": "pub struct Inner;\nimpl Inner {\n    pub fn go(&self) {}\n}\npub const LIMIT_BYTES: usize = 1;\n"
             "pub enum Kind {\n    First,\n    Second(u8),\n}\n",
+            "bench/gamma.rs": "impl Inner {\n    fn far(&self) {}\n}\n",
             "scripts/run.sh": "ls seg-1.sup\nexport ALPHA_SWITCH=1\n",
         }
     )
-    green = ["src/alpha.rs", "src", "Outer::field", "alpha::Inner", "Inner::go", "supdb::alpha::Kind", "Kind::Second",
+    green = ["src/alpha.rs", "src", "Outer::field", "alpha::Inner", "Inner::go", "Inner::far", "supdb::alpha::Kind", "Kind::Second",
              "LIMIT_BYTES", "ALPHA_SWITCH", "Inner", "seg-<n>.sup", "ls seg-1.sup"]
-    refused = ["alpha.rs", "lib/alpha.rs", "src/beta.rs", "Outer::gone", "alpha::Outer", "Inner::field", "Gone", "LIMIT_BITS", "par-<n>.sup",
+    refused = ["alpha.rs", "Outer::far", "lib/alpha.rs", "src/beta.rs", "Outer::gone", "alpha::Outer", "Inner::field", "Gone", "LIMIT_BITS", "par-<n>.sup",
                "beta::Inner", "Kind::Third"]
     for span in green:
         if src.holds(span):
@@ -185,6 +191,7 @@ def red():
     cases = [
         ("a file under src/ the table leaves out", table, 1),
         ("a table of every file", table + "| `src/alpha.rs` | b |\n", 0),
+        ("two files in a row", "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs`, `src/alpha.rs` | a |\n", 0),
         ("a file named twice", table + "| `src/alpha.rs` | b |\n| `src/alpha.rs` | c |\n", 1),
         ("a file that is gone", table + "| `src/alpha.rs` | b |\n| `src/beta.rs` | c |\n", 1),
         ("no table", "## Another section\n", 1),
