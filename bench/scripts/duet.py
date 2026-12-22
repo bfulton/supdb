@@ -434,6 +434,13 @@ def self_test():
     assert not judged("load device_bytes_per_byte")
     assert in_order(["a", "b", "c"], ["c", "gone"], ["b", "c"]) == ["c", "b", "a"]
 
+    seeds = seed()
+    assert seeds and len(set(seeds)) == len(seeds)
+    assert all(re.fullmatch(r"supdb[\w-]*:[\w-]+:\d+", s) and s.split(":")[1] in PASSES for s in seeds)
+    if sys.platform != "linux":
+        # What is left starts processes held to a CPU, as `perf` does on Linux.
+        print("duet: self-test passed, less the stand-in builds, which are Linux's alone")
+        return 0
     # The whole of it over stand-in builds: a row a run, at a rate of theirs.
     with tempfile.TemporaryDirectory() as d:
         def stand_in(name, rate, code=0):
@@ -506,9 +513,6 @@ def self_test():
             os.link(slow if i == 3 else b, os.path.join(orders, str(i)))
         assert build(orders, 41) == os.path.join(orders, "1") and build(a, 41) == a
         assert go(a, orders, "supdb:scan:10000")[0] == 0
-    seeds = seed()
-    assert seeds and len(set(seeds)) == len(seeds)
-    assert all(re.fullmatch(r"supdb[\w-]*:[\w-]+:\d+", s) and s.split(":")[1] in PASSES for s in seeds)
     print("duet: self-test passed")
     return 0
 
