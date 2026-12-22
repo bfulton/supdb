@@ -2063,6 +2063,14 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         ("ops_per_s", "ops/s"),
         one.shuffled_ops_s,
     );
+    s.push(
+        "load-shuffled",
+        sz,
+        arm,
+        g,
+        ("device_bytes_per_byte", "B/B"),
+        one.shuffled_bpb,
+    );
     s.push("read", sz, arm, g, ("reads_per_s", "reads/s"), one.reads_s);
     s.push("read", sz, arm, g, ("p99_us", "µs"), one.p99_us);
     s.push(
@@ -2852,6 +2860,11 @@ pub struct OnePass {
     disk_bpb: f64,
     #[serde(with = "nan_null")]
     shuffled_ops_s: f64,
+    /// The device's bytes a byte stored over the shuffled load, the merges
+    /// it owes waited for: an LSM's write amplification, where the ordered
+    /// load's keys arrive already merged. NaN in a pass taken before it.
+    #[serde(with = "nan_null", default = "nan")]
+    shuffled_bpb: f64,
     #[serde(with = "nan_null")]
     reads_s: f64,
     #[serde(with = "nan_null")]
@@ -3200,6 +3213,10 @@ impl OnePass {
             ("load fs_bytes_per_byte".into(), self.load_fs_bpb),
             ("load bytes_on_disk_per_byte".into(), self.disk_bpb),
             ("load-shuffled ops_per_s".into(), self.shuffled_ops_s),
+            (
+                "load-shuffled device_bytes_per_byte".into(),
+                self.shuffled_bpb,
+            ),
             ("read reads_per_s".into(), self.reads_s),
             ("read p99_us".into(), self.p99_us),
             ("scan entries_per_s".into(), self.scan_entries_s),
@@ -3943,28 +3960,24 @@ fn read_phase(
     )
 }
 
-/// The pass's store loaded in key order, its seconds and the bytes its
-/// device wrote returned, or no bytes where the store is on no device the
-/// kernel counts (`env::DeviceWrites`). Then the question whether a forced arm's form covers it:
-/// the form files are made by the `sync` the load ends in, so a forced arm
-/// that is not covered, or a stride arm with no stride file, is refused here
-/// and not after the hour its reads would take.
-fn ordered_load(
+/// A load `run` makes, and what the store's device wrote for it
+/// (`bench/DESIGN.md`): the filesystem synced before the first batch, so
+/// that the window holds nothing an earlier pass left the kernel to write,
+/// and again after the arm's `sync`, so that it holds everything this load
+/// handed the kernel -- what an engine leaves to writeback (supdb's ordered
+/// indexes, unsynced by design), the journal and the metadata. `owed` waits
+/// first for the merges a `sync` leaves in flight (`Engine::settle`): the
+/// shuffled load owes them, and the pass after it begins by settling the
+/// store. All of it is outside the clock, which `load` keeps. No bytes
+/// where the store is on no device the kernel counts.
+fn device_window(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
-    plan: &Plan,
-    payload: &Payload,
     counting: &Counting<'_>,
-) -> Result<Loaded, String> {
-    // The device's writes across the load (`bench/DESIGN.md`): the
-    // filesystem synced before the first batch, so that the window holds
-    // nothing an earlier pass left the kernel to write, and again after
-    // the arm's `sync`, so that it holds everything this load handed the
-    // kernel -- what an engine leaves to writeback (supdb's ordered
-    // indexes, unsynced by design), the journal and the metadata. Both are
-    // outside the clock, which `load` keeps. Where the store is on no
-    // device the kernel counts, the quantity is omitted.
+    owed: bool,
+    run: impl FnOnce(&mut dyn Engine) -> Result<(f64, u64, Hist), String>,
+) -> Result<((f64, u64, Hist), Option<LoadBytes>), String> {
     let dev = || {
         counting
             .store_dev
@@ -3974,10 +3987,11 @@ fn ordered_load(
     env::sync_filesystem(&counting.store_dir)?;
     let d0 = dev();
     let h0 = env::IoCounters::read_now();
-    e.ordered_load(true)?;
-    let (secs, process, commits) = load(e, size, plan, payload, Batch::flush, |i| i)?;
-    e.ordered_load(false)?;
+    let got = run(e)?;
     let d1 = dev();
+    if owed {
+        e.settle()?;
+    }
     env::sync_filesystem(&counting.store_dir)?;
     let h2 = env::IoCounters::read_now().since(&h0);
     let d2 = dev();
@@ -4001,12 +4015,34 @@ fn ordered_load(
              device {} handed {}",
             mb(device.map(|b| b.device)),
             mb(device.and_then(|b| b.handed)),
-            mb(Some(process)),
+            mb(Some(got.1)),
             mb(d2.zip(d1).map(|(c, b)| c.saturating_sub(b))),
             device.map_or(-1, |b| b.device as i64),
             device.and_then(|b| b.handed).map_or(-1, |h| h as i64)
         );
     }
+    Ok((got, device))
+}
+
+/// The pass's store loaded in key order, its seconds and the bytes its
+/// device wrote returned (`device_window`). Then the question whether a forced arm's form covers it:
+/// the form files are made by the `sync` the load ends in, so a forced arm
+/// that is not covered, or a stride arm with no stride file, is refused here
+/// and not after the hour its reads would take.
+fn ordered_load(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    plan: &Plan,
+    payload: &Payload,
+    counting: &Counting<'_>,
+) -> Result<Loaded, String> {
+    let ((secs, _, commits), device) = device_window(e, arm, size, counting, false, |e| {
+        e.ordered_load(true)?;
+        let got = load(e, size, plan, payload, Batch::flush, |i| i)?;
+        e.ordered_load(false)?;
+        Ok(got)
+    })?;
     zpages_refusal(arm, size, ZStage::Loaded, e.zpages_state())?;
     Ok(Loaded {
         loads: 1,
@@ -4149,14 +4185,17 @@ fn shuffled_load(
     size: u64,
     plan: &Plan,
     payload: &Payload,
+    counting: &Counting<'_>,
 ) -> Result<Loaded, String> {
     let perm = Permutation::new(size, 0x5EED);
-    let (secs, _, commits) = load(e, size, plan, payload, Batch::flush, |i| perm.at(i))?;
+    let ((secs, _, commits), device) = device_window(e, arm, size, counting, true, |e| {
+        load(e, size, plan, payload, Batch::flush, |i| perm.at(i))
+    })?;
     zpages_refusal(arm, size, ZStage::Shuffled, e.zpages_state())?;
     Ok(Loaded {
         loads: 1,
         secs,
-        device: None,
+        device,
         commits,
         stall_us: None,
     })
@@ -5095,6 +5134,7 @@ fn one_pass(
     let mut shuf_s = f64::NAN;
     let mut snapshot_held = None;
     let mut shuffled_commit_p99_us = f64::NAN;
+    let mut shuffled_bpb = f64::NAN;
     let mut shuffled_commits = None;
     // An arm that writes once and in order takes neither: its shuffled
     // load is left the NaN a phase not run leaves, and a sweep asked of it
@@ -5114,7 +5154,7 @@ fn one_pass(
                 &pass_sizing(plan, size, map_gb, plan.value_size as u64),
             )?;
             let stall0 = e.write_stall_us();
-            let mut got = shuffled_load(e.as_mut(), arm, size, plan, payload)?;
+            let mut got = shuffled_load(e.as_mut(), arm, size, plan, payload, &counting)?;
             got.stall_us = stall0
                 .zip(e.write_stall_us())
                 .map(|(a, b)| b.saturating_sub(a));
@@ -5132,6 +5172,9 @@ fn one_pass(
         shuf_s = loaded.secs / loaded.loads as f64;
         let tail = Tail::of(&loaded.commits);
         shuffled_commit_p99_us = tail.p99_us;
+        if passes.load {
+            shuffled_bpb = loaded.device.map_or(f64::NAN, |w| w.device as f64 / stored);
+        }
         shuffled_commits = Some(tail.n);
         shuffled_stall_us = loaded.stall_us;
         shuffled_background = owned(e.background());
@@ -5467,6 +5510,7 @@ fn one_pass(
         } else {
             f64::NAN
         },
+        shuffled_bpb,
         shuffled_ops_s: if passes.load {
             size as f64 / shuf_s
         } else {
@@ -10734,7 +10778,15 @@ mod tests {
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         let phase = |z: Option<ZState>| {
             let mut e = Telling { z, gets: 0 };
-            shuffled_load(&mut e, "supdb-nocachezpages", 1_000, &plan, &payload)
+            let counting = Counting::new(None, Path::new("."), None).unwrap();
+            shuffled_load(
+                &mut e,
+                "supdb-nocachezpages",
+                1_000,
+                &plan,
+                &payload,
+                &counting,
+            )
         };
         let covered = ZState {
             forced: true,

@@ -49,7 +49,7 @@ The workloads below, plus four floors. Each yields one or more quantities.
 | workload | shape | quantities |
 |---|---|---|
 | `load` | n keys in key order, 100-byte values, a commit per batch under the arm's guarantee | ops/s, device bytes written per byte stored, bytes on disk per byte stored, p99 µs of a commit |
-| `load-shuffled` | the same keys in shuffled order | ops/s, p99 µs of a commit |
+| `load-shuffled` | the same keys in shuffled order | ops/s, device bytes written per byte stored, p99 µs of a commit |
 | `load-put` | the `load` workload on a store of its own, each key written by the call that replaces a key's value: supdb's `put` where `load` appends, LMDB's and RocksDB's `put`, and LMDB's without `MDB_APPEND` | ops/s, p99 µs of a commit |
 | `read` | uniform point reads over the loaded set, on one thread and again on each of the class's reader-thread counts: two, doubling, one fewer than its cores | reads/s, p99 µs; reads/s per thread count |
 | `scan` | `size/100` scans of 100 entries, from uniform random starts, on one thread; `size` scans a thread again on each of the class's reader-thread counts | entries/s; entries/s per thread count |
@@ -484,6 +484,11 @@ the pass's percentiles and its thread's faults). So a bounded row's read
 p99 is read beside the pass's faults as a share of its reads before it
 is called the read path's.
 
+The shuffled load's device bytes are its write amplification: the window is
+the ordered load's, with the merges a `sync` leaves in flight waited for
+(`Engine::settle`) before it closes, so an engine that answers before its
+merges is charged for them.
+
 The load's two byte quantities are taken apart, and they are not the same
 question. Device bytes written per byte stored is a flow: the device's
 write counter across the load, what the engine made the disk do to take
@@ -509,7 +514,8 @@ from `/proc/self/io`, which counts pages the process dirtied: it charges a
 whole folio re-dirtied after a sync where the device writes the blocks that
 changed, it charges a page dropped dirty, which the device never sees, and
 it leaves out the journal. The sync ahead of the load moves the load's rate
-by no more than the sitting moves the shuffled load, which no sync reaches
+by no more than the sitting moves the shuffled load, which no sync reached
+then
 (`SUPDB_DEVBYTES_SYNC=after|both bench run --scale quick --reps 3 --passes
 load --out DIR`, alternated, at `dba6b69`).
 
@@ -714,9 +720,18 @@ pick.
 
 | guarantee | supdb | comparators |
 |---|---|---|
-| durable per batch | `supdb` (default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, and in the bounded roster `rocksdb-tuned-lz4` |
+| durable per batch | `supdb` (default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`; in core also `lmdb-writemap` and `rocksdb-plain`; in the bounded roster `lmdb-nordahead` for `lmdb`, and `rocksdb-tuned-lz4` |
 | buffered | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync` |
 | in memory until a checkpoint | `supdb-heldnoframes`, and in the bounded roster `supdb-heldpart`, where `faster` is built | `faster`, where it is built |
+
+`rocksdb-plain` is RocksDB on PlainTable files, its own form for a store
+that is all in memory: `rocksdb-tuned`'s write side, and tables a read
+reaches through a mapping and a hash of the whole key, with no block and no
+block cache between ("PlainTable Format" in RocksDB's wiki). Hashed so, the
+format keeps no order a scan could walk, so its scans and E have no cell.
+`lmdb-writemap` is `lmdb` with `MDB_WRITEMAP`: a commit is an `msync` of the
+map's own pages. Both are the comparator at its best where the store fits,
+and neither is in the bounded roster.
 
 `faster` is Microsoft's FASTER, its C++ store: the comparator a user would
 otherwise pick for point gets and puts alone, a hash index over a log that

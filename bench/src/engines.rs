@@ -7511,9 +7511,10 @@ pub struct Rocks {
 /// an ordered scan: the form that read faster for the engine in `multi`'s
 /// shape (`bench/DESIGN.md`). LMDB's duplicates did, at every quick rung
 /// or level; RocksDB's prefix seek read slower from ten to a hundred
-/// thousand keys, and RocksDB keeps the composite keys.
+/// thousand keys, and RocksDB keeps the composite keys, but on PlainTable
+/// files, which have no other order to read them in.
 pub fn multimap_form(arm: &str) -> bool {
-    arm.starts_with("lmdb")
+    arm.starts_with("lmdb") || arm == "rocksdb-plain"
 }
 
 /// The commits a RocksDB write buffer holds at least: the count at which
@@ -7832,11 +7833,7 @@ impl Rocks {
         // also need Get() to use whole key filters, leave it to true", and
         // the store's reads are by prefix); and a prefix Bloom filter over
         // the memtable (`memtable_prefix_bloom_size_ratio = 0.1`).
-        let prefix = if tuned && !plain {
-            sizing().prefix as usize
-        } else {
-            0
-        };
+        let prefix = if tuned { sizing().prefix as usize } else { 0 };
         if tuned {
             let mut bbo = rocksdb::BlockBasedOptions::default();
             let bound = sizing().bound.unwrap_or(0);
@@ -7904,7 +7901,11 @@ impl Rocks {
                 store_index_in_file: false,
             });
             o.set_allow_mmap_reads(true);
-            o.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(key));
+            // Under keys of several values the hash is of the key before its
+            // round, and the values are a run behind one slot.
+            if prefix == 0 {
+                o.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(key));
+            }
         }
         let db = rocksdb::DB::open(&o, path).map_err(|e| e.to_string())?;
         let read = rocks_read();
@@ -8588,7 +8589,8 @@ impl Engine for Lmdb {
             reopen_for_write: true,
             read_your_writes: true,
             ordered_scan: true,
-            write_calls: true,
+            // Written through the map, a page reaches the file by no call.
+            write_calls: !self.writemap,
         }
     }
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
@@ -9480,6 +9482,12 @@ use crate::row::Guarantee;
 /// shipping supdb configuration or the comparator a user would otherwise
 /// pick. Comparisons are made within a guarantee, never across one.
 ///
+/// LMDB and RocksDB each stand in it twice in the durable group: as a
+/// deployment configures them, and in the form their own documentation
+/// names for a store that fits in memory -- LMDB writing through its map
+/// (`MDB_WRITEMAP`), RocksDB on PlainTable files -- which is the harder
+/// one to read ahead of and is in no bounded roster, where neither fits.
+///
 /// `faster` is last, and in the roster where it is built (`cfg(faster)`,
 /// Linux x86-64): the store a user would otherwise pick for point gets and
 /// puts alone. Its guarantee is its own (`Guarantee::Memory`): a write is
@@ -9499,7 +9507,9 @@ macro_rules! roster {
             "supdb-nocache",
             "supdb-cache256",
             "lmdb",
+            "lmdb-writemap",
             "rocksdb-tuned",
+            "rocksdb-plain",
             "supdb-ingest",
             "lmdb-nosync",
             "rocksdb-tuned-nosync",
@@ -9508,13 +9518,13 @@ macro_rules! roster {
     };
 }
 #[cfg(faster)]
-pub const ARMS: [&str; 14] = ARMS_EVERYWHERE;
+pub const ARMS: [&str; 16] = ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const ARMS: [&str; 12] = roster!();
+pub const ARMS: [&str; 14] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 14] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 16] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -12450,8 +12460,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The two comparators opened in their engine's other form, by name and
-    /// in no roster: PlainTable files under RocksDB and LMDB's writable map.
+    /// The two comparators opened in their engine's other form, in the
+    /// in-core roster alone: PlainTable files under RocksDB and LMDB's
+    /// writable map.
     /// Each is durable, is opened as it is named for, reads back every
     /// value after its files are written and after a reopen, and answers
     /// nothing for a key it does not hold.
@@ -12464,7 +12475,7 @@ mod tests {
         let value = |i: u32| vec![i as u8; 1 + i as usize % 200];
         for arm in ["rocksdb-plain", "lmdb-writemap"] {
             assert_eq!(guarantee(arm), Some(Guarantee::Durable), "{arm}");
-            assert!(!ARMS.contains(&arm) && !OOC_ARMS.contains(&arm), "{arm}");
+            assert!(ARMS.contains(&arm) && !OOC_ARMS.contains(&arm), "{arm}");
             let dir = root.join(arm);
             let mut e = open(arm, &dir, 1).unwrap();
             assert_eq!(e.name(), arm);

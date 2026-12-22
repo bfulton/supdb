@@ -1351,11 +1351,13 @@ such citation to its commit.
   several threads that commit or are refused on a conflict, as RocksDB's
   `TransactionDB` does, where today one writer applies every batch.
   Builds on the conditional write.
-- [ ] **Reverse and bounded scans.** `scan` is forward from a start key
-  with a count. Add an end bound and reverse order, beside `scan_page`.
+- [ ] **Reverse scans.** Every scan runs forward: from a key with a
+  count (`scan`), to an end key (`scan_range`) or over a prefix
+  (`scan_prefix`). Add the reverse order.
 - [ ] **Range delete.** Deleting a key range without a tombstone per key.
 - [ ] **Batched point reads (`MultiGet`).** Several keys in one call, and a
-  workload for it.
+  workload for it, each comparator reading by its own form of the same:
+  RocksDB's `MultiGet`, FASTER with many reads pending at once.
 - [ ] **Column families.** Independent key spaces in one store, sharing
   its log and committed together.
 - [ ] **Wide columns.** Named columns within a key's value, read and
