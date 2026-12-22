@@ -1786,8 +1786,7 @@ impl Paged {
             // Every page of it mapped now: the pages are in memory already,
             // a memory file's are small, and a first touch through an empty
             // table maps sixteen of them a fault where a plain file's
-            // megabyte folios map one a fault (`CLAUDE.md`, the scan pass
-            // after a load).
+            // megabyte folios map one a fault.
             #[cfg(target_os = "linux")]
             // SAFETY: advice over the whole of a mapping this value owns.
             unsafe {
@@ -3692,7 +3691,7 @@ pub(crate) fn secret_aead<A: Aead + Send + Sync + 'static>(
     Ok(secret::Secret::place(make)?.map_ptr(|p| p as *mut DynAead))
 }
 
-/// Two store-buffering pairs (`CLAUDE.md`, "Concurrency") meet in the
+/// Two store-buffering pairs meet in the
 /// cache. Each side publishes and then reads what the other side
 /// publishes, with a sequentially consistent fence between the two, so
 /// that of the two sides one reads the other's publish:

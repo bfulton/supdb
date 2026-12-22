@@ -61,9 +61,9 @@ use std::sync::Arc;
 
 /// The token the stride form's two borrows of a mapping take, made in this
 /// module alone (its constructor is `pub(in crate::db::zfile)`), so that
-/// the compiler refuses either in any other module (`CLAUDE.md`, *The door and the wall*). A
-/// mapping as it lies (`MmapBytes::lend_whole_map`): all of a mapped file,
-/// which a page's first check is made over, and nothing of a mapping that
+/// the compiler refuses either in any other module (`docs/design.md`, *Under a
+/// key*). A mapping as it lies (`MmapBytes::lend_whole_map`): all of a mapped
+/// file, which a page's first check is made over, and nothing of a mapping that
 /// lends by the piece. And a mapping's whole range
 /// (`MmapBytes::lend_asked_map`): what a stride file's readers index at
 /// their offsets, each page of it after the page's check, which for a file

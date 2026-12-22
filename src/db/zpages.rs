@@ -3400,12 +3400,11 @@ impl ZFence {
     /// `from` was found for -- a batch of keys in key order, each resolved
     /// from the entry before -- so a run of keys that share an entry costs a
     /// compare or two each where the search from the top costs the fence's
-    /// depth in cold lines (`CLAUDE.md`, a batch resolved in arrival
-    /// order): `from` itself where the key is still at or above its key and
-    /// below the next entry's, else a gallop forward from `from` and a
-    /// search over the span the gallop bracketed. A key below entry `from`'s,
-    /// or a `from` past the last entry, is searched from the top. The same
-    /// answer as `entry_of` for every key and every `from`.
+    /// depth in cold lines: `from` itself where the key is still at or above
+    /// its key and below the next entry's, else a gallop forward from `from`
+    /// and a search over the span the gallop bracketed. A key below entry
+    /// `from`'s, or a `from` past the last entry, is searched from the top.
+    /// The same answer as `entry_of` for every key and every `from`.
     pub fn entry_of_from(&self, key: &[u8], from: usize) -> Option<usize> {
         let n = self.len();
         if from >= n || key.is_empty() {

@@ -180,7 +180,7 @@ use std::path::Path;
 /// whole borrow of a mapping as it lies is written here, where the index takes its
 /// checksum over a mapped file and reads its heads where they lie, and asks
 /// a paged mapping by the piece; the compiler refuses it in any other
-/// module (`CLAUDE.md`, *The door and the wall*).
+/// module (`docs/design.md`, *Under a key*).
 pub(crate) mod lend_seal {
     pub struct Token(());
 

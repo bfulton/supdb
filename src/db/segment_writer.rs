@@ -12,7 +12,7 @@ use super::*;
 /// before the boundary writes what there is, and the direct segment's
 /// commits do that by design. The WAL recycler met the folio rule from
 /// the other side, a folio sized by a write far larger than the commits
-/// after it (`CLAUDE.md`).
+/// after it.
 pub(super) struct AlignedWriter {
     pub(super) file: vault::File,
     /// A piece of the file's bytes, a mapping of its own where the store

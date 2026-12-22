@@ -521,9 +521,9 @@ fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
 }
 
 /// A frame of a kind this release does not read is walked past by its
-/// length and judged by its batch (F10 of the format review): in a
-/// batch whose commit frame and CRC verify it is a newer release's
-/// frame, refused as one, in words, wherever the batch stands -- read
+/// length and judged by its batch: in a batch whose commit frame and CRC
+/// verify it is a newer release's frame, refused as one, in words,
+/// wherever the batch stands -- read
 /// as the log's end, the batch and every acknowledged one behind it
 /// were dropped with nothing said. In a batch that does not verify it
 /// is the log's end, as any byte there is.

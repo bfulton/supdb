@@ -312,7 +312,7 @@ fn batch_fits_each(items: &[(&[u8], &[u8])]) -> bool {
         .all(|&(k, v)| k.len() <= MAX_KEY_LEN && v.len() <= MAX_VALUE_LEN)
 }
 
-/// F9 of the format review: the longest record a write takes is the one
+/// The longest record a write takes is the one
 /// whose log frame's 32-bit length holds it, and no value's length is the
 /// live table's tombstone word. A value of `u32::MAX` bytes -- the bound
 /// before, which every write took -- named a frame whose length wrapped,

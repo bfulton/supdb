@@ -467,8 +467,7 @@ pub enum ZPages {
     /// (`docs/measurements.md`, "The controller"). The default: in memory
     /// it runs its tick on the segment work's thread, counts nothing and
     /// builds nothing, and a read pays the hooks' loads and branches,
-    /// twelve instructions by callgrind (`CLAUDE.md`, a hook priced behind
-    /// its flag).
+    /// twelve instructions by callgrind.
     #[default]
     Auto,
 }

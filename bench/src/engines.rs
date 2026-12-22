@@ -5157,8 +5157,7 @@ thread_local! {
 /// `RefCell` before, a borrow flag, the vector's length and capacity and
 /// a call into libc's copy with a run-time length on every value, 25
 /// instructions of a point read's 539, which FASTER's arm, copying a
-/// constant hundred bytes into an array of its own, never paid
-/// (`bench/CLAUDE.md`).
+/// constant hundred bytes into an array of its own, never paid.
 #[inline]
 fn consume(v: &[u8]) -> usize {
     const N: usize = crate::run::VALUE_SIZE;
@@ -7428,7 +7427,7 @@ impl Engine for Supdb {
     /// answered before the merge of the pieces it leaves, which ran on
     /// into the lag sweep's points beside the bursts, and the buffered
     /// arm's one-percent burst read one rep in six at a third of its rate
-    /// for it (`CLAUDE.md`, the sweep's first point). The pieces the
+    /// for it. The pieces the
     /// background leaves below its trigger still stand after this, and
     /// the `lagcounters` line counts them.
     fn settle(&mut self) -> Res<()> {
@@ -11076,7 +11075,7 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
 /// FASTER has no ordered scan, and its arm does not reopen a store. When
 /// the arm was first added the check was made to skip those two axes for
 /// every arm, which let it sit in the buffered group, whose promise it
-/// does not keep (`bench/CLAUDE.md`); the axes are skipped for nobody
+/// does not keep; the axes are skipped for nobody
 /// now, and excused for the one arm that cannot have them, in the group
 /// whose promise is its own.
 ///
@@ -13010,8 +13009,7 @@ mod tests {
     /// set over `supdb-nocache`: named, durable like it, opened under its
     /// name by the dispatch, and opened on options that differ from
     /// `supdb-nocache`'s in `point_via_ord` alone among the read path's and
-    /// the policy's (`CLAUDE.md`: an arm that keeps an old shape keeps
-    /// that shape's other settings with it). And the path is taken: the
+    /// the policy's. And the path is taken: the
     /// same keys written and read through each, the arm's reads are
     /// answered through the partition's ordered index and the base's are
     /// not, and the counters a pairing prints say so, for the writer's
@@ -13143,8 +13141,7 @@ mod tests {
     /// over `supdb-nocache`: named, durable like it, opened under its name
     /// by the dispatch, and opened on options that differ from
     /// `supdb-nocache`'s in `Options::zpages` alone, the floor under which
-    /// a partition is left raw included (`CLAUDE.md`: an arm that keeps an
-    /// old shape keeps that shape's other settings with it). And the form
+    /// a partition is left raw included. And the form
     /// is used: the same keys written and read through each, the arm's
     /// partition is given its form file by its `sync` and its reads are
     /// answered from it, the base's are not, for the writer's own handle

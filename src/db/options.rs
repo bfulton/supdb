@@ -889,8 +889,7 @@ pub struct Options {
     /// keys under 640 MiB, started at half the cache the builder met a
     /// backlog of eight to twelve partitions as the cache first gave back
     /// and the store read in two shapes, by whether the selector's
-    /// crossing came inside the load (`CLAUDE.md`, a line drawn on the page
-    /// cache); at a quarter, in one.
+    /// crossing came inside the load; at a quarter, in one.
     #[doc(hidden)]
     pub zpages_land_cache_pct: u32,
     /// The crossing asks for the raw pages of the partitions

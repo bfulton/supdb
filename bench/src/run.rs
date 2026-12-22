@@ -1714,9 +1714,8 @@ pub struct Resume {
 /// reads a seventh slower than the same load after any other arm's --
 /// the same code, 9.8 ms against 8.1 to 8.7 with four arms of one load
 /// path set after LMDB's, FASTER's, RocksDB's and each other's passes in
-/// one run, whichever of the four stood where (`bench/CLAUDE.md`, a
-/// predecessor every rep). So a row compared `supdb` after FASTER with
-/// `rocksdb-tuned` after LMDB, in every rep of every rung.
+/// one run, whichever of the four stood where. So a row compared `supdb` after
+/// FASTER with `rocksdb-tuned` after LMDB, in every rep of every rung.
 ///
 /// Rep `r` starts at arm `r - 1` and steps by the `r - 1`th of the strides
 /// that share no factor with the arm count, each a permutation: with
@@ -4886,11 +4885,10 @@ fn one_pass(
     // is a few milliseconds at the small rungs, and a threaded pass that
     // short is within the host's own unevenness between vCPUs: its span
     // is the slowest thread's, and the slowest thread was whichever vCPU
-    // the host had shorted, for every engine alike (bench/CLAUDE.md, the
-    // vCPU entry). The read cells, tens of milliseconds, are tight in
-    // every row; the scans run as long now. Every start is at least
-    // `scan_len` below the top, so every scan walks `scan_len` loaded
-    // entries.
+    // the host had shorted, for every engine alike. The read cells, tens of
+    // milliseconds, are tight in every row; the scans run as long now. Every
+    // start is at least `scan_len` below the top, so every scan walks
+    // `scan_len` loaded entries.
     // With `SUPDB_SCAN_COUNTERS` set, the store's counters around each
     // threaded scan pass, here and after the mixes, as `SUPDB_MIX_COUNTERS`
     // reads them around a mix: one `scancounters` line a pass on stderr,
@@ -6410,7 +6408,7 @@ fn lag_sweep_w<const N: usize>(
             // against a paced share of a hundredth of the partitions'
             // keys, which the pieces still unmerged undercounted, so the
             // burst crossed the share at its last commits and held for a
-            // pass the merge had made long (`CLAUDE.md`). The pieces the
+            // pass the merge had made long. The pieces the
             // background leaves below its trigger still stand here, in
             // some reps and not others, and `lagcounters` counts them.
             e.sync()?;
@@ -8769,11 +8767,10 @@ impl Drop for FreshPages {
 /// scanning the store a hundred times over push out of the last-level
 /// cache what scans never read, a point read's slot table among it, and
 /// the first touches of the mix after them wait on memory where the arm
-/// with no scans has its index in the cache (`bench/CLAUDE.md`, the pass
-/// an arm skips). A lag point's burst follows the scans of the point
-/// before, or for FASTER the burst before, and is not read through: the
-/// scanning arm's bursts read the same with or without it, and FASTER's
-/// read a half to two thirds faster after one, so there it would be a
+/// with no scans has its index in the cache. A lag point's burst follows the
+/// scans of the point before, or for FASTER the burst before, and is not read
+/// through: the scanning arm's bursts read the same with or without it, and
+/// FASTER's read a half to two thirds faster after one, so there it would be a
 /// condition added and not one taken away. `SUPDB_REWARM` prices it,
 /// never set for a row: `none`, or the places to read through at,
 /// comma-separated, of `mixes`, `scrambled` and `lag`.

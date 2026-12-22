@@ -516,7 +516,7 @@ impl StoreCipher {
 /// (`Db::hand_over_upkeep`) -- carried their clone inline, whose registers
 /// moved the clear store's path by five instructions a clone when a field
 /// of a cipher's was added. Here what a cipher holds costs a store in the
-/// clear nothing (`CLAUDE.md`, the clear pays nothing for encryption).
+/// clear nothing.
 impl Clone for StoreCipher {
     #[inline(never)]
     fn clone(&self) -> StoreCipher {
