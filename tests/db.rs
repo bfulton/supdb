@@ -468,6 +468,135 @@ fn a_cursor_hands_over_what_the_scan_does() {
     check(&r, "a reader handle");
 }
 
+/// What a scan with an end hands over is what the plain scan does cut at the
+/// end: over the live table, segments with the table over them, deletes,
+/// the empty key and keys of `0xff` bytes, at limits either side of a page,
+/// for ends inside, at and past the keys, and for prefixes that name one
+/// key, many and none.
+#[test]
+fn a_scan_with_an_end_hands_over_the_plain_scan_cut_there() {
+    let d = scratch("rangescan");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    let cut = |r: &Reader, from: &[u8], limit: usize, within: &dyn Fn(&[u8]) -> bool| {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut out = scan_all(r, from, usize::MAX);
+        out.retain(|(k, _)| {
+            if within(k) && keys.last() != Some(k) {
+                keys.push(k.clone());
+            }
+            within(k) && keys.len() <= limit
+        });
+        (keys.len().min(limit), out)
+    };
+    let check = |r: &Reader, at: &str| {
+        let mut longest = 0;
+        for limit in [0, 1, 15, 16, 17, 48, 49, 1500, usize::MAX] {
+            for (from, to) in [
+                (&b""[..], &b"\0"[..]),
+                (b"", b"c000010"),
+                (b"c000003x", b"c000019"),
+                (b"c000100", b"c002345"),
+                (b"c000100", b"c000100"),
+                (b"c000200", b"c000100"),
+                (b"c002990", &[0xff; 3]),
+                (b"c002990", &[0xff; 9]),
+            ] {
+                let (n, want) = cut(r, from, limit, &|k| k < to);
+                let mut got = Vec::new();
+                let f = &mut |k: &[u8], v: &[u8]| got.push((k.to_vec(), v.to_vec()));
+                assert_eq!(r.scan_range(from, to, limit, kv(f)).unwrap(), n);
+                assert!(got == want, "{at}: {from:?} to {to:?}, limit {limit}");
+                longest = longest.max(n);
+            }
+            for prefix in [
+                &b""[..],
+                b"c",
+                b"c0001",
+                b"c000123",
+                b"c0001234",
+                b"b",
+                &[0xff],
+                &[0xff; 4],
+                &[0xff; 5],
+            ] {
+                let (n, want) = cut(r, prefix, limit, &|k| k.starts_with(prefix));
+                let mut got = Vec::new();
+                let f = &mut |k: &[u8], v: &[u8]| got.push((k.to_vec(), v.to_vec()));
+                assert_eq!(r.scan_prefix(prefix, limit, kv(f)).unwrap(), n);
+                assert!(got == want, "{at}: prefix {prefix:?}, limit {limit}");
+            }
+        }
+        assert!(longest > 1500, "{at}: the premise, a range of many pages");
+    };
+    for i in 0..3000 {
+        db.append(&ckey(i), format!("a{i}").as_bytes());
+        if i % 7 == 0 {
+            db.append(&ckey(i), format!("b{i}").as_bytes());
+        }
+    }
+    db.append(b"", b"empty");
+    db.append(&[0xff; 4], b"ff");
+    db.append(b"zebra", b"z");
+    db.commit().unwrap();
+    check(&db, "the live table");
+    db.seal().unwrap();
+    db.settle().unwrap();
+    for i in (0..3000).step_by(5) {
+        db.delete(&ckey(i));
+        if i % 2 == 0 {
+            db.append(&ckey(i), format!("c{i}").as_bytes());
+        }
+    }
+    db.commit().unwrap();
+    check(&db, "segments under the table");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    check(&db, "flushed");
+    check(&db.reader().unwrap(), "a reader handle");
+}
+
+/// A range longer than a page is of one state: the writer deletes every key
+/// while the callback is at the range's first, and the range goes on over
+/// the store as it began, under a move of the handle's isolation too.
+#[test]
+fn a_scan_with_an_end_reads_one_state() {
+    let d = scratch("rangestate");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    for i in 0..3000 {
+        db.append(&ckey(i), b"old");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    let mut keys = 0u32;
+    let n = h
+        .scan_range(
+            b"c",
+            b"d",
+            usize::MAX,
+            kv(&mut |k, v| {
+                assert_eq!((k, v), (&ckey(keys)[..], &b"old"[..]));
+                if keys == 0 {
+                    for i in 0..3000 {
+                        db.delete(&ckey(i));
+                    }
+                    db.append(b"cc", b"new");
+                    db.commit().unwrap();
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                    h.snapshot();
+                    assert_eq!(scan_all(&h, b"", 9), [(b"cc".to_vec(), b"new".to_vec())]);
+                }
+                keys += 1;
+            }),
+        )
+        .unwrap();
+    assert_eq!((n, keys), (3000, 3000));
+    h.release();
+    assert_eq!(scan_all(&h, b"", 9), [(b"cc".to_vec(), b"new".to_vec())]);
+}
+
 /// A cursor hands over its one state from its making to its end: what the
 /// writer commits, seals and settles between two of its values, inside a
 /// page and between pages, it does not see, and the keys the writer
@@ -12174,6 +12303,79 @@ fn an_ordered_load_goes_straight_into_segments() {
         let db = Db::open(&d, opts).unwrap();
         m.check(&db, "reopened after close");
     }
+}
+
+/// Puts in key order are ordered ingest as appends are: they go straight
+/// into segments and the WAL takes nothing of them. A put at the greatest
+/// key, staged or committed, still replaces what it holds, as does one
+/// below it, one after the key's delete, and one above a deleted greatest
+/// key; and the store reopens to the same.
+#[test]
+fn puts_in_key_order_go_straight_into_segments() {
+    let d = scratch("direct-put");
+    let opts = Options {
+        direct_puts: true,
+        seal_bytes: 32 << 10,
+        partition_bytes: Some(256 << 10),
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut m: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let check = |db: &Db, m: &BTreeMap<Vec<u8>, Vec<u8>>, at: &str| {
+        let want: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert!(scan_all(db, b"", usize::MAX) == want, "{at}: the scan");
+        for (k, v) in m {
+            assert_eq!(read_vec(db, k), vec![v.clone()], "{at}: {k:?}");
+        }
+    };
+    let put = |db: &mut Db, m: &mut BTreeMap<Vec<u8>, Vec<u8>>, i: u32, v: &str| {
+        db.put(&ckey(i), v.as_bytes());
+        m.insert(ckey(i), v.as_bytes().to_vec());
+    };
+    for i in 0..6000 {
+        put(&mut db, &mut m, i, &format!("value-{i:030}"));
+        if i % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    let batch: Vec<_> = (6000..6100).map(ckey).collect();
+    let items: Vec<(&[u8], &[u8])> = batch.iter().map(|k| (&k[..], &b"batched"[..])).collect();
+    db.put_batch(&items);
+    m.extend(batch.iter().map(|k| (k.clone(), b"batched".to_vec())));
+    db.commit().unwrap();
+    let (_, _, written) = db.wal_durable();
+    assert!(written <= 8 + 16, "the WAL took {written} bytes");
+    check(&db, &m, "a load of puts");
+    // The greatest key again, staged in the run and then committed there.
+    put(&mut db, &mut m, 7000, "first");
+    put(&mut db, &mut m, 7000, "second");
+    check(&db, &m, "the greatest put twice in a batch");
+    db.commit().unwrap();
+    put(&mut db, &mut m, 7000, "third");
+    db.commit().unwrap();
+    check(&db, &m, "the greatest put again");
+    // From a run: a committed greatest replaced, and a key below it.
+    db.flush().unwrap();
+    let before = db.wal_durable().2;
+    put(&mut db, &mut m, 7001, "run");
+    db.commit().unwrap();
+    assert_eq!(db.wal_durable().2, before, "the premise, a run open");
+    put(&mut db, &mut m, 7001, "over the run");
+    put(&mut db, &mut m, 5, "below");
+    db.commit().unwrap();
+    check(&db, &m, "replaced out of a run");
+    db.delete(&ckey(7001));
+    put(&mut db, &mut m, 7001, "after its delete");
+    db.delete(&ckey(7002));
+    put(&mut db, &mut m, 7002, "a deleted greatest");
+    put(&mut db, &mut m, 7003, "above it");
+    db.commit().unwrap();
+    check(&db, &m, "beside deletes");
+    drop(db);
+    let mut db = Db::open(&d, opts).unwrap();
+    check(&db, &m, "reopened");
+    db.flush().unwrap();
+    check(&db, &m, "flushed");
 }
 
 /// A direct segment's crash windows, emulated on the file a dropped store

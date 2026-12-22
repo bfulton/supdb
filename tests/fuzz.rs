@@ -3133,6 +3133,37 @@ fn paged_check(
             ),
         );
     }
+    // The same model through scans with an end: from a key of it to another,
+    // and under a prefix of one, `page` picking which.
+    if let Some(k) = want.keys().nth(page % want.len().max(1)) {
+        let to = want.keys().nth(page * 7 % want.len()).expect("a key");
+        let prefix = &k[..k.len().min(page % 4)];
+        let mut ends: [Model; 2] = Default::default();
+        let [range, under] = &mut ends;
+        let add = |m: &mut Model, k: &[u8], v: &[u8]| {
+            m.entry(k.to_vec()).or_default().push(v.to_vec());
+        };
+        let n = [
+            src.scan_range(k, to, usize::MAX, common::kv(&mut |k, v| add(range, k, v)))
+                .unwrap(),
+            src.scan_prefix(prefix, usize::MAX, common::kv(&mut |k, v| add(under, k, v)))
+                .unwrap(),
+        ];
+        let cut = |within: &dyn Fn(&[u8]) -> bool| -> Model {
+            let kept = want.iter().filter(|(k, _)| within(k));
+            kept.map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let wants = [
+            cut(&|x| x >= &k[..] && x < &to[..]),
+            cut(&|x| x.starts_with(prefix)),
+        ];
+        for (what, i) in [("a range", 0), ("a prefix", 1)] {
+            if ends[i] != wants[i] || n[i] != wants[i].len() {
+                let diff = model_diff(&ends[i], &wants[i]);
+                fail(fails, format!("{name}: {what} of {} keys: {diff}", n[i]));
+            }
+        }
+    }
     let mut met = [false; 3];
     for (k, _) in model.iter().filter(|(_, v)| v.is_empty()) {
         let [unsealed, piece, part] = src.holders_of(k);

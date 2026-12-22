@@ -888,6 +888,7 @@ fn base() -> Options {
         seal_bytes: 4 << 10,
         partition_bytes: Some(8 << 10),
         sync: SyncPolicy::Always,
+        direct_puts: true,
         ..common::options()
     }
 }
@@ -5483,7 +5484,12 @@ struct LivesCut {
 fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool, records: usize) -> LivesCut {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
-    let opts = every(n);
+    let opts = Options {
+        // A history for the log keeps its first key there too, which is
+        // above every key of an empty store.
+        direct_puts: ordered,
+        ..every(n)
+    };
     let total: usize = lives.iter().sum();
     let mut i = 0;
     let mut open_log_syncs = 0;

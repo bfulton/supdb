@@ -1,5 +1,5 @@
 #!/bin/sh
-# The seal's red input (forms.md R2, plan G1-7), run by the lint group of
+# The seal's red input (`CLAUDE.md`, *The door and the wall*), run by the lint group of
 # scripts/check.sh after the door. The read path's lend of a section on the
 # bounds check alone, which a source that lends by the piece refuses
 # (`Bytes::lend_at`), takes a token only `blob` can make
@@ -26,7 +26,7 @@
 # method is gone). The copy stands inside the repository, under
 # target/seal-red, so cargo reads the configuration the gate reads, and is
 # removed at the end, pass or fail, with its builds. Outside the crate the
-# same borrows are held by the doctests of src/lib.rs, each beside a twin
+# same borrows are held by the doctests of src/not_lent.rs, each beside a twin
 # that compiles.
 #
 #   sh scripts/seal-red.sh    # prints `seal red: ok`

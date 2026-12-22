@@ -145,6 +145,7 @@ const FORM: &[&str] = &[
     "src/flatindex.rs",
     "src/format.rs",
     "src/index.rs",
+    "src/not_lent.rs",
     "src/ordindex.rs",
     "src/reserve.rs",
     "src/sync.rs",
@@ -153,8 +154,8 @@ const FORM: &[&str] = &[
 
 /// The vault's functions that are the door every file operation of the
 /// engine goes through, a plain store's included, and so name no cipher:
-/// forms.md R0's verbs, the plain I/O verbs beside them, the directory's
-/// guards and fsync counters, a party's held handle on a directory or a
+/// the words a failure's error is made with, the plain I/O verbs, the
+/// directory's guards and fsync counters, a party's held handle on a directory or a
 /// file for its syncs (`HeldDir`, `Watch`) and a test's mark of a failed
 /// sync on one, the table of a store kept in one file by
 /// its directory -- a plain store's (`one_under`) or whichever store's
@@ -228,7 +229,7 @@ const DOOR: &[&str] = &[
     "unmarked",
 ];
 
-/// The stages a line may name (forms.md section 4, design.md section 10).
+/// The stages a line may name.
 const STAGES: &[&str] = &[
     "G1",
     "G3",
@@ -5182,7 +5183,7 @@ fn a_check_that_stops_running_in_ci_is_seen() {
 }
 
 // ---------------------------------------------------------------------------
-// The seal's tokens (forms.md R2, plan G1-7). The compiler refuses a whole
+// The seal's tokens (`CLAUDE.md`, *The door and the wall*). The compiler refuses a whole
 // borrow outside its reader because only that reader can make the token the
 // borrow takes; what the compiler cannot see is the token's own module
 // growing a second way to make one (a derive, an impl, a function that
@@ -5293,7 +5294,7 @@ fn seal_rows(t: &str) -> Vec<Vec<&str>> {
 /// What a failure tells its author to do.
 const SEAL_HELP: &str = "A line above names a word of the seal outside the sites that may. A \
 reader that holds a mapped file or a section whole answers nothing under a cipher unless it \
-has an arm by the piece (forms.md R2; CLAUDE.md, the paragraph on the seal): such a reader is \
+has an arm by the piece (CLAUDE.md, The door and the wall): such a reader is \
 a scope added to SEAL_CALLS in tests/source.rs, in review. Anything else asks the source for \
 its bytes with `slice_at`, which every kind of source answers.";
 
@@ -6154,7 +6155,7 @@ fn a_seals_token_made_another_way_fails() {
             for w in [
                 "names a word of the seal outside the sites that may",
                 "a mapped file or a section whole answers nothing under a cipher unless it has an arm by the piece",
-                "forms.md R2",
+                "The door and the wall",
                 "SEAL_CALLS in tests/source.rs",
                 "`slice_at`",
             ] {
@@ -7003,9 +7004,11 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
             s == scope
                 && *i >= from
                 && (l.flat.contains(".end_slow(")
-                    || guards
-                        .iter()
-                        .any(|g| l.flat.contains(&format!("{g}.finish("))))
+                    || guards.iter().any(|g| {
+                        ["finish", "finish_apart"]
+                            .iter()
+                            .any(|end| l.flat.contains(&format!("{g}.{end}(")))
+                    }))
         })
     };
     for name in RECORD_READS {

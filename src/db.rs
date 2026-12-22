@@ -169,6 +169,18 @@ fn err(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
 
+/// A call refused as asked (`ErrorKind::Refused`): the caller's to change,
+/// with nothing wrong with the store's bytes.
+fn misuse(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
+}
+
+/// Options this release does not make a store under
+/// (`ErrorKind::Unsupported`).
+fn unsupported(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, msg)
+}
+
 /// The longest key a store or a segment holds, in bytes: a record names
 /// its key's length in a 16-bit word. Every write refuses a longer one.
 pub const MAX_KEY_LEN: usize = u16::MAX as usize;
@@ -1879,6 +1891,13 @@ pub struct Options {
     /// the comparison arm.
     #[doc(hidden)]
     pub direct_ingest: bool,
+    /// A put of a key above the store's greatest is written as an append
+    /// is, since there is nothing there for it to replace: it may open a
+    /// run of ordered ingest or go into the open one, and in the log it is
+    /// one frame. `false` is the path before it, every put a delete's frame
+    /// and an append's in the log, kept as the comparison arm.
+    #[doc(hidden)]
+    pub direct_puts: bool,
     /// How the store writes its segments (`SegmentOptions`): the block size,
     /// the checksums and the write piece a seal's and a merge's writers use.
     /// Its `seed` is the store's to draw, each file its own as it is
@@ -5816,6 +5835,7 @@ impl Default for Options {
             seal_bytes: 32 << 20,
             seal_max_pct: 10,
             direct_ingest: true,
+            direct_puts: true,
             segment: SegmentOptions::default(),
             hash_seed: None,
             idle_sleep: true,
@@ -25595,6 +25615,106 @@ mod inputs_bytes_read {
     }
 }
 
+/// The bytes of segments below which an open keeps to its own thread: a
+/// section is checked at some gigabytes a second, so a thread's start is
+/// worth its price from a few milliseconds of them. The tests' stores are
+/// small, and are opened by several threads whatever they hold.
+const OPEN_ALONE_BYTES: u64 = 16 << 20;
+
+/// The threads an open of `live` runs on, itself among them.
+fn open_threads(dir: &Path, live: &[String]) -> usize {
+    if live.len() < 2 {
+        return 1;
+    }
+    // A length the open cannot read is answered by the segment's own open.
+    let bytes: u64 = live
+        .iter()
+        .map(|n| vault::len(dir.join(n)).unwrap_or(0))
+        .sum();
+    if bytes < OPEN_ALONE_BYTES && !cfg!(feature = "testing") {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(live.len())
+        .min(8)
+}
+
+/// `f` of every job, answered in the jobs' order, by `threads` threads, this
+/// one among them, each taking the next job not taken. A thread that cannot
+/// start leaves its share to the others. After a job that fails no later
+/// one is begun, so the first failure in the answers is the one a single
+/// thread would have met: every job before it was begun, and is answered.
+fn in_order<J: Default + Send, T: Send>(
+    threads: usize,
+    jobs: &[std::sync::Mutex<J>],
+    f: impl Fn(J) -> Result<T> + Sync,
+) -> Vec<Result<T>> {
+    let turn = OpenTurn::default();
+    let mut done = std::thread::scope(|s| {
+        let help = || {
+            let _covered = vault::counted("joined by the open, before there is a store");
+            turn.take(jobs, &f)
+        };
+        let helpers: Vec<_> = (1..threads)
+            .map_while(|_| {
+                std::thread::Builder::new()
+                    .name("supdb-open".into())
+                    .spawn_scoped(s, help)
+                    .ok()
+            })
+            .collect();
+        let mut done = turn.take(jobs, &f);
+        for h in helpers {
+            match h.join() {
+                Ok(more) => done.extend(more),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        }
+        done
+    });
+    done.sort_unstable_by_key(|&(at, _)| at);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// `in_order` on this thread alone, for a job that reads what only this
+/// thread may.
+fn in_order_here<J: Default, T>(
+    jobs: &[std::sync::Mutex<J>],
+    f: impl Fn(J) -> Result<T>,
+) -> Vec<Result<T>> {
+    let done = OpenTurn::default().take(jobs, f);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Which of `in_order`'s jobs is next, and whether one has failed.
+#[derive(Default)]
+struct OpenTurn {
+    next: std::sync::atomic::AtomicUsize,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl OpenTurn {
+    fn take<J: Default, T>(
+        &self,
+        jobs: &[std::sync::Mutex<J>],
+        f: impl Fn(J) -> Result<T>,
+    ) -> Vec<(usize, Result<T>)> {
+        let mut done = Vec::new();
+        while !self.failed.load(AtomicOrdering::Relaxed) {
+            let at = self.next.fetch_add(1, AtomicOrdering::Relaxed);
+            let Some(job) = jobs.get(at) else { break };
+            let job = std::mem::take(&mut *job.lock().unwrap_or_else(|e| e.into_inner()));
+            let r = f(job);
+            if r.is_err() {
+                self.failed.store(true, AtomicOrdering::Relaxed);
+            }
+            done.push((at, r));
+        }
+        done
+    }
+}
+
 fn check_options(opts: &Options) -> Result<()> {
     // A record no output can hold alone, its key the longest and its run
     // inline, which no cut ahead of a key can help (`Emitter::cut`): the
@@ -25603,7 +25723,7 @@ fn check_options(opts: &Options) -> Result<()> {
     match record_most(opts.inline_bytes) {
         Some(most) if most <= cap => {}
         most => {
-            return Err(err(&format!(
+            return Err(unsupported(&format!(
                 "inline_bytes {} makes a record of a key of {MAX_KEY_LEN} bytes take {} bytes, \
                  past the key section's limit of {cap} bytes",
                 opts.inline_bytes,
@@ -25612,7 +25732,7 @@ fn check_options(opts: &Options) -> Result<()> {
         }
     }
     if !opts.held_frames && !matches!(opts.sync, SyncPolicy::Explicit) {
-        return Err(err(
+        return Err(unsupported(
             "held_frames off is a held log's shape: only SyncPolicy::Explicit keeps no frames",
         ));
     }
@@ -25621,13 +25741,13 @@ fn check_options(opts: &Options) -> Result<()> {
             || opts.scan_block_cache
             || opts.upkeep != Upkeep::Inline)
     {
-        return Err(err(
+        return Err(unsupported(
             "put_in_place overwrites a live table's values under the writer alone: \
              it needs SyncPolicy::Explicit, Upkeep::Inline, and scan_block_cache off",
         ));
     }
     if opts.one_file && opts.manifest_pending {
-        return Err(err(
+        return Err(unsupported(
             "one_file needs a manifest that names a segment only after its sync: \
              manifest_pending off",
         ));
@@ -25641,13 +25761,67 @@ fn check_options(opts: &Options) -> Result<()> {
             || opts.adaptive_shape
             || opts.upkeep != Upkeep::Inline)
     {
-        return Err(err(
+        return Err(unsupported(
             "shared_writers writes the live table from every thread with nothing logged: \
              it needs SyncPolicy::Explicit with held_frames off, Upkeep::Inline, and \
              scan_block_cache, direct_ingest, put_in_place and adaptive_shape off",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod open_in_order {
+    use super::*;
+
+    fn jobs(n: usize) -> Vec<std::sync::Mutex<usize>> {
+        (0..n).map(std::sync::Mutex::new).collect()
+    }
+
+    /// The answers stand in the jobs' order whichever thread made each, and
+    /// each job is done once. The first job waits for a job another thread
+    /// begins, so more than one thread is at work.
+    #[test]
+    fn the_answers_are_in_the_jobs_order_from_several_threads() {
+        let begun = std::sync::Barrier::new(2);
+        let me = std::thread::current().id();
+        let got = in_order(4, &jobs(100), |i| {
+            if i < 2 {
+                begun.wait();
+            }
+            Ok((i, std::thread::current().id()))
+        });
+        let got: Vec<_> = got.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            got.iter().map(|g| g.0).collect::<Vec<_>>(),
+            (0..100).collect::<Vec<_>>()
+        );
+        assert!(got.iter().any(|g| g.1 != me), "the premise: a helper");
+    }
+
+    /// Of two jobs that fail, the earlier is the first failure answered
+    /// though the later fails first, and no job after them all is begun.
+    #[test]
+    fn the_first_failure_is_the_earliest_jobs() {
+        let late = std::sync::Barrier::new(2);
+        let got = in_order(2, &jobs(1000), |i| match i {
+            0 => {
+                late.wait();
+                Err(err("the earlier"))
+            }
+            1 => {
+                late.wait();
+                Err(err("the later"))
+            }
+            _ => Ok(i),
+        });
+        let first = got.iter().find_map(|r| r.as_ref().err()).unwrap();
+        assert!(first.to_string().contains("the earlier"), "{first}");
+        assert!(got.len() < 1000, "every job was begun past a failure");
+        let got = in_order_here(&jobs(5), |i| if i == 3 { Err(err("3")) } else { Ok(i) });
+        assert_eq!(got.len(), 4);
+        assert!(got[3].is_err());
+    }
 }
 
 /// The live segment set, named atomically.
@@ -29177,6 +29351,9 @@ impl Drop for Unlent {
 /// the most a scan of any length keeps the cache from giving back.
 const SCAN_REST: usize = 1024;
 
+/// The keys of the first page of a scan with an end (`Reader::scan_below`).
+const RANGE_PAGE: usize = 16;
+
 /// The steps of a merge's walk between two rests of its hold on the
 /// store's cache (`merge_ranks`): what a step reads stays lent until the
 /// next rest, so this many keys' records and values are the most a merge
@@ -31214,6 +31391,46 @@ fn prefetch_form(form: &Cached) {
 /// the partition its build read and no other (`KeySeq`): the walk's start takes the entry by its rank on
 /// that answer alone (`Reader::splice_run`'s compare covers the patch, so no
 /// store state the tests build tells the two apart there).
+/// A scan that ends at a key walks a page at a time and stops in the page
+/// its end is in: what it walks past the end is counted, since its answer is
+/// the same however far it goes on.
+#[cfg(test)]
+mod range_walk {
+    use super::*;
+
+    #[test]
+    fn a_scan_stops_in_the_page_its_end_is_in() {
+        let d = std::env::temp_dir().join(format!("supdb-next-rangewalk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(&d, Options::default()).unwrap();
+        let key = |i: u32| format!("k{i:06}").into_bytes();
+        for i in 0..20_000 {
+            db.append(&key(i), b"v");
+        }
+        db.commit().unwrap();
+        for kept in [0, 1, 15, 16, 17, 100, 5000] {
+            let to = key(1000 + kept);
+            let asked = std::cell::Cell::new(0usize);
+            let past = std::cell::Cell::new(0usize);
+            let within = |k: &[u8]| {
+                asked.set(asked.get() + 1);
+                past.set(past.get() + usize::from(k >= to.as_slice()));
+                k < to.as_slice()
+            };
+            let mut n = 0;
+            let entered = db.enter();
+            let r = entered
+                .r
+                .scan_below(&key(1000), within, usize::MAX, |_, _| n += 1);
+            assert_eq!(entered.finish_apart(r).unwrap(), kept as usize);
+            assert_eq!(n, kept);
+            assert_eq!((asked.get(), past.get()), (kept as usize + 1, 1), "{kept}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 #[cfg(test)]
 mod copy_claim {
     use super::*;
@@ -36357,7 +36574,8 @@ impl<'a> Entered<'a> {
         r
     }
 
-    /// `finish` for a cursor's end, its leave made by `leave_by` itself:
+    /// `finish` for the end of a cursor, or of a scan that ends at a key,
+    /// its leave made by `leave_by` itself:
     /// `leave_looked` keeps the scan and the count for its callers, which
     /// the compiler inlines or calls in each binary as it did before the
     /// cursor. A third caller made it a call on every scan of the suite's,
@@ -37138,18 +37356,18 @@ impl Reader {
     /// the writers a freeze waits out before its first write pins.
     fn may_write_shared(&self) -> Result<()> {
         if !self.opts.shared_writers && !self.shared.shares {
-            return Err(err(
+            return Err(misuse(
                 "a handle writes only to a store opened with Options::shared_writers, \
                  or one that shares its live table on demand (Options::share_on_write)",
             ));
         }
         let Some(slot) = self.slot else {
-            return Err(err("the engine's own handles do not write"));
+            return Err(misuse("the engine's own handles do not write"));
         };
         // A handle holding a snapshot is pinned for as long as it holds it,
         // and a freeze waits for every writer's pin to move on.
         if self.isolation_now() == Isolation::Snapshot {
-            return Err(err(
+            return Err(misuse(
                 "a handle holding a snapshot does not write: a freeze would wait for it",
             ));
         }
@@ -43575,6 +43793,98 @@ impl Reader {
         let entered = self.enter();
         let r = entered.r.scan_in(from, limit, f);
         entered.finish(r).map_err(crate::Error::from)
+    }
+
+    /// `scan` over the keys from `from` on and below `to`: at most `limit`
+    /// of them, in key order, each key's values handed to `f` in append
+    /// order, and how many keys were handed over. A `to` at or below `from`
+    /// holds no key.
+    ///
+    /// The whole call reads one state of the store, however long it is.
+    pub fn scan_range<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        limit: usize,
+        f: F,
+    ) -> crate::Result<usize> {
+        if to <= from {
+            return Ok(0);
+        }
+        let entered = self.enter();
+        let r = entered.r.scan_below(from, |k| k < to, limit, f);
+        entered.finish_apart(r).map_err(crate::Error::from)
+    }
+
+    /// `scan` over the keys that begin with `prefix`: at most `limit` of
+    /// them, as `scan_range` answers. Every key begins with an empty prefix.
+    pub fn scan_prefix<F: FnMut(&[u8], &[u8])>(
+        &self,
+        prefix: &[u8],
+        limit: usize,
+        f: F,
+    ) -> crate::Result<usize> {
+        let entered = self.enter();
+        let r = entered
+            .r
+            .scan_below(prefix, |k| k.starts_with(prefix), limit, f);
+        entered.finish_apart(r).map_err(crate::Error::from)
+    }
+
+    /// A scan that ends at the first key `within` refuses, over the one
+    /// state this read entered. The scan's own walk knows no end but a
+    /// count of keys, so this one is walked a page at a time, each page
+    /// twice the last up to `SCAN_REST`: the keys walked past the end are
+    /// fewer than twice the keys handed over and `RANGE_PAGE`.
+    #[inline(never)]
+    fn scan_below<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        within: impl Fn(&[u8]) -> bool,
+        limit: usize,
+        mut f: F,
+    ) -> Result<usize> {
+        self.note_read(true);
+        // Rests as `scan_rested` takes them: where this is the outermost
+        // read of a store under a cipher.
+        let rests = self.zcensus_begin(true) && self.slot.or(self.pin_slot).is_some();
+        let mut page = RANGE_PAGE;
+        let mut seen = 0usize;
+        let mut next: Vec<u8> = from.to_vec();
+        let mut last: Vec<u8> = Vec::new();
+        while seen < limit {
+            let want = (limit - seen).min(page);
+            let (mut ended, mut first, mut kept) = (false, true, 0usize);
+            let n = self.scan_body(&next, want, want, |k, v| {
+                if ended {
+                    return;
+                }
+                if first || last.as_slice() != k {
+                    if !within(k) {
+                        ended = true;
+                        return;
+                    }
+                    first = false;
+                    kept += 1;
+                    last.clear();
+                    last.extend_from_slice(k);
+                }
+                f(k, v)
+            })?;
+            seen += kept;
+            if ended || n < want {
+                break;
+            }
+            if rests {
+                self.read_rest();
+            }
+            // The least key above the last: the last with a zero after it.
+            next.clear();
+            next.extend_from_slice(&last);
+            next.push(0);
+            page = (page * 2).min(SCAN_REST);
+        }
+        Ok(seen)
     }
 
     /// `scan` as one page of a walk taken a page at a time: the keys it
@@ -54809,62 +55119,75 @@ impl Db {
         let (mut bare_walked, mut bare_found) = (0u64, 0u64);
         #[cfg(feature = "testing")]
         let mut pending_again = 0u64;
+        let mut jobs = Vec::with_capacity(live.len());
         for name in &live {
-            let advise_ord = opts.read_advice != ReadAdvice::Normal;
             let made = run_facts
                 .iter()
                 .position(|(n, _)| n == name)
                 .map(|i| run_facts.swap_remove(i).1);
-            segs.push(match made {
+            jobs.push(std::sync::Mutex::new((name.as_str(), made)));
+        }
+        let advise_ord = opts.read_advice != ReadAdvice::Normal;
+        let open_one = |(name, made): (&str, Option<(BlockedBloom, Tombs)>)| -> Result<_> {
+            let checks = opts.segment.checksums;
+            let mut again = 0u64;
+            let mut seg = match made {
                 // A piece this open made of a run, a moment ago.
-                Some(fact) => Seg::open_landed(
-                    dir,
-                    name,
-                    starts_random,
-                    advise_ord,
-                    opts.segment.checksums,
-                    Some(fact),
-                )?,
+                Some(fact) => {
+                    Seg::open_landed(dir, name, starts_random, advise_ord, checks, Some(fact))?
+                }
                 // A pending segment the open read back whole a moment ago,
                 // its key section verified by that read: opened as one this
                 // process has read, under every check (`Seg::open`'s
                 // `verify_index`), so that nothing checks it again.
-                None if pending_read.contains(name) => Seg::open_full(
-                    dir,
-                    name,
-                    starts_random,
-                    advise_ord,
-                    opts.segment.checksums,
-                    false,
-                    None,
-                )?,
+                None if pending_read.iter().any(|n| n == name) => {
+                    Seg::open_full(dir, name, starts_random, advise_ord, checks, false, None)?
+                }
                 None => {
-                    #[cfg(feature = "testing")]
-                    {
-                        pending_again += u64::from(pending_read.contains(name));
-                    }
+                    again += u64::from(pending_read.iter().any(|n| n == name));
                     Seg::open(
                         dir,
                         name,
                         starts_random,
                         advise_ord,
-                        opts.segment.checksums,
+                        checks,
                         opts.key_check,
                         &store_checks,
                     )?
                 }
-            });
+            };
             // A partition the slot says nothing of may be one an older
             // release promoted from a piece holding a delete with no value
             // after it (`MANIFEST_CLEAN`): its records walked once, here.
-            if let Some(seg) = segs.last_mut().filter(|s| !clean && s.level > 0) {
-                bare_walked += 1;
-                bare_found += u64::from(seg.walk_bare(starts_random)?);
-            }
-            // Nothing lent by that open is read again.
-            if let Some(h) = &opening {
+            let bare = if !clean && seg.level > 0 {
+                Some(seg.walk_bare(starts_random)?)
+            } else {
+                None
+            };
+            Ok((seg, bare, again))
+        };
+        let opened = match &opening {
+            None => in_order(open_threads(dir, &live), &jobs, open_one),
+            // Under a cipher this thread alone holds the store's cache for
+            // the open's reads, and nothing lent by one segment's open is
+            // read again after it.
+            Some(h) => in_order_here(&jobs, |job| {
+                let seg = open_one(job);
                 h.rest();
+                seg
+            }),
+        };
+        for opened in opened {
+            let (seg, bare, again) = opened?;
+            segs.push(seg);
+            bare_walked += u64::from(bare.is_some());
+            bare_found += u64::from(bare == Some(true));
+            #[cfg(feature = "testing")]
+            {
+                pending_again += again;
             }
+            #[cfg(not(feature = "testing"))]
+            let _ = again;
         }
         // A walk that found every partition clean is said in a slot, once,
         // at the first open after a slot that said nothing of them, so that
@@ -56837,7 +57160,9 @@ impl Db {
     /// and a crash sees both or neither. This is the update YCSB means, and
     /// what `Store::put` and every single-value engine do; `append` is the
     /// other verb, and using it for an update piled every Zipfian rewrite
-    /// onto its key until each read walked the pile.
+    /// onto its key until each read walked the pile. A put of a key above
+    /// every key the store holds replaces nothing and is written as an
+    /// append is, so puts in key order are ordered ingest too.
     ///
     /// A key or a value past the limits `append` names is refused as
     /// `append` refuses it.
@@ -56865,12 +57190,30 @@ impl Db {
         }
     }
 
+    /// Whether the store holds nothing at `key`, a key above `max_key`:
+    /// so it is once `max_key` counts the keys the shared tables frozen
+    /// since it was last current took (`refresh_max_key`), since it is then
+    /// at or above every key any source holds, a tombstone's and a staged
+    /// write's among them.
+    fn nothing_at(&mut self, key: &[u8]) -> bool {
+        if self.max_key_stale {
+            self.refresh_max_key();
+        }
+        key > self.max_key.as_slice()
+    }
+
     fn put_pinned(&mut self, key: &[u8], value: &[u8]) {
         if !self.writes_go() {
             return;
         }
         if self.mem().shared.is_some() {
             return self.write_shared_own(key, SharedWrite::Put(value));
+        }
+        // Above every key the store holds there is nothing to replace, and
+        // a put is an append: with no tombstone to log, and into a run of
+        // ordered ingest where one is open or may open.
+        if key > self.max_key.as_slice() && self.opts.direct_puts && self.nothing_at(key) {
+            return self.append_pinned(key, value);
         }
         if self.mem().ordered && !self.leave_direct() {
             return;
@@ -61230,7 +61573,7 @@ impl Db {
             let _e = self.entered();
             let mem = self.mem();
             if !mem.ordered && mem.log_len() > mem.committed_at().0 {
-                return Err(crate::Error::from(err(
+                return Err(crate::Error::from(misuse(
                     "put_in_place: a handle is claimed with nothing staged, since a \
                      staged put may have overwritten a committed value; commit first",
                 )));
@@ -91771,6 +92114,8 @@ mod cipher_holes {
             encryption: Encryption::Cipher(vault::tests::cipher(9)),
             sync: SyncPolicy::EveryN(u32::MAX),
             direct_ingest: false,
+            // Sixteen records of one size, a delete ahead of each value.
+            direct_puts: false,
             ..Options::default()
         }
     }

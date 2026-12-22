@@ -26,6 +26,7 @@ fn options() -> Options {
         held_frames: false,
         share_on_write: true,
         partition_bytes: Some(4 << 10),
+        direct_puts: true,
         ..common::options()
     }
 }
@@ -1443,6 +1444,45 @@ fn a_run_of_ordered_ingest_opens_only_above_the_keys_handles_wrote() {
         db.close().unwrap();
         let db = Db::open(&d, options()).unwrap();
         hold(&db, &model, "reopened");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The writer's put over a key a handle wrote above the writer's greatest
+/// replaces the handle's value, while the handle's table is on its way to
+/// a segment and once it has landed: a put above the writer's own greatest
+/// is written as an append only where the store holds nothing there.
+#[test]
+fn a_put_over_a_handles_key_above_the_writers_replaces_it() {
+    let _w = Watchdog::arm("the put over a handle's keys waited a minute");
+    for landed in [false, true] {
+        let name = if landed { "put-landed" } else { "put-frozen" };
+        let (d, mut db, mut model) = loaded(name, options());
+        let r = db.reader().unwrap();
+        for i in 0..50 {
+            let k = format!("zz-{i:05}").into_bytes();
+            write(&mut db, || r.put(&k, b"the handle's"));
+            model.insert(k, b"the handle's".to_vec());
+        }
+        drop(r);
+        if landed {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        } else {
+            db.hold_seal_landing(true);
+            db.seal().unwrap();
+        }
+        assert!(!db.live_shared(), "the premise, the writer's own table");
+        for i in 0..50 {
+            let k = format!("zz-{i:05}").into_bytes();
+            db.put(&k, b"the writer's");
+            assert_eq!(values(&db, &k), [b"the writer's".to_vec()], "{name}: {i}");
+            model.insert(k, b"the writer's".to_vec());
+        }
+        db.commit().unwrap();
+        db.hold_seal_landing(false);
+        hold(&db, &model, name);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
