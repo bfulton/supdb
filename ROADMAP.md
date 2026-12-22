@@ -345,7 +345,12 @@ such citation to its commit.
   (`SUPDB_HASH_SEED=3,4 valgrind --tool=callgrind --cache-sim=yes --collect-atstart=no --toggle-collect='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get' --dump-after='supdb_bench::run::phase_mark' bench ab --arms supdb-heldnoframes,supdb-heldnoframes --size 30000 --one-process --reps 1 --passes recover`,
   the dump after the pass's end mark): `Reader::read_sources` is laid
   over nine more lines of code, which the process has not run before its
-  first read. Done when the line, the page-table walk or the wait the
+  first read. Against `4e65e9f7` the quick gate of `ci` run 50921293045
+  at `29625a4f` reads `supdb`'s `recover first_read_us` at 300,000 keys
+  0.916x [0.841, 0.993], its one worse cell of the default arm; at the
+  smaller sizes, and after a shuffled recovery, the cell reads no loss or
+  is unresolved, `recover open_ms` is level at 1.031x, and that read has
+  not been counted on the two builds. Done when the line, the page-table walk or the wait the
   first read meets on this engine and not on 80ca119's is named by a
   stamp inside the read, fixed, and the pairing above reads within a
   tenth.
