@@ -1742,7 +1742,9 @@ quantity cannot be won; a cell a comparator wins is an open target in
   0.52-0.60 s (one of eight 0.95), and 1.38-1.83 s against 1.88-2.26 s
   (`RESTART_SHUFFLED=0|1 cargo run --release --example restart -- DIR
   SIZE 4 supdb:open supdb:first`, and the arms the other way, at
-  `94af66bb`). An open checked at first read is the store's for a restart
+  `94af66bb`). The open checks its segments on a thread a core since, which
+  took the cold open at three million keys to two thirds
+  (`docs/measurements.md`, "An open reads its segments on every core"). An open checked at first read is the store's for a restart
   whose reads are few or late, and the default is the one whose reads
   come first.
 - **The replay's length.** The seal threshold grows with the store's data

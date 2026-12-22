@@ -132,6 +132,23 @@ way.
 `pair.sh supdb supdb-nopool 300000 --reps 6 --passes
 load,read,read-threaded,mixes,mixes-scrambled`, at `1ef6f05`.
 
+### A put above every key is written as an append
+
+A put of a key the store does not hold needs no delete ahead of it, and a
+key above the store's greatest is one it does not hold, by one compare
+(`Options::direct_puts`). The put then goes where an append goes: into the
+run of ordered ingest, never through the log. A load of a hundred-byte
+values by put, in key order, reads 1.5x and 1.6x the load that logs each put at
+three hundred thousand keys, in fourteen pairs of fourteen over both
+orders, and 1.4x and 1.6x at a million in ten of ten, with the
+ninety-ninth percentile of a commit at a third to a half. The load by
+append in the same sittings, which the option does not reach, read
+0.97-1.07x. Beside the comparators at three hundred thousand keys the load
+by put reads 1.5x RocksDB's and 1.1x and 1.2x LMDB's, ten pairs of ten
+each. `bench/scripts/pair.sh supdb supdb-putlog 300000 --passes
+load,load-put --reps 7`, and `1000000 --reps 5`, and `supdb rocksdb-tuned`
+and `supdb lmdb` at `300000 --reps 5`, at `650e6be1`.
+
 ### The seal lays runs a batch at a time
 
 A seal piece of keys that each hold one inline value is laid 64 KiB of
@@ -1148,6 +1165,18 @@ supdb,supdb-passyield --size 3000000 --bound 1342177280 --passes load,lag
 --ops-div 10 --reps 2` at `8fa06a4`, both orders.
 
 ## Crashes
+
+### An open reads its segments on every core
+
+An open under `KeyCheck::AtOpen` reads and checks each segment's key
+section, most of the store, and the segments are independent, so they go to
+a thread a core. At three million shuffled keys, cold, the open reads its
+462 MB in 163-199 ms against 253-268 ms held to one core, and warm in 15 ms
+in two of three against 43-57, in three alternated sittings; the first
+thousand point reads after it cost the same 0.6 ms. The rest of the cold
+open is the device's. `RESTART_SHUFFLED=1 cargo run --release --example
+restart -- DIR 3000000 2 supdb:open`, and the same under `taskset -c 0`, at
+`650e6be1`.
 
 ### A run finished in place at the open
 
