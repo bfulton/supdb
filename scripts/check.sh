@@ -114,9 +114,9 @@
 #            again with the library's cipher, the store under a cipher of
 #            the workload's own. Its red input first: a model that loses an
 #            append in fifty fails the run
-#   cache-engine, cache-suite
-#            the builds the ci tier's jobs restore from main's cache, made
-#            and not run
+#   cache-suite
+#            the suite's build, which the ci tier's jobs restore from main's
+#            cache: made and not run
 #   bench-lint, bench-test-lib, bench-test-runs
 #            the bench group in three, each a CI job's worth with RocksDB
 #            built from its sources, as where no cache stands
@@ -745,14 +745,6 @@ for g in $groups; do
       say "bench"
       sh bench/scripts/check.sh build test lint figures
       ;;
-    cache-engine)
-      # The builds the ci tier's jobs make, for the cache they restore
-      # (.github/workflows/main.yml): built, with nothing run.
-      say "cache-engine"
-      cargo test --profile checked --no-run --lib
-      cargo test --profile checked --no-run --lib --features cipher
-      cargo clippy --release --all-targets --features cipher -- -D warnings
-      ;;
     cache-suite)
       say "cache-suite"
       sh bench/scripts/check.sh build
@@ -988,7 +980,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-engine cache-suite perf cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

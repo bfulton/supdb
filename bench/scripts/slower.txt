@@ -1,0 +1,13 @@
+# Losses that are meant: a rate the change under `perf` slows for something
+# worth more. Tab-separated columns:
+#   test    ARM:PASS:SIZE as `perf` prints it; ARM and SIZE take `*`
+#   rate    the rate or count as `perf` prints it, which takes `*`
+#   loss    as `perf` printed it: -5.2%
+#   reason  what the loss buys
+# The change is judged as if its base were that much slower already, so it
+# still fails where it loses more. Two lines on one rate add up. A line the
+# base already has is spent and allows nothing more: the loss is in the base
+# by then. Any later change may remove it.
+# A line is written once the loss has been chosen, never to pass a loss
+# nobody asked for or a rate that is noisy. One that costs instructions
+# takes a bound in scripts/cost-hot.txt as well, which `main` holds.
