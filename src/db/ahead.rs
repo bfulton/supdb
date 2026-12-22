@@ -224,9 +224,8 @@ pub(super) struct Since {
     /// (offset, length) into `keys`, in key order once settled.
     pub(super) sorted: Vec<(u32, u32)>,
     pub(super) fresh: Vec<(u32, u32)>,
-    /// The memtable offset last filed, so a run of writes to one key
-    /// files it once.
-    pub(super) last_off: u32,
+    /// The entry last filed, so a run of writes to one key files it once.
+    pub(super) last_id: u32,
 }
 
 impl Default for Since {
@@ -235,19 +234,23 @@ impl Default for Since {
             keys: Vec::new(),
             sorted: Vec::new(),
             fresh: Vec::new(),
-            last_off: u32::MAX,
+            last_id: u32::MAX,
         }
     }
 }
 
 impl Since {
-    pub(super) fn file(&mut self, mem: &MemTable, off: u32, len: u32) {
-        if off == self.last_off {
+    /// The key of entry `id` filed. Consecutive writes of one entry fold,
+    /// by its slot and not by its key's arena offset: the empty key takes
+    /// no bytes, so the key created after it has its offset.
+    pub(super) fn file(&mut self, mem: &MemTable, id: u32) {
+        if id == self.last_id {
             return;
         }
-        self.last_off = off;
-        let at = self.keys.len() as u32;
-        self.keys.extend_from_slice(mem.key_at(off, len));
+        self.last_id = id;
+        let e = mem.entry(id as usize);
+        let (at, len) = (self.keys.len() as u32, e.key_len());
+        self.keys.extend_from_slice(mem.key_at(e.key_off, len));
         self.fresh.push((at, len));
     }
     pub(super) fn key(&self, e: (u32, u32)) -> &[u8] {

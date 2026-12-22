@@ -595,8 +595,7 @@ impl Reader {
         if self.fs().log_gen.get() == gen {
             for i in from..self.fs().log_seen.get() {
                 let (id, _) = mem.log_at(i);
-                let e = mem.entry(id);
-                since.file(mem, e.key_off, e.key_len());
+                since.file(mem, id as u32);
             }
         }
         // Per block: whether the writer holds a form, which the builder

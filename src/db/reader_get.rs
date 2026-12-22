@@ -3703,8 +3703,7 @@ impl Reader {
             }
             if let Some((from, since)) = since.as_mut() {
                 if i >= *from {
-                    let e = mem.entry(id);
-                    since.file(mem, e.key_off, e.key_len());
+                    since.file(mem, id as u32);
                 }
             }
         }
