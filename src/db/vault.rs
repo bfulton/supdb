@@ -1397,6 +1397,26 @@ fn riders(token: &[u8; 16]) -> [String; 2] {
     [disk_name(token, Kind::Ord), disk_name(token, Kind::Form)]
 }
 
+/// Whether `name` is one plain file of a directory, safe to join to the
+/// directory's path: a single component that is neither `.` nor `..` and
+/// holds no separator, so `dir.join(name)` names a file of `dir` and never
+/// one above or beside it. Every name the engine makes for itself is one;
+/// a name is only ever otherwise where it was read from bytes someone
+/// outside the store wrote under a checksum they could compute -- a
+/// manifest slot, a one-file store's table of extents -- so each parser of
+/// those bytes holds every name it reads to this before the name is joined
+/// to a path (`db::manifest_parse`, `db::onefile::One::parse`). A name
+/// that fails it is damage, not a file, and refuses the slot or the table.
+/// Checked with `Path::components` so the verdict is the platform's: a
+/// Windows drive or UNC prefix, a Unix root, a parent reference, each
+/// leaves the one normal component this asks for absent or unequal.
+pub(crate) fn plain_name(name: &str) -> bool {
+    use std::path::{Component, Path};
+    let mut c = Path::new(name).components();
+    matches!(c.next(), Some(Component::Normal(n)) if n.as_encoded_bytes() == name.as_bytes())
+        && c.next().is_none()
+}
+
 /// Whether `name` is a file whose bytes the engine seals itself, record by
 /// record or slot by slot, and which therefore lives in the directory as
 /// it is: the log, a retired log file kept to be the next one

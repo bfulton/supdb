@@ -696,9 +696,28 @@ impl MmapBytes {
     /// whole and unchanged while it is open: it writes a file it has
     /// named never again, and another process's change is the host's to
     /// keep from it (`docs/rust.md`).
+    ///
+    /// Opened without following a final symlink (`O_NOFOLLOW`): a store
+    /// makes no symlink, so a store file that is one was put there by
+    /// someone who can write the directory, to point a read of the store's
+    /// own at a file outside it. The names the store joins are each a plain
+    /// file of the directory (`db::vault::plain_name`), so a read cannot
+    /// leave the directory by a name; this is the other way out, closed on
+    /// the one path a segment, an index or a form file is mapped through
+    /// (`vault::map`).
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::File::open(path)?;
         // SAFETY: the store's contract, above.
-        unsafe { MmapBytes::open(path) }
+        Ok(MmapBytes::from_map(unsafe { memmap2::Mmap::map(&file)? }))
     }
 
     /// A mapping already made, under the contract `open` takes.
