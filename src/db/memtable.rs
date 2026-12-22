@@ -7314,6 +7314,9 @@ impl MemTable {
             return SharedInsert::Full;
         };
         self.keys.write(key_off, key);
+        // Before the claim, since nothing between a claim and its entry's
+        // head may fail: a walk waits for the head (`len_written`).
+        let key_off = u32::try_from(key_off).expect("a memtable's keys stay under four gigabytes");
         let Some(id) = st.made(self.claim_shared(st).map(Some)) else {
             // No number claimed, so the slot goes back, as above.
             self.full.store(true, AtomicOrdering::Relaxed);
@@ -7328,9 +7331,7 @@ impl MemTable {
         // slot names it, both stored after the fields with a release.
         unsafe {
             std::ptr::addr_of_mut!((*p).hash).write((hash >> 32) as u32);
-            std::ptr::addr_of_mut!((*p).key_off).write(
-                u32::try_from(key_off).expect("a memtable's keys stay under four gigabytes"),
-            );
+            std::ptr::addr_of_mut!((*p).key_off).write(key_off);
             std::ptr::addr_of_mut!((*p).klen).write(key.len() as u16);
             (*p).count.store(
                 u32::from(!matches!(w, SharedWrite::Delete)),
