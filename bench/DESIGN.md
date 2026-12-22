@@ -860,14 +860,18 @@ one hosted runner, and prints the two beside each other with the reps'
 spread. A switch of the suite's RocksDB to jemalloc is made with the row
 that priced it, never by the table alone.
 
-The comparator cells are held to the comparators' own tools once a week
-(`comparators.yml`, by hand as well): db_bench built from the RocksDB
+The comparator cells are held to the comparators' own tools by a workflow
+run by hand (`comparators.yml`), where a change moves a comparator's
+version, its options or its build flags: db_bench built from the RocksDB
 source the suite links, run with the tuned arm's options, and a C program
 against the LMDB the suite links, on the suite's shapes, beside the
 suite's `rocksdb-tuned` and `lmdb` arms over the quick ladder in the same
 job. The suite's cell must be at least 0.7x the tool's on the load, the
 point reads and the scans at every rung, or the job fails naming the
-quantity; the margin the cells hold is the job's summary
+quantity. The two are run once, one after the other, so a hosted runner's
+drift between them reads as a failure: a quantity is believed under the
+margin where it is under in run after run. The margin the cells hold is the
+job's summary
 (`bench/scripts/comparators.sh`, `.github/workflows/comparators.yml`).
 
 What the suite's shape reaches in each engine. Every key of the series'

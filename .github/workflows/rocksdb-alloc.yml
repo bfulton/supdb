@@ -5,13 +5,12 @@ name: rocksdb-alloc
 # `rocksdb-tuned` arm run over the quick ladder from each build on one hosted
 # runner in one job, and the two rows printed beside each other with the
 # reps' spread (bench/scripts/alloc_compare.py). A table for a person to
-# read, by hand and weekly; a switch of the suite's RocksDB is a definition
+# read, run by hand; a switch of the suite's RocksDB is a definition
 # step banked with its row (bench/DESIGN.md), never a change this job makes.
 # The jemalloc is prefixed, so only RocksDB's allocations move.
 
 on:
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
