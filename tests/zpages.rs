@@ -17246,6 +17246,7 @@ fn numbered_load(db: &mut Db, n: usize, w: usize, seed: u64) -> Model {
 
 /// A value of `w` bytes, half random and half one byte repeated, as the
 /// suite's values are half a repeated phrase: the block form compresses it.
+#[cfg(target_os = "linux")]
 fn compressible_value(rng: &mut Rng, w: usize) -> Vec<u8> {
     let mut v: Vec<u8> = (0..w / 2).map(|_| (rng.next() >> 24) as u8).collect();
     v.resize(w, b'x');
@@ -17253,6 +17254,7 @@ fn compressible_value(rng: &mut Rng, w: usize) -> Vec<u8> {
 }
 
 /// `numbered_load` with values that compress (`compressible_value`).
+#[cfg(target_os = "linux")]
 fn compressible_load(db: &mut Db, n: usize, w: usize, seed: u64) -> Model {
     let mut rng = Rng(seed);
     let mut model = Model::new();
