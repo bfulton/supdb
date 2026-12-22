@@ -7,7 +7,9 @@
 #
 # build  the crate, release
 # test   unit tests, under the release profile with the arithmetic and the
-#        invariants checked -- see [profile.checked] in Cargo.toml
+#        invariants checked -- see [profile.checked] in Cargo.toml. In two
+#        halves: test-lib, the library's, the binary's and tests/plan.rs,
+#        and test-runs, every other file of tests/
 # lint   clippy -D warnings, rustfmt --check, the shell inside the workflows
 # figures the committed figures under docs/figures/ are what `bench figures`
 #        draws from runs/ (scripts/figures.sh --check), and every figure
@@ -49,7 +51,20 @@ for g in $groups; do
       cargo build --release
       ;;
     test)
-      say test
+      # The two halves below, which the ci tier gives a machine each.
+      sh scripts/check.sh test-lib test-runs
+      ;;
+    test-runs)
+      say test-runs
+      # Every file of tests/ but plan.rs, the longest, which test-lib runs.
+      set --
+      for f in tests/*.rs; do
+        [ "$f" = tests/plan.rs ] || set -- "$@" --test "$(basename "$f" .rs)"
+      done
+      cargo test --profile checked --features testing "$@"
+      ;;
+    test-lib)
+      say test-lib
       # The library, the binary and the test targets: the examples hold no
       # tests, and each links RocksDB into a binary of a third of a
       # gigabyte, twenty of them, which filled this host's disk allowance;
@@ -57,7 +72,7 @@ for g in $groups; do
       # Under `testing`, the engine's seams: a test here holds a merge
       # (`Db::hold_merge_start`), and the library refuses its tests without
       # the feature.
-      cargo test --profile checked --features testing --lib --bins --tests
+      cargo test --profile checked --features testing --lib --bins --test plan
       # And on the engine built with its cipher (`cipher`), the tests that
       # open the suite's cipher arms, which the default build refuses by
       # name: each asked for by name, since a test renamed is a test this
