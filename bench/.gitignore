@@ -34,6 +34,8 @@ perf.data*
 /target-liar
 /target-pair-base
 /pair-gate
+# The duet's builds (scripts/duet.sh).
+/target-duet
 
 # The perf gate's binaries, slices' sittings, drift row and figures
 # (scripts/perf-gate.sh).

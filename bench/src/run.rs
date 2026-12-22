@@ -1077,7 +1077,9 @@ pub fn mem_free_mb() -> u64 {
 /// `SUPDB_LAG_MARK`, as `lag_mark` stamps a lag point's: what a profile
 /// of the load is cut to, by thread.
 pub fn phase_mark(arm: &str, phase: &str, edge: &str) {
-    if edge == "start" {
+    // Not a phase a run makes again until its time is up: the two sides of
+    // a duet make it a different number of times.
+    if edge == "start" && !["load", "rewarm", COLD_WORKLOAD].contains(&phase) {
         crate::duet::meet();
     }
     if std::env::var_os("SUPDB_LAG_MARK").is_none() {

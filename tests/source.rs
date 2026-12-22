@@ -4955,7 +4955,10 @@ fn check_list(sh: &str, name: &str) -> BTreeSet<String> {
         .lines()
         .find_map(|l| l.strip_prefix(name)?.strip_prefix("=\"")?.strip_suffix('"'))
         .unwrap_or_else(|| panic!("scripts/check.sh has no {name}"));
-    l.split_whitespace().map(str::to_string).collect()
+    // `perf=20m` is the group perf, for that long.
+    l.split_whitespace()
+        .map(|g| g.split('=').next().unwrap_or(g).to_string())
+        .collect()
 }
 
 /// What is wrong with the workflows, given as (name, text).
@@ -5000,6 +5003,8 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
                 .find_map(|l| l.strip_prefix("    timeout-minutes: ")?.parse::<u32>().ok());
             // The tier's limit is scripts/tier.py's, and this a minute past it.
             let most = match (*name, job.as_str()) {
+                // Twenty minutes of measuring, and ten for the two builds.
+                ("ci.yml", "perf") => 31,
                 ("ci.yml", _) => 21,
                 _ => 360,
             };
@@ -5038,7 +5043,12 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
     if !check_list(sh, "DEV").is_subset(&check_list(sh, "CI")) {
         errs.push("the ci tier does not hold all that dev does".into());
     }
-    for want in ["\nUNIT_SECONDS=60\n", "tier ci 20 "] {
+    for want in [
+        "\nUNIT_SECONDS=60\n",
+        "tier ci 20 ",
+        "\nDEV=\"unit perf=5m\"\n",
+        " perf=20m\"\n",
+    ] {
         if !sh.contains(want) {
             errs.push(format!("scripts/check.sh: no `{want}`"));
         }
@@ -5107,10 +5117,16 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "the group loom",
         ),
         ("ci.yml", "test-sync, ", "", "for the ci tier"),
+        (
+            "ci.yml",
+            "check.sh ci perf",
+            "check.sh ci",
+            "for the ci tier",
+        ),
         ("ci.yml", "    timeout-minutes: 21\n", "", "engine: a limit"),
         (
             "ci.yml",
-            "needs: [engine, suite, lists]",
+            "needs: [engine, suite, lists, perf]",
             "needs: [engine]",
             "ci needs",
         ),

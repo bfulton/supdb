@@ -5,7 +5,7 @@
     git clone https://github.com/bfulton/supdb
     cd supdb
     cargo supdev setup             # what the checks need, installed where missing
-    cargo supdev check dev         # the edit loop
+    cargo supdev check dev         # the edit loop: unit tests, and five minutes of perf
     cargo supdev check ci          # what gates a merge; CI runs its parts side by side
     cargo supdev check lint        # or one group; `cargo supdev check --list` names them
 

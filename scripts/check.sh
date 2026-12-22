@@ -122,6 +122,12 @@
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
+#   perf 5m  the engine as it stands against the base scripts/base.sh
+#            decides, for that many minutes of measuring, the builds aside:
+#            the two builds run as duets on one CPU, the tests that failed
+#            most recently first, each to a verdict before the next
+#            (bench/scripts/duet.sh). The dev tier takes five minutes of it
+#            and ci twenty. Linux alone
 #   perf  the suite at HEAD against the suite at the base scripts/base.sh
 #            decides, PERF_BASE the explicit override: every arm of the
 #            quick row, a row of one rep from each build a round, alternated
@@ -304,24 +310,31 @@ cd "$(dirname "$0")/.."
 
 ALL="build test stride onefile lint wasm ships bench lists"
 # The tiers (scripts/tier.py runs one, with its limit in minutes).
-DEV="unit"
+DEV="unit perf=5m"
 UNIT_SECONDS=60
-CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test"
+CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test perf=20m"
 MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
+  picked=
   for g in "$@"; do
-    case " $has " in
-      *" $g "*) ;;
-      *)
-        echo "$g is no group of the tier $name: $has" >&2
-        exit 2
-        ;;
-    esac
+    got=
+    for h in $has; do
+      [ "${h%%=*}" != "$g" ] || got=$h
+    done
+    [ -n "$got" ] || {
+      echo "$g is no group of the tier $name: $has" >&2
+      exit 2
+    }
+    picked="$picked $got"
   done
+  # A length of perf is of measuring: its builds have ten minutes beside it.
+  case "$picked" in
+    " perf="*) limit=${picked#*=} limit=$((${limit%m} + 10)) ;;
+  esac
   # shellcheck disable=SC2086
-  [ $# -gt 0 ] || set -- $has
+  set -- ${picked:-$has}
   exec python3 scripts/tier.py "$name" "$limit" "$@"
 }
 case "${1:-}" in
@@ -335,6 +348,28 @@ esac
 # iterated over group ids instead of over check groups. dash, which is
 # /bin/sh on the Linux runners, has no such variable and hid it.
 groups="${*:-$ALL}"
+# `perf 5m` is a length of perf, and `perf=5m` the same in a tier's list.
+PERF_MINUTES=
+picked=
+for g in $groups; do
+  case "$picked/$g" in
+    */perf=[1-9]*m) picked="$picked perf" ;;
+    *" perf/"[1-9]*m) ;;
+    */perf=* | */[0-9]*)
+      echo "$g: a length is minutes and follows perf, as in: perf 5m" >&2
+      exit 2
+      ;;
+    *)
+      picked="$picked $g"
+      continue
+      ;;
+  esac
+  PERF_MINUTES=${g#perf=} PERF_MINUTES=${PERF_MINUTES%m}
+  case "$PERF_MINUTES" in
+    *[!0-9]*) echo "$g: not a number of minutes" >&2 && exit 2 ;;
+  esac
+done
+groups=$picked
 
 say() { printf '\n=== %s ===\n' "$1"; }
 
@@ -735,7 +770,13 @@ for g in $groups; do
       sh bench/scripts/check.sh test
       ;;
     perf)
-      say "perf"
+      say "perf${PERF_MINUTES:+ ${PERF_MINUTES}m}"
+      if [ -n "$PERF_MINUTES" ]; then
+        PERF_BASE=$(SUPDB_BASE="${PERF_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 2
+        export PERF_BASE
+        sh bench/scripts/duet.sh "$PERF_MINUTES" || exit $?
+        continue
+      fi
       # The base the head is paired against, decided here as the cost and
       # pair groups' is; only the phases that build need it.
       case "${PERF_PHASE:-all}" in

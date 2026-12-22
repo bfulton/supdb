@@ -108,10 +108,35 @@ jobs:
           SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: sh scripts/check.sh ci lists
 
+  # The engine against the request's base, twenty minutes of measuring and
+  # the builds before it, on a machine that runs nothing else.
+  perf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 31
+    permissions:
+      contents: read
+      # What failed last (bench/scripts/duet.py, `failed_lately`).
+      actions: read
+      checks: read
+    steps:
+      - name: The clock
+        run: echo "SUPDB_TIER_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: The engine against its base
+        env:
+          SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/check.sh ci perf
+
   # The one check a merge names for the tier: red where any part of it was,
   # or did not run. A run a newer push cancelled gives no verdict.
   ci:
-    needs: [engine, suite, lists]
+    needs: [engine, suite, lists, perf]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -121,4 +146,4 @@ jobs:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "$RESULTS"
-          [ "$RESULTS" = "success success success" ]
+          [ "$RESULTS" = "success success success success" ]

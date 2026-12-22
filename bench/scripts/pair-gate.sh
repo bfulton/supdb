@@ -155,9 +155,10 @@ base_worktree() {
   return 0
 }
 
-# base_cargo WT: the suite in WT built, into the base's target.
+# base_cargo WT: the suite in WT built, into the base's target, with
+# PAIR_FEATURES where it is set (scripts/duet.sh leaves the comparators out).
 base_cargo() {
-  (cd "$1/bench" && CARGO_TARGET_DIR="$here/target-pair-base/target" cargo build --release --bin bench) >&2
+  (cd "$1/bench" && CARGO_TARGET_DIR="$here/target-pair-base/target" cargo build --release ${PAIR_FEATURES:-} --bin bench) >&2
 }
 
 if [ "${1:-}" = "--build-base" ]; then

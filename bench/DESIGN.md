@@ -2291,6 +2291,38 @@ passes, named (`--passes`), wherever one has a pass the other lacks: the
 engine's counters a pairing reads (`count ...`) sum over the whole pass,
 so a pass one build alone runs would move them with nothing changed.
 
+## The duet
+
+`scripts/check.sh perf 5m` says whether the engine as it stands is slower than
+its base, in five minutes of measuring, on a shared machine. A neighbour on
+the same physical core halves a rate for seconds at a time, so two runs one
+after the other differ by more than the change does. A duet runs the two at
+once: both builds are held to one CPU, where the kernel alternates them every
+few milliseconds, they meet at the start of each pass, and neither ends it
+before both have made theirs (`src/duet.rs`). What the host takes from one it
+takes from the other, and the ratio of their rates stands. The method is that
+of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their two.
+
+- **A test** is an arm, a pass and a size, run alone, so that one that failed
+  can be run first. A run is two reps of it, without the machine's floors.
+- **The verdict** is read after 5, 8, 12 and 18 runs, by Student's t over the
+  runs' mean log ratios: slower at one in a hundred thousand and by two in a
+  hundred at least, or not slower by three in a hundred at one in a hundred.
+  A rate that is neither is run again, and after 18 is printed as too noisy
+  to settle, which is a test to fix or delete.
+- **Counts** are judged beside the rates and are the same at every run of one
+  build: a load's commits, the bytes it hands to the files and those it
+  leaves, and the bytes an open reads and replays. One that grew by a
+  hundredth is the change's.
+- **The order** is the tests that failed on GitHub most recently (each failed
+  run leaves their names as its annotations), then those that failed most
+  before there was that record (`scripts/duet-seed.txt`), then the rest, the
+  smallest stores first. The clock ends the run, and the test it cuts has no
+  verdict.
+- **What it cannot see**: threads that contend across cores, since they share
+  one; a cold read; a burst of updates too short to share; and the
+  comparators, which the builds leave out.
+
 ## Figures
 
 A figure states one thing, and the thing is its title — a sentence, not a
