@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """duet.py: two builds of the suite run as a duet, on one CPU at one moment.
 
-    duet.py run BASE HEAD [--seconds N] [--cpu C] [TEST...]
+    duet.py run BASE HEAD [--seconds N] [--shard I/N] [--cpu C] [TEST...]
     duet.py collect BASE HEAD OUT --runs N [--cpu C] TEST...
     duet.py --self-test
 
@@ -18,6 +18,8 @@ first. Each is run until a rate of it is slower, or every one is not slower by
 MARGIN. One that looks slower is run again, every run counted, and LOOKS is
 the last word. The clock stops the run between two processes, and the test it
 cuts has no verdict. Exit 1 where a test is slower, 2 where one did not run.
+
+A shard is every Nth test of the order from the Ith, for N machines to share it.
 
 `collect` writes every pair, a line of JSON a run, and judges nothing.
 """
@@ -244,6 +246,11 @@ def percent(x):
 
 def perf(a, sample=run):
     tests = a.tests or in_order(every_test(build(a.head, 0)), failed_lately(), seed())
+    if a.shard:
+        i, n = map(int, a.shard.split("/"))
+        if not 1 <= i <= n:
+            raise DidNotRun(f"no shard {a.shard}")
+        tests = tests[i - 1 :: n]
     began = time.time()
 
     def over():
@@ -334,8 +341,10 @@ def self_test():
             os.chmod(path, 0o755)
             return path
 
-        def go(base, head, *tests, seconds=None):
-            a = argparse.Namespace(base=base, head=head, tests=list(tests), seconds=seconds, cpu=0)
+        def go(base, head, *tests, seconds=None, shard=None):
+            a = argparse.Namespace(
+                base=base, head=head, tests=list(tests), seconds=seconds, shard=shard, cpu=0
+            )
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
                 try:
                     code = perf(a)
@@ -352,6 +361,11 @@ def self_test():
         code, said = go(a, broke, "supdb:scan:10000")
         assert code == 2 and "head ended" in said, said
         assert go(a, b, "supdb:scan:10000", seconds=0)[0] == 2
+        # Between them the shards are every test, and each test once.
+        three = ["supdb:scan:10000", "supdb:lag:10000", "supdb:read:10000"]
+        halves = [go(a, b, *three, shard=f"{i}/2")[1] for i in (1, 2)]
+        assert [sum(t in h for h in halves) for t in three] == [1, 1, 1], halves
+        assert go(a, b, *three, shard="3/2")[0] == 2
         # A build of many orders: each run takes the next, and one slow
         # order among them is not a slower build.
         orders = os.path.join(d, "orders")
@@ -377,6 +391,7 @@ def main():
     r.add_argument("head")
     r.add_argument("tests", nargs="*")
     r.add_argument("--seconds", type=float)
+    r.add_argument("--shard")
     r.add_argument("--cpu", type=int, default=(os.cpu_count() or 1) - 1)
     c = sub.add_parser("collect")
     c.add_argument("base")

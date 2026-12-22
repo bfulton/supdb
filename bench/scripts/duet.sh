@@ -2,7 +2,9 @@
 # `scripts/check.sh perf 5m`: the engine as it stands against its base, one
 # suite over both, run as duets (scripts/duet.py) for that long.
 #
-#   PERF_BASE=SHA sh scripts/duet.sh MINUTES
+#   PERF_BASE=SHA sh scripts/duet.sh MINUTES|all [TEST...]
+#
+# PERF_SHARD=I/N takes the Ith of N parts of it.
 #
 # The time is of measuring, the two builds aside. They are the shipped
 # profile's, without the comparators, their functions aligned
@@ -16,6 +18,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 minutes=$1
+shift
+length=${PERF_SHARD:+--shard $PERF_SHARD}
+[ "$minutes" = all ] || length="$length --seconds $((minutes * 60))"
 base=$(git rev-parse --verify "$PERF_BASE^{commit}")
 bin=target-duet/bin
 mkdir -p "$bin"
@@ -63,4 +68,5 @@ LAYOUTS_DIR=$(fresh head) LAYOUTS_FROM=1001 CARGO_TARGET_DIR=target-duet \
 wait "$pid" || head=2
 [ "$head" = 0 ] || exit 2
 echo "perf: both builds in $(($(date +%s) - at)) s; the base is $base"
-python3 scripts/duet.py run "$bin/base-$key" "$bin/head" --seconds "$((minutes * 60))"
+# shellcheck disable=SC2086
+python3 scripts/duet.py run $length "$bin/base-$key" "$bin/head" "$@"
