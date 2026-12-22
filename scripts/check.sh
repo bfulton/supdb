@@ -770,8 +770,9 @@ for g in $groups; do
       sh bench/scripts/check.sh test
       ;;
     perf)
-      say "perf${PERF_MINUTES:+ ${PERF_MINUTES}m}"
+      say "perf"
       if [ -n "$PERF_MINUTES" ]; then
+        echo "perf: $PERF_MINUTES minutes of measuring"
         PERF_BASE=$(SUPDB_BASE="${PERF_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 2
         export PERF_BASE
         sh bench/scripts/duet.sh "$PERF_MINUTES" || exit $?

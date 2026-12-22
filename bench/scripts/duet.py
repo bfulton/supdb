@@ -13,7 +13,7 @@ its ratio is head's rate over base's.
 
 `run` takes the tests in one order: the ones that failed last on GitHub, the
 latest first, then `duet-seed.txt`'s, then the rest, the smallest stores
-first. Each is run until every rate of it is settled: slower, or not slower by
+first. Each is run until a rate of it is slower, or every one is not slower by
 MARGIN. One that looks slower is run again, every run counted, and LOOKS is
 the last word. The clock stops the run between two processes, and the test it
 cuts has no verdict. Exit 1 where a test is slower, 2 where one did not run.
@@ -159,7 +159,8 @@ def settle(sample, over):
             for q, runs in got.items():
                 if said.get(q, (None,))[0] is None:
                     said[q] = (verdict(q, runs), statistics.fmean(runs), len(runs))
-            if all(v[0] for v in said.values()):
+            # One rate slower is the test's verdict; not slower takes them all.
+            if all(v[0] for v in said.values()) or any(v[0] == "slower" for v in said.values()):
                 break
     return said, False
 
@@ -252,7 +253,7 @@ def perf(a, sample=run):
             cut = test
             break
         done += 1
-        unsettled += [(test, q, v) for q, v in said.items() if v[0] is None]
+        unsettled += [(test, q, v) for q, v in said.items() if v[0] is None and not slow]
         word = "SLOWER" if slow else "ok" if all(v[0] for v in said.values()) else "not settled"
         cells = ", ".join(f"{q} {percent(m)}" for q, (_, m, _) in said.items())
         runs = max(n for _, _, n in said.values())
