@@ -1,0 +1,7891 @@
+//! The memtable: its arenas, its index, and the stripes that let handles write
+//! to one table together.
+
+use super::*;
+
+/// One commit's write-log length, entry count and watermark, which a
+/// reader on another thread takes as one: see `MemTable::committed_at`.
+#[derive(Default)]
+pub(super) struct CommitMark {
+    pub(super) log: AtomicUsize,
+    pub(super) len: AtomicUsize,
+    pub(super) wm: AtomicU64,
+}
+
+/// The memtable, built so that an append allocates nothing per key or per
+/// value: a decomposition priced the HashMap<Box<[u8]>, Vec> version at
+/// 456k ops/s of the gap to the floor, more than the seal itself. Keys
+/// live in one arena; values live in another as per-key backward chains
+/// (each chunk records the previous chunk's offset, and a read or seal
+/// walks the chain and reverses it).
+///
+/// Built for one writer and any number of readers with no lock between
+/// them. Nothing in it moves once published: the arenas are blocks that
+/// are never reallocated, the entries a slab of the same kind, numbered
+/// in the order they were made, and the hash index -- a table of entry
+/// numbers -- is rebuilt whole when it fills and published by one
+/// pointer store, the table it replaces kept until every reader that
+/// could hold it has moved on. A reader reaches an entry through the
+/// index or through a number it was handed, and everything the entry
+/// names was written before the store that published it: the key's
+/// bytes before the index slot, a chunk's bytes before the head that
+/// names it. A chunk is `[prev: u64][len: u32][value]`, the length fixed
+/// so the header is one read of twelve bytes that were all written
+/// before the head moved.
+///
+/// The value arena's offset is also the version: chunks are appended in
+/// time order, so the watermark, the arena's tail at the last commit,
+/// divides every chain into an uncommitted prefix and a committed rest,
+/// and a reader that honours it walks past the prefix. The store's own
+/// reads pass no watermark and see their own uncommitted writes, the
+/// contract `read_all` set; a reader handle chooses.
+///
+/// The writer is the store, made single by `&mut Db`; the writer-only
+/// fields are cells it alone touches, and that is the whole of what the
+/// `Sync` below asserts.
+/// The store's pool of given-back blocks, its count of its tables'
+/// bytes, as a table is made from them (`Options::block_shape`), and its
+/// room (`Room`), none where the store keeps none (`Options::seal_room`).
+pub(super) type TablePool = (
+    Option<std::sync::Arc<blocks::BlockPool>>,
+    Option<std::sync::Arc<AtomicUsize>>,
+    Option<std::sync::Arc<Room>>,
+);
+
+/// The platform's budget as a caller hands it down: the one reading an
+/// open or a create takes and gives every part of itself that asks
+/// (`Platform::read`), or none, where the asker reads its own. The reading
+/// is the files under `/proc` and the group's, parsed, a tenth of an
+/// empty store's open when it was taken once for each part; nothing of it
+/// outlives the open that took it. Handed down by reference, so that it
+/// is a word: a freeze's and a landing's table, which pass `Unread`, pay
+/// no copy of a reading they do not hold (`Db::fresh_table`).
+#[derive(Clone, Copy)]
+pub(super) enum Platform<'a> {
+    /// A reading taken by the caller, `None` where the platform gave none.
+    Read(&'a Option<zselect::Budget>),
+    /// No reading in hand: whoever asks reads.
+    Unread,
+}
+
+impl Platform<'_> {
+    /// The one reading for an open of `opts`, handed down as
+    /// `Platform::Read`: with the group's usage where the store keeps a
+    /// room, whose top is the one asker of it.
+    pub(super) fn read(opts: &Options) -> Option<zselect::Budget> {
+        opts.platform_budget(if opts.seal_room {
+            zfile::Usage::Read
+        } else {
+            zfile::Usage::Left
+        })
+    }
+
+    /// The budget: the reading in hand, or one read now.
+    pub(super) fn budget(self, opts: &Options) -> Option<zselect::Budget> {
+        match self {
+            Platform::Read(b) => *b,
+            Platform::Unread => opts.platform_budget(zfile::Usage::Left),
+        }
+    }
+
+    /// The budget with the group's usage, as the room's top reads it:
+    /// the reading in hand, or one read now.
+    pub(super) fn room(self, opts: &Options) -> Option<zselect::Budget> {
+        match self {
+            Platform::Read(b) => *b,
+            Platform::Unread => opts.platform_budget(zfile::Usage::Read),
+        }
+    }
+}
+
+/// What a store keeps of the room its tables were last given
+/// (`Options::room_top`): the top that reading left a table, the reserve it
+/// left out, and the reach, the tables' bytes at which a freeze or a
+/// landing reads the room again; and the seals' copies of frozen tables
+/// standing (`CopyCharge`), which a reading takes out of the room.
+///
+/// A reading is the platform's files read and parsed, and a store far from
+/// its limit would read them at every seal for a top no table of it comes
+/// near. So a freeze and a landing ask first whether the tables that
+/// stand, as charged, have come within reach of the top last read
+/// (`Options::room_near`: a load of each and a compare), and read only
+/// then. A table made out of reach takes the top last read.
+///
+/// What no reading sees is what the other owners take after it: the jobs'
+/// arrays a merge maps, the allocator's arenas, the kernel's charge. So
+/// the store keeps the most they have grown between two of its readings,
+/// the step, and a reading leaves that much out of the room, or the
+/// reserve where that is more; and the reach is the top less the step's
+/// third, the others' share of three tables' room. At thirty million keys
+/// under 332 MiB the step read 36 MB by the shuffled load's end and 59 to
+/// 65 at the first burst, and a room that held nothing back for it gave
+/// the tables what a merge's writer arrays and the kernel then took.
+pub(super) struct Room {
+    /// The tables' bytes, as the store counts them, at or past which the
+    /// room is read again; nothing read yet reads at once.
+    pub(super) reach: AtomicUsize,
+    /// The top the last reading left a table, `usize::MAX` for none.
+    pub(super) top: AtomicUsize,
+    /// The reserve the last reading left out (`merge_reserve`).
+    pub(super) reserve: AtomicU64,
+    /// The seals' copies standing, in bytes and by count, and the most of
+    /// each that stood at once.
+    pub(super) copies: AtomicUsize,
+    pub(super) copies_n: AtomicUsize,
+    pub(super) copies_peak: AtomicUsize,
+    pub(super) copies_n_peak: AtomicUsize,
+    /// The largest copy a seal has made: what the next seal's is taken to
+    /// be, and left out of the room ahead of it (`Options::room_top`).
+    pub(super) copy_most: AtomicUsize,
+    /// The readings made; what the other owners and the kernel held at
+    /// the last; and the step, the most that grew from one reading to the
+    /// next.
+    pub(super) reads: AtomicU64,
+    pub(super) held: AtomicU64,
+    pub(super) step: AtomicU64,
+    /// The store's landings at the last reading (`Room::stepped`).
+    pub(super) landings: AtomicU64,
+    /// A reading found the top lower than the one before it, and no trim
+    /// has been asked for it yet (`room_reread`).
+    pub(super) fell: std::sync::atomic::AtomicBool,
+    /// The level-0 pieces that may stand unmerged before the writer waits
+    /// on the merges (`Db::pieces_over`): one table's share of the room,
+    /// the top last read at `vault::PIECE_STANDING_BYTES` a piece, `usize::MAX`
+    /// with no top.
+    pub(super) piece_allow: AtomicUsize,
+    /// The readings with the fewest pieces standing and the most, each
+    /// with what the others and the kernel held at it: the store's own
+    /// estimate of a piece's standing cost, for the census, beside the
+    /// constant the allowance uses.
+    pub(super) lo_pieces: AtomicUsize,
+    pub(super) lo_held: AtomicU64,
+    pub(super) hi_pieces: AtomicUsize,
+    pub(super) hi_held: AtomicU64,
+    /// A seal has landed and the segment work has not yet made the plan
+    /// that follows it (`Maint::landed_decisions`): a merge the landing
+    /// made due is about to be started, or found not to be
+    /// (`Db::pieces_past`).
+    pub(super) plan_owed: std::sync::atomic::AtomicBool,
+    /// The readings that left a top under `SEAL_CAP_FLOOR`: a bound that
+    /// does not fit a table beside the store's standing owners, which is
+    /// counted and not squeezed for; a table is sealed no smaller than the
+    /// floor, and the writer's waits are the pieces' (`Db::pieces_over`).
+    pub(super) under_floor: AtomicU64,
+    /// The writer's waits on the merges for the pieces, their time in all
+    /// and the longest.
+    pub(super) piece_waits: AtomicU64,
+    pub(super) piece_wait_ns: AtomicU64,
+    pub(super) piece_wait_ns_max: AtomicU64,
+    /// The readings' time, in all and the longest, for the census.
+    pub(super) read_ns: AtomicU64,
+    pub(super) read_ns_max: AtomicU64,
+    /// Held across a reading and the top it sets, and never waited for
+    /// (`Room::ordered`): the writer and the segment work's thread both
+    /// read, and the later reading is the later top.
+    pub(super) order: std::sync::Mutex<()>,
+    /// What a piece standing costs in this store's mode
+    /// (`vault::piece_standing_bytes`).
+    pub(super) piece_bytes: u64,
+    /// A reading asked for since the holder of `order` last began one.
+    pub(super) asked: std::sync::atomic::AtomicBool,
+    /// A test's: the readings `ordered` has run, and the times a holder
+    /// that had let the order go found an ask and went back for it.
+    #[cfg(test)]
+    pub(super) ordered_reads: AtomicUsize,
+    #[cfg(test)]
+    pub(super) ordered_again: AtomicUsize,
+}
+
+/// The level-0 pieces among `segs`, the partitions first.
+pub(super) fn pieces_standing(segs: &[std::sync::Arc<Seg>]) -> usize {
+    segs.len() - segs.partition_point(|s| s.level > 0)
+}
+
+impl Default for Room {
+    /// Nothing read: no top, and the first table made reads.
+    fn default() -> Room {
+        Room {
+            reach: AtomicUsize::new(0),
+            top: AtomicUsize::new(usize::MAX),
+            reserve: AtomicU64::new(0),
+            copies: AtomicUsize::new(0),
+            copies_n: AtomicUsize::new(0),
+            copies_peak: AtomicUsize::new(0),
+            copies_n_peak: AtomicUsize::new(0),
+            copy_most: AtomicUsize::new(0),
+            reads: AtomicU64::new(0),
+            held: AtomicU64::new(0),
+            step: AtomicU64::new(0),
+            landings: AtomicU64::new(0),
+            fell: std::sync::atomic::AtomicBool::new(false),
+            piece_allow: AtomicUsize::new(usize::MAX),
+            lo_pieces: AtomicUsize::new(usize::MAX),
+            lo_held: AtomicU64::new(0),
+            hi_pieces: AtomicUsize::new(0),
+            hi_held: AtomicU64::new(0),
+            plan_owed: std::sync::atomic::AtomicBool::new(false),
+            // Set where the store is made, which knows its mode
+            // (`Options::room`).
+            piece_bytes: 0,
+            under_floor: AtomicU64::new(0),
+            piece_waits: AtomicU64::new(0),
+            piece_wait_ns: AtomicU64::new(0),
+            piece_wait_ns_max: AtomicU64::new(0),
+            read_ns: AtomicU64::new(0),
+            read_ns_max: AtomicU64::new(0),
+            order: std::sync::Mutex::new(()),
+            asked: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ordered_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            ordered_again: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Room {
+    /// A reading's `held`, what the other owners and the kernel hold,
+    /// taken into the step: the most it has grown since the reading
+    /// before, over every pair of readings with at most one landing
+    /// between them. `landings`: the store's landings so far. Readings in
+    /// reach come at every landing, so two with more landings between
+    /// them were apart for a stretch out of reach, and what grew over that
+    /// stretch is no measure of what grows between two readings.
+    pub(super) fn stepped(&self, held: u64, landings: u64) -> u64 {
+        let was_at = self.landings.swap(landings, AtomicOrdering::Relaxed);
+        if self.reads.fetch_add(1, AtomicOrdering::Relaxed) > 0 && landings <= was_at + 1 {
+            let was = self.held.load(AtomicOrdering::Relaxed);
+            self.step
+                .fetch_max(held.saturating_sub(was), AtomicOrdering::Relaxed);
+        }
+        self.held.store(held, AtomicOrdering::Relaxed);
+        self.step.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A reading's pieces: the allowance its top gives them, the two
+    /// readings the store's own estimate of a piece is taken between, and
+    /// the count of a top under the floor.
+    ///
+    /// The pieces standing may cost what one table may hold: a share of
+    /// the room beside the three tables'. Their real cost is in the
+    /// reading already, among what the others and the kernel hold, so
+    /// nothing is taken out twice and the constant enters the writer's
+    /// wait alone; and the loop closes the right way: pieces standing
+    /// raise the others, the top falls, the allowance falls, and the
+    /// writer waits sooner.
+    pub(super) fn pieces(&self, pieces: usize, held: u64, top: usize) {
+        let allow = usize::try_from(top as u64 / self.piece_bytes.max(1)).unwrap_or(usize::MAX);
+        self.piece_allow.store(allow, AtomicOrdering::Relaxed);
+        if pieces < self.lo_pieces.load(AtomicOrdering::Relaxed) {
+            self.lo_pieces.store(pieces, AtomicOrdering::Relaxed);
+            self.lo_held.store(held, AtomicOrdering::Relaxed);
+        }
+        if pieces >= self.hi_pieces.load(AtomicOrdering::Relaxed) {
+            self.hi_pieces.store(pieces, AtomicOrdering::Relaxed);
+            self.hi_held.store(held, AtomicOrdering::Relaxed);
+        }
+        if top < SEAL_CAP_FLOOR {
+            self.under_floor.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// The store's own estimate of a piece's standing cost: what the
+    /// others and the kernel held more at the reading with the most pieces
+    /// than at the one with the fewest, a piece. Zero with no two such
+    /// readings.
+    pub(super) fn piece_estimate(&self) -> u64 {
+        let (lo, hi) = (
+            self.lo_pieces.load(AtomicOrdering::Relaxed),
+            self.hi_pieces.load(AtomicOrdering::Relaxed),
+        );
+        if lo >= hi {
+            return 0;
+        }
+        self.hi_held
+            .load(AtomicOrdering::Relaxed)
+            .saturating_sub(self.lo_held.load(AtomicOrdering::Relaxed))
+            / (hi - lo) as u64
+    }
+
+    /// A reading's result kept: its top, its reserve, and the reach they
+    /// give under what the reading held back.
+    pub(super) fn read(&self, top: usize, reserve: u64, back: u64) {
+        let was = self.top.swap(top, AtomicOrdering::Relaxed);
+        if top < was && was != usize::MAX {
+            self.fell.store(true, AtomicOrdering::Relaxed);
+        }
+        self.reserve.store(reserve, AtomicOrdering::Relaxed);
+        let third = usize::try_from(back / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX);
+        self.reach
+            .store(top.saturating_sub(third), AtomicOrdering::Relaxed);
+    }
+
+    /// `read`, a reading of the room and the top it sets, made in the
+    /// room's order and waited for by nobody: where another thread holds
+    /// the order this one leaves its ask and goes on, and the holder reads
+    /// again before it lets go, so a reading begins after every ask.
+    /// Whether this thread read.
+    ///
+    /// Two threads read, the writer where it makes a table or hands off a
+    /// seal that copies one, and the segment work's at a landing; a
+    /// reading is the platform's files read, and the writer waiting out
+    /// the landing's would be a commit waiting on the segment work. The
+    /// ask is written before the order is tried and read after it is let
+    /// go, both sequentially consistent: the store-buffering shape, in
+    /// which an asker that found the order held and a holder that found no
+    /// ask as it let go would leave the ask unread
+    /// (`a_reading_begins_after_every_ask`).
+    ///
+    /// The order is a lock, and a lock's own words are no fence of that
+    /// kind: its release is a store that a load after it may pass. On x86
+    /// every lock operation is a full barrier and the shape held by
+    /// accident; on arm64 the holder's load of the ask passed its release
+    /// of the order, 2 rounds in 2,797 of the litmus on Apple's. So each
+    /// side fences between its store and its load itself: the asker after
+    /// its ask and before it tries the order, the holder after it lets the
+    /// order go and before it looks for an ask.
+    pub(super) fn ordered(&self, read: &mut dyn FnMut()) -> bool {
+        self.ordered_in::<true>(read)
+    }
+
+    /// `ordered`, with its two fences where `FENCED`, and without them in
+    /// the bare copy its litmus runs to show what they are for.
+    #[inline(always)]
+    pub(super) fn ordered_in<const FENCED: bool>(&self, read: &mut dyn FnMut()) -> bool {
+        self.asked.store(true, AtomicOrdering::SeqCst);
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
+        let mut mine = false;
+        loop {
+            let held = match self.order.try_lock() {
+                Ok(held) => held,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return mine,
+            };
+            while self.asked.swap(false, AtomicOrdering::SeqCst) {
+                let t = std::time::Instant::now();
+                read();
+                let ns = t.elapsed().as_nanos() as u64;
+                self.read_ns.fetch_add(ns, AtomicOrdering::Relaxed);
+                self.read_ns_max.fetch_max(ns, AtomicOrdering::Relaxed);
+                #[cfg(test)]
+                self.ordered_reads.fetch_add(1, AtomicOrdering::Relaxed);
+                mine = true;
+            }
+            drop(held);
+            if FENCED {
+                std::sync::atomic::fence(AtomicOrdering::SeqCst);
+            }
+            if !self.asked.load(AtomicOrdering::SeqCst) {
+                return mine;
+            }
+            #[cfg(test)]
+            self.ordered_again.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// A test's: the readings `ordered` has run.
+    #[cfg(test)]
+    pub(super) fn reads_made(&self) -> usize {
+        self.ordered_reads.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A test's: the times a holder found an ask after it let the order
+    /// go, and went back for the order.
+    #[cfg(test)]
+    pub(super) fn taken_again(&self) -> usize {
+        self.ordered_again.load(AtomicOrdering::Relaxed)
+    }
+
+    /// No limit read: no top, and no reading asked for again.
+    pub(super) fn unread(&self) {
+        self.top.store(usize::MAX, AtomicOrdering::Relaxed);
+        self.reach.store(usize::MAX, AtomicOrdering::Relaxed);
+        self.piece_allow.store(usize::MAX, AtomicOrdering::Relaxed);
+    }
+}
+
+/// The seal's copy of a frozen table (`Snapshot::from_frozen`), charged to
+/// the table's `Charge` and to the store's count of copies standing from
+/// the writer's hand-off of the seal until the copy is freed with the
+/// table, or until the seal ends where it made none.
+pub(super) struct CopyCharge {
+    pub(super) table: std::sync::Arc<blocks::Charge>,
+    pub(super) room: std::sync::Arc<Room>,
+    pub(super) bytes: usize,
+}
+
+impl CopyCharge {
+    pub(super) fn new(
+        table: &std::sync::Arc<blocks::Charge>,
+        room: &std::sync::Arc<Room>,
+        bytes: usize,
+    ) -> CopyCharge {
+        table.add(bytes);
+        let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
+        room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
+        let n = room.copies_n.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        room.copies_n_peak.fetch_max(n, AtomicOrdering::Relaxed);
+        room.copy_most.fetch_max(bytes, AtomicOrdering::Relaxed);
+        CopyCharge {
+            table: table.clone(),
+            room: room.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Drop for CopyCharge {
+    fn drop(&mut self) {
+        self.table.sub(self.bytes);
+        self.room
+            .copies
+            .fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+        self.room.copies_n.fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// The room read again and `live`'s top set to it, in the room's order
+/// (`Room::ordered`: where another thread is reading, that thread reads
+/// again for this ask and sets the top of the live table it holds, which
+/// is this one, a landing leaving the live table where it was unless it
+/// swapped it):
+/// at a landing that finds the tables in reach, and where the writer hands
+/// off a seal that will copy its table. What the process's other owners
+/// hold grows after a table is made -- the jobs' threads leave their
+/// arenas' high water free and resident -- and a top read once gave the
+/// tables the room those bytes then took. Where the top fell, what of the
+/// others' growth is the allocator's free pages is the library's to give
+/// back before the tables are squeezed for it: the trim thread is asked,
+/// once a reading, to trim whatever the allocator holds free, past the
+/// stride a handle's ask waits for (`Options::forms_trim_bytes`). No limit
+/// read, no top and no ask.
+#[cold]
+#[inline(never)]
+pub(super) fn room_reread(
+    opts: &Options,
+    shared: &std::sync::Arc<Shared>,
+    live: &MemTable,
+    segs: &[std::sync::Arc<Seg>],
+) {
+    let Some(room) = shared.table_pool.2.as_ref() else {
+        return;
+    };
+    let reserve = merge_reserve(segs);
+    room.ordered(&mut || {
+        let top = opts.room_top(
+            &shared.table_pool,
+            reserve,
+            shared.seal_counts.publishes.load(AtomicOrdering::Relaxed),
+            pieces_standing(segs),
+            // A freeze's or a landing's reading is its own, taken now.
+            Platform::Unread,
+        );
+        if top == usize::MAX {
+            return;
+        }
+        live.charge.set_room(top, reserve);
+    });
+    // A reading since the last ask found the top lower, this one or the
+    // one a fresh table made: one ask for it.
+    if room.fell.swap(false, AtomicOrdering::Relaxed) && opts.forms_trim_bytes > 0 {
+        start_trimmer(shared, opts);
+        shared.room_trim_asks.fetch_add(1, AtomicOrdering::Relaxed);
+        shared.trim_for_room.store(true, AtomicOrdering::Release);
+        shared.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = shared.trim_thread.get() {
+            t.unpark();
+        }
+    }
+}
+
+/// How a table's blocks are made, mapped from the kernel and unmapped at
+/// their drop (`blocks::Source`).
+#[derive(Clone)]
+pub(super) struct BlockShape {
+    /// The hash index populated for writing as it is mapped
+    /// (`Options::index_populated`).
+    pub(super) index_populated: bool,
+    /// The seed the index hashes keys by (`flatindex::Seed`), drawn for
+    /// the table its shape makes (`Options::draw_seed`).
+    pub(super) seed: flatindex::Seed,
+    /// The store's pool of blocks its tables gave back (`BLOCK_POOL_BYTES`);
+    /// none where it keeps none.
+    pub(super) pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    /// The store's count of the bytes its tables' blocks hold
+    /// (`Shared::table_bytes`); none for a table no store counts.
+    pub(super) tables: Option<std::sync::Arc<AtomicUsize>>,
+}
+
+/// The bytes the overwrites of the batch being staged wrote over, under
+/// `Options::put_in_place` with a log that builds no frames, which has no
+/// log to make the table again from: each value's chunk and where its old
+/// bytes begin in `bytes`, for a drop to put back (`MemTable::put_back`).
+/// Kept as of the commit count `at` names (`Db::in_place_at`): the first
+/// overwrite under another finds a committed batch's, and clears it
+/// (`Undo::begin`). Every put hands it to the table, which reads `on`
+/// only where it overwrites: a put that appends pays nothing for it.
+#[derive(Default)]
+pub(super) struct Undo {
+    /// Whether the store keeps it: `Options::put_in_place` with no frames.
+    pub(super) on: bool,
+    pub(super) at: (u64, u64),
+    pub(super) heads: Vec<(u64, usize)>,
+    pub(super) bytes: Vec<u8>,
+}
+
+impl Undo {
+    /// The overwrite just kept is the first of the batch `at` names: the
+    /// ones before it were a committed batch's, and go.
+    #[cold]
+    pub(super) fn begin(&mut self, at: (u64, u64)) {
+        self.at = at;
+        let Some(&(head, from)) = self.heads.last() else {
+            return;
+        };
+        self.bytes.drain(..from);
+        self.heads.clear();
+        self.heads.push((head, 0));
+    }
+}
+
+/// What a point read of a table takes from it first: the seed the probe's
+/// hash is keyed by and the index it probes, side by side at the table's
+/// start (`MemTable` is laid out in order). Apart, each was a field
+/// wherever the compiler put it, and the seed's 48 bytes lay on a line or
+/// two that nothing else of the read touched: a read's first look at a
+/// table the open had just made missed both (`KeyWord::of`). Not aligned
+/// to a line: a value aligned past sixteen bytes has every frame that
+/// holds one realign its stack, a table's constructors and the commit
+/// among them.
+#[repr(C)]
+pub(super) struct TableHead {
+    /// The seed the index hashes keys by (`MemTable::hash`), the store's,
+    /// fixed for the table's life: every hash handed to it is under it.
+    /// First, so that its address is the table's: a read hands it to
+    /// `KeyWord::of` with no address of its own to make.
+    pub(super) seed: flatindex::Seed,
+    /// The hash index; null for an ordered table, which keeps none.
+    pub(super) index: AtomicPtr<Index>,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<TableHead>() == 56 && std::mem::offset_of!(MemTable, head) == 0);
+
+#[repr(C)]
+pub(super) struct MemTable {
+    /// The seed and the index, at the table's start, where a read takes
+    /// them first.
+    pub(super) head: TableHead,
+    /// What the table's blocks hold while they are out, and the top a seal
+    /// of it is due at (`Options::room_top`). Beside the head, on the
+    /// table's first line with it: a commit asks its flag.
+    pub(super) charge: std::sync::Arc<blocks::Charge>,
+    /// Every entry in the order it was made -- key order, when
+    /// `ordered`, since ordered ingest pushes each key above the last and
+    /// a lookup there is a binary search, never a probe.
+    pub(super) entries: Slab<MemEntry>,
+    pub(super) ordered: bool,
+    /// What a commit of the run does after its batch is in the run's file
+    /// (`Db::commit_direct`): `RUN_LOGGED` for a store under a cipher,
+    /// whose run is a memory file and whose commits are made durable by
+    /// the log. One byte, so that a commit of a run that does nothing
+    /// after makes the one test it made.
+    pub(super) after: u8,
+    /// The table's values are the segment's records themselves: `vals` is the run's record stream, laid
+    /// out as the file takes it from its first record on, and an entry's
+    /// head names its value's bytes inside its record, tagged
+    /// `REF_STREAM`, with the length beside the offset as a committed
+    /// reference carries it; `vals2` holds the copy of a value whose
+    /// record runs across two blocks, tagged `REF_ARENA2` as well, since a
+    /// slice lends from one block. Nothing in a stream table is a chunk.
+    pub(super) stream: bool,
+    /// `SegmentOptions::compact_records` of the run the stream is for.
+    pub(super) stream_compact: bool,
+    /// The stream's end at the last commit, past its marker: where a
+    /// truncation of the uncommitted tail rewinds the stream to.
+    pub(super) stream_committed: AtomicUsize,
+    /// Writer-only: the key and value bytes of every record laid in the
+    /// stream, and their sum at the last commit, where a truncation
+    /// rewinds it to: what a commit's batch holds is the difference.
+    pub(super) stream_payload: AtomicU64,
+    pub(super) stream_payload_committed: AtomicU64,
+    /// The mapping of the run's segment the committed references read
+    /// through, published by the writer once the run has a file and
+    /// replaced by a larger one when the file outgrows it; the one
+    /// replaced is retired under the readers' epoch as an index is.
+    pub(super) run: AtomicPtr<RunMap>,
+    /// The run's file length the writer has pushed to the file, which no
+    /// committed reference reaches past.
+    pub(super) run_flushed: AtomicU64,
+    pub(super) retired_runs: WriterOnly<Vec<(u64, Box<RunMap>)>>,
+    /// Under `stream`: the stream's blocks are
+    /// recycled once the file holds them, and a record in a recycled
+    /// block is read through the run's mapping at `stream_base` plus its
+    /// stream offset -- the file offset the stream's first byte landed
+    /// at, published by the writer before any block goes.
+    pub(super) recycle: bool,
+    pub(super) stream_base: AtomicU64,
+    /// Under `stream`: an entry's key span
+    /// names the key inside its record in the stream, or, with `KEYS_BIAS`
+    /// set in the offset, a copy in `keys`.
+    pub(super) keys_in_stream: bool,
+    /// Under `ordered`: the write log is the
+    /// entries' range, nothing is pushed to `log`, and `log_len` is the
+    /// entry count.
+    pub(super) log_range: bool,
+    /// Under `ordered` and `stream`: an
+    /// entry is a word of `slim`, and `entries` holds only the fat ones a
+    /// word points at with `SLIM_FAT`.
+    pub(super) slim_entries: bool,
+    pub(super) slim: Slab<u64>,
+    /// With `refs`, the second staging arena: a value stays a copy until
+    /// the writer's buffer has carried its record to the file, which is a
+    /// piece of a megabyte at a time, so the chunks of several commits
+    /// wait in an arena together. The writer fills one arena to about a
+    /// piece and turns to the other; an arena is reset -- its pages
+    /// reused -- once no head names a chunk in it and every reader pinned
+    /// before its last chunk was converted has gone, as an index is
+    /// retired (`upkeep_staging`). A head says which arena with
+    /// `REF_ARENA2`.
+    pub(super) vals2: ByteArena,
+    pub(super) keys: ByteArena,
+    pub(super) vals: ByteArena,
+    /// Tombstone chunks pushed so far. Non-zero is what tells a read that
+    /// this memtable can end a key's older values; zero lets it skip the
+    /// check entirely.
+    pub(super) tombs: AtomicUsize,
+    /// The last commit's three quantities: the write log's length, the
+    /// entry count, and the value arena's tail, a chunk at or past which
+    /// is a write no commit has covered. Two marks written in turn, and
+    /// `mark` counting the commits and so naming the one written last:
+    /// see `commit` and `committed_at`.
+    pub(super) marks: [CommitMark; 2],
+    pub(super) mark: AtomicU64,
+    /// Indexes a rebuild replaced, each with the epoch it was retired at,
+    /// freed once no reader is pinned before that epoch. Writer-only.
+    pub(super) retired: WriterOnly<Vec<(u64, Box<Index>)>>,
+    /// Every write, in order: the entry's number, with the high bit set
+    /// when the write made the entry. What a handle reads to learn the
+    /// keys written since it last looked -- for the scan snapshot and
+    /// for settling into cached blocks -- without the writer keeping a
+    /// list for it.
+    pub(super) log: Slab<u32>,
+    /// The table's own sorted snapshots, once it is frozen; see
+    /// `FrozenSnaps`.
+    pub(super) snaps: FrozenSnaps,
+    /// A table writers on several threads write at once
+    /// (`Options::shared_writers`); `None` for the one writer's.
+    pub(super) shared: Option<Box<SharedTable>>,
+    /// A shared table whose keys are records in the value arena:
+    /// an index slot names the key's record,
+    /// which holds the chain's head beside the key and the key's first
+    /// write after it, and an entry names the record for the walks.
+    pub(super) records: bool,
+    /// A table of records whose puts of a value of the length they replace
+    /// overwrite it where it lies, under the record's lock;
+    /// `closed` once its freeze has stopped
+    /// that, and `settled` once the writers that may have been overwriting
+    /// are out: every read of a table that rewrites and is not settled
+    /// copies a chain between two equal readings of its record's lock
+    /// (`copy_chain`).
+    pub(super) rewrites: bool,
+    /// Whether the table is closed to writes (`close_to_writes`,
+    /// `write_reads_closed`): loom's under `cfg(loom)` (`crate::sync`), for
+    /// the model of a close beside a write.
+    pub(super) closed: crate::sync::AtomicBool,
+    pub(super) settled: std::sync::atomic::AtomicBool,
+    /// A test's: an overwrite in place waits inside the record's lock while
+    /// bit 0 stands (`Reader::hold_rewrites`); bit 1 says one is waiting there.
+    pub(super) rewrite_hold: std::sync::atomic::AtomicU8,
+    /// The log's sequence where the table began: every record it holds
+    /// took a number at or past it, and every record the log took past it
+    /// is in it or staged. What a drop that cannot copy the table's
+    /// committed writes replays the log from (`Db::remake_live`).
+    /// Set by the writer before the table is published.
+    pub(super) from: AtomicU64,
+    /// The table is full, and its owner freezes it at the next commit:
+    /// set once, by whoever filled it -- a shared table's writer that met
+    /// its cap (read by every put after it), and the one writer's append
+    /// that took its records to `recs_bound` (`MemTable::note_records`).
+    pub(super) full: std::sync::atomic::AtomicBool,
+    /// The most this table's records may come to before it is full: a
+    /// quarter of the key section's limit (`SegmentOptions::max_recs`),
+    /// read at each new block of the table's log, so the seal lands
+    /// within a block's writes of it and below the limit. Unbounded until
+    /// the writer sets it, before the table is published.
+    pub(super) recs_bound: AtomicUsize,
+}
+
+/// `Reader::merge_asks`: a scan the cache did not serve asks for the
+/// store's partitioning (`Options::adaptive_shape`).
+pub(super) const MERGE_ASKS_SHAPE: u8 = 1;
+/// `Reader::merge_asks`: such a scan asks the shared form's way out
+/// (`Options::shares`, `Reader::leave_idle`).
+pub(super) const MERGE_ASKS_SHARE: u8 = 2;
+
+/// `Reader::merge_asks` as the options resolve it at the open.
+pub(super) fn merge_asks_of(opts: &Options) -> u8 {
+    (if opts.adaptive_shape {
+        MERGE_ASKS_SHAPE
+    } else {
+        0
+    }) | (if opts.shares() { MERGE_ASKS_SHARE } else { 0 })
+}
+
+/// What a writer claims of a shared table's arena at a time
+/// (`ByteArena::reserve_shared`): the writers lay their bytes in strides of
+/// their own, so the one word of an arena they share is its end, touched a
+/// stride at a time.
+pub(super) const SHARED_STRIDE: usize = 64 << 10;
+/// A shared table's write locks, a stripe an entry number.
+pub(super) const SHARED_STRIPES: usize = 4096;
+/// A shared table's key record, eight-aligned in
+/// the value arena: the chain's head, offset plus one as an entry keeps it;
+/// the chain's count; the key's lock, odd while a writer changes the chain;
+/// the entry's number; the key's length; then the key, at `REC_HDR`, and the
+/// key's first write just after it.
+pub(super) const REC_HEAD: usize = 0;
+pub(super) const REC_COUNT: usize = 8;
+pub(super) const REC_LOCK: usize = 12;
+pub(super) const REC_ID: usize = 16;
+pub(super) const REC_KLEN: usize = 20;
+pub(super) const REC_HDR: usize = 24;
+// A record's offset in its arena is a multiple of eight
+// (`reserve_shared_aligned`, `Index::word`'s slot), and so is a block's
+// length, and a block's start is aligned to `blocks::ALIGN`: so a word at a
+// record's offset plus one of these is aligned for its width wherever the
+// offset is a multiple of eight, which `rec_word*` and `lean_words` assert
+// on the offset, where the compiler often sees it, and not on the address.
+const _: () = assert!(
+    blocks::ALIGN >= 8
+        && REC_HEAD.is_multiple_of(8)
+        && REC_COUNT.is_multiple_of(4)
+        && REC_LOCK.is_multiple_of(4)
+);
+
+/// The bytes a shared table's index is sized for an entry at: an entry with
+/// a key of sixteen bytes and no value lays down about this much.
+pub(super) const SHARED_ENTRY_BYTES: usize = 64;
+/// The low half of an index word a writer has claimed for a key it is still
+/// laying down: no entry is numbered this high, the slab addressing 2^28.
+pub(super) const SLOT_TENTATIVE: u64 = 0xffff_ffff;
+
+/// What a shared table keeps for its writers (`Options::shared_writers`).
+///
+/// A put of a key the table holds lays a tombstone and the value down where
+/// its writer's stride has room and swaps them in at the head of the key's
+/// chain, under the entry's stripe of `vers`, which writers alone take.
+/// Published bytes never change, so a reader reads the table as it reads
+/// the one writer's. A put of a key the table does not hold first claims the
+/// vacant slot its probe ended at with a tentative word, so that no other
+/// writer makes a second entry for the key -- one that meets the word waits
+/// for it to resolve, and a reader reads past it -- then lays the key and
+/// both chunks down, claims an entry number, writes the entry, and
+/// publishes the slot. Entry numbers are claimed in order and written in
+/// any, and the slab's length moves only over entries written, whichever
+/// writer moves it, so a walk of the entries by number meets none half
+/// made. The index is sized when the table is made and never grows.
+pub(super) struct SharedTable {
+    /// The value arena's bytes past which a put finds the table full.
+    pub(super) cap_bytes: usize,
+    /// This table's number, unique in the process (`TableLocal::uid`).
+    pub(super) uid: u64,
+    /// Entry numbers claimed, at or past the slab's length.
+    pub(super) claimed: AtomicUsize,
+    /// Odd while a writer changes the chain of a key in the stripe.
+    pub(super) vers: Box<[AtomicU32]>,
+    /// A put or a delete drops the chain it replaces, whose bytes its
+    /// writer reuses once no reader can be reading them
+    /// (`TableLocal::retire`).
+    pub(super) recycles: bool,
+    /// A probe asks for the chain's head as it reads the entry, before the
+    /// key compare (`MemTable::ask_head`).
+    pub(super) head_ahead: bool,
+    /// An insert leaves the slab's length to whoever reads it
+    /// (`MemTable::len`).
+    pub(super) lazy_len: bool,
+    /// The close a scan begins where no handle writes the table and the
+    /// writer may be anywhere (`Reader::leave_idle`): nothing until one
+    /// begins, `u64::MAX` while the scan that won it closes the table, and
+    /// then the epoch it bumped after, which every pin a write of the
+    /// table may hold -- a handle's that wrote and the writer's -- passes
+    /// before the table is settled (`Reader::settle_idle`).
+    pub(super) idle_tag: AtomicU64,
+    /// The handles' writes (`Shared::handle_writes`) the scan that closed
+    /// the table found, written before its close is visible: a seal of
+    /// the closed table keeps the next one shared only for a handle that
+    /// has written since (`Db::seal_live`).
+    pub(super) idle_seen: AtomicU64,
+    /// A block the kernel or the allocator would not give one of the
+    /// table's writes, by its kind and its words: the table marked full
+    /// with it, and every write that finds the table full answers it
+    /// (`MemTable::shared_refusal`) where a full table's answer is
+    /// otherwise to commit and write again.
+    pub(super) refused: std::sync::Mutex<Option<(std::io::ErrorKind, String)>>,
+}
+
+/// A writer's strides of one shared table's arenas, and the ranges of its
+/// value arena the writer's puts and deletes have replaced; reset when the
+/// table it names is not the one written.
+#[derive(Default)]
+pub(crate) struct TableLocal {
+    /// The table this state is of, by its number (`SharedTable::uid`) and
+    /// not its address: a freeze's seal frees a table, the next table can
+    /// be made where it stood, and a writer whose state named the old one
+    /// by its address took its reservation and its ranges for the new
+    /// one's, laying a chunk's `prev` over a record's head -- one run in
+    /// thirty of the threaded writers' test, from the shared table's first
+    /// commit on.
+    pub(super) uid: u64,
+    pub(super) keys: (usize, usize),
+    pub(super) vals: (usize, usize),
+    /// Ranges replaced since the writer last bumped the epoch, as offset
+    /// and length (`retire`).
+    pub(super) retired: Vec<(usize, usize)>,
+    /// Ranges replaced before a bump, by length, each with the epoch that
+    /// bump made: free for a write of the same length once every reader is
+    /// pinned at or past it, since a reader pinned there pinned after the
+    /// chain that named the range was replaced. A queue a length, since a
+    /// range of one length at the front of a shared queue held back every
+    /// reuse of another: a delete's tombstone, every ninety-seventh write
+    /// of the writers' test, stood in front of the puts' pairs until the
+    /// next delete took it, and the table grew 24 MB over 64 keys.
+    pub(super) ready: Vec<(usize, std::collections::VecDeque<(usize, u64)>)>,
+    /// The ready ranges kept, over every length.
+    pub(super) kept: usize,
+    /// The oldest pin when the writer last read the pins, `u64::MAX` where
+    /// none was pinned.
+    pub(super) oldest: u64,
+    /// The puts this writer has overwritten in place, over every table it
+    /// has written (`MemTable::rewrite_in_place`), for a test that has to
+    /// know its writes took that path.
+    pub(super) rewrites: u64,
+}
+
+/// Replaced ranges a writer gathers before it bumps the epoch over them and
+/// reads the pins: each bump is a locked add on a word every writer
+/// shares, and each reading a load of every reader's slot, a line each.
+pub(super) const RECYCLE_BATCH: usize = 128;
+/// The next shared table's number (`SharedTable::uid`); zero is no table's.
+pub(super) static SHARED_UID: AtomicU64 = AtomicU64::new(1);
+/// The ready ranges a writer keeps; past this the oldest is left where it
+/// lies, garbage until the table is sealed, so a writer whose replaced
+/// lengths never come back holds no unbounded list.
+pub(super) const RECYCLE_KEEP: usize = 1 << 14;
+
+impl TableLocal {
+    /// `off..off + len` of the value arena, which the chain this writer
+    /// just replaced held and nothing names any more, kept for reuse.
+    ///
+    /// A batch's ranges are tagged by the bump after it, and the pins are
+    /// read there: readers pin for each operation, so by the next batch's
+    /// reading every reader has moved past this batch's tag, and its ranges
+    /// serve the puts of the batch after, two batches behind the writer.
+    /// Read where a reuse was refused instead, a batch's ranges were always
+    /// tagged after the reading that would have freed them, and the table
+    /// grew by a fresh range for every other put with nothing pinned.
+    pub(super) fn retire(&mut self, off: usize, len: usize, rd: &Readers) {
+        self.retired.push((off, len));
+        if self.retired.len() >= RECYCLE_BATCH {
+            let tag = rd.bump();
+            // Read after the bump that makes this batch ready, and so after
+            // every swap that retired a range the queues hold: a reader the
+            // walk misses pins after the bump, its epoch's load synchronizes
+            // with it, and its next load of a head sees the swap, so none
+            // of those ranges is one it can reach. A reading taken at a
+            // refused reuse instead, before the bump of ranges made ready
+            // after it, reused a pinned reader's bytes on the strength of a
+            // reading from before its pin.
+            self.oldest = rd.oldest_pinned();
+            for (o, l) in std::mem::take(&mut self.retired) {
+                if self.kept >= RECYCLE_KEEP {
+                    // Left where it lies, garbage until the table is sealed.
+                    continue;
+                }
+                let q = match self.ready.iter().position(|(n, _)| *n == l) {
+                    Some(i) => &mut self.ready[i].1,
+                    None => {
+                        self.ready.push((l, std::collections::VecDeque::new()));
+                        &mut self.ready.last_mut().expect("just pushed").1
+                    }
+                };
+                q.push_back((o, tag));
+                self.kept += 1;
+            }
+        }
+    }
+
+    /// A range of `len` bytes a reader can no longer be reading, where the
+    /// oldest one kept is of that length and every reader has moved past
+    /// its epoch.
+    /// The last reading of the pins, taken where the ranges were made ready
+    /// (`retire`), answers for every range the queues hold.
+    pub(super) fn reuse(&mut self, len: usize) -> Option<usize> {
+        let q = &mut self.ready.iter_mut().find(|(n, _)| *n == len)?.1;
+        let &(off, tag) = q.front()?;
+        if tag > self.oldest {
+            return None;
+        }
+        q.pop_front();
+        self.kept -= 1;
+        Some(off)
+    }
+}
+
+/// A write to a shared table (`MemTable::write_shared`): a put, a tombstone
+/// and the value over it; an append, the value at the chain's head; a
+/// delete, a tombstone.
+#[derive(Clone, Copy)]
+pub(super) enum SharedWrite<'a> {
+    Put(&'a [u8]),
+    Append(&'a [u8]),
+    Delete,
+}
+
+/// The bytes a shared write lays down: a put's tombstone and value, an
+/// append's value, a delete's tombstone, each behind a chunk header.
+pub(super) fn shared_chunk_len(w: SharedWrite<'_>) -> usize {
+    match w {
+        SharedWrite::Put(v) => 2 * CHUNK_HDR + v.len(),
+        SharedWrite::Append(v) => CHUNK_HDR + v.len(),
+        SharedWrite::Delete => CHUNK_HDR,
+    }
+}
+
+/// A key's live values copied out of a table that rewrites in place
+/// (`MemTable::copy_chain`): the bytes, each value's end, oldest first once
+/// the copy is whole.
+#[derive(Default)]
+pub(super) struct ChainCopy {
+    pub(super) bytes: Vec<u8>,
+    pub(super) ends: Vec<usize>,
+}
+
+impl ChainCopy {
+    /// The values as `copy_chain` walked them, newest first, put oldest
+    /// first.
+    pub(super) fn oldest_first(&mut self) {
+        if self.ends.len() < 2 {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        let mut ends = Vec::with_capacity(self.ends.len());
+        for i in (0..self.ends.len()).rev() {
+            let start = if i == 0 { 0 } else { self.ends[i - 1] };
+            bytes.extend_from_slice(&self.bytes[start..self.ends[i]]);
+            ends.push(bytes.len());
+        }
+        self.bytes = bytes;
+        self.ends = ends;
+    }
+
+    /// The values, oldest first.
+    pub(super) fn values(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
+        self.ends.iter().enumerate().map(|(i, &end)| {
+            let start = if i == 0 { 0 } else { self.ends[i - 1] };
+            &self.bytes[start..end]
+        })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.ends.len()
+    }
+}
+
+/// The words a writer changes one key's chain through (`MemTable::key_cells`).
+pub(super) struct KeyCells<'t> {
+    pub(super) lock: &'t AtomicU32,
+    pub(super) head: &'t AtomicU64,
+    pub(super) count: &'t AtomicU32,
+}
+
+/// What a lean overwrite gives the value it replaces to
+/// (`MemTable::lean_overwrite`): a read-modify-write's reader.
+pub(super) type GiveOld<'a> = &'a mut dyn FnMut(&[u8]);
+
+/// A shared record's chain as the lean path reads it (`MemTable::lean_chain`).
+pub(super) enum LeanChain {
+    /// A value over a tombstone: its address and length, and whether the
+    /// tombstone lies over nothing, as one put's does.
+    One(*const u8, usize, bool),
+    /// A tombstone at the head: no value.
+    Deleted,
+    /// Anything else, which the layered path reads.
+    Other,
+}
+
+/// A lean read of the live table (`Reader::read_live_lean`).
+pub(super) enum LeanRead {
+    /// The key's read, its values given: their count.
+    Done(u64),
+    /// No record of the key in the live table.
+    Absent,
+    /// A record the layered path reads.
+    General,
+}
+
+/// What a lean overwrite made of a key (`MemTable::lean_overwrite`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LeanWrite {
+    /// The value written over the key's, the old one given.
+    Done,
+    /// No record of the key in the live table, nothing read or written.
+    Absent,
+    /// A record, a shape or a table the layered path writes, nothing read
+    /// or written.
+    Other,
+}
+
+/// The bytes of a value a lean read copies out of a table that rewrites in
+/// place, on its frame; a longer value takes the layered path.
+pub(super) const LEAN_COPY: usize = 256;
+
+/// The bytes of a record's first value whose lines the lean probe asks for
+/// ahead of its key compare (`MemTable::ask_record`).
+pub(super) const LEAN_AHEAD: usize = 128;
+
+#[cfg(feature = "testing")]
+/// A test's: which of a store's blocks a refusal names
+/// (`Db::refuse_blocks`), as the kernel refuses a mapping with memory free.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockSite {
+    /// A table's arena block: the value arena's tail, the key arena's, a
+    /// run's stream, a copy across a seam's.
+    ArenaTail,
+    /// A table's slab block: its entries', its write log's, its slim
+    /// words'.
+    SlabCell,
+    /// A table's index: its first at the table's making, and each
+    /// doubling.
+    IndexDoubling,
+    /// Any block mapped on huge pages.
+    Huge,
+    /// Any block from the allocator.
+    Heap,
+    /// A scan snapshot's arena block.
+    Snapshot,
+    /// A segment's ordered-index heads, copied out of their mapping.
+    Heads,
+    /// Every block of the store.
+    Any,
+}
+
+#[cfg(feature = "testing")]
+impl BlockSite {
+    /// The roles and the ways the site names (`blocks::Refusal::arm`).
+    pub(super) fn masks(self) -> (u8, u8) {
+        let all_ways = blocks::BY_MAP | blocks::BY_HUGE | blocks::BY_HEAP;
+        match self {
+            BlockSite::ArenaTail => (blocks::FOR_ARENA, all_ways),
+            BlockSite::SlabCell => (blocks::FOR_SLAB, all_ways),
+            BlockSite::IndexDoubling => (blocks::FOR_INDEX, all_ways),
+            BlockSite::Huge => (u8::MAX, blocks::BY_HUGE),
+            BlockSite::Heap => (u8::MAX, blocks::BY_HEAP),
+            BlockSite::Snapshot => (blocks::FOR_SNAP, all_ways),
+            BlockSite::Heads => (blocks::FOR_HEADS, all_ways),
+            BlockSite::Any => (u8::MAX, u8::MAX),
+        }
+    }
+}
+
+/// What a conditional write came to (`Reader::put_if`, `Db::put_if`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CondWrite {
+    /// The key's newest value was the one expected, and the write was made.
+    Applied,
+    /// The key's newest value was another, and nothing was written.
+    Refused,
+    /// A handle's write found the live table full, or the one writer's, and
+    /// nothing was read or written, as a handle's `put` answers `false`:
+    /// the writer's commit makes room, and the write is asked again.
+    Full,
+}
+
+/// What `MemTable::write_shared_if` came to.
+pub(super) enum SharedIf {
+    /// The key was in the table, and the write was checked there.
+    Done(CondWrite),
+    /// The key was not, and would take this vacant slot.
+    Vacant(usize),
+}
+
+/// The newest of the values `vals` holds, the end of each in `ends`
+/// (`Reader::read_values`): none where the key read no value.
+pub(super) fn newest_of<'v>(vals: &'v [u8], ends: &[usize]) -> Option<&'v [u8]> {
+    match *ends {
+        [] => None,
+        [end] => Some(&vals[..end]),
+        [.., start, end] => Some(&vals[start..end]),
+    }
+}
+
+/// The bits of `Shared::cond_hold`: the two hold points a test may set
+/// (`Reader::hold_cond_inserts`, `Reader::hold_rmw_reads`), and the one a
+/// write held at either sets while it waits; and the writer's own hold past
+/// a seal (`Reader::hold_own_seals`), with the bit it sets while it waits,
+/// which the test clears to let it go.
+pub(super) const HOLD_COND_INSERT: u8 = 1;
+pub(super) const COND_HELD: u8 = 2;
+pub(super) const HOLD_RMW_READ: u8 = 4;
+pub(super) const HOLD_OWN_SEAL: u8 = 8;
+pub(super) const OWN_SEAL_HELD: u8 = 16;
+/// The writer's flush held between handing its seal and asking for the
+/// drain (`Reader::hold_drain_ask`), with the bit it sets while it waits.
+#[cfg(feature = "testing")]
+pub(super) const HOLD_DRAIN_ASK: u8 = 32;
+#[cfg(feature = "testing")]
+pub(super) const DRAIN_ASK_HELD: u8 = 64;
+
+/// A test's: the wait of the holds `Shared::cond_hold` keeps
+/// (`Reader::hold_cond`, `Db::hold_own_seal`), while any of `bits` is set,
+/// a millisecond between its looks.
+#[cold]
+pub(super) fn cond_hold_wait(h: &std::sync::atomic::AtomicU8, bits: u8) {
+    while h.load(AtomicOrdering::Acquire) & bits != 0 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// What a shared read-modify-write came to (`MemTable::rmw_shared`).
+pub(super) enum SharedRmw {
+    /// Read and written in the one probe, or not, the table full.
+    Whole(bool),
+    /// The key's read takes sources past the live table: read and put
+    /// apart.
+    Spread,
+}
+
+impl SharedTable {
+    /// A shared table's making of room: the room, or none where there is
+    /// none to make; a block refused is kept (`refused`) and answered as
+    /// none, the caller marking the table full.
+    #[inline]
+    pub(super) fn made<T>(&self, r: std::io::Result<Option<T>>) -> Option<T> {
+        match r {
+            Ok(v) => v,
+            Err(e) => {
+                self.refuse(e);
+                None
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn refuse(&self, e: std::io::Error) {
+        let mut r = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        r.get_or_insert_with(|| (e.kind(), e.to_string()));
+    }
+}
+
+/// What a shared insert at a vacant slot came to.
+pub(super) enum SharedInsert {
+    Done,
+    /// Another writer took the slot first: the probe reads it again.
+    Lost,
+    Full,
+}
+
+/// A value set at most once and never replaced, read without a lock: the
+/// cell holds an `Arc`'s raw pointer, set by a compare-and-swap from null,
+/// and a thread that loses the race drops its own copy. Not a `OnceLock`,
+/// whose initialiser runs under a `Once` a second caller waits on: the
+/// first caller may be the niced keeper or a seal on the idle IO class,
+/// and a scan must never wait on either.
+pub(super) struct SetOnce<T> {
+    pub(super) p: AtomicPtr<T>,
+    pub(super) _owns: std::marker::PhantomData<std::sync::Arc<T>>,
+}
+
+impl<T> SetOnce<T> {
+    pub(super) fn new() -> SetOnce<T> {
+        SetOnce {
+            p: AtomicPtr::new(std::ptr::null_mut()),
+            _owns: std::marker::PhantomData,
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<std::sync::Arc<T>> {
+        let p = self.p.load(AtomicOrdering::Acquire);
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: set from `Arc::into_raw` and never replaced, the cell's
+        // own count held until the cell drops, and the caller reaches the
+        // cell through an owner it holds.
+        unsafe {
+            std::sync::Arc::increment_strong_count(p);
+            Some(std::sync::Arc::from_raw(p))
+        }
+    }
+
+    /// `v` set unless a value is there already; whether it was.
+    pub(super) fn set(&self, v: std::sync::Arc<T>) -> bool {
+        let p = std::sync::Arc::into_raw(v) as *mut T;
+        match self.p.compare_exchange(
+            std::ptr::null_mut(),
+            p,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(_) => {
+                // SAFETY: ours, and the cell refused it.
+                drop(unsafe { std::sync::Arc::from_raw(p) });
+                false
+            }
+        }
+    }
+}
+
+impl<T> Drop for SetOnce<T> {
+    fn drop(&mut self) {
+        let p = *self.p.get_mut();
+        if !p.is_null() {
+            // SAFETY: the cell's own count, released once.
+            drop(unsafe { std::sync::Arc::from_raw(p) });
+        }
+    }
+}
+
+/// A frozen table's snapshots, kept on the table: every entry of it once,
+/// in key order, live length and log position zero -- what the seal sorts
+/// for its records, what a freeze's carry turns the writer's snapshot
+/// into, what a scan over the table would sort. Whoever makes one first
+/// sets it here, and every later reader of the table takes it instead of
+/// sorting the table again: the table is final, so the order is too.
+/// `copied` carries every entry's chain (`Snapshot::from_frozen`), which
+/// the seal streams its records from; `sorted` may carry none. Set only on
+/// a table nothing writes into any more, and freed with the table.
+pub(super) struct FrozenSnaps {
+    pub(super) sorted: SetOnce<Snapshot>,
+    pub(super) copied: SetOnce<Snapshot>,
+}
+
+impl FrozenSnaps {
+    pub(super) fn new() -> FrozenSnaps {
+        FrozenSnaps {
+            sorted: SetOnce::new(),
+            copied: SetOnce::new(),
+        }
+    }
+
+    /// The one with the chains where there is one.
+    pub(super) fn best(&self) -> Option<std::sync::Arc<Snapshot>> {
+        self.copied.get().or_else(|| self.sorted.get())
+    }
+}
+
+// SAFETY: the writer-only cells (`retired`, `retired_runs`, and the
+// arenas' tails and free lists) are `WriterOnly`, reached only with the
+// store's `Writing` proof; the raw pointers they hold are blocks the table
+// owns. Everything a reader follows is published with a release store
+// after the bytes it names were written; see the type's doc.
+unsafe impl Sync for MemTable {}
+unsafe impl Send for MemTable {}
+
+pub(crate) use writer_seal::{WriterKey, WriterOnly, Writing};
+
+/// The writer's key, its proof and the cells it opens, in a module of
+/// their own: the fields are private to it, so nothing else in `db` can
+/// make a proof but through a key (`WriterKey::writing`), nor make a key
+/// but by the unsafe constructor, which `tests/source.rs` holds to the
+/// two places a store is made (`Db::create`, `Db::open`), nor reach a
+/// cell's state but through a proof.
+mod writer_seal {
+    use std::cell::UnsafeCell;
+
+    /// The store's one writer, as a value: made once a store, with the
+    /// `Db` that writes it, and lent as a `Writing` to each operation that
+    /// touches a table's writer-only state (`WriterOnly`). Neither copies,
+    /// clones nor defaults, so a thread without the `Db` (a `Reader` on
+    /// another thread, a shared table's writer) has no way to reach that
+    /// state, and the compiler says so.
+    ///
+    /// Not branded to its store: `r.mem().append(other.wkey.writing(), ..)`
+    /// type-checks. What a brand would hold -- one store's key on another
+    /// store's table -- needs a key of the other store in the same code,
+    /// which only a `Db`'s own methods hold, of their own `Db`; a brand by
+    /// type would put a lifetime on `Db` and every table it hands out, and
+    /// a brand by a store's number would be a compare on every write.
+    pub(crate) struct WriterKey(());
+
+    impl WriterKey {
+        /// # Safety
+        /// One key a store, held by whatever holds the store's writer, and
+        /// the store's tables are written with it and no other: a table's
+        /// writer-only state is then touched by one thread at a time, the
+        /// one that holds the key.
+        pub(crate) unsafe fn new() -> WriterKey {
+            WriterKey(())
+        }
+
+        /// The proof lent to one operation, for as long as the key is.
+        #[inline(always)]
+        pub(crate) fn writing(&mut self) -> Writing<'_> {
+            Writing(std::marker::PhantomData)
+        }
+    }
+
+    /// A `WriterKey` lent: zero-sized and costing a call nothing. Each use
+    /// of a writer-only cell takes one by value, so a cell's borrow cannot
+    /// be taken again inside its own (`Writing::by_ref` holds the one it is
+    /// made from for as long as it lives).
+    pub(crate) struct Writing<'a>(std::marker::PhantomData<&'a mut WriterKey>);
+
+    impl Writing<'_> {
+        /// This proof lent again, for one call, after which it is this
+        /// one's.
+        #[inline(always)]
+        pub(crate) fn by_ref(&mut self) -> Writing<'_> {
+            Writing(std::marker::PhantomData)
+        }
+    }
+
+    #[cfg(test)]
+    impl Writing<'static> {
+        /// A test's: the proof for a table the test made, where no store
+        /// holds a key.
+        ///
+        /// # Safety
+        /// The table is the test's own and written on one thread, and no
+        /// two proofs from here are used on one cell at once.
+        pub(crate) unsafe fn for_test() -> Writing<'static> {
+            Writing(std::marker::PhantomData)
+        }
+    }
+
+    /// State only the store's writer touches, in a structure readers
+    /// share: reached only with the writer's proof (`Writing`), which no
+    /// other thread can hold.
+    pub(crate) struct WriterOnly<T>(UnsafeCell<T>);
+
+    impl<T> WriterOnly<T> {
+        pub(crate) fn new(v: T) -> WriterOnly<T> {
+            WriterOnly(UnsafeCell::new(v))
+        }
+
+        /// `f` given the state, under the writer's proof, which `f` cannot
+        /// use again while it holds the state.
+        #[inline(always)]
+        pub(crate) fn with<R>(&self, _: Writing<'_>, f: impl FnOnce(&mut T) -> R) -> R {
+            // SAFETY: the proof is the one writer's (`WriterKey::new`),
+            // moved into this call, so no other borrow of the cell stands
+            // while `f` runs: not on another thread, which has no proof,
+            // nor in `f`, which cannot make one.
+            f(unsafe { &mut *self.0.get() })
+        }
+
+        pub(crate) fn get_mut(&mut self) -> &mut T {
+            self.0.get_mut()
+        }
+    }
+}
+
+/// A chain chunk whose length word is this is a tombstone: it holds no
+/// value, and nothing older than it -- in this chain or in any older
+/// source -- is live.
+pub(super) const TOMB_LEN: u32 = u32::MAX;
+/// A chunk: the previous chunk's offset, the value's length, the value.
+pub(super) const CHUNK_HDR: usize = 12;
+
+pub(super) struct MemEntry {
+    /// The high half of the key's hash: what the index derives a slot
+    /// and its tag from, and what a rebuild reinserts by. The low half
+    /// is not kept; the entry is twenty-four bytes, and a load
+    /// first-touches each one.
+    pub(super) hash: u32,
+    pub(super) key_off: u32,
+    pub(super) klen: u16,
+    /// Offset+1 of this key's newest chunk in `vals`, stored after the
+    /// chunk's bytes; 0 = no chunk yet, which no published entry has.
+    pub(super) head: AtomicU64,
+    pub(super) count: AtomicU32,
+}
+
+impl MemEntry {
+    /// The chain's newest chunk, `NO_CHUNK` for none.
+    pub(super) fn chain_head(&self) -> u64 {
+        match self.head.load(AtomicOrdering::Acquire) {
+            0 => NO_CHUNK,
+            h => h - 1,
+        }
+    }
+}
+
+/// An entry as a reader has it, whichever shape the table keeps it in: the
+/// chain's head (`NO_CHUNK` for none), the key's span and its chunk count,
+/// taken once; the writer's stores go to the fat entry itself
+/// (`MemTable::fat`). The lifetime is the table's, as a borrowed entry's
+/// was.
+#[derive(Clone, Copy)]
+pub(super) struct Entry<'a> {
+    pub(super) head: u64,
+    pub(super) key_off: u32,
+    pub(super) klen: u16,
+    pub(super) count: u32,
+    pub(super) _table: std::marker::PhantomData<&'a MemTable>,
+}
+
+/// What a point read's tombstone pass found of each source it probed, for
+/// the reads after it, which take its answers where they probed every
+/// source again: `None` where the pass
+/// did not reach a source, and the probe's answer where it did. A piece is
+/// known by its place in the read's run of pieces, the first sixty-four.
+#[derive(Default)]
+pub(super) struct Probed<'a> {
+    pub(super) mem: Option<Option<Entry<'a>>>,
+    pub(super) frozen: [Option<Option<Entry<'a>>>; FROZEN_CAP],
+    /// The pieces the pass found without the key: its filter or its index
+    /// said no.
+    pub(super) absent: u64,
+    /// The pieces whose filter and index the pass found the key in.
+    pub(super) held: u64,
+}
+
+impl Probed<'_> {
+    /// For piece `i`: `Some(true)` where the pass found the key there,
+    /// `Some(false)` where it found it absent, `None` where it did not ask.
+    pub(super) fn piece(&self, i: usize) -> Option<bool> {
+        if i >= 64 {
+            return None;
+        }
+        if self.held >> i & 1 == 1 {
+            Some(true)
+        } else if self.absent >> i & 1 == 1 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+impl<'a> Entry<'a> {
+    pub(super) fn fat(e: &'a MemEntry) -> Entry<'a> {
+        Entry {
+            head: e.chain_head(),
+            key_off: e.key_off,
+            klen: e.klen,
+            count: e.count.load(AtomicOrdering::Relaxed),
+            _table: std::marker::PhantomData,
+        }
+    }
+
+    pub(super) fn key_len(&self) -> u32 {
+        u32::from(self.klen)
+    }
+}
+
+/// A slim word: the record's stream
+/// offset above `SLIM_REC_SHIFT`, the key's length above `SLIM_KLEN_SHIFT`,
+/// the value's in the low sixteen bits, or `SLIM_FAT` over the number of
+/// the fat entry that holds it.
+pub(super) const SLIM_FAT: u64 = 1 << 63;
+pub(super) const SLIM_REC_SHIFT: u32 = 32;
+pub(super) const SLIM_KLEN_SHIFT: u32 = 16;
+
+/// The slots a table's first index has (`MemTable::new_with`).
+pub(super) const INDEX_FIRST_SLOTS: usize = 1024;
+
+/// Whether an index of `slots` slots holding `len` entries is full: past
+/// half, where the next put grows it to twice the slots.
+#[inline(always)]
+pub(super) fn index_full(len: usize, slots: usize) -> bool {
+    len * 2 > slots
+}
+
+/// The index's slot for a hash, from the half the entry keeps.
+pub(super) fn slot_of(hash: u64, mask: usize) -> usize {
+    ((hash >> 32) as usize) & mask
+}
+
+pub(super) const NO_CHUNK: u64 = u64::MAX;
+
+/// The live chunks of a key a point read holds on its own frame
+/// (`MemTable::live_offs_small`).
+pub(super) const LIVE_SMALL: usize = 8;
+
+/// The pieces over a range a point read keeps the records of on its own
+/// frame (`Reader::read_layers`); a range under more takes the general
+/// read. The placed read keeps the records of the pieces that hold the key
+/// down to the newest tombstone, and it is that count it bounds
+/// (`Reader::read_placed`).
+pub(super) const LAYERS_PIECES: usize = 8;
+
+/// The most pieces' filters a placed read asks for ahead of its probes, the
+/// newest (`Reader::place`).
+pub(super) const PLACED_ASKS: usize = 4 * LAYERS_PIECES;
+
+/// No watermark: every chunk in a chain is visible, committed or not.
+pub(super) const SEE_ALL: u64 = u64::MAX;
+
+/// A key's hash under the store's seed (`flatindex::Seed::hash`), taken
+/// once by a read for every source it reads: the live and frozen tables,
+/// and every segment written under the same seed, which in a store is every
+/// segment its open wrote (`Seg::word`).
+#[derive(Clone, Copy)]
+pub(super) struct KeyWord {
+    pub(super) h: u64,
+    pub(super) seed: [u64; 2],
+}
+
+impl KeyWord {
+    /// A call of its own, as FNV-1a's word was (`flatindex::key_hash`):
+    /// inlined, it moved its instructions into every caller of the point
+    /// read, where a bound for them would hide anything else the read
+    /// gained (`scripts/cost-red.sh`, B).
+    #[inline(never)]
+    pub(super) fn of(seed: &flatindex::Seed, key: &[u8]) -> KeyWord {
+        KeyWord {
+            h: seed.table_hash(key),
+            seed: seed.words(),
+        }
+    }
+}
+
+/// A key's index word under one segment's seed (`Seg::word`): that
+/// segment's alone, for its filter, its first slot and its lookup. A read
+/// takes it once a segment, where it asks for the segment's first lines,
+/// and hands it to each: taken again at the filter and again at the
+/// lookup, as it was when keyed hashes came, a read over the pieces the
+/// scrambled mixes leave hashed its key 7.75 times at three hundred
+/// thousand keys, 147 instructions of its 1,174 where one FNV word had
+/// been 55 of 1,025. Under debug assertions, which every test's build
+/// has, it remembers its segment, by the blob's id, which no other open
+/// blob has, and the segment refuses another's (`Seg::bits`).
+#[derive(Clone, Copy)]
+pub(super) struct SegWord {
+    pub(super) w: u64,
+    #[cfg(debug_assertions)]
+    pub(super) of: u64,
+}
+
+/// What a read took ahead of the live table's probe (`Reader::fall_ask`):
+/// the key's word under the live table's seed, its partition, and its word
+/// in that partition, whose first slot was asked for with it, where the
+/// store has the partition.
+#[derive(Clone, Copy)]
+pub(super) struct Fell {
+    pub(super) kw: KeyWord,
+    pub(super) at: usize,
+    pub(super) part: Option<SegWord>,
+}
+
+/// The words of the pieces over a read's range, each taken once under its
+/// own segment's seed where the read asks for the segment's first lines
+/// (`PieceWords::ask`): those of the newest `PLACED_ASKS` pieces. A piece
+/// older than those takes its word where it is probed.
+///
+/// One store a piece and one load: kept by the pieces whose fences hold
+/// the key, a bit a piece, the bookkeeping came to eighteen instructions
+/// a piece where the word it saved is nineteen.
+pub(super) struct PieceWords {
+    /// Newest first: `w[j]` is the word of the `j`-th newest piece,
+    /// written for every `j` below `n`.
+    pub(super) w: [std::mem::MaybeUninit<SegWord>; PLACED_ASKS],
+    pub(super) n: usize,
+}
+
+impl PieceWords {
+    /// No piece's word yet: what `ask` fills, in place. Made where the
+    /// read keeps it and never moved: handed back by value from the
+    /// placing, it was copied at every read, a hundred instructions of a
+    /// get.
+    #[inline(always)]
+    pub(super) fn unasked() -> PieceWords {
+        PieceWords {
+            w: [std::mem::MaybeUninit::uninit(); PLACED_ASKS],
+            n: 0,
+        }
+    }
+
+    /// Takes the words of the newest `PLACED_ASKS` of the pieces `l0`,
+    /// which the state holds oldest first, each with the ask for the lines
+    /// its probe loads first, the newest piece's first.
+    #[inline(always)]
+    pub(super) fn ask(&mut self, l0: &[std::sync::Arc<Seg>], key: &[u8]) {
+        debug_assert!(self.n == 0, "one read asks its pieces once");
+        let mut n = 0;
+        for (seg, w) in l0.iter().rev().zip(self.w.iter_mut()) {
+            let word = seg.word(key);
+            seg.prefetch_probe(word);
+            w.write(word);
+            n += 1;
+        }
+        self.n = n;
+    }
+
+    /// `ask`, and the ask of every piece older than it reaches, whose
+    /// word is taken again where the piece is probed: the general read's,
+    /// which asks every piece over its range.
+    #[inline(always)]
+    pub(super) fn ask_all(&mut self, l0: &[std::sync::Arc<Seg>], key: &[u8]) {
+        self.ask(l0, key);
+        for seg in l0.iter().rev().skip(PLACED_ASKS) {
+            seg.prefetch_probe(seg.word(key));
+        }
+    }
+
+    /// The word of `seg`, the `j`-th newest of the pieces `ask` took.
+    #[inline(always)]
+    pub(super) fn of(&self, j: usize, seg: &Seg, key: &[u8]) -> SegWord {
+        if j < self.n {
+            // SAFETY: `ask` wrote the first `n`.
+            unsafe { self.w[j].assume_init() }
+        } else {
+            seg.word(key)
+        }
+    }
+
+    /// `of` where `seg` may hold `key`, by its filter and its fences: the
+    /// word its lookup takes.
+    ///
+    /// The filter first where the word is here: it turns away almost
+    /// every key the piece does not hold in a dozen instructions over a
+    /// line the ask has sent for, where a fence that is not open is a
+    /// compare of the key's bytes, thirty instructions a piece of every
+    /// read over a store whose pieces are aligned to its partitions,
+    /// every one of which holds the key within its fences. A piece older
+    /// than the asks reach is asked its fences first, as it was, since
+    /// its word is a hash not yet taken.
+    #[inline(always)]
+    pub(super) fn held(&self, j: usize, seg: &Seg, key: &[u8]) -> Option<SegWord> {
+        if j < self.n {
+            // SAFETY: `ask` wrote the first `n`.
+            let w = unsafe { self.w[j].assume_init() };
+            if seg.filter_may(w) && seg.covers(key) {
+                Some(w)
+            } else {
+                None
+            }
+        } else if seg.covers(key) {
+            let w = seg.word(key);
+            if seg.filter_may(w) {
+                Some(w)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// A fixed seed, for the tests' tables and the hashes they hand them.
+#[cfg(test)]
+pub(super) fn test_seed() -> flatindex::Seed {
+    flatindex::Seed::from_words([0x5eed_0001, 0x5eed_0002])
+}
+
+/// The live table's hash of `key` in a table under `test_seed`.
+#[cfg(test)]
+pub(super) fn mem_hash(key: &[u8]) -> u64 {
+    test_seed().table_hash(key)
+}
+
+/// The hash index: per slot the hash's high half over the entry number
+/// plus one, zero vacant, open addressing with linear probing at load
+/// <= 0.5, the slot indexed by that same half (`slot_of`), since the
+/// half is all an entry keeps and a rebuild reinserts by it. A slot is
+/// stored once, with a release, and never moved: growth is a new table. The tag is what keeps a probe from reading an
+/// entry it will not match -- the entry is a line of its own, and at
+/// thirty million keys the slot and the entry are both misses.
+pub(super) struct Index {
+    pub(super) slots: Slots,
+    pub(super) mask: usize,
+}
+
+/// The index's slots: `n` words, zero to begin with, in one block from
+/// `blocks::alloc` that goes with the index.
+pub(super) struct Slots {
+    pub(super) ptr: *mut AtomicU64,
+    pub(super) n: usize,
+    pub(super) src: blocks::Source,
+}
+
+// SAFETY: the words are atomics, read and written through shared
+// references, and the block is owned here and freed once, by the drop.
+unsafe impl Send for Slots {}
+unsafe impl Sync for Slots {}
+
+impl Slots {
+    /// A block the kernel or the allocator will not give is the error.
+    pub(super) fn new(n: usize, src: blocks::Source) -> std::io::Result<Slots> {
+        let ptr = src.alloc(n * std::mem::size_of::<AtomicU64>(), true)? as *mut AtomicU64;
+        Ok(Slots { ptr, n, src })
+    }
+}
+
+impl std::ops::Deref for Slots {
+    type Target = [AtomicU64];
+    fn deref(&self) -> &[AtomicU64] {
+        // SAFETY: `n` words, zeroed at the allocation (a zero is a valid
+        // atomic), owned for the life of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.n) }
+    }
+}
+
+impl Drop for Slots {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `new` with this length.
+        unsafe {
+            self.src.free(
+                self.ptr as *mut u8,
+                self.n * std::mem::size_of::<AtomicU64>(),
+            )
+        };
+    }
+}
+
+impl Index {
+    pub(super) fn with_slots(n: usize, src: blocks::Source) -> std::io::Result<Index> {
+        debug_assert!(n.is_power_of_two());
+        Ok(Index {
+            slots: Slots::new(n, src)?,
+            mask: n - 1,
+        })
+    }
+
+    pub(super) fn word(hash: u64, id: usize) -> u64 {
+        (hash & !0xffff_ffff) | (id as u64 + 1)
+    }
+}
+
+/// Bytes in blocks that never move. A block is `ARENA_BLOCK` bytes, or
+/// a value's own size when the value is larger; a reservation never
+/// straddles two, so the tail steps to a fresh block when one will not
+/// hold it. Offsets are logical, block number times the block size plus
+/// the place inside, so an offset finds its block with a shift.
+pub(super) const ARENA_SHIFT: u32 = 22;
+/// A recycled record stream's block: a
+/// megabyte, the writer's piece, so the ring the stream runs in is a few
+/// megabytes whatever the run grows to. The arena addresses `ARENA_BLOCKS`
+/// of them, four gigabytes of one run.
+pub(super) const STREAM_SHIFT: u32 = 20;
+/// A streamed table reading its keys in place marks an entry whose key is a copy in `keys` after all -- one that
+/// straddles two of the stream's blocks, or sits past two gigabytes of the
+/// run -- by this bit in its key offset, which no stream offset below it
+/// carries.
+pub(super) const KEYS_BIAS: u32 = 1 << 31;
+/// Blocks an arena can address: sixteen gigabytes of the plain size.
+pub(super) const ARENA_BLOCKS: usize = 1 << 12;
+
+/// The most bytes of a store's mapped blocks its tables gave back that it
+/// keeps for its next tables instead of unmapping (`blocks::BlockPool`,
+/// `Options::block_pool`). A table's blocks are mapped fresh and every
+/// page of them faults at its first touch, so the next table after a seal
+/// faulted once every twenty updates or so of a write mix and the update
+/// paid it; the table after a seal asks for the lengths the one before
+/// gave back, so a pool of two tables' blocks gives it pages already
+/// touched. The pool keeps nothing while the store is out of core and
+/// gives back what it holds as the gate leaves the raw form.
+pub(super) const BLOCK_POOL_BYTES: usize = 64 << 20;
+
+/// The fields' order is fixed: the block pointers sixteen bytes in, where
+/// the compiler laid them before the source carried a table's charge. Left
+/// to it, the larger source moved the pointers to the arena's first word,
+/// and every hot path that reserves and then writes (`push_record`,
+/// `copy_key`, `push_tomb_chunk`) kept the arena's address in a register
+/// of its own across the reservation, one to five instructions a record.
+#[repr(C)]
+pub(super) struct ByteArena {
+    pub(super) used: AtomicUsize,
+    /// A shared table's (`Options::shared_writers`): the arena's end, which
+    /// every writer claims its strides from (`reserve_shared`), where a
+    /// single writer's tail is `tail`.
+    pub(super) shared_tail: AtomicUsize,
+    pub(super) blocks: Box<[AtomicPtr<u8>]>,
+    pub(super) caps: Box<[AtomicUsize]>,
+    /// Writer-only: the tail, and the blocks recycled (`ArenaTail`).
+    pub(super) tail: WriterOnly<ArenaTail>,
+    /// Shared: the leading blocks made before any writer reserved
+    /// (`MemTable::populate_shared`), each a block's bytes. A range of
+    /// over half a block starts past them: it takes one allocation over
+    /// block-aligned blocks of its own, which a block made ahead is not.
+    pub(super) made_ahead: AtomicUsize,
+    /// Where the blocks come from: mapped from the kernel, and the store's
+    /// pool (`BLOCK_POOL_BYTES`).
+    pub(super) src: blocks::Source,
+    /// The block's size, as a shift: `ARENA_SHIFT` for a table's arenas,
+    /// `STREAM_SHIFT` for a record stream whose blocks are recycled once
+    /// the file holds them (`recycle_below`), where a smaller block is a
+    /// smaller ring. Every offset finds its block by it.
+    pub(super) shift: u32,
+}
+
+#[derive(Default)]
+pub(super) struct ArenaTail {
+    pub(super) at: usize,
+    pub(super) block_end: usize,
+    pub(super) next_block: usize,
+    /// The tail's block: its logical start.
+    pub(super) block_start: usize,
+    /// Blocks below this were offered to `recycle_below` already.
+    pub(super) recycled: usize,
+    /// Blocks taken out of the arena under an epoch, their memory handed
+    /// out again by `block_at` once every reader pinned at or before that
+    /// epoch has left (`recycle_below`), and the memory so reclaimed and
+    /// waiting.
+    pub(super) retired: Vec<(u64, *mut u8)>,
+    pub(super) free: Vec<*mut u8>,
+}
+
+impl ByteArena {
+    pub(super) fn new(src: blocks::Source) -> ByteArena {
+        ByteArena::with_shift(ARENA_SHIFT, src)
+    }
+
+    /// An arena of blocks of `1 << shift` bytes.
+    pub(super) fn with_shift(shift: u32, src: blocks::Source) -> ByteArena {
+        ByteArena {
+            blocks: (0..ARENA_BLOCKS)
+                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                .collect(),
+            caps: (0..ARENA_BLOCKS).map(|_| AtomicUsize::new(0)).collect(),
+            tail: WriterOnly::new(ArenaTail::default()),
+            used: AtomicUsize::new(0),
+            shift,
+            src,
+            shared_tail: AtomicUsize::new(0),
+            made_ahead: AtomicUsize::new(0),
+        }
+    }
+
+    /// Shared: `n` contiguous bytes in one block, from the stride the
+    /// writer `stride` holds, a fresh stride of `SHARED_STRIDE` claimed from
+    /// the arena's end where it has no room; `None`, with nothing claimed,
+    /// where the arena's end is at `cap` or past it. A stride never runs
+    /// across a block: one that would is left unused and the next claimed.
+    /// A range of over half a block takes block-aligned blocks of its own.
+    /// A block the kernel or the allocator will not give is `None` too,
+    /// the error handed to `refused` and the stride's bytes claimed and
+    /// left unused, as a stride's tail is: the fast path is the test it
+    /// made before, and the refusal is in the branch that makes a block.
+    pub(super) fn reserve_shared(
+        &self,
+        stride: &mut (usize, usize),
+        n: usize,
+        cap: usize,
+        refused: impl FnOnce(std::io::Error),
+    ) -> Option<usize> {
+        if stride.0 + n <= stride.1 && stride.1 > 0 {
+            let off = stride.0;
+            stride.0 += n;
+            return Some(off);
+        }
+        if self.shared_tail.load(AtomicOrdering::Relaxed) >= cap {
+            return None;
+        }
+        let block = self.block_len();
+        if n > block / 2 {
+            return self.reserve_shared_large(n).map_err(refused).ok();
+        }
+        let len = SHARED_STRIDE.max(n.next_multiple_of(64));
+        loop {
+            let at = self.shared_tail.fetch_add(len, AtomicOrdering::Relaxed);
+            let b = at >> self.shift;
+            if (at + len - 1) >> self.shift != b {
+                continue;
+            }
+            assert!(
+                b < ARENA_BLOCKS,
+                "memtable arena: more bytes than it addresses"
+            );
+            if let Err(e) = self.install_shared(b, block) {
+                refused(e);
+                return None;
+            }
+            *stride = (at + n, at + len);
+            return Some(at);
+        }
+    }
+
+    /// Shared: `reserve_shared` at an offset that is a multiple of eight, for
+    /// a record whose words are atomics. A stride starts on a line, so the
+    /// round up within one is all it takes.
+    pub(super) fn reserve_shared_aligned(
+        &self,
+        stride: &mut (usize, usize),
+        n: usize,
+        cap: usize,
+        refused: impl FnOnce(std::io::Error),
+    ) -> Option<usize> {
+        stride.0 = stride.0.next_multiple_of(8).min(stride.1);
+        self.reserve_shared(stride, n, cap, refused)
+    }
+
+    /// Shared: `n` bytes over block-aligned blocks of their own, the first
+    /// block's allocation holding them all as `reserve` makes a block for a
+    /// value larger than one.
+    pub(super) fn reserve_shared_large(&self, n: usize) -> std::io::Result<usize> {
+        let block = self.block_len();
+        let len = n.div_ceil(block) * block;
+        let ahead = self.made_ahead.load(AtomicOrdering::Acquire);
+        let mut cur = self.shared_tail.load(AtomicOrdering::Relaxed);
+        loop {
+            // Past the blocks made ahead, which are a block each.
+            let start = cur.div_ceil(block).max(ahead) * block;
+            match self.shared_tail.compare_exchange_weak(
+                cur,
+                start + len,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let b = start >> self.shift;
+                    assert!(
+                        b + len / block <= ARENA_BLOCKS,
+                        "memtable arena: more bytes than it addresses"
+                    );
+                    self.install_shared(b, len)?;
+                    return Ok(start);
+                }
+                Err(now) => cur = now,
+            }
+        }
+    }
+
+    /// Shared: block `b` made with `cap` bytes where no writer has made it,
+    /// the first writer's installed by compare-and-swap and a loser's given
+    /// back. Every writer of a block asks for the same `cap`: a stride's
+    /// block is a block, and a large range's blocks are its claimant's.
+    pub(super) fn install_shared(&self, b: usize, cap: usize) -> std::io::Result<()> {
+        if !self.blocks[b].load(AtomicOrdering::Acquire).is_null() {
+            return Ok(());
+        }
+        let p = self.src.alloc(cap, false)?;
+        self.caps[b].store(cap, AtomicOrdering::Release);
+        if self.blocks[b]
+            .compare_exchange(
+                std::ptr::null_mut(),
+                p,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: ours, just allocated with this length and published
+            // nowhere.
+            unsafe { self.src.free(p, cap) };
+        }
+        Ok(())
+    }
+
+    /// Shared: the bytes the arena's end has reached.
+    pub(super) fn shared_used(&self) -> usize {
+        self.shared_tail.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A block's bytes.
+    #[inline]
+    pub(super) fn block_len(&self) -> usize {
+        1 << self.shift
+    }
+
+    /// The bytes reserved and the bytes of the blocks allocated for them,
+    /// for `Reader::memory_census`.
+    pub(super) fn census(&self) -> (u64, u64) {
+        let cap: usize = self
+            .blocks
+            .iter()
+            .zip(self.caps.iter())
+            .filter(|(p, _)| !p.load(AtomicOrdering::Relaxed).is_null())
+            .map(|(_, c)| c.load(AtomicOrdering::Relaxed))
+            .sum();
+        (self.used() as u64, cap as u64)
+    }
+
+    /// Writer: every block whose bytes lie wholly below `off` taken out
+    /// of the arena -- its pointer nulled, so a reader finds the block
+    /// gone and reads the bytes where the writer has put them meanwhile,
+    /// the run's file -- under a fresh epoch, and the blocks taken out
+    /// under an epoch no reader is pinned at or before handed to the free
+    /// list for `block_at`. The tail's block is never taken. A reader
+    /// that loaded a block's pointer before it was nulled is pinned at an
+    /// epoch below the one the block was retired under, and the block's
+    /// memory is reused only past every such pin, so nothing a reader can
+    /// hold moves under it.
+    pub(super) fn recycle_below(&self, w: Writing<'_>, off: usize, rd: &Readers) -> usize {
+        self.tail.with(w, |t| self.recycle_tail(t, off, rd))
+    }
+
+    pub(super) fn recycle_tail(&self, t: &mut ArenaTail, off: usize, rd: &Readers) -> usize {
+        let last = (off >> self.shift).min(t.block_start >> self.shift);
+        let mut taken = 0usize;
+        let retired = &mut t.retired;
+        if t.recycled < last {
+            let mut ptrs = Vec::new();
+            for b in t.recycled..last {
+                let p = self.blocks[b].swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
+                if !p.is_null() {
+                    debug_assert_eq!(
+                        self.caps[b].load(AtomicOrdering::Relaxed),
+                        self.block_len(),
+                        "a recycled arena's blocks are plain"
+                    );
+                    ptrs.push(p);
+                }
+            }
+            t.recycled = last;
+            if !ptrs.is_empty() {
+                // The epoch after the pointers went: a reader pinned from
+                // here on finds every one of them null.
+                let tag = rd.bump();
+                taken = ptrs.len();
+                retired.extend(ptrs.into_iter().map(|p| (tag, p)));
+            }
+        }
+        if !retired.is_empty() {
+            let oldest = rd.oldest_pinned();
+            let free = &mut t.free;
+            retired.retain(|&(tag, p)| {
+                if tag <= oldest {
+                    free.push(p);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        taken
+    }
+
+    /// The bytes at `off`, or `None` for a block recycled
+    /// (`recycle_below`): the caller then reads them from the file.
+    pub(super) fn try_slice(&self, off: usize, len: usize) -> Option<&[u8]> {
+        let b = off >> self.shift;
+        let w = off & (self.block_len() - 1);
+        let p = self.blocks[b].load(AtomicOrdering::Acquire);
+        if p.is_null() {
+            return None;
+        }
+        assert!(
+            w + len <= self.caps[b].load(AtomicOrdering::Acquire),
+            "memtable arena: a read past its block"
+        );
+        // SAFETY: inside a block the writer published and has not freed:
+        // a recycled block's memory is reused only past every reader
+        // pinned when its pointer went, and this reader is pinned.
+        Some(unsafe { std::slice::from_raw_parts(p.add(w), len) })
+    }
+
+    /// Writer: `n` contiguous bytes, at the offset returned, where `room`
+    /// has made room for them: the tail's block is made there, before the
+    /// write's log append, so a block the kernel refuses refuses the write
+    /// with nothing of it taken, and nothing after the append can fail.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    pub(super) fn reserve(&self, w: Writing<'_>, n: usize) -> usize {
+        self.tail.with(w, |t| self.reserve_tail(t, n))
+    }
+
+    /// Whether `n` bytes fit at the tail with no block made. An arena with
+    /// no block yet has `block_end` zero, and a reservation of nothing fits
+    /// in no room: it still makes the block, since the write of nothing at
+    /// the offset returned asks for the block that offset is in
+    /// (`reserve_contig` is guarded the same way).
+    #[inline(always)]
+    pub(super) fn fits(t: &ArenaTail, n: usize) -> bool {
+        t.at + n <= t.block_end && t.block_end != 0
+    }
+
+    /// Writer: room for a reservation of `n` bytes (`reserve`): the next
+    /// block made where the tail's will not hold them, or the error of the
+    /// block the kernel or the allocator will not give, with nothing taken.
+    #[inline(always)]
+    pub(super) fn room(&self, w: Writing<'_>, n: usize) -> std::io::Result<()> {
+        self.tail.with(w, |t| {
+            if Self::fits(t, n) {
+                return Ok(());
+            }
+            self.grow_tail(t, n)
+        })
+    }
+
+    /// The tail stepped to a fresh block that holds `n` bytes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn grow_tail(&self, t: &mut ArenaTail, n: usize) -> std::io::Result<()> {
+        let b = t.next_block;
+        assert!(
+            b < ARENA_BLOCKS,
+            "memtable arena: more bytes than it addresses"
+        );
+        let cap = self.block_len().max((n + 63) & !63);
+        // A block past the plain size is one value's alone: its
+        // offsets past the first plain block's end name slots that
+        // are not published (`block` looks an offset's block up by
+        // its shift), so the next reservation, however small, steps
+        // to a fresh block and never takes the room its rounding left.
+        let room = if cap > self.block_len() { n } else { cap };
+        // Not zeroed: a byte is read only past a write that covered
+        // it, and zeroing a fresh table's first blocks -- eleven
+        // megabytes with the slabs -- cost its first write 3.7 ms,
+        // which was 3x of ycsb-B at ten thousand keys. Freed by `Drop`.
+        let p = self.src.alloc(cap, false)?;
+        self.caps[b].store(cap, AtomicOrdering::Release);
+        self.blocks[b].store(p, AtomicOrdering::Release);
+        t.at = b << self.shift;
+        t.block_end = t.at + room;
+        t.next_block = b + cap.div_ceil(self.block_len());
+        t.block_start = t.at;
+        Ok(())
+    }
+
+    pub(super) fn reserve_tail(&self, t: &mut ArenaTail, n: usize) -> usize {
+        debug_assert!(
+            Self::fits(t, n),
+            "memtable arena: a reservation with no room made for it (`room`)"
+        );
+        let off = t.at;
+        t.at += n;
+        // One writer, so a load and a store: the locked add was twenty
+        // cycles a reservation, three or four a put.
+        self.used.store(
+            self.used.load(AtomicOrdering::Relaxed) + n,
+            AtomicOrdering::Relaxed,
+        );
+        off
+    }
+
+    /// Writer: `n` bytes at the tail as `reserve`, except that the range
+    /// may run across blocks, so the arena's offsets are one unbroken
+    /// stream -- a stream of the segment's records, laid out as the file
+    /// takes them, has no gap at a block's end. Every block this makes is
+    /// `self.block_len()` bytes exactly, so an offset finds its block with the
+    /// shift as before, and a block a rewind left behind is taken up
+    /// again; a range that straddles is written with `write_contig` and
+    /// read a block at a time, since `slice` lends from one block. An
+    /// arena is reserved from by this or by `reserve`, never both.
+    /// A block the kernel or the allocator will not give is the error,
+    /// with the tail where it was: the blocks made before it stay
+    /// published past the tail, where a rewind leaves its blocks, and the
+    /// next reservation takes them up (`block_at`).
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    pub(super) fn reserve_contig(&self, w: Writing<'_>, n: usize) -> std::io::Result<usize> {
+        self.tail.with(w, |t| self.reserve_contig_tail(t, n))
+    }
+
+    pub(super) fn reserve_contig_tail(
+        &self,
+        t: &mut ArenaTail,
+        n: usize,
+    ) -> std::io::Result<usize> {
+        let off = t.at;
+        let room = t.block_end - t.at;
+        if n <= room && t.block_end > 0 {
+            t.at += n;
+        } else {
+            self.contig_blocks(t, n - room)?;
+            let mut left = n - room;
+            loop {
+                let b = t.next_block;
+                self.block_at(&mut t.free, b)
+                    .expect("made by contig_blocks above");
+                t.block_start = b << self.shift;
+                t.block_end = t.block_start + self.block_len();
+                t.next_block = b + 1;
+                if left <= self.block_len() {
+                    t.at = t.block_start + left;
+                    break;
+                }
+                left -= self.block_len();
+            }
+        }
+        // One writer, so a load and a store: the locked add was twenty
+        // cycles a reservation, three or four a put.
+        self.used.store(
+            self.used.load(AtomicOrdering::Relaxed) + n,
+            AtomicOrdering::Relaxed,
+        );
+        Ok(off)
+    }
+
+    /// Writer: the blocks past the tail's that `left` bytes run into made,
+    /// before the tail moves into any of them, so a block refused leaves
+    /// the tail where it was.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn contig_blocks(&self, t: &mut ArenaTail, mut left: usize) -> std::io::Result<()> {
+        let mut b = t.next_block;
+        loop {
+            assert!(
+                b < ARENA_BLOCKS,
+                "memtable arena: more bytes than it addresses"
+            );
+            self.block_at(&mut t.free, b)?;
+            if left <= self.block_len() {
+                return Ok(());
+            }
+            left -= self.block_len();
+            b += 1;
+        }
+    }
+
+    /// Writer: block `b`, a plain `self.block_len()` one: the one there if a
+    /// rewind left it, else allocated and published. A block the kernel or
+    /// the allocator will not give is the error.
+    pub(super) fn block_at(&self, free: &mut Vec<*mut u8>, b: usize) -> std::io::Result<*mut u8> {
+        let p = self.blocks[b].load(AtomicOrdering::Acquire);
+        if !p.is_null() {
+            debug_assert_eq!(
+                self.caps[b].load(AtomicOrdering::Relaxed),
+                self.block_len(),
+                "a contiguous arena's blocks are plain"
+            );
+            return Ok(p);
+        }
+        // A block given back by `recycle_below` first: its pages were
+        // touched already, and a fresh page costs this host up to tens of
+        // microseconds at its first touch.
+        let p = match free.pop() {
+            Some(p) => p,
+            // Freed by `Drop`.
+            None => self.src.alloc(self.block_len(), false)?,
+        };
+        self.caps[b].store(self.block_len(), AtomicOrdering::Release);
+        self.blocks[b].store(p, AtomicOrdering::Release);
+        Ok(p)
+    }
+
+    /// Writer: `bytes` at `off`, across blocks where the range straddles.
+    pub(super) fn write_contig(&self, off: usize, bytes: &[u8]) {
+        let mut at = off;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let part = rest
+                .len()
+                .min(self.block_len() - (at & (self.block_len() - 1)));
+            self.write(at, &rest[..part]);
+            at += part;
+            rest = &rest[part..];
+        }
+    }
+
+    /// Whether `len` bytes at `off` run past their block's end.
+    pub(super) fn straddles(&self, off: usize, len: usize) -> bool {
+        len > 0 && (off >> self.shift) != ((off + len - 1) >> self.shift)
+    }
+
+    /// Writer: the reserved range at `off`, within one block, lent to `f`
+    /// to fill in place.
+    pub(super) fn write_with<R>(
+        &self,
+        off: usize,
+        len: usize,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> R {
+        let (p, w) = self.block(off, len);
+        // SAFETY: inside the block, a range this writer reserved and no
+        // reader can reach until it is published; writer-only, so no other
+        // reference to it is alive, and the slice does not outlive the
+        // call.
+        f(unsafe { std::slice::from_raw_parts_mut(p.add(w), len) })
+    }
+
+    /// Writer: the tail back to `to`, a position the stream was at, for an
+    /// uncommitted tail no reader can have reached; the blocks past it stay
+    /// allocated for `reserve_contig` to take up again.
+    pub(super) fn rewind(&self, w: Writing<'_>, to: usize) {
+        self.tail.with(w, |t| self.rewind_tail(t, to))
+    }
+
+    pub(super) fn rewind_tail(&self, t: &mut ArenaTail, to: usize) {
+        debug_assert!(to <= t.at, "a rewind goes back");
+        if to == t.at {
+            return;
+        }
+        self.used.fetch_sub(t.at - to, AtomicOrdering::Relaxed);
+        // The block the tail sits in: the one before `to` where `to` is a
+        // block's first byte, so a tail at a block's end stays there and
+        // the next reservation steps over as it would have.
+        let b = if to > 0 && to & (self.block_len() - 1) == 0 {
+            (to >> self.shift) - 1
+        } else {
+            to >> self.shift
+        };
+        if t.block_start != b << self.shift {
+            t.block_start = b << self.shift;
+            t.block_end = t.block_start + self.block_len();
+            t.next_block = b + 1;
+        }
+        t.at = to;
+    }
+
+    /// Writer: the tail, where the next reservation starts.
+    pub(super) fn tail(&self, w: Writing<'_>) -> usize {
+        self.tail.with(w, |t| t.at)
+    }
+
+    // Inlined: a dozen instructions that every read of a key, a chunk's
+    // header or a value makes, and a call each, six or seven a point read
+    // of an unsealed key and twelve a put, 94 and 162 instructions by
+    // callgrind (`bench/examples/point_ops.rs`).
+    #[inline]
+    pub(super) fn block(&self, off: usize, len: usize) -> (*mut u8, usize) {
+        let b = off >> self.shift;
+        let w = off & (self.block_len() - 1);
+        let p = self.blocks[b].load(AtomicOrdering::Acquire);
+        assert!(
+            !p.is_null(),
+            "memtable arena: an offset past what was published"
+        );
+        assert!(
+            w + len <= self.caps[b].load(AtomicOrdering::Acquire),
+            "memtable arena: a read past its block"
+        );
+        (p, w)
+    }
+
+    /// Writer: a reserved range at `off`, `len` long, handed to `f` to
+    /// fill: one block lookup for a chunk's header and its value, where a
+    /// `write` each was three.
+    #[inline]
+    pub(super) fn fill(&self, off: usize, len: usize, f: impl FnOnce(&mut [u8])) {
+        let (p, w) = self.block(off, len);
+        // SAFETY: inside the block, a range this writer reserved and no
+        // reader can reach until it is published, borrowed for the call.
+        f(unsafe { std::slice::from_raw_parts_mut(p.add(w), len) })
+    }
+
+    /// Shared, under a record's lock: `bytes` over published bytes at
+    /// `off`, which readers copy as they are written (`racy_copy_out`).
+    pub(super) fn overwrite_racy(&self, off: usize, bytes: &[u8]) {
+        let (p, w) = self.block(off, bytes.len());
+        // SAFETY: inside the block, as `block` checked; the caller holds
+        // the lock that makes this thread the range's one writer, and
+        // every reader of it copies it by atomic loads.
+        unsafe { racy_copy_in(bytes.as_ptr(), p.add(w), bytes.len()) }
+    }
+
+    /// Writer: `bytes` into a reserved range at `off`.
+    pub(super) fn write(&self, off: usize, bytes: &[u8]) {
+        let (p, w) = self.block(off, bytes.len());
+        // SAFETY: inside the block, a range this writer reserved and no
+        // reader can reach until it is published.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(w), bytes.len()) };
+    }
+
+    /// Anyone: a memtable chunk's header at `off` (`CHUNK_HDR` bytes: the
+    /// previous chunk and the value's length) and the room after it in
+    /// its block, from one block lookup, where a slice for the header and
+    /// another for the value were two. A chunk is one reservation, and a
+    /// reservation never straddles a block (`reserve`), so a value the
+    /// header names is in the header's block; `ArenaChunk::value` holds it
+    /// to the room.
+    #[inline]
+    pub(super) fn chunk(&self, off: usize) -> ArenaChunk<'_> {
+        let b = off >> self.shift;
+        let w = off & (self.block_len() - 1);
+        let p = self.blocks[b].load(AtomicOrdering::Acquire);
+        assert!(
+            !p.is_null(),
+            "memtable arena: an offset past what was published"
+        );
+        let room = self.caps[b]
+            .load(AtomicOrdering::Acquire)
+            .checked_sub(w + CHUNK_HDR)
+            .expect("memtable arena: a read past its block");
+        // SAFETY: inside the block, as checked: header bytes the writer
+        // wrote before publishing the offset that names them.
+        let hdr = unsafe { std::slice::from_raw_parts(p.add(w), CHUNK_HDR) };
+        ArenaChunk {
+            prev: u64::from_le_bytes(hdr[..8].try_into().expect("eight bytes")),
+            len: u32::from_le_bytes(hdr[8..].try_into().expect("four bytes")),
+            // SAFETY: the header's end, inside the block.
+            value: unsafe { p.add(w + CHUNK_HDR) },
+            room,
+            _arena: std::marker::PhantomData,
+        }
+    }
+
+    /// Anyone: published bytes at `off`.
+    #[inline]
+    pub(super) fn slice(&self, off: usize, len: usize) -> &[u8] {
+        let (p, w) = self.block(off, len);
+        // SAFETY: inside a block that lives as long as the arena, bytes
+        // the writer wrote before publishing the offset that names them.
+        unsafe { std::slice::from_raw_parts(p.add(w), len) }
+    }
+
+    /// A hint to fetch the lines at `off`, clipped to the block; nothing
+    /// is read.
+    pub(super) fn prefetch(&self, off: usize, len: usize) {
+        let b = off >> self.shift;
+        let w = off & (self.block_len() - 1);
+        let p = self.blocks[b].load(AtomicOrdering::Acquire);
+        if p.is_null() {
+            return;
+        }
+        let cap = self.caps[b].load(AtomicOrdering::Acquire);
+        if w < cap {
+            // SAFETY: a hint over addresses inside the block.
+            prefetch_lines(unsafe { p.add(w) }, len.min(cap - w));
+        }
+    }
+
+    /// The bytes reserved: the one writer's count, or a shared table's end
+    /// (`reserve_shared`), whose writers move no count of the one writer's
+    /// -- every stride up to it, the unused tails of the strides included,
+    /// so a buffer sized by it (`Snapshot::from_frozen`) holds what was
+    /// laid down. Counted by the one writer's count alone, the seal's copy
+    /// of a shared table sized its buffer at nothing and wrote past it.
+    pub(super) fn used(&self) -> usize {
+        self.used
+            .load(AtomicOrdering::Relaxed)
+            .max(self.shared_used())
+    }
+}
+
+/// A chunk's header as `ByteArena::chunk` read it, with where its value
+/// starts and the bytes its block has from there.
+pub(super) struct ArenaChunk<'a> {
+    pub(super) prev: u64,
+    pub(super) len: u32,
+    pub(super) value: *const u8,
+    pub(super) room: usize,
+    pub(super) _arena: std::marker::PhantomData<&'a ByteArena>,
+}
+
+impl<'a> ArenaChunk<'a> {
+    /// The value the header's length names; not for a tombstone, whose
+    /// length is no value's.
+    #[inline]
+    pub(super) fn value(&self) -> &'a [u8] {
+        let len = self.len as usize;
+        assert!(len <= self.room, "memtable arena: a read past its block");
+        // SAFETY: inside the chunk's block, as checked; bytes the writer
+        // wrote with the header, before publishing the offset that names
+        // them.
+        unsafe { std::slice::from_raw_parts(self.value, len) }
+    }
+
+    /// The value appended to `out` where a writer may be overwriting it
+    /// in place, under its record's lock (`racy_copy_out`); not for a
+    /// tombstone.
+    pub(super) fn copy_racy_into(&self, out: &mut Vec<u8>) {
+        let len = self.len as usize;
+        assert!(len <= self.room, "memtable arena: a read past its block");
+        out.reserve(len);
+        let at = out.len();
+        // SAFETY: inside the chunk's block, as checked; the vector's spare
+        // room, reserved above, which only this thread reaches. The bytes
+        // are its own once copied.
+        unsafe {
+            racy_copy_out(self.value, out.as_mut_ptr().add(at), len);
+            out.set_len(at + len);
+        }
+    }
+}
+
+/// The cut of `len` bytes at address `a` into the accesses a racy copy
+/// makes (`racy_copy_out`, `racy_copy_in`), each handed to `step` as its
+/// offset and its size, a size's alignment at `a` plus the offset: under
+/// eight bytes, a byte at a time; otherwise a byte, a half and a word up to
+/// eight-byte alignment, eight-byte words four a turn, and the tail of
+/// under eight down by a word, a half and a byte. Decided by `a` and `len`
+/// alone, so a copy out and a copy in of one range make the same accesses
+/// and each byte is read at the size it is written.
+///
+/// The cut of every target but x86-64, and of x86-64 under the
+/// sanitizer's group (`supdb_tsan`), where `copy_bytewise` copies instead.
+/// Its branches on the address's and the length's low bits are taken at
+/// random where values' lengths vary, about four mispredicted a copy
+/// (callgrind's model); a cut that took every step and chose a scratch
+/// word by a select where its bit was clear read slower still, every shape
+/// and the suite's most of all (`bench/examples/shared_copy.rs`).
+#[cfg(any(test, not(all(target_arch = "x86_64", not(supdb_tsan)))))]
+#[inline(always)]
+pub(super) fn racy_cut(a: usize, len: usize, mut step: impl FnMut(usize, usize)) {
+    if len < 8 {
+        for i in 0..len {
+            step(i, 1);
+        }
+        return;
+    }
+    let mut i = 0;
+    if a & 1 != 0 {
+        step(i, 1);
+        i += 1;
+    }
+    if (a + i) & 2 != 0 {
+        step(i, 2);
+        i += 2;
+    }
+    if (a + i) & 4 != 0 {
+        step(i, 4);
+        i += 4;
+    }
+    // Eight-aligned, with at least a byte left: `len` is eight or more
+    // and the steps above at most seven.
+    let words = (len - i) / 8;
+    let fours = i + (words & !3) * 8;
+    while i < fours {
+        step(i, 8);
+        step(i + 8, 8);
+        step(i + 16, 8);
+        step(i + 24, 8);
+        i += 32;
+    }
+    for _ in 0..words & 3 {
+        step(i, 8);
+        i += 8;
+    }
+    let rest = len - i;
+    if rest & 4 != 0 {
+        step(i, 4);
+        i += 4;
+    }
+    if rest & 2 != 0 {
+        step(i, 2);
+        i += 2;
+    }
+    if rest & 1 != 0 {
+        step(i, 1);
+    }
+}
+
+/// `len` bytes copied from `src` to `dst` as the C library's copy of a
+/// small range copies them, in assembly: by its size, the first, last and
+/// middle byte of up to three, two overlapping moves of 4, 8 or 16 bytes
+/// from both ends, four of sixteen past thirty-two, and past sixty-four a
+/// loop of sixty-four-byte blocks and one more ending at the range's end.
+/// Every access is inside the range.
+///
+/// An access made in assembly is a sequence of byte-wise atomic accesses:
+/// each byte is read or written whole, which a byte cannot fail to be, and
+/// no access reaches a byte outside `src..src + len` or `dst..dst + len`.
+/// So both sides of the sequence lock copying this way are the byte-wise
+/// atomic copy (RFC 3301's per-byte atomic memcpy), a byte the overlap
+/// writes twice written with the same value both times, and what a plain
+/// copy's race would be is not one. The plain copy before the sequence
+/// lock's fix compiled to the C library's copy, and this is that copy's
+/// shape: one branch on the length's class, none on the address.
+///
+/// The sanitizer sees nothing of an assembly access, so its group builds
+/// with `supdb_tsan` and copies by `racy_cut` instead, whose atomics it
+/// sees (`scripts/tsan.sh`).
+///
+/// # Safety
+/// `src..src + len` is readable and `dst..dst + len` writable, and every
+/// access to either that may race this one is one of this copy's or of a
+/// byte-wise atomic one.
+#[cfg(all(target_arch = "x86_64", not(supdb_tsan)))]
+#[inline(always)]
+pub(super) unsafe fn copy_bytewise(src: *const u8, dst: *mut u8, len: usize) {
+    use core::arch::asm;
+    // SAFETY: every load is inside `src..src + len` and every store inside
+    // `dst..dst + len`, by the bounds each arm's test of `len` sets; SSE2
+    // is x86-64's baseline; the caller's.
+    unsafe {
+        if len > 64 {
+            asm!(
+                "2:",
+                "movdqu xmm0, [{s} + {i}]",
+                "movdqu xmm1, [{s} + {i} + 16]",
+                "movdqu xmm2, [{s} + {i} + 32]",
+                "movdqu xmm3, [{s} + {i} + 48]",
+                "movdqu [{d} + {i}], xmm0",
+                "movdqu [{d} + {i} + 16], xmm1",
+                "movdqu [{d} + {i} + 32], xmm2",
+                "movdqu [{d} + {i} + 48], xmm3",
+                "add {i}, 64",
+                "cmp {i}, {last}",
+                "jb 2b",
+                "movdqu xmm0, [{s} + {last}]",
+                "movdqu xmm1, [{s} + {last} + 16]",
+                "movdqu xmm2, [{s} + {last} + 32]",
+                "movdqu xmm3, [{s} + {last} + 48]",
+                "movdqu [{d} + {last}], xmm0",
+                "movdqu [{d} + {last} + 16], xmm1",
+                "movdqu [{d} + {last} + 32], xmm2",
+                "movdqu [{d} + {last} + 48], xmm3",
+                s = in(reg) src,
+                d = in(reg) dst,
+                i = inout(reg) 0usize => _,
+                last = in(reg) len - 64,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                options(nostack),
+            );
+        } else if len > 32 {
+            asm!(
+                "movdqu xmm0, [{s}]",
+                "movdqu xmm1, [{s} + 16]",
+                "movdqu xmm2, [{s} + {l} - 32]",
+                "movdqu xmm3, [{s} + {l} - 16]",
+                "movdqu [{d}], xmm0",
+                "movdqu [{d} + 16], xmm1",
+                "movdqu [{d} + {l} - 32], xmm2",
+                "movdqu [{d} + {l} - 16], xmm3",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                out("xmm0") _,
+                out("xmm1") _,
+                out("xmm2") _,
+                out("xmm3") _,
+                options(nostack, preserves_flags),
+            );
+        } else if len >= 16 {
+            asm!(
+                "movdqu xmm0, [{s}]",
+                "movdqu xmm1, [{s} + {l} - 16]",
+                "movdqu [{d}], xmm0",
+                "movdqu [{d} + {l} - 16], xmm1",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                out("xmm0") _,
+                out("xmm1") _,
+                options(nostack, preserves_flags),
+            );
+        } else if len >= 8 {
+            asm!(
+                "mov {a}, [{s}]",
+                "mov {b}, [{s} + {l} - 8]",
+                "mov [{d}], {a}",
+                "mov [{d} + {l} - 8], {b}",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                a = out(reg) _,
+                b = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        } else if len >= 4 {
+            asm!(
+                "mov {a:e}, [{s}]",
+                "mov {b:e}, [{s} + {l} - 4]",
+                "mov [{d}], {a:e}",
+                "mov [{d} + {l} - 4], {b:e}",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                a = out(reg) _,
+                b = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        } else if len > 0 {
+            // One to three bytes: the first, the last and the middle one,
+            // which between them are every byte of the range.
+            asm!(
+                "movzx {a:e}, byte ptr [{s}]",
+                "movzx {b:e}, byte ptr [{s} + {l} - 1]",
+                "movzx {c:e}, byte ptr [{s} + {h}]",
+                "mov byte ptr [{d}], {a:l}",
+                "mov byte ptr [{d} + {l} - 1], {b:l}",
+                "mov byte ptr [{d} + {h}], {c:l}",
+                s = in(reg) src,
+                d = in(reg) dst,
+                l = in(reg) len,
+                h = in(reg) len / 2,
+                a = out(reg) _,
+                b = out(reg) _,
+                c = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
+/// `len` bytes at `src`, which other threads may be writing (a value a
+/// shared table overwrites in place under its record's sequence lock),
+/// copied to `dst` by accesses that race nothing: the byte-wise atomic copy
+/// on x86-64 (`copy_bytewise`), and elsewhere relaxed atomic loads cut as
+/// `racy_cut` cuts them (`racy_copy_out_seen`). As plain loads they would
+/// race the writer's stores, which the memory model makes undefined
+/// however the lock's fences order them and whatever copy is kept. Whether
+/// the copy is whole is the lock's to say.
+///
+/// # Safety
+/// `src..src + len` lies in one live allocation, and every access to it
+/// that may race this copy is a `racy_copy_in` of the same start and length,
+/// so that each byte is read the way it is written; `dst..dst + len` is
+/// writable and no other thread reaches it.
+#[inline(always)]
+pub(super) unsafe fn racy_copy_out(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: the caller's, which is what the copy asks.
+    #[cfg(all(target_arch = "x86_64", not(supdb_tsan)))]
+    unsafe {
+        copy_bytewise(src, dst, len)
+    }
+    // SAFETY: the caller's.
+    #[cfg(not(all(target_arch = "x86_64", not(supdb_tsan))))]
+    unsafe {
+        racy_copy_out_seen(src, dst, len, |_, _| {})
+    }
+}
+
+/// `len` bytes from `src`, which no other thread writes, stored over
+/// `dst`, which other threads may be reading (`racy_copy_out`), by the copy
+/// `racy_copy_out` makes on this target. The lock's fences order its stores
+/// around the lock word.
+///
+/// # Safety
+/// `dst..dst + len` lies in one live allocation, this thread is the one
+/// writer of it (the record's lock is held), and every access to it that
+/// may race this copy is a `racy_copy_out` of the same start and length;
+/// `src..src + len` is readable.
+#[inline(always)]
+pub(super) unsafe fn racy_copy_in(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: the caller's, which is what the copy asks.
+    #[cfg(all(target_arch = "x86_64", not(supdb_tsan)))]
+    unsafe {
+        copy_bytewise(src, dst, len)
+    }
+    // SAFETY: the caller's.
+    #[cfg(not(all(target_arch = "x86_64", not(supdb_tsan))))]
+    unsafe {
+        racy_copy_in_seen(src, dst, len, |_, _| {})
+    }
+}
+
+/// The copy out by relaxed atomic loads cut as `racy_cut` cuts them, with
+/// each access it makes on `src` handed to `seen` as its offset and size:
+/// nothing in the engine, the accesses' record in the test that holds both
+/// sides to the same ones.
+///
+/// # Safety
+/// `racy_copy_out`'s, its racing accesses this copy's twin's
+/// (`racy_copy_in_seen`).
+#[cfg(any(test, not(all(target_arch = "x86_64", not(supdb_tsan)))))]
+#[inline(always)]
+pub(super) unsafe fn racy_copy_out_seen(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    mut seen: impl FnMut(usize, usize),
+) {
+    racy_cut(src as usize, len, |i, n| {
+        seen(i, n);
+        // SAFETY: inside both ranges, at `n`'s alignment in `src`
+        // (`racy_cut`); the caller's.
+        unsafe {
+            let (s, d) = (src.add(i), dst.add(i));
+            debug_assert!(
+                (s as usize).is_multiple_of(n),
+                "a racy load of {n} at an address it does not divide"
+            );
+            match n {
+                1 => {
+                    *d = std::sync::atomic::AtomicU8::from_ptr(s as *mut u8)
+                        .load(AtomicOrdering::Relaxed)
+                }
+                2 => (d as *mut u16).write_unaligned(
+                    std::sync::atomic::AtomicU16::from_ptr(s as *mut u16)
+                        .load(AtomicOrdering::Relaxed),
+                ),
+                4 => (d as *mut u32).write_unaligned(
+                    AtomicU32::from_ptr(s as *mut u32).load(AtomicOrdering::Relaxed),
+                ),
+                _ => (d as *mut u64).write_unaligned(
+                    AtomicU64::from_ptr(s as *mut u64).load(AtomicOrdering::Relaxed),
+                ),
+            }
+        }
+    })
+}
+
+/// The copy in by relaxed atomic stores cut as `racy_cut` cuts them, with
+/// each access it makes on `dst` handed to `seen`, as
+/// `racy_copy_out_seen`'s.
+///
+/// # Safety
+/// `racy_copy_in`'s, its racing accesses this copy's twin's.
+#[cfg(any(test, not(all(target_arch = "x86_64", not(supdb_tsan)))))]
+#[inline(always)]
+pub(super) unsafe fn racy_copy_in_seen(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    mut seen: impl FnMut(usize, usize),
+) {
+    racy_cut(dst as usize, len, |i, n| {
+        seen(i, n);
+        // SAFETY: inside both ranges, at `n`'s alignment in `dst`
+        // (`racy_cut`); the caller's.
+        unsafe {
+            let (s, d) = (src.add(i), dst.add(i));
+            debug_assert!(
+                (d as usize).is_multiple_of(n),
+                "a racy store of {n} at an address it does not divide"
+            );
+            match n {
+                1 => std::sync::atomic::AtomicU8::from_ptr(d).store(*s, AtomicOrdering::Relaxed),
+                2 => std::sync::atomic::AtomicU16::from_ptr(d as *mut u16)
+                    .store((s as *const u16).read_unaligned(), AtomicOrdering::Relaxed),
+                4 => AtomicU32::from_ptr(d as *mut u32)
+                    .store((s as *const u32).read_unaligned(), AtomicOrdering::Relaxed),
+                _ => AtomicU64::from_ptr(d as *mut u64)
+                    .store((s as *const u64).read_unaligned(), AtomicOrdering::Relaxed),
+            }
+        }
+    })
+}
+
+impl Drop for ByteArena {
+    fn drop(&mut self) {
+        for (b, cap) in self.blocks.iter().zip(self.caps.iter()) {
+            let p = b.load(AtomicOrdering::Relaxed);
+            if !p.is_null() {
+                let cap = cap.load(AtomicOrdering::Relaxed);
+                // SAFETY: allocated by `reserve` with this length.
+                unsafe { self.src.free(p, cap) };
+            }
+        }
+        // The recycled blocks, retired or waiting: plain blocks every one.
+        let len = self.block_len();
+        for &(_, p) in self.tail.get_mut().retired.iter() {
+            // SAFETY: allocated by `block_at` with this length, owned here.
+            unsafe { self.src.free(p, len) };
+        }
+        for &p in self.tail.get_mut().free.iter() {
+            // SAFETY: as above.
+            unsafe { self.src.free(p, len) };
+        }
+    }
+}
+
+/// Entries in blocks that never move, numbered in push order. A block
+/// holds `SLAB_BLOCK` entries; a push writes the entry and then publishes
+/// the length, so a reader that loaded the length may read every entry
+/// below it, and one handed a number by an index slot may read that one.
+pub(super) const SLAB_SHIFT: u32 = 16;
+pub(super) const SLAB_BLOCK: usize = 1 << SLAB_SHIFT;
+pub(super) const SLAB_BLOCKS: usize = 1 << 12;
+
+pub(super) struct Slab<T> {
+    pub(super) blocks: Box<[AtomicPtr<T>]>,
+    /// Where the blocks come from (`ByteArena::src`).
+    pub(super) src: blocks::Source,
+    pub(super) len: AtomicUsize,
+    /// A shared table's (`Options::shared_writers`): its blocks zeroed and
+    /// installed by whichever writer reaches one first, its entries
+    /// written in any order by their claimants, and a number read through
+    /// the index before the length covers it.
+    pub(super) shared: bool,
+    /// The most entries ever published, which a truncation leaves where
+    /// it was: a reader that loaded the length before a truncation may
+    /// still read any entry below it (`truncate`), so that is what `get`
+    /// holds a number to.
+    #[cfg(debug_assertions)]
+    pub(super) pushed: AtomicUsize,
+}
+
+impl<T> Slab<T> {
+    pub(super) fn new(src: blocks::Source) -> Slab<T> {
+        Slab::new_with(src, false)
+    }
+
+    /// A shared table's slab (`Slab::shared`).
+    pub(super) fn new_shared(src: blocks::Source) -> Slab<T> {
+        Slab::new_with(src, true)
+    }
+
+    pub(super) fn new_with(src: blocks::Source, shared: bool) -> Slab<T> {
+        Slab {
+            blocks: (0..SLAB_BLOCKS)
+                .map(|_| AtomicPtr::new(std::ptr::null_mut()))
+                .collect(),
+            src,
+            len: AtomicUsize::new(0),
+            shared,
+            #[cfg(debug_assertions)]
+            pushed: AtomicUsize::new(0),
+        }
+    }
+
+    /// Shared: the address of entry `id`, in the block `room_shared` made
+    /// for it. The entry's claimant alone writes it.
+    pub(super) fn slot_shared(&self, id: usize) -> *mut T {
+        debug_assert!(self.shared, "a shared slab's");
+        let (b, w) = (id >> SLAB_SHIFT, id & (SLAB_BLOCK - 1));
+        let p = self.blocks[b].load(AtomicOrdering::Acquire);
+        debug_assert!(
+            !p.is_null(),
+            "memtable: a shared entry with no block made for it (`room_shared`)"
+        );
+        // SAFETY: inside the block.
+        unsafe { p.add(w) }
+    }
+
+    /// Shared: the block entry `id` falls in, made zeroed by the first
+    /// writer to reach it and installed by compare-and-swap, a loser giving
+    /// its own back. A block the kernel or the allocator will not give is
+    /// the error.
+    pub(super) fn room_shared(&self, id: usize) -> std::io::Result<()> {
+        debug_assert!(self.shared, "a shared slab's");
+        let b = id >> SLAB_SHIFT;
+        assert!(
+            b < SLAB_BLOCKS,
+            "memtable: more entries than the slab addresses"
+        );
+        if self.blocks[b].load(AtomicOrdering::Acquire).is_null() {
+            self.grow_shared(b)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn grow_shared(&self, b: usize) -> std::io::Result<()> {
+        let fresh = self.src.alloc(Self::block_bytes(), true)? as *mut T;
+        if self.blocks[b]
+            .compare_exchange(
+                std::ptr::null_mut(),
+                fresh,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: ours, just allocated with this length and published
+            // nowhere.
+            unsafe { self.src.free(fresh as *mut u8, Self::block_bytes()) };
+        }
+        Ok(())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.len.load(AtomicOrdering::Acquire)
+    }
+
+    /// A block's bytes: `SLAB_BLOCK` entries, each at most a cache line
+    /// aligned, which is what a block from `blocks::alloc` is.
+    pub(super) fn block_bytes() -> usize {
+        const {
+            assert!(std::mem::align_of::<T>() <= 64);
+            assert!(std::mem::size_of::<T>() > 0);
+        }
+        SLAB_BLOCK * std::mem::size_of::<T>()
+    }
+
+    /// The bytes of the entries written and the bytes of the blocks
+    /// allocated for them, for `Reader::memory_census`.
+    pub(super) fn census(&self) -> (u64, u64) {
+        let sz = std::mem::size_of::<T>() as u64;
+        let blocks = self
+            .blocks
+            .iter()
+            .filter(|b| !b.load(AtomicOrdering::Relaxed).is_null())
+            .count() as u64;
+        (self.len() as u64 * sz, blocks * SLAB_BLOCK as u64 * sz)
+    }
+
+    /// Writer: room for the next push (`push`): the block the next number
+    /// falls in made where it is not, before the write's log append, or
+    /// the error of the block the kernel or the allocator will not give,
+    /// with nothing taken.
+    #[inline(always)]
+    pub(super) fn room(&self, _: Writing<'_>) -> std::io::Result<()> {
+        let b = self.len.load(AtomicOrdering::Relaxed) >> SLAB_SHIFT;
+        assert!(
+            b < SLAB_BLOCKS,
+            "memtable: more entries than the slab addresses"
+        );
+        if self.blocks[b].load(AtomicOrdering::Relaxed).is_null() {
+            return self.grow(b);
+        }
+        Ok(())
+    }
+
+    /// Writer: whether the next push begins a block the slab has not made,
+    /// the test `room` makes: for a caller with something to do past the
+    /// block's making, which it does out of its line (`MemTable::log_block`).
+    #[inline(always)]
+    pub(super) fn begins_block(&self) -> bool {
+        let b = self.len.load(AtomicOrdering::Relaxed) >> SLAB_SHIFT;
+        assert!(
+            b < SLAB_BLOCKS,
+            "memtable: more entries than the slab addresses"
+        );
+        self.blocks[b].load(AtomicOrdering::Relaxed).is_null()
+    }
+
+    /// Block `b` made and published: not zeroed, since an entry is read
+    /// only below `len`, and each is written whole before `len` covers it.
+    /// See the arena. Freed by `Drop`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn grow(&self, b: usize) -> std::io::Result<()> {
+        let p = self.src.alloc(Self::block_bytes(), false)? as *mut T;
+        self.blocks[b].store(p, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    /// Writer: `v` at the next number, published, where `room` has made
+    /// its block. The proof says no other thread pushes: the number is a
+    /// plain load and store of the length.
+    pub(super) fn push(&self, _: Writing<'_>, v: T) -> usize {
+        let id = self.len.load(AtomicOrdering::Relaxed);
+        let (b, w) = (id >> SLAB_SHIFT, id & (SLAB_BLOCK - 1));
+        let p = self.blocks[b].load(AtomicOrdering::Relaxed);
+        debug_assert!(
+            !p.is_null(),
+            "memtable: a push with no room made for it (`Slab::room`)"
+        );
+        // SAFETY: inside the block, at a number no reader has been given.
+        unsafe { std::ptr::write(p.add(w), v) };
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                self.pushed.load(AtomicOrdering::Relaxed),
+                id,
+                "memtable: a push into a truncated slab, over an entry a reader may hold"
+            );
+            self.pushed.store(id + 1, AtomicOrdering::Release);
+        }
+        self.len.store(id + 1, AtomicOrdering::Release);
+        id
+    }
+
+    /// A published entry: below the length, or below the length a
+    /// truncation lowered, which a reader may have loaded before it.
+    pub(super) fn get(&self, id: usize) -> &T {
+        #[cfg(debug_assertions)]
+        assert!(
+            self.shared || id < self.pushed.load(AtomicOrdering::Acquire),
+            "memtable: an entry number past anything published"
+        );
+        let p = self.blocks[id >> SLAB_SHIFT].load(AtomicOrdering::Acquire);
+        assert!(
+            !p.is_null(),
+            "memtable: an entry number past what was published"
+        );
+        // SAFETY: a published entry in a block that lives as long as the
+        // slab.
+        unsafe { &*p.add(id & (SLAB_BLOCK - 1)) }
+    }
+
+    /// Writer: forget the entries from `n` on. Only for a table that will
+    /// never be pushed to again -- the ordered table leaving a direct run,
+    /// frozen right after -- since a reader handed a number past `n`
+    /// still reads the entry there, and a push would overwrite it.
+    pub(super) fn truncate(&self, _: Writing<'_>, n: usize) {
+        debug_assert!(n <= self.len());
+        self.len.store(n, AtomicOrdering::Release);
+    }
+}
+
+impl Slab<MemEntry> {
+    /// Shared: the head of entry `id` where its block is made, for a look
+    /// at whether its claimant has written the entry yet (non-zero, stored
+    /// after its other fields with a release); `None` where no writer has
+    /// reached the block. Only the atomic is lent: the claimant writes the
+    /// entry's other fields through a raw pointer while this is read, so
+    /// no reference is made over them.
+    pub(super) fn peek_shared_head(&self, id: usize) -> Option<&AtomicU64> {
+        let b = id >> SLAB_SHIFT;
+        if b >= SLAB_BLOCKS {
+            return None;
+        }
+        let p = self.blocks[b].load(AtomicOrdering::Acquire);
+        // SAFETY: a zeroed block that lives as long as the slab, so the
+        // entry's head is an initialised atomic, reached by a raw place
+        // projection that makes no reference to the entry.
+        (!p.is_null())
+            .then(|| unsafe { &*std::ptr::addr_of!((*p.add(id & (SLAB_BLOCK - 1))).head) })
+    }
+}
+
+impl<T> Drop for Slab<T> {
+    fn drop(&mut self) {
+        // The entries are plain data with nothing to drop: this slab holds
+        // `MemEntry` only.
+        for b in self.blocks.iter() {
+            let p = b.load(AtomicOrdering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: allocated by `push` with this length.
+                unsafe { self.src.free(p as *mut u8, Self::block_bytes()) };
+            }
+        }
+    }
+}
+
+/// A store's reader table as its cache of plaintext asks of it
+/// (`pager::Grace`): the cache marks what it means to give back, moves the
+/// epoch on, and gives back once no reader is pinned before the move --
+/// the rule a retired state is freed by. Weak, since the cache is held by
+/// the segments the shared state holds.
+#[cfg(feature = "cipher")]
+pub(super) struct PagerGrace(pub(super) std::sync::Weak<Shared>);
+
+#[cfg(feature = "cipher")]
+impl pager::Grace for PagerGrace {
+    fn bump(&self) -> u64 {
+        self.0.upgrade().map_or(0, |s| s.readers.bump())
+    }
+    fn oldest(&self) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(u64::MAX, |s| s.readers.oldest_lent())
+    }
+}
+
+/// The reader table: LMDB's shape. A reader handle owns a slot for its
+/// life and pins by storing the epoch it observed there; the writer
+/// bumps the epoch when it publishes a structure that replaces another,
+/// tags the replaced one with the new epoch, and frees it once no slot
+/// holds an older epoch, so a reader that pinned before the publish keeps
+/// what it may still be walking. Readers store and the writer scans;
+/// neither locks, and neither ever waits for the other -- a reader that
+/// holds a pin only holds memory.
+///
+/// The pin's store and the sweep's reads of the slots order against each
+/// other as a Dekker pair: a pinner stores its epoch and reads the epoch
+/// again, a sweeper bumps the epoch and reads the slots, and one side
+/// must fence between its store and its load or both can miss the other.
+/// The pin fences -- a sequentially consistent store, an `xchg` -- on
+/// every operation. Under `Options::asym_pins` the sweep fences instead
+/// (`asym`): before it reads the slots it has every thread of the
+/// process run a barrier, through `membarrier`, which drains a pinner's
+/// store and makes a pinner's later load see the bump, so the pin is a
+/// plain store and a load; the sweep runs once a publish and the pin
+/// once a read. Priced as an arm pair, the fence's removal was not
+/// resolvable on a point read (`docs/measurements.md`, "Threads and
+/// publishing"), so the fence is the default and the barrier the arm.
+/// Without `membarrier` the pin keeps its fence whatever the option
+/// says.
+pub(crate) struct Readers {
+    pub(super) epoch: crate::sync::AtomicU64,
+    pub(super) slots: Grown<Slot>,
+    /// Whether the sweep fences for the pins, see above: asked for and
+    /// `membarrier` registered for this process at the table's making.
+    pub(super) asym: bool,
+    /// Barriers issued, for the suite: each is a system call and an
+    /// interrupt of every core a thread of the process is on.
+    pub(super) barriers: AtomicU64,
+    /// The slot the last walk found pinned below every tag the sweep had
+    /// waiting, and the epoch it was pinned at; a slot index past the
+    /// table when the last walk found none.
+    pub(super) block_slot: crate::sync::AtomicUsize,
+    pub(super) block_epoch: crate::sync::AtomicU64,
+    /// Sweeps answered from the remembered pin without a walk, and the
+    /// walks of the table the sweeps made.
+    pub(super) block_hits: AtomicU64,
+    pub(super) block_walks: AtomicU64,
+}
+
+/// Register this process for `membarrier`'s expedited private command,
+/// which the sweep then issues; false where the kernel has none, and
+/// off Linux. The commands are `linux/membarrier.h`'s:
+/// `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` is bit four,
+/// `MEMBARRIER_CMD_PRIVATE_EXPEDITED` bit three.
+// The door (tests/data/door.txt): not a file: membarrier.
+#[allow(clippy::disallowed_methods)]
+pub(super) fn register_membarrier() -> bool {
+    // loom has no barrier on every thread to model: the pins fence there.
+    #[cfg(all(target_os = "linux", not(loom)))]
+    {
+        // SAFETY: a syscall with two integer arguments and no pointer.
+        return unsafe { libc::syscall(libc::SYS_membarrier, 1i32 << 4, 0i32) } == 0;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// A memory barrier on every thread of the process, through the kernel:
+/// what the sweep issues between the epoch's bump and its reads of the
+/// slots when `Readers::asym`. Registered first, or it fails, which the
+/// caller never relies on: `asym` is set only by a registration that
+/// succeeded.
+// The door (tests/data/door.txt): not a file: membarrier.
+#[allow(clippy::disallowed_methods)]
+pub(super) fn membarrier_all_threads() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a syscall with two integer arguments and no pointer.
+    unsafe {
+        libc::syscall(libc::SYS_membarrier, 1i32 << 3, 0i32);
+    }
+}
+
+/// A reader's slot on cache lines of its own. The slots were adjacent
+/// words, eight to a line, and every read pins and unpins its handle's
+/// slot with a store, so four handles claimed in order stored to one
+/// line from four cores on every read. Measured on a partitioned store
+/// of ten thousand keys, uniform point reads through a handle per
+/// thread, two binaries alternated over three rounds: one thread 8.8M
+/// a second and four threads 8.9M with the slots adjacent, 9.0M and
+/// 33.7M with each on a line; at thirty thousand, 7.2M and 6.9M against
+/// 7.7M and 29.1M. 128 bytes covers a machine whose lines are that wide.
+#[repr(align(128))]
+pub(super) struct Slot {
+    pub(super) epoch: crate::sync::AtomicU64,
+    /// Under a cipher, the epoch this slot's reader last held nothing it
+    /// was lent of the store's files (`pager`), where that is later than
+    /// the epoch it is pinned at; zero where the pin says it all. The
+    /// pin holds a state, and may hold it long: a snapshot holds one for
+    /// its life, and a scan of no limit for its length. What the cache of
+    /// plaintext waits out is narrower, the reads that could still hold a
+    /// borrow into a file, so a snapshot's handle sets this at each read
+    /// and a long scan at each rest, and the cache reads it in place of
+    /// the pin (`Readers::oldest_lent`). `u64::MAX` is a slot that holds
+    /// nothing of any file though it is pinned: a snapshot between its
+    /// reads, or an operation of the writer or the segment work while it
+    /// waits for another thread (`Reader::unlent`).
+    pub(super) page: crate::sync::AtomicU64,
+    /// The handle's statistics, on this line rather than on the store's
+    /// shared words: every scan through a handle bumped seven to
+    /// thirteen shared counters and every form it took two more, and
+    /// four handles on four cores bumping the same lines read the
+    /// threaded scan mix at ten thousand keys at 0.46x of LMDB, 0.91x
+    /// with the counters off. Written by the slot's handle alone, read
+    /// by the accessors, which sum the slots.
+    pub(super) scans: AtomicU64,
+    pub(super) blockpath: AtomicU64,
+    /// Reads and scans this handle made over a store with pieces and no
+    /// partition (`Options::adaptive_shape`).
+    pub(super) unshaped: AtomicU64,
+    pub(super) takes: AtomicU64,
+    pub(super) tried: AtomicU64,
+    pub(super) hit: AtomicU64,
+    pub(super) built: AtomicU64,
+    /// What this handle's reads did of the second form (`Options::zpages`),
+    /// written by the slot's handle alone with a plain load and store, the
+    /// way a line only its owner writes is counted: point reads and counts
+    /// the form file answered, pages it decoded to answer them, reads of a
+    /// partition that went to the raw form because it had no form file in
+    /// service, reads that went to it because a check failed, and scans
+    /// that began in a partition with a form file and were walked raw.
+    pub(super) zreads: AtomicU64,
+    pub(super) zcounts: AtomicU64,
+    pub(super) zdecodes: AtomicU64,
+    /// Of `zreads`, the point reads a stride file answered
+    /// (`Options::zpages_stride`); the value pages this handle's reads
+    /// checked against a stride file's row at their first touch; and the
+    /// values a cursor's stride position handed over
+    /// (`zfile::StrideCounts`): counted here by the stride arms through the
+    /// handle's memo (`zfile::ZMemo::tally_into`), and by no dispatch.
+    pub(super) zstride: zfile::StrideTally,
+    /// Groups a scan read in place without a decode (`Group::Coded`).
+    pub(super) zinplace: AtomicU64,
+    pub(super) zraw: AtomicU64,
+    pub(super) zfallbacks: AtomicU64,
+    pub(super) zscans: AtomicU64,
+    /// Cuts a block's build asked of the raw form's heads (`cache_cut`),
+    /// and those whose compare had to read the record because the heads
+    /// could not say (`OrdIndex::seek_in_exact`): none in a store whose
+    /// keys are one length.
+    pub(super) zcuts: AtomicU64,
+    pub(super) zcutrecs: AtomicU64,
+    /// Pieces' runs a block's build asked the kernel for ahead of reading
+    /// them (`Reader::pieces_willneed`).
+    pub(super) zwillneeds: AtomicU64,
+    /// Raw partition spans a scan asked the kernel for ahead of walking
+    /// them (`Reader::blocks_willneed`).
+    pub(super) zblkwillneeds: AtomicU64,
+    /// Of the spans above, pieces' and partitions', those the kernel was
+    /// asked for: the rest had their first page resident and were not.
+    pub(super) zwillneedasks: AtomicU64,
+    /// Runs and strides of a partition's heads a settle asked for ahead
+    /// of the resolves that seek them, and those submitted
+    /// (`OrdIndex::willneed_heads`).
+    pub(super) zheadasks: AtomicU64,
+    pub(super) zheadsubmitted: AtomicU64,
+    /// Partition walks of a scan served by a form file, the groups decoded
+    /// for them, and the runs of records no page holds the raw form walked
+    /// inside them.
+    pub(super) zscanz: AtomicU64,
+    pub(super) zscangroups: AtomicU64,
+    pub(super) znopagescans: AtomicU64,
+    /// Reads and counts of a record the form holds no page for, read from
+    /// the raw form as the fence says.
+    pub(super) znopage: AtomicU64,
+    /// The memo's hits and misses on this handle's thread, taken at each
+    /// dispatch (`zfile::memo_take`).
+    pub(super) zmemohits: AtomicU64,
+    pub(super) zmemomisses: AtomicU64,
+    /// The point reads' counts from the memo (`zfile::PointCounts`):
+    /// groups decoded in part, the bytes decoded of them and the bytes
+    /// they hold, groups the memo took at a second touch, and reads the
+    /// key table sent to their record.
+    pub(super) zparts: AtomicU64,
+    pub(super) zpartbytes: AtomicU64,
+    pub(super) zpartof: AtomicU64,
+    pub(super) zadmits: AtomicU64,
+    pub(super) zkeyhits: AtomicU64,
+    pub(super) zowned: AtomicU64,
+    pub(super) zwparts: AtomicU64,
+    pub(super) zwpartbytes: AtomicU64,
+    pub(super) zwpartof: AtomicU64,
+    /// Walks that asked for the pages after their first
+    /// (`Options::zpages_scan_prefetch`).
+    pub(super) zprefetches: AtomicU64,
+    /// The cursor walks' page views built and groups asked for ahead.
+    pub(super) zviews: AtomicU64,
+    pub(super) zaheads: AtomicU64,
+    /// The cursor walks' steps to the next fence entry
+    /// (`Options::zpages_cursor_steps`).
+    pub(super) zsteps: AtomicU64,
+    /// The census (`ZPages::Auto`, `zselect` S2): what this handle's
+    /// windows summed, written by the handle alone at a window's close
+    /// and read by the controller's tick, which differences them. By
+    /// class, the operations of the windows that counted and the major
+    /// faults they took; over the windows with no commit inside, the
+    /// operations' busy wall and their thread's CPU inside them,
+    /// nanoseconds, and their faults, for the price of a fault; the least
+    /// CPU an operation took
+    /// in a window the raw form served and in one the compact form
+    /// served, by class, as the bits of an `f64` of seconds (0: none);
+    /// then the windows that counted, the ones with a commit inside, the
+    /// ones of both classes that counted for one (mixed: the stride
+    /// stamped no operation of the other), and the ones dropped as moved
+    /// (the gate changed inside it, or a stamped operation's faults went
+    /// unread); and over the windows that counted, the operations that
+    /// were stamped.
+    pub(super) zcreads: AtomicU64,
+    pub(super) zcrflt: AtomicU64,
+    pub(super) zcscans: AtomicU64,
+    pub(super) zcsflt: AtomicU64,
+    pub(super) zcfwall: AtomicU64,
+    pub(super) zcfcpu: AtomicU64,
+    pub(super) zcfflt: AtomicU64,
+    pub(super) zchit: AtomicU64,
+    pub(super) zchitscan: AtomicU64,
+    pub(super) zcz: AtomicU64,
+    pub(super) zczscan: AtomicU64,
+    pub(super) zcwindows: AtomicU64,
+    pub(super) zccommit: AtomicU64,
+    pub(super) zcmixed: AtomicU64,
+    pub(super) zcmoved: AtomicU64,
+    pub(super) zcstamped: AtomicU64,
+    /// The keys the scan windows' scans emitted, for the mean scan length
+    /// the sampler prices a scan through the form by.
+    pub(super) zcskeys: AtomicU64,
+    /// The distinct compact pages this handle has touched while the form
+    /// served under the controller (E2's footprint), posted at each
+    /// window's close and cleared when the form stops serving: a count and
+    /// not a sum, so the tick sums the slots for an upper bound on the
+    /// union.
+    pub(super) zcpages: AtomicU64,
+}
+
+impl Slot {
+    pub(super) fn new() -> Slot {
+        Slot {
+            epoch: crate::sync::AtomicU64::new(0),
+            page: crate::sync::AtomicU64::new(0),
+            scans: AtomicU64::new(0),
+            blockpath: AtomicU64::new(0),
+            unshaped: AtomicU64::new(0),
+            takes: AtomicU64::new(0),
+            tried: AtomicU64::new(0),
+            hit: AtomicU64::new(0),
+            built: AtomicU64::new(0),
+            zreads: AtomicU64::new(0),
+            zcounts: AtomicU64::new(0),
+            zdecodes: AtomicU64::new(0),
+            zstride: zfile::StrideTally::new(),
+            zinplace: AtomicU64::new(0),
+            zraw: AtomicU64::new(0),
+            zfallbacks: AtomicU64::new(0),
+            zscans: AtomicU64::new(0),
+            zcuts: AtomicU64::new(0),
+            zcutrecs: AtomicU64::new(0),
+            zwillneeds: AtomicU64::new(0),
+            zblkwillneeds: AtomicU64::new(0),
+            zwillneedasks: AtomicU64::new(0),
+            zheadasks: AtomicU64::new(0),
+            zheadsubmitted: AtomicU64::new(0),
+            zscanz: AtomicU64::new(0),
+            zscangroups: AtomicU64::new(0),
+            znopagescans: AtomicU64::new(0),
+            znopage: AtomicU64::new(0),
+            zmemohits: AtomicU64::new(0),
+            zmemomisses: AtomicU64::new(0),
+            zparts: AtomicU64::new(0),
+            zpartbytes: AtomicU64::new(0),
+            zpartof: AtomicU64::new(0),
+            zadmits: AtomicU64::new(0),
+            zkeyhits: AtomicU64::new(0),
+            zowned: AtomicU64::new(0),
+            zwparts: AtomicU64::new(0),
+            zwpartbytes: AtomicU64::new(0),
+            zwpartof: AtomicU64::new(0),
+            zprefetches: AtomicU64::new(0),
+            zviews: AtomicU64::new(0),
+            zaheads: AtomicU64::new(0),
+            zsteps: AtomicU64::new(0),
+            zcreads: AtomicU64::new(0),
+            zcrflt: AtomicU64::new(0),
+            zcscans: AtomicU64::new(0),
+            zcsflt: AtomicU64::new(0),
+            zcfwall: AtomicU64::new(0),
+            zcfcpu: AtomicU64::new(0),
+            zcfflt: AtomicU64::new(0),
+            zchit: AtomicU64::new(0),
+            zchitscan: AtomicU64::new(0),
+            zcz: AtomicU64::new(0),
+            zczscan: AtomicU64::new(0),
+            zcwindows: AtomicU64::new(0),
+            zccommit: AtomicU64::new(0),
+            zcmixed: AtomicU64::new(0),
+            zcmoved: AtomicU64::new(0),
+            zcstamped: AtomicU64::new(0),
+            zcskeys: AtomicU64::new(0),
+            zcpages: AtomicU64::new(0),
+        }
+    }
+}
+
+// Four lines: the nine words that were here, the second form's thirteen
+// counters and the census's seventeen sums, thirty-nine words, were a
+// 384-byte slot since the census, the cursor's two counts (`zviews`,
+// `zaheads`) took it past forty-eight words into a fourth line, and the
+// count of a sparse stride walk's keys stepped by the field
+// (`zstride.direct`), the word after the cursor's steps (`zsteps`) filled
+// the fourth, took it into a fifth, and the look at a partition's heads'
+// residency gone (`zheadlooks`) took it back to four. The count of the
+// writes a handle asks of a shared table is beside the slots, not in them
+// (`Shared::write_counts`): in a fifth line it made every slot's address a
+// multiply where it is a shift, an instruction at every pin and unpin of
+// every read. What the layout is for is that no
+// other thread writes a slot's lines, which the lines a handle owns keep
+// as one did; the first line's sixteen words were full at the seventh
+// second-form counter, the second's at the census's third sum, the
+// third's at the cursor's first count, the fourth's at its steps. The
+// size is pinned so that a counter added moves it here and not in a
+// threaded cell.
+// Under `cfg(loom)` the pin's words are the model's, of another size.
+#[cfg(not(all(loom, test)))]
+const _: () = assert!(std::mem::align_of::<Slot>() >= 128 && std::mem::size_of::<Slot>() == 512);
+
+pub(super) const READER_SLOTS: usize = 256;
+
+/// The slots a table of readers holds in its first array: the engine's and
+/// the callers' first 256.
+pub(super) const TABLE_FIXED: usize = ENGINE_SLOTS + READER_SLOTS;
+
+/// The chunks past the first array a table may claim, chunk `k` of
+/// `READER_SLOTS << k` slots: room for a quarter of a billion handles past
+/// the first, more than the memory their slots would take.
+pub(super) const GROWN_CHUNKS: usize = 20;
+
+/// A table indexed by reader slot -- the slots themselves (`Readers`) or
+/// each slot's count of shared writes (`Shared::write_counts`): the first
+/// `TABLE_FIXED` in one array, whose index is a compare with a constant as
+/// the boxed slice's was a compare with its length, and past them chunks
+/// made as handles come to need them (`Readers::claim`, `Grown::reach`),
+/// each published once and kept to the table's drop, so that a reader past
+/// the callers' 256th is served and no slot's address ever moves under a
+/// thread that holds it. A chunk is never given back while the store is
+/// open: it is as large as the most handles the caller held at once, and a
+/// slot in it is claimed again as the first array's are.
+pub(super) struct Grown<T> {
+    /// A boxed slice of `TABLE_FIXED`, its length kept in it as the table's
+    /// was before it grew: held to a constant length, the walk over it
+    /// was compiled another way, 130 instructions more a walk
+    /// (`scripts/cost.sh`, the load's `MemTable::recycle_stream`).
+    pub(super) fixed: Box<[T]>,
+    /// The crate's atomics (`crate::sync`): `std`'s, and loom's under the
+    /// model checker, which sees a chunk's publish and a walk's `grew`.
+    pub(super) more: [crate::sync::AtomicPtr<T>; GROWN_CHUNKS],
+    /// Held by whoever makes a chunk, so that two do not make one each.
+    pub(super) grow: std::sync::Mutex<()>,
+    pub(super) make: fn() -> T,
+}
+
+/// Chunk `k`'s length.
+pub(super) const fn grown_len(k: usize) -> usize {
+    READER_SLOTS << k
+}
+
+#[cfg(test)]
+mod grown_tests {
+    use super::*;
+
+    /// A table reached at a slot two chunks past the first array walks to
+    /// that slot: its walk ends at the first chunk not made, so the reach
+    /// makes the chunks before the slot's as well as its own.
+    #[test]
+    fn a_reach_past_the_first_chunk_is_inside_the_walk() {
+        let g: Grown<u8> = Grown::new(|| 0);
+        let i = TABLE_FIXED + READER_SLOTS * 3;
+        assert_eq!(grown_at(i), (2, 0), "premise: the first slot of chunk 2");
+        g.reach(i);
+        assert_eq!(
+            g.iter().count(),
+            TABLE_FIXED + grown_len(0) + grown_len(1) + grown_len(2),
+            "the walk reaches the slot's chunk"
+        );
+        assert!(g.get(i).is_some(), "the slot is the table's");
+    }
+}
+
+/// The chunk an index past the first array lies in, and its place there:
+/// chunk `k` starts `READER_SLOTS * (2^k - 1)` past the array. The
+/// reader table's; its paths take the first array's length from the array
+/// (`grown_at_past`).
+#[cfg(test)]
+pub(super) fn grown_at(i: usize) -> (usize, usize) {
+    grown_at_past(TABLE_FIXED, i)
+}
+
+/// `grown_at` for a table whose first array holds `first`: the reader
+/// table's `TABLE_FIXED`, or a model's few (`Readers::with_slots`).
+#[inline(always)]
+pub(super) fn grown_at_past(first: usize, i: usize) -> (usize, usize) {
+    let j = i - first;
+    let q = j / READER_SLOTS + 1;
+    let k = (usize::BITS - 1 - q.leading_zeros()) as usize;
+    (k, j - READER_SLOTS * ((1 << k) - 1))
+}
+
+impl<T> Grown<T> {
+    pub(super) fn new(make: fn() -> T) -> Grown<T> {
+        Grown::with_first(make, TABLE_FIXED)
+    }
+
+    /// `new` with a first array of `first` elements: the reader table's
+    /// `TABLE_FIXED`, or a model's few (`Readers::with_slots`), which
+    /// never grows past it.
+    pub(super) fn with_first(make: fn() -> T, first: usize) -> Grown<T> {
+        let fixed: Box<[T]> = (0..first).map(|_| make()).collect();
+        Grown {
+            fixed,
+            more: std::array::from_fn(|_| crate::sync::AtomicPtr::new(std::ptr::null_mut())),
+            grow: std::sync::Mutex::new(()),
+            make,
+        }
+    }
+
+    /// Chunk `k`, or none where nobody has made it.
+    pub(super) fn chunk(&self, k: usize) -> Option<&[T]> {
+        let p = self.more[k].load(AtomicOrdering::SeqCst);
+        // SAFETY: a chunk published is `grown_len(k)` made elements, freed
+        // only by the table's drop.
+        (!p.is_null()).then(|| unsafe { std::slice::from_raw_parts(p, grown_len(k)) })
+    }
+
+    /// Chunk `k`, made where nobody has: published sequentially consistent
+    /// before any of its slots is claimed, so that a sweep that reads the
+    /// pointer after its bump sees every slot pinned past the bump.
+    pub(super) fn chunk_made(&self, k: usize) -> &[T] {
+        if let Some(c) = self.chunk(k) {
+            return c;
+        }
+        let _g = self.grow.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = self.chunk(k) {
+            return c;
+        }
+        let made: Box<[T]> = (0..grown_len(k)).map(|_| (self.make)()).collect();
+        let p = Box::into_raw(made) as *mut T;
+        self.more[k].store(p, AtomicOrdering::SeqCst);
+        // SAFETY: just made, and kept to the drop.
+        unsafe { std::slice::from_raw_parts(p, grown_len(k)) }
+    }
+
+    /// The chunk that holds index `i` made, where `i` is past the array,
+    /// and every chunk before it: what a table indexed beside the slots
+    /// does for a slot the reader table has just handed out. Every chunk
+    /// to `i`'s, since a walk of the table (`iter`) ends at the first
+    /// chunk not made, and a slot handed out past a chunk this table was
+    /// never asked to reach would be past the walk's end.
+    pub(super) fn reach(&self, i: usize) {
+        if i >= self.fixed.len() {
+            for k in 0..=grown_at_past(self.fixed.len(), i).0 {
+                self.chunk_made(k);
+            }
+        }
+    }
+
+    /// Element `i`, or none past every chunk made.
+    #[inline(always)]
+    pub(super) fn get(&self, i: usize) -> Option<&T> {
+        if let Some(s) = self.fixed.get(i) {
+            return Some(s);
+        }
+        if !self.grew() {
+            return None;
+        }
+        self.get_past(i)
+    }
+
+    /// `get` past the first array, out of line: inline, the sweeps that ask
+    /// for the slot they last found pinned carried it (`Readers::oldest_for`,
+    /// a commit's recycling of the record stream).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn get_past(&self, i: usize) -> Option<&T> {
+        let (k, at) = grown_at_past(self.fixed.len(), i);
+        if k >= GROWN_CHUNKS {
+            return None;
+        }
+        self.chunk(k).map(|c| &c[at])
+    }
+
+    /// An index past the array, whose chunk was made before the index was
+    /// handed out.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn past(&self, i: usize) -> &T {
+        self.get(i)
+            .expect("a slot past the reader table's first array, of a chunk made")
+    }
+
+    /// The first array.
+    #[inline(always)]
+    pub(super) fn first(&self) -> &[T] {
+        &self.fixed[..]
+    }
+
+    /// Whether any chunk past the first array was made: one load,
+    /// sequentially consistent, as the chunk's publish is (`chunk_made`):
+    /// a sweep reads it after its bump, and a pin in a chunk made before
+    /// the bump is one that walk has to see. An acquire after the bump's
+    /// read-modify-write is not ordered by it in the language model;
+    /// on x86-64 and ARMv8 the two compile alike. What holds a pin in a
+    /// chunk made beside a sweep is the pin's own sequentially consistent
+    /// store and its read of the epoch again (`Readers::pin_at`), against
+    /// the sweep's bump: this read and the chunk's publish weakened alone
+    /// pass the grown table's model, and the pin's store weakened fails it
+    /// (`scripts/loom.sh`'s red input `pin-grown`).
+    #[inline(always)]
+    pub(super) fn grew(&self) -> bool {
+        !self.more[0].load(AtomicOrdering::SeqCst).is_null()
+    }
+
+    /// Every element, in index order: the array, then each chunk made.
+    pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.fixed
+            .iter()
+            .chain((0..GROWN_CHUNKS).map_while(|k| self.chunk(k)).flatten())
+    }
+}
+
+impl<T> std::ops::Index<usize> for Grown<T> {
+    type Output = T;
+
+    /// The array's element by a compare and an address, and past it the
+    /// chunk's, out of line. A handle's own operations reach its slot
+    /// through the line it keeps (`SlotLine`), with no index at all.
+    #[inline(always)]
+    fn index(&self, i: usize) -> &T {
+        match self.fixed.get(i) {
+            Some(s) => s,
+            None => self.past(i),
+        }
+    }
+}
+
+impl<T> Drop for Grown<T> {
+    fn drop(&mut self) {
+        for (k, p) in self.more.iter().enumerate() {
+            let p = p.load(AtomicOrdering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: made by `chunk_made` as a boxed slice of this
+                // length, and nothing borrows the table at its drop.
+                drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, grown_len(k))) });
+            }
+        }
+    }
+}
+
+// SAFETY: the chunks are owned as the array is, and shared only by `&`;
+// the elements' own `Sync` is what a shared table relies on.
+unsafe impl<T: Send> Send for Grown<T> {}
+unsafe impl<T: Sync> Sync for Grown<T> {}
+
+pub(super) use slot_line::SlotLine;
+
+/// A handle's own slot, by its address, in a module of its own so that
+/// the one way to make one is `SlotLine::of`: a handle's literal names a
+/// line resolved from the slot it is given, and a handle that holds a slot
+/// with no line to it does not compile.
+mod slot_line {
+    use super::{Readers, Slot};
+
+    /// A handle's own slot, by its address: resolved once, when the handle
+    /// is made, so that each operation's pin, unpin and counts reach the
+    /// slot with no index into the table and no compare for the chunks
+    /// past its first array. Null for a handle with no slot, whose
+    /// operations ask nothing of it (`Reader::own`).
+    #[derive(Clone, Copy)]
+    pub(in crate::db) struct SlotLine(*const Slot);
+
+    impl SlotLine {
+        /// The line of `slot`, or else of `pin_slot`, in `readers`: the
+        /// table of the `Shared` the handle holds.
+        pub(in crate::db) fn of(
+            readers: &Readers,
+            slot: Option<usize>,
+            pin_slot: Option<usize>,
+        ) -> SlotLine {
+            SlotLine(
+                slot.or(pin_slot)
+                    .map_or(std::ptr::null(), |i| &readers.slots[i] as *const Slot),
+            )
+        }
+
+        /// The address: null for a handle with no slot.
+        #[inline(always)]
+        pub(in crate::db) fn get(self) -> *const Slot {
+            self.0
+        }
+    }
+}
+
+// SAFETY: the address of a slot of the reader table, whose slots are
+// shared by `&` and never move; the handle that keeps it holds the table's
+// `Shared` by an `Arc`, so the slot outlives it.
+unsafe impl Send for SlotLine {}
+
+/// Slots the engine keeps for itself ahead of the callers' 256: the
+/// writer's, which its operations pin, the upkeep thread's, which its
+/// passes pin, the segment work's (`Maint`), the seal threads', which
+/// each pins to publish its table's snapshot
+/// -- one for each frozen table the list holds and one more, since a
+/// table a `sync` hands without a freeze (`Db::hand_tail`) starts its
+/// seal beside theirs and all may be at their start together; a seal
+/// past those starts only once the list has room, which is past the
+/// oldest seal's publish -- and one spare, so a claimant added next does
+/// not take a seal's. Apart, so a caller holding every handle it may
+/// have cannot leave the engine without one.
+pub(super) const ENGINE_SLOTS: usize = 3 + FROZEN_CAP + 1 + 1;
+
+impl Readers {
+    /// `asym`: the sweep fences for the pins where the kernel lets it
+    /// (`Options::asym_pins`); otherwise every pin fences and no sweep
+    /// does.
+    pub(super) fn new(asym: bool) -> Readers {
+        Readers::with_slots(asym, ENGINE_SLOTS + READER_SLOTS)
+    }
+
+    /// `new` with `slots` slots: the engine's and the callers', or a
+    /// model's few (`loom_models`), whose sweeps walk every slot.
+    pub(super) fn with_slots(asym: bool, slots: usize) -> Readers {
+        Readers {
+            epoch: crate::sync::AtomicU64::new(1),
+            slots: Grown::with_first(Slot::new, slots),
+            asym: asym && register_membarrier(),
+            barriers: AtomicU64::new(0),
+            block_slot: crate::sync::AtomicUsize::new(usize::MAX),
+            block_epoch: crate::sync::AtomicU64::new(0),
+            block_hits: AtomicU64::new(0),
+            block_walks: AtomicU64::new(0),
+        }
+    }
+
+    /// The writer: a new epoch, after publishing what it replaces.
+    pub(super) fn bump(&self) -> u64 {
+        self.epoch.fetch_add(1, AtomicOrdering::SeqCst) + 1
+    }
+
+    /// The oldest epoch a reader is pinned at, or `u64::MAX` when none
+    /// is: nothing retired at an epoch at or below it can still be
+    /// walked. One walk of the table, and one barrier, for a whole sweep;
+    /// asking per item walked it once an item.
+    pub(super) fn oldest_pinned(&self) -> u64 {
+        self.sync_pins();
+        self.walk_pins()
+    }
+
+    /// The oldest epoch a reader could still hold a borrow into one of the
+    /// store's files from: each slot's `page` where it has set one, and
+    /// its pin otherwise. What a store's cache of plaintext waits out
+    /// (`PagerGrace`); `oldest_pinned` is what a retired state waits out,
+    /// which a snapshot holds and a file's reader need not.
+    ///
+    /// A slot not pinned holds nothing. One pinned holds from its pin, or
+    /// from its `page` where that is later, and nothing where `page` is
+    /// `u64::MAX`. A `page` at or before the pin is one an earlier
+    /// operation of the slot left, since the epoch only rises and a rest
+    /// comes after the pin it rests: it is read as the pin, so nothing
+    /// has to clear it when an operation ends.
+    #[cfg(any(feature = "cipher", test))]
+    pub(super) fn oldest_lent(&self) -> u64 {
+        self.sync_pins();
+        self.slots
+            .iter()
+            .filter_map(|s| {
+                let e = s.epoch.load(AtomicOrdering::SeqCst);
+                if e == 0 || e == u64::MAX {
+                    return None;
+                }
+                match s.page.load(AtomicOrdering::SeqCst) {
+                    u64::MAX => None,
+                    p => Some(p.max(e)),
+                }
+            })
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// `slot`'s reader holds nothing it was lent of the store's files
+    /// before now: `page` at the epoch as it stands, by the pin's own
+    /// protocol, and always fenced, since the cache's evictor issues no
+    /// barrier of its own before it reads this.
+    pub(super) fn page_pin_at(&self, s: &Slot) {
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.page.store(e, AtomicOrdering::SeqCst);
+            if self.epoch.load(AtomicOrdering::SeqCst) == e {
+                return;
+            }
+        }
+    }
+
+    /// `slot`'s `page` set to `to`: zero for a slot whose pin says it all
+    /// again, `u64::MAX` for one that holds nothing of any file though it
+    /// is pinned -- a snapshot between its reads, an operation waiting.
+    pub(super) fn page_set_at(&self, s: &Slot, to: u64) {
+        s.page.store(to, AtomicOrdering::SeqCst);
+    }
+
+    /// Whether `slot` says it holds nothing of any file (`page_idle`).
+    pub(super) fn page_is_idle_at(&self, s: &Slot) -> bool {
+        s.page.load(AtomicOrdering::Relaxed) == u64::MAX
+    }
+
+    /// `slot`'s reader holds nothing it was lent, for a wait or a step
+    /// that reads no file, until `page_back`. Under debug assertions the
+    /// thread counts as unpinned meanwhile, so a read of a file inside
+    /// what was called a wait panics (`pager::debug_pinned`) where in a
+    /// release build it would read pages the cache may be giving back.
+    pub(super) fn page_idle_at(&self, s: &Slot) {
+        pager::debug_pinned(false);
+        self.page_set_at(s, u64::MAX);
+    }
+
+    /// The end of `page_idle`: what the reader is lent from here it holds.
+    pub(super) fn page_back(&self, slot: usize) {
+        self.page_back_at(&self.slots[slot]);
+    }
+
+    /// `page_back` of a slot by its address.
+    pub(super) fn page_back_at(&self, s: &Slot) {
+        self.page_pin_at(s);
+        pager::debug_pinned(true);
+    }
+
+    /// `oldest_pinned` for a sweep whose lowest tag is `lowest`: where the
+    /// sweep fences for the pins (`asym`), the slots are read once without
+    /// the barrier first, and a pin seen at an epoch below every tag means
+    /// the sweep frees nothing whatever the barrier would show, so none is
+    /// issued -- a reader that pins and reads for a while, the upkeep
+    /// thread's pass over the state a landing replaced, is the common
+    /// case, and the writer's every operation asks at its end while a
+    /// replaced state waits. The first version asked with the barrier
+    /// each time: three thousand barriers, forty milliseconds, in a burst
+    /// of a hundred thousand puts. The answer without the barrier is
+    /// trusted only to say no: a pin it sees may be gone, which frees
+    /// nothing early; a pin it misses is the barrier's to find.
+    pub(super) fn oldest_for(&self, lowest: u64) -> u64 {
+        // The pin the last walk found below every tag, still there: no
+        // pin since is below it, no tag since is at or below it, so the
+        // answer is the one that walk gave and nothing it did not free is
+        // freed now. A slot read as still pinned that has left frees
+        // nothing early; one read as gone takes the walk below, which is
+        // the protocol's.
+        let at = self.block_slot.load(AtomicOrdering::Relaxed);
+        // A pin remembered past the first array is walked for, as one
+        // remembered nowhere is: the answer is the walk's either way, and
+        // the array alone keeps this look the compare it was.
+        if let Some(slot) = self.slots.first().get(at) {
+            let epoch = self.block_epoch.load(AtomicOrdering::Relaxed);
+            if epoch < lowest && slot.epoch.load(AtomicOrdering::Relaxed) == epoch {
+                self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                return epoch;
+            }
+        }
+        self.oldest_walk(lowest)
+    }
+
+    /// `oldest_for` where the remembered pin does not answer: the walk of
+    /// every slot, behind the barrier where the plain walk frees nothing,
+    /// and the lowest pin it finds remembered. Out of line, so that the
+    /// remembered pin's answer saves no register for it.
+    #[inline(never)]
+    pub(super) fn oldest_walk(&self, lowest: u64) -> u64 {
+        let (oldest, at) = if self.asym {
+            let seen = self.walk_pins_at();
+            if seen.0 < lowest {
+                seen
+            } else {
+                self.sync_pins();
+                self.walk_pins_at()
+            }
+        } else {
+            self.walk_pins_at()
+        };
+        self.block_walks.fetch_add(1, AtomicOrdering::Relaxed);
+        // The lowest pin seen is remembered whether or not it is below this
+        // list's tags: a sweep of another list, whose tags are all above
+        // it, is answered by it next. Cleared only where no slot was pinned
+        // at all.
+        if oldest == u64::MAX {
+            self.block_slot.store(usize::MAX, AtomicOrdering::Relaxed);
+        } else {
+            self.block_epoch.store(oldest, AtomicOrdering::Relaxed);
+            self.block_slot.store(at, AtomicOrdering::Relaxed);
+        }
+        oldest
+    }
+
+    /// The lowest pinned epoch over every slot, as the slots read now.
+    pub(super) fn walk_pins(&self) -> u64 {
+        // Its own loop, of the epochs alone: through `walk_pins_at` the
+        // slot each was found in lived past the loop for the chunks' walk,
+        // a select a slot more than the loop that drops it
+        // (`scripts/cost.sh`, the load's `MemTable::recycle_stream`).
+        let mut low = u64::MAX;
+        for s in self.slots.first() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && v < low {
+                low = v;
+            }
+        }
+        if self.slots.grew() {
+            low = low.min(self.walk_past_epochs());
+        }
+        low
+    }
+
+    /// `walk_pins` over the chunks past the first array.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn walk_past_epochs(&self) -> u64 {
+        self.walk_past().0
+    }
+
+    /// `walk_pins` with the slot it was found in; `usize::MAX` as the
+    /// slot where no slot is pinned.
+    pub(super) fn walk_pins_at(&self) -> (u64, usize) {
+        let mut low = (u64::MAX, usize::MAX);
+        // The first array as a slice, as the table was before it grew:
+        // through the chained iterator every slot of the walk paid for the
+        // chain's state, a third of an instruction a commit of the load
+        // (`scripts/cost.sh`, `Readers::oldest_walk`).
+        for (i, s) in self.slots.first().iter().enumerate() {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && v < low.0 {
+                low = (v, i);
+            }
+        }
+        if self.slots.grew() {
+            let past = self.walk_past();
+            if past.0 < low.0 {
+                low = past;
+            }
+        }
+        low
+    }
+
+    /// `walk_pins_at` over the chunks past the first array.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn walk_past(&self) -> (u64, usize) {
+        let mut low = (u64::MAX, usize::MAX);
+        for (i, s) in self.slots.iter().enumerate().skip(self.slots.first().len()) {
+            let v = s.epoch.load(AtomicOrdering::SeqCst);
+            if v != 0 && v < low.0 {
+                low = (v, i);
+            }
+        }
+        low
+    }
+
+    /// A slot for a reader handle's life: one of the first array's
+    /// callers' slots, or past them one of a chunk's, the chunk made where
+    /// every slot of those before it is taken (`Grown`). None only past
+    /// every chunk the table may make.
+    pub(super) fn claim(&self) -> Option<usize> {
+        self.claim_in(ENGINE_SLOTS..ENGINE_SLOTS + READER_SLOTS)
+            .or_else(|| self.claim_past())
+    }
+
+    /// `claim` past the first array. The slot is claimed after its chunk
+    /// is published, so a sweep that misses the chunk misses no pin.
+    #[cold]
+    pub(super) fn claim_past(&self) -> Option<usize> {
+        let mut base = self.slots.first().len();
+        for k in 0..GROWN_CHUNKS {
+            let c = self.slots.chunk_made(k);
+            if let Some(at) = c.iter().position(|s| {
+                s.epoch
+                    .compare_exchange(0, u64::MAX, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+                    .is_ok()
+            }) {
+                return Some(base + at);
+            }
+            base += c.len();
+        }
+        None
+    }
+
+    /// One of the engine's own slots, for the writer or the upkeep thread.
+    pub(super) fn claim_engine(&self) -> Option<usize> {
+        self.claim_in(0..ENGINE_SLOTS)
+    }
+
+    pub(super) fn claim_in(&self, range: std::ops::Range<usize>) -> Option<usize> {
+        let first = self.slots.first();
+        range.into_iter().find(|&i| {
+            first[i]
+                .epoch
+                .compare_exchange(0, u64::MAX, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+                .is_ok()
+        })
+    }
+
+    pub(super) fn release(&self, slot: usize) {
+        self.slots[slot].page.store(0, AtomicOrdering::SeqCst);
+        self.slots[slot].epoch.store(0, AtomicOrdering::SeqCst);
+    }
+
+    /// One handle statistic, summed over the slots.
+    pub(super) fn stat(&self, pick: impl Fn(&Slot) -> &AtomicU64) -> u64 {
+        self.slots
+            .iter()
+            .map(|s| pick(s).load(AtomicOrdering::Relaxed))
+            .sum()
+    }
+
+    /// Pin the current epoch in `slot`: a load, a store, and the load
+    /// again, so an epoch the writer bumped between the two is not the one
+    /// left pinned. Between operations a claimed slot holds `u64::MAX`,
+    /// which no retirement is ever older than. With the sweep fencing
+    /// (`asym`) the store is a plain one and the loads acquire; the
+    /// compiler fence keeps the second load after the store, and the
+    /// processor's own reordering of the two is what the sweep's barrier
+    /// on this thread resolves: a load it moved ahead of the store either
+    /// precedes the barrier, in which case the sweep's bump is what it
+    /// re-reads after, or follows it, in which case so does the store.
+    #[cfg(test)]
+    pub(super) fn pin(&self, slot: usize) {
+        self.pin_at(&self.slots[slot]);
+    }
+
+    /// `pin` of a slot by its address.
+    #[inline]
+    pub(super) fn pin_at(&self, s: &Slot) {
+        pager::debug_pinned(true);
+
+        if self.asym {
+            loop {
+                let e = self.epoch.load(AtomicOrdering::Acquire);
+                s.epoch.store(e, AtomicOrdering::Release);
+                std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
+                if self.epoch.load(AtomicOrdering::Acquire) == e {
+                    return;
+                }
+            }
+        }
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::SeqCst);
+            if self.epoch.load(AtomicOrdering::SeqCst) == e {
+                return;
+            }
+        }
+    }
+
+    /// The sweep's side of the pins' ordering: every thread's barrier,
+    /// where the pin itself does not fence. Called once a sweep, before
+    /// the slots are read and after the epoch was bumped.
+    pub(super) fn sync_pins(&self) {
+        if self.asym {
+            self.barriers.fetch_add(1, AtomicOrdering::Relaxed);
+            membarrier_all_threads();
+        }
+    }
+
+    /// Release suffices: a sweep's `oldest_pinned` wants the unpin to
+    /// come after the reads it ends, and nothing here waits on it. A
+    /// handle's leave sweeps nothing after it, and so trusts nothing to
+    /// its read of a retire list (`quiet_litmus`): what a handle's read
+    /// held as it ended is the quiet sweep's (`sweep_quiet_lists`).
+    #[cfg(test)]
+    pub(super) fn unpin(&self, slot: usize) {
+        self.unpin_at(&self.slots[slot]);
+    }
+
+    /// `unpin` of a slot by its address.
+    #[inline]
+    pub(super) fn unpin_at(&self, s: &Slot) {
+        pager::debug_pinned(false);
+        s.epoch.store(u64::MAX, AtomicOrdering::Release);
+    }
+
+    /// A snapshot's unpin at its release (`release_and_sweep`), sequentially
+    /// consistent: its half of a store-buffering pair whose other half is a
+    /// retirement's push (`RetireList::push`) and the quiet sweep's read of
+    /// the pins after it (`Readers::read_in_flight`). The release then reads
+    /// the lists' lengths (`RetireList::len_quiet`), so that either it sees
+    /// what was retired and sweeps it, or the quiet sweep sees its pin gone.
+    /// The pair is held by `quiet_litmus`'s release case, its two halves
+    /// and nothing between; the sequentially consistent clear of the
+    /// snapshot's flag before this unpin is not relied on.
+    pub(super) fn unpin_snapshot(&self, s: &Slot) {
+        pager::debug_pinned(false);
+        s.epoch.store(u64::MAX, AtomicOrdering::SeqCst);
+    }
+
+    /// Whether a pin older than `below` stands that is no snapshot's,
+    /// `snapshot` saying of a slot whether its pin is (`WriteCount`'s
+    /// flag, set after a snapshot's pin and cleared before its unpin): a
+    /// read in flight that may hold something retired before `below`. Its
+    /// reads of the pins are sequentially consistent, after the push of
+    /// everything it looks past (`RetireList::push`): the other half of the
+    /// pair a snapshot's release makes (`Readers::unpin_snapshot`). What
+    /// holds these reads' ordering: the language model's total order of
+    /// sequentially consistent accesses, which the pair needs; not loom,
+    /// which reads a sequentially consistent access as an acquire or a
+    /// release and fences after the push (`crate::sync`), so that a model
+    /// with these reads relaxed passes; not the processors either, where
+    /// the push's read-modify-write is a fence on x86-64 and the reads
+    /// relaxed showed nothing on any leg of hosted runs 47764899329 and
+    /// 47764954691 (2,000,000 rounds a group, three groups a leg, on
+    /// x86-64, ARM Linux and Apple Silicon). `tests/source.rs` holds the
+    /// four accesses of the pair to `SeqCst` by their text.
+    pub(super) fn read_in_flight(&self, below: u64, snapshot: impl Fn(usize) -> bool) -> bool {
+        self.slots.iter().enumerate().any(|(i, s)| {
+            let e = s.epoch.load(AtomicOrdering::SeqCst);
+            e != 0 && e != u64::MAX && e < below && !snapshot(i)
+        })
+    }
+}
+
+impl MemTable {
+    /// The bytes the table's keys and values take in its arenas, for a
+    /// seal that says what its pieces will hold (`vault::expect`).
+    /// The store's pool its blocks come from, for a test's refusal.
+    pub(super) fn block_pool(&self) -> Option<std::sync::Arc<blocks::BlockPool>> {
+        self.vals.src.pool().cloned()
+    }
+
+    pub(super) fn arena_used(&self) -> usize {
+        [&self.keys, &self.vals, &self.vals2]
+            .iter()
+            .map(|a| a.census().0 as usize)
+            .sum()
+    }
+
+    /// What the table holds, for `Reader::memory_census`: the bytes its
+    /// arenas have reserved and the bytes of their blocks, the same of its
+    /// slabs, and its index's slots -- apart from the snapshots it keeps.
+    pub(super) fn census(&self) -> [u64; 5] {
+        let (mut au, mut ac) = (0, 0);
+        for a in [&self.keys, &self.vals, &self.vals2] {
+            let (u, c) = a.census();
+            au += u;
+            ac += c;
+        }
+        let (eu, ec) = self.entries.census();
+        let (su, sc) = self.slim.census();
+        let (lu, lc) = self.log.census();
+        let ix = self.head.index.load(AtomicOrdering::Acquire);
+        // SAFETY: the index is retired under the readers' epoch, and the
+        // census runs pinned.
+        let ix = if ix.is_null() {
+            0
+        } else {
+            let index: &Index = unsafe { &*ix };
+            index.slots.len() as u64 * 8
+        };
+        [au, ac, eu + su + lu, ec + sc + lc, ix]
+    }
+
+    /// What keeping the table for a look costs, by
+    /// `Options::upkeep_keep_bytes`: its capacity twice, the table and the
+    /// snapshot copy a seal near reads makes of it.
+    pub(super) fn kept_bytes(&self) -> u64 {
+        let c = self.census();
+        2 * (c[1] + c[3] + c[4])
+    }
+
+    pub(super) fn new(shape: BlockShape) -> std::io::Result<MemTable> {
+        MemTable::new_with(shape, None)
+    }
+
+    /// A table's charge, counted into the store's count where it has one.
+    pub(super) fn charge_of(
+        tables: Option<std::sync::Arc<AtomicUsize>>,
+    ) -> std::sync::Arc<blocks::Charge> {
+        let store = tables.unwrap_or_default();
+        std::sync::Arc::new(blocks::Charge::new(&store))
+    }
+
+    /// A hashed table, shared by several writers where `shared` gives the
+    /// cap of its value arena (`MemTable::new_shared`).
+    /// `shared`: the cap of a shared table's values and the slots its
+    /// index is asked for, zero to size it from the cap.
+    ///
+    /// Its index's first block is made here: a block the kernel or the
+    /// allocator will not give is the error.
+    pub(super) fn new_with(
+        shape: BlockShape,
+        shared: Option<(usize, usize, bool)>,
+    ) -> std::io::Result<MemTable> {
+        let BlockShape {
+            index_populated,
+            seed,
+            pool,
+            tables,
+        } = shape;
+        let charge = MemTable::charge_of(tables);
+        let src = |role| {
+            blocks::Source::new(true, pool.clone())
+                .role(role)
+                .charged(&charge)
+        };
+        // A shared table's value arena and index on huge pages, where it
+        // asks: the two a probe loads from.
+        let huge = shared.is_some_and(|(_, _, h)| h);
+        let slots = shared.map_or(INDEX_FIRST_SLOTS, |(cap, want, _)| {
+            let slots = if want > 0 {
+                want
+            } else {
+                2 * cap / SHARED_ENTRY_BYTES
+            };
+            slots.max(INDEX_FIRST_SLOTS).next_power_of_two()
+        });
+        let index = Index::with_slots(
+            slots,
+            src(blocks::FOR_INDEX).populated(index_populated).huge(huge),
+        )?;
+        Ok(MemTable {
+            head: TableHead {
+                index: AtomicPtr::new(Box::into_raw(Box::new(index))),
+                seed,
+            },
+            charge: charge.clone(),
+            entries: if shared.is_some() {
+                Slab::new_shared(src(blocks::FOR_SLAB))
+            } else {
+                Slab::new(src(blocks::FOR_SLAB))
+            },
+            ordered: false,
+            after: 0,
+            stream: false,
+            stream_compact: false,
+            stream_committed: AtomicUsize::new(0),
+            stream_payload: AtomicU64::new(0),
+            stream_payload_committed: AtomicU64::new(0),
+            run: AtomicPtr::new(std::ptr::null_mut()),
+            run_flushed: AtomicU64::new(0),
+            retired_runs: WriterOnly::new(Vec::new()),
+            recycle: false,
+            stream_base: AtomicU64::new(0),
+            keys_in_stream: false,
+            log_range: false,
+            slim_entries: false,
+            records: false,
+            rewrites: false,
+            closed: crate::sync::AtomicBool::new(false),
+            settled: std::sync::atomic::AtomicBool::new(false),
+            rewrite_hold: std::sync::atomic::AtomicU8::new(0),
+            slim: Slab::new(src(blocks::FOR_SLAB)),
+            vals2: ByteArena::new(src(blocks::FOR_ARENA)),
+            keys: ByteArena::new(src(blocks::FOR_ARENA)),
+            vals: ByteArena::new(src(blocks::FOR_ARENA).huge(huge)),
+            tombs: AtomicUsize::new(0),
+            marks: Default::default(),
+            mark: AtomicU64::new(0),
+            from: AtomicU64::new(0),
+            full: std::sync::atomic::AtomicBool::new(false),
+            recs_bound: AtomicUsize::new(usize::MAX),
+            retired: WriterOnly::new(Vec::new()),
+            log: Slab::new(src(blocks::FOR_SLAB)),
+            snaps: FrozenSnaps::new(),
+            shared: shared.map(|(cap_bytes, _, _)| {
+                Box::new(SharedTable {
+                    cap_bytes,
+                    uid: SHARED_UID.fetch_add(1, AtomicOrdering::Relaxed),
+                    claimed: AtomicUsize::new(0),
+                    vers: (0..SHARED_STRIPES).map(|_| AtomicU32::new(0)).collect(),
+                    recycles: false,
+                    head_ahead: false,
+                    lazy_len: false,
+                    idle_tag: AtomicU64::new(0),
+                    idle_seen: AtomicU64::new(0),
+                    refused: std::sync::Mutex::new(None),
+                })
+            }),
+        })
+    }
+
+    /// A hashed table writers on several threads write at once
+    /// (`SharedTable`): its index of `slots`, or where that is zero sized
+    /// for `cap_bytes` of values at `SHARED_ENTRY_BYTES` an entry, at half
+    /// load, and never grown.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_shared(
+        shape: BlockShape,
+        cap_bytes: usize,
+        slots: usize,
+        recycles: bool,
+        head_ahead: bool,
+        records: bool,
+        in_place: bool,
+        huge: bool,
+        lazy_len: bool,
+    ) -> std::io::Result<MemTable> {
+        let mut m = MemTable::new_with(shape, Some((cap_bytes, slots, huge)))?;
+        if let Some(st) = m.shared.as_deref_mut() {
+            st.recycles = recycles;
+            st.head_ahead = head_ahead;
+            st.lazy_len = lazy_len;
+        }
+        assert!(
+            !records || cap_bytes < u32::MAX as usize,
+            "a shared table's records name their keys by thirty-two-bit offsets"
+        );
+        m.records = records;
+        m.rewrites = records && in_place;
+        Ok(m)
+    }
+
+    /// Shared, before the table is published: every block of the value
+    /// arena up to the table's cap, and the entry slab's blocks for the
+    /// entries its index takes at half load, made and populated for
+    /// writing, so that the handles' first
+    /// writes into the table find their pages and take no fault for them.
+    /// The bytes made. A range of over half a block is laid past the
+    /// blocks made here (`ByteArena::made_ahead`), each of which is a
+    /// block's bytes and no more. A block the kernel or the allocator will
+    /// not give is the error, and the table is for its maker to drop.
+    pub(super) fn populate_shared(&self) -> std::io::Result<usize> {
+        let Some(st) = self.shared.as_deref() else {
+            return Ok(0);
+        };
+        let block = self.vals.block_len();
+        let n = st.cap_bytes.div_ceil(block).min(ARENA_BLOCKS);
+        self.vals.made_ahead.store(n, AtomicOrdering::Release);
+        let mut bytes = 0;
+        for b in 0..n {
+            self.vals.install_shared(b, block)?;
+            let p = self.vals.blocks[b].load(AtomicOrdering::Acquire);
+            // SAFETY: block `b`, just made with `block` bytes, in a table
+            // nobody else has yet.
+            unsafe { blocks::populate_write(p, block) };
+            bytes += block;
+        }
+        // SAFETY: the index is this table's own, and nobody else's yet.
+        let slots = unsafe { &*self.head.index.load(AtomicOrdering::Acquire) }
+            .slots
+            .len();
+        let slab = Slab::<MemEntry>::block_bytes();
+        for id in (0..slots / 2).step_by(SLAB_BLOCK) {
+            self.entries.room_shared(id)?;
+            let p = self.entries.slot_shared(id);
+            // SAFETY: the slab block entry `id` starts, zeroed and nobody
+            // else's yet.
+            unsafe { blocks::populate_write(p as *mut u8, slab) };
+            bytes += slab;
+        }
+        Ok(bytes)
+    }
+
+    /// Whether a read of this table's values may meet a value being
+    /// overwritten in place: a table that rewrites, its freeze not yet past
+    /// the writers that may be overwriting (`settled`).
+    #[inline]
+    pub(super) fn rewrites_now(&self) -> bool {
+        self.rewrites && !self.settled.load(AtomicOrdering::Acquire)
+    }
+
+    /// Shared records: the atomic word of eight bytes at `at` in the value
+    /// arena, a record's chain head.
+    #[inline]
+    pub(super) fn rec_word64(&self, at: usize) -> &AtomicU64 {
+        // Aligned as the block is, which is at least eight (above).
+        assert!(at.is_multiple_of(8), "a record's word is eight-aligned");
+        let (p, w) = self.vals.block(at, 8);
+        // SAFETY: inside the block, as `block` checked.
+        let p = unsafe { p.add(w) };
+        // SAFETY: eight aligned bytes of a block that lives as long as the
+        // table, written as this atomic by every writer once the record is
+        // published and by its maker alone before; reached from the
+        // block's pointer, so no reference is made over the bytes around
+        // the word, which other threads change.
+        unsafe { AtomicU64::from_ptr(p as *mut u64) }
+    }
+
+    /// Shared records: the atomic word of four bytes at `at`, a record's
+    /// count or lock.
+    #[inline]
+    pub(super) fn rec_word32(&self, at: usize) -> &AtomicU32 {
+        // Aligned as the block is, which is at least eight (above).
+        assert!(at.is_multiple_of(4), "a record's word is four-aligned");
+        let (p, w) = self.vals.block(at, 4);
+        // SAFETY: inside the block, as `block` checked.
+        let p = unsafe { p.add(w) };
+        // SAFETY: as `rec_word64`.
+        unsafe { AtomicU32::from_ptr(p as *mut u32) }
+    }
+
+    /// Shared records: the record at `r` as an entry: its chain's head and
+    /// count, and its key's span, which is in the value arena.
+    pub(super) fn rec_entry(&self, r: usize) -> Entry<'_> {
+        let klen = u16::from_le_bytes(
+            self.vals
+                .slice(r + REC_KLEN, 2)
+                .try_into()
+                .expect("two bytes"),
+        );
+        Entry {
+            head: match self.rec_word64(r + REC_HEAD).load(AtomicOrdering::Acquire) {
+                0 => NO_CHUNK,
+                h => h - 1,
+            },
+            key_off: (r + REC_HDR) as u32,
+            klen,
+            count: self.rec_word32(r + REC_COUNT).load(AtomicOrdering::Relaxed),
+            _table: std::marker::PhantomData,
+        }
+    }
+
+    /// Shared records: the entry number the record at `r` was made with.
+    pub(super) fn rec_id(&self, r: usize) -> usize {
+        u32::from_le_bytes(
+            self.vals
+                .slice(r + REC_ID, 4)
+                .try_into()
+                .expect("four bytes"),
+        ) as usize
+    }
+
+    /// The entry number and the entry an index slot's low word names: the
+    /// entry's number, or in a table of records the record's offset over
+    /// eight (`MemTable::records`), plus one.
+    #[inline]
+    pub(super) fn slot_entry(&self, low: u64) -> (usize, Entry<'_>) {
+        if self.records {
+            let r = ((low - 1) * 8) as usize;
+            return (self.rec_id(r), self.rec_entry(r));
+        }
+        let id = (low - 1) as usize;
+        (id, self.entry(id))
+    }
+
+    /// Shared: the line of entry `e`'s chain head asked for, and the
+    /// twelve bytes below it where a put's tombstone sits, where the table
+    /// asks: the entry names both the key
+    /// and the head, so the head's line comes while the key compare waits
+    /// on the key's, where it was the fourth miss in a row of a get or a
+    /// read-modify-write -- the slot, the entry, the key, the head.
+    #[inline]
+    pub(super) fn ask_head(&self, e: Entry<'_>) {
+        if self.shared.as_deref().is_some_and(|st| st.head_ahead) {
+            let h = MemTable::head(e);
+            if h != NO_CHUNK {
+                let at = (h as usize).saturating_sub(CHUNK_HDR);
+                self.vals.prefetch(at, 2 * CHUNK_HDR + 64);
+            }
+        }
+    }
+
+    /// An ordered table whose run's commits go to the log as well
+    /// (`RUN_LOGGED`).
+    pub(super) fn logged(mut self) -> MemTable {
+        self.after |= RUN_LOGGED;
+        self
+    }
+
+    // Out of line: made once a run, and inline in the append that opens
+    // the run (`Db::append_pinned`) its frame was every append's, which
+    // spilled a register a record once the table took a charge.
+    #[inline(never)]
+    pub(super) fn new_ordered(shape: BlockShape, compact: bool) -> MemTable {
+        // An ordered table keeps no hash index, the one block a shape's
+        // population and its hash are for.
+        let BlockShape {
+            index_populated: _,
+            seed,
+            pool,
+            tables,
+        } = shape;
+        let charge = MemTable::charge_of(tables);
+        let src = |role| {
+            blocks::Source::new(true, pool.clone())
+                .role(role)
+                .charged(&charge)
+        };
+        MemTable {
+            head: TableHead {
+                index: AtomicPtr::new(std::ptr::null_mut()),
+                seed,
+            },
+            charge: charge.clone(),
+            entries: Slab::new(src(blocks::FOR_SLAB)),
+            ordered: true,
+            after: 0,
+            stream: true,
+            stream_compact: compact,
+            stream_committed: AtomicUsize::new(0),
+            stream_payload: AtomicU64::new(0),
+            stream_payload_committed: AtomicU64::new(0),
+            run: AtomicPtr::new(std::ptr::null_mut()),
+            run_flushed: AtomicU64::new(0),
+            retired_runs: WriterOnly::new(Vec::new()),
+            recycle: true,
+            stream_base: AtomicU64::new(0),
+            keys_in_stream: true,
+            log_range: true,
+            slim_entries: true,
+            slim: Slab::new(src(blocks::FOR_SLAB)),
+            vals2: ByteArena::new(src(blocks::FOR_ARENA)),
+            keys: ByteArena::new(src(blocks::FOR_ARENA)),
+            vals: ByteArena::with_shift(STREAM_SHIFT, src(blocks::FOR_ARENA)),
+            tombs: AtomicUsize::new(0),
+            marks: Default::default(),
+            mark: AtomicU64::new(0),
+            from: AtomicU64::new(0),
+            full: std::sync::atomic::AtomicBool::new(false),
+            recs_bound: AtomicUsize::new(usize::MAX),
+            retired: WriterOnly::new(Vec::new()),
+            log: Slab::new(src(blocks::FOR_SLAB)),
+            snaps: FrozenSnaps::new(),
+            shared: None,
+            records: false,
+            rewrites: false,
+            closed: crate::sync::AtomicBool::new(false),
+            settled: std::sync::atomic::AtomicBool::new(false),
+            rewrite_hold: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    /// The writes so far, for a handle's `log_at`: the entry count where
+    /// the log is the entries' range (`log_range`).
+    pub(super) fn log_len(&self) -> usize {
+        if self.log_range || self.shared.is_some() {
+            self.len()
+        } else {
+            self.log.len()
+        }
+    }
+
+    /// The `i`th write: the entry it wrote and whether it made it.
+    pub(super) fn log_at(&self, i: usize) -> (usize, bool) {
+        // A shared table logs nothing: its writes are its entries' range,
+        // the new keys, as an ordered table's are, and a write to a key it
+        // holds leaves nothing a log would carry -- a shared store keeps no
+        // copied runs (`check_options`), and its readers read chains as
+        // they stand.
+        if self.log_range || self.shared.is_some() {
+            // Write `i` made entry `i`: an ordered table takes each key
+            // above its last and nothing else.
+            return (i, true);
+        }
+        let w = *self.log.get(i);
+        ((w & 0x7fff_ffff) as usize, w >> 31 != 0)
+    }
+
+    /// Writer: the write logged, after the entry it names is published.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    pub(super) fn log_write(&self, w: Writing<'_>, id: usize, new: bool) {
+        if self.log_range {
+            debug_assert!(
+                new && id + 1 == self.len(),
+                "an ordered table's writes are its entries, in order"
+            );
+            return;
+        }
+        self.log.push(w, id as u32 | ((new as u32) << 31));
+    }
+
+    pub(super) fn index(&self) -> Option<&Index> {
+        let p = self.head.index.load(AtomicOrdering::Acquire);
+        // SAFETY: an index the writer published, freed only past every
+        // reader that could hold it.
+        (!p.is_null()).then(|| unsafe { &*p })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        if self.slim_entries {
+            return self.slim.len();
+        }
+        // A shared table whose inserts leave the length to its readers:
+        // carried over the entries written
+        // before it is read, so a walk meets every entry written below the
+        // first one claimed and not yet written, as an insert that carried
+        // it would have left it.
+        if let Some(st) = self.shared.as_deref().filter(|st| st.lazy_len) {
+            self.advance_shared(st);
+        }
+        self.entries.len()
+    }
+
+    /// Whether the table holds nothing a read could find: no entry, or for
+    /// a shared table none claimed. A shared table's length waits at the
+    /// first entry claimed and not yet written (`advance_shared`), so it
+    /// reads zero while entries above that one are written and named by the
+    /// index; a read that took it for empty skipped the table and missed a
+    /// writer's own put, and a flush that did would leave a write out of
+    /// what it made durable.
+    pub(super) fn is_empty(&self) -> bool {
+        match self.shared.as_deref() {
+            Some(st) => st.claimed.load(AtomicOrdering::Acquire) == 0,
+            None => self.len() == 0,
+        }
+    }
+
+    /// Entry `id`, whichever shape it is kept in.
+    pub(super) fn entry(&self, id: usize) -> Entry<'_> {
+        if self.records {
+            // The entry's head is its record's offset, plus one.
+            let r = self.entries.get(id).head.load(AtomicOrdering::Acquire) - 1;
+            return self.rec_entry(r as usize);
+        }
+        if !self.slim_entries {
+            return Entry::fat(self.entries.get(id));
+        }
+        let w = *self.slim.get(id);
+        if w & SLIM_FAT != 0 {
+            return Entry::fat(self.entries.get((w & !SLIM_FAT) as usize));
+        }
+        self.slim_entry(w)
+    }
+
+    /// Writer: entry `id` as the twenty-four byte entry a hash table
+    /// keeps, for the chain's head and count it stores to; an ordered
+    /// table's entries are written once and never reached here.
+    pub(super) fn fat(&self, id: usize) -> &MemEntry {
+        debug_assert!(!self.slim_entries, "a slim entry is never stored to");
+        self.entries.get(id)
+    }
+
+    /// A slim word's entry: the key at
+    /// `RECORD_KEY_AT` in its record, the head the record's tail as the
+    /// append packed it (`push_record`), one value.
+    pub(super) fn slim_entry(&self, w: u64) -> Entry<'_> {
+        let rec = (w >> SLIM_REC_SHIFT) as usize;
+        let klen = ((w >> SLIM_KLEN_SHIFT) & 0xffff) as u16;
+        let vlen = (w & 0xffff) as u32;
+        let (ext, _) = MemTable::stream_ext(vlen as usize);
+        let tail_at = flatindex::record_tail_at(usize::from(klen), &[ext], self.stream_compact);
+        Entry {
+            head: REF_STREAM | ref_pack((rec + tail_at) as u64, vlen),
+            key_off: (rec + flatindex::RECORD_KEY_AT) as u32,
+            klen,
+            count: 1,
+            _table: std::marker::PhantomData,
+        }
+    }
+
+    pub(super) fn key_of(&self, e: Entry<'_>) -> &[u8] {
+        self.key_at(e.key_off, e.key_len())
+    }
+
+    /// The key an entry's span names: in `keys`, or, for a table that
+    /// reads its keys in place, in the stream unless the span carries
+    /// `KEYS_BIAS`.
+    pub(super) fn key_at(&self, off: u32, len: u32) -> &[u8] {
+        if self.records {
+            return self.vals.slice(off as usize, len as usize);
+        }
+        if self.keys_in_stream {
+            if off & KEYS_BIAS == 0 {
+                return self.stream_bytes(off as usize, len as usize);
+            }
+            return self.keys.slice((off & !KEYS_BIAS) as usize, len as usize);
+        }
+        self.keys.slice(off as usize, len as usize)
+    }
+
+    /// A hint to fetch a key's bytes; nothing is read.
+    pub(super) fn prefetch_key(&self, off: u32, len: u32) {
+        if self.keys_in_stream {
+            if off & KEYS_BIAS == 0 {
+                self.stream_prefetch(off as usize, len as usize);
+            } else {
+                self.keys
+                    .prefetch((off & !KEYS_BIAS) as usize, len as usize);
+            }
+            return;
+        }
+        self.keys.prefetch(off as usize, len as usize);
+    }
+
+    /// A hint to fetch an entry's line; nothing is read.
+    pub(super) fn prefetch_entry(&self, id: usize) {
+        if self.slim_entries {
+            let w: *const u64 = self.slim.get(id);
+            prefetch_lines(w as *const u8, std::mem::size_of::<u64>());
+            return;
+        }
+        let e: *const MemEntry = self.entries.get(id);
+        prefetch_lines(e as *const u8, std::mem::size_of::<MemEntry>());
+    }
+
+    /// A hint to fetch the first `bytes` of the chunk at `off` -- its
+    /// header and the start of its value; nothing is read.
+    pub(super) fn prefetch_chunk(&self, off: u64, bytes: usize) {
+        if off == NO_CHUNK {
+            return;
+        }
+        if self.stream {
+            // The value inside its record, as `value_at` finds it. The
+            // first shape of the stream left this path on the arena's
+            // plain offsets, and a scan over a run in progress with the
+            // block cache on indexed the arena's block table by a tagged
+            // head: the test that opens a direct run after a landing the
+            // writer has not seen, which no stream test had reached.
+            let at = ((off & !REF_TAGS & !REF_STREAM) >> REF_LEN_BITS) as usize;
+            let len = ((off & REF_LEN_MASK) as usize).min(bytes);
+            if off & REF_ARENA2 != 0 {
+                self.vals2.prefetch(at, len);
+            } else {
+                self.vals.prefetch(at, len);
+            }
+            return;
+        }
+        self.vals.prefetch(off as usize, bytes);
+    }
+
+    pub(super) fn key_bytes(&self) -> usize {
+        self.keys.used()
+    }
+
+    pub(super) fn value_bytes(&self) -> usize {
+        self.vals.used()
+    }
+
+    pub(super) fn tombs(&self) -> usize {
+        self.tombs.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The offset of the entry's newest chunk, or `NO_CHUNK`.
+    pub(super) fn head(e: Entry<'_>) -> u64 {
+        e.head
+    }
+
+    /// Writer: the entries from `n` on forgotten; see `Slab::truncate`.
+    pub(super) fn truncate_entries(&self, mut w: Writing<'_>, n: usize) {
+        if self.stream {
+            // The uncommitted records go with their entries: the stream
+            // back to the last commit's marker.
+            self.vals.rewind(
+                w.by_ref(),
+                self.stream_committed.load(AtomicOrdering::Acquire),
+            );
+            self.stream_payload.store(
+                self.stream_payload_committed.load(AtomicOrdering::Relaxed),
+                AtomicOrdering::Relaxed,
+            );
+        }
+        if self.slim_entries {
+            // The fat entries the truncated words point at go with them.
+            let fat_gone = (n..self.slim.len())
+                .filter(|&i| *self.slim.get(i) & SLIM_FAT != 0)
+                .count();
+            self.entries
+                .truncate(w.by_ref(), self.entries.len() - fat_gone);
+            self.slim.truncate(w, n);
+            return;
+        }
+        self.entries.truncate(w, n);
+    }
+
+    /// Writer: what is written is committed. The quantities go into the
+    /// mark the last commit did not write, and only then does `mark` name
+    /// it.
+    pub(super) fn commit(&self, w: Writing<'_>) {
+        // A shared table's every write is visible as it lands: no mark.
+        if self.shared.is_some() {
+            return;
+        }
+        let (log, len, wm) = self.staged_at(w);
+        let n = self.mark.load(AtomicOrdering::Relaxed) + 1;
+        let m = &self.marks[(n & 1) as usize];
+        m.log.store(log, AtomicOrdering::Release);
+        m.len.store(len, AtomicOrdering::Release);
+        m.wm.store(wm, AtomicOrdering::Release);
+        self.mark.store(n, AtomicOrdering::Release);
+    }
+
+    /// Writer: the three quantities a commit made now would mark
+    /// (`commit`), which are the last commit's wherever nothing has been
+    /// written since: what the writer names to its upkeep at a commit
+    /// whose mark waits for its sync (`Db::hand_over_upkeep`).
+    #[inline(always)]
+    pub(super) fn staged_at(&self, w: Writing<'_>) -> (usize, usize, u64) {
+        if self.shared.is_some() {
+            return self.committed_at();
+        }
+        // With references a head is a position in one of two arenas or
+        // in the file, none of them one order, and an entry has the one
+        // chunk it was appended with: what hides a staged entry from a
+        // handle is the count, and nothing a watermark could add.
+        let wm = if self.stream {
+            u64::MAX
+        } else {
+            self.vals.tail(w) as u64
+        };
+        (self.log_len(), self.len(), wm)
+    }
+
+    /// The last commit's log length, entry count and watermark, all three
+    /// of one commit. Three words stored one after another are not read
+    /// as one by another thread, in whichever order either side takes
+    /// them: a handle that took a commit's log length and the watermark
+    /// before it settled that commit's writes into its blocks under a
+    /// watermark that hid them, read on past them in the log, and kept
+    /// the old values for the rest of the state. The mark `mark` names
+    /// was finished before it was named, and it is written again only
+    /// by the commit after next, which names the other one first: so a
+    /// read that finds `mark` unmoved across its loads read one commit.
+    /// A reader never waits on the writer; it goes round again only when
+    /// two commits landed inside its three loads.
+    pub(super) fn committed_at(&self) -> (usize, usize, u64) {
+        // Writers on every thread, each its own commit: a shared table
+        // promises its readers no isolation (`Options::shared_writers`), and
+        // every entry written and chunk published is a commit's. The count
+        // a lookup is bounded by is no count at all: the index names an
+        // entry only once it is written, and the slab's length, which a
+        // walk takes (`Reader::mem_len`), waits at the first entry claimed
+        // and not yet written -- as a lookup's bound it hid a writer's own
+        // put from its next read for as long as another writer held an
+        // entry below it open.
+        if self.shared.is_some() {
+            return (self.len(), usize::MAX, SEE_ALL);
+        }
+        loop {
+            let n = self.mark.load(AtomicOrdering::Acquire);
+            let m = &self.marks[(n & 1) as usize];
+            let log = m.log.load(AtomicOrdering::Acquire);
+            let len = m.len.load(AtomicOrdering::Acquire);
+            let wm = m.wm.load(AtomicOrdering::Acquire);
+            if self.mark.load(AtomicOrdering::Relaxed) == n {
+                return (log, len, wm);
+            }
+        }
+    }
+
+    /// The write log's length at the last commit.
+    pub(super) fn committed_log(&self) -> usize {
+        self.committed_at().0
+    }
+
+    /// `committed_log` for a note that compares the position and nothing
+    /// more (`Reader::note_read`): for a shared table whose length its
+    /// readers carry, the length as it was last carried, since carrying it
+    /// at every handle's read was a fence and the loads of two words every
+    /// inserting writer writes on every get.
+    pub(super) fn log_mark(&self) -> usize {
+        if self.shared.as_deref().is_some_and(|st| st.lazy_len) {
+            self.entries.len()
+        } else {
+            self.committed_log()
+        }
+    }
+
+    /// The entry count at the last commit: at most the table's length,
+    /// which a shared table's commit count is unbounded by.
+    pub(super) fn committed_len(&self) -> usize {
+        self.committed_at().1.min(self.len())
+    }
+
+    /// Writer: the entry for `key`, made if the table lacks it -- its key
+    /// copied, its first chunk pushed with no predecessor -- or found,
+    /// with a chunk pushed onto its chain. `value` is `None` for a
+    /// tombstone. `rd` is for an index rebuild's retirement. A hashed
+    /// table's, with room made for it (`room`): an ordered table's
+    /// appends are `append_ordered`'s.
+    pub(super) fn write(
+        &self,
+        mut w: Writing<'_>,
+        hash: u64,
+        key: &[u8],
+        value: Option<&[u8]>,
+        rd: &Readers,
+    ) {
+        debug_assert!(
+            !self.ordered,
+            "an ordered memtable's appends are append_ordered's"
+        );
+        if let Some(id) = self.probe(hash, key) {
+            let e = self.fat(id);
+            let prev = e.chain_head();
+            let off = match value {
+                Some(v) => self.push_chunk(w.by_ref(), prev, v),
+                None => self.push_tomb(w.by_ref(), prev),
+            };
+            e.head.store(off + 1, AtomicOrdering::Release);
+            match value {
+                Some(_) => {
+                    e.count.store(
+                        e.count.load(AtomicOrdering::Relaxed) + 1,
+                        AtomicOrdering::Relaxed,
+                    );
+                }
+                None => e.count.store(0, AtomicOrdering::Relaxed),
+            }
+            self.log_write(w, id, false);
+            return;
+        }
+        let id = self.new_entry(w.by_ref(), hash, key, value);
+        self.index_insert(w.by_ref(), hash, id, rd);
+        self.log_write(w, id, true);
+    }
+
+    pub(super) fn append(&self, w: Writing<'_>, hash: u64, key: &[u8], value: &[u8], rd: &Readers) {
+        self.write(w, hash, key, Some(value), rd)
+    }
+
+    /// The bytes of the value arena an append of `value` takes in a hashed
+    /// table: one chunk.
+    #[inline(always)]
+    pub(super) fn append_bytes(value: &[u8]) -> usize {
+        CHUNK_HDR + value.len()
+    }
+
+    /// The bytes of the value arena a put of `value` takes: a tombstone
+    /// and a chunk in one reservation (`push_tomb_chunk`), whether the key
+    /// is held or not; an overwrite takes none of them.
+    #[inline(always)]
+    pub(super) fn put_bytes(value: &[u8]) -> usize {
+        2 * CHUNK_HDR + value.len()
+    }
+
+    /// The bytes of the value arena a delete takes: a tombstone.
+    pub(super) const DELETE_BYTES: usize = CHUNK_HDR;
+
+    /// Writer, the one writer's hashed table: room made for one write --
+    /// an append, a put or a delete -- of a key `klen` bytes long whose
+    /// chunks take `chunks` bytes of the value arena (`append_bytes`,
+    /// `put_bytes`, `DELETE_BYTES`), before the write's log append: the
+    /// value arena's tail and the key arena's, the entry slab's next block
+    /// and the write log's, and the index doubled where one more entry
+    /// would take it past half load. Every block the write could need is
+    /// made here, whether its key turns out held or new, so the write
+    /// after the append cannot fail; a block the kernel or the allocator
+    /// will not give is the error, with nothing of the write taken and
+    /// what was made kept for the next. The tests are the ones the write
+    /// itself made at each structure, moved ahead of the append.
+    #[inline(always)]
+    pub(super) fn room(
+        &self,
+        mut w: Writing<'_>,
+        klen: usize,
+        chunks: usize,
+        rd: &Readers,
+    ) -> std::io::Result<()> {
+        debug_assert!(
+            !self.ordered && !self.stream && self.shared.is_none() && !self.log_range,
+            "the one writer's hashed table"
+        );
+        self.vals.room(w.by_ref(), chunks)?;
+        self.keys.room(w.by_ref(), klen)?;
+        self.entries.room(w.by_ref())?;
+        if self.log.begins_block() {
+            self.log_block(w.by_ref())?;
+        }
+        let idx = self.index().expect("a hashed table has an index");
+        if index_full(self.len() + 1, idx.slots.len()) {
+            self.rebuild_index(w, rd)?;
+        }
+        Ok(())
+    }
+
+    /// A tombstone and then `value` on `key`'s chain, one probe for both:
+    /// what a put is, and half the misses of a delete then an append at
+    /// thirty million keys.
+    ///
+    /// A key the table does not hold yet, which is most of a write mix's
+    /// puts after a seal has emptied the table, gets its entry with both
+    /// chunks laid down in one reservation (`new_put_entry`), where a
+    /// tombstone's entry and then the value's chunk were two reservations
+    /// and five lookups of a block, and goes into the index at the slot
+    /// where the probe for it found none (`index_insert_at`), where the
+    /// insert walked the probe's slots again.
+    ///
+    /// Whether the put overwrote the key's value where it lies, which it
+    /// tries where `overwrite` says it may (`Options::put_in_place`,
+    /// `MemTable::overwrite`, `Db::put_pinned`), growing the table by its
+    /// log's entry alone. The writer's own call keeps what an overwrite
+    /// wrote over where it asks (`put_with`); the unit tests call this.
+    #[cfg(test)]
+    pub(super) fn put(
+        &self,
+        w: Writing<'_>,
+        hash: u64,
+        key: &[u8],
+        value: &[u8],
+        rd: &Readers,
+        overwrite: bool,
+    ) -> bool {
+        self.put_with(w, hash, key, value, rd, overwrite, &mut Undo::default())
+    }
+
+    /// `put`, with the bytes an overwrite writes over kept in `undo` where
+    /// it is on (`Undo`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) fn put_with(
+        &self,
+        mut w: Writing<'_>,
+        hash: u64,
+        key: &[u8],
+        value: &[u8],
+        rd: &Readers,
+        overwrite: bool,
+        undo: &mut Undo,
+    ) -> bool {
+        assert!(!self.ordered, "a put never reaches an ordered memtable");
+        let vacant = match self.probe_or_vacant(hash, key) {
+            Ok(id) => {
+                let e = self.fat(id);
+                let head = e.chain_head();
+                if overwrite && self.overwrite(w.by_ref(), head, value, undo) {
+                    self.log_write(w, id, false);
+                    return true;
+                }
+                let off = self.push_tomb_chunk(w.by_ref(), head, value);
+                e.head.store(off + 1, AtomicOrdering::Release);
+                e.count.store(1, AtomicOrdering::Relaxed);
+                self.log_write(w, id, false);
+                return false;
+            }
+            Err(slot) => slot,
+        };
+        let id = self.new_put_entry(w.by_ref(), hash, key, value);
+        self.index_insert_at(w.by_ref(), hash, id, vacant, rd);
+        self.log_write(w, id, true);
+        false
+    }
+
+    /// Writer: `value` over the bytes of the chain's head at `head`, where
+    /// the head is a put's -- a value laid down in one reservation right
+    /// after the tombstone it is chained to (`push_tomb_chunk`), so that it
+    /// is the key's one live value and masks everything older -- and is
+    /// `value`'s length; false, with nothing written, otherwise. What a put
+    /// leaves is the same either way: the chain's one value, the new one,
+    /// over a tombstone. Sound only while no other thread reads the table's
+    /// values: no handle live (`Db::put_pinned`), and none of the engine's
+    /// threads that read a live table's values (`check_options`).
+    pub(super) fn overwrite(
+        &self,
+        _: Writing<'_>,
+        head: u64,
+        value: &[u8],
+        undo: &mut Undo,
+    ) -> bool {
+        if head == NO_CHUNK || head < CHUNK_HDR as u64 {
+            return false;
+        }
+        // By the head's offset less the header, never the link's plus it:
+        // a key whose first write in the table was an append links to
+        // nothing (`NO_CHUNK`), and the sum overflows.
+        let c = self.vals.chunk(head as usize);
+        if c.len as usize != value.len() || head - CHUNK_HDR as u64 != c.prev {
+            return false;
+        }
+        if self.vals.chunk(c.prev as usize).len != TOMB_LEN {
+            return false;
+        }
+        if undo.on {
+            undo.heads.push((head, undo.bytes.len()));
+            undo.bytes.extend_from_slice(self.value_at(head as usize));
+        }
+        self.vals.write(head as usize + CHUNK_HDR, value);
+        true
+    }
+
+    /// Writer: the bytes the overwrites `undo` kept wrote over, put back
+    /// where they lay, the last overwrite first, so that a value
+    /// overwritten twice in the batch ends as its commit left it.
+    #[cold]
+    pub(super) fn put_back(&self, _: Writing<'_>, undo: &Undo) {
+        let mut end = undo.bytes.len();
+        for &(head, at) in undo.heads.iter().rev() {
+            self.vals
+                .write(head as usize + CHUNK_HDR, &undo.bytes[at..end]);
+            end = at;
+        }
+    }
+
+    /// End every value of `key` before this point: a tombstone chunk at the
+    /// head of the chain, and the live count back to zero. A key never seen
+    /// before gets an entry too, because the tombstone has older sources to
+    /// mask even when this memtable holds nothing of its own.
+    pub(super) fn delete(&self, w: Writing<'_>, hash: u64, key: &[u8], rd: &Readers) {
+        assert!(
+            !self.ordered,
+            "a delete never reaches an ordered memtable: the store leaves order first"
+        );
+        self.write(w, hash, key, None, rd)
+    }
+
+    /// Writer: every write of this table a commit has covered made again
+    /// in `fresh`, an empty table of the one writer's, and the bytes the
+    /// writes are charged toward the seal as the store charges them
+    /// (`Db::append_pinned`, `put_pinned`, `delete`): each entry the last
+    /// commit counted, its chain below that commit's watermark, oldest
+    /// first. What a rollback leaves the store reading (`Db::drop_staged`):
+    /// a table is never written again below what a reader may hold of it
+    /// (`Slab::truncate`), and a handle under `Isolation::Dirty` holds
+    /// every staged entry and chunk, so the batch is dropped by leaving
+    /// the table that holds it and not by cutting it out.
+    ///
+    /// A put is made again as its delete and its append, which read as it
+    /// does, and never through `put`: a second caller takes `put` out of
+    /// the store's own (`Db::put_pinned`), 25 instructions a put by
+    /// `cost`.
+    /// `fresh` is left marked committed to its end. A block the kernel or
+    /// the allocator will not give `fresh` is the error, `fresh` left for
+    /// its maker to drop.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn copy_committed(
+        &self,
+        mut w: Writing<'_>,
+        fresh: &MemTable,
+        rd: &Readers,
+    ) -> std::io::Result<usize> {
+        debug_assert!(
+            !self.ordered && !self.stream && self.shared.is_none(),
+            "the one writer's hashed table"
+        );
+        debug_assert!(!fresh.ordered && fresh.shared.is_none() && fresh.is_empty());
+        let (_, len, wm) = self.committed_at();
+        let mut bytes = 0;
+        let mut offs: Vec<u64> = Vec::new();
+        for id in 0..len.min(self.len()) {
+            let e = self.entry(id);
+            let key = self.key_of(e);
+            offs.clear();
+            let mut at = MemTable::head(e);
+            while at != NO_CHUNK {
+                if at < wm {
+                    offs.push(at);
+                }
+                at = self.chunk_prev(at);
+            }
+            debug_assert!(
+                !offs.is_empty(),
+                "an entry a commit counted holds a chunk of it"
+            );
+            let hash = fresh.hash(key);
+            let mut i = offs.len();
+            while i > 0 {
+                i -= 1;
+                let at = offs[i];
+                if !self.is_tomb(at) {
+                    let v = self.value_at(at as usize);
+                    fresh.room(w.by_ref(), key.len(), MemTable::append_bytes(v), rd)?;
+                    fresh.append(w.by_ref(), hash, key, v, rd);
+                    bytes += key.len() + v.len();
+                } else {
+                    fresh.room(w.by_ref(), key.len(), MemTable::DELETE_BYTES, rd)?;
+                    fresh.delete(w.by_ref(), hash, key, rd);
+                    bytes += key.len() + 16;
+                }
+            }
+        }
+        // Every write laid here is one a commit covered: marked so, before
+        // any reader has the table, or a handle would read none of it and
+        // the next drop would copy nothing.
+        fresh.commit(w);
+        Ok(bytes)
+    }
+
+    /// Writer: a new entry, its key and first chunk written, published by
+    /// the slab's length; the index is the caller's.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    pub(super) fn new_entry(
+        &self,
+        mut w: Writing<'_>,
+        hash: u64,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> usize {
+        debug_assert!(
+            !self.stream && !self.slim_entries,
+            "a hashed table's entry; an ordered table's is append_ordered's"
+        );
+        let (off, count, key_off) = match value {
+            Some(v) => (
+                self.push_chunk(w.by_ref(), NO_CHUNK, v),
+                1,
+                self.copy_key(w.by_ref(), key),
+            ),
+            None => (
+                self.push_tomb(w.by_ref(), NO_CHUNK),
+                0,
+                self.copy_key(w.by_ref(), key),
+            ),
+        };
+        debug_assert!(
+            key.len() <= usize::from(u16::MAX),
+            "a key fits a record's length word"
+        );
+        self.entries.push(
+            w,
+            MemEntry {
+                hash: (hash >> 32) as u32,
+                key_off,
+                klen: key.len() as u16,
+                head: AtomicU64::new(off + 1),
+                count: AtomicU32::new(count),
+            },
+        )
+    }
+
+    /// Writer: an ordered table's entry for `key` above its last, its
+    /// record laid in the stream, where the memtable's hash is taken only
+    /// for an entry that keeps it -- a fat one; a slim word carries none
+    /// (`push_record`).
+    ///
+    /// The run's file is this table's log, so its room is made before
+    /// anything of the record is published: the slim slab's next block
+    /// first, then the record's bytes in the stream (`push_record`), and
+    /// the key's copy and the fat entry's block where the record needs
+    /// them. A block the kernel or the allocator will not give is the
+    /// error, with the stream back where it was and nothing published.
+    pub(super) fn append_ordered(
+        &self,
+        mut w: Writing<'_>,
+        key: &[u8],
+        value: &[u8],
+    ) -> std::io::Result<()> {
+        debug_assert!(self.ordered, "an ordered table's append");
+        debug_assert!(
+            self.stream && self.slim_entries && self.keys_in_stream && self.log_range,
+            "an ordered table is a stream of slim entries"
+        );
+        debug_assert!(
+            self.is_empty() || self.key_of(self.entry(self.len() - 1)) < key,
+            "an ordered memtable takes each key above its last"
+        );
+        debug_assert!(
+            key.len() <= usize::from(u16::MAX),
+            "a key fits a record's length word"
+        );
+        if self.slim.begins_block() {
+            self.slim_block(w.by_ref())?;
+        }
+        let (off, rec) = self.push_record(w.by_ref(), key, value)?;
+        // The key where the record holds it, unless it runs across two
+        // blocks or past the bias: then a copy.
+        let at = rec + flatindex::RECORD_KEY_AT;
+        let in_place = at + key.len() <= KEYS_BIAS as usize && !self.vals.straddles(at, key.len());
+        if !in_place {
+            if let Err(e) = self.keys.room(w.by_ref(), key.len()) {
+                self.unpush_record(w, rec, key, value);
+                return Err(e);
+            }
+        }
+        // A word where the record holds the key in place, the value in
+        // place and short enough, and the record's offset fits.
+        let word = if in_place {
+            self.slim_pack(off, at as u32, key.len())
+        } else {
+            None
+        };
+        if word.is_none() {
+            if let Err(e) = self.entries.room(w.by_ref()) {
+                self.unpush_record(w, rec, key, value);
+                return Err(e);
+            }
+        }
+        let key_off = if in_place {
+            at as u32
+        } else {
+            self.copy_key(w.by_ref(), key)
+        };
+        let id = match word {
+            Some(word) => self.slim.push(w.by_ref(), word),
+            None => {
+                let fat = self.entries.push(
+                    w.by_ref(),
+                    MemEntry {
+                        hash: (self.hash(key) >> 32) as u32,
+                        key_off,
+                        klen: key.len() as u16,
+                        head: AtomicU64::new(off + 1),
+                        count: AtomicU32::new(1),
+                    },
+                );
+                self.slim.push(w.by_ref(), SLIM_FAT | fat as u64)
+            }
+        };
+        self.log_write(w, id, true);
+        Ok(())
+    }
+
+    /// Writer: `key` copied into `keys`, and the span's offset, marked as a
+    /// copy where the table's keys are otherwise read in the stream.
+    pub(super) fn copy_key(&self, w: Writing<'_>, key: &[u8]) -> u32 {
+        let key_off = self.keys.reserve(w, key.len());
+        self.keys.write(key_off, key);
+        let off = u32::try_from(key_off).expect("a memtable's keys stay under four gigabytes");
+        debug_assert!(off & KEYS_BIAS == 0 || !self.keys_in_stream);
+        if self.keys_in_stream {
+            off | KEYS_BIAS
+        } else {
+            off
+        }
+    }
+
+    /// Writer: the entry a put makes of a key the table does not hold, its
+    /// tombstone and its value over it laid down in one reservation
+    /// (`push_tomb_chunk`), its key copied, published by the slab's
+    /// length; the index is the caller's. The entry `new_entry` makes with
+    /// a tombstone and `push_chunk` then gives its value, the two chunks
+    /// side by side wherever a block's end does not part them.
+    pub(super) fn new_put_entry(
+        &self,
+        mut w: Writing<'_>,
+        hash: u64,
+        key: &[u8],
+        value: &[u8],
+    ) -> usize {
+        debug_assert!(
+            !self.ordered && !self.stream && !self.slim_entries,
+            "a put's entry is a hashed table's"
+        );
+        debug_assert!(
+            key.len() <= usize::from(u16::MAX),
+            "a key fits a record's length word"
+        );
+        let off = self.push_tomb_chunk(w.by_ref(), NO_CHUNK, value);
+        let key_off = self.copy_key(w.by_ref(), key);
+        self.entries.push(
+            w,
+            MemEntry {
+                hash: (hash >> 32) as u32,
+                key_off,
+                klen: key.len() as u16,
+                head: AtomicU64::new(off + 1),
+                count: AtomicU32::new(1),
+            },
+        )
+    }
+
+    /// The slim word for a stream record whose head is `head`, whose key
+    /// is at `key_off` and `klen` long; `None` where the record needs the
+    /// fat entry: a key copied (`KEYS_BIAS`), a value copied across a
+    /// seam (`REF_ARENA2`) or longer than the word's field, or a record
+    /// past the offset the word holds.
+    pub(super) fn slim_pack(&self, head: u64, key_off: u32, klen: usize) -> Option<u64> {
+        if key_off & KEYS_BIAS != 0 || head & REF_ARENA2 != 0 {
+            return None;
+        }
+        let vlen = head & REF_LEN_MASK;
+        let rec = key_off as usize - flatindex::RECORD_KEY_AT;
+        if vlen > 0xffff || klen > 0xffff || rec >= 1 << 31 {
+            return None;
+        }
+        Some(((rec as u64) << SLIM_REC_SHIFT) | ((klen as u64) << SLIM_KLEN_SHIFT) | vlen)
+    }
+
+    /// Writer: entry `id` into the index at `hash`, which `room` has
+    /// doubled where the entry would take it past half load.
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    pub(super) fn index_insert(&self, _: Writing<'_>, hash: u64, id: usize, _: &Readers) {
+        let idx = self.index().expect("a hashed table has an index");
+        debug_assert!(
+            !index_full(self.len(), idx.slots.len()),
+            "memtable: an insert past half load with no room made for it (`room`)"
+        );
+        let mut i = slot_of(hash, idx.mask);
+        while idx.slots[i].load(AtomicOrdering::Relaxed) != 0 {
+            i = (i + 1) & idx.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Live);
+        }
+        idx.slots[i].store(Index::word(hash, id), AtomicOrdering::Release);
+    }
+
+    /// Writer: entry `id` into the index at `vacant`, the slot where a
+    /// probe for its key just found none (`probe_or_vacant`), which is the
+    /// slot `index_insert` would walk to: only the writer inserts, and
+    /// nothing has since -- the doubling `room` makes comes before the
+    /// probe.
+    pub(super) fn index_insert_at(
+        &self,
+        _: Writing<'_>,
+        hash: u64,
+        id: usize,
+        vacant: usize,
+        _: &Readers,
+    ) {
+        let idx = self.index().expect("a hashed table has an index");
+        debug_assert!(
+            !index_full(self.len(), idx.slots.len()),
+            "memtable: an insert past half load with no room made for it (`room`)"
+        );
+        debug_assert_eq!(
+            idx.slots[vacant].load(AtomicOrdering::Relaxed),
+            0,
+            "the probe's vacant slot is vacant at the insert"
+        );
+        idx.slots[vacant].store(Index::word(hash, id), AtomicOrdering::Release);
+    }
+
+    /// Writer: a table twice the size with every entry reinserted,
+    /// published, the old one retired at the epoch the publish bumps.
+    ///
+    /// The old index is not an argument: what the rebuild needs of it is
+    /// read in a scope of its own, so no reference to it is live, above all
+    /// none protected as an argument, when it is boxed into `retired` and
+    /// `reclaim` may free it. Taken as `&Index`, that free was undefined
+    /// behaviour on every growth of the index (Miri, under Stacked and Tree
+    /// Borrows). A block the kernel or the allocator will not give is the
+    /// error, with the old index standing.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rebuild_index(
+        &self,
+        mut w: Writing<'_>,
+        rd: &Readers,
+    ) -> std::io::Result<&Index> {
+        let (cap, src) = {
+            let old = self.index().expect("a hashed table has an index");
+            (old.slots.len() * 2, old.slots.src.clone())
+        };
+        let fresh = Index::with_slots(cap, src)?;
+        for id in 0..self.len() {
+            let hash = u64::from(self.fat(id).hash) << 32;
+            let mut i = slot_of(hash, fresh.mask);
+            while fresh.slots[i].load(AtomicOrdering::Relaxed) != 0 {
+                i = (i + 1) & fresh.mask;
+                crate::flatindex::count_step(crate::flatindex::Steps::Live);
+            }
+            fresh.slots[i].store(Index::word(hash, id), AtomicOrdering::Relaxed);
+        }
+        let fresh = Box::into_raw(Box::new(fresh));
+        let old = self.head.index.swap(fresh, AtomicOrdering::AcqRel);
+        let tag = rd.bump();
+        // SAFETY: `old` was published by this table and is owned by it
+        // until freed here or in `Drop`.
+        let old = unsafe { Box::from_raw(old) };
+        self.retired.with(w.by_ref(), |r| r.push((tag, old)));
+        self.reclaim(w, rd);
+        // SAFETY: just published, freed only past every reader.
+        Ok(unsafe { &*fresh })
+    }
+
+    /// Writer: free the retired indexes no reader can still hold, in one
+    /// read of the table for the whole list, since a read of it is a
+    /// sweep, with the barrier a sweep issues.
+    pub(super) fn reclaim(&self, w: Writing<'_>, rd: &Readers) {
+        let oldest = rd.oldest_pinned();
+        self.retired.with(w, |r| r.retain(|(tag, _)| oldest < *tag));
+    }
+
+    pub(super) fn push_chunk(&self, w: Writing<'_>, prev: u64, value: &[u8]) -> u64 {
+        // One lookup of the block for the header and the value, where a
+        // `write` each was three.
+        let len = CHUNK_HDR + value.len();
+        let off = self.vals.reserve(w, len);
+        self.vals.fill(off, len, |b| {
+            b[..8].copy_from_slice(&prev.to_le_bytes());
+            b[8..CHUNK_HDR].copy_from_slice(&(value.len() as u32).to_le_bytes());
+            b[CHUNK_HDR..].copy_from_slice(value);
+        });
+        off as u64
+    }
+
+    /// The record a direct run writes for one value: inline, a fixed run
+    /// of the value itself, or of a one-byte length for an empty value --
+    /// what `encode_run` and `end_with` make of one value -- and its
+    /// tail's length.
+    pub(super) fn stream_ext(value_len: usize) -> (Ext, usize) {
+        if value_len == 0 {
+            (
+                Ext {
+                    block: Ext::INLINE,
+                    off: 0,
+                    len: 1,
+                    last: 0,
+                    count: 1,
+                },
+                1,
+            )
+        } else {
+            (
+                Ext {
+                    block: Ext::INLINE,
+                    off: 0,
+                    len: value_len as u32,
+                    last: 0,
+                    count: 1 | Ext::FIXED,
+                },
+                value_len,
+            )
+        }
+    }
+
+    /// Writer, `stream` only: `key`'s record with `value` laid out at the
+    /// stream's end, byte for byte what the segment writer writes for it;
+    /// the head for the entry, naming the value inside the record, or its
+    /// copy in `vals2` where the value runs across two blocks, and where
+    /// the record starts in the stream.
+    ///
+    /// A block the kernel or the allocator will not give -- the stream's,
+    /// or `vals2`'s for a value across a seam -- is the error, with the
+    /// stream where it was (`unpush_record`).
+    // Out of line as the base left it (bd8ef95), for the cost gate's
+    // count by function: a shape held for the count, not a measured
+    // choice.
+    #[inline(never)]
+    pub(super) fn push_record(
+        &self,
+        mut w: Writing<'_>,
+        key: &[u8],
+        value: &[u8],
+    ) -> std::io::Result<(u64, usize)> {
+        debug_assert!(self.stream);
+        let (ext, tail_len) = MemTable::stream_ext(value.len());
+        let rec_len = flatindex::record_len_for(key.len(), &[ext], tail_len, self.stream_compact)
+            .expect("a direct run takes keys and values a record holds");
+        let off = self.vals.reserve_contig(w.by_ref(), rec_len)?;
+        // Writer-only, so a load and a store.
+        self.stream_payload.store(
+            self.stream_payload.load(AtomicOrdering::Relaxed) + (key.len() + value.len()) as u64,
+            AtomicOrdering::Relaxed,
+        );
+        let one = [0u8; 1];
+        let tail: &[u8] = if value.is_empty() { &one } else { value };
+        let tail_at = if self.vals.straddles(off, rec_len) {
+            let mut scratch = vec![0u8; rec_len];
+            let at = flatindex::record_into(&mut scratch, key, &[ext], tail, self.stream_compact);
+            self.vals.write_contig(off, &scratch);
+            at
+        } else {
+            let compact = self.stream_compact;
+            self.vals.write_with(off, rec_len, |rec| {
+                flatindex::record_into_lean(rec, key, &[ext], tail, compact)
+            })
+        };
+        let voff = off + tail_at;
+        if value.is_empty() {
+            return Ok((REF_STREAM | ref_pack(voff as u64, 0), off));
+        }
+        if self.vals.straddles(voff, value.len()) {
+            if let Err(e) = self.vals2.room(w.by_ref(), value.len()) {
+                self.unpush_record(w, off, key, value);
+                return Err(e);
+            }
+            let copy = self.vals2.reserve(w.by_ref(), value.len());
+            self.vals2.write(copy, value);
+            return Ok((
+                REF_STREAM | REF_ARENA2 | ref_pack(copy as u64, value.len() as u32),
+                off,
+            ));
+        }
+        Ok((REF_STREAM | ref_pack(voff as u64, value.len() as u32), off))
+    }
+
+    /// Writer, `stream` only: the record `push_record` laid at `rec` for
+    /// `key` and `value` taken back, before anything names it: the stream
+    /// rewound to it and its bytes out of the payload. What an append
+    /// refused a block leaves.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unpush_record(&self, w: Writing<'_>, rec: usize, key: &[u8], value: &[u8]) {
+        self.vals.rewind(w, rec);
+        self.stream_payload.store(
+            self.stream_payload.load(AtomicOrdering::Relaxed) - (key.len() + value.len()) as u64,
+            AtomicOrdering::Relaxed,
+        );
+    }
+
+    /// `stream` only: entry `e`'s record as the segment writer accounts
+    /// for it -- its length, its tail's offset within it, its value's
+    /// length -- from the one definition of the layout the append used.
+    pub(super) fn stream_record_shape(&self, e: Entry<'_>) -> (usize, usize, u32) {
+        debug_assert!(self.stream);
+        let vlen = (MemTable::head(e) & REF_LEN_MASK) as u32;
+        let (ext, tail_len) = MemTable::stream_ext(vlen as usize);
+        let klen = e.key_len() as usize;
+        let rec_len = flatindex::record_len_for(klen, &[ext], tail_len, self.stream_compact)
+            .expect("a direct run's record fits the flat index");
+        (
+            rec_len,
+            flatindex::record_tail_at(klen, &[ext], self.stream_compact),
+            vlen,
+        )
+    }
+
+    /// `stream` only: `len` bytes of the stream at `at`, from the arena
+    /// where it still holds them, else from the run's file, which holds
+    /// every block the arena has given up (`ByteArena::recycle_below`).
+    pub(super) fn stream_bytes(&self, at: usize, len: usize) -> &[u8] {
+        debug_assert!(self.stream);
+        if let Some(s) = self.vals.try_slice(at, len) {
+            return s;
+        }
+        let base = self.stream_base.load(AtomicOrdering::Acquire) as usize;
+        let end = base + at + len;
+        // Not a debug assertion: past the pushed length the mapping may
+        // hold no page, and the kernel's answer to that is a signal.
+        assert!(
+            end as u64 <= self.run_flushed.load(AtomicOrdering::Acquire),
+            "a recycled block's bytes are on the file"
+        );
+        let run = self.run().expect("a recycled block has a run to read");
+        &run.map[base + at..end]
+    }
+
+    /// `stream` only: a hint to fetch `len` bytes of the stream at `at`,
+    /// where `stream_bytes` would read them; nothing is read.
+    pub(super) fn stream_prefetch(&self, at: usize, len: usize) {
+        debug_assert!(self.stream);
+        if let Some(s) = self.vals.try_slice(at, len) {
+            prefetch_lines(s.as_ptr(), len);
+            return;
+        }
+        let base = self.stream_base.load(AtomicOrdering::Acquire) as usize;
+        let end = base + at + len;
+        if end as u64 > self.run_flushed.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        if let Some(run) = self.run() {
+            if end <= run.map.len() {
+                prefetch_lines(run.map[base + at..end].as_ptr(), len);
+            }
+        }
+    }
+
+    /// `stream` only: `out` filled from the stream at `at`, across blocks.
+    pub(super) fn stream_read_contig(&self, at: usize, out: &mut [u8]) {
+        let bl = self.vals.block_len();
+        let mut p = at;
+        let mut rest = out;
+        while !rest.is_empty() {
+            let part = rest.len().min(bl - (p & (bl - 1)));
+            rest[..part].copy_from_slice(self.stream_bytes(p, part));
+            p += part;
+            rest = &mut rest[part..];
+        }
+    }
+
+    /// `stream` only: whether the stream at `at` holds `bytes`.
+    pub(super) fn stream_eq_contig(&self, at: usize, bytes: &[u8]) -> bool {
+        let bl = self.vals.block_len();
+        let mut p = at;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let part = rest.len().min(bl - (p & (bl - 1)));
+            if self.stream_bytes(p, part) != &rest[..part] {
+                return false;
+            }
+            p += part;
+            rest = &rest[part..];
+        }
+        true
+    }
+
+    /// Writer, `stream` with `recycle`: the file offset the stream's
+    /// first byte landed at, before any block is recycled.
+    pub(super) fn set_stream_base(&self, base: u64) {
+        self.stream_base.store(base, AtomicOrdering::Release);
+    }
+
+    /// Writer, `stream` with `recycle`, once a commit: the stream's
+    /// blocks wholly below the file's `written` bytes given up, their
+    /// records read through the run's mapping from here on
+    /// (`ByteArena::recycle_below`), the mapping covering `written` and
+    /// `run_flushed` published at it first. Returns the blocks taken.
+    #[inline(never)]
+    pub(super) fn recycle_stream(&self, w: Writing<'_>, written: u64, rd: &Readers) -> usize {
+        debug_assert!(self.stream && self.recycle);
+        let base = self.stream_base.load(AtomicOrdering::Relaxed);
+        if written <= base {
+            return 0;
+        }
+        debug_assert!(self.run_flushed.load(AtomicOrdering::Relaxed) >= written);
+        self.vals.recycle_below(w, (written - base) as usize, rd)
+    }
+
+    /// `stream` only: the record stream and where it ends.
+    pub(super) fn stream_arena(&self) -> &ByteArena {
+        debug_assert!(self.stream);
+        &self.vals
+    }
+
+    pub(super) fn stream_tail(&self, w: Writing<'_>) -> usize {
+        self.vals.tail(w)
+    }
+
+    /// `stream` only: where entry `i`'s record starts in the stream, which
+    /// is the file's record section's offset of it. From the head for a
+    /// record whose value is in place -- the value's offset less the
+    /// tail's place in the record -- and for one whose value straddled
+    /// into the second arena (`REF_ARENA2`), from the record before it:
+    /// its end, or the marker a commit laid behind it when the next
+    /// record's header is not there, since a record's header is its key's
+    /// length and its extent count, neither zero, where a marker begins
+    /// with four zero bytes.
+    pub(super) fn stream_rec_off(&self, i: usize) -> usize {
+        self.stream_rec_off_of(i, self.entry(i))
+    }
+
+    /// `stream` only: entry `i`'s key and where its record starts, what a
+    /// finish's pass asks of every key (`StreamKeys`). A slim word that is
+    /// no fat entry's holds both, the
+    /// record's offset and the key's length, the key being at
+    /// `RECORD_KEY_AT` in its record, so they are read off the word: the
+    /// entry's view decoded the value's head and its place in the record
+    /// as well, for a pass that reads neither: the source's answer for a
+    /// key, its hash among it, took 204 instructions and takes 140. Every
+    /// other entry goes the view's way.
+    // Always inline, as `StreamKeys::at` is: a call in the finish's pass
+    // otherwise, 45 instructions a key by `scripts/cost.sh`.
+    #[inline(always)]
+    pub(super) fn stream_key_rec(&self, i: usize) -> (&[u8], usize) {
+        debug_assert!(self.stream);
+        if self.slim_entries && self.keys_in_stream {
+            let w = *self.slim.get(i);
+            if w & SLIM_FAT == 0 {
+                let rec = (w >> SLIM_REC_SHIFT) as usize;
+                let klen = ((w >> SLIM_KLEN_SHIFT) & 0xffff) as usize;
+                let key = self.stream_bytes(rec + flatindex::RECORD_KEY_AT, klen);
+                #[cfg(debug_assertions)]
+                {
+                    let e = self.entry(i);
+                    debug_assert!(
+                        key == self.key_of(e) && rec == self.stream_rec_off_of(i, e),
+                        "a slim word's key and record are its entry's"
+                    );
+                }
+                return (key, rec);
+            }
+        }
+        let e = self.entry(i);
+        (self.key_of(e), self.stream_rec_off_of(i, e))
+    }
+
+    /// `stream_rec_off` with entry `i` in hand.
+    pub(super) fn stream_rec_off_of(&self, i: usize, e: Entry<'_>) -> usize {
+        debug_assert!(self.stream);
+        if self.keys_in_stream && e.key_off & KEYS_BIAS == 0 {
+            // The key's place names the record's: the stream's layout.
+            return e.key_off as usize - flatindex::RECORD_KEY_AT;
+        }
+        let head = MemTable::head(e);
+        let (_, tail_at, _) = self.stream_record_shape(e);
+        if head & REF_ARENA2 == 0 {
+            return (((head & !REF_TAGS & !REF_STREAM) >> REF_LEN_BITS) as usize) - tail_at;
+        }
+        assert!(
+            i > 0,
+            "the first record starts the stream and straddles nothing"
+        );
+        let prev = self.entry(i - 1);
+        let end = self.stream_rec_off(i - 1) + self.stream_record_shape(prev).0;
+        let klen = e.key_len() as usize;
+        let mut hdr = [0u8; 4];
+        let starts_at = |at: usize, hdr: &mut [u8; 4]| {
+            self.stream_read_contig(at, hdr);
+            hdr[0..2] == (klen as u16).to_le_bytes()
+                && hdr[2..4] != [0, 0]
+                && self.stream_eq_contig(at + 4, self.key_of(e))
+        };
+        if starts_at(end, &mut hdr) {
+            end
+        } else {
+            debug_assert!(
+                starts_at(end + DIRECT_MARK_LEN, &mut hdr),
+                "a record follows the one before it, or the marker behind that one"
+            );
+            end + DIRECT_MARK_LEN
+        }
+    }
+
+    /// Writer, `stream` only: the stream is committed to `at`, its marker
+    /// included.
+    pub(super) fn set_stream_committed(&self, at: usize) {
+        self.stream_committed.store(at, AtomicOrdering::Release);
+        self.stream_payload_committed.store(
+            self.stream_payload.load(AtomicOrdering::Relaxed),
+            AtomicOrdering::Relaxed,
+        );
+    }
+
+    /// `stream` only, writer: the key and value bytes of the records the
+    /// stream holds, committed or not.
+    pub(super) fn stream_payload(&self) -> u64 {
+        self.stream_payload.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(super) fn push_tomb(&self, w: Writing<'_>, prev: u64) -> u64 {
+        let off = self.vals.reserve(w, CHUNK_HDR);
+        self.vals.fill(off, CHUNK_HDR, |b| {
+            b[..8].copy_from_slice(&prev.to_le_bytes());
+            b[8..].copy_from_slice(&TOMB_LEN.to_le_bytes());
+        });
+        self.note_tomb();
+        off as u64
+    }
+
+    /// Writer: one more tombstone in the table. A load and a store, the
+    /// table having one writer.
+    #[inline]
+    pub(super) fn note_tomb(&self) {
+        self.tombs.store(
+            self.tombs.load(AtomicOrdering::Relaxed) + 1,
+            AtomicOrdering::Relaxed,
+        );
+    }
+
+    /// Writer: a tombstone over `prev` and `value` over the tombstone, the
+    /// two chunks a put makes of a key the table holds, in one
+    /// reservation and one block lookup; the value's chunk is returned,
+    /// the tombstone the header's length before it. What `push_tomb` and
+    /// then `push_chunk` lay down, except that the two are never parted
+    /// by a block's end.
+    pub(super) fn push_tomb_chunk(&self, w: Writing<'_>, prev: u64, value: &[u8]) -> u64 {
+        debug_assert!(!self.stream, "a hashed table's chunks");
+        let len = 2 * CHUNK_HDR + value.len();
+        let off = self.vals.reserve(w, len);
+        let chunk = (off + CHUNK_HDR) as u64;
+        self.vals.fill(off, len, |b| {
+            b[..8].copy_from_slice(&prev.to_le_bytes());
+            b[8..CHUNK_HDR].copy_from_slice(&TOMB_LEN.to_le_bytes());
+            b[CHUNK_HDR..CHUNK_HDR + 8].copy_from_slice(&(off as u64).to_le_bytes());
+            b[CHUNK_HDR + 8..2 * CHUNK_HDR].copy_from_slice(&(value.len() as u32).to_le_bytes());
+            b[2 * CHUNK_HDR..].copy_from_slice(value);
+        });
+        self.note_tomb();
+        chunk
+    }
+
+    pub(super) fn chunk_prev(&self, off: u64) -> u64 {
+        if self.stream {
+            // One value a key, in its record: no chain.
+            return NO_CHUNK;
+        }
+        u64::from_le_bytes(
+            self.vals
+                .slice(off as usize, 8)
+                .try_into()
+                .expect("eight bytes"),
+        )
+    }
+
+    pub(super) fn chunk_len(&self, off: u64) -> u32 {
+        if self.stream {
+            return (off & REF_LEN_MASK) as u32;
+        }
+        u32::from_le_bytes(
+            self.vals
+                .slice(off as usize + 8, 4)
+                .try_into()
+                .expect("four bytes"),
+        )
+    }
+
+    /// The mapping of the run's segment, once the writer has published one.
+    pub(super) fn run(&self) -> Option<&RunMap> {
+        let p = self.run.load(AtomicOrdering::Acquire);
+        // SAFETY: a mapping the writer published, freed only past every
+        // reader that could hold it (`set_run`, `Drop`).
+        (!p.is_null()).then(|| unsafe { &*p })
+    }
+
+    /// Writer: the run's mapping, the one replaced retired under the
+    /// readers' epoch, as `rebuild_index` retires an index.
+    pub(super) fn set_run(&self, w: Writing<'_>, map: RunMap, rd: &Readers) {
+        let fresh = Box::into_raw(Box::new(map));
+        let old = self.run.swap(fresh, AtomicOrdering::AcqRel);
+        if !old.is_null() {
+            let tag = rd.bump();
+            // SAFETY: `old` was published by this table and is owned by
+            // it until freed here or in `Drop`.
+            let old = unsafe { Box::from_raw(old) };
+            let oldest = rd.oldest_pinned();
+            self.retired_runs.with(w, |r| {
+                r.push((tag, old));
+                r.retain(|(t, _)| oldest < *t);
+            });
+        }
+    }
+
+    /// Writer: the file length every committed reference stays below.
+    pub(super) fn set_run_flushed(&self, len: u64) {
+        self.run_flushed.store(len, AtomicOrdering::Release);
+    }
+
+    pub(super) fn is_tomb(&self, off: u64) -> bool {
+        self.chunk_len(off) == TOMB_LEN
+    }
+
+    /// Every entry in key order: an LSD radix sort over the keys' first
+    /// sixteen bytes as two words, the sort the scan snapshot uses, then a
+    /// comparison sort inside each run of equal prefixes, which the
+    /// suite's keys never have. The comparison sort of the whole table
+    /// read two arena keys a compare, five million compares at three
+    /// hundred thousand keys, and was a fifth of the seal.
+    ///
+    /// `mapped` is where the sort's two arrays of a record a key and the
+    /// order it answers live: fifty-two bytes a
+    /// key between them, on the seal's thread, for the length of the sort.
+    pub(super) fn slots_in_key_order(&self, mapped: blocks::Maps) -> blocks::BigVec<u32> {
+        let n = self.len();
+        let mut recs: blocks::BigVec<(u64, u64, u32)> =
+            blocks::BigVec::with_capacity(n, blocks::Site::SortRecs, mapped);
+        for i in 0..n {
+            let (a, b) = key_prefix(self.key_of(self.entry(i)));
+            recs.push((a, b, i as u32));
+        }
+        let mut scratch = blocks::BigVec::new(blocks::Site::SortScratch, mapped);
+        radix_by_prefix(&mut recs, &mut scratch);
+        let mut i = 0;
+        while i < recs.len() {
+            let mut j = i + 1;
+            while j < recs.len() && (recs[j].0, recs[j].1) == (recs[i].0, recs[i].1) {
+                j += 1;
+            }
+            if j - i > 1 {
+                recs[i..j].sort_unstable_by(|x, y| {
+                    self.key_of(self.entry(x.2 as usize))
+                        .cmp(self.key_of(self.entry(y.2 as usize)))
+                });
+            }
+            i = j;
+        }
+        let mut order = blocks::BigVec::with_capacity(recs.len(), blocks::Site::SortOrder, mapped);
+        for r in recs.iter() {
+            order.push(r.2);
+        }
+        order
+    }
+
+    /// The key's live values, oldest first, and whether a tombstone ends
+    /// the chain -- in which case everything older, here and in every older
+    /// source, is dead. Chunks at or past `wm` are skipped: a reader's
+    /// watermark, or `SEE_ALL`.
+    pub(super) fn live_chain(&self, e: Entry<'_>, wm: u64) -> (Vec<usize>, bool) {
+        let mut offs = Vec::with_capacity(e.count as usize);
+        let tomb = self.live_offs_into(e, &mut offs, wm);
+        (offs, tomb)
+    }
+
+    /// `live_chain` into a caller's buffer, oldest first, allocating nothing
+    /// after the buffer has grown once; returns whether a tombstone cut it.
+    pub(super) fn live_offs_into(&self, e: Entry<'_>, out: &mut Vec<usize>, wm: u64) -> bool {
+        out.clear();
+        let mut at = MemTable::head(e);
+        let mut tomb = false;
+        while at != NO_CHUNK {
+            if at >= wm {
+                at = self.chunk_prev(at);
+                continue;
+            }
+            if self.is_tomb(at) {
+                tomb = true;
+                break;
+            }
+            out.push(at as usize);
+            at = self.chunk_prev(at);
+        }
+        out.reverse();
+        tomb
+    }
+
+    /// The chunk of a put's one value: `e`'s chain under `wm` where it is
+    /// one live value above a tombstone, which is what `live_offs_into`
+    /// answers for it with one offset and the mask -- every older source
+    /// masked and the run that value alone. `None` for every other chain,
+    /// which a caller reads through `live_offs_into`.
+    #[inline]
+    pub(super) fn put_value_off(&self, e: Entry<'_>, wm: u64) -> Option<u64> {
+        let mut at = MemTable::head(e);
+        while at != NO_CHUNK && at >= wm {
+            at = self.chunk_prev(at);
+        }
+        if at == NO_CHUNK || self.is_tomb(at) {
+            return None;
+        }
+        let mut below = self.chunk_prev(at);
+        while below != NO_CHUNK && below >= wm {
+            below = self.chunk_prev(below);
+        }
+        (below != NO_CHUNK && self.is_tomb(below)).then_some(at)
+    }
+
+    /// `live_offs_into` for a short chain, into a buffer on the caller's
+    /// frame: the live chunks newest first in `buf`, how many, and whether
+    /// a tombstone cut the chain; `None` for a chain of more live chunks
+    /// than `buf` holds, which `live_chain` reads. A key written by `put`
+    /// has one, and a point read of it allocated and freed a vector for
+    /// that one offset, 49 instructions of the allocator's by callgrind.
+    #[inline]
+    pub(super) fn live_offs_small(
+        &self,
+        e: Entry<'_>,
+        wm: u64,
+        buf: &mut [usize; LIVE_SMALL],
+    ) -> Option<(usize, bool)> {
+        let mut at = MemTable::head(e);
+        let mut n = 0;
+        while at != NO_CHUNK {
+            if at >= wm {
+                at = self.chunk_prev(at);
+                continue;
+            }
+            if self.is_tomb(at) {
+                return Some((n, true));
+            }
+            if n == LIVE_SMALL {
+                return None;
+            }
+            buf[n] = at as usize;
+            n += 1;
+            at = self.chunk_prev(at);
+        }
+        Some((n, false))
+    }
+
+    /// `live_offs_small` for a hashed table, the values themselves where
+    /// that finds their offsets: the key's live values newest first in
+    /// `buf`, how many, and whether a tombstone cut the chain; `None` for
+    /// more live values than `buf` holds. A hashed table's every chunk is
+    /// in `vals` under its plain offset, so a chunk's header is one
+    /// lookup of its block, its predecessor and its length together, and
+    /// its value a second, where the offsets' walk and `value_at` behind
+    /// it looked the block up for the length, for the predecessor, and
+    /// for the length again before the value: five lookups of a block for
+    /// a key a `put` wrote, a value and the tombstone under it, where
+    /// this makes three.
+    #[inline(always)]
+    pub(super) fn live_small_hashed<'t>(
+        &'t self,
+        e: Entry<'t>,
+        wm: u64,
+        buf: &mut [std::mem::MaybeUninit<&'t [u8]>; LIVE_SMALL],
+    ) -> Option<(usize, bool)> {
+        debug_assert!(
+            !self.rewrites_now(),
+            "a value of a table that rewrites in place read without its record's lock"
+        );
+        self.live_small_locked(e, wm, buf)
+    }
+
+    /// `live_small_hashed` for a reader that holds the key's lock, or of a
+    /// table that does not rewrite: no write of the key can be in flight.
+    pub(super) fn live_small_locked<'t>(
+        &'t self,
+        e: Entry<'t>,
+        wm: u64,
+        buf: &mut [std::mem::MaybeUninit<&'t [u8]>; LIVE_SMALL],
+    ) -> Option<(usize, bool)> {
+        debug_assert!(
+            !self.ordered && !self.stream,
+            "a hashed table's chunks are in its arena, under plain offsets"
+        );
+        let mut at = MemTable::head(e);
+        let mut n = 0;
+        while at != NO_CHUNK {
+            let c = self.vals.chunk(at as usize);
+            if at < wm {
+                if c.len == TOMB_LEN {
+                    return Some((n, true));
+                }
+                if n == LIVE_SMALL {
+                    return None;
+                }
+                buf[n].write(c.value());
+                n += 1;
+            }
+            at = c.prev;
+        }
+        Some((n, false))
+    }
+
+    /// Whether a tombstone sits anywhere in the key's chain below `wm`.
+    pub(super) fn has_tomb(&self, e: Entry<'_>, wm: u64) -> bool {
+        let mut at = MemTable::head(e);
+        while at != NO_CHUNK {
+            if at < wm && self.is_tomb(at) {
+                return true;
+            }
+            at = self.chunk_prev(at);
+        }
+        false
+    }
+
+    pub(super) fn value_at(&self, off: usize) -> &[u8] {
+        debug_assert!(
+            !self.rewrites_now(),
+            "a value of a table that rewrites in place read without its record's lock"
+        );
+        let len = self.chunk_len(off as u64);
+        debug_assert_ne!(len, TOMB_LEN, "a tombstone has no value");
+        if self.stream {
+            let off = off as u64;
+            let at = ((off & !REF_TAGS & !REF_STREAM) >> REF_LEN_BITS) as usize;
+            if off & REF_ARENA2 != 0 {
+                return self.vals2.slice(at, len as usize);
+            }
+            return self.stream_bytes(at, len as usize);
+        }
+        self.vals.slice(off + CHUNK_HDR, len as usize)
+    }
+
+    /// No bound on the entries a lookup may answer: the writer's own, and
+    /// a frozen table's, whose entries are all committed and final.
+    pub(super) const ALL: usize = usize::MAX;
+
+    /// The entry holding `key` among the first `upto`: the entry count of
+    /// the commit the reader holds (`Reader::len_bound`), since an entry
+    /// past it is a key that commit does not hold -- staged by the writer
+    /// or committed after -- and a direct run's exit truncates its
+    /// uncommitted tail below the length a reader may have loaded
+    /// (`Slab::truncate`).
+    pub(super) fn get(&self, key: &[u8], upto: usize) -> Option<Entry<'_>> {
+        self.slot_of(key, upto).map(|i| self.entry(i))
+    }
+
+    /// `get` with the hash `prefetch` returned.
+    pub(super) fn get_with(&self, hash: u64, key: &[u8], upto: usize) -> Option<Entry<'_>> {
+        if self.ordered {
+            return self.get(key, upto);
+        }
+        self.probe_entry(hash, key)
+            .filter(|&(i, _)| i < upto)
+            .map(|(_, e)| e)
+    }
+
+    /// The entry number holding `key`, if the table has it among the
+    /// first `upto`; see `get`.
+    ///
+    /// An ordered table's entries are in key order, so its first and
+    /// last entries fence it: a key outside them is answered by two
+    /// compares, and the first entry's line is hot. Every read of a key
+    /// the table cannot hold used to walk the whole binary search -- a
+    /// live ordered tail of ten thousand keys beside a partition cost
+    /// every read of the partition's keys fourteen steps to find nothing.
+    pub(super) fn slot_of(&self, key: &[u8], upto: usize) -> Option<usize> {
+        if self.ordered {
+            let n = self.len().min(upto);
+            if n == 0 {
+                return None;
+            }
+            match self.key_of(self.entry(0)).cmp(key) {
+                Ordering::Greater => return None,
+                Ordering::Equal => return Some(0),
+                Ordering::Less => {}
+            }
+            match self.key_of(self.entry(n - 1)).cmp(key) {
+                Ordering::Less => return None,
+                Ordering::Equal => return Some(n - 1),
+                Ordering::Greater => {}
+            }
+            let (mut lo, mut hi) = (1usize, n - 1);
+            while lo < hi {
+                let m = lo + (hi - lo) / 2;
+                match self.key_of(self.entry(m)).cmp(key) {
+                    Ordering::Less => lo = m + 1,
+                    Ordering::Greater => hi = m,
+                    Ordering::Equal => return Some(m),
+                }
+            }
+            return None;
+        }
+        self.probe(self.hash(key), key).filter(|&i| i < upto)
+    }
+
+    /// A hint to fetch the slot line `key` probes first, and its hash for
+    /// the probe: issued at the top of a write or a read, the store's
+    /// bookkeeping before the probe -- the WAL frame, the fences -- runs
+    /// while the line comes in. At thirty million keys the slot and the
+    /// entry behind it are both misses, and this is to hide the first.
+    /// Until `hint_slot` it asked for a line of the hash's low bits, which
+    /// no probe reads, so the gain it was written for was never the
+    /// hint's. Asked for the probe's own line, it moved no cell of the
+    /// suite's rungs past what the comparator beside it moved, in two
+    /// sittings of three alternated runs a rung (`a54478a` against
+    /// `a54478a` with the hint's slot alone made the probe's, by `bench ab
+    /// --arms supdb,lmdb-nosync --reps 1` at 10,000 to 300,000 keys): the
+    /// reads at 300,000 keys 1.17x and 1.21x, the comparator's 1.30x and
+    /// 0.76x.
+    ///
+    /// Inlined always: the merge of long keys and keyed hashes, under a
+    /// hint alone, compiled it out of line in the put, the append and the
+    /// delete (`cost`'s `work`, 145,000 calls of 26 instructions), a call
+    /// around the table's hash that FNV-1a's inlined word never paid.
+    #[inline(always)]
+    pub(super) fn prefetch(&self, key: &[u8]) -> u64 {
+        self.prefetch_hashed(self.hash(key))
+    }
+
+    /// `prefetch` for a key whose hash (`mem_hash`) the caller has.
+    #[inline(always)]
+    pub(super) fn prefetch_hashed(&self, hash: u64) -> u64 {
+        if let Some((idx, i)) = self.hint_slot(hash) {
+            prefetch_lines(idx.slots[i..].as_ptr() as *const u8, 64);
+        }
+        hash
+    }
+
+    /// The slot a probe for `hash` starts at (`slot_of`), with the index it
+    /// is of: what a hint ahead of the probe asks for. It took the hash's
+    /// low bits, where every probe takes its high half, and so asked for a
+    /// line no probe read.
+    #[inline(always)]
+    pub(super) fn hint_slot(&self, hash: u64) -> Option<(&Index, usize)> {
+        self.index().map(|idx| (idx, slot_of(hash, idx.mask)))
+    }
+
+    /// `probe` for the writer's put: the entry holding `key`, or the vacant
+    /// slot its probe ended at, for `index_insert_at`.
+    /// This table's hash of `key`, under the store's seed.
+    #[inline(always)]
+    pub(super) fn hash(&self, key: &[u8]) -> u64 {
+        self.head.seed.table_hash(key)
+    }
+
+    /// `hash` for a key whose word the read took (`KeyWord`): that word
+    /// where it was taken under this table's seed, the live table's, and
+    /// the key hashed again under this one's otherwise, since each table
+    /// draws its own.
+    #[inline(always)]
+    pub(super) fn hash_with(&self, key: &[u8], kw: KeyWord) -> u64 {
+        if kw.seed == self.head.seed.words() {
+            kw.h
+        } else {
+            self.hash(key)
+        }
+    }
+
+    pub(super) fn probe_or_vacant(
+        &self,
+        hash: u64,
+        key: &[u8],
+    ) -> std::result::Result<usize, usize> {
+        let idx = self.index().expect("a hashed table has an index");
+        let mut i = slot_of(hash, idx.mask);
+        loop {
+            let s = idx.slots[i].load(AtomicOrdering::Acquire);
+            if s == 0 {
+                return Err(i);
+            }
+            if s >> 32 == hash >> 32 && s & 0xffff_ffff != SLOT_TENTATIVE {
+                let id = ((s & 0xffff_ffff) - 1) as usize;
+                let e = self.entry(id);
+                if crate::flatindex::key_eq(self.key_of(e), key) {
+                    return Ok(id);
+                }
+            }
+            i = (i + 1) & idx.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Live);
+        }
+    }
+
+    pub(super) fn probe(&self, hash: u64, key: &[u8]) -> Option<usize> {
+        self.probe_entry(hash, key).map(|(id, _)| id)
+    }
+
+    /// `probe` with the entry its key compare decoded, which is what a
+    /// read takes next: decoded once where a read that took the number
+    /// decoded it again, twenty-one instructions of a get the live table
+    /// answers (`bench/examples/point_ops.rs`, `POINT_OPS_CLASSES=1`).
+    pub(super) fn probe_entry(&self, hash: u64, key: &[u8]) -> Option<(usize, Entry<'_>)> {
+        let idx = self.index()?;
+        let mut i = slot_of(hash, idx.mask);
+        loop {
+            let s = idx.slots[i].load(AtomicOrdering::Acquire);
+            if s == 0 {
+                return None;
+            }
+            // The tag is the half the entry keeps, so the key decides. A
+            // tentative word (`SLOT_TENTATIVE`) is a shared table's insert
+            // still being laid down, which a read reads past: the put has
+            // not happened yet.
+            if s >> 32 == hash >> 32 && s & 0xffff_ffff != SLOT_TENTATIVE {
+                let (id, e) = self.slot_entry(s & 0xffff_ffff);
+                self.ask_head(e);
+                if crate::flatindex::key_eq(self.key_of(e), key) {
+                    return Some((id, e));
+                }
+            }
+            i = (i + 1) & idx.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Live);
+        }
+    }
+}
+
+impl MemTable {
+    /// Whether the table is shared (`SharedTable`) and a put found it full:
+    /// the owner's cue to freeze it.
+    pub(super) fn full(&self) -> bool {
+        self.full.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Writer: the write log's next block made (`Slab::room`), and the
+    /// table's records read against their bound past it (`note_records`).
+    /// Out of the room's line, which a hook run there took an instruction
+    /// more of at every write: the room tests the block and calls this at
+    /// one write in a block's.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn log_block(&self, w: Writing<'_>) -> std::io::Result<()> {
+        self.log.room(w)?;
+        self.note_records();
+        Ok(())
+    }
+
+    /// `log_block` for an ordered table, whose entries are its log: the
+    /// slim slab's next block, and `note_entries` past it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn slim_block(&self, w: Writing<'_>) -> std::io::Result<()> {
+        self.slim.room(w)?;
+        self.note_entries();
+        Ok(())
+    }
+
+    /// Writer: at a new block of a table's entries, where they are its log
+    /// (`log_range`: an ordered table), what `note_records` does at a new
+    /// block of a hashed table's log.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_entries(&self) {
+        if self.log_range {
+            self.note_records();
+        }
+    }
+
+    /// Writer: at a new block of the table's log, the table marked full
+    /// where its records -- each write's key and value, as the table holds
+    /// them, and `RECORD_OVERHEAD` -- reach `recs_bound`. Never inline:
+    /// every write's push reaches it at one write in a block's.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_records(&self) {
+        let recs = self.key_bytes() + self.value_bytes() + RECORD_OVERHEAD * self.log_len();
+        if recs >= self.recs_bound.load(AtomicOrdering::Relaxed) {
+            self.full.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Shared: `w` to `key` from the writer whose strides `l` holds, beside
+    /// every other writer; false, and nothing written, where the table is
+    /// full and is the owner's to freeze. See `SharedTable`. `rd` is the
+    /// store's reader table, whose epoch says when a replaced chain's bytes
+    /// may be written again; without it nothing is reused.
+    pub(super) fn write_shared(
+        &self,
+        l: &mut TableLocal,
+        rd: Option<&Readers>,
+        hash: u64,
+        key: &[u8],
+        w: SharedWrite<'_>,
+    ) -> std::io::Result<bool> {
+        let st = self.shared.as_deref().expect("a shared table's");
+        if l.uid != st.uid {
+            *l = TableLocal {
+                uid: st.uid,
+                rewrites: l.rewrites,
+                ..TableLocal::default()
+            };
+        }
+        assert!(
+            key.len() <= usize::from(u16::MAX),
+            "a key fits a record's length word"
+        );
+        let idx = self.index().expect("a hashed table has an index");
+        let tag = hash & !0xffff_ffff;
+        let mut i = slot_of(hash, idx.mask);
+        loop {
+            let s = idx.slots[i].load(AtomicOrdering::Acquire);
+            if s == 0 {
+                match self.insert_shared(st, l, rd, idx, i, hash, key, w) {
+                    SharedInsert::Done => return Ok(true),
+                    SharedInsert::Full => return self.full_answer(),
+                    // The slot again: it holds a key now.
+                    SharedInsert::Lost => continue,
+                }
+            }
+            if s & !0xffff_ffff == tag {
+                if s & 0xffff_ffff == SLOT_TENTATIVE {
+                    // An insert in flight with this tag may be of this key:
+                    // a second entry for it is what the word is against, so
+                    // the slot is read again until the insert publishes.
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let (id, e) = self.slot_entry(s & 0xffff_ffff);
+                self.ask_head(e);
+                if crate::flatindex::key_eq(self.key_of(e), key) {
+                    return self.chain_shared(st, l, rd, id, e, w);
+                }
+            }
+            i = (i + 1) & idx.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Live);
+        }
+    }
+
+    /// Shared, on condition (`Reader::put_if`): `w` over `key` where its
+    /// newest value is `expect`. Where the table holds the key, checked and
+    /// written under the key's stripe (`chain_shared_if`). Where it does
+    /// not, the slot the key would take is answered (`SharedIf::Vacant`)
+    /// for the caller to read the key's newest value below the table and,
+    /// where it is `expect`, to lay the write down at that slot
+    /// (`insert_shared_if`), which a writer that takes the slot first
+    /// refuses.
+    pub(super) fn write_shared_if(
+        &self,
+        l: &mut TableLocal,
+        rd: Option<&Readers>,
+        hash: u64,
+        key: &[u8],
+        w: SharedWrite<'_>,
+        expect: Option<&[u8]>,
+    ) -> SharedIf {
+        let st = self.shared.as_deref().expect("a shared table's");
+        if l.uid != st.uid {
+            *l = TableLocal {
+                uid: st.uid,
+                rewrites: l.rewrites,
+                ..TableLocal::default()
+            };
+        }
+        let idx = self.index().expect("a hashed table has an index");
+        let tag = hash & !0xffff_ffff;
+        let mut i = slot_of(hash, idx.mask);
+        loop {
+            let s = idx.slots[i].load(AtomicOrdering::Acquire);
+            if s == 0 {
+                return SharedIf::Vacant(i);
+            }
+            if s & !0xffff_ffff == tag {
+                if s & 0xffff_ffff == SLOT_TENTATIVE {
+                    // An insert in flight with this tag may be of this key.
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let (id, e) = self.slot_entry(s & 0xffff_ffff);
+                self.ask_head(e);
+                if crate::flatindex::key_eq(self.key_of(e), key) {
+                    return SharedIf::Done(self.chain_shared_if(st, l, rd, id, e, w, expect));
+                }
+            }
+            i = (i + 1) & idx.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Live);
+        }
+    }
+
+    /// `write_shared_if`'s write of a key the table did not hold, at slot
+    /// `i`, which the probe found vacant: `Lost` where another writer took
+    /// the slot first, whose key may be this one, for the caller to probe
+    /// again; the key's newest value below the table was `expect`, read in
+    /// the pin this runs in, whose sources nothing writes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_shared_if(
+        &self,
+        l: &mut TableLocal,
+        rd: Option<&Readers>,
+        i: usize,
+        hash: u64,
+        key: &[u8],
+        w: SharedWrite<'_>,
+    ) -> SharedInsert {
+        let st = self.shared.as_deref().expect("a shared table's");
+        let idx = self.index().expect("a hashed table has an index");
+        self.insert_shared(st, l, rd, idx, i, hash, key, w)
+    }
+
+    /// Shared: `w` at the head of entry `id`'s chain under the entry's
+    /// stripe, its count kept as the one writer keeps it: one value after a
+    /// put, none after a delete, one more after an append.
+    ///
+    /// Where the table recycles, a put or a delete lays its tombstone over
+    /// nothing: a shared table's readers are isolated from no write, so
+    /// nothing reads past the tombstone, and the chain it replaces is
+    /// garbage the moment the head moves, for the writer to reuse once the
+    /// readers that may have loaded the old head are gone (`TableLocal`).
+    pub(super) fn chain_shared(
+        &self,
+        st: &SharedTable,
+        l: &mut TableLocal,
+        rd: Option<&Readers>,
+        id: usize,
+        e: Entry<'_>,
+        w: SharedWrite<'_>,
+    ) -> std::io::Result<bool> {
+        let c = self.key_cells(st, id, e);
+        // Refused under this thread's own hold, answered as a full table
+        // is and the refusal kept (`stripe_refusal`).
+        let Some(v) = shared_lock(c.lock) else {
+            return Ok(false);
+        };
+        self.chain_write_locked(st, l, rd, &c, v, w)
+    }
+
+    /// `chain_shared` on condition: under the entry's stripe, `w` laid down
+    /// only where the key's newest value is `expect` -- the value at the
+    /// head of its chain, or none where a tombstone heads it -- the check
+    /// and the write in the one hold, so that no write of the key comes
+    /// between them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chain_shared_if(
+        &self,
+        st: &SharedTable,
+        l: &mut TableLocal,
+        rd: Option<&Readers>,
+        id: usize,
+        e: Entry<'_>,
+        w: SharedWrite<'_>,
+        expect: Option<&[u8]>,
+    ) -> CondWrite {
+        let c = self.key_cells(st, id, e);
+        // As `chain_shared` answers its own hold.
+        let Some(v) = shared_lock(c.lock) else {
+            return CondWrite::Full;
+        };
+        let head = match c.head.load(AtomicOrdering::Acquire) {
+            0 => NO_CHUNK,
+            h => h - 1,
+        };
+        // An entry is published with its chain's head written
+        // (`insert_shared`), so a chain the probe found has one; the chunk
+        // at its head is the key's newest write, and under the lock no
+        // write of the key is in flight.
+        debug_assert!(head != NO_CHUNK, "a published entry has a chain");
+        let newest = (head != NO_CHUNK)
+            .then(|| self.vals.chunk(head as usize))
+            .and_then(|ch| (ch.len != TOMB_LEN).then(|| ch.value()));
+        if newest != expect {
+            shared_unlock(c.lock, v);
+            return CondWrite::Refused;
+        }
+        // Full for a block refused is answered by the caller
+        // (`MemTable::refused_or`).
+        if self
+            .chain_write_locked(st, l, rd, &c, v, w)
+            .unwrap_or(false)
+        {
+            CondWrite::Applied
+        } else {
+            CondWrite::Full
+        }
+    }
+
+    /// `chain_shared` past the stripe's lock, which this releases: `v` the
+    /// lock's reading when it was taken.
+    pub(super) fn chain_write_locked(
+        &self,
+        st: &SharedTable,
+        l: &mut TableLocal,
+        rd: Option<&Readers>,
+        c: &KeyCells<'_>,
+        v: u32,
+        w: SharedWrite<'_>,
+    ) -> std::io::Result<bool> {
+        let head = match c.head.load(AtomicOrdering::Acquire) {
+            0 => NO_CHUNK,
+            h => h - 1,
+        };
+        if let SharedWrite::Put(value) = w {
+            if self.rewrite_in_place(head, value) {
+                shared_release(c.lock, v);
+                l.rewrites += 1;
+                return Ok(true);
+            }
+        }
+        let drops = st.recycles && !matches!(w, SharedWrite::Append(_));
+        let below = if drops { NO_CHUNK } else { head };
+        let Some(chunk) = self.chunks_shared(st, l, rd, below, w) else {
+            shared_unlock(c.lock, v);
+            return self.full_answer();
+        };
+        c.head.store(chunk + 1, AtomicOrdering::Release);
+        let count = match w {
+            SharedWrite::Put(_) => 1,
+            SharedWrite::Delete => 0,
+            SharedWrite::Append(_) => c.count.load(AtomicOrdering::Relaxed) + 1,
+        };
+        c.count.store(count, AtomicOrdering::Relaxed);
+        shared_release(c.lock, v);
+        if let (true, Some(rd)) = (drops, rd) {
+            if let Some((off, len)) = self.lone_write(head) {
+                l.retire(off, len, rd);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Shared: the words a writer changes key `id`'s chain through -- its
+    /// lock, its head and its count -- in the stripe table and the entry,
+    /// or in the key's record (`MemTable::records`).
+    pub(super) fn key_cells<'t>(
+        &'t self,
+        st: &'t SharedTable,
+        id: usize,
+        e: Entry<'_>,
+    ) -> KeyCells<'t> {
+        if self.records {
+            let r = e.key_off as usize - REC_HDR;
+            return KeyCells {
+                lock: self.rec_word32(r + REC_LOCK),
+                head: self.rec_word64(r + REC_HEAD),
+                count: self.rec_word32(r + REC_COUNT),
+            };
+        }
+        let f = self.fat(id);
+        KeyCells {
+            lock: &st.vers[id & (SHARED_STRIPES - 1)],
+            head: &f.head,
+            count: &f.count,
+        }
+    }
+
+    /// Shared: `key`'s values read and `value` put over them in one probe
+    /// and one hold of the entry's stripe, where the live chain holds a
+    /// tombstone and so the whole of what the key reads: `f` is given the
+    /// values after the tombstone, oldest first, inside the hold, and must
+    /// not write the store. `Whole(false)` where the table is full;
+    /// `Spread` where the key has no entry here or a chain no tombstone
+    /// ends, whose read takes older sources too, and nothing is read or
+    /// written.
+    pub(super) fn rmw_shared(
+        &self,
+        l: &mut TableLocal,
+        rd: Option<&Readers>,
+        hash: u64,
+        key: &[u8],
+        value: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> SharedRmw {
+        let st = self.shared.as_deref().expect("a shared table's");
+        if l.uid != st.uid {
+            *l = TableLocal {
+                uid: st.uid,
+                rewrites: l.rewrites,
+                ..TableLocal::default()
+            };
+        }
+        let Some((id, e)) = self.probe_entry(hash, key) else {
+            return SharedRmw::Spread;
+        };
+        let c = self.key_cells(st, id, e);
+        // As `chain_shared` answers its own hold.
+        let Some(v) = shared_lock(c.lock) else {
+            return SharedRmw::Whole(false);
+        };
+        // Read again under the lock: the probe's view of the chain may be a
+        // writer's older one.
+        let e = if self.records {
+            self.rec_entry(e.key_off as usize - REC_HDR)
+        } else {
+            self.entry(id)
+        };
+        let head = MemTable::head(e);
+        let mut live = [std::mem::MaybeUninit::<&[u8]>::uninit(); LIVE_SMALL];
+        // Under the key's lock no write of the key is in flight, so the
+        // chain's bytes are read as they lie.
+        let Some((mut n, true)) = self.live_small_locked(e, SEE_ALL, &mut live) else {
+            shared_unlock(c.lock, v);
+            return SharedRmw::Spread;
+        };
+        if self.rewrites && !self.closed.load(AtomicOrdering::SeqCst) {
+            // The old value read out first, under the lock no writer of
+            // this key can take, then overwritten where it lies.
+            // SAFETY: the first `n` are written.
+            unsafe { give_held(c.lock, v, &live[..n], f) };
+            stripe_writes(c.lock);
+            if self.rewrite_in_place(head, value) {
+                shared_release(c.lock, v);
+                l.rewrites += 1;
+                return SharedRmw::Whole(true);
+            }
+            // Not a chain one put made, or another length: laid down as a
+            // put is, the values already given.
+            n = 0;
+        }
+        let w = SharedWrite::Put(value);
+        let drops = st.recycles;
+        let below = if drops { NO_CHUNK } else { head };
+        let Some(chunk) = self.chunks_shared(st, l, rd, below, w) else {
+            shared_unlock(c.lock, v);
+            return SharedRmw::Whole(false);
+        };
+        // The old values are read before the head moves off them; the
+        // bytes stay where they are past it, under this thread's pin. An
+        // unwind here leaves the chunk laid and no head on it.
+        // SAFETY: the first `n` are written.
+        unsafe { give_held(c.lock, v, &live[..n], f) };
+        stripe_writes(c.lock);
+        c.head.store(chunk + 1, AtomicOrdering::Release);
+        c.count.store(1, AtomicOrdering::Relaxed);
+        shared_release(c.lock, v);
+        if let (true, Some(rd)) = (drops, rd) {
+            if let Some((off, len)) = self.lone_write(head) {
+                l.retire(off, len, rd);
+            }
+        }
+        SharedRmw::Whole(true)
+    }
+
+    /// A test's: an overwrite inside the record's lock waits while
+    /// `Reader::hold_rewrites` holds it.
+    #[cold]
+    pub(super) fn hold_rewrite(&self) {
+        self.rewrite_hold.fetch_or(2, AtomicOrdering::AcqRel);
+        while self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.rewrite_hold.fetch_and(!2, AtomicOrdering::AcqRel);
+    }
+
+    /// Shared, rewriting (`MemTable::rewrites`), under the key's lock: `value`
+    /// written over the chain's value where the chain is one put's -- its
+    /// value of `value`'s length over a tombstone over nothing -- and the
+    /// table is not closed to it (`closed`), as a sequence lock's writer
+    /// writes: the lock odd since the caller took it, a release fence, the
+    /// bytes, and the caller's even store after. False, nothing written,
+    /// where any of that does not hold.
+    pub(super) fn rewrite_in_place(&self, head: u64, value: &[u8]) -> bool {
+        // The closed flag is read after the lock is taken, sequentially
+        // consistent beside the freeze's store of it and its bump: a writer
+        // that reads it open pinned before the freeze's bump, so the freeze
+        // waits for its write; one that pins after reads it closed.
+        if !self.rewrites || head == NO_CHUNK || self.closed.load(AtomicOrdering::SeqCst) {
+            return false;
+        }
+        let c = self.vals.chunk(head as usize);
+        if c.len == TOMB_LEN || c.len as usize != value.len() || c.prev == NO_CHUNK {
+            return false;
+        }
+        let t = self.vals.chunk(c.prev as usize);
+        if t.len != TOMB_LEN || t.prev != NO_CHUNK {
+            return false;
+        }
+        seq_write_begin();
+        if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
+            self.hold_rewrite();
+        }
+        self.vals.overwrite_racy(head as usize + CHUNK_HDR, value);
+        true
+    }
+
+    /// Shared records, the lean path: the record
+    /// holding `key` in a table of records, as its offset in the value arena
+    /// and the address of its first byte, from the index slot and one lookup
+    /// of its block; `Ok(None)` where the table holds no record of the key.
+    /// A slot an insert is still laying down under this key's tag is read
+    /// past by a reader, for whom the insert has not happened, and is
+    /// `Err(())` to a writer, whose layered path waits it out: a second
+    /// record for the key is what the tentative word is against.
+    #[inline(always)]
+    pub(super) fn lean_find(
+        &self,
+        hash: u64,
+        key: &[u8],
+        writing: bool,
+    ) -> std::result::Result<Option<(usize, *const u8)>, ()> {
+        debug_assert!(self.records, "a table of records'");
+        let Some(idx) = self.index() else {
+            return Ok(None);
+        };
+        let tag = hash >> 32;
+        let mut i = slot_of(hash, idx.mask);
+        loop {
+            let s = idx.slots[i].load(AtomicOrdering::Acquire);
+            if s == 0 {
+                return Ok(None);
+            }
+            if s >> 32 == tag {
+                let low = s & 0xffff_ffff;
+                if low == SLOT_TENTATIVE {
+                    if writing {
+                        return Err(());
+                    }
+                } else {
+                    let r = ((low - 1) * 8) as usize;
+                    // One reservation holds the header and the key, so the
+                    // block that holds the one holds the other.
+                    let (b, w) = self.vals.block(r, REC_HDR + key.len());
+                    // SAFETY: inside the block, as `block` checked for the
+                    // header and a key of this length; a record's header and
+                    // key are written before its slot names it.
+                    let p = unsafe { b.add(w) } as *const u8;
+                    self.ask_record(p, key.len());
+                    let klen = unsafe { std::ptr::read_unaligned(p.add(REC_KLEN) as *const u16) };
+                    if usize::from(klen) == key.len() {
+                        // SAFETY: as above, the key's `klen` bytes.
+                        let k = unsafe { std::slice::from_raw_parts(p.add(REC_HDR), key.len()) };
+                        if crate::flatindex::key_eq(k, key) {
+                            return Ok(Some((r, p)));
+                        }
+                    }
+                }
+            }
+            i = (i + 1) & idx.mask;
+            crate::flatindex::count_step(crate::flatindex::Steps::Live);
+        }
+    }
+
+    /// Shared records, lean: the lines of the record at `p` past its first,
+    /// where a put of a value of `LEAN_AHEAD` bytes or fewer lies, asked for
+    /// as the key compare loads the first: a
+    /// record names its value through its head, so the core can ask for the
+    /// value's lines only once the first line has come, where FASTER's
+    /// record has its value at a fixed offset and both are asked at once.
+    #[inline(always)]
+    pub(super) fn ask_record(&self, p: *const u8, klen: usize) {
+        if !self.shared.as_deref().is_some_and(|st| st.head_ahead) {
+            return;
+        }
+        let end = REC_HDR + klen + 2 * CHUNK_HDR + LEAN_AHEAD;
+        let mut off = 64 - (p as usize & 63);
+        while off < end {
+            // SAFETY: a hint, which faults on no address.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    p.add(off) as *const i8,
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+            off += 64;
+        }
+    }
+
+    /// Shared records, lean: the chain at head `at` where it is the whole
+    /// of the key's read -- a value over a tombstone, which masks everything
+    /// older, as the value's address and length and whether the tombstone
+    /// lies over nothing, as one put's does (`rewrite_in_place` overwrites
+    /// only that shape); `Deleted` for a tombstone, none; `Other` for any
+    /// other chain, which the layered path reads. Chunk headers are written
+    /// before the head that names them and never after, and the bytes a
+    /// pinned reader may hold are not reused under it (`TableLocal`), so the
+    /// headers read here are whole whatever a writer of the key is doing;
+    /// only a value's bytes are ever written in place, under the record's
+    /// lock.
+    #[inline(always)]
+    pub(super) fn lean_chain(&self, at: u64) -> LeanChain {
+        if at == NO_CHUNK {
+            return LeanChain::Other;
+        }
+        let c = self.vals.chunk(at as usize);
+        if c.len == TOMB_LEN {
+            return LeanChain::Deleted;
+        }
+        if c.prev == NO_CHUNK {
+            return LeanChain::Other;
+        }
+        let len = c.len as usize;
+        assert!(len <= c.room, "memtable arena: a read past its block");
+        let t = self.vals.chunk(c.prev as usize);
+        if t.len != TOMB_LEN {
+            return LeanChain::Other;
+        }
+        LeanChain::One(c.value, len, t.prev == NO_CHUNK)
+    }
+
+    /// Shared records, lean: the lock and the head of the record at `p`,
+    /// at offset `r` of the value arena, an address and an offset
+    /// `lean_find` gave.
+    #[inline(always)]
+    pub(super) fn lean_words(&self, r: usize, p: *const u8) -> (&AtomicU32, &AtomicU64) {
+        // On the offset, which `lean_find` made a multiple of eight, so the
+        // compiler drops it; the address is the block's, aligned at least
+        // as much (`REC_HDR`'s assertion).
+        assert!(r.is_multiple_of(8), "a record is eight-aligned");
+        // SAFETY: a record's header, aligned as asserted, in a block that
+        // lives as long as the table.
+        unsafe {
+            (
+                AtomicU32::from_ptr(p.add(REC_LOCK) as *mut u32),
+                AtomicU64::from_ptr(p.add(REC_HEAD) as *mut u64),
+            )
+        }
+    }
+
+    /// Shared records, lean: `key`'s read from this table where it ends
+    /// there: its one value given to `f` where its chain is one put's, or
+    /// none where it is one delete's, either masking every older source. A
+    /// table that rewrites in place has the value copied onto this frame
+    /// between two equal, even readings of the record's lock, as a sequence
+    /// lock's reader reads it (`copy_chain`); one that does not, a frozen
+    /// table's way, gives it where it lies. `Absent` where the table holds
+    /// no record of the key; `General` for any other chain, and a value
+    /// longer than the frame's copy, which the layered read takes.
+    #[inline(always)]
+    pub(super) fn lean_read<F: FnMut(&[u8])>(&self, hash: u64, key: &[u8], f: &mut F) -> LeanRead {
+        let (r, p) = match self.lean_find(hash, key, false) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => return LeanRead::Absent,
+            Err(()) => return LeanRead::General,
+        };
+        let (lock, head) = self.lean_words(r, p);
+        let head_at = || match head.load(AtomicOrdering::Acquire) {
+            0 => NO_CHUNK,
+            h => h - 1,
+        };
+        if !self.rewrites_now() {
+            return match self.lean_chain(head_at()) {
+                LeanChain::One(v, len, _) => {
+                    // SAFETY: a value's bytes, which nothing writes again in
+                    // a table that does not rewrite.
+                    f(unsafe { std::slice::from_raw_parts(v, len) });
+                    LeanRead::Done(1)
+                }
+                LeanChain::Deleted => LeanRead::Done(0),
+                LeanChain::Other => LeanRead::General,
+            };
+        }
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); LEAN_COPY];
+        loop {
+            let v = seq_begin(lock);
+            let len = match self.lean_chain(head_at()) {
+                LeanChain::One(src, len, _) if len <= LEAN_COPY => {
+                    // SAFETY: the value's bytes in their block (`lean_chain`
+                    // held the length to the room) and the frame's buffer,
+                    // which holds them; bytes a writer may be writing, by
+                    // atomic stores (`racy_copy_in`), kept only where the
+                    // lock says none was.
+                    unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) };
+                    len
+                }
+                // A head is loaded once and the chunks it names never
+                // change, so a tombstone at the head ends the read however
+                // the lock reads.
+                LeanChain::Deleted => return LeanRead::Done(0),
+                _ => return LeanRead::General,
+            };
+            #[cfg(test)]
+            shared_table::lean_copied();
+            if seq_kept(lock, v) {
+                // SAFETY: the first `len` bytes of the buffer, copied above.
+                f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
+                return LeanRead::Done(1);
+            }
+        }
+    }
+
+    /// Shared records, lean: `value` written over `key`'s value where the
+    /// table rewrites and the key's chain is one put's of `value`'s length,
+    /// under the record's lock, with `f` given the value it replaces first:
+    /// the in-place put (`rewrite_in_place`) and read-modify-write
+    /// (`rmw_shared`) of the layered path, through the record's address.
+    /// `Absent`, nothing read or written, where the table has no record of
+    /// the key, and `Other` for any other key, shape or table, whose write
+    /// the layered path makes.
+    #[inline(always)]
+    pub(super) fn lean_overwrite(
+        &self,
+        l: &mut TableLocal,
+        hash: u64,
+        key: &[u8],
+        value: &[u8],
+        f: Option<GiveOld<'_>>,
+    ) -> LeanWrite {
+        if !self.rewrites {
+            return LeanWrite::Other;
+        }
+        let (r, p) = match self.lean_find(hash, key, true) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => return LeanWrite::Absent,
+            Err(()) => return LeanWrite::Other,
+        };
+        let (lock, head) = self.lean_words(r, p);
+        let Some(v) = shared_lock(lock) else {
+            return LeanWrite::Other;
+        };
+        // Read after the lock is taken, as `rewrite_in_place` reads it.
+        if self.closed.load(AtomicOrdering::SeqCst) {
+            shared_unlock(lock, v);
+            return LeanWrite::Other;
+        }
+        let at = match head.load(AtomicOrdering::Acquire) {
+            0 => NO_CHUNK,
+            h => h - 1,
+        };
+        let LeanChain::One(old, len, true) = self.lean_chain(at) else {
+            shared_unlock(lock, v);
+            return LeanWrite::Other;
+        };
+        if len != value.len() {
+            shared_unlock(lock, v);
+            return LeanWrite::Other;
+        }
+        if let Some(f) = f {
+            let back = Unwound(lock, v);
+            stripe_mark(lock);
+            // SAFETY: the value's bytes, which no writer of the key can
+            // change while this one holds its lock.
+            f(unsafe { std::slice::from_raw_parts(old, len) });
+            stripe_unmark();
+            std::mem::forget(back);
+        }
+        stripe_writes(lock);
+        seq_write_begin();
+        if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
+            self.hold_rewrite();
+        }
+        // SAFETY: the value's bytes in their block (`lean_chain` held the
+        // length to the room), this writer's under the record's lock;
+        // readers copy them by atomic loads (`racy_copy_out`) between two
+        // readings of it.
+        unsafe { racy_copy_in(value.as_ptr(), old as *mut u8, len) };
+        shared_release(lock, v);
+        l.rewrites += 1;
+        LeanWrite::Done
+    }
+
+    /// Shared, rewriting: entry `e`'s chain, its record's current one,
+    /// copied into `out` oldest first between two equal, even readings of
+    /// the record's lock, as a sequence lock's reader reads: a writer that
+    /// overwrote a value or moved the head between them makes the copy
+    /// again. Whether a tombstone cut the chain. The bytes are copied by
+    /// atomic loads while a writer may be writing them by atomic stores
+    /// (`racy_copy_out`, `racy_copy_in`) and kept only where the lock says
+    /// none was, as crossbeam's `AtomicCell` reads a value too large for an
+    /// atomic.
+    pub(super) fn copy_chain(&self, e: Entry<'_>, out: &mut ChainCopy) -> bool {
+        debug_assert!(self.records, "a table that rewrites keeps records");
+        let r = e.key_off as usize - REC_HDR;
+        let lock = self.rec_word32(r + REC_LOCK);
+        let head = self.rec_word64(r + REC_HEAD);
+        loop {
+            let v = seq_begin(lock);
+            out.bytes.clear();
+            out.ends.clear();
+            let mut at = match head.load(AtomicOrdering::Acquire) {
+                0 => NO_CHUNK,
+                h => h - 1,
+            };
+            let mut tomb = false;
+            while at != NO_CHUNK {
+                let c = self.vals.chunk(at as usize);
+                if c.len == TOMB_LEN {
+                    tomb = true;
+                    break;
+                }
+                c.copy_racy_into(&mut out.bytes);
+                out.ends.push(out.bytes.len());
+                at = c.prev;
+            }
+            if seq_kept(lock, v) {
+                out.oldest_first();
+                return tomb;
+            }
+        }
+    }
+
+    /// Entry `e`'s live values, oldest first, to `f`, where a tombstone ends
+    /// them, as `live_offs_into` and `value_at` read them -- through a copy
+    /// under the record's lock where the table rewrites (`copy_chain`).
+    /// Whether a tombstone cut the chain.
+    pub(super) fn live_values(
+        &self,
+        e: Entry<'_>,
+        wm: u64,
+        scratch: &mut Vec<usize>,
+        copy: &mut ChainCopy,
+        mut f: impl FnMut(&[u8]),
+    ) -> bool {
+        if self.rewrites_now() {
+            let tomb = self.copy_chain(e, copy);
+            for v in copy.values() {
+                f(v);
+            }
+            return tomb;
+        }
+        let tomb = self.live_offs_into(e, scratch, wm);
+        for &off in scratch.iter() {
+            f(self.value_at(off));
+        }
+        tomb
+    }
+
+    /// Shared: the bytes of a chain that is one put's -- a tombstone over
+    /// nothing and a value just after it -- or one delete's, a tombstone
+    /// over nothing, as an offset and a length within one block of the
+    /// arena; `None` for any other chain, which is left where it lies
+    /// until the table is sealed. A value laid by an append just after a
+    /// lone tombstone reads as a put's, and the two are garbage together
+    /// all the same; the block test keeps a range that two reservations
+    /// made across a block's end from being handed out as one.
+    ///
+    /// A record's own first chunks are handed out like any others once the
+    /// head has moved off them: the range is the pair's bytes and starts
+    /// past the record's header and key. A guard that kept them back was
+    /// an equivalent mutant, no test able to tell it apart.
+    pub(super) fn lone_write(&self, head: u64) -> Option<(usize, usize)> {
+        if head == NO_CHUNK {
+            return None;
+        }
+        let c = self.vals.chunk(head as usize);
+        let (off, len) = if c.len == TOMB_LEN {
+            if c.prev != NO_CHUNK {
+                return None;
+            }
+            (head as usize, CHUNK_HDR)
+        } else {
+            let tomb = (head as usize).checked_sub(CHUNK_HDR)?;
+            if c.prev != tomb as u64 {
+                return None;
+            }
+            let t = self.vals.chunk(tomb);
+            if t.len != TOMB_LEN || t.prev != NO_CHUNK {
+                return None;
+            }
+            (tomb, 2 * CHUNK_HDR + c.len as usize)
+        };
+        (off >> self.vals.shift == (off + len - 1) >> self.vals.shift).then_some((off, len))
+    }
+
+    /// Shared: the chunks `w` lays over `prev` in one reservation of the
+    /// writer's stride -- a put's tombstone and its value over it, an
+    /// append's value, a delete's tombstone -- and the one a head names;
+    /// `None` where the arena is at its cap, the table marked full.
+    pub(super) fn chunks_shared(
+        &self,
+        st: &SharedTable,
+        l: &mut TableLocal,
+        rd: Option<&Readers>,
+        prev: u64,
+        w: SharedWrite<'_>,
+    ) -> Option<u64> {
+        let len = shared_chunk_len(w);
+        let reused = match rd {
+            Some(_) if st.recycles => l.reuse(len),
+            _ => None,
+        };
+        let Some(off) = reused.or_else(|| {
+            self.vals
+                .reserve_shared(&mut l.vals, len, st.cap_bytes, |e| st.refuse(e))
+        }) else {
+            self.full.store(true, AtomicOrdering::Relaxed);
+            return None;
+        };
+        Some(self.fill_chunks(off, prev, w))
+    }
+
+    /// Shared: the bytes of a write laid at `off` over `prev`, which the
+    /// caller reserved: `shared_chunk_len` of them. The head they make.
+    pub(super) fn fill_chunks(&self, off: usize, prev: u64, w: SharedWrite<'_>) -> u64 {
+        let len = shared_chunk_len(w);
+        self.vals.fill(off, len, |b| {
+            b[..8].copy_from_slice(&prev.to_le_bytes());
+            match w {
+                SharedWrite::Put(v) => {
+                    b[8..CHUNK_HDR].copy_from_slice(&TOMB_LEN.to_le_bytes());
+                    b[CHUNK_HDR..CHUNK_HDR + 8].copy_from_slice(&(off as u64).to_le_bytes());
+                    b[CHUNK_HDR + 8..2 * CHUNK_HDR]
+                        .copy_from_slice(&(v.len() as u32).to_le_bytes());
+                    b[2 * CHUNK_HDR..].copy_from_slice(v);
+                }
+                SharedWrite::Append(v) => {
+                    b[8..CHUNK_HDR].copy_from_slice(&(v.len() as u32).to_le_bytes());
+                    b[CHUNK_HDR..].copy_from_slice(v);
+                }
+                SharedWrite::Delete => {
+                    b[8..CHUNK_HDR].copy_from_slice(&TOMB_LEN.to_le_bytes());
+                }
+            }
+        });
+        if !matches!(w, SharedWrite::Append(_)) {
+            // The count says only that there is a tombstone (`tombs`), and
+            // a word every put stores to is a line every writer's core
+            // takes.
+            if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
+                self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+        match w {
+            SharedWrite::Put(_) => (off + CHUNK_HDR) as u64,
+            SharedWrite::Append(_) | SharedWrite::Delete => off as u64,
+        }
+    }
+
+    /// Shared: a new entry for `key` at the vacant slot `i`, the slot
+    /// claimed with a tentative word before anything is laid down.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_shared(
+        &self,
+        st: &SharedTable,
+        l: &mut TableLocal,
+        rd: Option<&Readers>,
+        idx: &Index,
+        i: usize,
+        hash: u64,
+        key: &[u8],
+        w: SharedWrite<'_>,
+    ) -> SharedInsert {
+        if self.full.load(AtomicOrdering::Relaxed) {
+            return SharedInsert::Full;
+        }
+        // Half load, as the one writer's index keeps, checked before the
+        // slot is claimed: a number once claimed is always written, since
+        // the slab's length waits at a number nobody writes. Writers that
+        // pass together take the load a few entries past half.
+        if (st.claimed.load(AtomicOrdering::Relaxed) + 1) * 2 > idx.slots.len() {
+            self.full.store(true, AtomicOrdering::Relaxed);
+            return SharedInsert::Full;
+        }
+        let tentative = (hash & !0xffff_ffff) | SLOT_TENTATIVE;
+        if idx.slots[i]
+            .compare_exchange(
+                0,
+                tentative,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            )
+            .is_err()
+        {
+            return SharedInsert::Lost;
+        }
+        if self.records {
+            return self.insert_record(st, l, idx, i, hash, key, w);
+        }
+        let reserved = self
+            .keys
+            .reserve_shared(&mut l.keys, key.len(), st.cap_bytes, |e| st.refuse(e))
+            .and_then(|k| self.chunks_shared(st, l, rd, NO_CHUNK, w).map(|c| (k, c)));
+        let Some((key_off, chunk)) = reserved else {
+            // No number claimed yet, so the slot goes back: a writer that
+            // met the word reads it vacant, and a reader read past it.
+            self.full.store(true, AtomicOrdering::Relaxed);
+            idx.slots[i].store(0, AtomicOrdering::Release);
+            return SharedInsert::Full;
+        };
+        self.keys.write(key_off, key);
+        let Some(id) = st.made(self.claim_shared(st).map(Some)) else {
+            // No number claimed, so the slot goes back, as above.
+            self.full.store(true, AtomicOrdering::Relaxed);
+            idx.slots[i].store(0, AtomicOrdering::Release);
+            return SharedInsert::Full;
+        };
+        #[cfg(test)]
+        shared_table::hold_after_claim();
+        let p = self.entries.slot_shared(id);
+        // SAFETY: entry `id` is this writer's alone, in a zeroed block, and
+        // read by nobody until its head is non-zero (`advance_shared`) or the
+        // slot names it, both stored after the fields with a release.
+        unsafe {
+            std::ptr::addr_of_mut!((*p).hash).write((hash >> 32) as u32);
+            std::ptr::addr_of_mut!((*p).key_off).write(
+                u32::try_from(key_off).expect("a memtable's keys stay under four gigabytes"),
+            );
+            std::ptr::addr_of_mut!((*p).klen).write(key.len() as u16);
+            (*p).count.store(
+                u32::from(!matches!(w, SharedWrite::Delete)),
+                AtomicOrdering::Relaxed,
+            );
+            (*p).head.store(chunk + 1, AtomicOrdering::Release);
+        }
+        idx.slots[i].store(Index::word(hash, id), AtomicOrdering::Release);
+        if !st.lazy_len {
+            self.advance_shared(st);
+        }
+        SharedInsert::Done
+    }
+
+    /// Shared records: `insert_shared` past its claim of slot `i`, the key
+    /// laid as one record -- its header, the key, its first write -- in one
+    /// reservation of the value arena, its entry naming the record, and the
+    /// slot published naming the record, so that a probe goes from the slot
+    /// to the key, its chain's head and, for a put, its value, on the lines
+    /// the record starts on.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_record(
+        &self,
+        st: &SharedTable,
+        l: &mut TableLocal,
+        idx: &Index,
+        i: usize,
+        hash: u64,
+        key: &[u8],
+        w: SharedWrite<'_>,
+    ) -> SharedInsert {
+        let at = REC_HDR + key.len();
+        let Some(r) = self.vals.reserve_shared_aligned(
+            &mut l.vals,
+            at + shared_chunk_len(w),
+            st.cap_bytes,
+            |e| st.refuse(e),
+        ) else {
+            // No number claimed yet, so the slot goes back.
+            self.full.store(true, AtomicOrdering::Relaxed);
+            idx.slots[i].store(0, AtomicOrdering::Release);
+            return SharedInsert::Full;
+        };
+        let low = r / 8 + 1;
+        assert!(
+            (low as u64) < SLOT_TENTATIVE && r + REC_HDR < u32::MAX as usize,
+            "a shared table's records stay where a slot and an entry can name them"
+        );
+        let count = u32::from(!matches!(w, SharedWrite::Delete));
+        self.vals.fill(r, at, |b| {
+            b[..REC_HDR].fill(0);
+            b[REC_COUNT..REC_COUNT + 4].copy_from_slice(&count.to_le_bytes());
+            b[REC_KLEN..REC_KLEN + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+            b[REC_HDR..].copy_from_slice(key);
+        });
+        let head = self.fill_chunks(r + at, NO_CHUNK, w);
+        let Some(id) = st.made(self.claim_shared(st).map(Some)) else {
+            // No number claimed, so the slot goes back.
+            self.full.store(true, AtomicOrdering::Relaxed);
+            idx.slots[i].store(0, AtomicOrdering::Release);
+            return SharedInsert::Full;
+        };
+        #[cfg(test)]
+        shared_table::hold_after_claim();
+        self.vals.fill(r + REC_ID, 4, |b| {
+            b.copy_from_slice(&(id as u32).to_le_bytes())
+        });
+        self.rec_word64(r + REC_HEAD)
+            .store(head + 1, AtomicOrdering::Release);
+        let p = self.entries.slot_shared(id);
+        // SAFETY: as in `insert_shared`: entry `id` is this writer's alone,
+        // read by nobody until its head is non-zero or the slot names the
+        // record, both stored after its fields with a release.
+        unsafe {
+            std::ptr::addr_of_mut!((*p).hash).write((hash >> 32) as u32);
+            std::ptr::addr_of_mut!((*p).key_off).write((r + REC_HDR) as u32);
+            std::ptr::addr_of_mut!((*p).klen).write(key.len() as u16);
+            (*p).head.store(r as u64 + 1, AtomicOrdering::Release);
+        }
+        idx.slots[i].store((hash & !0xffff_ffff) | low as u64, AtomicOrdering::Release);
+        if !st.lazy_len {
+            self.advance_shared(st);
+        }
+        SharedInsert::Done
+    }
+
+    /// Shared: the next entry number claimed, its slab block made first.
+    /// A number once claimed is always written, since the slab's length
+    /// waits at a number nobody writes: so the block a number falls in is
+    /// made before the number is claimed, by a compare-and-swap that
+    /// claims only the number the block was made for, and a block the
+    /// kernel or the allocator will not give is the error with nothing
+    /// claimed.
+    pub(super) fn claim_shared(&self, st: &SharedTable) -> std::io::Result<usize> {
+        let mut id = st.claimed.load(AtomicOrdering::Relaxed);
+        loop {
+            self.entries.room_shared(id)?;
+            match st.claimed.compare_exchange_weak(
+                id,
+                id + 1,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => return Ok(id),
+                Err(now) => id = now,
+            }
+        }
+    }
+
+    /// Shared: a write that found the table full -- `Ok(false)`, the
+    /// caller's to commit and write again -- or, where a block refused
+    /// filled it, the refusal (`shared_refusal`). Out of line, where only
+    /// a full table goes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn full_answer(&self) -> std::io::Result<bool> {
+        match self.shared_refusal() {
+            Some(e) => Err(e),
+            None => Ok(false),
+        }
+    }
+
+    /// Shared: `done`, or where it is `Full` for a block refused, the
+    /// refusal (`shared_refusal`).
+    #[inline]
+    pub(super) fn refused_or(&self, done: CondWrite) -> Result<CondWrite> {
+        if matches!(done, CondWrite::Full) {
+            if let Some(e) = self.shared_refusal() {
+                return Err(e);
+            }
+        }
+        Ok(done)
+    }
+
+    /// Shared: the refusal a write of the table met, where one did
+    /// (`SharedTable::refused`): what a write that finds the table full
+    /// answers in place of the full table's `false`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn shared_refusal(&self) -> Option<std::io::Error> {
+        let st = self.shared.as_deref()?;
+        let r = st.refused.lock().unwrap_or_else(|e| e.into_inner());
+        r.as_ref().map(|(k, m)| std::io::Error::new(*k, m.clone()))
+    }
+
+    /// Shared: the slab's length moved over every entry written below the
+    /// first one not yet written, by whichever writer gets there.
+    ///
+    /// The fence is what makes "whichever writer" true. Two writers that
+    /// each store their entry's head and then load the other's can each
+    /// miss the other's under release and acquire alone: the one below
+    /// sees nothing above its entry and stops, the one above sees the
+    /// entry below unwritten and stops, and the length waits under a
+    /// written entry until some later insert, which a freeze at quiet may
+    /// never have. Between the stores -- the claim, the entry's block, its
+    /// head -- and the loads here, a sequentially consistent fence orders
+    /// any two writers' fences one before the other, and the second's
+    /// loads see every store the first made before its own: so the writer
+    /// whose fence is last of those that wrote carries the length to the
+    /// claimed count. The freeze holds that in a checked build
+    /// (`shared_whole`).
+    pub(super) fn advance_shared(&self, st: &SharedTable) {
+        #[cfg(test)]
+        if ADVANCE_BARE.with(|b| b.get()) {
+            return self.advance_shared_in::<false>(st);
+        }
+        self.advance_shared_in::<true>(st)
+    }
+
+    /// `advance_shared`, with its fence where `FENCED`, and without it in
+    /// the bare copy its litmus runs on a thread that asks for it
+    /// (`ADVANCE_BARE`) to show what the fence is for.
+    #[inline(always)]
+    pub(super) fn advance_shared_in<const FENCED: bool>(&self, st: &SharedTable) {
+        if FENCED {
+            std::sync::atomic::fence(AtomicOrdering::SeqCst);
+        }
+        loop {
+            let n = self.entries.len.load(AtomicOrdering::Acquire);
+            if n >= st.claimed.load(AtomicOrdering::Acquire) {
+                return;
+            }
+            match self.entries.peek_shared_head(n) {
+                Some(h) if h.load(AtomicOrdering::Acquire) != 0 => {
+                    let _ = self.entries.len.compare_exchange(
+                        n,
+                        n + 1,
+                        AtomicOrdering::AcqRel,
+                        AtomicOrdering::Relaxed,
+                    );
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+impl MemTable {
+    /// Shared: whether the slab's length has reached every entry claimed,
+    /// which it must have once every writer is out of the table; true of a
+    /// table no writer shares.
+    pub(super) fn shared_whole(&self) -> bool {
+        self.shared
+            .as_deref()
+            .is_none_or(|st| self.entries.len() == st.claimed.load(AtomicOrdering::SeqCst))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A litmus's: this thread's `advance_shared` without its fence
+    /// (`two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short`).
+    /// A switch and not a const: the litmus reaches `advance_shared`
+    /// through a whole shared write (`MemTable::write_shared`), and a const
+    /// carried there would compile a second copy of the writer's path for
+    /// one test. Read only in test builds.
+    pub(super) static ADVANCE_BARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A stripe held across a caller's closure (`shared_lock`'s word and the
+/// even word it took): dropped by an unwind out of the closure, it gives
+/// the stripe back as taken, so that a closure that panics leaves its key
+/// unwritten and free, and not held for good against every writer and
+/// reader of it. Forgotten where the closure returns, it is no instruction.
+pub(super) struct Unwound<'a>(pub(super) &'a AtomicU32, pub(super) u32);
+
+impl Drop for Unwound<'_> {
+    #[cold]
+    fn drop(&mut self) {
+        stripe_unmark();
+        shared_unlock(self.0, self.1);
+    }
+}
+
+thread_local! {
+    /// The stripe word this thread holds across a caller's closure
+    /// (`give_held`, `MemTable::lean_overwrite`), by its address; zero
+    /// outside one. Set just before the closure is called and cleared
+    /// just after it returns or unwinds, before anything is written under
+    /// the hold, so that while it names a word the chain under it is the
+    /// one the closure is given, whole.
+    pub(super) static STRIPE_MARK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A write this thread asked under its own hold, refused by
+    /// `shared_lock` and not yet answered (`stripe_refusal`).
+    pub(super) static STRIPE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The words a write a read-modify-write's closure makes under the hold
+/// the closure runs inside is refused by: a write of the key, or of
+/// another key on its stripe, would wait for that hold for good.
+pub(crate) const STRIPE_HELD: &str = "the closure wrote a key whose stripe it holds";
+
+/// The words a write through the handle a read-modify-write's closure
+/// runs inside is refused by, whatever its key: the handle's table-local
+/// state is the rmw's for as long as the closure runs.
+pub(crate) const RMW_HANDLE_HELD: &str =
+    "the closure wrote through the handle whose read-modify-write it runs in";
+
+/// This thread holds `lock` across a closure from here (`STRIPE_MARK`).
+#[inline(always)]
+pub(super) fn stripe_mark(lock: &AtomicU32) {
+    STRIPE_MARK.with(|m| m.set(word_addr(lock)));
+}
+
+/// The closure has returned: nothing is marked held.
+#[inline(always)]
+pub(super) fn stripe_unmark() {
+    #[cfg(test)]
+    if shared_table::clear_late() {
+        return;
+    }
+    STRIPE_MARK.with(|m| m.set(0));
+}
+
+/// Whether `lock` is the word this thread holds across a closure: asked
+/// only where the word reads odd, which nothing but a held word does, so
+/// that no read or write that finds its word free pays for the question.
+#[cold]
+#[inline(never)]
+pub(super) fn stripe_marked<W>(lock: &W) -> bool {
+    STRIPE_MARK.with(|m| m.get() == word_addr(lock))
+}
+
+/// A stripe word's address, as `STRIPE_MARK` names it.
+#[inline(always)]
+pub(super) fn word_addr<W>(lock: &W) -> usize {
+    lock as *const W as usize
+}
+
+/// Before a write under the hold of `lock`: the mark no longer names it,
+/// so a read the closure made was of the chain as it stood.
+#[inline(always)]
+pub(super) fn stripe_writes<W>(lock: &W) {
+    debug_assert!(
+        STRIPE_MARK.with(|m| m.get()) != word_addr(lock),
+        "a write under a stripe while a closure's mark still names it"
+    );
+}
+
+/// The refusal of a write through the handle a read-modify-write's
+/// closure runs inside (`RMW_HANDLE_HELD`).
+#[cold]
+#[inline(never)]
+pub(super) fn rmw_handle_refusal() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Deadlock, RMW_HANDLE_HELD)
+}
+
+/// A shared write that did not land: the stripe's refusal of a write
+/// under a read-modify-write's hold where there is one, else `false`, a
+/// full table's answer. Out of line, so that a write that lands returns
+/// `Ok(true)` with nothing of either on its path.
+#[cold]
+#[inline(never)]
+pub(super) fn not_written() -> Result<bool> {
+    match stripe_refusal() {
+        Some(e) => Err(e),
+        None => Ok(false),
+    }
+}
+
+/// The refusal a write under this thread's own hold left
+/// (`STRIPE_REFUSED`), taken: asked only where a write answered as a full
+/// table answers.
+#[cold]
+#[inline(never)]
+pub(super) fn stripe_refusal() -> Option<std::io::Error> {
+    STRIPE_REFUSED
+        .with(|r| r.replace(false))
+        .then(|| std::io::Error::new(std::io::ErrorKind::Deadlock, STRIPE_HELD))
+}
+
+/// A key's values `live`, newest first, given to `f` oldest first inside
+/// the hold of the stripe `lock`, taken at `v`, which an unwind out of `f`
+/// gives back (`Unwound`). The loop counts the values' bytes down to none
+/// and tests at its foot: the loop the compiler made of a `for` over the
+/// values in reverse before there was a guard to unwind to. With one it
+/// leaves that `for` with its test at the head and its closure's two words
+/// in memory, and a loop over an index with a pointer kept beside the
+/// index (`scripts/cost.sh`'s `shared_rmw_resized` and
+/// `shared_rmw_appended`).
+///
+/// # Safety
+/// Every element of `live` is written.
+#[inline(always)]
+pub(super) unsafe fn give_held(
+    lock: &AtomicU32,
+    v: u32,
+    live: &[std::mem::MaybeUninit<&[u8]>],
+    f: &mut dyn FnMut(&[u8]),
+) {
+    const EACH: usize = std::mem::size_of::<std::mem::MaybeUninit<&[u8]>>();
+    let back = Unwound(lock, v);
+    stripe_mark(lock);
+    let first = live.as_ptr();
+    let mut left = std::mem::size_of_val(live);
+    if left != 0 {
+        loop {
+            // SAFETY: an element of `live` ends `left` bytes into it, and
+            // it is written, as the caller says.
+            f(unsafe { first.byte_add(left - EACH).read().assume_init() });
+            left -= EACH;
+            if left == 0 {
+                break;
+            }
+        }
+    }
+    stripe_unmark();
+    std::mem::forget(back);
+}
+
+/// A shared table's stripe taken from even to odd, waiting while another
+/// writer holds it; the even word it held, for the release: `v` stored back
+/// where nothing changed, `v + 2` past a change, each a release. None, and
+/// the refusal kept for the caller's answer (`stripe_refusal`), where this
+/// thread holds the stripe itself across a closure (`STRIPE_MARK`): the
+/// wait would be for good.
+#[inline(always)]
+pub(super) fn shared_lock<W: crate::sync::LockWord>(lock: &W) -> Option<u32> {
+    loop {
+        let v = lock.load(AtomicOrdering::Relaxed);
+        if v & 1 == 0 {
+            if lock
+                .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+                .is_ok()
+            {
+                return Some(v);
+            }
+        } else if stripe_marked(lock) {
+            STRIPE_REFUSED.with(|r| r.set(true));
+            return None;
+        }
+        crate::sync::spin_loop();
+    }
+}
+
+/// A stripe taken at `v` given back with nothing changed.
+#[inline(always)]
+pub(super) fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v, AtomicOrdering::Release);
+}
+
+/// A stripe taken at `v` given back past a change: the next even word,
+/// which a reader that read `v` before the change reads again unequal.
+#[inline(always)]
+pub(super) fn shared_release<W: crate::sync::LockWord>(lock: &W, v: u32) {
+    lock.store(v + 2, AtomicOrdering::Release);
+}
+
+/// The sequence lock's writer, holding the stripe, before its first store
+/// over bytes a reader may be copying (`racy_copy_in`): a release fence, so
+/// that no such store is seen by a reader that read the word even before
+/// the hold took it.
+#[inline(always)]
+pub(super) fn seq_write_begin() {
+    crate::sync::fence(AtomicOrdering::Release);
+}
+
+/// The sequence lock's reader of a shared table's stripe or record, its
+/// first half: the lock read even, waiting while a writer holds it; the
+/// reading to hand `seq_kept` once what the lock guards has been read by
+/// atomic accesses alone (`racy_copy_out`, a head's acquire). The writer's
+/// side: `shared_lock`, a release fence before the first store of what
+/// readers copy (`seq_write_begin`), the release of `v + 2`.
+#[inline(always)]
+pub(super) fn seq_begin<W: crate::sync::LockWord>(lock: &W) -> u32 {
+    loop {
+        let v = lock.load(AtomicOrdering::Acquire);
+        // A word this thread holds across a read-modify-write's closure is
+        // read as it lies: nothing is written under it until the closure
+        // returns (`STRIPE_MARK`), and the wait would be for good.
+        if v & 1 == 0 || stripe_marked(lock) {
+            return v;
+        }
+        stripe_waited();
+        crate::sync::spin_loop();
+    }
+}
+
+thread_local! {
+    /// A test's: the count this thread's reads add to each time they find
+    /// a stripe held by another and wait (`count_stripe_waits`).
+    pub(super) static STRIPE_WAITS: std::cell::RefCell<Option<std::sync::Arc<AtomicU64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam: each wait of this thread's reads at a stripe another
+/// thread holds adds one to `count`, so that a test sees the read waiting
+/// rather than giving it a stretch of wall to come to the wait in; `None`
+/// stops the count. Asked only on the waiting path.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub fn count_stripe_waits(count: Option<std::sync::Arc<AtomicU64>>) {
+    STRIPE_WAITS.with(|w| *w.borrow_mut() = count);
+}
+
+/// `seq_begin`'s wait, counted where a test asked (`count_stripe_waits`).
+/// Out of line: no read that does not wait pays for it.
+#[cold]
+#[inline(never)]
+pub(super) fn stripe_waited() {
+    STRIPE_WAITS.with(|w| {
+        if let Some(c) = w.borrow().as_ref() {
+            c.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    });
+}
+
+/// The sequence lock's reader, its second half: whether what was read
+/// since `seq_begin` answered `v` is whole -- no writer held the lock or
+/// changed what it guards meanwhile -- and may be kept; a read that is not
+/// is made again from `seq_begin`. Two halves, not one function over a
+/// closure, so that the reader's loop and what it does with a kept copy
+/// stay where its caller wrote them, in the instructions too
+/// (`scripts/cost.sh`'s shared reads).
+#[inline(always)]
+pub(super) fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
+    crate::sync::fence(AtomicOrdering::Acquire);
+    lock.load(AtomicOrdering::Relaxed) == v
+}
+
+/// A stream table as the keys of its run's segment (`KeySource`): the
+/// entries in key order, their keys, and each record's start in the
+/// stream, which the writer took as the file's record section.
+pub(super) struct StreamKeys<'t>(pub(super) &'t MemTable);
+
+impl KeySource for StreamKeys<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn key_at(&self, i: usize) -> &[u8] {
+        self.0.key_of(self.0.entry(i))
+    }
+
+    // Always inline: with the seal's source beside it the compiler made
+    // this a call in the finish's pass, 22 instructions a key more by
+    // `scripts/cost.sh`.
+    #[inline(always)]
+    fn at(&self, i: usize) -> (&[u8], u32) {
+        let (key, rec) = self.0.stream_key_rec(i);
+        (
+            key,
+            u32::try_from(rec).expect("a record section the flat index addresses"),
+        )
+    }
+}
+
+/// Published bytes of a snapshot's arena read through the block the last
+/// read found, so a walk over a copy laid in one block -- every seal's --
+/// looks its block up once and not at every key and every run
+/// (`SnapArena::slice` looks it up each time).
+pub(super) struct SnapView<'a> {
+    pub(super) arena: &'a SnapArena,
+    pub(super) lo: std::cell::Cell<usize>,
+    pub(super) hi: std::cell::Cell<usize>,
+    pub(super) p: std::cell::Cell<*const u8>,
+}
+
+impl<'a> SnapView<'a> {
+    pub(super) fn new(arena: &'a SnapArena) -> SnapView<'a> {
+        SnapView {
+            arena,
+            lo: std::cell::Cell::new(0),
+            hi: std::cell::Cell::new(0),
+            p: std::cell::Cell::new(std::ptr::null()),
+        }
+    }
+
+    /// The `len` published bytes at `off`; none touch no block.
+    #[inline]
+    pub(super) fn bytes(&self, off: u32, len: u32) -> &'a [u8] {
+        if len == 0 {
+            return &[];
+        }
+        let (off, len) = (off as usize, len as usize);
+        if off < self.lo.get() || off + len > self.hi.get() {
+            self.find(off, len);
+        }
+        // SAFETY: inside a block of the arena, which lives as long as the
+        // arena and is never moved, bytes written before the entry that
+        // names them was published, as `SnapArena::slice` reads them.
+        unsafe { std::slice::from_raw_parts(self.p.get().add(off - self.lo.get()), len) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn find(&self, off: usize, len: usize) {
+        let (lo, cap, p) = self.arena.block_at(off);
+        assert!(
+            off + len <= lo + cap,
+            "snapshot arena: a read past its block"
+        );
+        self.lo.set(lo);
+        self.hi.set(lo + cap);
+        self.p.set(p);
+    }
+
+    pub(super) fn key_of(&self, e: &SnapKey) -> &'a [u8] {
+        self.bytes(e.off, e.len)
+    }
+
+    /// `SnapArena::run`.
+    #[inline]
+    pub(super) fn run(&self, off: u32) -> (u32, &'a [u8]) {
+        let head = self.bytes(off, 8);
+        let n = u32::from_le_bytes(head[..4].try_into().expect("four bytes"));
+        let bytes = u32::from_le_bytes(head[4..].try_into().expect("four bytes"));
+        (n, self.bytes(off + 8, bytes))
+    }
+}
+
+/// A seal's piece as the keys of its segment (`KeySource`), where the seal
+/// laid its records a batch at a time from the table's copy
+/// (`Options::seal_lays_runs`): the copy's entries of the piece in key
+/// order, their keys read where the copy keeps them, and each record's
+/// start in the record section as the seal laid it.
+pub(super) struct SealKeys<'s> {
+    pub(super) view: SnapView<'s>,
+    pub(super) ents: &'s [SnapKey],
+    pub(super) offs: &'s [u32],
+}
+
+impl KeySource for SealKeys<'_> {
+    fn len(&self) -> usize {
+        self.ents.len()
+    }
+
+    fn key_at(&self, i: usize) -> &[u8] {
+        self.view.key_of(&self.ents[i])
+    }
+
+    fn at(&self, i: usize) -> (&[u8], u32) {
+        (self.view.key_of(&self.ents[i]), self.offs[i])
+    }
+}
+
+impl Drop for MemTable {
+    fn drop(&mut self) {
+        let p = self.head.index.load(AtomicOrdering::Relaxed);
+        if !p.is_null() {
+            // SAFETY: published by this table, owned by it.
+            drop(unsafe { Box::from_raw(p) });
+        }
+        let r = self.run.load(AtomicOrdering::Relaxed);
+        if !r.is_null() {
+            // SAFETY: as the index: published by this table, owned by it.
+            drop(unsafe { Box::from_raw(r) });
+        }
+        // The retired indexes and runs drop with their cells.
+    }
+}

@@ -1,0 +1,791 @@
+//! The segment work's spare files, its merges joined and what it owes at a
+//! close.
+
+use super::*;
+
+impl Maint {
+    /// The next run's file made, where the writer has reserved its id and
+    /// it is not made yet (`Options::run_spare`): the empty file under
+    /// the run's temp name, its name behind no sync. Under the slot's
+    /// lock, so the writer never makes the file this is making. A file
+    /// that cannot be made is no spare, and is not tried again until the
+    /// run that would have had it has begun. The id made, for
+    /// `run_spare_named`.
+    pub(super) fn run_spare_make(&mut self) -> Option<u64> {
+        if !self.opts.run_spare {
+            return None;
+        }
+        let mut slot = self.shared.run_spare();
+        let RunSpare::Wanted(id) = *slot else {
+            return None;
+        };
+        let tmp = Db::direct_tmp(&self.dir, id);
+        let _ = vault::remove_file(&tmp);
+        match vault::create(&tmp) {
+            Ok(_) => {
+                *slot = RunSpare::Made(id);
+                Some(id)
+            }
+            Err(_) => {
+                let _ = vault::remove_file(&tmp);
+                *slot = RunSpare::Failed(id);
+                None
+            }
+        }
+    }
+
+    /// The file `run_spare_make` made is behind a sync of the directory:
+    /// ready for a run to begin in with no barrier of its own, unless the
+    /// writer has taken it meanwhile, as a file it made itself.
+    pub(super) fn run_spare_named(&mut self, made: Option<u64>) {
+        let Some(id) = made else {
+            return;
+        };
+        let mut slot = self.shared.run_spare();
+        if *slot == RunSpare::Made(id) {
+            *slot = RunSpare::Ready(id);
+            SealCounts::add(&self.shared.seal_counts.run_spares_made, 1);
+        }
+    }
+
+    /// The directory synced for a landing's names, and the next run's
+    /// file with them (`Options::run_spare`): made just ahead of the sync
+    /// and ready once it has returned, so the file's name costs no sync of
+    /// its own. Made at the moment the writer took the last one it was a
+    /// sync of the directory beside the run's first commits, which wait on
+    /// the same journal, and gave back there two thirds of what the file
+    /// saved the first.
+    pub(super) fn sync_dir_and_spare(&mut self) -> Result<()> {
+        let made = self.run_spare_make();
+        self.dir_sync()?;
+        // A test's hold between the sync and the slot's step
+        // (`Db::hold_spare_named`): the window a run may begin in, taking
+        // the file as one it made itself.
+        while self.shared.spare_named_hold.load(AtomicOrdering::Acquire) {
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+        self.run_spare_named(made);
+        Ok(())
+    }
+
+    /// A store opened has no landing to make its first spare at: made
+    /// here, at the segment work's first turn, with a sync of the
+    /// directory for it alone (`Options::run_spare`). A sync that fails
+    /// leaves no spare and no file, and is kept as any failed sync of the
+    /// store's files is (`keep_sync_failure`; `tests/everysync.rs` fails
+    /// the sync itself, `tests/runlog.rs` one injected in its place).
+    pub(super) fn run_spare_look(&mut self) {
+        if !self.opts.run_spare
+            || !self
+                .shared
+                .spare_run_first
+                .swap(false, AtomicOrdering::AcqRel)
+        {
+            return;
+        }
+        let Some(id) = self.run_spare_make() else {
+            return;
+        };
+        let synced = if self
+            .shared
+            .fail_spare_sync
+            .swap(false, AtomicOrdering::AcqRel)
+        {
+            // A test's failure of the directory's sync
+            // (`Db::fail_next_spare_sync`), left as a real one leaves it.
+            self.dir_held.failed_here();
+            let e = vault::sync_failed(std::io::Error::other(
+                "the directory's sync failed (injected)",
+            ));
+            self.dir_failed_beside(&e);
+            Err(e)
+        } else {
+            self.dir_sync()
+        };
+        let Err(e) = synced else {
+            self.run_spare_named(Some(id));
+            return;
+        };
+        // The failure kept, before anything else is done about it: this
+        // description will not report it again, and the directory's other
+        // names are behind no sync of its own that answered since. Kept
+        // after the slot said the file was no spare, a commit that began
+        // on that word answered `Ok` behind a failure not yet kept.
+        self.keep_sync_failure(&e);
+        let mut slot = self.shared.run_spare();
+        if *slot == RunSpare::Made(id) {
+            let _ = vault::remove_file(Db::direct_tmp(&self.dir, id));
+            *slot = RunSpare::Failed(id);
+        }
+    }
+
+    /// The spares the publishes left, unlinked: an inode freed is a
+    /// discard round trip here, paid where nobody waits.
+    pub(super) fn sweep_spares(&mut self) {
+        for p in std::mem::take(&mut self.spares) {
+            let _ = vault::remove_file(p);
+        }
+    }
+
+    /// Merge the L0 tail and every partition it overlaps into a new
+    /// disjoint set. Inputs stay live until `join_compact` publishes the
+    /// outputs, so a reader during the merge sees the old set and a crash
+    /// during it leaves the old set.
+    /// `fence: None` is the initial partitioning -- everything live, split
+    /// into partitions by size. `Some(range)` is the incremental merge: one
+    /// partition and the pieces aligned to it, rewritten as one partition
+    /// with the same fence. The second reads and writes O(range) where the
+    /// first is O(store), which is what the merge measurements convicted.
+    /// Whether a refused merge stands (`merges_refused`), its sets read
+    /// against the partitions live now: a set with an input no longer live
+    /// is one whose inputs changed, and is dropped wherever the list is
+    /// read, since a plan that finds nothing to merge never reaches it.
+    pub(super) fn refusals_standing(&mut self) -> bool {
+        if self.merges_refused.is_empty() {
+            return false;
+        }
+        let live: std::collections::HashSet<String> =
+            self.segs().iter().map(|s| s.name.clone()).collect();
+        self.merges_refused
+            .retain(|r| r.iter().all(|n| live.contains(n)));
+        !self.merges_refused.is_empty()
+    }
+
+    pub(super) fn start_compact(&mut self, fences: Option<Vec<Fence>>) -> Result<()> {
+        if !self.compacting.is_empty() {
+            let joins =
+                self.shared.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_JOINS != 0;
+            // The landing that joins a merge replaces the partitions it
+            // rewrote, so the fences planned before it are resolved against
+            // the partitions standing after it (`cover_inputs`).
+            if joins {
+                self.shared
+                    .merge_hold
+                    .fetch_or(MERGE_HOLD_JOINING, AtomicOrdering::AcqRel);
+                // The join waits out a merge the test may hold at its
+                // landing, and in a store the tests' crash has ended that
+                // merge is parked for good: so is this wait (`Life::held`),
+                // which blocked in the join had the crash wait for a
+                // thread that could not end.
+                // Woken at each merge's end (`Shared::merge_wakers`).
+                let shared = self.shared.clone();
+                let mut waiting = None;
+                loop {
+                    if let Some(w) = &waiting {
+                        Waiting::arm(w);
+                    }
+                    if self
+                        .compacting
+                        .iter()
+                        .all(|m| m.ended.load(AtomicOrdering::Acquire))
+                    {
+                        break;
+                    }
+                    self.shared.life.held();
+                    match &waiting {
+                        Some(w) => Waiting::park(w),
+                        None => waiting = Some(shared.merge_wakers.enter()),
+                    }
+                }
+                let joined = self.join_compact();
+                self.shared
+                    .merge_hold
+                    .fetch_and(!MERGE_HOLD_JOINING, AtomicOrdering::AcqRel);
+                joined?;
+            } else {
+                // A landing collected here came after the plan that called
+                // read its due ranges: they may name a range it just
+                // rewrote, and would merge it again ahead of the ranges
+                // still waiting. That plan is given up and owed again
+                // (`replan_owed`), not acted on.
+                let flying = self.compacting.len();
+                self.join_finished()?;
+                if self.compacting.len() < flying {
+                    self.replan_owed = true;
+                    return Ok(());
+                }
+            }
+            // Merges still running, as many as may run, or one at all for
+            // the first partitioning. Deferring rather than blocking keeps
+            // it off the commit path; the range it would have merged waits
+            // for the next plan.
+            let room = self.merges_room();
+            if !self.compacting.is_empty() && (fences.is_none() || self.compacting.len() >= room) {
+                return Ok(());
+            }
+        }
+        let fences = fences.map(|fs| self.cover_inputs(fs));
+        let inputs: Vec<String> = match &fences {
+            None => self.live_names(),
+            Some(fs) => self
+                .segs()
+                .iter()
+                .filter(|s| {
+                    // Everything the output fences will cover: the
+                    // partitions being rewritten, and any level-0 segment
+                    // whose own range overlaps one of them.
+                    fs.iter().any(|(lo, hi)| {
+                        let below = hi.as_ref().is_some_and(|h| &s.lo >= h);
+                        let above = s.hi.as_ref().is_some_and(|h| h <= lo);
+                        !below && !above
+                    })
+                })
+                .map(|s| s.name.clone())
+                .collect(),
+        };
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        // A merge over an input a merge's open refused answers that
+        // refusal, kept, and reads nothing: a failure is kept, never tried
+        // again. Out of line, behind the one test of a list that is empty
+        // in every store with no damage.
+        if !self.refused.is_empty() {
+            self.refused_answer(&inputs)?;
+        }
+        // A merge over inputs whose merge refused its output meets the
+        // same refusal: it is not planned again until they change.
+        if self.refusals_standing() {
+            let mut asked = inputs.clone();
+            asked.sort_unstable();
+            if self.merges_refused.contains(&asked) {
+                return Ok(());
+            }
+        }
+        // Beside merges in flight, a merge over ranges they hold, or over
+        // a piece one of them takes, waits: its partitions are their
+        // inputs, which their landings retire, and a piece over both is
+        // one output's key on either side. The fences are the resolved
+        // ones, so a piece over a held range has grown them into it.
+        if self
+            .compacting
+            .iter()
+            .any(|m| m.holds(&inputs, fences.as_deref()))
+        {
+            return Ok(());
+        }
+        self.inputs_named_durable()?;
+        if self.z_trace {
+            // The merge's inputs by level and id, for the controller's trace:
+            // a build ahead of a partition a merge then retires is a build
+            // for nothing.
+            let ids: Vec<String> = inputs
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{}{}",
+                        if n.starts_with("par-") { "p" } else { "l0:" },
+                        Db::name_id(n).unwrap_or(0)
+                    )
+                })
+                .collect();
+            eprintln!(
+                "zmerge t={:.1} inputs {} [{}] fences {}",
+                self.z_epoch.elapsed().as_secs_f64(),
+                inputs.len(),
+                ids.join(" "),
+                fences.as_ref().map_or(0, |f| f.len())
+            );
+        }
+        let pb = self
+            .opts
+            .partition_bytes
+            .unwrap_or(self.opts.seal_bytes)
+            .max(1);
+        // The inputs' files together, read once for the count of parts and
+        // the records cut, and a length that cannot be read answered here:
+        // counted as no bytes, it left the cut off and the merge met the
+        // writer's refusal.
+        let bytes = inputs_bytes(&self.dir, &inputs, |p| vault::len(p))?;
+        let parts = match &fences {
+            Some(f) => f.len(),
+            None => (bytes as usize).div_ceil(pb).max(1),
+        };
+        if self.merge_trace {
+            let parts_in = inputs.iter().filter(|n| n.starts_with("par-")).count();
+            eprintln!(
+                "mergetrace start t={:.6} trigger {} chain {} partitions {} pieces {} mb {:.1} fences {} l0 {} inflight {}",
+                mono_secs(),
+                self.merge_why.0,
+                self.merge_why.1,
+                parts_in,
+                inputs.len() - parts_in,
+                bytes as f64 / (1u64 << 20) as f64,
+                fences.as_ref().map_or(0, |f| f.len()),
+                self.l0_len(),
+                self.compacting.len()
+            );
+        }
+        let began = self.merge_trace.then(std::time::Instant::now);
+        let live_keys: usize = self
+            .segs()
+            .iter()
+            .filter(|s| inputs.contains(&s.name))
+            .map(|s| s.blob.keys())
+            .sum();
+        let per_key = (bytes as f64 / live_keys.max(1) as f64).max(1.0);
+        // And no output's records past the key section's limit
+        // (`SegmentOptions::max_recs`): a quarter under it, by the inputs'
+        // records over the fewest distinct keys the output can hold -- the
+        // most keys of one input, or of its partitions together. An output
+        // key's record is at most its
+        // records in the inputs together, so that is no fewer bytes a key
+        // than the output's records take; and it reads the records alone,
+        // since a file's own overhead, its head, index and filter, is most
+        // of a small partition's bytes, and counted, it cut the partitions
+        // smaller at every merge. The same count the slicer cuts by.
+        // The partitions among the inputs are disjoint, so their keys
+        // together are distinct keys of the output too.
+        // Nothing to cut where the inputs' files together, which hold
+        // their records, are under the cut: every merge at the suite's
+        // sizes, for which the walk over the segments below was 758
+        // instructions a landing's merge (`cost`, land).
+        let recs_cut = self.opts.segment.max_recs() / 4 * 3;
+        let recs_keys = if self.opts.merge_past_recs() || bytes < recs_cut as u64 {
+            usize::MAX
+        } else {
+            let (most_keys, part_keys, recs_bytes) = self
+                .segs()
+                .iter()
+                .filter(|s| inputs.contains(&s.name))
+                .fold((0usize, 0usize, 0usize), |(k, p, r), s| {
+                    let part = if s.level > 0 { s.blob.keys() } else { 0 };
+                    (
+                        k.max(s.blob.keys()),
+                        p + part,
+                        r + s.blob.record_region_bytes(),
+                    )
+                });
+            let distinct = most_keys.max(part_keys).max(1);
+            let per_out_key = (recs_bytes as f64 / distinct as f64).max(1.0);
+            (recs_cut as f64 / per_out_key) as usize
+        };
+        let max_keys = ((pb as f64 / per_key) as usize)
+            .max(1_000)
+            .min(recs_keys.max(1));
+        // A merge from every key is cut by its parts alone
+        // (`Slicer::finish`), so the limit is held there by their count:
+        // parts enough that none holds more keys than a range's slice may.
+        // The inputs' keys together are no fewer than the output's. It is
+        // the first partitioning's, and the one planned again where the
+        // planner's look found no partition and its start then joined the
+        // first (`start_compact`), whose inputs are that partition and the
+        // pieces since: cut by its bytes alone, that one wrote every key
+        // of them as one partition past the limit.
+        let parts = match (&fences, recs_keys) {
+            (None, cut) if cut != usize::MAX => parts.max(live_keys.div_ceil(cut.max(1))),
+            _ => parts,
+        };
+        let end_seq = self.covered_seq;
+        // Each output takes its id as it is made (`Emitter::take_id`): the
+        // slices of a fence cut by its keys, and the outputs a cut at the
+        // key section's limit adds, are not known here.
+        // The ids a refusal's removal needs (`remove_merge_leavings`), kept
+        // only where a merge can meet the writer's refusal: with the cut off
+        // (`Options::merge_past_recs`); the open holds every record under
+        // the limit, and the cut every output.
+        let cut_on = !self.opts.merge_past_recs();
+        let taken = (!cut_on).then(|| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+        let job_taken = taken.clone();
+        let cut_at = match self.shared.merge_cut_bytes.load(AtomicOrdering::Relaxed) {
+            0 => None,
+            c => Some(c),
+        };
+        let dir = self.dir.clone();
+        let opts = self.merge_opts();
+        let background_io = self.opts.background_io;
+        let sync_every = self.opts.seal_sync_every;
+        let inline_max = self.opts.inline_bytes;
+        let ord_durable = self.opts.ord_durable;
+        let read_ahead = self.merge_window();
+        let ahead_shares = self.opts.merge_ahead_shares;
+        let zfinish = self.z_finish_plan_repicked();
+        let job_inputs = inputs.clone();
+        let kept_fences = fences.clone();
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let end = MergeEnd {
+            ended: ended.clone(),
+            wake: self.wake.clone(),
+            shared: self.shared.clone(),
+        };
+        let held = self.shared.clone();
+        let live = self.shared.life.job();
+        // Named, so that the door knows the thread for the store's
+        // (`vault::counted`).
+        let handle = Db::spawn_merge(Box::new(move || {
+            let _live = live.on_thread();
+            // Dropped after the job's return or through its unwind.
+            let _end = end;
+            // A test's hold before the merge reads anything
+            // (`Db::hold_merge_start`): its inputs are named already. In
+            // a store that was crashed the hold stands (`Life::held`).
+            while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
+                held.life.held_while(|| {
+                    held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0
+                });
+                std::thread::park_timeout(MAINT_LAND_POLL);
+            }
+            let leavings = dir.clone();
+            let out = compact_job(MergePlan {
+                dir,
+                inputs: job_inputs,
+                ids: held.clone(),
+                taken: job_taken,
+                cut_on,
+                cut_at,
+                end_seq,
+                parts,
+                fences,
+                max_keys,
+                opts,
+                background_io,
+                sync_every,
+                inline_max,
+                ord_durable,
+                counts: Some(held.clone()),
+                read_ahead,
+                ahead_shares,
+                zfinish,
+            });
+            // A merge the key section's limit refused lands nothing, and
+            // what it wrote under its ids is nobody's: its temp name and the
+            // outputs it finished. One that failed otherwise -- a close's
+            // cancel among them -- leaves them to the open's sweep.
+            if out.as_ref().is_err_and(is_recs_refusal) {
+                if let Some(taken) = taken.as_ref().and_then(|t| t.lock().ok()) {
+                    remove_merge_leavings(&leavings, &taken);
+                }
+            }
+            // A test's hold before the landing (`Db::hold_merge_landing`),
+            // the merge's outputs written and their directory fsynced.
+            if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
+                held.merge_hold
+                    .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
+                while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
+                    held.life.held_while(|| {
+                        held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0
+                    });
+                    std::thread::park_timeout(MAINT_LAND_POLL);
+                }
+                held.merge_hold
+                    .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
+            }
+            out
+        }));
+        if !self.compacting.is_empty() {
+            SealCounts::add(&self.shared.seal_counts.merges_beside, 1);
+        }
+        if self.compacting.len() >= self.opts.merge_parallel().max(1) {
+            SealCounts::add(&self.shared.seal_counts.merges_quiet, 1);
+        }
+        self.compacting.push(Merging {
+            inputs,
+            bytes,
+            fences: kept_fences,
+            handle,
+            why: self.merge_why,
+            began,
+            ended,
+        });
+        self.publish_in_merge();
+        Ok(())
+    }
+
+    /// The merges in flight and their inputs' bytes, published for a
+    /// reader of either (`Shared::in_merge`, `Shared::in_merge_bytes`).
+    pub(super) fn publish_in_merge(&self) {
+        let bytes = self.compacting.iter().map(|m| m.bytes).sum();
+        self.shared
+            .in_merge_bytes
+            .store(bytes, AtomicOrdering::Release);
+        self.shared
+            .in_merge
+            .store(self.compacting.len(), AtomicOrdering::Release);
+    }
+
+    /// Every merge in flight collected, oldest first, and the merges what
+    /// a drain owed starts at the last landing (`pay_owed`) collected in
+    /// turn.
+    pub(super) fn join_compact(&mut self) -> Result<()> {
+        loop {
+            while !self.compacting.is_empty() {
+                self.join_merge(0).inspect_err(|_| self.owed_lost())?;
+            }
+            if !self.flush_owed {
+                return Ok(());
+            }
+            self.pay_owed()?;
+        }
+    }
+
+    /// A merge's failure kept where it is an input's refusal as damaged
+    /// (`InputDamage`): the store's damage, and the input never merged
+    /// again (`refused_answer`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn keep_refused(&mut self, e: std::io::Error) -> std::io::Error {
+        if let Some(d) = InputDamage::of(&e) {
+            self.shared.store_checks.keep(d.why.clone());
+            self.refused.push((d.name.clone(), d.why.clone()));
+        }
+        e
+    }
+
+    /// The refusal kept for an input among `inputs`, if one is.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn refused_answer(&self, inputs: &[String]) -> Result<()> {
+        match self.refused.iter().find(|(n, _)| inputs.contains(n)) {
+            Some((_, why)) => Err(err(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// The merges in flight that have finished collected, oldest first,
+    /// and the rest left running.
+    pub(super) fn join_finished(&mut self) -> Result<()> {
+        while let Some(i) = self.compacting.iter().position(|m| m.handle.is_finished()) {
+            self.join_merge(i).inspect_err(|_| self.owed_lost())?;
+        }
+        self.pay_owed()
+    }
+
+    /// A landing failed: with nothing left in flight, what a drain owed
+    /// goes with it (`flush_owed`), never left with no merge to pay it.
+    #[cold]
+    pub(super) fn owed_lost(&mut self) {
+        if self.compacting.is_empty() {
+            self.flush_owed = false;
+        }
+    }
+
+    /// What a drain left owed while merges ran (`flush_owed`), scheduled
+    /// once the last of them has landed.
+    pub(super) fn pay_owed(&mut self) -> Result<()> {
+        if !(self.flush_owed && self.compacting.is_empty()) {
+            return Ok(());
+        }
+        self.flush_owed = false;
+        SealCounts::add(&self.shared.seal_counts.flush_owed_paid, 1);
+        self.flush_schedule()
+    }
+
+    /// Whether a merge in flight has finished and waits to be landed.
+    pub(super) fn merge_finished(&self) -> bool {
+        self.compacting.iter().any(|m| m.handle.is_finished())
+    }
+
+    /// Collect merge `i`: swap its outputs in, name them in the manifest --
+    /// the atomic instant -- and only then delete the inputs. The merges
+    /// still in flight hold none of its inputs, so the set it publishes
+    /// keeps theirs live for their own landings.
+    pub(super) fn join_merge(&mut self, i: usize) -> Result<()> {
+        let Merging {
+            inputs,
+            handle,
+            began,
+            why,
+            ..
+        } = self.compacting.remove(i);
+        self.z_cancel_inputs(&inputs);
+        // The plan this landing is owed, marked before the merge is
+        // counted out: a writer that waits on the merges for the pieces
+        // and finds none in flight reads the mark (`Db::pieces_past`), as
+        // it does after a seal's landing (`publish_segs_with`). Answered
+        // by the plan, or where the turn that landed it ends with none
+        // made (`collect`, the loop's jobs).
+        if let (true, Some(room)) = (self.wake.is_some(), &self.shared.table_pool.2) {
+            room.plan_owed.store(true, AtomicOrdering::Release);
+        }
+        self.publish_in_merge();
+        if self.compacting.is_empty() {
+            self.flush_merge = false;
+        }
+        let t = std::time::Instant::now();
+        let joined = self
+            .r
+            .unlent(|| handle.join())
+            .map_err(|_| std::io::Error::other("compaction thread panicked"))?;
+        let MergeOut {
+            names: outputs,
+            kept_keys,
+        } = match joined {
+            Ok(out) => out,
+            Err(e) => {
+                // Answered once, here, and not planned again over the same
+                // inputs (`merges_refused`).
+                if is_recs_refusal(&e) {
+                    let mut refused = inputs;
+                    refused.sort_unstable();
+                    self.merges_refused.push(refused);
+                }
+                return Err(self.keep_refused(e));
+            }
+        };
+        if self.merge_trace {
+            let bytes: u64 = outputs
+                .iter()
+                .filter_map(|n| vault::len(self.dir.join(n)).ok())
+                .sum();
+            eprintln!(
+                "mergetrace land t={:.6} ran_ms {:.1} outputs {} mb {:.1} inflight {} trigger {} chain {}",
+                mono_secs(),
+                began.map_or(0.0, |b| b.elapsed().as_secs_f64() * 1e3),
+                outputs.len(),
+                bytes as f64 / (1u64 << 20) as f64,
+                self.compacting.len(),
+                why.0,
+                why.1
+            );
+        }
+        let kept: Vec<std::sync::Arc<Seg>> = self
+            .segs()
+            .iter()
+            .filter(|seg| !inputs.contains(&seg.name))
+            .cloned()
+            .collect();
+        let mut merged = Vec::with_capacity(outputs.len() + kept.len());
+        let mut kept_seqs = 0u64;
+        for name in &outputs {
+            let mut out = Seg::open(
+                &self.dir,
+                name,
+                self.advice_random(),
+                self.opts.read_advice != ReadAdvice::Normal,
+                self.opts.segment.checksums,
+                // Verified whole at its landing, whatever the store does at
+                // its own open: a file no open of this store's has read, and
+                // the landing is the segment work's, off every read's path.
+                // Left to its reads under `AtFirstRead`, the hashing moved
+                // into the passes that first read the outputs: the scan after
+                // the load at 0.53x and the point reads a tenth slower, four
+                // reps of four (`pair.sh supdb supdb-keyfirstread 3000000
+                // --reps 4`, at `7f08d09`).
+                KeyCheck::AtOpen,
+                &self.shared.store_checks,
+            )?;
+            self.count_install(&out);
+            // The key sequence of the partition this output rewrote, where
+            // the merge wrote it no key that partition did not hold and it
+            // holds as many: within one partition's fences every key a
+            // partition held was that partition's, so the output's keys are
+            // among its keys, and as many of them are all of them
+            // (`Options::identity_by_keys`). The partition at the output's
+            // fences is the one it rewrote, the partitions tiling the keys;
+            // a piece cut at the same fences is not a partition.
+            if self.opts.identity_by_keys && kept_keys.contains(name) {
+                let rewrote = self.segs().iter().find(|a| {
+                    a.level > 0
+                        && a.lo == out.lo
+                        && a.hi == out.hi
+                        && a.blob.keys() == out.blob.keys()
+                });
+                if let Some(a) = rewrote {
+                    out.keyseq = a.keyseq;
+                    kept_seqs += 1;
+                }
+            }
+            merged.push(std::sync::Arc::new(out));
+        }
+        if kept_seqs > 0 {
+            SealCounts::add(&self.shared.seal_counts.keyseqs_kept, kept_seqs);
+        }
+        // Partitions first (older, disjoint), then whatever L0 arrived
+        // while the merge ran, oldest to newest.
+        merged.extend(kept);
+        self.rank_before_publish(&merged)?;
+        self.publish_segs(merged);
+        self.publish()?;
+        // The outputs' files built at their finish
+        // (`Options::zpages_build_at_finish`) may cover the keys the attach
+        // needs: the reading that refused it is dropped where they do.
+        self.z_prebuilt_landed();
+        for name in &inputs {
+            self.retire_seg(name);
+        }
+        SealCounts::add(&self.shared.seal_counts.merges, 1);
+        self.shared
+            .seal_counts
+            .merge_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Dropping a `Db` without `close` commits nothing more: what is staged
+/// is lost, what is committed stays where its policy put it, and under
+/// `SyncPolicy::Explicit` what the log holds goes to its file, unsynced.
+/// The store's threads, the seal's and the segment work's among them, are
+/// joined before the drop returns, so nothing of the store writes the
+/// directory under whoever opens it next. A store left as a crash leaves
+/// it is `Db::crash`'s.
+impl Drop for Db {
+    fn drop(&mut self) {
+        let _op = self.op();
+        // A test's holds on the seal thread, on the form's builder, on the
+        // upkeep thread, on a landing's swap or a look, and on the merges
+        // are lifted: the close joins the threads they hold, and a test
+        // that failed under a hold hung here in the builder's join before
+        // the second was, and in the upkeep thread's before the third and
+        // fourth were.
+        self.shared.seal_hold.store(0, AtomicOrdering::Release);
+        self.shared.merge_hold.store(0, AtomicOrdering::Release);
+        self.shared.zbuild_hold.store(0, AtomicOrdering::Release);
+        self.shared.upkeep_hold_at.store(0, AtomicOrdering::Release);
+        self.shared.kept_hold.store(0, AtomicOrdering::Release);
+        self.shared
+            .spare_named_hold
+            .store(false, AtomicOrdering::Release);
+        self.stop_upkeep();
+        self.stop_trimmer();
+        self.stop_ahead();
+        // The segment work's stop joins every seal and merge in flight,
+        // which run to their end, and this operation is pinned across it:
+        // a wait, with nothing of the store's files lent to this thread
+        // (`Reader::unlent`). Left as a reader's pin it kept the store's
+        // cache under a cipher from giving anything back for as long as
+        // the merges ran, while they read their inputs into it a breath
+        // at a time (`pager::Hold::rest`): a store of five million keys
+        // under a bound of 640 MiB, dropped with two merges running, sat
+        // at its group's limit for seven seconds and was killed there.
+        match &mut self.maint {
+            MaintHome::Here(m) => {
+                // What the stop reads of the store it reads inside an
+                // operation of the segment work's own (`Maint::stop`).
+                let _waits = self.r.unlend();
+                m.stop()
+            }
+            MaintHome::Away(a) => {
+                self.r
+                    .shared
+                    .maint_stop
+                    .store(true, AtomicOrdering::Release);
+                drop(a.tx.take());
+                if let Some(t) = &a.thread {
+                    t.unpark();
+                }
+                if let Some(h) = a.handle.take() {
+                    let _ = self.r.unlent(|| h.join());
+                }
+            }
+        }
+        // A store closed leaves no file made ahead for a run
+        // (`Options::run_spare`): behind the join above, after which no
+        // turn of the segment work can offer one.
+        if self.shared.spare_run_off.load(AtomicOrdering::Acquire) {
+            let was = std::mem::replace(&mut *self.shared.run_spare(), RunSpare::Off);
+            if let RunSpare::Ready(id) | RunSpare::Made(id) = was {
+                let _ = vault::remove_file(Db::direct_tmp(&self.dir, id));
+            }
+        }
+        // Behind the segment work's last landing: what the log still
+        // holds that a durable segment covers is dropped here, and the
+        // rest goes to the file as the log itself drops
+        // (`SyncPolicy::Explicit`), so a store flushed and closed writes
+        // none of what its flush made durable.
+        self.log_trim();
+        // The guards of this store's names are its files' now: the next
+        // open finds them beside their files and keeps them again.
+        vault::forget_guards(&self.dir);
+    }
+}

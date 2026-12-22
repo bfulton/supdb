@@ -1,0 +1,183 @@
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+use std::sync::Arc;
+
+/// An item that records its own drop, so a double free or a leak is a
+/// count that is not one.
+struct Tracked(Arc<Vec<AtomicU8>>, usize);
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.0[self.1].fetch_add(1, SeqCst);
+    }
+}
+
+/// Four threads push while two sweep with an oldest epoch that moves
+/// forward: nothing is dropped before the epoch passes it, nothing
+/// twice, and everything by the last sweep or the list's own drop.
+#[test]
+fn a_retire_list_frees_each_item_once_and_never_early() {
+    const PER: usize = 20_000;
+    let drops: Arc<Vec<AtomicU8>> = Arc::new((0..4 * PER).map(|_| AtomicU8::new(0)).collect());
+    let list = Arc::new(super::RetireList::<Tracked>::new());
+    let oldest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut pushers = Vec::new();
+    for t in 0..4 {
+        let (list, drops) = (list.clone(), drops.clone());
+        pushers.push(std::thread::spawn(move || {
+            for i in 0..PER {
+                let id = t * PER + i;
+                // Epochs from 1 up, so the item for `id` may go once
+                // the oldest pinned epoch reaches `i + 1`.
+                list.push(i as u64 + 1, Tracked(drops.clone(), id));
+            }
+        }));
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut sweepers = Vec::new();
+    for _ in 0..2 {
+        let (list, drops, oldest, stop) =
+            (list.clone(), drops.clone(), oldest.clone(), stop.clone());
+        sweepers.push(std::thread::spawn(move || {
+            while !stop.load(SeqCst) {
+                let o = oldest.load(SeqCst);
+                list.sweep(|_| o);
+                // Nothing retired past what this sweep was told is
+                // dropped, by it or by another sweep told less.
+                for (id, d) in drops.iter().enumerate() {
+                    let epoch = (id % PER) as u64 + 1;
+                    let n = d.load(SeqCst);
+                    assert!(n <= 1, "item {id} dropped {n} times");
+                    if epoch > oldest.load(SeqCst) {
+                        assert_eq!(n, 0, "item {id} dropped before its epoch");
+                    }
+                }
+            }
+        }));
+    }
+    for e in (0..=PER as u64).step_by(997) {
+        oldest.store(e, SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    for p in pushers {
+        p.join().unwrap();
+    }
+    stop.store(true, SeqCst);
+    for s in sweepers {
+        s.join().unwrap();
+    }
+    list.sweep(|_| PER as u64 / 2);
+    let live = list.len();
+    let dropped = drops.iter().filter(|d| d.load(SeqCst) == 1).count();
+    assert_eq!(
+        live + dropped,
+        4 * PER,
+        "every item is in the list or dropped"
+    );
+    drop(list);
+    assert!(
+        drops.iter().all(|d| d.load(SeqCst) == 1),
+        "the list's drop frees the rest, once each"
+    );
+}
+
+/// A sweep that put an item back looks at the pins again where another
+/// sweep came while it held the list. The first sweep here reads the
+/// one reader pinned before the item's epoch and is held with the list
+/// in hand; the reader leaves and sweeps for itself, which finds
+/// nothing; the first, let go, puts the item back, reads that a sweep
+/// was counted meanwhile and sweeps again, past the unpin. Put back
+/// and left, the item stood until the next sweep of anyone, and a
+/// store gone quiet makes none.
+#[test]
+fn a_sweep_looks_again_where_another_came_while_it_held_the_list() {
+    use std::sync::atomic::AtomicBool;
+    let wait = std::time::Duration::from_secs(60);
+    let drops: Arc<Vec<AtomicU8>> = Arc::new(vec![AtomicU8::new(0)]);
+    let list = Arc::new(super::RetireList::<Tracked>::new());
+    list.push(5, Tracked(drops.clone(), 0));
+    // The one reader, pinned at 4: before the item's epoch.
+    let pinned = Arc::new(AtomicBool::new(true));
+    fn oldest(pinned: &AtomicBool) -> u64 {
+        if pinned.load(SeqCst) {
+            4
+        } else {
+            u64::MAX
+        }
+    }
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let looks = Arc::new(AtomicU8::new(0));
+    let first = {
+        let (list, pinned, looks) = (list.clone(), pinned.clone(), looks.clone());
+        std::thread::spawn(move || {
+            list.sweep(|_| {
+                let seen = oldest(&pinned);
+                // Held with the list in hand and the pins read, at
+                // the first look alone.
+                if looks.fetch_add(1, SeqCst) == 0 {
+                    held.send(()).unwrap();
+                    gone.recv_timeout(wait).expect("let go");
+                }
+                seen
+            });
+        })
+    };
+    is_held
+        .recv_timeout(wait)
+        .expect("the first sweep read the pins");
+    // The reader leaves, and sweeps for itself.
+    pinned.store(false, SeqCst);
+    list.sweep(|_| oldest(&pinned));
+    assert_eq!(
+        (list.len(), drops[0].load(SeqCst)),
+        (1, 0),
+        "premise: the item is in the first sweep's hands, and the reader's own sweep freed nothing"
+    );
+    assert_eq!(
+        list.found_taken.load(SeqCst),
+        1,
+        "the reader's sweep counted that it found the list taken"
+    );
+    go.send(()).unwrap();
+    first.join().unwrap();
+    assert_eq!(looks.load(SeqCst), 2, "the first sweep read the pins again");
+    assert_eq!(
+        (list.len(), drops[0].load(SeqCst)),
+        (0, 1),
+        "the item is freed, with no sweep after the two"
+    );
+}
+
+/// Four threads look up and fill the same ids at once: every lookup
+/// that finds an entry finds that id's value, and the cache's drop
+/// frees every entry, the duplicates two misses made included.
+#[test]
+fn an_id_cache_answers_each_id_with_its_own_value() {
+    let cache = Arc::new(super::IdCache::<(u64, Vec<u8>)>::default());
+    let mut hs = Vec::new();
+    for t in 0..4u64 {
+        let cache = cache.clone();
+        hs.push(std::thread::spawn(move || {
+            for round in 0..2000u64 {
+                let id = (round * 7 + t) % 97;
+                match cache.get(id) {
+                    Some(v) => assert_eq!(v.0, id, "id {id} answered with {}", v.0),
+                    None => cache.put(id, Arc::new((id, vec![id as u8; 16]))),
+                }
+            }
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    for id in 0..97 {
+        assert_eq!(cache.get(id).map(|v| v.0), Some(id));
+    }
+    let probe = cache.get(3).unwrap();
+    drop(cache);
+    assert_eq!(
+        Arc::strong_count(&probe),
+        1,
+        "the cache's drop gave up its references"
+    );
+}

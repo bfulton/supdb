@@ -1332,8 +1332,87 @@ struct Hit {
     code: String,
 }
 
+/// The engine's module as one text: `src/db.rs` with its parts and its tests' modules (`#[path]`) in it,
+/// each taken out of `src`. A part is a file and not a wall: it sees all of
+/// `db` and `db` all of it, by a `pub(super)` on every item, which is what a
+/// private item of the one module was, so the text is read without them. A
+/// gate over the engine is then of the module, whichever file a line is in.
+fn one_engine(src: &mut BTreeMap<String, String>) {
+    let mut root = src["src/db.rs"].clone();
+    let from = root
+        .find("// The engine, by part.")
+        .expect("src/db.rs: the parts' declarations");
+    let len = root[from..].find("\n\n").expect("the end of them") + 1;
+    let decls: String = root.drain(from..from + len).collect();
+    let names: Vec<&str> = decls
+        .lines()
+        .filter(|l| !l.starts_with("//"))
+        .map(|l| {
+            l.strip_prefix("mod ")
+                .and_then(|l| l.strip_suffix(';'))
+                .unwrap_or_else(|| panic!("src/db.rs: {l}: among the parts' declarations"))
+        })
+        .collect();
+    // What the engine takes from its parts it has already, in one text.
+    for name in &names {
+        for vis in ["", "pub ", "pub(crate) "] {
+            root = root.replace(&format!("\n{vis}use {name}::*;\n"), "\n");
+        }
+    }
+    assert!(names.len() > 20, "src/db.rs: the parts found: {names:?}");
+    let mut parts = String::new();
+    for name in &names {
+        let text = src
+            .remove(&format!("src/db/{name}.rs"))
+            .unwrap_or_else(|| panic!("src/db/{name}.rs: a part with no file"));
+        let (_, body) = text
+            .split_once("\nuse super::*;\n")
+            .unwrap_or_else(|| panic!("src/db/{name}.rs: a part begins with `use super::*;`"));
+        let body = body
+            .replace("pub(super) ", "")
+            .replace("pub(in crate::db)", "pub(super)");
+        parts.push_str(&body);
+    }
+    let mut out = String::new();
+    let mut lines = root.lines();
+    while let Some(l) = lines.next() {
+        let Some(file) = l
+            .strip_prefix("#[path = \"db/")
+            .and_then(|l| l.strip_suffix("\"]"))
+        else {
+            out.push_str(l);
+            out.push('\n');
+            continue;
+        };
+        let name = lines
+            .next()
+            .and_then(|m| m.strip_prefix("mod ")?.strip_suffix(';'))
+            .unwrap_or_else(|| panic!("src/db/{file}: a path with no module under it"));
+        let text = src
+            .remove(&format!("src/db/{file}"))
+            .unwrap_or_else(|| panic!("src/db/{file}: a module with no file"));
+        out.push_str(&format!("mod {name} {{\n"));
+        for t in text.lines() {
+            if !t.is_empty() {
+                out.push_str("    ");
+                out.push_str(t);
+            }
+            out.push('\n');
+        }
+        out.push_str("}\n");
+    }
+    out.push_str(&parts);
+    src.insert("src/db.rs".to_string(), out);
+}
+
+/// `one_engine`'s text alone.
+fn engine_text() -> String {
+    sources(&root()).remove("src/db.rs").expect("src/db.rs")
+}
+
 /// The files the wall reads: every file under `src/`, by its path, a file
-/// that is not UTF-8 read lossily (only a `.rs` file may be there).
+/// that is not UTF-8 read lossily (only a `.rs` file may be there), the
+/// engine's parts read as the one module they are (`one_engine`).
 fn sources(root: &Path) -> BTreeMap<String, String> {
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<String, String>) {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -1357,6 +1436,7 @@ fn sources(root: &Path) -> BTreeMap<String, String> {
     }
     let mut out = BTreeMap::new();
     walk(&root.join("src"), root, &mut out);
+    one_engine(&mut out);
     out
 }
 
@@ -6614,7 +6694,7 @@ fn racy_check(db_rs: &str) -> Result<(), String> {
 
 #[test]
 fn the_sequence_locks_copies_are_atomic_on_both_sides() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     if let Err(e) = racy_check(&text) {
         panic!("{e}\nEach copy of a value a shared table overwrites in place is made by its atomic copy (US-1).");
     }
@@ -6666,7 +6746,7 @@ fn sb_release_check(db_rs: &str) -> Result<(), String> {
 
 #[test]
 fn a_snapshots_release_and_the_quiet_sweeps_look_stay_sequentially_consistent() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     if let Err(e) = sb_release_check(&text) {
         panic!("{e}\nThe release's unpin and read and the look's push and read are a store-buffering pair, each access sequentially consistent.");
     }
@@ -6696,7 +6776,7 @@ fn quiet_look_barrier_check(db_rs: &str) -> Result<(), String> {
 
 #[test]
 fn the_quiet_sweeps_look_fences_for_the_pins_it_reads() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     if let Err(e) = quiet_look_barrier_check(&text) {
         panic!("{e}\nUnder fenced pins the look's barrier is what makes a read's pin seen (db::quiet_litmus).");
     }
@@ -6705,7 +6785,7 @@ fn the_quiet_sweeps_look_fences_for_the_pins_it_reads() {
 /// The check's red input: the look's barrier taken away.
 #[test]
 fn a_quiet_look_without_its_barrier_fails() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     let from = "    rd.sync_pins();\n    if rd.read_in_flight(below, snapshot) {";
     assert_eq!(text.matches(from).count(), 1, "the red input's text, once");
     let e = quiet_look_barrier_check(&text.replacen(
@@ -6721,7 +6801,7 @@ fn a_quiet_look_without_its_barrier_fails() {
 /// failure naming that site.
 #[test]
 fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     let swaps = [
         (
             "Readers::unpin_snapshot",
@@ -6764,7 +6844,7 @@ fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
 /// plain one it replaced, and a plain copy added beside one.
 #[test]
 fn a_plain_copy_at_a_sequence_locks_site_fails() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     let swaps = [
         (
             "unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) }",
@@ -6854,7 +6934,7 @@ fn writer_keys_check(db_rs: &str) -> Result<(), String> {
 
 #[test]
 fn the_writers_key_is_made_where_a_store_is_and_nowhere_else() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     if let Err(e) = writer_keys_check(&text) {
         panic!("{e}\nA store's writer key is made once, by the code that makes the store (`WriterKey`).");
     }
@@ -6864,7 +6944,7 @@ fn the_writers_key_is_made_where_a_store_is_and_nowhere_else() {
 /// in the open, and a test's proof in the library's code.
 #[test]
 fn a_writers_key_made_elsewhere_fails() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     let at = "    pub fn stats(&self) -> ReaderStats {\n";
     assert_eq!(text.matches(at).count(), 1, "the red input's anchor");
     let elsewhere = text.replacen(
@@ -7129,7 +7209,7 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
 
 #[test]
 fn every_read_of_the_stores_records_ends_in_the_caches_check() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     if let Err(e) = read_ends_check(&text) {
         panic!(
             "{e}\nIn a store under a cipher a read's answer goes through the read's end \
@@ -7146,7 +7226,7 @@ fn every_read_of_the_stores_records_ends_in_the_caches_check() {
 /// and a listed read the tree no longer has.
 #[test]
 fn a_read_that_does_not_end_in_the_caches_check_fails() {
-    let text = std::fs::read_to_string(root().join("src/db.rs")).unwrap();
+    let text = engine_text();
     let swaps: &[(&str, &str, &str)] = &[
         (
             "            self.end_slow(read)\n",

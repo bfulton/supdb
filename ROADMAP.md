@@ -2246,21 +2246,6 @@ such citation to its commit.
 
 ### Code and its documentation
 
-- [ ] **`src/db.rs` in modules.** The engine is one file of sixty-six
-  thousand lines, five thousand of them its unit tests. A split changes
-  nothing a store does and was put after the first tag (the owner,
-  2026-11-29), to go with the store in one file, which reshapes the log
-  and the door's side of it anyway. What moves with it: `cost` compares by
-  a function's name, and eighty-six lines of `scripts/cost-hot.txt` name an
-  item of `supdb::db`, so a file of renames read by `scripts/cost-diff.py`,
-  with a red input of its own, lands before anything moves; the wall's list
-  is kept by file, and its two hundred and thirty-two rows for `src/db.rs`
-  follow their code; `scripts/cost-red.sh` and the checks of
-  `tests/source.rs` that read the file by name follow it in the same
-  commit. Done when no file of the engine holds more than one of its parts
-  (the log, the tables, the segment writer, the reader, the writer, the
-  segment work), `cost` reads green by the renames with no count moved, and
-  the gate passes.
 - [ ] **The stride readers' borrow held by its type.** Under a cipher the
   stride form's readers index a borrow that spans the store cache's whole
   range, among pages other threads fill, so it is sound because each page is
@@ -2300,23 +2285,3 @@ such citation to its commit.
   segments full throughout hold the reader of a full record that would have
   been compact. Done when the option is out, or a test reads a segment that
   holds both.
-- [ ] **Doc comments that describe the forms' and the reader's old shape.**
-  `ZPages::Always` and `Options::zpages` say a scan of a covered partition
-  walks the raw form, where `Reader::part_scan_z` serves it from the form
-  file; the header of `src/db/zpages.rs` says the module waits for a
-  reader of the form file, and its stride table gives version 1's regions
-  alone. In `src/blob.rs`, `index_checksummed` names an in-place index
-  that carries no row, where a section that names none is refused;
-  `Super::log_off` names `Store::close`, which is gone; and `ranges_for`
-  says a plan's unit is the stored block, where `chunk_span` plans the
-  chunks a run spans. Done when each says what the code does.
-- [ ] **Code comments that cite figures no document holds.** Comments
-  repointed to `docs/measurements.md` cite figures it does not hold, for
-  want of a command or a commit: `src/db/zselect.rs` (the banked rung's
-  rates, and "rounds them to 54 thousand"), `src/db.rs` at
-  `compact_records` and `write_piece` ("has the figures"), the doc
-  comments of `recycle_wal`, `forms_convert_yield` and
-  `UPKEEP_ALERT_POLL_US`, `src/flatindex.rs` (C at 0.85x),
-  `bench/examples/zsize.rs`, `bench/examples/formfit.rs`, and
-  `tests/alloc_peaks.rs`. Done when each figure is cited as a command at
-  a commit or taken out of the comment.

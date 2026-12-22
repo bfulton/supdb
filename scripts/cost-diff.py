@@ -159,8 +159,20 @@ def strip_generics(s):
     return "".join(out).replace("::::", "::")
 
 
+def parts():
+    """The files `src/db.rs` hands all of back (`pub use part::*;`): a
+    function is the engine's, `supdb::db::f`, whichever of them it is in, so
+    that one moved between files is one function on both sides."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "..", "src", "db.rs")) as f:
+        return re.findall(r"^pub use (\w+)::\*;$", f.read(), re.M)
+
+
+PART = re.compile(r"\bdb::(?:" + "|".join(parts()) + r")::")
+
+
 def canon(name):
-    s = strip_generics(name.strip()).rstrip(":")
+    s = PART.sub("db::", strip_generics(name.strip()).rstrip(":"))
     m = re.match(r"^<([^<> ]+)(?: as [^<>]+)?>::(.*)$", s)
     return m.group(1) + "::" + m.group(2) if m else s
 

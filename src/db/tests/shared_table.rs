@@ -1,0 +1,2382 @@
+use super::{
+    slot_of, BlockShape, LeanRead, LeanWrite, MemTable, Readers, SharedRmw, SharedWrite,
+    TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, SLOT_TENTATIVE,
+};
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
+
+thread_local! {
+    /// A test's: how long this thread's shared inserts wait between
+    /// claiming an entry's number and writing the entry, the window in
+    /// which the slab's length must not pass the number.
+    static HOLD_AFTER_CLAIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's: a gate this thread's shared inserts wait at between
+    /// claiming an entry's number and writing the entry, until the test
+    /// opens it (`ClaimGate`). A state held, where `HOLD_AFTER_CLAIM`
+    /// only widens a window.
+    static CLAIM_GATE: std::cell::RefCell<Option<std::sync::Arc<ClaimGate>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A gate a writer waits at after its claim, opened by the test once it
+/// has looked at the state the claim left. The wait is bounded, so a
+/// test that never opens it ends red rather than hanging.
+#[derive(Default)]
+struct ClaimGate {
+    open: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+impl ClaimGate {
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+
+    fn wait(&self) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            let left = limit.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "a claim gate the test never opened");
+            open = self.wake.wait_timeout(open, left).unwrap().0;
+        }
+    }
+}
+
+thread_local! {
+    /// The tables this thread's test makes lay their keys as records
+    /// (`MemTable::records`): each test of a writer's path runs once as
+    /// entries and once as records (`as_records`).
+    static RECORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `test` with this thread's tables made as records.
+fn as_records(test: fn()) {
+    RECORDS.with(|r| r.set(true));
+    test();
+}
+
+thread_local! {
+    /// The tables this thread's test makes leave the slab's length to
+    /// its readers: each test of the
+    /// length runs once as inserts carry it and once as walks do
+    /// (`as_lazy`).
+    static LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `test` with this thread's tables made as records whose length their
+/// readers carry.
+fn as_lazy(test: fn()) {
+    RECORDS.with(|r| r.set(true));
+    LAZY.with(|r| r.set(true));
+    test();
+}
+
+thread_local! {
+    /// A test's: run once between a lean read's copy of a value and its
+    /// second reading of the record's lock (`MemTable::lean_read`), the
+    /// window an overwrite must send the read round again from.
+    static LEAN_COPIED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam in `MemTable::lean_read`; see `LEAN_COPIED`.
+pub(super) fn lean_copied() {
+    if let Some(f) = LEAN_COPIED.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
+thread_local! {
+    /// A test's: this thread's closures leave their stripe's mark
+    /// standing past their return (`stripe_unmark`), as a change that
+    /// moved a write ahead of the clear would, for the guard at each
+    /// write under the hold (`stripe_writes`) to refuse.
+    static CLEAR_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A test's seam in `stripe_unmark`; see `CLEAR_LATE`.
+pub(super) fn clear_late() -> bool {
+    CLEAR_LATE.with(|c| c.get())
+}
+
+/// A test's seam in `insert_shared`; see `HOLD_AFTER_CLAIM`.
+pub(super) fn hold_after_claim() {
+    let us = HOLD_AFTER_CLAIM.with(|h| h.get());
+    if us > 0 {
+        std::thread::sleep(std::time::Duration::from_micros(us));
+    }
+    if let Some(gate) = CLAIM_GATE.with(|g| g.borrow().clone()) {
+        gate.wait();
+    }
+}
+
+thread_local! {
+    /// The readers this thread's test starts read nothing until a writer
+    /// waits for them (`Beside::reader`, `readers_held_off`): the phase
+    /// in which a test whose writers waited for no reader has its
+    /// readers read nothing.
+    static HELD_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `test` with its readers held off until a writer first waits for them.
+fn readers_held_off(test: fn()) {
+    HELD_OFF.with(|h| h.set(true));
+    test();
+}
+
+/// What holds a test's writes beside its readers' reads. Each reader
+/// says what it has read so far after every pass over the keys, and each
+/// writer waits, at every stretch of its writes, until every reader has
+/// read more than at the writer's last wait (`another`): so every
+/// stretch of every writer's has a read of every reader's after it. The
+/// readers were threads no writer waited for, read until the writers
+/// were done, and a reader whose thread got no core before then looked
+/// at the stop before its first read and read nothing: three readers
+/// and four writers on a hosted runner's three cores, beside the other
+/// tests' threads.
+struct Beside {
+    read: Vec<std::sync::atomic::AtomicU64>,
+    ended: Vec<std::sync::atomic::AtomicBool>,
+    held_off: std::sync::atomic::AtomicBool,
+}
+
+/// A reader's thread, running: dropped at its end, by its return or a
+/// failure of its own, so that no writer waits on a reader that is gone.
+struct Reading<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+impl Beside {
+    fn new(readers: usize) -> Beside {
+        Beside {
+            read: (0..readers).map(|_| Default::default()).collect(),
+            ended: (0..readers).map(|_| Default::default()).collect(),
+            held_off: HELD_OFF.with(|h| h.get()).into(),
+        }
+    }
+
+    /// Reader `r`'s start, before its first read: where the test holds
+    /// its readers off, it waits here for a writer's first wait, or for
+    /// the stop where no writer waits at all.
+    fn reader(&self, r: usize, stop: &std::sync::atomic::AtomicBool) -> Reading<'_> {
+        while self.held_off.load(Relaxed) && !stop.load(Relaxed) {
+            std::thread::yield_now();
+        }
+        Reading(&self.ended[r])
+    }
+
+    /// What reader `r` has read so far, said after each of its passes.
+    fn read(&self, r: usize, so_far: u64) {
+        self.read[r].store(so_far, Relaxed);
+    }
+
+    /// A writer's wait: until every reader has read more than at this
+    /// writer's last wait, whose counts `seen` carries, zeros before the
+    /// first. A reader that has ended is not waited for; its join says
+    /// how it ended.
+    fn another(&self, seen: &mut [u64]) {
+        self.held_off.store(false, Relaxed);
+        for (r, seen) in seen.iter_mut().enumerate() {
+            while self.read[r].load(Relaxed) == *seen && !self.ended[r].load(Relaxed) {
+                std::thread::yield_now();
+            }
+            *seen = self.read[r].load(Relaxed);
+        }
+    }
+}
+
+fn table(cap: usize) -> MemTable {
+    shaped(cap, false)
+}
+
+fn shaped(cap: usize, recycles: bool) -> MemTable {
+    MemTable::new_shared(
+        BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        },
+        cap,
+        0,
+        recycles,
+        true,
+        RECORDS.with(|r| r.get()),
+        false,
+        false,
+        LAZY.with(|r| r.get()),
+    )
+    .unwrap()
+}
+
+/// A table of records whose puts overwrite in place, recycling what a
+/// put of another length replaces.
+fn rewriting(cap: usize) -> MemTable {
+    MemTable::new_shared(
+        BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        },
+        cap,
+        0,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+    )
+    .unwrap()
+}
+
+/// The key's values, oldest first, and whether a tombstone ends them,
+/// copied under the record's lock (`MemTable::copy_chain`).
+fn copied(m: &MemTable, k: &[u8]) -> Option<(Vec<Vec<u8>>, bool)> {
+    let (_, e) = m.probe_entry(m.hash(k), k)?;
+    let mut c = super::ChainCopy::default();
+    let tomb = m.copy_chain(e, &mut c);
+    Some((c.values().map(|v| v.to_vec()).collect(), tomb))
+}
+
+fn key(i: u64) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    k[..8].copy_from_slice(&i.to_be_bytes());
+    k[8..].copy_from_slice(b"sharedkk");
+    k
+}
+
+/// The key's head value, `None` for a key the table does not hold and
+/// `Some(None)` for one a tombstone ends.
+fn head_value(m: &MemTable, k: &[u8]) -> Option<Option<Vec<u8>>> {
+    let (_, e) = m.probe_entry(m.hash(k), k)?;
+    let head = MemTable::head(e);
+    if m.is_tomb(head) {
+        return Some(None);
+    }
+    Some(Some(m.value_at(head as usize).to_vec()))
+}
+
+/// The chunks of the key's chain, tombstones and values both.
+fn chain_len(m: &MemTable, k: &[u8]) -> usize {
+    let (_, e) = m.probe_entry(m.hash(k), k).expect("the key is there");
+    let (mut at, mut n) = (MemTable::head(e), 0);
+    while at != NO_CHUNK {
+        n += 1;
+        at = m.chunk_prev(at);
+    }
+    n
+}
+
+/// A pin in a chunk past the reader table's first array is found by
+/// every sweep's walk: the epochs' alone (`oldest_pinned`, which the
+/// tables' retired indexes and recycled ranges wait out), the walk that
+/// remembers its slot (`oldest_for`), and the cipher's (`oldest_lent`);
+/// and once it unpins, by none. The other slots are given back first,
+/// so that the pin is the only one.
+#[test]
+fn a_pin_past_the_tables_first_array_holds_every_sweep() {
+    let rd = Readers::new(false);
+    let mut held = Vec::new();
+    while held.len() < super::READER_SLOTS * 2 + 3 {
+        held.push(rd.claim().expect("a slot"));
+    }
+    let past = held.pop().unwrap();
+    assert!(
+        past >= super::TABLE_FIXED + super::READER_SLOTS,
+        "premise: a slot of the second chunk, {past}"
+    );
+    for s in held {
+        rd.release(s);
+    }
+    rd.pin(past);
+    let e = rd.epoch.load(Acquire);
+    rd.bump();
+    rd.bump();
+    assert_eq!(rd.oldest_pinned(), e);
+    assert_eq!(rd.walk_pins_at(), (e, past));
+    assert_eq!(rd.oldest_for(u64::MAX), e);
+    assert_eq!(rd.oldest_lent(), e);
+    rd.unpin(past);
+    assert_eq!(rd.oldest_pinned(), u64::MAX);
+    assert_eq!(rd.oldest_for(u64::MAX), u64::MAX);
+    rd.release(past);
+}
+
+/// `f` run on a thread of its own, its answer awaited for a minute: a
+/// test of a wait that must not happen ends as a failure where the wait
+/// is for good, not as the test binary's hang.
+fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+        Ok(Ok(v)) => v,
+        Ok(Err(p)) => std::panic::resume_unwind(p),
+        Err(_) => panic!("{what}: still waiting a minute on"),
+    }
+}
+
+/// A write a read-modify-write's closure makes under the hold it runs
+/// inside is refused, and a read there is served the chain as it lies.
+/// In a table that does not rewrite, the stripe a key's entry number
+/// names (`SHARED_STRIPES`) is shared: the key the closure is given and
+/// a key whose number is a stripe's count on are both written under it,
+/// and both writes are refused, kept for the caller's answer with the
+/// words a test holds (`stripe_refusal`); neither key is written; the
+/// reads of both, which take no stripe there, read what they held. In a
+/// table of records each key has its record's lock: the closure's key's
+/// write is refused, and its reads, the lean one and the layered copy,
+/// which wait on the lock, are served the values the closure is given,
+/// on the lean path and on the layered. With the match taken out of the
+/// odd word's branches, each waits for good, and `ends` fails it.
+#[test]
+fn a_closures_write_under_its_own_hold_is_refused_and_its_read_served() {
+    use std::io::ErrorKind;
+    ends("a non-record table's closure", || {
+        let m: &'static MemTable = Box::leak(Box::new(table(16 << 20)));
+        assert!(!m.records && !m.rewrites, "the table this case is for");
+        let mut l = TableLocal::default();
+        let (a, b) = (key(0), key(super::SHARED_STRIPES as u64));
+        for i in 0..=super::SHARED_STRIPES as u64 {
+            let k = key(i);
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&k))
+                .unwrap());
+        }
+        let st = m.shared.as_deref().unwrap();
+        let lock = |k: &[u8]| {
+            let (id, e) = m.probe_entry(m.hash(k), k).unwrap();
+            m.key_cells(st, id, e).lock as *const _
+        };
+        assert_eq!(lock(&a), lock(&b), "premise: one stripe for both keys");
+        assert_ne!(lock(&a), lock(&key(1)), "and another for the next");
+        let mut seen = Vec::new();
+        let done = m.rmw_shared(&mut l, None, m.hash(&a), &a, b"second", &mut |old| {
+            let mut wl = TableLocal::default();
+            for k in [a, b] {
+                let w = SharedWrite::Put(b"inside");
+                assert!(!m.write_shared(&mut wl, None, m.hash(&k), &k, w).unwrap());
+                let e = super::stripe_refusal().expect("the refusal kept");
+                assert_eq!(e.kind(), ErrorKind::Deadlock);
+                assert_eq!(e.to_string(), super::STRIPE_HELD);
+                assert!(super::stripe_refusal().is_none(), "answered once");
+            }
+            // Another stripe's key is written beside the hold.
+            let c = key(1);
+            assert!(m
+                .write_shared(&mut wl, None, m.hash(&c), &c, SharedWrite::Put(b"c"))
+                .unwrap());
+            seen.push((old.to_vec(), head_value(m, &a), head_value(m, &b)));
+        });
+        assert!(matches!(done, SharedRmw::Whole(true)));
+        assert_eq!(
+            seen,
+            vec![(a.to_vec(), Some(Some(a.to_vec())), Some(Some(b.to_vec())))]
+        );
+        assert_eq!(head_value(m, &a), Some(Some(b"second".to_vec())));
+        assert_eq!(head_value(m, &b), Some(Some(b.to_vec())), "not written");
+        assert_eq!(head_value(m, &key(1)), Some(Some(b"c".to_vec())));
+    });
+    for layered in [false, true] {
+        ends("a table of records' closure", move || {
+            let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
+            assert!(m.records && m.rewrites, "the table this case is for");
+            let mut l = TableLocal::default();
+            let (a, c) = (key(0), key(1));
+            for k in [a, c] {
+                let w = SharedWrite::Put(&[1u8; 100]);
+                assert!(m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap());
+            }
+            let mut seen = Vec::new();
+            let mut give = |old: &[u8]| {
+                assert_eq!(lock_of(m, &a) & 1, 1, "premise: inside the hold");
+                let mut wl = TableLocal::default();
+                let w = SharedWrite::Put(&[3u8; 100]);
+                assert!(!m.write_shared(&mut wl, None, m.hash(&a), &a, w).unwrap());
+                assert_eq!(
+                    super::stripe_refusal().map(|e| e.kind()),
+                    Some(ErrorKind::Deadlock)
+                );
+                assert_eq!(
+                    m.lean_overwrite(&mut wl, m.hash(&a), &a, &[3u8; 100], None),
+                    LeanWrite::Other
+                );
+                assert!(super::stripe_refusal().is_some(), "the lean put's too");
+                let w = SharedWrite::Put(&[4u8; 100]);
+                assert!(m.write_shared(&mut wl, None, m.hash(&c), &c, w).unwrap());
+                seen.push((old.to_vec(), lean(m, &a), copied(m, &a)));
+            };
+            let h = m.hash(&a);
+            let done = if layered {
+                matches!(
+                    m.rmw_shared(&mut l, None, h, &a, &[2u8; 100], &mut give),
+                    SharedRmw::Whole(true)
+                )
+            } else {
+                m.lean_overwrite(&mut l, h, &a, &[2u8; 100], Some(&mut give)) == LeanWrite::Done
+            };
+            assert!(done, "layered {layered}");
+            let given = vec![vec![1u8; 100]];
+            assert_eq!(
+                seen,
+                vec![(
+                    given[0].clone(),
+                    ("done", given.clone()),
+                    Some((given, true))
+                )],
+                "layered {layered}"
+            );
+            assert_eq!(lean(m, &a), ("done", vec![vec![2u8; 100]]));
+            assert_eq!(lean(m, &c), ("done", vec![vec![4u8; 100]]));
+        });
+    }
+}
+
+/// The guard at every write under a hold (`stripe_writes`): with the
+/// closure's mark left standing past its return, as a change that moved
+/// a write ahead of the clear would leave it (`CLEAR_LATE`), the write
+/// is refused before a byte of it, on the layered path of both tables
+/// and on the lean one.
+#[test]
+fn a_write_under_a_mark_left_standing_is_refused_by_its_guard() {
+    for (records, lean_path) in [(false, false), (true, false), (true, true)] {
+        let m = if records {
+            rewriting(1 << 20)
+        } else {
+            table(1 << 20)
+        };
+        let mut l = TableLocal::default();
+        let k = key(9);
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
+            .unwrap());
+        CLEAR_LATE.with(|c| c.set(true));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let h = m.hash(&k);
+            if lean_path {
+                m.lean_overwrite(&mut l, h, &k, &[2u8; 100], Some(&mut |_| ()));
+            } else {
+                m.rmw_shared(&mut l, None, h, &k, &[2u8; 100], &mut |_| ());
+            }
+        }));
+        CLEAR_LATE.with(|c| c.set(false));
+        super::stripe_unmark();
+        let p = caught.expect_err("the guard fired");
+        let said = p
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(
+            said.contains("a write under a stripe while a closure's mark still names it"),
+            "records {records} lean {lean_path}: {said}"
+        );
+    }
+}
+
+/// A closure that panics inside the layered read-modify-write of a
+/// table that does not rewrite, past the chunk laid for the put and
+/// before the head moves to it: the key's stripe is given back as it
+/// was taken and the head stays, and the same call with a closure that
+/// returns is made.
+#[test]
+fn a_closure_that_panics_inside_a_layered_rmw_gives_the_stripe_back() {
+    let m = table(1 << 20);
+    assert!(!m.rewrites, "the table this path is for");
+    let mut l = TableLocal::default();
+    let k = key(7);
+    let h = m.hash(&k);
+    assert!(m
+        .write_shared(&mut l, None, h, &k, SharedWrite::Put(b"first"))
+        .unwrap());
+    let st = m.shared.as_deref().unwrap();
+    let (id, e) = m.probe_entry(h, &k).unwrap();
+    let lock = m.key_cells(st, id, e).lock;
+    let before = lock.load(Acquire);
+    assert_eq!(before & 1, 0);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m.rmw_shared(&mut l, None, h, &k, b"second", &mut |old| {
+            assert_eq!(old, b"first");
+            std::panic::panic_any("the closure's")
+        });
+    }));
+    assert_eq!(
+        caught.unwrap_err().downcast_ref::<&str>().copied(),
+        Some("the closure's")
+    );
+    assert_eq!(lock.load(Acquire), before, "the stripe as it was taken");
+    assert_eq!(head_value(&m, &k), Some(Some(b"first".to_vec())));
+    let mut got = Vec::new();
+    let done = m.rmw_shared(&mut l, None, h, &k, b"second", &mut |old| {
+        got.push(old.to_vec())
+    });
+    assert!(matches!(done, SharedRmw::Whole(true)));
+    assert_eq!(got, vec![b"first".to_vec()]);
+    assert_eq!(head_value(&m, &k), Some(Some(b"second".to_vec())));
+}
+
+/// The layered read-modify-write gives a key's values oldest first and
+/// each once, however many its chain holds over its tombstone: none,
+/// one, and every count up to what the read keeps beside its lock
+/// (`LIVE_SMALL`). In both tables: one that rewrites in place, whose
+/// closure runs before the put is tried where the value lies, and one
+/// that does not, whose closure runs past the chunk laid for the put.
+/// One value more than the read keeps is no whole read (`Spread`),
+/// with nothing given and nothing put.
+#[test]
+fn a_layered_rmw_gives_every_value_once_and_oldest_first() {
+    for rewrites in [false, true] {
+        let m = if rewrites {
+            rewriting(1 << 20)
+        } else {
+            table(1 << 20)
+        };
+        assert_eq!(m.rewrites, rewrites, "the table each path is for");
+        let mut l = TableLocal::default();
+        // The key's values over its tombstone, oldest first: copied
+        // under the record's lock where the table rewrites, and read
+        // where they lie where it does not.
+        let held = |k: &[u8]| {
+            if rewrites {
+                let (values, tomb) = copied(&m, k).expect("the key is there");
+                assert!(tomb, "a put's chain ends at its tombstone");
+                return values;
+            }
+            let (_, e) = m.probe_entry(m.hash(k), k).expect("the key is there");
+            let (mut at, mut values) = (MemTable::head(e), Vec::new());
+            while !m.is_tomb(at) {
+                values.push(m.value_at(at as usize).to_vec());
+                at = m.chunk_prev(at);
+                assert_ne!(at, NO_CHUNK, "a put's chain ends at its tombstone");
+            }
+            values.reverse();
+            values
+        };
+        for n in 0..=LIVE_SMALL + 1 {
+            let k = key(n as u64);
+            let h = m.hash(&k);
+            // A put, and over it a delete or `n - 1` appends: `n`
+            // values over a tombstone, each of a length and a byte of
+            // its own.
+            let vals: Vec<Vec<u8>> = (0..n).map(|i| vec![b'a' + i as u8; 3 + i]).collect();
+            let first = vals.first().map_or(&b"gone"[..], |v| v);
+            assert!(m
+                .write_shared(&mut l, None, h, &k, SharedWrite::Put(first))
+                .unwrap());
+            if n == 0 {
+                assert!(m
+                    .write_shared(&mut l, None, h, &k, SharedWrite::Delete)
+                    .unwrap());
+            }
+            for v in vals.iter().skip(1) {
+                assert!(m
+                    .write_shared(&mut l, None, h, &k, SharedWrite::Append(v))
+                    .unwrap());
+            }
+            assert_eq!(held(&k), vals, "premise: {n} values over a tombstone");
+            let mut got = Vec::new();
+            let done = m.rmw_shared(&mut l, None, h, &k, b"the put", &mut |old| {
+                got.push(old.to_vec())
+            });
+            if n > LIVE_SMALL {
+                assert!(matches!(done, SharedRmw::Spread), "{n} values read whole");
+                assert!(got.is_empty(), "{n} values: given {}", got.len());
+                assert_eq!(held(&k), vals, "{n} values: a put with no read");
+                continue;
+            }
+            assert!(matches!(done, SharedRmw::Whole(true)), "{n} values");
+            assert_eq!(got, vals, "{n} values, rewriting {rewrites}");
+            assert_eq!(held(&k), vec![b"the put".to_vec()], "{n} values");
+        }
+        // And one value of the put's length, which a table that
+        // rewrites overwrites where it lies, after the closure.
+        let k = key(1);
+        let before = l.rewrites;
+        let mut got = Vec::new();
+        let done = m.rmw_shared(&mut l, None, m.hash(&k), &k, b"PUT two", &mut |old| {
+            got.push(old.to_vec())
+        });
+        assert!(matches!(done, SharedRmw::Whole(true)));
+        assert_eq!(got, vec![b"the put".to_vec()]);
+        assert_eq!(held(&k), vec![b"PUT two".to_vec()]);
+        assert_eq!(l.rewrites - before, u64::from(rewrites), "in place");
+    }
+}
+
+/// Eight writers released together each insert keys of their own, so
+/// that the entry numbers they claim run across several of the slab's
+/// blocks at once (`SLAB_BLOCK` entries a block), each block made by
+/// whichever claim reaches it first and every number claimed only
+/// once its block stands (`MemTable::claim_shared`): every number is
+/// written once, the slab's length reaches every number claimed, and
+/// every key is found by its entry.
+#[test]
+fn claims_across_the_slabs_blocks_under_contention_write_every_number() {
+    const WRITERS: u64 = 8;
+    const EACH: u64 = (2 * super::SLAB_BLOCK as u64 + 777) / WRITERS;
+    let m = table(1 << 30);
+    let go = std::sync::Barrier::new(WRITERS as usize);
+    std::thread::scope(|s| {
+        for w in 0..WRITERS {
+            let (m, go) = (&m, &go);
+            s.spawn(move || {
+                let mut l = TableLocal::default();
+                go.wait();
+                for i in 0..EACH {
+                    let k = key(w * EACH + i);
+                    assert!(m
+                        .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                        .unwrap());
+                }
+            });
+        }
+    });
+    let st = m.shared.as_deref().unwrap();
+    let n = (WRITERS * EACH) as usize;
+    assert!(
+        n > 2 * super::SLAB_BLOCK,
+        "the premise: claims across three blocks"
+    );
+    assert_eq!(st.claimed.load(Acquire), n, "a number a key");
+    assert_eq!(m.len(), n, "the length reaches every number claimed");
+    let mut seen = vec![false; n];
+    for id in 0..n {
+        let e = m.entry(id);
+        assert_ne!(MemTable::head(e), NO_CHUNK, "entry {id} written");
+        let k = m.key_of(e);
+        let i = u64::from_be_bytes(k[..8].try_into().unwrap()) as usize;
+        assert!(!seen[i], "key {i} entered twice");
+        seen[i] = true;
+    }
+    for i in 0..n as u64 {
+        assert_eq!(
+            head_value(&m, &key(i)),
+            Some(Some(b"v".to_vec())),
+            "key {i}"
+        );
+    }
+}
+
+/// A table refused the slab block its first entry's number falls in:
+/// the write is refused before the number is claimed, so the slab's
+/// length and the claimed count stand together and nothing waits on
+/// a number nobody can write; the table is full, the refusal kept.
+#[test]
+fn a_slab_block_refused_claims_no_number() {
+    let pool = std::sync::Arc::new(super::blocks::BlockPool::new(0, false));
+    let m = MemTable::new_shared(
+        BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: Some(pool.clone()),
+            tables: None,
+        },
+        1 << 24,
+        0,
+        false,
+        true,
+        RECORDS.with(|r| r.get()),
+        false,
+        false,
+        LAZY.with(|r| r.get()),
+    )
+    .unwrap();
+    pool.refusal.arm(super::blocks::FOR_SLAB, u8::MAX, 0, 1);
+    let mut l = TableLocal::default();
+    let k = key(7);
+    let e = m
+        .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+        .expect_err("the refusal is the write's answer");
+    assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory, "{e}");
+    assert_eq!(pool.refusal.refused(), 1, "the premise, the block refused");
+    let st = m.shared.as_deref().unwrap();
+    assert_eq!(st.claimed.load(Acquire), 0, "no number claimed");
+    assert_eq!(m.len(), 0);
+    assert!(
+        m.full() && m.shared_refusal().is_some(),
+        "full, the refusal kept"
+    );
+    assert_eq!(head_value(&m, &k), None, "nothing of the write read");
+}
+
+#[test]
+fn a_slab_block_refused_claims_no_number_as_records() {
+    as_records(a_slab_block_refused_claims_no_number);
+}
+
+/// Four writers released together put one set of keys over and over --
+/// each first round a race to make the keys' entries -- and delete some
+/// of them, while two threads read: no read sees a value that is not
+/// one write's whole (each value a run of one byte), every key ends with
+/// one entry, found once by a walk of the entries and once in the
+/// index, the slab's length reaches every entry claimed, and each key's
+/// chain holds a tombstone and a value for every put of it and a
+/// tombstone for every delete -- no write lost to another's. The
+/// writers wait for the readers at every quarter of a round (`Beside`).
+#[test]
+fn writers_on_threads_make_one_entry_a_key_and_lose_no_write() {
+    const KEYS: u64 = 2000;
+    const ROUNDS: u64 = 12;
+    const WRITERS: u64 = 4;
+    const STRETCH: u64 = KEYS / 4;
+    let m = table(256 << 20);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    // The readers that have counted a read of a written key: the run
+    // ends only once every one has, whenever the scheduler first ran
+    // it, so a reader paused past the writers' last round still reads.
+    let have_read = std::sync::atomic::AtomicUsize::new(0);
+    let go = std::sync::Barrier::new(WRITERS as usize);
+    let beside = Beside::new(3);
+    let uniform = |v: &[u8]| v.iter().all(|&b| b == v[0]);
+    std::thread::scope(|s| {
+        let readers: Vec<_> = (0..2)
+            .map(|r| {
+                let (m, stop, beside, have_read) = (&m, &stop, &beside, &have_read);
+                s.spawn(move || {
+                    let _reading = beside.reader(r, stop);
+                    let mut seen = 0u64;
+                    while !stop.load(Relaxed) {
+                        let before = seen;
+                        for i in 0..KEYS {
+                            if let Some(Some(v)) = head_value(m, &key(i)) {
+                                assert!(uniform(&v), "a value torn between two writes");
+                                seen += 1;
+                            }
+                        }
+                        if before == 0 && seen > 0 {
+                            have_read.fetch_add(1, Relaxed);
+                        }
+                        beside.read(r, seen);
+                    }
+                    seen
+                })
+            })
+            .chain(std::iter::once({
+                // A walk of the entries by number, as a snapshot's sort
+                // and a seal take them: every entry under the length is
+                // written whole.
+                let (m, stop, beside, have_read) = (&m, &stop, &beside, &have_read);
+                s.spawn(move || {
+                    let _reading = beside.reader(2, stop);
+                    let mut seen = 0u64;
+                    while !stop.load(Relaxed) {
+                        let before = seen;
+                        for id in 0..m.len() {
+                            let e = m.entry(id);
+                            let head = MemTable::head(e);
+                            assert_ne!(head, NO_CHUNK, "entry {id} unwritten");
+                            assert_eq!(m.key_of(e).len(), 16, "entry {id} half made");
+                            // The head an entry gives is a chain's: a
+                            // tombstone or one put's whole value.
+                            if !m.is_tomb(head) {
+                                let v = m.value_at(head as usize);
+                                assert!(uniform(v) && v.len() == 100, "entry {id}'s head");
+                            }
+                            seen += 1;
+                        }
+                        if before == 0 && seen > 0 {
+                            have_read.fetch_add(1, Relaxed);
+                        }
+                        beside.read(2, seen);
+                    }
+                    seen
+                })
+            }))
+            .collect();
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let (m, go, beside) = (&m, &go, &beside);
+                s.spawn(move || {
+                    let mut l = TableLocal::default();
+                    let mut read = [0u64; 3];
+                    // One writer's inserts held open between the claim
+                    // and the write, so that the walk meets numbers
+                    // claimed and not written while the others write
+                    // past them.
+                    if w == 0 {
+                        HOLD_AFTER_CLAIM.with(|h| h.set(200));
+                    }
+                    go.wait();
+                    for round in 0..ROUNDS {
+                        let v = vec![(1 + w * ROUNDS + round) as u8; 100];
+                        for i in 0..KEYS {
+                            let k = key(i);
+                            let del = i % 7 == 0 && round % 3 == 2;
+                            let w = if del {
+                                SharedWrite::Delete
+                            } else {
+                                SharedWrite::Put(&v)
+                            };
+                            assert!(
+                                m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap(),
+                                "the table filled"
+                            );
+                            // After the stretch's puts and never before
+                            // a round's first: a reader reads nothing of
+                            // a table no writer has put to.
+                            if (i + 1).is_multiple_of(STRETCH) {
+                                beside.another(&mut read);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
+        // Every reader's read of a written key waited for, then the
+        // stop: bounded, and the stop stored whatever the wait found,
+        // so a reader that never reads fails the test and parks none.
+        let all_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::bytes::wait_for("a reader read nothing", || have_read.load(Relaxed) == 3)
+        }))
+        .is_ok();
+        stop.store(true, Relaxed);
+        let reads: Vec<_> = readers.into_iter().map(|h| h.join()).collect();
+        for d in done {
+            if let Err(p) = d {
+                std::panic::resume_unwind(p);
+            }
+        }
+        for r in reads {
+            match r {
+                Ok(n) => assert!(
+                    n >= ROUNDS * (KEYS / STRETCH),
+                    "a reader read {n} times, and not once more at each of a writer's waits"
+                ),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        }
+        assert!(all_read, "a reader read nothing");
+    });
+    let st = m.shared.as_deref().unwrap();
+    assert_eq!(st.claimed.load(Acquire), KEYS as usize, "one entry a key");
+    assert_eq!(
+        m.len(),
+        KEYS as usize,
+        "the length reaches every entry claimed"
+    );
+    let mut walked = std::collections::HashSet::new();
+    for id in 0..m.len() {
+        let k = m.key_of(m.entry(id)).to_vec();
+        // The probe gives the number the walk finds the key at: a table
+        // of records names it in each record, and a scan that reads the
+        // live table by a probe's number reads that entry's values.
+        assert_eq!(
+            m.probe(m.hash(&k), &k),
+            Some(id),
+            "entry {id}'s key probes elsewhere"
+        );
+        assert!(walked.insert(k), "a key walked twice");
+    }
+    let idx = m.index().unwrap();
+    let indexed = (0..idx.slots.len())
+        .filter(|&i| idx.slots[i].load(Relaxed) != 0)
+        .count();
+    assert_eq!(indexed, KEYS as usize, "one index word a key");
+    let deletes = (ROUNDS / 3) * WRITERS;
+    for i in 0..KEYS {
+        let k = key(i);
+        let (puts, dels) = if i % 7 == 0 {
+            (ROUNDS * WRITERS - deletes, deletes)
+        } else {
+            (ROUNDS * WRITERS, 0)
+        };
+        assert_eq!(
+            chain_len(&m, &k) as u64,
+            2 * puts + dels,
+            "key {i}: a write lost"
+        );
+        if let Some(Some(v)) = head_value(&m, &k) {
+            assert!(uniform(&v) && v.len() == 100, "key {i}");
+        }
+    }
+    assert!(!m.full());
+}
+
+/// A shared table's index has the slots it was asked for, rounded up
+/// to a power of two, or where none were asked a slot for each
+/// thirty-two bytes of its cap; and the table finds itself full as its
+/// entries pass half the slots, the put that would pass it refused.
+#[test]
+fn a_shared_index_has_the_slots_it_was_asked_for_and_fills_at_half() {
+    let shape = || BlockShape {
+        index_populated: false,
+        seed: crate::db::test_seed(),
+        pool: None,
+        tables: None,
+    };
+    let asked = MemTable::new_shared(
+        shape(),
+        64 << 20,
+        5000,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(asked.index().unwrap().slots.len(), 8192);
+    let sized =
+        MemTable::new_shared(shape(), 1 << 20, 0, false, true, false, false, false, false).unwrap();
+    assert_eq!(sized.index().unwrap().slots.len(), (2 << 20) / 64);
+    let mut l = TableLocal::default();
+    let mut made = 0u64;
+    while asked
+        .write_shared(
+            &mut l,
+            None,
+            asked.hash(&key(made)),
+            &key(made),
+            SharedWrite::Put(b"v"),
+        )
+        .unwrap()
+    {
+        made += 1;
+        assert!(made <= 8192, "the index took more entries than its slots");
+    }
+    assert_eq!(made, 4096, "the entries the index held before it was full");
+    assert!(asked.full());
+}
+
+/// Two writers released together, round after round, each making one
+/// entry: once both are through, the length has reached both entries,
+/// in every round. Each stores its entry's head and then loads the
+/// other's to move the length; without the fence in `advance_shared`
+/// each may load the other's head unwritten and stop, the length one
+/// short with both written, and the next round's inserts carry it on,
+/// so it is read at every round's end.
+/// The rounds of `rounds` whose length was short at their end, the
+/// writers' `advance_shared` fenced or bare (`ADVANCE_BARE`).
+fn advance_rounds(rounds: usize, bare: bool) -> usize {
+    let m = table(64 << 20);
+    let started = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let short = std::sync::atomic::AtomicUsize::new(0);
+    let wait = |c: &std::sync::atomic::AtomicUsize, n: usize| {
+        while c.load(Acquire) < n {
+            std::hint::spin_loop();
+        }
+    };
+    std::thread::scope(|s| {
+        for t in 0..2usize {
+            let (m, started, done, short) = (&m, &started, &done, &short);
+            s.spawn(move || {
+                super::ADVANCE_BARE.with(|b| b.set(bare));
+                let mut l = TableLocal::default();
+                for r in 0..rounds {
+                    started.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    wait(started, 2 * (r + 1));
+                    let k = key((2 * r + t) as u64);
+                    assert!(m
+                        .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                        .unwrap());
+                    done.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    wait(done, 2 * (r + 1));
+                    if t == 0 && m.len() != 2 * (r + 1) {
+                        short.fetch_add(1, Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    // The last round's short length is carried by no later insert.
+    if m.len() == 2 * rounds {
+        short.load(Relaxed)
+    } else {
+        short.load(Relaxed).max(1)
+    }
+}
+
+#[test]
+fn two_writers_inserting_at_once_leave_the_length_past_both() {
+    let _alone = crate::db::spin_alone();
+    let missed = advance_rounds(200_000, false);
+    crate::db::litmus_line(&format!("advance shared: 200000 rounds, {missed} missed"));
+    assert_eq!(
+        missed, 0,
+        "rounds that left the length under both writers' entries"
+    );
+}
+
+/// The same without the fence in `advance_shared` (`ADVANCE_BARE`):
+/// each writer's store of its entry's head is a release store, which
+/// its acquiring loads of the other's head may pass on x86-64, where
+/// both are plain moves, and on aarch64 with RCpc, where the load is
+/// `ldapr`. On aarch64 without it the store is `stlr` and the load
+/// `ldar`, which ARMv8 orders: four million rounds of hosted ARM Linux
+/// showed no miss, and there the line is read and nothing asked. Runs
+/// of 200,000 rounds until one shows it, two hundred at most: hosted
+/// Apple silicon shows it about once in a million rounds (sixteen
+/// misses in the eighteen million rounds of fifteen runs of this
+/// test, the longest wait 3,200,000 rounds and one run of 4,000,000
+/// with none, which a cap of twenty runs failed), where x86-64 shows
+/// ten or more in each run; forty million rounds there are about a
+/// minute.
+/// Under qemu-user and the cover and tsan groups' instrumentation the
+/// outcome is not asked for (`supdb_emulated`, `supdb_cover`,
+/// `supdb_tsan`), and the rounds still run.
+#[test]
+fn two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short() {
+    let _alone = crate::db::spin_alone();
+    let (mut ran, mut missed) = (0, 0);
+    while missed == 0 && ran < 200 * 200_000 {
+        missed += advance_rounds(200_000, true);
+        ran += 200_000;
+    }
+    crate::db::litmus_line(&format!(
+        "advance shared bare: {ran} rounds, {missed} missed"
+    ));
+    #[cfg(all(
+        not(any(supdb_emulated, supdb_cover, supdb_tsan)),
+        any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "rcpc")
+        )
+    ))]
+    assert!(missed > 0, "the processors never showed the pair's outcome");
+}
+
+/// The slab's length waits at an entry claimed and not yet written,
+/// whatever is written past it: one writer held between its claim and
+/// its write while another makes the next entry, the length stays at
+/// the held number, and reaches both once the held writer is through.
+#[test]
+fn the_length_waits_at_an_entry_claimed_and_not_written() {
+    let m = table(64 << 20);
+    let st = m.shared.as_deref().unwrap();
+    let gate = std::sync::Arc::new(ClaimGate::default());
+    std::thread::scope(|s| {
+        let held = s.spawn(|| {
+            CLAIM_GATE.with(|g| *g.borrow_mut() = Some(gate.clone()));
+            let mut l = TableLocal::default();
+            assert!(m
+                .write_shared(
+                    &mut l,
+                    None,
+                    m.hash(&key(1)),
+                    &key(1),
+                    SharedWrite::Put(b"held")
+                )
+                .unwrap());
+        });
+        let t = std::time::Instant::now();
+        while st.claimed.load(Acquire) == 0 {
+            assert!(t.elapsed().as_secs() < 60, "the held writer never claimed");
+            std::thread::yield_now();
+        }
+        let mut l = TableLocal::default();
+        assert!(m
+            .write_shared(
+                &mut l,
+                None,
+                m.hash(&key(2)),
+                &key(2),
+                SharedWrite::Put(b"free")
+            )
+            .unwrap());
+        assert_eq!(head_value(&m, &key(2)), Some(Some(b"free".to_vec())));
+        assert_eq!(
+            m.len(),
+            0,
+            "the length passed an entry claimed and not written"
+        );
+        gate.open();
+        held.join().unwrap();
+    });
+    assert_eq!(m.len(), 2);
+    assert_eq!(head_value(&m, &key(1)), Some(Some(b"held".to_vec())));
+}
+
+/// A table that fills says so and refuses the put that found it full,
+/// writing nothing of it: the key a refused put was to make is absent,
+/// and a key a refused put was to rewrite keeps the value it had; the
+/// slab's length reaches every entry claimed.
+#[test]
+fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it() {
+    let m = table(1 << 20);
+    let mut l = TableLocal::default();
+    let v = [7u8; 200];
+    let mut made = 0u64;
+    while m
+        .write_shared(
+            &mut l,
+            None,
+            m.hash(&key(made)),
+            &key(made),
+            SharedWrite::Put(&v),
+        )
+        .unwrap()
+    {
+        made += 1;
+        assert!(made < 1 << 20, "the table never filled");
+    }
+    assert!(m.full());
+    assert_eq!(
+        head_value(&m, &key(made)),
+        None,
+        "the refused key is absent"
+    );
+    // Refused again, and promptly: the slot the refused insert claimed
+    // went back, where a word left tentative would hold a writer of the
+    // key for ever.
+    assert!(!m
+        .write_shared(
+            &mut l,
+            None,
+            m.hash(&key(made)),
+            &key(made),
+            SharedWrite::Put(&v)
+        )
+        .unwrap());
+    let w = [9u8; 200];
+    assert!(!m
+        .write_shared(&mut l, None, m.hash(&key(0)), &key(0), SharedWrite::Put(&w))
+        .unwrap());
+    assert_eq!(
+        head_value(&m, &key(0)),
+        Some(Some(v.to_vec())),
+        "the old value stands"
+    );
+    let st = m.shared.as_deref().unwrap();
+    assert_eq!(st.claimed.load(Acquire), made as usize);
+    assert_eq!(m.len(), made as usize);
+}
+
+/// A writer's own state of a table -- its reservation in the value
+/// arena and the ranges it keeps for reuse -- is of that table and no
+/// other: a table made where a freed one stood, at its address, is
+/// written as a fresh table, and every key of it reads back what its
+/// writes put. The state was keyed by the table's address, which a
+/// freeze's seal frees and the next table can take: the threaded
+/// writers' test met it one run in thirty, the writer reusing a range
+/// of the old table in the new one and a chunk's raw `prev` landing on
+/// a record's head. The two tables here stand in one allocation.
+#[test]
+fn a_writers_state_of_a_freed_table_is_not_taken_for_one_at_its_address() {
+    as_records(|| {
+        let rd = Readers::new(false);
+        let mut l = TableLocal::default();
+        let put = |m: &MemTable, l: &mut TableLocal, k: &[u8], v: &[u8]| {
+            assert!(m
+                .write_shared(l, Some(&rd), m.hash(k), k, SharedWrite::Put(v))
+                .unwrap());
+        };
+        let mut room = Box::new(std::mem::MaybeUninit::<MemTable>::uninit());
+        let a: &MemTable = room.write(shaped(64 << 20, true));
+        let at = a as *const MemTable;
+        for round in 0..4 * RECYCLE_BATCH {
+            put(a, &mut l, &key((round % 8) as u64), &[round as u8; 100]);
+        }
+        assert!(l.kept > 0, "the writer keeps ranges of the first table");
+        // SAFETY: written above, and nothing borrows it past here.
+        unsafe { room.assume_init_drop() };
+        let b: &MemTable = room.write(shaped(64 << 20, true));
+        assert_eq!(
+            b as *const MemTable, at,
+            "the second table at the first's address"
+        );
+        for i in 0..64 {
+            put(b, &mut l, &key(1000 + i), &[0xB0; 100]);
+        }
+        for i in 0..64 {
+            assert_eq!(
+                head_value(b, &key(1000 + i)),
+                Some(Some(vec![0xB0; 100])),
+                "key {i} of the second table"
+            );
+        }
+        assert_eq!(l.kept, 0, "nothing of the first table kept for the second");
+        // SAFETY: written above, and nothing borrows it past here.
+        unsafe { room.assume_init_drop() };
+    });
+}
+
+/// A writer's puts over one key reuse the bytes of the puts they
+/// replace once no reader can hold them:
+/// with nothing pinned the table stops growing after its first
+/// batches, every read the last put whole. A reader pinned meanwhile
+/// keeps the bytes it read as it read them, while the table grows beside
+/// it; once it has gone, the writer reuses again.
+#[test]
+fn a_put_reuses_what_it_replaced_once_no_reader_can_hold_it() {
+    let m = shaped(64 << 20, true);
+    let rd = Readers::new(false);
+    let mut l = TableLocal::default();
+    let k = key(1);
+    let put = |l: &mut TableLocal, b: usize| {
+        let v = [b as u8; 100];
+        assert!(m
+            .write_shared(l, Some(&rd), m.hash(&k), &k, SharedWrite::Put(&v))
+            .unwrap());
+    };
+    for i in 0..4 * RECYCLE_BATCH {
+        put(&mut l, i);
+    }
+    let grown = m.vals.shared_used();
+    for i in 0..64 * RECYCLE_BATCH {
+        put(&mut l, i);
+    }
+    assert_eq!(
+        m.vals.shared_used(),
+        grown,
+        "puts over one key grew the table, nothing pinned"
+    );
+    assert_eq!(
+        head_value(&m, &k),
+        Some(Some(vec![(64 * RECYCLE_BATCH - 1) as u8; 100]))
+    );
+    assert_eq!(
+        chain_len(&m, &k),
+        2,
+        "a put's tombstone over nothing, and its value"
+    );
+    let slot = rd.claim().unwrap();
+    rd.pin(slot);
+    let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
+    let held = m.value_at(MemTable::head(e) as usize);
+    let copy = held.to_vec();
+    for i in 0..64 * RECYCLE_BATCH {
+        put(&mut l, i + 7);
+    }
+    assert_eq!(
+        held,
+        copy.as_slice(),
+        "the bytes a pinned reader held were written again"
+    );
+    assert!(
+        m.vals.shared_used() > grown,
+        "the writer reused past a pinned reader"
+    );
+    rd.unpin(slot);
+    for i in 0..4 * RECYCLE_BATCH {
+        put(&mut l, i);
+    }
+    let back = m.vals.shared_used();
+    for i in 0..64 * RECYCLE_BATCH {
+        put(&mut l, i);
+    }
+    assert_eq!(
+        m.vals.shared_used(),
+        back,
+        "the reader gone, the writer reused nothing"
+    );
+    rd.release(slot);
+}
+
+/// Writers on threads put and delete a few keys over and over beside
+/// readers that pin for each read, as a handle does: no read sees a
+/// value that is not one put's whole, each value a run of one byte.
+/// What the table grows by here is the readers' business -- a reader
+/// held off its core while pinned holds every writer's reuse back with
+/// it, 0.2 to 9 MB over these puts by the readers' count, and 20 to 32
+/// with the other tests' threads on the same cores -- so the bound is
+/// the next test's, with no reader.
+#[test]
+fn writers_reuse_beside_pinned_readers_and_no_read_is_torn() {
+    writers_over_few_keys(2);
+}
+
+/// The same writers with no reader pinned at all: each reuses ranges
+/// the others replaced, and the table holds at a few strides a writer
+/// where every put appended would take fifty-six megabytes.
+#[test]
+fn writers_on_threads_reuse_one_anothers_ranges() {
+    let used = writers_over_few_keys(0);
+    assert!(
+        used < 1 << 20,
+        "{used} bytes for the writers' puts over a few keys"
+    );
+}
+
+/// Three writers' puts and deletes over 64 keys beside `readers`
+/// readers, each read whole, the writers waiting for the readers at
+/// every stretch of their puts (`Beside`); the value arena's bytes
+/// after.
+fn writers_over_few_keys(readers: usize) -> usize {
+    const KEYS: u64 = 64;
+    const PUTS: u64 = 150_000;
+    const WRITERS: u64 = 3;
+    const STRETCH: u64 = 4096;
+    let m = shaped(256 << 20, true);
+    let rd = Readers::new(false);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let beside = Beside::new(readers);
+    let uniform = |v: &[u8]| v.iter().all(|&b| b == v[0]);
+    std::thread::scope(|s| {
+        let readers: Vec<_> = (0..readers)
+            .map(|r| {
+                let (m, rd, stop, beside) = (&m, &rd, &stop, &beside);
+                s.spawn(move || {
+                    let _reading = beside.reader(r, stop);
+                    let slot = rd.claim().unwrap();
+                    let mut seen = 0u64;
+                    while !stop.load(Relaxed) {
+                        for i in 0..KEYS {
+                            rd.pin(slot);
+                            if let Some(Some(v)) = head_value(m, &key(i)) {
+                                assert!(uniform(&v) && v.len() == 100, "a value torn by a reuse");
+                                seen += 1;
+                            }
+                            rd.unpin(slot);
+                        }
+                        beside.read(r, seen);
+                    }
+                    rd.release(slot);
+                    seen
+                })
+            })
+            .collect();
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let (m, rd, beside) = (&m, &rd, &beside);
+                s.spawn(move || {
+                    let mut l = TableLocal::default();
+                    let mut read = vec![0u64; beside.read.len()];
+                    for n in 0..PUTS {
+                        let k = key((n * 7 + w) % KEYS);
+                        let v = [(1 + (n + w) % 250) as u8; 100];
+                        let op = if n % 97 == 0 {
+                            SharedWrite::Delete
+                        } else {
+                            SharedWrite::Put(&v)
+                        };
+                        assert!(
+                            m.write_shared(&mut l, Some(rd), m.hash(&k), &k, op)
+                                .unwrap(),
+                            "the table filled"
+                        );
+                        if (n + 1).is_multiple_of(STRETCH) {
+                            beside.another(&mut read);
+                        }
+                    }
+                })
+            })
+            .collect();
+        let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
+        stop.store(true, Relaxed);
+        let reads: Vec<_> = readers.into_iter().map(|h| h.join()).collect();
+        for d in done {
+            if let Err(p) = d {
+                std::panic::resume_unwind(p);
+            }
+        }
+        for r in reads {
+            match r {
+                Ok(n) => assert!(
+                    n >= PUTS / STRETCH,
+                    "a reader read {n} times, and not once more at each of a writer's waits"
+                ),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        }
+    });
+    m.vals.shared_used()
+}
+
+/// A put of a value of the length its key's value has, over a chain one
+/// put made, overwrites the value where it lies: the arena grows by
+/// nothing, the head stays, and the copy under the record's lock reads
+/// the new value. A put of another length lays its value down; a put of
+/// that length after it overwrites that one.
+#[test]
+fn a_put_of_its_length_overwrites_in_place_and_the_copy_reads_it() {
+    let m = rewriting(64 << 20);
+    let mut l = TableLocal::default();
+    let k = key(1);
+    let put = |l: &mut TableLocal, v: &[u8]| {
+        assert!(m
+            .write_shared(l, None, m.hash(&k), &k, SharedWrite::Put(v))
+            .unwrap());
+    };
+    put(&mut l, &[1u8; 100]);
+    let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
+    let (head, used) = (MemTable::head(e), m.vals.shared_used());
+    for b in 2..200u8 {
+        put(&mut l, &[b; 100]);
+    }
+    let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
+    assert_eq!(MemTable::head(e), head, "an overwrite moved the head");
+    assert_eq!(m.vals.shared_used(), used, "an overwrite laid bytes down");
+    assert_eq!(copied(&m, &k), Some((vec![vec![199u8; 100]], true)));
+    put(&mut l, &[7u8; 60]);
+    let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
+    let moved = MemTable::head(e);
+    assert_ne!(moved, head, "a put of another length laid its value down");
+    put(&mut l, &[8u8; 60]);
+    let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
+    assert_eq!(
+        MemTable::head(e),
+        moved,
+        "the put of its length overwrote it"
+    );
+    assert_eq!(copied(&m, &k), Some((vec![vec![8u8; 60]], true)));
+}
+
+/// Writers on threads overwrite a few keys in place, over and over,
+/// while readers copy them under their records' locks: no copy is a
+/// value that is not one put's whole, each a run of one byte, which a
+/// copy that kept bytes a writer was writing would show. The writers
+/// wait for the readers at every stretch of their puts (`Beside`).
+#[test]
+fn readers_copy_values_writers_overwrite_and_no_copy_is_torn() {
+    const KEYS: u64 = 16;
+    const PUTS: u64 = 200_000;
+    const STRETCH: u64 = 4096;
+    let m = rewriting(64 << 20);
+    {
+        let mut l = TableLocal::default();
+        for i in 0..KEYS {
+            let k = key(i);
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 256]))
+                .unwrap());
+        }
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let beside = Beside::new(2);
+    std::thread::scope(|s| {
+        let readers: Vec<_> = (0..2)
+            .map(|r| {
+                let (m, stop, beside) = (&m, &stop, &beside);
+                s.spawn(move || {
+                    let _reading = beside.reader(r, stop);
+                    let mut seen = 0u64;
+                    while !stop.load(Relaxed) {
+                        for i in 0..KEYS {
+                            let (vs, tomb) = copied(m, &key(i)).unwrap();
+                            assert!(tomb && vs.len() == 1, "key {i}: {} values", vs.len());
+                            let v = &vs[0];
+                            assert!(
+                                v.len() == 256 && v.iter().all(|&b| b == v[0]),
+                                "a value torn by an overwrite"
+                            );
+                            seen += 1;
+                        }
+                        beside.read(r, seen);
+                    }
+                    seen
+                })
+            })
+            .collect();
+        let writers: Vec<_> = (0..2u64)
+            .map(|w| {
+                let (m, beside) = (&m, &beside);
+                s.spawn(move || {
+                    let mut l = TableLocal::default();
+                    let mut read = [0u64; 2];
+                    for n in 0..PUTS {
+                        let k = key((n + w) % KEYS);
+                        let v = [(2 + (n * 2 + w) % 250) as u8; 256];
+                        assert!(m
+                            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&v))
+                            .unwrap());
+                        if (n + 1).is_multiple_of(STRETCH) {
+                            beside.another(&mut read);
+                        }
+                    }
+                })
+            })
+            .collect();
+        let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
+        stop.store(true, Relaxed);
+        let reads: Vec<_> = readers.into_iter().map(|h| h.join()).collect();
+        for d in done {
+            if let Err(p) = d {
+                std::panic::resume_unwind(p);
+            }
+        }
+        for r in reads {
+            match r {
+                Ok(n) => assert!(
+                    n >= PUTS / STRETCH,
+                    "a reader read {n} times, and not once more at each of a writer's waits"
+                ),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        }
+    });
+}
+
+/// A table of records that does not rewrite, read as a frozen table is.
+fn records_kept(cap: usize) -> MemTable {
+    MemTable::new_shared(
+        BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        },
+        cap,
+        0,
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+    )
+    .unwrap()
+}
+
+/// The lean read of `k`: what it came to, and the values it gave.
+fn lean(m: &MemTable, k: &[u8]) -> (&'static str, Vec<Vec<u8>>) {
+    let mut got = Vec::new();
+    let r = m.lean_read(m.hash(k), k, &mut |v: &[u8]| got.push(v.to_vec()));
+    let r = match r {
+        LeanRead::Done(n) => {
+            assert_eq!(n as usize, got.len(), "a count of the values it gave");
+            "done"
+        }
+        LeanRead::Absent => "absent",
+        LeanRead::General => "general",
+    };
+    (r, got)
+}
+
+/// The lock word of `k`'s record.
+fn lock_of(m: &MemTable, k: &[u8]) -> u32 {
+    let (r, p) = m.lean_find(m.hash(k), k, false).unwrap().unwrap();
+    m.lean_words(r, p).0.load(Acquire)
+}
+
+/// The lean read ends a key's read where the live table's chain is one
+/// put's -- its one value -- or one delete's -- none -- in a table that
+/// rewrites and in one that does not, and leaves every other chain, and
+/// every key it has no record of, to the layered read: values appended
+/// with no tombstone under them, a put with an append over it, and in a
+/// table that rewrites, a value longer than the frame's copy.
+#[test]
+fn a_lean_read_ends_a_read_of_one_put_or_one_delete_and_leaves_the_rest() {
+    for m in [rewriting(64 << 20), records_kept(64 << 20)] {
+        let rewrites = m.rewrites;
+        let mut l = TableLocal::default();
+        let w = |l: &mut TableLocal, i: u64, w: SharedWrite<'_>| {
+            let k = key(i);
+            assert!(m.write_shared(l, None, m.hash(&k), &k, w).unwrap());
+        };
+        w(&mut l, 1, SharedWrite::Put(&[1u8; 100]));
+        w(&mut l, 2, SharedWrite::Put(&[2u8; 100]));
+        w(&mut l, 2, SharedWrite::Delete);
+        w(&mut l, 3, SharedWrite::Append(b"a"));
+        w(&mut l, 3, SharedWrite::Append(b"b"));
+        w(&mut l, 5, SharedWrite::Put(&[5u8; 100]));
+        w(&mut l, 5, SharedWrite::Put(&[6u8; 60]));
+        w(&mut l, 6, SharedWrite::Put(b"p"));
+        w(&mut l, 6, SharedWrite::Append(b"q"));
+        let long = vec![7u8; LEAN_COPY + 1];
+        w(&mut l, 7, SharedWrite::Put(&long));
+        w(&mut l, 8, SharedWrite::Append(b"alone"));
+        assert_eq!(lean(&m, &key(1)), ("done", vec![vec![1u8; 100]]));
+        assert_eq!(lean(&m, &key(2)), ("done", vec![]));
+        assert_eq!(lean(&m, &key(3)), ("general", vec![]));
+        assert_eq!(lean(&m, &key(4)), ("absent", vec![]));
+        assert_eq!(lean(&m, &key(5)), ("done", vec![vec![6u8; 60]]));
+        assert_eq!(lean(&m, &key(6)), ("general", vec![]));
+        assert_eq!(lean(&m, &key(8)), ("general", vec![]));
+        if rewrites {
+            assert_eq!(lean(&m, &key(7)), ("general", vec![]));
+        } else {
+            assert_eq!(lean(&m, &key(7)), ("done", vec![long.clone()]));
+        }
+    }
+}
+
+/// A lean read whose copy an overwrite lands beside -- between its copy
+/// and its second reading of the record's lock -- reads again, and gives
+/// the value the overwrite left, once: a read that kept its first copy
+/// would give bytes a writer may have been writing.
+#[test]
+fn a_lean_read_whose_copy_meets_an_overwrite_reads_again() {
+    let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
+    let k = key(1);
+    let mut l = TableLocal::default();
+    assert!(m
+        .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
+        .unwrap());
+    LEAN_COPIED.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            let mut l = TableLocal::default();
+            assert_eq!(
+                m.lean_overwrite(&mut l, m.hash(&k), &k, &[2u8; 100], None),
+                LeanWrite::Done
+            );
+        }))
+    });
+    assert_eq!(lean(m, &k), ("done", vec![vec![2u8; 100]]));
+    assert!(
+        LEAN_COPIED.with(|h| h.borrow().is_none()),
+        "the overwrite ran"
+    );
+}
+
+/// A read-modify-write that overwrites where the value lies holds the
+/// record's lock from its closure's return to its own release, on the
+/// lean path and on the layered: parked inside the lock, past the
+/// closure and before the bytes (`MemTable::hold_rewrite`), it has the
+/// word odd, and leaves it two on once it is let go. The guard an
+/// unwind out of the closure drops (`Unwound`) is forgotten where the
+/// closure returns: one that outlived the return gave the lock back,
+/// as taken, before the bytes were written, to any reader or writer of
+/// the key.
+#[test]
+fn an_rmw_that_overwrites_holds_its_lock_from_its_closure_to_its_write() {
+    use std::sync::atomic::Ordering::AcqRel;
+    for layered in [false, true] {
+        let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
+        let k = key(1);
+        let mut l = TableLocal::default();
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
+            .unwrap());
+        let before = lock_of(m, &k);
+        assert_eq!(before & 1, 0, "premise: no writer in the record");
+        m.rewrite_hold.fetch_or(1, AcqRel);
+        let writer = std::thread::spawn(move || {
+            let mut l = TableLocal::default();
+            let mut given = Vec::new();
+            let mut give = |v: &[u8]| given.push(v.to_vec());
+            let h = m.hash(&k);
+            let done = if layered {
+                matches!(
+                    m.rmw_shared(&mut l, None, h, &k, &[2u8; 100], &mut give),
+                    SharedRmw::Whole(true)
+                )
+            } else {
+                m.lean_overwrite(&mut l, h, &k, &[2u8; 100], Some(&mut give)) == LeanWrite::Done
+            };
+            (done, given, l.rewrites)
+        });
+        let t = std::time::Instant::now();
+        while m.rewrite_hold.load(Acquire) & 2 == 0 && t.elapsed().as_secs() < 60 {
+            std::thread::yield_now();
+        }
+        // Read, and the hold let go before anything is asserted, so
+        // that a failure leaves no thread parked.
+        let (parked, held) = (m.rewrite_hold.load(Acquire) & 2 != 0, lock_of(m, &k));
+        m.rewrite_hold.fetch_and(!1, AcqRel);
+        let (done, given, rewrites) = writer.join().unwrap();
+        assert!(
+            parked,
+            "premise: the overwrite waits inside its lock (layered {layered})"
+        );
+        assert_eq!(
+            held,
+            before + 1,
+            "the lock while the overwrite waits (layered {layered})"
+        );
+        assert!(done, "layered {layered}");
+        assert_eq!(given, vec![vec![1u8; 100]]);
+        assert_eq!(rewrites, 1, "in place (layered {layered})");
+        assert_eq!(lock_of(m, &k), before + 2);
+        assert_eq!(lean(m, &k), ("done", vec![vec![2u8; 100]]));
+    }
+}
+
+/// A lean overwrite writes a value of its key's value's length where it
+/// lies, under the record's lock, giving the value it replaces first:
+/// no head moved, no byte laid down, the lock moved on by two. It
+/// leaves to the layered path, with nothing written and the lock as it
+/// found it, a value of another length, a deleted key, a chain of
+/// appends, a key with no record, a table closed to overwrites and a
+/// table that does not rewrite.
+#[test]
+fn a_lean_overwrite_writes_its_length_where_it_lies_and_leaves_the_rest() {
+    let m = rewriting(64 << 20);
+    let mut l = TableLocal::default();
+    let w = |l: &mut TableLocal, i: u64, w: SharedWrite<'_>| {
+        let k = key(i);
+        assert!(m.write_shared(l, None, m.hash(&k), &k, w).unwrap());
+    };
+    w(&mut l, 1, SharedWrite::Put(&[1u8; 100]));
+    w(&mut l, 2, SharedWrite::Delete);
+    w(&mut l, 3, SharedWrite::Append(b"a"));
+    let (k1, k2, k3) = (key(1), key(2), key(3));
+    let head = |k: &[u8]| MemTable::head(m.probe_entry(m.hash(k), k).unwrap().1);
+    let (h1, used, lock1) = (head(&k1), m.vals.shared_used(), lock_of(&m, &k1));
+    let rewrites = l.rewrites;
+    let mut old = Vec::new();
+    let mut give = |v: &[u8]| old.push(v.to_vec());
+    assert_eq!(
+        m.lean_overwrite(&mut l, m.hash(&k1), &k1, &[2u8; 100], Some(&mut give)),
+        LeanWrite::Done
+    );
+    assert_eq!(
+        old,
+        vec![vec![1u8; 100]],
+        "the value it replaced, given once"
+    );
+    assert_eq!((head(&k1), m.vals.shared_used()), (h1, used));
+    assert_eq!(lock_of(&m, &k1), lock1 + 2);
+    assert_eq!(l.rewrites, rewrites + 1);
+    assert_eq!(lean(&m, &k1), ("done", vec![vec![2u8; 100]]));
+    // What it leaves: nothing written, the lock as it was.
+    let refused = |m: &MemTable, l: &mut TableLocal, k: &[u8], v: &[u8]| {
+        let lock = m
+            .lean_find(m.hash(k), k, false)
+            .unwrap()
+            .map(|_| lock_of(m, k));
+        let mut given = 0;
+        let mut count = |_: &[u8]| given += 1;
+        assert_ne!(
+            m.lean_overwrite(l, m.hash(k), k, v, Some(&mut count)),
+            LeanWrite::Done
+        );
+        assert_eq!(given, 0, "nothing read");
+        if let Some(lock) = lock {
+            assert_eq!(lock_of(m, k), lock, "the lock as it was");
+        }
+    };
+    refused(&m, &mut l, &k1, &[3u8; 60]);
+    refused(&m, &mut l, &k2, &[3u8; 100]);
+    refused(&m, &mut l, &k3, b"b");
+    refused(&m, &mut l, &key(4), &[3u8; 100]);
+    assert_eq!(lean(&m, &k1), ("done", vec![vec![2u8; 100]]));
+    assert_eq!(lean(&m, &k2), ("done", vec![]));
+    m.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    refused(&m, &mut l, &k1, &[3u8; 100]);
+    assert_eq!(lean(&m, &k1), ("done", vec![vec![2u8; 100]]));
+    let kept = records_kept(1 << 20);
+    let mut lk = TableLocal::default();
+    assert!(kept
+        .write_shared(
+            &mut lk,
+            None,
+            kept.hash(&k1),
+            &k1,
+            SharedWrite::Put(&[1u8; 100])
+        )
+        .unwrap());
+    refused(&kept, &mut lk, &k1, &[3u8; 100]);
+    assert_eq!(lean(&kept, &k1), ("done", vec![vec![1u8; 100]]));
+    // A table that recycles nothing lays a put of another length's
+    // tombstone over the chain it replaces: read whole by the lean read,
+    // since a tombstone masks what is under it, and overwritten by
+    // neither path, which overwrite one put's tombstone over nothing
+    // alone.
+    let piled = MemTable::new_shared(
+        BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        },
+        1 << 20,
+        0,
+        false,
+        true,
+        true,
+        true,
+        false,
+        true,
+    )
+    .unwrap();
+    let mut lp = TableLocal::default();
+    let put = |l: &mut TableLocal, v: &[u8]| {
+        assert!(piled
+            .write_shared(l, None, piled.hash(&k1), &k1, SharedWrite::Put(v))
+            .unwrap());
+    };
+    put(&mut lp, &[1u8; 100]);
+    put(&mut lp, &[2u8; 60]);
+    assert_eq!(lean(&piled, &k1), ("done", vec![vec![2u8; 60]]));
+    refused(&piled, &mut lp, &k1, &[3u8; 60]);
+    put(&mut lp, &[4u8; 60]);
+    assert_eq!(lp.rewrites, 0, "the layered path overwrote nothing");
+    assert_eq!(lean(&piled, &k1), ("done", vec![vec![4u8; 60]]));
+}
+
+/// A slot an insert is still laying down under a key's tag is read past
+/// by a lean reader, for whom the insert has not happened, and is left
+/// by a lean writer to the layered path, which waits it out: a writer
+/// that read past it would lay a second record for the key.
+#[test]
+fn a_lean_writer_leaves_a_tentative_slot_of_its_tag_to_the_layered_path() {
+    let m = rewriting(1 << 20);
+    let k = key(1);
+    let h = m.hash(&k);
+    let idx = m.index().unwrap();
+    idx.slots[slot_of(h, idx.mask)].store((h & !0xffff_ffff) | SLOT_TENTATIVE, Relaxed);
+    assert!(m.lean_find(h, &k, true).is_err());
+    assert_eq!(m.lean_find(h, &k, false).map(|p| p.is_none()), Ok(true));
+    let mut l = TableLocal::default();
+    assert_eq!(
+        m.lean_overwrite(&mut l, h, &k, &[1u8; 100], None),
+        LeanWrite::Other
+    );
+}
+
+/// A lean probe takes only the record of its own key where a slot
+/// under the key's tag names another key's record, as two keys that
+/// share a tag leave: one whose key is this key and one byte more, and
+/// one of this key's length with other bytes. A probe that compared no
+/// length would read the longer key's first bytes as this key; one that
+/// compared no key would take either.
+#[test]
+fn a_lean_probe_takes_only_the_record_of_its_key() {
+    let m = rewriting(1 << 20);
+    let mut l = TableLocal::default();
+    let a = b"lean-probe-key-a".to_vec();
+    let mut longer = a.clone();
+    longer.push(b'+');
+    let mut other = a.clone();
+    *other.last_mut().unwrap() ^= 1;
+    for k in [&longer, &other] {
+        assert!(m
+            .write_shared(&mut l, None, m.hash(k), k, SharedWrite::Put(b"v"))
+            .unwrap());
+        let idx = m.index().unwrap();
+        let named = (0..idx.slots.len())
+            .map(|i| idx.slots[i].load(Relaxed))
+            .find(|&s| {
+                s != 0
+                    && m.lean_find(m.hash(k), k, false).unwrap().unwrap().0
+                        == ((s & 0xffff_ffff) - 1) as usize * 8
+            })
+            .expect("the record's slot");
+        // `a`'s first slot, under `a`'s tag, naming the other record.
+        let h = m.hash(&a);
+        let i = slot_of(h, idx.mask);
+        assert_eq!(idx.slots[i].load(Relaxed), 0, "a's first slot is vacant");
+        idx.slots[i].store((h & !0xffff_ffff) | (named & 0xffff_ffff), Relaxed);
+        assert_eq!(idx.slots[(i + 1) & idx.mask].load(Relaxed), 0);
+        assert_eq!(
+            m.lean_find(h, &a, false).map(|p| p.is_none()),
+            Ok(true),
+            "{k:?}"
+        );
+        assert_eq!(lean(&m, &a), ("absent", vec![]));
+        idx.slots[i].store(0, Relaxed);
+    }
+}
+
+/// The racy copies' cut (`racy_cut`) covers every byte of the range
+/// once, in order, each access at its size's alignment, at every
+/// address modulo eight and every length to past ten words.
+#[test]
+fn the_racy_cut_covers_the_range_in_aligned_steps() {
+    for a in 64..72usize {
+        for len in 0..=80 {
+            let mut at = 0;
+            super::racy_cut(a, len, |i, n| {
+                assert_eq!(i, at, "addr {a} len {len}: a step out of order");
+                assert!(matches!(n, 1 | 2 | 4 | 8), "a step of {n}");
+                assert_eq!((a + i) % n, 0, "addr {a} len {len}: {n} at {i} unaligned");
+                at += n;
+            });
+            assert_eq!(at, len, "addr {a} len {len}: the steps cover {at}");
+        }
+    }
+}
+
+/// The two sides of the sequence lock make the same accesses on the
+/// shared bytes: for every start at every address modulo eight and every
+/// length to past ten words, the loads a copy out makes from a range and
+/// the stores a copy in makes over it are one list, offset and size,
+/// each aligned for its size, covering the range once in order.
+#[test]
+fn the_racy_copies_make_the_same_accesses_on_both_sides() {
+    let mut shared = [0u64; 16];
+    let mut private = [0u8; 128];
+    let base = shared.as_mut_ptr() as *mut u8;
+    for so in 0..8 {
+        for len in 0..=80 {
+            let (mut out, mut inn) = (Vec::new(), Vec::new());
+            // SAFETY: both ranges inside their arrays, one thread.
+            unsafe {
+                super::racy_copy_out_seen(base.add(so), private.as_mut_ptr(), len, |i, n| {
+                    out.push((i, n))
+                });
+                super::racy_copy_in_seen(private.as_ptr(), base.add(so), len, |i, n| {
+                    inn.push((i, n))
+                });
+            }
+            assert_eq!(out, inn, "start {so} len {len}: the sides' accesses differ");
+            let mut at = 0;
+            for &(i, n) in &out {
+                assert_eq!(i, at, "start {so} len {len}: out of order");
+                assert_eq!(
+                    (base as usize + so + i) % n,
+                    0,
+                    "start {so} len {len}: {n} at {i}"
+                );
+                at += n;
+            }
+            assert_eq!(at, len, "start {so} len {len}: the accesses cover {at}");
+        }
+    }
+}
+
+/// The sequence lock's copies (`racy_copy_out`, `racy_copy_in`) move
+/// every byte of every range, at every alignment of either end and every
+/// length to past four words, and nothing outside it.
+#[test]
+fn the_racy_copies_move_every_byte_at_every_alignment_and_length() {
+    let src: Vec<u8> = (0..340u32).map(|i| (i * 7 + 3) as u8).collect();
+    for so in 0..16 {
+        for d in 0..16 {
+            for len in 0..=300 {
+                let mut out = vec![0xeeu8; 340];
+                // SAFETY: both ranges inside their vectors, one thread.
+                unsafe { super::racy_copy_out(src.as_ptr().add(so), out.as_mut_ptr().add(d), len) };
+                assert_eq!(&out[d..d + len], &src[so..so + len], "out {so} {d} {len}");
+                assert!(out[..d].iter().chain(&out[d + len..]).all(|&b| b == 0xee));
+                let mut over = vec![0xeeu8; 340];
+                // SAFETY: as above.
+                unsafe { super::racy_copy_in(src.as_ptr().add(so), over.as_mut_ptr().add(d), len) };
+                assert_eq!(&over[d..d + len], &src[so..so + len], "in {so} {d} {len}");
+                assert!(over[..d].iter().chain(&over[d + len..]).all(|&b| b == 0xee));
+            }
+        }
+    }
+}
+
+/// Writers on threads overwrite a few keys through the lean path, over
+/// and over, while readers read them through it: every read ends in
+/// the live table with one value that is one put's whole, each a run of
+/// one byte, which a read that kept bytes a writer was writing would
+/// show.
+#[test]
+fn readers_read_lean_values_writers_overwrite_lean_and_no_read_is_torn() {
+    const KEYS: u64 = 16;
+    const PUTS: u64 = 200_000;
+    let m = rewriting(64 << 20);
+    {
+        let mut l = TableLocal::default();
+        for i in 0..KEYS {
+            let k = key(i);
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 256]))
+                .unwrap());
+        }
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    // Each reader's rounds so far. The writers go on past their puts
+    // until every reader has read whole rounds beside them, and the
+    // readers read their first round before the writers start: a reader
+    // whose thread first ran after the writers had done looked at the
+    // stop before its first read and read nothing, beside busy loops.
+    let rounds = [
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    ];
+    let started = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+        let readers: Vec<_> = (0..2)
+            .map(|me| {
+                let (m, stop, rounds, started) = (&m, &stop, &rounds, &started);
+                s.spawn(move || {
+                    let mut first = true;
+                    while first || !stop.load(Relaxed) {
+                        for i in 0..KEYS {
+                            let (r, vs) = lean(m, &key(i));
+                            assert_eq!((r, vs.len()), ("done", 1), "key {i}");
+                            let v = &vs[0];
+                            assert!(
+                                v.len() == 256 && v.iter().all(|&b| b == v[0]),
+                                "a value torn by an overwrite"
+                            );
+                        }
+                        rounds[me].fetch_add(1, Relaxed);
+                        if std::mem::take(&mut first) {
+                            started.wait();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let writers: Vec<_> = (0..2u64)
+            .map(|w| {
+                let (m, rounds, started) = (&m, &rounds, &started);
+                s.spawn(move || {
+                    started.wait();
+                    let at = [rounds[0].load(Relaxed), rounds[1].load(Relaxed)];
+                    let beside = || (0..2).all(|r| rounds[r].load(Relaxed) >= at[r] + 2);
+                    let mut l = TableLocal::default();
+                    let mut n = 0u64;
+                    while n < PUTS || !beside() {
+                        let k = key((n + w) % KEYS);
+                        let v = [(2 + (n * 2 + w) % 250) as u8; 256];
+                        assert_eq!(
+                            m.lean_overwrite(&mut l, m.hash(&k), &k, &v, None),
+                            LeanWrite::Done
+                        );
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        for h in writers {
+            h.join().unwrap();
+        }
+        stop.store(true, Relaxed);
+        for h in readers {
+            h.join().unwrap();
+        }
+    });
+    for r in &rounds {
+        assert!(
+            r.load(Relaxed) >= 3,
+            "a reader read {} rounds, one before the writes and not two beside them",
+            r.load(Relaxed)
+        );
+    }
+}
+
+/// A read of a table that rewrites in place through the plain value
+/// read, which hands out the bytes where they lie, is refused in a
+/// checked build: only the copy under the record's lock may read them.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "read without its record's lock")]
+fn a_plain_read_of_a_table_that_rewrites_is_refused() {
+    let m = rewriting(1 << 20);
+    let mut l = TableLocal::default();
+    let k = key(1);
+    assert!(m
+        .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+        .unwrap());
+    let (_, e) = m.probe_entry(m.hash(&k), &k).unwrap();
+    let _ = m.value_at(MemTable::head(e) as usize);
+}
+
+// Each test of a writer's path again over a table of records.
+#[test]
+fn writers_on_threads_make_one_entry_a_key_and_lose_no_write_as_records() {
+    as_records(writers_on_threads_make_one_entry_a_key_and_lose_no_write);
+}
+#[test]
+fn two_writers_inserting_at_once_leave_the_length_past_both_as_records() {
+    as_records(two_writers_inserting_at_once_leave_the_length_past_both);
+}
+#[test]
+fn the_length_waits_at_an_entry_claimed_and_not_written_as_records() {
+    as_records(the_length_waits_at_an_entry_claimed_and_not_written);
+}
+#[test]
+fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it_as_records() {
+    as_records(a_full_shared_table_refuses_a_put_and_writes_nothing_of_it);
+}
+#[test]
+fn a_put_reuses_what_it_replaced_once_no_reader_can_hold_it_as_records() {
+    as_records(a_put_reuses_what_it_replaced_once_no_reader_can_hold_it);
+}
+#[test]
+fn writers_reuse_beside_pinned_readers_and_no_read_is_torn_as_records() {
+    as_records(writers_reuse_beside_pinned_readers_and_no_read_is_torn);
+}
+#[test]
+fn writers_on_threads_reuse_one_anothers_ranges_as_records() {
+    as_records(writers_on_threads_reuse_one_anothers_ranges);
+}
+
+// And over a table of records whose length its readers carry.
+#[test]
+fn writers_on_threads_make_one_entry_a_key_and_lose_no_write_lazy() {
+    as_lazy(writers_on_threads_make_one_entry_a_key_and_lose_no_write);
+}
+#[test]
+fn two_writers_inserting_at_once_leave_the_length_past_both_lazy() {
+    as_lazy(two_writers_inserting_at_once_leave_the_length_past_both);
+}
+#[test]
+fn the_length_waits_at_an_entry_claimed_and_not_written_lazy() {
+    as_lazy(the_length_waits_at_an_entry_claimed_and_not_written);
+}
+#[test]
+fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it_lazy() {
+    as_lazy(a_full_shared_table_refuses_a_put_and_writes_nothing_of_it);
+}
+#[test]
+fn a_put_reuses_what_it_replaced_once_no_reader_can_hold_it_lazy() {
+    as_lazy(a_put_reuses_what_it_replaced_once_no_reader_can_hold_it);
+}
+#[test]
+fn writers_reuse_beside_pinned_readers_and_no_read_is_torn_lazy() {
+    as_lazy(writers_reuse_beside_pinned_readers_and_no_read_is_torn);
+}
+#[test]
+fn writers_on_threads_reuse_one_anothers_ranges_lazy() {
+    as_lazy(writers_on_threads_reuse_one_anothers_ranges);
+}
+
+// Each test of writers beside readers again with its readers held off
+// until a writer first waits for them (`Beside`): with the writers'
+// waits taken out, the readers of these read nothing and each fails.
+#[test]
+fn writers_on_threads_make_one_entry_a_key_and_lose_no_write_readers_held_off() {
+    readers_held_off(writers_on_threads_make_one_entry_a_key_and_lose_no_write);
+}
+#[test]
+fn writers_reuse_beside_pinned_readers_and_no_read_is_torn_readers_held_off() {
+    readers_held_off(writers_reuse_beside_pinned_readers_and_no_read_is_torn);
+}
+#[test]
+fn readers_copy_values_writers_overwrite_and_no_copy_is_torn_readers_held_off() {
+    readers_held_off(readers_copy_values_writers_overwrite_and_no_copy_is_torn);
+}
+
+/// A table of records made whole or not, of `cap` bytes, on huge
+/// pages or not.
+fn whole(cap: usize, huge: bool, made: bool) -> MemTable {
+    let m = MemTable::new_shared(
+        BlockShape {
+            index_populated: true,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        },
+        cap,
+        0,
+        true,
+        true,
+        true,
+        true,
+        huge,
+        true,
+    )
+    .unwrap();
+    if made {
+        m.populate_shared().unwrap();
+    }
+    m
+}
+
+/// A table made whole (`MemTable::populate_shared`) has every block of
+/// its value arena up to its cap, each a block's bytes, and the slab's
+/// blocks for the entries its index takes at half load, made and every
+/// page of them resident before a writer comes, and no block past
+/// either; the bytes it answers are those. A table not made whole has
+/// no block of either. Writes into the one made whole land and read
+/// back. Read off `mincore`, and so not under qemu-user, which passes
+/// no `MADV_POPULATE_WRITE` to the kernel
+/// (`blocks::a_populating_source_maps_a_zeroed_block_written_and_no_other`).
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_table_made_whole_has_its_arena_and_slab_resident_before_a_write() {
+    use super::{blocks, MemEntry, Slab, SLAB_BLOCK};
+    let cap = 6usize << 20;
+    for huge in [true, false] {
+        let bare = whole(cap, huge, false);
+        assert!(bare.vals.blocks[0].load(Acquire).is_null(), "huge {huge}");
+        assert!(
+            bare.entries.blocks[0].load(Acquire).is_null(),
+            "huge {huge}"
+        );
+        assert_eq!(bare.vals.made_ahead.load(Acquire), 0);
+
+        let m = whole(cap, huge, false);
+        let bytes = m.populate_shared().unwrap();
+        let block = m.vals.block_len();
+        let n = cap.div_ceil(block);
+        assert!(n >= 2, "the cap is over a block, or the loop is not held");
+        assert_eq!(m.vals.made_ahead.load(Acquire), n, "huge {huge}");
+        let mut want = 0;
+        for b in 0..n {
+            let p = m.vals.blocks[b].load(Acquire);
+            assert!(!p.is_null(), "huge {huge}: arena block {b}");
+            assert_eq!(m.vals.caps[b].load(Acquire), block, "block {b}");
+            assert_eq!(
+                blocks::resident_of(p, block),
+                block,
+                "huge {huge}: arena block {b} resident"
+            );
+            want += block;
+        }
+        assert!(
+            m.vals.blocks[n].load(Acquire).is_null(),
+            "huge {huge}: no arena block past the cap"
+        );
+        let slots = m.index().unwrap().slots.len();
+        let slab = Slab::<MemEntry>::block_bytes();
+        let slabs = (slots / 2).div_ceil(SLAB_BLOCK);
+        assert!(slabs >= 2, "the index takes over a slab block's entries");
+        for i in 0..slabs {
+            let p = m.entries.blocks[i].load(Acquire) as *mut u8;
+            assert!(!p.is_null(), "huge {huge}: slab block {i}");
+            assert_eq!(
+                blocks::resident_of(p, slab),
+                slab,
+                "huge {huge}: slab block {i} resident"
+            );
+            want += slab;
+        }
+        assert!(
+            m.entries.blocks[slabs].load(Acquire).is_null(),
+            "huge {huge}: no slab block past the index's entries"
+        );
+        assert_eq!(bytes, want, "huge {huge}: the bytes made");
+
+        let mut l = TableLocal::default();
+        for i in 0..200 {
+            let k = key(i);
+            let v = format!("made-{i}");
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(v.as_bytes()))
+                .unwrap());
+        }
+        for i in 0..200 {
+            let k = key(i);
+            assert_eq!(
+                copied(&m, &k).map(|(v, _)| v),
+                Some(vec![format!("made-{i}").into_bytes()]),
+                "huge {huge}: key {i}"
+            );
+        }
+    }
+}
+
+/// A range of over half a block takes one allocation over
+/// block-aligned blocks of its own, and the blocks a table made whole
+/// has ahead are a block's bytes each: such a range is laid past them,
+/// where its allocation is its own, and with the arena's end past the
+/// cap the table's strides are done. In a table not made whole it is
+/// laid at the arena's end as it always was, and the strides go on.
+/// And a value of that size put into a table made whole reads back
+/// whole beside the keys before it.
+#[test]
+fn a_range_over_a_block_is_laid_past_the_blocks_made_ahead() {
+    let cap = 6usize << 20;
+    let m = whole(cap, false, true);
+    let block = m.vals.block_len();
+    let n = cap.div_ceil(block);
+    let at = m.vals.reserve_shared_large(block + 1).unwrap();
+    assert_eq!(at, n * block, "past the blocks made ahead");
+    assert_eq!(
+        m.vals.caps[n].load(Acquire),
+        2 * block,
+        "its own allocation"
+    );
+    let mut stride = (0, 0);
+    assert!(
+        m.vals
+            .reserve_shared(&mut stride, 64, cap, |e| panic!("{e}"))
+            .is_none(),
+        "the arena's end is past the cap"
+    );
+
+    // With room past the range, so that the strides after it show.
+    let roomy = 4 * block;
+    let bare = whole(roomy, false, false);
+    assert_eq!(bare.vals.reserve_shared_large(block + 1).unwrap(), 0);
+    assert_eq!(bare.vals.caps[0].load(Acquire), 2 * block);
+    let mut stride = (0, 0);
+    assert_eq!(
+        bare.vals
+            .reserve_shared(&mut stride, 64, roomy, |e| panic!("{e}")),
+        Some(2 * block),
+        "a table not made whole goes on past the range"
+    );
+
+    let m = whole(cap, false, true);
+    let mut l = TableLocal::default();
+    for i in 0..50 {
+        let k = key(i);
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"small"))
+            .unwrap());
+    }
+    let big: Vec<u8> = (0..block + 4096).map(|i| (i % 251) as u8).collect();
+    let k = key(1000);
+    assert!(m
+        .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&big))
+        .unwrap());
+    assert_eq!(
+        copied(&m, &k).map(|(v, _)| v),
+        Some(vec![big]),
+        "the value over a block"
+    );
+    for i in 0..50 {
+        assert_eq!(
+            copied(&m, &key(i)).map(|(v, _)| v),
+            Some(vec![b"small".to_vec()]),
+            "key {i} beside it"
+        );
+    }
+}
+
+/// A shared table that asks for huge pages
+/// has its value arena, where its records lie, and its index mapped
+/// advised onto them, and one that does not has neither: read off the
+/// kernel's flags for the mapping that holds a record and the index.
+/// Not under qemu-user (`supdb_emulated`), which answers the advice
+/// and passes it to no kernel, so no mapping there carries the flag
+/// (`blocks::a_huge_source_maps_its_large_blocks_aligned_and_advised_and_pools_none`);
+/// the native ARM leg runs it.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_shared_table_on_huge_pages_maps_its_records_and_index_there() {
+    if !std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists() {
+        return;
+    }
+    let advised = |p: *const u8| {
+        super::blocks::vm_flags(p)
+            .split_whitespace()
+            .any(|f| f == "hg")
+    };
+    for huge in [true, false] {
+        let m = MemTable::new_shared(
+            BlockShape {
+                index_populated: false,
+                seed: crate::db::test_seed(),
+                pool: None,
+                tables: None,
+            },
+            64 << 20,
+            1 << 20,
+            true,
+            true,
+            true,
+            true,
+            huge,
+            true,
+        )
+        .unwrap();
+        let mut l = TableLocal::default();
+        let k = key(1);
+        assert!(m
+            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+            .unwrap());
+        let (_, p) = m.lean_find(m.hash(&k), &k, false).unwrap().unwrap();
+        let idx = m.index().unwrap();
+        assert_eq!(advised(p), huge, "the record's mapping, huge {huge}");
+        assert_eq!(
+            advised(idx.slots.as_ptr() as *const u8),
+            huge,
+            "the index's mapping, huge {huge}"
+        );
+    }
+}
+
+/// A table whose length its readers carry leaves it where it is at
+/// every insert, and the first read of it carries it over every entry
+/// written; a table whose inserts carry it has it at every entry the
+/// moment each insert returns.
+#[test]
+fn an_insert_leaves_the_length_to_its_readers_where_the_table_says() {
+    for lazy in [true, false] {
+        LAZY.with(|r| r.set(lazy));
+        RECORDS.with(|r| r.set(true));
+        let m = table(1 << 20);
+        let mut l = TableLocal::default();
+        for i in 0..100 {
+            let k = key(i);
+            assert!(m
+                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                .unwrap());
+        }
+        let carried = m.entries.len();
+        assert_eq!(carried, if lazy { 0 } else { 100 }, "lazy {lazy}");
+        assert_eq!(m.len(), 100, "lazy {lazy}: a read carries it");
+        assert_eq!(m.entries.len(), 100, "lazy {lazy}: and leaves it carried");
+    }
+}

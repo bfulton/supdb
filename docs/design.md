@@ -551,7 +551,7 @@ every acknowledged batch.
 One case is given up for speed: damage among the commits of the last sync
 before a crash reads as a torn tail, since nothing durable names them yet.
 Naming them would cost a second sync a commit. `bench/DESIGN.md` states it
-as an acceptable loss, with the price of the log's page headers.
+as an acceptable loss.
 
 ## Memory
 
@@ -612,11 +612,11 @@ There are three ways to keep data under a key:
 
 - **A finished segment, published.** `supdb::crypt` wraps the file in an
   envelope: a header, then chunks, each encrypted and authenticated under a
-  cipher the caller supplies. An envelope is a byte source, so the same
-  readers read it, natively and in the browser.
+  cipher the caller supplies. The same readers read it, natively and
+  in the browser.
 - **A live store, by the kernel** (`Encryption::Kernel`). Linux encrypts the
   store's directory. The page cache holds plaintext, so no read path
-  changes. It protects the device and does not authenticate.
+  changes. It does not authenticate.
 - **A live store, by the store** (`Encryption::Cipher`). Every file is an
   envelope under a key of its own, protected by the caller's key
   (`crypt::KeyWrap`), and file names are sealed too. The store decrypts a
@@ -627,9 +627,9 @@ There are three ways to keep data under a key:
 Two rules keep the third apart from the rest. The **door**: every file,
 mapping, advice, sync and `/proc` read in the library goes through seven
 modules, which a lint holds. The **wall**: no module of the forms names the
-encryption, and none of the encryption names a form. The headers of
-`src/crypt.rs`, `src/db/vault.rs`, `src/db/pager.rs` and `src/db/dirkey.rs`
-say what each layout refuses and what it does not.
+encryption, and none of the encryption names a form.
+[The encryption guide](encryption.md) says what each way refuses and what it
+does not.
 
 ## The browser
 
@@ -637,9 +637,7 @@ The read path is `blob`, `flatindex`, `block` and `bytes`, and it compiles
 to wasm with no engine in it. It is synchronous, because a lookup returns a
 borrow into the index and a borrow cannot be held across an `await`. The
 waiting is done in JavaScript: a page cache over ranged HTTP fetches the
-ranges a read will touch, and the read then runs with no miss. Knowledge of
-the format stays in Rust, except the envelope's layout, which the browser's
-decrypter also knows and which a checked-in file holds both to.
+ranges a read will touch, and the read then runs with no miss.
 [`web/README.md`](../web/README.md) describes the reader.
 
 ## Formats and versions
@@ -649,32 +647,27 @@ records one format version for the store: 4 for a store of files
 (`STORE_FORMAT`) and 5 for one kept in one file (`STORE_FORMAT_ONE`). An
 open also reads versions 2 and 3, the same two kinds, and rewrites their
 slots at the current version. It refuses any other before it changes
-anything, with an error that names the store's version and the ones it
-reads. [The file layout](layout.md) says what each release reads of the
-others.
+anything, with an error that names both versions.
 
 A magic moves when an older reader would misread the file, and not when that
 reader would refuse it anyway or skip what is new.
 
 ## How it is held
 
-- **The gate**, `sh scripts/check.sh`, is the one definition of the checks,
-  and CI calls it by the same names. Beside building and testing, it runs
-  every test again with a form file serving the store and again with the
-  store in one file, and reads the checked-in stores of every format with a
-  second reader written from [the file layout](layout.md) alone.
+- **The gate**, `sh scripts/check.sh`, runs every test, then again with a
+  form file serving the store and again with the store in one file, and
+  reads the checked-in stores of every format with a second reader written
+  from [the file layout](layout.md) alone.
 - **The suite**, under `bench/`, measures the engine against
   [LMDB](https://github.com/LMDB/lmdb),
   [RocksDB](https://github.com/facebook/rocksdb) and
   [FASTER](https://www.microsoft.com/en-us/research/project/faster/), each
-  comparison matched in what it guarantees. A row is judged against the last
-  rows of its machine class
-  ([`bench/DESIGN.md`](../bench/DESIGN.md#the-gate)).
+  comparison matched in what it guarantees
+  ([`bench/DESIGN.md`](../bench/DESIGN.md)).
 - **The arms.** Many fields of `Options` exist so that the suite can run
-  another shape beside the default in one process, and most are
-  hidden from the crate's documentation
-  ([`bench/DESIGN.md`](../bench/DESIGN.md#arms)). An engine default changes
-  only once the suite has read it better.
+  another shape beside the default in one process
+  ([`bench/ARMS.md`](../bench/ARMS.md)). An engine default changes only once
+  the suite has read it better.
 
 ## References
 
@@ -701,10 +694,10 @@ The browser reader is under `web/` and the suite under `bench/`.
 
 | file | what it holds |
 |---|---|
-| `src/lib.rs` | the crate's root: what is public, and on which target |
+| `src/lib.rs` | the crate's root |
 | `src/not_lent.rs` | doctests: calls that must not compile |
-| `src/error.rs` | the error every public call answers, and the kinds it reads from what failed |
-| `src/sync.rs` | the atomics the lock-free protocols are written against: the standard library's, or the model checker's under `cfg(loom)` |
+| `src/error.rs` | the error and its kinds |
+| `src/sync.rs` | the atomics: the standard library's, or the model checker's |
 | `src/format.rs` | the superblock's fixed quantities |
 | `src/bytes.rs` | the byte source a reader reads through |
 | `src/blob.rs` | the reader of a segment, over any byte source |
@@ -715,7 +708,20 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/reserve.rs` | the head reserve's size, computed |
 | `src/crypt.rs` | the envelope |
 | `src/wasmapi.rs` | the interface the browser calls |
-| `src/db.rs` | the engine: log, tables, seals, merges, manifest, readers |
+| `src/db.rs` | the engine's module, its parts in the files below |
+| `src/db/options.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with, and what it counts |
+| `src/db/wal.rs`, `src/db/db_log.rs` | the log |
+| `src/db/memtable.rs`, `src/db/snapshot.rs` | the live table and its ordered snapshot |
+| `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
+| `src/db/merge.rs` | a merge's plan and walk |
+| `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |
+| `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs` | the published state, the two handles, a transaction |
+| `src/db/reader_enter.rs`, `src/db/reader_get.rs`, `src/db/reader_scan.rs` | reads |
+| `src/db/block_cache.rs`, `src/db/reader_forms.rs`, `src/db/build.rs`, `src/db/ahead.rs` | the block cache and what builds it |
+| `src/db/write.rs`, `src/db/flush.rs` | writes, commits and runs; seals and checkpoints |
+| `src/db/upkeep.rs` | the upkeep thread |
+| `src/db/db_seams.rs` | work handed over, and the tests' seams |
+| `src/db/segment_work.rs`, `src/db/maint.rs`, `src/db/maint_forms.rs`, `src/db/maint_join.rs` | the segment work |
 | `src/db/zpages.rs` | the compact and stride forms' layout |
 | `src/db/zfile.rs` | a form file mapped, checked, read and built |
 | `src/db/zselect.rs` | the controller |
@@ -725,4 +731,4 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/db/dirkey.rs` | a store's directory under the kernel's key |
 | `src/db/onefile.rs` | a store's segments in one file |
 | `src/db/blocks.rs` | where the engine's large memory blocks come from |
-| `src/db/loom_models.rs` | the pins, the publish and a stripe's hold under the model checker |
+| `src/db/loom_models.rs` | the models of the lock-free protocols |

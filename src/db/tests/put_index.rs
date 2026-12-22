@@ -1,0 +1,779 @@
+use super::*;
+
+fn table() -> MemTable {
+    MemTable::new(BlockShape {
+        index_populated: true,
+        seed: crate::db::test_seed(),
+        pool: None,
+        tables: None,
+    })
+    .unwrap()
+}
+
+/// The hash index's population (`Options::index_populated`) goes from
+/// the options to the table's shape, from the shape to the index's
+/// source, and from that source to every index the table doubles into,
+/// whose source is the one before's: on by default, and off where the
+/// option is.
+#[test]
+fn the_index_population_reaches_every_index_a_table_grows() {
+    assert!(Options::default().index_populated, "the default");
+    let rd = Readers::new(false);
+    for on in [true, false] {
+        let opts = Options {
+            index_populated: on,
+            ..Options::default()
+        };
+        let shape = opts.block_shape(&(None, None, None));
+        assert_eq!(shape.index_populated, on);
+        let m = MemTable::new(shape).unwrap();
+        assert_eq!(
+            m.index().unwrap().slots.src.populates(),
+            on,
+            "the first index"
+        );
+        let first = m.index().unwrap().slots.len();
+        for i in 0..4_000u32 {
+            let k = format!("pop-{i:08}").into_bytes();
+            m.room(
+                unsafe { super::Writing::for_test() },
+                k.len(),
+                MemTable::put_bytes(b"v"),
+                &rd,
+            )
+            .unwrap();
+            m.put(
+                unsafe { super::Writing::for_test() },
+                mem_hash(&k),
+                &k,
+                b"v",
+                &rd,
+                false,
+            );
+        }
+        let ix = m.index().unwrap();
+        assert!(ix.slots.len() > first, "the index grew");
+        assert_eq!(ix.slots.src.populates(), on, "a grown index");
+    }
+}
+
+/// The occupied slots of a table's index.
+fn occupied(m: &MemTable) -> usize {
+    let idx = m.index().unwrap();
+    (0..idx.slots.len())
+        .filter(|&i| idx.slots[i].load(AtomicOrdering::Relaxed) != 0)
+        .count()
+}
+
+/// A growth places each entry once: after every key an append
+/// (`index_insert`) or a put (`index_insert_at`) makes, through several
+/// doublings of the index, the index holds one slot an entry.
+#[test]
+fn a_growth_places_each_entry_once() {
+    let rd = Readers::new(false);
+    for by_put in [false, true] {
+        let m = table();
+        let mut slots = m.index().unwrap().slots.len();
+        for i in 0..5_000u64 {
+            let k = format!("{i:016}").into_bytes();
+            let chunks = if by_put {
+                MemTable::put_bytes(b"v")
+            } else {
+                MemTable::append_bytes(b"v")
+            };
+            // The room the engine makes before each write (`room`),
+            // where the index grows.
+            m.room(unsafe { super::Writing::for_test() }, k.len(), chunks, &rd)
+                .unwrap();
+            let w = unsafe { super::Writing::for_test() };
+            if by_put {
+                m.put(w, mem_hash(&k), &k, b"v", &rd, false);
+            } else {
+                m.append(w, mem_hash(&k), &k, b"v", &rd);
+            }
+            let now = m.index().unwrap().slots.len();
+            if now != slots {
+                eprintln!(
+                    "put {by_put}: grew {slots} -> {now} at entry {i}: {} occupied of {} entries",
+                    occupied(&m),
+                    m.len()
+                );
+                slots = now;
+            }
+            assert_eq!(occupied(&m), m.len(), "put {by_put}: after key {i}");
+        }
+        assert!(
+            slots >= 8 * INDEX_FIRST_SLOTS,
+            "put {by_put}: grew three times"
+        );
+    }
+}
+
+/// Seeds of two words chosen by hand, a count's pin or a test's, key
+/// the table's hash as a draw does: every secret is spread from the
+/// words (`Seed::from_words`), so seeds of the words 1 to 128 and twice
+/// them walk over numbered keys as the reference family does.
+#[test]
+fn a_seed_of_small_words_walks_as_a_drawn_one() {
+    let keys: Vec<Vec<u8>> = (0..10_000usize)
+        .map(|i| format!("{i:016}").into_bytes())
+        .collect();
+    let reference = family(&keys, 128, |d, _, i| {
+        let s = splitmix(1_000_003 + d);
+        splitmix(splitmix(s ^ i as u64).wrapping_add(s))
+    });
+    let pinned = family(&keys, 128, |d, k, _| {
+        flatindex::Seed::from_words([d + 1, 2 * (d + 1)]).table_hash(k)
+    });
+    if let Err(e) = walks_as_random(&pinned, &reference) {
+        panic!("seeds of small words: {e}");
+    }
+}
+
+/// A hint ahead of a probe asks for the probe's own slot: from the slot
+/// `hint_slot` names, the walk a probe takes reaches each key's entry
+/// before a vacant slot, where a slot taken from other bits of the hash
+/// starts a walk that meets a vacant slot first at most keys.
+#[test]
+fn the_hint_is_for_the_probes_slot() {
+    let rd = Readers::new(false);
+    let m = table();
+    let keys: Vec<Vec<u8>> = (0..5_000u64)
+        .map(|i| format!("{i:016}").into_bytes())
+        .collect();
+    for k in &keys {
+        m.room(
+            unsafe { super::Writing::for_test() },
+            k.len(),
+            MemTable::put_bytes(b"v"),
+            &rd,
+        )
+        .unwrap();
+        m.put(
+            unsafe { super::Writing::for_test() },
+            mem_hash(k),
+            k,
+            b"v",
+            &rd,
+            false,
+        );
+    }
+    for (id, k) in keys.iter().enumerate() {
+        let (idx, mut i) = m
+            .hint_slot(mem_hash(k))
+            .expect("a hashed table has an index");
+        loop {
+            let s = idx.slots[i].load(AtomicOrdering::Relaxed);
+            assert_ne!(
+                s, 0,
+                "key {id}: the probe from the hint met a vacant slot first"
+            );
+            if s & 0xffff_ffff == id as u64 + 1 {
+                break;
+            }
+            i = (i + 1) & idx.mask;
+        }
+    }
+}
+
+/// splitmix64, the walk tests' source of draws.
+fn splitmix(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The walk past each key's own slot in the live table's index as it
+/// grows by its own rule (`INDEX_FIRST_SLOTS`, `index_full`, `slot_of`)
+/// when `n` keys are put in order under `hash`, each entry's word the
+/// table's (`Index::word`): the mean over the keys and the longest. A
+/// growth places each entry once, as the table's does
+/// (`a_growth_places_each_entry_once`).
+fn walk(n: usize, hash: impl Fn(usize) -> u64) -> (f64, u64) {
+    let mut slots = vec![0u64; INDEX_FIRST_SLOTS];
+    let mut words: Vec<u64> = Vec::with_capacity(n);
+    let place = |slots: &mut Vec<u64>, w: u64| {
+        let mask = slots.len() - 1;
+        let mut i = slot_of(w, mask);
+        while slots[i] != 0 {
+            i = (i + 1) & mask;
+        }
+        slots[i] = w;
+    };
+    for id in 0..n {
+        let w = Index::word(hash(id), id);
+        words.push(w);
+        if index_full(words.len(), slots.len()) {
+            slots = vec![0u64; slots.len() * 2];
+            for &w in &words[..id] {
+                place(&mut slots, w);
+            }
+        }
+        place(&mut slots, w);
+    }
+    let mask = slots.len() - 1;
+    let (mut sum, mut max) = (0u64, 0u64);
+    for &w in &words {
+        let (mut i, mut d) = (slot_of(w, mask), 0u64);
+        while slots[i] != w {
+            i = (i + 1) & mask;
+            d += 1;
+        }
+        sum += d;
+        max = max.max(d);
+    }
+    (sum as f64 / n as f64, max)
+}
+
+/// The two-sample Kolmogorov-Smirnov statistic of `a` and `b`.
+fn ks(a: &[f64], b: &[f64]) -> f64 {
+    let cdf = |v: &[f64], x: f64| v.iter().filter(|&&y| y <= x).count() as f64 / v.len() as f64;
+    a.iter()
+        .chain(b)
+        .map(|&x| (cdf(a, x) - cdf(b, x)).abs())
+        .fold(0.0, f64::max)
+}
+
+/// A family of `draws` hashes over `keys`: each draw's mean walk and
+/// longest walk (`walk`), `hash` given the draw's number.
+fn family(
+    keys: &[Vec<u8>],
+    draws: u64,
+    hash: impl Fn(u64, &[u8], usize) -> u64,
+) -> (Vec<f64>, Vec<f64>) {
+    (0..draws)
+        .map(|d| {
+            let (m, x) = walk(keys.len(), |i| hash(d, &keys[i], i));
+            (m, x as f64)
+        })
+        .unzip()
+}
+
+/// What a family of hashes must hold to over numbered keys: the mean of
+/// its draws' mean walks within a hundredth of the reference family's,
+/// and the two-sample Kolmogorov-Smirnov statistic of its per-draw means,
+/// and of its per-draw longest walks, against the reference's, under
+/// the critical value at 0.001.
+fn walks_as_random(
+    f: &(Vec<f64>, Vec<f64>),
+    r: &(Vec<f64>, Vec<f64>),
+) -> std::result::Result<(), String> {
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let crit = (-(0.001f64 / 2.0).ln() / 2.0).sqrt() * (2.0 / f.0.len() as f64).sqrt();
+    let (dm, kmean, kmax) = (
+        mean(&f.0) / mean(&r.0) - 1.0,
+        ks(&f.0, &r.0),
+        ks(&f.1, &r.1),
+    );
+    if dm.abs() > 0.01 || kmean >= crit || kmax >= crit {
+        return Err(format!(
+            "mean {:+.2}% of the reference's, KS {kmean:.3} on the means and {kmax:.3} on the \
+                 longest walks against {crit:.3}",
+            100.0 * dm
+        ));
+    }
+    Ok(())
+}
+
+/// The walk past a key's own slot over the suite's numbered keys, under
+/// many draws of the live table's seed, is a random function's: held to
+/// a reference family, a splitmix word for each key under each draw, by
+/// the mean and by the two-sample Kolmogorov-Smirnov statistic of the
+/// draws' mean and longest walks, and the reference held to linear
+/// probing's mean displacement under an ideal hash, (1/(1-a) - 1)/2 at
+/// load a. The draws are the first of splitmix's from fixed starts.
+/// And the test tells a family that only looks random from one that
+/// is: the seeded fold alone, `(a^s0)*(b^s1)` folded, whose spread
+/// follows the draw, and the unkeyed hash before seeds, a family of one
+/// function, each fail it.
+#[test]
+fn the_walk_over_numbered_keys_is_a_random_functions() {
+    const DRAWS: u64 = 128;
+    let fold = |a: u64, b: u64| {
+        let m = u128::from(a) * u128::from(b);
+        (m as u64) ^ ((m >> 64) as u64)
+    };
+    let words = |k: &[u8]| {
+        (
+            u64::from_le_bytes(k[..8].try_into().unwrap()),
+            u64::from_le_bytes(k[8..].try_into().unwrap()),
+        )
+    };
+    // The suite's numbered keys, and a big-endian counter in the first
+    // word with the second constant, where a fold alone multiplies by a
+    // constant.
+    type Shape = (&'static str, fn(usize) -> Vec<u8>);
+    let shapes: [Shape; 2] = [
+        ("numbered", |i| format!("{i:016}").into_bytes()),
+        ("a counter", |i| {
+            [(i as u64).to_be_bytes(), [0u8; 8]].concat()
+        }),
+    ];
+    for (shape, n) in shapes
+        .iter()
+        .flat_map(|s| [10_000usize, 100_000].map(|n| (s, n)))
+    {
+        let (shape, key_of) = (shape.0, shape.1);
+        let keys: Vec<Vec<u8>> = (0..n).map(key_of).collect();
+        let reference = family(&keys, DRAWS, |d, _, i| {
+            let s = splitmix(1_000_003 + d);
+            splitmix(splitmix(s ^ i as u64).wrapping_add(s))
+        });
+        let ours = family(&keys, DRAWS, |d, k, _| {
+            flatindex::Seed::from_words([splitmix(2 * d), splitmix(2 * d + 1)]).table_hash(k)
+        });
+        let single = family(&keys, DRAWS, |d, k, _| {
+            let (a, b) = words(k);
+            fold(a ^ splitmix(2 * d), b ^ splitmix(2 * d + 1))
+        });
+        let before = family(&keys, DRAWS, |_, k, _| {
+            let (a, b) = words(k);
+            fold(a ^ 0x9E37_79B9_7F4A_7C15, b ^ 0xD6E8_FEB8_6659_FD93)
+        });
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let range = |v: &[f64]| {
+            (
+                v.iter().cloned().fold(f64::MAX, f64::min),
+                v.iter().cloned().fold(0.0, f64::max),
+            )
+        };
+        let mut cap = INDEX_FIRST_SLOTS;
+        while index_full(n, cap) {
+            cap *= 2;
+        }
+        let load = n as f64 / cap as f64;
+        let model = (1.0 / (1.0 - load) - 1.0) / 2.0;
+        eprintln!(
+            "{shape}, {n} keys, load {load:.3}: model {model:.4}; reference {:.4}, means {:.4?}, \
+                 longest {:?}; ours {:.4}, longest {:?}; the seeded fold {:.4}, longest {:?}; \
+                 before seeds {:.4}, longest {:?}",
+            mean(&reference.0),
+            range(&reference.0),
+            range(&reference.1),
+            mean(&ours.0),
+            range(&ours.1),
+            mean(&single.0),
+            range(&single.1),
+            mean(&before.0),
+            range(&before.1),
+        );
+        assert!(
+            (mean(&reference.0) / model - 1.0).abs() < 0.01,
+            "{shape}, {n}: the reference family's mean walk {:.4} against the model's {model:.4}",
+            mean(&reference.0)
+        );
+        if let Err(e) = walks_as_random(&ours, &reference) {
+            panic!("{shape}, {n} keys, the seeded hash: {e}");
+        }
+        assert!(
+            walks_as_random(&single, &reference).is_err(),
+            "{n}: the seeded fold passed"
+        );
+        assert!(
+            walks_as_random(&before, &reference).is_err(),
+            "{n}: the hash before seeds passed"
+        );
+    }
+}
+
+/// A table hashes every key by its seed, the same way at the writer's
+/// entry (`MemTable::hash`) as at a reader's that has the word already
+/// (`hash_with`), and finds every key it was handed both ways, sixteen
+/// bytes and not, in one table.
+#[test]
+fn a_table_hashes_one_way_at_both_ends() {
+    let rd = Readers::new(false);
+    let m = MemTable::new(BlockShape {
+        index_populated: true,
+        seed: crate::db::test_seed(),
+        pool: None,
+        tables: None,
+    })
+    .unwrap();
+    let keys: Vec<Vec<u8>> = (0..3_000u64)
+        .map(|i| {
+            if i % 3 == 0 {
+                format!("k{i:06}").into_bytes()
+            } else {
+                format!("{i:016}").into_bytes()
+            }
+        })
+        .collect();
+    for k in &keys {
+        let kw = KeyWord::of(&test_seed(), k);
+        assert_eq!(m.hash(k), m.hash_with(k, kw), "both ends");
+        assert_eq!(m.hash(k), mem_hash(k));
+        // A frozen table's hash for a read: by the read's word where
+        // it took one, under the table's seed or another's, and the
+        // table's own where the read took none (`Reader::table_word`).
+        let other = KeyWord::of(&flatindex::Seed::from_words([7, 11]), k);
+        for word in [Some(kw), Some(other), None] {
+            assert_eq!(super::Reader::frozen_hash(&m, k, word), m.hash(k));
+        }
+        m.room(
+            unsafe { super::Writing::for_test() },
+            k.len(),
+            MemTable::put_bytes(b"v"),
+            &rd,
+        )
+        .unwrap();
+        m.put(
+            unsafe { super::Writing::for_test() },
+            m.hash(k),
+            k,
+            b"v",
+            &rd,
+            false,
+        );
+    }
+    for k in &keys {
+        let kw = KeyWord::of(&test_seed(), k);
+        assert!(m.get(k, MemTable::ALL).is_some(), "found by its own hash");
+        assert!(
+            m.get_with(m.hash_with(k, kw), k, MemTable::ALL).is_some(),
+            "found by the reader's"
+        );
+    }
+}
+
+/// A table that overwrites (`Options::put_in_place`) writes a put over
+/// the value a put left, where the lengths agree, and grows its arena
+/// by nothing; a value of another length, and a chain an append has
+/// grown past one value, take a tombstone and a value as before. Every
+/// read answers the last put either way, and a table that does not
+/// overwrite appends every put.
+#[test]
+fn a_put_overwrites_a_put_of_its_length_and_appends_anything_else() {
+    let rd = Readers::new(false);
+    for in_place in [true, false] {
+        let m = MemTable::new(BlockShape {
+            index_populated: true,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        })
+        .unwrap();
+        let k = b"overwritten-key".to_vec();
+        let wrote = |m: &MemTable, v: &[u8]| {
+            m.room(
+                unsafe { super::Writing::for_test() },
+                k.len(),
+                MemTable::put_bytes(v),
+                &rd,
+            )
+            .unwrap();
+            m.put(
+                unsafe { super::Writing::for_test() },
+                m.hash(&k),
+                &k,
+                v,
+                &rd,
+                in_place,
+            )
+        };
+        assert!(!wrote(&m, b"first"), "a new key's put appends");
+        let used = m.vals.used();
+        assert_eq!(wrote(&m, b"secnd"), in_place, "a put of the same length");
+        assert_eq!(m.vals.used() == used, in_place, "the arena is where it was");
+        assert_eq!(values(&m, &k), Some((vec![b"secnd".to_vec()], true)));
+        assert!(
+            !wrote(&m, b"longer value"),
+            "a put of another length appends"
+        );
+        assert_eq!(values(&m, &k), Some((vec![b"longer value".to_vec()], true)));
+        assert_eq!(wrote(&m, b"longer VALUE"), in_place, "and is a put's again");
+        assert_eq!(values(&m, &k), Some((vec![b"longer VALUE".to_vec()], true)));
+        // An append makes the chain two values: the head's predecessor
+        // is a value, not the tombstone, so the next put appends.
+        m.room(
+            unsafe { super::Writing::for_test() },
+            k.len(),
+            MemTable::append_bytes(b"extra value!"),
+            &rd,
+        )
+        .unwrap();
+        m.append(
+            unsafe { super::Writing::for_test() },
+            m.hash(&k),
+            &k,
+            b"extra value!",
+            &rd,
+        );
+        assert!(!wrote(&m, b"after append"), "a chain of two values");
+        assert_eq!(values(&m, &k), Some((vec![b"after append".to_vec()], true)));
+        // The writes are logged as writes either way.
+        assert_eq!(m.log_len(), 6);
+        // An empty value's chunk is a header alone, as long as a
+        // tombstone's, so a head appended right after one sits where a
+        // put's would: only the tombstone check tells them apart.
+        let j = b"empty-then-more".to_vec();
+        m.room(
+            unsafe { super::Writing::for_test() },
+            j.len(),
+            MemTable::append_bytes(b""),
+            &rd,
+        )
+        .unwrap();
+        m.append(
+            unsafe { super::Writing::for_test() },
+            m.hash(&j),
+            &j,
+            b"",
+            &rd,
+        );
+        m.room(
+            unsafe { super::Writing::for_test() },
+            j.len(),
+            MemTable::append_bytes(b"abc"),
+            &rd,
+        )
+        .unwrap();
+        m.append(
+            unsafe { super::Writing::for_test() },
+            m.hash(&j),
+            &j,
+            b"abc",
+            &rd,
+        );
+        m.room(
+            unsafe { super::Writing::for_test() },
+            j.len(),
+            MemTable::put_bytes(b"xyz"),
+            &rd,
+        )
+        .unwrap();
+        assert!(
+            !m.put(
+                unsafe { super::Writing::for_test() },
+                m.hash(&j),
+                &j,
+                b"xyz",
+                &rd,
+                in_place
+            ),
+            "no tombstone under the head"
+        );
+        assert_eq!(values(&m, &j), Some((vec![b"xyz".to_vec()], true)));
+        // A key whose first write in the table is an append: its one
+        // value links to nothing and stands over no tombstone, so an
+        // older source's values below it are live, and a put of its
+        // length appends the tombstone that masks them.
+        let a = b"appended-first".to_vec();
+        m.room(
+            unsafe { super::Writing::for_test() },
+            a.len(),
+            MemTable::append_bytes(b"abcd"),
+            &rd,
+        )
+        .unwrap();
+        m.append(
+            unsafe { super::Writing::for_test() },
+            m.hash(&a),
+            &a,
+            b"abcd",
+            &rd,
+        );
+        m.room(
+            unsafe { super::Writing::for_test() },
+            a.len(),
+            MemTable::put_bytes(b"wxyz"),
+            &rd,
+        )
+        .unwrap();
+        assert!(
+            !m.put(
+                unsafe { super::Writing::for_test() },
+                m.hash(&a),
+                &a,
+                b"wxyz",
+                &rd,
+                in_place
+            ),
+            "a value that links to nothing"
+        );
+        assert_eq!(values(&m, &a), Some((vec![b"wxyz".to_vec()], true)));
+    }
+}
+
+/// A key's live values in the table as a reader takes them, oldest
+/// first, and whether a tombstone ends its chain.
+fn values(m: &MemTable, key: &[u8]) -> Option<(Vec<Vec<u8>>, bool)> {
+    let e = m.get(key, MemTable::ALL)?;
+    let (offs, tomb) = m.live_chain(e, SEE_ALL);
+    Some((offs.iter().map(|&o| m.value_at(o).to_vec()).collect(), tomb))
+}
+
+/// A table that takes nothing but puts of keys it does not hold grows
+/// its index as one that takes appends does, before it is half full,
+/// since a put inserts at the slot its probe found (`index_insert_at`)
+/// and the insert that rebuilds is reached only at half load: twenty
+/// thousand keys, nineteen doublings of none, and every key a put of a
+/// value over a tombstone, read back. A put that missed the rebuild
+/// would fill the index and probe for a vacant slot for ever.
+#[test]
+fn a_table_of_puts_alone_grows_its_index_at_half_load() {
+    let rd = Readers::new(false);
+    let m = table();
+    let key = |i: u32| format!("put-{i:011}").into_bytes();
+    let mut grew = 0;
+    let mut slots = m.index().unwrap().slots.len();
+    for i in 0..20_000u32 {
+        let k = key(i);
+        m.room(
+            unsafe { super::Writing::for_test() },
+            k.len(),
+            MemTable::put_bytes(format!("v{i}").as_bytes()),
+            &rd,
+        )
+        .unwrap();
+        m.put(
+            unsafe { super::Writing::for_test() },
+            mem_hash(&k),
+            &k,
+            format!("v{i}").as_bytes(),
+            &rd,
+            false,
+        );
+        let now = m.index().unwrap().slots.len();
+        if now != slots {
+            grew += 1;
+            slots = now;
+        }
+        assert!(
+            m.len() * 2 <= slots,
+            "{} entries in an index of {slots} slots",
+            m.len()
+        );
+    }
+    assert!(grew >= 4, "the index grew {grew} times");
+    for i in 0..20_000u32 {
+        assert_eq!(
+            values(&m, &key(i)),
+            Some((vec![format!("v{i}").into_bytes()], true)),
+            "key {i}"
+        );
+    }
+    // Again over every key: the put of a key the table holds.
+    for i in (0..20_000u32).step_by(3) {
+        let k = key(i);
+        m.room(
+            unsafe { super::Writing::for_test() },
+            k.len(),
+            MemTable::put_bytes(format!("w{i}").as_bytes()),
+            &rd,
+        )
+        .unwrap();
+        m.put(
+            unsafe { super::Writing::for_test() },
+            mem_hash(&k),
+            &k,
+            format!("w{i}").as_bytes(),
+            &rd,
+            false,
+        );
+    }
+    for i in 0..20_000u32 {
+        let want = if i % 3 == 0 { "w" } else { "v" };
+        assert_eq!(
+            values(&m, &key(i)),
+            Some((vec![format!("{want}{i}").into_bytes()], true)),
+            "key {i} after the second put"
+        );
+    }
+    assert_eq!(m.len(), 20_000, "a second put makes no entry");
+}
+
+/// Two keys whose hashes share the half an index slot keeps, found by
+/// search, are two entries: the put's probe tells a key from another
+/// that shares its tag by the key, as a reader's does, and the second
+/// key's put lands at the vacant slot after the first's. A compare the
+/// probe reaches only on such a pair is tested with the pair built.
+#[test]
+fn two_keys_that_share_a_tag_are_two_entries() {
+    let key = |i: u32| format!("k{i:015}").into_bytes();
+    let mut seen: std::collections::HashMap<u32, u32> = Default::default();
+    let (a, b) = (0u32..4_000_000)
+        .find_map(|i| {
+            let tag = (mem_hash(&key(i)) >> 32) as u32;
+            seen.insert(tag, i).map(|j| (j, i))
+        })
+        .expect("two keys of one tag among four million");
+    let (ka, kb) = (key(a), key(b));
+    assert_ne!(ka, kb);
+    assert_eq!(mem_hash(&ka) >> 32, mem_hash(&kb) >> 32, "one tag");
+    let rd = Readers::new(false);
+    let m = table();
+    m.room(
+        unsafe { super::Writing::for_test() },
+        ka.len(),
+        MemTable::put_bytes(b"a1"),
+        &rd,
+    )
+    .unwrap();
+    m.put(
+        unsafe { super::Writing::for_test() },
+        mem_hash(&ka),
+        &ka,
+        b"a1",
+        &rd,
+        false,
+    );
+    m.room(
+        unsafe { super::Writing::for_test() },
+        kb.len(),
+        MemTable::put_bytes(b"b1"),
+        &rd,
+    )
+    .unwrap();
+    m.put(
+        unsafe { super::Writing::for_test() },
+        mem_hash(&kb),
+        &kb,
+        b"b1",
+        &rd,
+        false,
+    );
+    assert_eq!(m.len(), 2, "two keys, two entries");
+    assert_eq!(values(&m, &ka), Some((vec![b"a1".to_vec()], true)));
+    assert_eq!(values(&m, &kb), Some((vec![b"b1".to_vec()], true)));
+    let (ia, ib) = (
+        m.probe_or_vacant(mem_hash(&ka), &ka),
+        m.probe_or_vacant(mem_hash(&kb), &kb),
+    );
+    assert!(ia.is_ok() && ib.is_ok() && ia != ib, "{ia:?} {ib:?}");
+    // A second put of each lands on its own chain.
+    m.room(
+        unsafe { super::Writing::for_test() },
+        kb.len(),
+        MemTable::put_bytes(b"b2"),
+        &rd,
+    )
+    .unwrap();
+    m.put(
+        unsafe { super::Writing::for_test() },
+        mem_hash(&kb),
+        &kb,
+        b"b2",
+        &rd,
+        false,
+    );
+    m.room(
+        unsafe { super::Writing::for_test() },
+        ka.len(),
+        MemTable::put_bytes(b"a2"),
+        &rd,
+    )
+    .unwrap();
+    m.put(
+        unsafe { super::Writing::for_test() },
+        mem_hash(&ka),
+        &ka,
+        b"a2",
+        &rd,
+        false,
+    );
+    assert_eq!(m.len(), 2);
+    assert_eq!(values(&m, &ka), Some((vec![b"a2".to_vec()], true)));
+    assert_eq!(values(&m, &kb), Some((vec![b"b2".to_vec()], true)));
+}

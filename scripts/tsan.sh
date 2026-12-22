@@ -93,16 +93,10 @@ run() {
 # 1. The red input: the lean read's copy plain again, in a copy of the tree.
 cp -R "$root/src" "$root/tests" "$root/examples" "$root/Cargo.toml" "$root/Cargo.lock" "$copy/" ||
   fail "copy"
-python3 - "$copy/src/db.rs" <<'PY' || fail "the red input's edit did not apply"
-import sys
-p = sys.argv[1]
-s = open(p).read()
-a = "unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) }"
-b = "unsafe { std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr() as *mut u8, len) }"
-if s.count(a) != 1:
-    sys.exit("tsan: %d copies of the lean read's copy" % s.count(a))
-open(p, "w").write(s.replace(a, b))
-PY
+python3 "$root/scripts/edit.py" "$copy/src/db.rs" \
+  "unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) }" \
+  "unsafe { std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr() as *mut u8, len) }" ||
+  fail "the red input's edit did not apply"
 # The assignment carries the substitution's status, where `set --` would not.
 out=$(run "$copy" red --lib -- --exact \
   db::shared_table::readers_read_lean_values_writers_overwrite_lean_and_no_read_is_torn) || exit 1

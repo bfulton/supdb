@@ -170,13 +170,11 @@ red() {
     fail "copy"
   python3 -c '
 import sys
-p, name = sys.argv[1], sys.argv[2]
+sys.path.insert(0, sys.argv[1] + "/scripts")
+import edit
 a, b = sys.stdin.read().split("\n=>\n")
-s = open(p).read()
-if s.count(a) != 1:
-    sys.exit("loom: the red input %s finds its text %d times" % (name, s.count(a)))
-open(p, "w").write(s.replace(a, b.rstrip("\n")))
-' "$copy/$file" "$name" || fail "the red input $name did not apply"
+edit.replace(sys.argv[2], a, b.rstrip("\n"))
+' "$root" "$copy/$file" || fail "the red input $name did not apply"
   rlog="$work/red-$name.log"
   # A target directory of its own: one shared with the tree's took the
   # tree's build of the crate for the copy's.

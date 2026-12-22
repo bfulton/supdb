@@ -128,12 +128,16 @@ def check_names(name, text, src):
 
 
 def check_table(name, text, src):
-    """The design's table of the source names each file under src/ once."""
+    """The design's table of the source names each file under src/ once, one
+    file or several of one part to a row, but for the engine's tests
+    (`src/db/tests/`), which are the tests of what is in it."""
     m = re.search(r"^## The source by file\n(.*?)(?=^## |\Z)", text, re.M | re.S)
     if not m:
         return [f"named: {name}: no section \"The source by file\""]
-    rows = re.findall(r"^\| `(src/[^`]+)` \|", m.group(1), re.M)
-    want = sorted(p for p in src.files if p.startswith("src/") and p.endswith(".rs"))
+    cells = re.findall(r"^\| (`src/[^|]+`) \|", m.group(1), re.M)
+    rows = [p for cell in cells for p in re.findall(r"`(src/[^`]+)`", cell)]
+    want = sorted(p for p in src.files
+                  if p.startswith("src/") and p.endswith(".rs") and not p.startswith("src/db/tests/"))
     out = [f"named: {name}: the table names `{p}` {rows.count(p)} times" for p in sorted(set(rows)) if rows.count(p) > 1]
     out += [f"named: {name}: the table names `{p}`, which is no file under src/" for p in sorted(set(rows) - set(want))]
     out += [f"named: {name}: the table does not name `{p}`" for p in sorted(set(want) - set(rows))]
@@ -185,6 +189,7 @@ def red():
     cases = [
         ("a file under src/ the table leaves out", table, 1),
         ("a table of every file", table + "| `src/alpha.rs` | b |\n", 0),
+        ("two files in a row", "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs`, `src/alpha.rs` | a |\n", 0),
         ("a file named twice", table + "| `src/alpha.rs` | b |\n| `src/alpha.rs` | c |\n", 1),
         ("a file that is gone", table + "| `src/alpha.rs` | b |\n| `src/beta.rs` | c |\n", 1),
         ("no table", "## Another section\n", 1),
