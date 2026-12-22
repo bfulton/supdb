@@ -53,10 +53,14 @@ fn main() {
     // FASTER is a comparator like LMDB and RocksDB, built wherever its C++
     // store is: Linux on x86-64, the one platform it supports that the
     // suite runs on. The arm is behind `cfg(faster)`, set here, so a build
-    // on macOS or ARM has every other arm and no feature to remember.
+    // on macOS or ARM has every other arm and no feature to remember. The
+    // feature is on by default, and a duet's build is without it.
     println!("cargo:rustc-check-cfg=cfg(faster)");
     let target = |v: &str| std::env::var(v).unwrap_or_default();
-    if target("CARGO_CFG_TARGET_OS") == "linux" && target("CARGO_CFG_TARGET_ARCH") == "x86_64" {
+    if std::env::var_os("CARGO_FEATURE_FASTER").is_some()
+        && target("CARGO_CFG_TARGET_OS") == "linux"
+        && target("CARGO_CFG_TARGET_ARCH") == "x86_64"
+    {
         faster();
         println!("cargo:rustc-cfg=faster");
     }

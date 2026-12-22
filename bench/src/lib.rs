@@ -23,6 +23,7 @@ pub mod alloc_census;
 pub mod bound;
 pub mod cells;
 pub mod cut;
+pub mod duet;
 pub mod engines;
 pub mod env;
 pub mod figures;

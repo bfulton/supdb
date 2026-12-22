@@ -648,9 +648,13 @@ pub fn stretch(
     let mut made = count;
     loop {
         let more = more_ops(made, start.elapsed().as_secs_f64(), min);
-        if more == 0 {
-            return Ok(made);
-        }
+        let more = match more {
+            0 if crate::duet::made() => return Ok(made),
+            // The other side of a duet is still at its pass: a hundredth
+            // more, which the rate counts as it counts the rest.
+            0 => (made / 100).max(1),
+            n => n,
+        };
         step(made, more)?;
         made += more;
     }
@@ -1073,6 +1077,9 @@ pub fn mem_free_mb() -> u64 {
 /// `SUPDB_LAG_MARK`, as `lag_mark` stamps a lag point's: what a profile
 /// of the load is cut to, by thread.
 pub fn phase_mark(arm: &str, phase: &str, edge: &str) {
+    if edge == "start" {
+        crate::duet::meet();
+    }
     if std::env::var_os("SUPDB_LAG_MARK").is_none() {
         return;
     }
@@ -1481,6 +1488,9 @@ fn lag_touch(arm: &str, pct: u64, dir: &Path) {
 }
 
 pub fn lag_mark(arm: &str, pct: u64, edge: &str) {
+    if edge == "start" {
+        crate::duet::meet();
+    }
     if std::env::var_os("SUPDB_LAG_MARK").is_none() {
         return;
     }
@@ -2339,16 +2349,22 @@ pub fn run(
                 sittings + 1
             ));
         }
-        let floors = start_floors(
-            root,
-            plan,
-            &payload,
-            &floor,
-            floor_bytes,
-            &mut fresh,
-            log,
-            started,
-        )?;
+        // A duet's two sides are on one host at one moment, which no floor
+        // tells apart, so it reads none.
+        let floors = if crate::duet::on() {
+            Vec::new()
+        } else {
+            start_floors(
+                root,
+                plan,
+                &payload,
+                &floor,
+                floor_bytes,
+                &mut fresh,
+                log,
+                started,
+            )?
+        };
         if let Some(l) = &ledger {
             l.write_floors(sittings, &floors)
                 .map_err(|e| ledger_err("its floors", e))?;
@@ -2597,9 +2613,15 @@ pub fn run(
             // device the next pass reads from. The rep's fragment, and the
             // mark that the rep is whole.
             let mut after = Samples::new();
-            let (page, held) = page_floor()?;
-            hold_floor(plan, &mut fresh, held);
-            if rep > 0 {
+            let page = match crate::duet::on() {
+                true => None,
+                false => {
+                    let (page, held) = page_floor()?;
+                    hold_floor(plan, &mut fresh, held);
+                    Some(page)
+                }
+            };
+            if let Some(page) = page.filter(|_| rep > 0) {
                 after.push(
                     "page-floor",
                     None,
