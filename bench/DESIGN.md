@@ -2262,6 +2262,14 @@ of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their two.
   smallest stores first. The clock ends a length of `perf`, and the test it
   cuts has no verdict. `main` runs them all, on twelve machines that each
   take every twelfth test (`PERF_SHARD`).
+- **A loss that is meant** is a line of `scripts/slower.txt`, in the change
+  that makes it: the test, the rate, the loss as `perf` printed it, and what
+  it buys. The rate is then judged as if the base were that much slower, by
+  the same rule, so a change that loses more than it declared still fails.
+  The line counts only while the base lacks it, and is spent once the base
+  has it, since the loss is in the base by then. `perf` prints each line it
+  counted with what its rates came to, and under a failure the line that
+  would declare it.
 - **What it cannot see**: threads that contend across cores, since they share
   one; the rate of readers beside a writer, which on one CPU is the
   kernel's division of it; a cold read; a burst of updates too short to
