@@ -1356,6 +1356,15 @@ impl One {
             let name = std::str::from_utf8(body.get(at..at + l).ok_or_else(torn)?)
                 .map_err(|_| torn())?
                 .to_string();
+            // The table's names are joined to the store's directory for a
+            // file the table does not hold (`vault::behind`), so a name with
+            // a separator or a `..` would name a file above or beside the
+            // store. The names the writer puts here are each a plain file;
+            // one that is not, in a body under a CRC anyone with the
+            // directory can recompute, is a torn table, not a file.
+            if !super::vault::plain_name(&name) {
+                return Err(torn());
+            }
             at += l;
             let f = body.get(at..at + 20).ok_or_else(torn)?;
             at += 20;

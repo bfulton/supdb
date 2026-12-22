@@ -26807,6 +26807,21 @@ fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
         }
         names.push(name);
     }
+    // Every name the manifest hands back is joined to the store's directory
+    // and opened, mapped, unlinked (`Seg::open_full`, `retire_seg`, the
+    // open's orphan sweep). The names the writer makes are each one plain
+    // file of the directory, but the body is bytes under a CRC anyone who
+    // has the directory can recompute, and a v4 slot writes an arbitrary
+    // name whole (`NAME_WHOLE`); a name with a separator or a `..` in it
+    // would reach a file above or beside the store, read as the store's or
+    // removed with it. One that is not a plain file of a directory
+    // (`vault::plain_name`) is damage, and refuses the slot here, before it
+    // is joined to any path, as a torn CRC does.
+    if let Some(bad) = names.iter().find(|n| !vault::plain_name(n)) {
+        return Err(err(&format!(
+            "manifest names {bad:?}, which is not a plain file of the store's directory"
+        )));
+    }
     let format = match body.get(p..p + 4) {
         Some(w) => u32::from_le_bytes(w.try_into().unwrap()),
         _ => 1,
@@ -28079,6 +28094,83 @@ mod store_format {
             sized + 1,
             "the parse sized its names by the body"
         );
+    }
+
+    /// A name the manifest hands back is joined to the store's directory
+    /// and opened, mapped and unlinked; the body is bytes under a CRC
+    /// anyone with the directory can recompute, and a v4 slot writes a
+    /// name whole, so a name with a separator or a `..` would reach a file
+    /// above or beside the store. Every such name is refused by the parse,
+    /// before it is joined to a path; a plain name, however long, is not.
+    #[test]
+    fn a_manifest_name_that_is_not_a_plain_file_is_refused() {
+        let encode = |n: &str| {
+            manifest_encode_with(9, 7, &[n.to_string()], &[], Some(STORE_FORMAT), 0, false)
+        };
+        let good = "par-00000001-0000000000000009--.sup";
+        assert_eq!(
+            manifest_parse(&encode(good)).unwrap().names,
+            vec![good],
+            "a plain name"
+        );
+        // A name past what a directory takes, with no separator in it: the
+        // fitted case the open reads a slot's name for, and no traversal.
+        let long = format!("seg-00000001-0000000000000009-{}.sup", "x".repeat(240));
+        assert!(
+            long.len() > 200,
+            "a name a directory holds by its short form"
+        );
+        assert_eq!(
+            manifest_parse(&encode(&long)).unwrap().names,
+            vec![long],
+            "a long plain name"
+        );
+        for bad in [
+            "../escape.sup",
+            "a/b.sup",
+            "seg-00000001-0000000000000001-x/../../escape.sup",
+            "/abs.sup",
+            "..",
+            ".",
+            "",
+        ] {
+            let e = manifest_parse(&encode(bad))
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} was taken for a file"))
+                .to_string();
+            assert!(e.contains("not a plain file"), "{bad:?} -> {e}");
+        }
+    }
+
+    /// A slot that names a file outside the store's directory -- a
+    /// traversal in a slot an attacker who can write the directory writes
+    /// under a CRC they compute -- refuses the open, which takes no slot
+    /// and reaches no file by the name, and leaves the directory as found.
+    /// Both slots, since one good slot beside it would simply be preferred.
+    #[test]
+    fn a_manifest_naming_a_file_outside_the_directory_is_refused_and_left_as_found() {
+        let (d, m) = a_store("manifest-traversal");
+        let name = "seg-00000001-0000000000000001-x/../../escape.sup".to_string();
+        let forged = manifest_encode_with(
+            m.seq + 1,
+            m.covered,
+            &[name],
+            &[],
+            Some(m.format),
+            m.needs_log,
+            m.clean,
+        );
+        for slot in MANIFEST_SLOTS {
+            std::fs::write(d.join(slot), &forged).unwrap();
+        }
+        let before = the_directory(&d);
+        let e = Db::open(&d, Options::default())
+            .err()
+            .expect("the open refuses a slot that names a file outside the store")
+            .to_string();
+        assert!(e.contains("not a plain file"), "{e}");
+        assert_eq!(the_directory(&d), before, "the directory is left as found");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A slot written before versions were recorded -- a body without the
