@@ -5,22 +5,22 @@
 #   sh scripts/check.sh lint     # one group
 #   sh scripts/check.sh test wasm
 #
-#   sh scripts/check.sh fast     # a tier: the edit loop
-#   sh scripts/check.sh pr       # a tier: what gates a merge
-#   sh scripts/check.sh pr lint  # some of a tier's groups, under its time limit
-#   sh scripts/check.sh full     # a tier: what main runs after a merge
+#   sh scripts/check.sh dev      # a tier: the edit loop
+#   sh scripts/check.sh ci       # a tier: what gates a merge
+#   sh scripts/check.sh ci lint  # some of a tier's groups, under its time limit
+#   sh scripts/check.sh main     # a tier: what main runs after a merge
 #
 # CI calls the same groups, and nothing else: every other step of
-# .github/workflows/ci.yml (a request's tier, pr) and
-# .github/workflows/full.yml (main's) installs or prepares, and
+# .github/workflows/ci.yml (a request's tier, ci) and
+# .github/workflows/main.yml (main's) installs or prepares, and
 # tests/source.rs holds every group below to a job of theirs or to a reason.
 # A check defined in one place cannot be running in one of them and not the
 # other.
 #
-# A limit is a check: the unit tests over a minute and a `pr` job over 20
+# A limit is a check: the unit tests over a minute and a `ci` job over 20
 # (scripts/tier.py) fail, and are made to fit by making something faster,
-# moving it to `full` or deleting it, never by a longer limit. The whole of
-# `pr` on one machine is longer than its limit, which is each CI job's, so
+# moving it to `main` or deleting it, never by a longer limit. The whole of
+# `ci` on one machine is longer than its limit, which is each CI job's, so
 # there it is timed and not limited.
 #
 # Groups:
@@ -43,7 +43,7 @@
 #            and the developer command's tests (supdev/), each verb held to
 #            its child's verdict by stand-in children
 #   unit     the library's unit tests but its litmus tests, which wait
-#            for a race to show and take minutes: the `fast` tier
+#            for a race to show and take minutes: the `dev` tier
 #   test-sync, test-durable, test-rest, test-fuzz
 #            the test group in parts, each a CI job's worth: the sync and
 #            power-cut enumerations; the crash and store tests; every other
@@ -115,14 +115,14 @@
 #            the workload's own. Its red input first: a model that loses an
 #            append in fifty fails the run
 #   cache-engine, cache-suite
-#            the builds the pr tier's jobs restore from main's cache, made
+#            the builds the ci tier's jobs restore from main's cache, made
 #            and not run
 #   bench-lint, bench-test
 #            the bench group in two, each a CI job's worth
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
-#   perf     the suite at HEAD against the suite at the base scripts/base.sh
+#   perf_full  the suite at HEAD against the suite at the base scripts/base.sh
 #            decides, PERF_BASE the explicit override: every arm of the
 #            quick row, a row of one rep from each build a round, alternated
 #            a process at a time in two sittings with the order flipped, the
@@ -304,10 +304,10 @@ cd "$(dirname "$0")/.."
 
 ALL="build test stride onefile lint wasm ships bench lists"
 # The tiers (scripts/tier.py runs one, with its limit in minutes).
-FAST="unit"
+DEV="unit"
 UNIT_SECONDS=60
-PR="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test"
-FULL="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
+CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test"
+MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf_full"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -325,9 +325,9 @@ tier() { # name minutes its-groups [group...]
   exec python3 scripts/tier.py "$name" "$limit" "$@"
 }
 case "${1:-}" in
-  fast) shift && tier fast 0 "$FAST" "$@" ;;
-  pr) shift && if [ $# -gt 0 ]; then tier pr 20 "$PR" "$@"; else tier pr 0 "$PR"; fi ;;
-  full) shift && tier full 0 "$FULL" "$@" ;;
+  dev) shift && tier dev 0 "$DEV" "$@" ;;
+  ci) shift && if [ $# -gt 0 ]; then tier ci 20 "$CI" "$@"; else tier ci 0 "$CI"; fi ;;
+  main) shift && tier main 0 "$MAIN" "$@" ;;
 esac
 # Lowercase because `GROUPS` is a built-in bash variable holding the current
 # user's group ids. Assigning to it does not take, so on any host where
@@ -714,8 +714,8 @@ for g in $groups; do
       sh bench/scripts/check.sh build test lint figures
       ;;
     cache-engine)
-      # The builds the pr tier's jobs make, for the cache they restore
-      # (.github/workflows/full.yml): built, with nothing run.
+      # The builds the ci tier's jobs make, for the cache they restore
+      # (.github/workflows/main.yml): built, with nothing run.
       say "cache-engine"
       cargo test --profile checked --no-run --lib
       cargo test --profile checked --no-run --lib --features cipher
@@ -734,14 +734,14 @@ for g in $groups; do
       say "bench-test"
       sh bench/scripts/check.sh test
       ;;
-    perf)
-      say "perf"
+    perf_full)
+      say "perf_full"
       # The base the head is paired against, decided here as the cost and
       # pair groups' is; only the phases that build need it.
       case "${PERF_PHASE:-all}" in
         all | build)
           PERF_BASE=$(SUPDB_BASE="${PERF_BASE:-${SUPDB_BASE:-}}" sh scripts/base.sh) || exit 1
-          echo "perf: the base is $PERF_BASE"
+          echo "perf_full: the base is $PERF_BASE"
           export PERF_BASE
           ;;
       esac
@@ -954,7 +954,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test cache-engine cache-suite perf cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test cache-engine cache-suite perf_full cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

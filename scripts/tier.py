@@ -4,7 +4,7 @@
     python3 scripts/tier.py NAME MINUTES GROUP...   (0 minutes: timed, no limit)
     python3 scripts/tier.py --self-test
 
-`sh scripts/check.sh fast|pr|full` calls this. Every group runs, whichever
+`sh scripts/check.sh dev|ci|main` calls this. Every group runs, whichever
 fails; at the limit what is running is killed and the tier fails, and either
 way the slowest groups and test binaries are listed. The clock starts at
 SUPDB_TIER_START (seconds since the epoch) where a CI job's first step set it,
@@ -91,7 +91,7 @@ def run(name, minutes, groups, command, out=sys.stdout):
     if late:
         print(
             f"tier {name}: past its limit of {minutes:g} minutes. Make something above faster, "
-            "move it to the full tier or delete it; the limit does not move.",
+            "move it to the main tier or delete it; the limit does not move.",
             file=out,
         )
     return 1 if failed else 3 if late else 0

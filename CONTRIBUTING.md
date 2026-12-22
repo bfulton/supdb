@@ -5,8 +5,8 @@
     git clone https://github.com/bfulton/supdb
     cd supdb
     cargo supdev setup             # what the checks need, installed where missing
-    cargo supdev check fast        # the edit loop
-    cargo supdev check pr          # what gates a merge; CI runs its parts side by side
+    cargo supdev check dev         # the edit loop
+    cargo supdev check ci          # what gates a merge; CI runs its parts side by side
     cargo supdev check lint        # or one group; `cargo supdev check --list` names them
 
 `supdev` is the developer command (`supdev/`), reached as `cargo supdev`
@@ -40,8 +40,8 @@ under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
 (`.gitattributes`), and `rg` passes over them unless the directory is named
 (`.ignore`). Two scales:
 
-- `quick` is the small ladder. On `main`, after each merge, the `full`
-  workflow pairs it against the last green commit (`perf`) and takes one
+- `quick` is the small ladder. On `main`, after each merge, the `main`
+  workflow pairs it against the last green commit (`perf_full`) and takes one
   row on each of the three hosted platforms (`perf-record`).
 - `full` sizes its ladder past the machine's memory and takes hours. Run it
   on a quiet machine (`bench run --scale quick` for the shape; `bench run
@@ -59,17 +59,17 @@ moved and why in the description; the row's `sha` names the commit that
 produced it, so a suite change that moves a number draws a new band from
 the first rows after it and nothing has to be pinned.
 
-`fast` is the edit loop: the unit tests, which fail past a minute. Every push to a request runs `pr`,
-twenty minutes, which holds all that `fast` does and gates the merge. A job
-past its limit fails. Each merge to
-`main` runs `full`: every platform, every shape a store is kept in, the race
-checkers, the long fuzz and the benchmarks. While the last `full` run is red
-nothing merges but a request labelled `fixes-main`.
+`dev` is the edit loop: the unit tests, which fail past a minute. Every push
+to a request runs `ci`, which holds all that `dev` does and gates the merge.
+A job of it past twenty minutes fails. Each merge to `main` runs `main`:
+every platform, every shape a store is kept in, the race checkers, the long
+fuzz and the benchmarks. While its last run is red nothing merges but a
+request labelled `fixes-main`.
 
 A check that fails without a cause in the change is fixed or deleted, not
 run again.
 
-A `full` run's rows are its artifacts, and they are committed with the next
+A `main` run's rows are its artifacts, and they are committed with the next
 change, in its first commit: `python3 bench/scripts/hosted_rows.py` takes
 the rows of the requests merged since, and `sh bench/scripts/figures.sh`
 redraws the figures. A row from a machine that was disturbed is left out, by

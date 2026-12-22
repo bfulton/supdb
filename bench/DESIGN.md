@@ -19,7 +19,7 @@ Every comparison is matched in what it guarantees, durable against durable
 and buffered against buffered. A run writes one row of raw samples, `bench
 figures` draws every figure from the committed rows into `docs/figures/`,
 and `bench gate` reads a row against the last rows of its machine class. A
-change is held after its merge by `sh scripts/check.sh perf`, which pairs every arm of
+change is held after its merge by `sh scripts/check.sh perf_full`, which pairs every arm of
 the quick row in the suite built at the change against the suite built at
 its base ([The pairing gate](#the-pairing-gate)).
 
@@ -29,7 +29,7 @@ The quick ladder runs on a hosted runner from a fork, with no toolchain
 installed anywhere:
 
 1. Fork the repository.
-2. Under Actions, run the `full` workflow by hand on a branch. Its `base`
+2. Under Actions, run the `main` workflow by hand on a branch. Its `base`
    input names the commit to pair against, `origin/main` where it is empty:
    `scripts/base.sh` takes the merge-base of the branch's head and it, and
    the perf jobs pair the suite built at the head against the suite built
@@ -129,7 +129,7 @@ is a series of its own: a row of ids carries its shape (`Row::keys`; a row
 with no `keys` field is of numbered keys), its class ends in `/kids` (`/klong` for the long keys), the gate
 holds it to rows of its shape on its machine and bound alone, and the figures draw it under its own class,
 the `latest` copy staying the numbered keys' newest.
-`KEYS=ids sh scripts/check.sh perf` takes the quick row of ids.
+`KEYS=ids sh scripts/check.sh perf_full` takes the quick row of ids.
 
 Every workload runs at a ladder of store sizes, not one: keys at 1, 3, 10,
 30 ... × 10⁴ up to the scale's cap. A number is a point on a curve, and the
@@ -1250,7 +1250,7 @@ out-of-core regime reached under a memory bound.
 
 | scale | top of the ladder | reps | where |
 |---|---|---|---|
-| `quick` | 300 000 keys | 5 | every run of `full`, on each of the three hosted platforms |
+| `quick` | 300 000 keys | 5 | every run of `main.yml`, on each of the three hosted platforms |
 | `full` | the rung at which the store is at least 1.5× the machine's memory | 7 | on demand or scheduled, on a quiet machine |
 | `ooc` | ten million keys, from three million, under `--bound BYTES`: each pass's process in a group of its own with that memory limit, made for the pass and joined before the process runs anything, the run's own process in none of them -- under cgroup v1 under a group the run makes and never enters, under cgroup v2 beside a leaf the run moves itself into in a delegated service (`systemd-run -p Delegate=yes -p MemorySwapMax=0`); a v2 group that is not delegated and has the limit on it is shared by the run and its passes, held to the bound | 3 | on demand, on a quiet Linux machine with the cgroup v1 memory controller writable (`scripts/ooc.sh`), or by hand on a hosted runner (`ooc-hosted.yml`), its own class |
 
@@ -1969,7 +1969,7 @@ is derived when reading `runs/`, from `arch`, `cpu_model`, `cpus`,
 re-buckets. `virtualised` is `kvm`, `firecracker` or `none`, from DMI or
 the cpuinfo hypervisor flag. A noisy VM is a class like any other.
 
-Rows are committed like any other change. `full`'s `perf-record` jobs on the hosted
+Rows are committed like any other change. `main.yml`'s `perf-record` jobs on the hosted
 runners publish theirs as artifacts, and the next request's first commit
 takes them into the series (`scripts/hosted_rows.py`), each read by `bench
 gate` first and the figures redrawn (`scripts/figures.sh`); a row that is
@@ -2216,7 +2216,7 @@ count of what a store in the clear pays an operation, by function
 a quiet machine before it merges (`scripts/check.sh pair`), which is this
 gate's statistics on a machine whose cells resolve further.
 
-The perf gate (`scripts/check.sh perf`, `bench/scripts/perf-gate.sh`) is
+The perf gate (`scripts/check.sh perf_full`, `bench/scripts/perf-gate.sh`) is
 this pairing over the quick row: each round's process is a quick row of
 one rep of every arm, `bench run --scale quick --reps 1`, so the pairing
 holds every arm and every rung the row does. The row is split into slices

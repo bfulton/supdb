@@ -6,15 +6,15 @@
     python3 scripts/hosted_rows.py --self-test
         [--repo OWNER/NAME] [--runs runs]
 
-`full` runs on main after each merge, and each leg of its `perf-record` job
+`main.yml` runs on main after each merge, and each leg of its `perf-record` job
 publishes the row it took as the artifact `perf-record-<runner>`. Its rows
 belong in `runs/quick/`, and nothing puts them
 there: the next request's first commit does, with this script and the
 figures redrawn (`sh scripts/figures.sh`).
 
 With no run named, the requests merged into main are read newest first, each
-for the last green run of `full` at its merge, or, where it merged before
-`full` was, of `ci` at its head commit (`quick-row-<runner>`), and the reading
+for the last green run of `main.yml` at its merge, or, where it merged before
+that workflow was, of `ci` at its head commit (`quick-row-<runner>`), and the reading
 stops at
 the first request the series already holds a row of: that one and every one
 before it were read when their rows were taken. A run named is read whatever
@@ -30,7 +30,7 @@ commit give it, and only if:
   the run ended green, and was started on a branch or by a tag: a run on a
     pull request measures a merge commit nothing keeps;
   the artifact holds no `partial`, which a run of some arms leaves beside
-    its row (`scripts/check.sh perf`): that row is a look;
+    its row (`scripts/check.sh perf_full`): that row is a look;
   the row is of the quick scale and of the run's head commit, and none of
     its passes was killed;
   `runs/quick/` holds no file of that name, or holds these bytes already;
@@ -56,7 +56,7 @@ import tempfile
 import zipfile
 
 REPO = "bfulton/supdb"
-# The second is the name under `ci`, before `full`.
+# The second is the name under `ci`, before `main.yml`.
 ARTIFACTS = ("perf-record-", "quick-row-")
 ROW = re.compile(r"quick/(\d{8}T\d{6}Z-[0-9a-f]{7}\.json)")
 # A quick row is under a megabyte; a member far past that is no row.
@@ -253,7 +253,7 @@ def bank(hub, runs, named, say=print):
             if held(runs, sha) or (merge and held(runs, merge)):
                 say(f"{tag}: its rows are in the series; nothing merged before it is read")
                 break
-            run = merge and green_run(hub, merge, "full.yml")
+            run = merge and green_run(hub, merge, "main.yml")
             run = run or green_run(hub, sha, "ci.yml")
             if run is None:
                 none.append(f"#{p['number']}")
@@ -261,7 +261,7 @@ def bank(hub, runs, named, say=print):
             picked.append((f"{tag}, run {run['id']}", run))
         if none:
             say(
-                "no green run of full at the merge, or of ci at the head, of: "
+                "no green run of main.yml at the merge, or of ci at the head, of: "
                 + ", ".join(none)
             )
     rows = []
@@ -305,7 +305,7 @@ class Fake:
         self.asked.append(path)
         if path.startswith("pulls?"):
             return self.pulls
-        m = re.fullmatch(r"actions/workflows/(?:ci|full)\.yml/runs\?head_sha=(\w+)&.*", path)
+        m = re.fullmatch(r"actions/workflows/(?:ci|main)\.yml/runs\?head_sha=(\w+)&.*", path)
         if m:
             return {"workflow_runs": [r for r in self.runs if r["head_sha"] == m.group(1)]}
         m = re.fullmatch(r"actions/runs/(\d+)/artifacts\?.*", path)
@@ -465,7 +465,7 @@ def self_test():
         assert bank(hub, root, [], say=said.append) == ["20260101T000000Z-ccccccc.json"]
         assert any("#8" in s and "no green run" in s for s in said), said
 
-        # A run of `full` at the request's merge is the measurement, before
+        # A run of `main.yml` at the request's merge is the measurement, before
         # any of `ci` at its head.
         root = series(os.path.join(t, "full"), [old])
         hub = world()
@@ -547,7 +547,7 @@ def self_test():
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("run", nargs="*", help="a run of full, by its number")
+    ap.add_argument("run", nargs="*", help="a run of main.yml, by its number")
     ap.add_argument("--repo", default=REPO)
     ap.add_argument("--runs", default=os.path.join(here, "..", "runs"))
     ap.add_argument("--self-test", action="store_true")

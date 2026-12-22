@@ -1433,7 +1433,7 @@ the rows alone" is held to that by drawing on a build that differs, and
 a check that runs on three hosts is read on all three before a row's
 commit is called drawn.
 
-**Rows from the hosted runners.** `full`'s `perf-record` job runs the quick ladder
+**Rows from the hosted runners.** `main.yml`'s `perf-record` job runs the quick ladder
 on each hosted runner after each merge to `main`, and publishes each leg's row as an artifact. The
 next request's first commit takes the rows of the requests merged before
 it into the series (`python3 scripts/hosted_rows.py`), each read against

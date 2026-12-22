@@ -1,14 +1,14 @@
 name: main-green
 
 # The `main-green` status a merge waits for, on every open request: set when a
-# request opens, moves or is labelled, and on all of them again when a full
-# run on main ends (scripts/main-green.sh).
+# request opens, moves or is labelled, and on all of them again when a run
+# of main.yml on main ends (scripts/main-green.sh).
 
 on:
   pull_request:
     types: [opened, reopened, synchronize, labeled, unlabeled]
   workflow_run:
-    workflows: [full]
+    workflows: [main]
     types: [completed]
     branches: [main]
 
@@ -29,6 +29,6 @@ jobs:
       - name: The status
         env:
           GH_TOKEN: ${{ github.token }}
-          # The request whose event this is; empty where a full run ended.
+          # The request whose event this is; empty where a run on main ended.
           REQUEST: ${{ github.event.pull_request.number }}
         run: sh scripts/main-green.sh post

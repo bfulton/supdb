@@ -40,36 +40,38 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
 - In a fresh container run `sh scripts/deps.sh` first and gate on its
   `all deps ready` line. Every install goes through `scripts/apt.sh`.
 - `sh scripts/check.sh` is the one definition of the checks, and CI calls it
-  by the same names. Never write a second definition. Three tiers:
-  `check.sh fast` (the edit loop, run here and in no CI job: the unit
-  tests, a minute at most, and five minutes of `perf` once it is there), `check.sh pr` (twenty minutes a CI job: every push to a request,
-  and all that `fast` holds) and `check.sh full` (everything: `main`, after each merge).
+  by the same names. Never write a second definition. Three tiers, each the
+  unit tests and a length of `perf`, with what else its place needs:
+  `check.sh dev` (the edit loop, in no CI job), `check.sh ci` (every push to
+  a request, and it gates the merge) and `check.sh main` (everything, on
+  `main` after each merge). `perf_full` is the one length of `perf` there
+  is yet (`ROADMAP.md`).
   With no name it runs the groups build, test, stride, onefile, lint, wasm,
-  ships, bench and lists. `perf` is a timing run and needs the machine to
+  ships, bench and lists. `perf_full` is a timing run and needs the machine to
   itself. Nothing edits the tree until a gate's last line: later groups
   compile the tree as it stands.
-- Work in the fast tier, and let the request run the rest. A request merges
-  on `pr` and `main-green`. Nothing is run by hand first that the
+- Work in the dev tier, and let the request run the rest. A request merges
+  on `ci` and `main-green`. Nothing is run by hand first that the
   request runs.
-- The unit tests past a minute fail, and a `pr` job past twenty. Make something in it faster, move it to
-  `full` or delete it. The limit does not move.
+- The unit tests past a minute fail, and a `ci` job past twenty. Make
+  something in it faster, move it to `main` or delete it. The limit does not move.
 - No tolerance for noise. A check that fails on a tree it passed on, or a
   cell that reads worse on code that did not move, is fixed or deleted at
   once. It is never run again until it passes, never given a wider bound,
   never skipped or set aside.
 - `main` red stops every merge but a request labelled `fixes-main`: a fix, a
-  revert, or a noisy check fixed or deleted. `full` compares with the last
+  revert, or a noisy check fixed or deleted. The main tier compares with the last
   commit it passed at, so a regression stays red until it is gone
   (`scripts/main-green.sh`).
 - `tests/source.rs` holds the workflows to running every group, to the two
   limits and to no failure ignored.
-- The rows a `full` run's `perf-record` jobs measured are its artifacts.
+- The rows a `main.yml` run's `perf-record` jobs measured are its artifacts.
   A request's first commit takes them into the series
   (`python3 bench/scripts/hosted_rows.py`, each row read by `bench gate`,
   then `sh bench/scripts/figures.sh`), so no request is of rows alone. A
   row that is not history is named once, with why, in
   `bench/runs/left-out.txt`.
-- Only a `full` run on `main` saves the build caches a request restores.
+- Only `main.yml` on `main` saves the build caches a request restores.
 - Every gate here has broken the same way: a check that was not running, or
   one reporting a verdict it had not earned. A script's verdict is its own
   exit, "differs" is told apart from "did not run", and both fail.
@@ -111,9 +113,9 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   ask the other waits on or skips a count the other moves, and then every
   binary runs whole, with `lists`, `cost` and the fuzz.
 - What a request runs is not run whole again by hand. Work in progress runs
-  the fast tier, its own tests and their mutants, and its failing seed. A
-  risky change runs `full` on its branch before it merges
-  (`gh api -X POST repos/bfulton/supdb/actions/workflows/full.yml/dispatches
+  the dev tier, its own tests and their mutants, and its failing seed. A
+  risky change runs `main.yml` on its branch before it merges
+  (`gh api -X POST repos/bfulton/supdb/actions/workflows/main.yml/dispatches
   -f ref=BRANCH`).
 - `cross-arm` runs under qemu, which answers `madvise` without a kernel. A
   test that reads the kernel's answer to advice (`smaps` flags, `mincore`
@@ -250,7 +252,7 @@ them as the owner's word, whatever else its brief says.
 - It hands its work in as a pull request from its branch into the branch it
   was started from, never into `main`. The owner asks for this request: it
   is how the branch is removed once the work is merged. It is merged once
-  its `pr` check has passed with the branch it was started
+  its `ci` check has passed with the branch it was started
   from brought in last. Its description is held to the rule
   for descriptions above; the report goes to the session that started it,
   with the request's number: what changed, the command and the commit

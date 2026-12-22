@@ -3,7 +3,7 @@ name: fuzz
 # The differential fuzz past the gate's seeds, for hours, a job for each set
 # of its switches (scripts/check.sh fuzz: scripts/fuzz.sh, which defines the
 # sets and is asked for them here, so that no list of them is kept twice).
-# After every merge to main (full.yml) and by hand. The gate's groups run
+# After every merge to main (main.yml) and by hand. The gate's groups run
 # seeds 0..24 of the main sets on every change; this is where the seeds after them are run at all.
 #
 # A run starts at its run number times a million unless a person names the
@@ -14,7 +14,7 @@ name: fuzz
 # job is red. A switch's green is the fuzz's own count that the switch's
 # mechanism fired, asserted by the range (tests/fuzz.rs).
 #
-# A failure turns main red (full.yml).
+# A failure turns main red (main.yml).
 
 on:
   workflow_dispatch:

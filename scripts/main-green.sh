@@ -7,7 +7,7 @@
 #   sh scripts/main-green.sh base       # SUPDB_BASE=... for $GITHUB_ENV, or nothing
 #   sh scripts/main-green.sh --self-test
 #
-# Main is as green as the last `full` run on it that ended with a verdict: a
+# Main is as green as the last `main` run on it that ended with a verdict: a
 # run under way is not waited for, and one cancelled for a newer merge gave
 # none. A request labelled `fixes-main` (a fix, a revert, a noisy check
 # fixed or deleted) merges over a red main, or main could never turn green.
@@ -24,8 +24,8 @@ LABEL=fixes-main
 # no runs is green. A repository without the workflow yet has none.
 runs() {
   if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows?per_page=100" \
-    --jq 'any(.workflows[]; .path == ".github/workflows/full.yml")')" = true ]; then
-    gh api "repos/$GITHUB_REPOSITORY/actions/workflows/full.yml/runs?branch=main&status=completed&per_page=100"
+    --jq 'any(.workflows[]; .path == ".github/workflows/main.yml")')" = true ]; then
+    gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?branch=main&status=completed&per_page=100"
   else
     echo '{"workflow_runs":[]}'
   fi
@@ -46,10 +46,10 @@ green_sha() {
 # A request's status, from main's verdict and whether it has the label.
 state() { # verdict labelled
   case "$1/$2" in
-    success/*) echo "success main's last full run is green" ;;
-    /*) echo "success main has no full run yet" ;;
+    success/*) echo "success main's last run is green" ;;
+    /*) echo "success main has no run yet" ;;
     */true) echo "success main is red, and this request is labelled $LABEL" ;;
-    *) echo "failure main's last full run is red: only a request labelled $LABEL merges" ;;
+    *) echo "failure main's last run is red: only a request labelled $LABEL merges" ;;
   esac
 }
 
@@ -99,7 +99,7 @@ case "${1:-}" in
     is "$(INPUT_BASE=x sh "$0" base 2>/dev/null)" SUPDB_BASE=x "a dispatch's base"
     # An ask GitHub refused is no verdict.
     d=$(mktemp -d)
-    printf '#!/bin/sh\ncase "$*" in *full.yml/runs*) exit 1 ;; *) echo true ;; esac\n' >"$d/gh"
+    printf '#!/bin/sh\ncase "$*" in *main.yml/runs*) exit 1 ;; *) echo true ;; esac\n' >"$d/gh"
     chmod +x "$d/gh"
     st=0
     PATH=$d:$PATH GITHUB_REPOSITORY=o/r GITHUB_REF=refs/heads/main INPUT_BASE='' sh "$0" base >/dev/null 2>&1 || st=$?

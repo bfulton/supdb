@@ -1110,25 +1110,25 @@ such citation to its commit.
   implementer and part `/proc/cpuinfo` does print), the rows already
   banked keep the class they have, and a test holds both.
 
-- [ ] **A performance check before a merge.** The `fast` and `pr` tiers of
-  `scripts/check.sh` time nothing: `perf` runs on `main` after a merge, for
-  hours. Done when `perf` is one suite in one order, the tests that failed
-  most recently first, and a tier is how long it runs: five full
-  minutes for `fast`, after its unit tests, the first twenty for `pr`, and all of it for `full`.
-  No tier has a list of its own. A test is paired against `main`'s last
-  green commit to a verdict before the next one starts, a test the clock
-  cuts has none, and one worse fails the tier. It needs tests smaller than
-  an arm at a size, each run alone, `main`'s binary built and kept, and a
-  build of the suite without its comparators.
+- [ ] **A performance check before a merge.** The `dev` and `ci` tiers of
+  `scripts/check.sh` time nothing: `perf_full` runs on `main` after a merge,
+  for hours. Done when `perf` is one suite in one order, the tests that
+  failed most recently first, at three lengths: `perf_fast`, its first five
+  full minutes, in `dev`; `perf_pr`, its first twenty, in `ci`; and
+  `perf_full`, all of it, in `main`. No length has a list of its own. A test
+  is paired against `main`'s last green commit to a verdict before the next
+  one starts, a test the clock cuts has none, and one worse fails the tier.
+  It needs tests smaller than an arm at a size, each run alone, `main`'s
+  binary built and kept, and a build of the suite without its comparators.
 - [ ] **`perf` red on code that did not move.** Two builds of one engine
-  read 9 of 2,168 cells worse (`ci` run 50566990350), so a `full` run is red
-  on such a cell whatever merged. Done when a `full` run at a commit against
+  read 9 of 2,168 cells worse (`ci` run 50566990350), so a `main` run is red
+  on such a cell whatever merged. Done when a `main` run at a commit against
   itself is green, by each such cell fixed or deleted, and none by a wider
   bound.
-- [ ] **`quick` and `full` name a dataset and a tier.** The suite's scales
-  are `quick` and `full` (`bench run --scale`), and `full` is now a tier of
-  the checks too. Done when the scales are `small` and `large`, and the
-  tools read the rows and figures saved under the old names.
+- [ ] **The scales are named for their size.** `bench run --scale quick`
+  takes most of an hour, and `full` is also a length of `perf`. Done when
+  the two are `small` and `large`, and the tools read the rows and figures
+  saved under the old names.
 
 - [ ] **The paged log's walk at the plain walk's count.** An open walks a
   paged log where it lies (`Wal::replay_frames`, `Laid`), with no copy of

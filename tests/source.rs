@@ -5009,7 +5009,7 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
                 ));
             }
             let cond = body.iter().find_map(|l| l.strip_prefix("    if: "));
-            let verdict = [("ci.yml", "pr"), ("full.yml", "perf")].contains(&(*name, &job));
+            let verdict = [("ci.yml", "ci"), ("main.yml", "perf")].contains(&(*name, &job));
             if cond.is_some() != verdict {
                 errs.push(format!(
                     "{name}: {job}: a job's condition decides whether it runs: {cond:?}"
@@ -5026,28 +5026,28 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
             ));
         }
     }
-    if requests != check_list(sh, "PR") {
+    if requests != check_list(sh, "CI") {
         errs.push(format!(
-            "ci.yml runs {requests:?} for the pr tier, not check.sh's PR"
+            "ci.yml runs {requests:?} for the ci tier, not check.sh's CI"
         ));
     }
-    if !check_list(sh, "FAST").is_subset(&check_list(sh, "PR")) {
-        errs.push("the pr tier does not hold all that fast does".into());
+    if !check_list(sh, "DEV").is_subset(&check_list(sh, "CI")) {
+        errs.push("the ci tier does not hold all that dev does".into());
     }
-    for want in ["\nUNIT_SECONDS=60\n", "tier pr 20 "] {
+    for want in ["\nUNIT_SECONDS=60\n", "tier ci 20 "] {
         if !sh.contains(want) {
             errs.push(format!("scripts/check.sh: no `{want}`"));
         }
     }
-    // Every part of the pr tier is one the `pr` job waits for.
+    // Every part of the ci tier is one the `ci` job waits for.
     let ci = jobs_of(text("ci.yml"));
     let parts: Vec<&str> = ci
         .keys()
         .map(String::as_str)
-        .filter(|j| *j != "pr")
+        .filter(|j| *j != "ci")
         .collect();
     let mut needs: Vec<&str> = ci
-        .get("pr")
+        .get("ci")
         .and_then(|b| {
             b.iter()
                 .find_map(|l| l.strip_prefix("    needs: [")?.strip_suffix(']'))
@@ -5056,13 +5056,13 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
         .unwrap_or_default();
     needs.sort_unstable();
     if needs != parts {
-        errs.push(format!("ci.yml: pr needs {needs:?} of {parts:?}"));
+        errs.push(format!("ci.yml: ci needs {needs:?} of {parts:?}"));
     }
     if !bare(text("ci.yml")).contains(&"  pull_request:") {
         errs.push("ci.yml does not run on a request".into());
     }
-    if !text("full.yml").contains("\n  push:\n    branches: [main]\n") {
-        errs.push("full.yml does not run on a merge to main".into());
+    if !text("main.yml").contains("\n  push:\n    branches: [main]\n") {
+        errs.push("main.yml does not run on a merge to main".into());
     }
     if bare(text("prune.yml")) != PRUNE.lines().collect::<Vec<_>>() {
         errs.push("prune.yml, which deletes branches, is not the text held here".into());
@@ -5073,7 +5073,7 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
 fn ci_as_it_stands() -> (Vec<(&'static str, String)>, String) {
     let files = [
         "ci.yml",
-        "full.yml",
+        "main.yml",
         "main-green.yml",
         "cost.yml",
         "fuzz.yml",
@@ -5097,24 +5097,24 @@ fn a_check_that_stops_running_in_ci_is_seen() {
     let (files, sh) = ci_as_it_stands();
     for (file, from, to, want) in [
         (
-            "full.yml",
+            "main.yml",
             "run: sh scripts/check.sh loom",
             "run: true",
             "the group loom",
         ),
-        ("ci.yml", "test-sync, ", "", "for the pr tier"),
+        ("ci.yml", "test-sync, ", "", "for the ci tier"),
         ("ci.yml", "    timeout-minutes: 21\n", "", "engine: a limit"),
         (
             "ci.yml",
             "needs: [engine, suite, lists]",
             "needs: [engine]",
-            "pr needs",
+            "ci needs",
         ),
         (
             "ci.yml",
             "    if: ${{ always() }}\n",
             "",
-            "pr: a job's condition",
+            "ci: a job's condition",
         ),
         (
             "ci.yml",
@@ -5135,7 +5135,7 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "@v7",
             "not pinned",
         ),
-        ("full.yml", "    branches: [main]\n", "", "a merge to main"),
+        ("main.yml", "    branches: [main]\n", "", "a merge to main"),
         ("prune.yml", "default: false", "default: true", "prune.yml"),
     ] {
         let mut broken = files.clone();
@@ -5145,13 +5145,13 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         let errs = ci_errors(&broken, &sh);
         assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
     }
-    let apart = sh.replacen("PR=\"unit ", "PR=\"", 1);
+    let apart = sh.replacen("CI=\"unit ", "CI=\"", 1);
     let errs = ci_errors(&files, &apart);
     assert!(
-        errs.iter().any(|e| e.contains("all that fast does")),
+        errs.iter().any(|e| e.contains("all that dev does")),
         "{errs:?}"
     );
-    let longer = sh.replacen("tier pr 20 ", "tier pr 30 ", 1);
+    let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
     assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
 }
 

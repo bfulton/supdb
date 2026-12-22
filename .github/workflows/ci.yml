@@ -1,11 +1,11 @@
 name: ci
 
-# The `pr` tier of scripts/check.sh, on every push to a request: each test
+# The `ci` tier of scripts/check.sh, on every push to a request: each test
 # once, the other shapes a store is kept in once, lint and the suite's own
 # checks, in twenty minutes, a machine a part. It gates a merge, with
-# `main-green` (main-green.yml). It holds everything the `fast` tier does,
+# `main-green` (main-green.yml). It holds everything the `dev` tier does,
 # which is the edit loop's and runs in no job. Everything longer runs on main
-# after the merge (full.yml). A job past the limit fails (scripts/tier.py);
+# after the merge (main.yml). A job past the limit fails (scripts/tier.py);
 # its `timeout-minutes` is a minute more, for a set-up that hangs.
 #
 # Only main's runs save a build cache, and every request restores it.
@@ -49,7 +49,7 @@ jobs:
       - name: The groups
         env:
           CHECK_GROUPS: ${{ matrix.groups }}
-        run: sh scripts/check.sh pr $CHECK_GROUPS
+        run: sh scripts/check.sh ci $CHECK_GROUPS
 
   suite:
     strategy:
@@ -83,7 +83,7 @@ jobs:
       - name: The groups
         env:
           CHECK_GROUPS: ${{ matrix.groups }}
-        run: sh scripts/check.sh pr $CHECK_GROUPS
+        run: sh scripts/check.sh ci $CHECK_GROUPS
 
   lists:
     runs-on: ubuntu-24.04
@@ -106,11 +106,11 @@ jobs:
       - name: The lists, against the base
         env:
           SUPDB_PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: sh scripts/check.sh pr lists
+        run: sh scripts/check.sh ci lists
 
   # The one check a merge names for the tier: red where any part of it was,
   # or did not run.
-  pr:
+  ci:
     needs: [engine, suite, lists]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
