@@ -52,6 +52,14 @@ crate (`supdb::,supdb_bench::,read_only::`). What is hot, and its slack:
           and the slack is the measured noise of the rest, ten times over.
           Libraries are not hot here: their counts follow the threads.
 
+A line of HOT that begins with `@` names a function whose count follows how
+long the run took and not what it did: one a background thread runs on a
+clock, or one a wait makes at each look. A slower machine counts more of it
+on one build, so no bound tells its noise from its cost. In a probe with no
+toggle it is held to nothing, and is left out of the total the cipher's
+build is held by (`cost-diff.py held LISTING HOT NAME`, which prints what is
+left); under a toggle it is hot as any other.
+
 Every line of HOT (scripts/cost-hot.txt, one path a line, as below) is hot
 in both modes, at the mode's slack. A line that begins with `!` takes the
 functions it matches back out in both modes. One that begins with `~` gives
@@ -211,13 +219,14 @@ def by_canon(rows, own=()):
 
 
 def hot_list(path, name, mode):
-    """The hot lines, the `!` lines, and the bounds of the `~` lines that
+    """The hot lines, the lines taken out (the `!` lines, and with no toggle
+    the `@` lines), and the bounds of the `~` lines that
     apply to probe `name` in `mode`: an unscoped `~` line every probe's with
     no toggle, one written `~probe,probe: path BOUND` those probes' alone."""
     lines = [l.strip() for l in open(path) if l.strip() and not l.startswith("#")]
     norm = lambda l: l if l.endswith("::") else canon(l)
-    fns = [norm(l) for l in lines if l[0] not in "!~"]
-    out = [norm(l[1:]) for l in lines if l[0] == "!"]
+    fns = [norm(l) for l in lines if l[0] not in "!~@"]
+    out = [norm(l[1:]) for l in lines if l[0] == "!" or (l[0] == "@" and mode == "whole")]
     bounds = []
     for l in lines:
         if l[0] != "~":
@@ -237,7 +246,22 @@ def hot_list(path, name, mode):
     return fns, out, bounds
 
 
+def held(path, hot_path, name):
+    """The instructions of a probe with no toggle but those of the functions
+    an `@` or a `!` line takes out."""
+    rows, _ = by_canon(read(path))
+    total = program_total(path)
+    if total is None or total != sum(rows.values()):
+        print(f"cost: {path} does not sum to its program total")
+        sys.exit(2)
+    _, out, _ = hot_list(hot_path, name, "whole")
+    return sum(n for f, n in rows.items() if not any(matches(o, f) for o in out))
+
+
 def main(argv):
+    if len(argv) == 5 and argv[1] == "held":
+        print(held(*argv[2:]))
+        return 0
     if len(argv) != 8 or argv[6] not in ("toggle", "whole"):
         print(__doc__)
         return 2

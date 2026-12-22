@@ -51,6 +51,9 @@
 #      saves the cache and the rest restore it. No other step carries it:
 #      a job that restores a key whole saves nothing, so what only one job
 #      builds beside the binary would never be cached under it.
+#   6. Any other cache of the suite's build says where it is saved
+#      (`save-if`). Each is over a gigabyte: one run on main saved 15.7 in
+#      all, and the caches a request restores were evicted within two hours.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -150,6 +153,11 @@ for wf in ../.github/workflows/*.yml; do
         printf "  a job that restores that key whole saves nothing, so what it builds beside the binary is never cached\n"
         bad = 1
       }
+      if (!alone && suite && !saveif) {
+        printf "%s:%d: the step caches the suite build under a key of its own and names no `save-if`;\n", wf, at
+        printf "  it is over a gigabyte of the ten a repository has, and puts out the caches a request restores\n"
+        bad = 1
+      }
     }
     {
       blank = ($0 ~ /^[[:space:]]*$/)
@@ -159,7 +167,7 @@ for wf in ../.github/workflows/*.yml; do
     instep && !blank && ind <= stepind { close_step() }
     /^[[:space:]]*(- )?uses:[[:space:]]*Swatinem\/rust-cache@/ {
       close_step()
-      instep = 1; at = NR; nmaps = 0; map = ""; key = ""
+      instep = 1; at = NR; nmaps = 0; map = ""; key = ""; suite = 0; saveif = 0
       stepind = ($0 ~ /^[[:space:]]*- /) ? ind : ind - 2
       next
     }
@@ -169,9 +177,12 @@ for wf in ../.github/workflows/*.yml; do
       if (line ~ / -> /) {
         sub(/^workspaces:[[:space:]]*/, "", line)
         nmaps += 1; map = line
+        if (line ~ /^bench -> / || line ~ /\$\{\{/) suite = 1
       } else if (line ~ /^shared-key:/) {
         sub(/^shared-key:[[:space:]]*/, "", line)
         key = line
+      } else if (line ~ /^save-if:/) {
+        saveif = 1
       }
     }
     END { close_step(); print n + 0 > count; exit bad }

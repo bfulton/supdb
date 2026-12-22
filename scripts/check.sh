@@ -117,8 +117,9 @@
 #   cache-engine, cache-suite
 #            the builds the ci tier's jobs restore from main's cache, made
 #            and not run
-#   bench-lint, bench-test
-#            the bench group in two, each a CI job's worth
+#   bench-lint, bench-test-lib, bench-test-runs
+#            the bench group in three, each a CI job's worth with RocksDB
+#            built from its sources, as where no cache stands
 #   bench    the benchmark suite in bench/: its build, tests and lint, through
 #            its own scripts/check.sh. Builds the comparators, which is a
 #            ten-minute C++ build the first time and cached after
@@ -165,6 +166,8 @@
 #            more than a hundredth of an instruction an operation in any
 #            function of the engine, and a function a `~` line of
 #            scripts/cost-hot.txt names past the bound the line gives it
+#            (one an `@` line names follows the machine's speed and is
+#            held under a toggle alone)
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
 #            them under callgrind, most of an hour, and needs valgrind
@@ -306,7 +309,7 @@ ALL="build test stride onefile lint wasm ships bench lists"
 # The tiers (scripts/tier.py runs one, with its limit in minutes).
 DEV="unit perf=5m"
 UNIT_SECONDS=60
-CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test perf=20m"
+CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs perf=20m"
 MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
@@ -759,9 +762,13 @@ for g in $groups; do
       say "bench-lint"
       sh bench/scripts/check.sh build lint figures
       ;;
-    bench-test)
-      say "bench-test"
-      sh bench/scripts/check.sh test
+    bench-test-lib)
+      say "bench-test-lib"
+      sh bench/scripts/check.sh test-lib
+      ;;
+    bench-test-runs)
+      say "bench-test-runs"
+      sh bench/scripts/check.sh test-runs
       ;;
     perf)
       say "perf"
@@ -981,7 +988,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test cache-engine cache-suite perf cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-engine cache-suite perf cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac
