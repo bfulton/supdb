@@ -26,6 +26,16 @@ struct ClaimGate {
     wake: std::sync::Condvar,
 }
 
+/// Opens its gate when it drops, a panic's unwind included, so that a
+/// failed assertion ends its test as itself and not at the gate's limit.
+struct OpensAtDrop<'a>(&'a ClaimGate);
+
+impl Drop for OpensAtDrop<'_> {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 impl ClaimGate {
     fn open(&self) {
         *self.open.lock().unwrap() = true;
@@ -109,6 +119,22 @@ pub(super) fn hold_after_claim() {
     if let Some(gate) = CLAIM_GATE.with(|g| g.borrow().clone()) {
         gate.wait();
     }
+}
+
+thread_local! {
+    /// A test's: set once this thread waits for an entry claimed and not
+    /// yet written (`MemTable::len_written`).
+    static LENGTH_WAITS: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam in `MemTable::len_written`; see `LENGTH_WAITS`.
+pub(super) fn length_waits() {
+    LENGTH_WAITS.with(|w| {
+        if let Some(w) = w.borrow().as_ref() {
+            w.store(true, Relaxed);
+        }
+    });
 }
 
 thread_local! {
@@ -611,32 +637,6 @@ fn a_layered_rmw_gives_every_value_once_and_oldest_first() {
     }
 }
 
-/// Eight writers released together each insert keys of their own, so
-/// that the entry numbers they claim run across several of the slab's
-/// blocks at once (`SLAB_BLOCK` entries a block), each block made by
-/// whichever claim reaches it first and every number claimed only
-/// once its block stands (`MemTable::claim_shared`): every number is
-/// written once, the slab's length reaches every number claimed, and
-/// every key is found by its entry.
-#[test]
-fn claims_across_the_slabs_blocks_under_contention_write_every_number() {
-    const WRITERS: u64 = 8;
-    const EACH: u64 = (2 * super::SLAB_BLOCK as u64 + 777) / WRITERS;
-    let m = table(1 << 30);
-    let go = std::sync::Barrier::new(WRITERS as usize);
-    std::thread::scope(|s| {
-        for w in 0..WRITERS {
-            let (m, go) = (&m, &go);
-            s.spawn(move || {
-                let mut l = TableLocal::default();
-                go.wait();
-                for i in 0..EACH {
-                    let k = key(w * EACH + i);
-                    assert!(m
-                        .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
-                        .unwrap());
-                }
-            });
 /// An empty value whose chunk ends the arena's last made block, in a table
 /// that rewrites in place, put over by another put of nothing on condition,
 /// which takes the locked path (a put of its own copies by the address the
@@ -727,6 +727,32 @@ fn the_empty_key_past_a_spent_stride_takes_the_next() {
     assert_eq!(head_value(&m, b""), Some(Some(b"value".to_vec())));
 }
 
+/// Eight writers released together each insert keys of their own, so
+/// that the entry numbers they claim run across several of the slab's
+/// blocks at once (`SLAB_BLOCK` entries a block), each block made by
+/// whichever claim reaches it first and every number claimed only
+/// once its block stands (`MemTable::claim_shared`): every number is
+/// written once, the slab's length reaches every number claimed, and
+/// every key is found by its entry.
+#[test]
+fn claims_across_the_slabs_blocks_under_contention_write_every_number() {
+    const WRITERS: u64 = 8;
+    const EACH: u64 = (2 * super::SLAB_BLOCK as u64 + 777) / WRITERS;
+    let m = table(1 << 30);
+    let go = std::sync::Barrier::new(WRITERS as usize);
+    std::thread::scope(|s| {
+        for w in 0..WRITERS {
+            let (m, go) = (&m, &go);
+            s.spawn(move || {
+                let mut l = TableLocal::default();
+                go.wait();
+                for i in 0..EACH {
+                    let k = key(w * EACH + i);
+                    assert!(m
+                        .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(b"v"))
+                        .unwrap());
+                }
+            });
         }
     });
     let st = m.shared.as_deref().unwrap();
@@ -1185,6 +1211,123 @@ fn the_length_waits_at_an_entry_claimed_and_not_written() {
     });
     assert_eq!(m.len(), 2);
     assert_eq!(head_value(&m, &key(1)), Some(Some(b"held".to_vec())));
+}
+
+/// What `walk` answers on a thread of its own, begun while a claim is held
+/// at `gate`: the gate opens once the walk waits for the claimed entry, or
+/// has ended without waiting for it.
+fn beside_a_held_claim<T: Send>(gate: &ClaimGate, walk: impl FnOnce() -> T + Send) -> T {
+    let waits = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let walked = s.spawn({
+            let waits = waits.clone();
+            move || {
+                LENGTH_WAITS.with(|w| *w.borrow_mut() = Some(waits));
+                walk()
+            }
+        });
+        let t = std::time::Instant::now();
+        while !waits.load(Relaxed) && !walked.is_finished() {
+            assert!(
+                t.elapsed().as_secs() < 60,
+                "a walk that neither waits nor ends"
+            );
+            std::thread::yield_now();
+        }
+        gate.open();
+        walked.join().unwrap()
+    })
+}
+
+/// The length a walk takes covers every entry claimed before it began: with
+/// one writer held between its claim and its entry, the length itself stops
+/// below a second writer's entry, whose put has returned.
+#[test]
+fn a_walks_length_covers_a_put_that_returned_above_a_claim_in_flight() {
+    let m = table(64 << 20);
+    let st = m.shared.as_deref().unwrap();
+    let gate = std::sync::Arc::new(ClaimGate::default());
+    let put = |k: u64, v: &[u8]| {
+        let mut l = TableLocal::default();
+        m.write_shared(&mut l, None, m.hash(&key(k)), &key(k), SharedWrite::Put(v))
+            .unwrap()
+    };
+    std::thread::scope(|s| {
+        let _opens = OpensAtDrop(&gate);
+        let held = s.spawn(|| {
+            CLAIM_GATE.with(|g| *g.borrow_mut() = Some(gate.clone()));
+            assert!(put(1, b"held"));
+        });
+        let t = std::time::Instant::now();
+        while st.claimed.load(Acquire) == 0 {
+            assert!(t.elapsed().as_secs() < 60, "the held writer never claimed");
+            std::thread::yield_now();
+        }
+        assert!(put(2, b"free"));
+        assert_eq!(m.len(), 0, "the length stops at the entry not written");
+        assert_eq!(beside_a_held_claim(&gate, || m.len_written()), 2);
+        held.join().unwrap();
+    });
+}
+
+/// A handle's scan holds its own put, returned before the scan began, while
+/// another handle's put of another key is held between its claim and its
+/// entry: the scan ended at the entry not written, and every key above it
+/// was missing from it.
+#[test]
+fn a_scan_holds_the_handles_own_put_beside_another_handles_claim() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-own-put-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = crate::db::Db::create(
+        &dir,
+        crate::Options {
+            shared_writers: true,
+            sync: crate::SyncPolicy::Explicit,
+            held_frames: false,
+            scan_block_cache: false,
+            upkeep: crate::db::Upkeep::Inline,
+            direct_ingest: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gate = std::sync::Arc::new(ClaimGate::default());
+    let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    let keys = std::thread::scope(|s| {
+        let _opens = OpensAtDrop(&gate);
+        let held = s.spawn({
+            let gate = gate.clone();
+            move || {
+                CLAIM_GATE.with(|g| *g.borrow_mut() = Some(gate));
+                assert!(a.put(b"held", b"1").unwrap());
+            }
+        });
+        let claimed = || {
+            let _entered = db.entered();
+            let st = db.mem().shared.as_deref().expect("a shared live table");
+            st.claimed.load(Acquire)
+        };
+        let t = std::time::Instant::now();
+        while claimed() == 0 {
+            assert!(t.elapsed().as_secs() < 60, "the held writer never claimed");
+            std::thread::yield_now();
+        }
+        assert!(b.put(b"own", b"2").unwrap());
+        let keys = beside_a_held_claim(&gate, move || {
+            let mut keys = Vec::new();
+            b.scan(b"", usize::MAX, |k, _| keys.push(k.to_vec()))
+                .unwrap();
+            keys
+        });
+        held.join().unwrap();
+        keys
+    });
+    assert!(
+        keys.iter().any(|k| k == b"own"),
+        "a scan without the put its own handle made before it: {keys:?}"
+    );
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A table that fills says so and refuses the put that found it full,
@@ -2153,6 +2296,10 @@ fn the_length_waits_at_an_entry_claimed_and_not_written_as_records() {
     as_records(the_length_waits_at_an_entry_claimed_and_not_written);
 }
 #[test]
+fn a_walks_length_covers_a_put_that_returned_above_a_claim_in_flight_as_records() {
+    as_records(a_walks_length_covers_a_put_that_returned_above_a_claim_in_flight);
+}
+#[test]
 fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it_as_records() {
     as_records(a_full_shared_table_refuses_a_put_and_writes_nothing_of_it);
 }
@@ -2181,6 +2328,10 @@ fn two_writers_inserting_at_once_leave_the_length_past_both_lazy() {
 #[test]
 fn the_length_waits_at_an_entry_claimed_and_not_written_lazy() {
     as_lazy(the_length_waits_at_an_entry_claimed_and_not_written);
+}
+#[test]
+fn a_walks_length_covers_a_put_that_returned_above_a_claim_in_flight_lazy() {
+    as_lazy(a_walks_length_covers_a_put_that_returned_above_a_claim_in_flight);
 }
 #[test]
 fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it_lazy() {

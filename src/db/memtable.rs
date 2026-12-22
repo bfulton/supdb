@@ -4635,6 +4635,41 @@ impl MemTable {
         self.entries.len()
     }
 
+    /// The slab's length once every entry claimed before this call is
+    /// written: the keys a walk of the table takes (`Reader::mem_len`).
+    /// `len` stops below the first entry claimed and not yet written, and
+    /// the entries above that one may be of writes that have returned, the
+    /// calling thread's own among them. The wait is for another writer's
+    /// few stores between its claim and its entry's head, where nothing can
+    /// fail and no caller's code runs.
+    pub(super) fn len_written(&self) -> usize {
+        match self.shared.as_deref() {
+            Some(st) => self.len_claimed(st),
+            None => self.len(),
+        }
+    }
+
+    /// Shared: `len_written`. Out of line, where no walk of the one
+    /// writer's table goes.
+    #[cold]
+    #[inline(never)]
+    fn len_claimed(&self, st: &SharedTable) -> usize {
+        // A write that returned before this call claimed before it, so the
+        // count read here is past it whatever the order: the claim and this
+        // load are of one word.
+        let claimed = st.claimed.load(AtomicOrdering::Acquire);
+        loop {
+            self.advance_shared(st);
+            let len = self.entries.len();
+            if len >= claimed {
+                return len;
+            }
+            #[cfg(test)]
+            shared_table::length_waits();
+            std::thread::yield_now();
+        }
+    }
+
     /// Whether the table holds nothing a read could find: no entry, or for
     /// a shared table none claimed. A shared table's length waits at the
     /// first entry claimed and not yet written (`advance_shared`), so it
@@ -6139,6 +6174,8 @@ impl MemTable {
             "a value of a table that rewrites in place read without its record's lock"
         );
         if self.stream {
+            let len = self.chunk_len(off as u64);
+            debug_assert_ne!(len, TOMB_LEN, "a tombstone has no value");
             let off = off as u64;
             let at = ((off & !REF_TAGS & !REF_STREAM) >> REF_LEN_BITS) as usize;
             if off & REF_ARENA2 != 0 {
@@ -6179,8 +6216,6 @@ impl MemTable {
     }
 
     /// The entry number holding `key`, if the table has it among the
-            let len = self.chunk_len(off as u64);
-            debug_assert_ne!(len, TOMB_LEN, "a tombstone has no value");
     /// first `upto`; see `get`.
     ///
     /// An ordered table's entries are in key order, so its first and

@@ -2766,9 +2766,11 @@ impl Reader {
     }
 
     /// The live memtable's entries as far as this handle's upkeep may
-    /// take them; as `log_end`.
+    /// take them; as `log_end`. Of a shared table, every entry claimed
+    /// before the call: a scan holds the writes that returned before it
+    /// began.
     pub(super) fn mem_len(&self) -> usize {
-        self.mem().len().min(self.len_bound.get())
+        self.mem().len_written().min(self.len_bound.get())
     }
 
     /// The commit this handle's upkeep is at -- log length, entries and
