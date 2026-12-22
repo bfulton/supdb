@@ -5,13 +5,13 @@
 #   sh scripts/check.sh lint     # one group
 #   sh scripts/check.sh test wasm
 #
-#   sh scripts/check.sh fast     # a tier: what every push runs, held to five minutes
+#   sh scripts/check.sh fast     # a tier: the edit loop, held to five minutes
 #   sh scripts/check.sh pr       # a tier: what gates a merge
 #   sh scripts/check.sh pr lint  # some of a tier's groups, under its time limit
 #   sh scripts/check.sh full     # a tier: what main runs after a merge
 #
 # CI calls the same groups, and nothing else: every other step of
-# .github/workflows/ci.yml (a request's tiers, fast and pr) and
+# .github/workflows/ci.yml (a request's tier, pr) and
 # .github/workflows/full.yml (main's) installs or prepares, and
 # tests/source.rs holds every group below to a job of theirs or to a reason.
 # A check defined in one place cannot be running in one of them and not the
@@ -43,8 +43,7 @@
 #            and the developer command's tests (supdev/), each verb held to
 #            its child's verdict by stand-in children
 #   unit     the library's unit tests but its litmus tests, which wait
-#            for a race to show and take minutes: the edit loop, and what
-#            the `fast` tier runs
+#            for a race to show and take minutes: the `fast` tier
 #   test-sync, test-durable, test-rest, test-fuzz
 #            the test group in parts, each a CI job's worth: the sync and
 #            power-cut enumerations; the crash and store tests; every other
@@ -306,7 +305,7 @@ cd "$(dirname "$0")/.."
 ALL="build test stride onefile lint wasm ships bench lists"
 # The tiers (scripts/tier.py runs one, with its limit in minutes).
 FAST="unit"
-PR="lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test"
+PR="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test"
 FULL="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3

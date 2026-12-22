@@ -1,15 +1,12 @@
 name: ci
 
-# What a pull request waits for, on every push to it, in two tiers:
-#
-#   fast  the library's unit tests, in five minutes
-#   pr    each test once, the other shapes a store is kept in once, lint and
-#         the suite's own checks, in twenty, a machine a part
-#
-# Both gate a merge, with `main-green` (main-green.yml). Everything longer
-# runs on main after the merge (full.yml). A job past its tier's limit fails
-# (scripts/tier.py); a job's `timeout-minutes` is a minute more, for a
-# set-up that hangs. The groups each job runs are scripts/check.sh's.
+# The `pr` tier of scripts/check.sh, on every push to a request: each test
+# once, the other shapes a store is kept in once, lint and the suite's own
+# checks, in twenty minutes, a machine a part. It gates a merge, with
+# `main-green` (main-green.yml). It holds everything the `fast` tier does,
+# which is the edit loop's and runs in no job. Everything longer runs on main
+# after the merge (full.yml). A job past the limit fails (scripts/tier.py);
+# its `timeout-minutes` is a minute more, for a set-up that hangs.
 #
 # Only main's runs save a build cache, and every request restores it.
 
@@ -29,30 +26,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  fast:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 6
-    steps:
-      # The limit is of everything the job does, so the clock starts here.
-      - name: The clock
-        run: echo "SUPDB_TIER_START=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: The pinned toolchain
-        run: sh scripts/toolchain.sh
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: engine
-          save-if: false
-      - name: The fast tier
-        run: sh scripts/check.sh fast
-
   engine:
     strategy:
       fail-fast: false
       matrix:
-        groups: [lint wasm ships, test-sync, test-durable, test-rest, test-fuzz, modes]
+        groups: [lint wasm ships, test-sync, test-durable, test-rest, unit test-fuzz, modes]
     runs-on: ubuntu-24.04
     timeout-minutes: 21
     steps:

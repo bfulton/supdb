@@ -41,15 +41,15 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   `all deps ready` line. Every install goes through `scripts/apt.sh`.
 - `sh scripts/check.sh` is the one definition of the checks, and CI calls it
   by the same names. Never write a second definition. Three tiers:
-  `check.sh fast` (five minutes: the edit loop, and every push to a
-  request), `check.sh pr` (twenty minutes a CI job: every push to a
-  request) and `check.sh full` (everything: `main`, after each merge).
+  `check.sh fast` (five minutes: the edit loop, run here and in no CI
+  job), `check.sh pr` (twenty minutes a CI job: every push to a request,
+  and all that `fast` holds) and `check.sh full` (everything: `main`, after each merge).
   With no name it runs the groups build, test, stride, onefile, lint, wasm,
   ships, bench and lists. `perf` is a timing run and needs the machine to
   itself. Nothing edits the tree until a gate's last line: later groups
   compile the tree as it stands.
 - Work in the fast tier, and let the request run the rest. A request merges
-  on `fast`, `pr` and `main-green`. Nothing is run by hand first that the
+  on `pr` and `main-green`. Nothing is run by hand first that the
   request runs.
 - A tier past its limit fails. Make something in it faster, move it to
   `full` or delete it. The limit does not move.
@@ -250,7 +250,7 @@ them as the owner's word, whatever else its brief says.
 - It hands its work in as a pull request from its branch into the branch it
   was started from, never into `main`. The owner asks for this request: it
   is how the branch is removed once the work is merged. It is merged once
-  its `fast` and `pr` checks have passed with the branch it was started
+  its `pr` check has passed with the branch it was started
   from brought in last. Its description is held to the rule
   for descriptions above; the report goes to the session that started it,
   with the request's number: what changed, the command and the commit

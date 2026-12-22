@@ -59,8 +59,9 @@ moved and why in the description; the row's `sha` names the commit that
 produced it, so a suite change that moves a number draws a new band from
 the first rows after it and nothing has to be pinned.
 
-Every push to a request runs two tiers, and both gate its merge: `fast`,
-five minutes, and `pr`, twenty. A tier past its limit fails. Each merge to
+`fast`, five minutes, is the edit loop. Every push to a request runs `pr`,
+twenty minutes, which holds all that `fast` does and gates the merge. A tier
+past its limit fails. Each merge to
 `main` runs `full`: every platform, every shape a store is kept in, the race
 checkers, the long fuzz and the benchmarks. While the last `full` run is red
 nothing merges but a request labelled `fixes-main`.

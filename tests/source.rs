@@ -4992,9 +4992,6 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
                     }
                 }
             }
-            if *name == "ci.yml" && l == "run: sh scripts/check.sh fast" {
-                ran.extend(check_list(sh, "FAST"));
-            }
         }
         for (job, body) in jobs_of(yaml) {
             let calls = body.iter().any(|l| l.starts_with("    uses: "));
@@ -5003,7 +5000,6 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
                 .find_map(|l| l.strip_prefix("    timeout-minutes: ")?.parse::<u32>().ok());
             // The tier's limit is scripts/tier.py's, and this a minute past it.
             let most = match (*name, job.as_str()) {
-                ("ci.yml", "fast") => 6,
                 ("ci.yml", _) => 21,
                 _ => 360,
             };
@@ -5035,6 +5031,9 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
             "ci.yml runs {requests:?} for the pr tier, not check.sh's PR"
         ));
     }
+    if !check_list(sh, "FAST").is_subset(&check_list(sh, "PR")) {
+        errs.push("the pr tier does not hold all that fast does".into());
+    }
     for want in ["tier fast 5 ", "tier pr 20 "] {
         if !sh.contains(want) {
             errs.push(format!("scripts/check.sh: no `{want}`"));
@@ -5045,7 +5044,7 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
     let parts: Vec<&str> = ci
         .keys()
         .map(String::as_str)
-        .filter(|j| !["fast", "pr"].contains(j))
+        .filter(|j| *j != "pr")
         .collect();
     let mut needs: Vec<&str> = ci
         .get("pr")
@@ -5104,12 +5103,6 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "the group loom",
         ),
         ("ci.yml", "test-sync, ", "", "for the pr tier"),
-        (
-            "ci.yml",
-            "    timeout-minutes: 6\n",
-            "    timeout-minutes: 9\n",
-            "fast: a limit",
-        ),
         ("ci.yml", "    timeout-minutes: 21\n", "", "engine: a limit"),
         (
             "ci.yml",
@@ -5125,14 +5118,14 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         ),
         (
             "ci.yml",
-            "  fast:\n",
-            "  fast:\n    if: false\n",
-            "fast: a job's condition",
+            "  lists:\n",
+            "  lists:\n    if: false\n",
+            "lists: a job's condition",
         ),
         (
             "ci.yml",
-            "  fast:\n",
-            "  fast:\n    continue-on-error: true\n",
+            "  lists:\n",
+            "  lists:\n    continue-on-error: true\n",
             "ignored",
         ),
         ("ci.yml", "\n  pull_request:\n", "\n", "run on a request"),
@@ -5152,6 +5145,12 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         let errs = ci_errors(&broken, &sh);
         assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
     }
+    let apart = sh.replacen("PR=\"unit ", "PR=\"", 1);
+    let errs = ci_errors(&files, &apart);
+    assert!(
+        errs.iter().any(|e| e.contains("all that fast does")),
+        "{errs:?}"
+    );
     let longer = sh.replacen("tier pr 20 ", "tier pr 30 ", 1);
     assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
 }

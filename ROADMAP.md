@@ -1112,14 +1112,14 @@ such citation to its commit.
 
 - [ ] **A performance check before a merge.** The `fast` and `pr` tiers of
   `scripts/check.sh` time nothing: `perf` runs on `main` after a merge, for
-  hours. Done when each tier pairs a set of `perf`'s cells against `main`'s
-  last green commit and fails on one worse, inside its limit (`fast` five
-  minutes, `pr` twenty). The set is the cells that failed most often in the
-  recent runs of `perf`, by failures a second of run time, as many as fit,
-  chosen by a script from the runs and not by hand. It needs `main`'s
-  binary built and kept by the `full` run, since two builds from nothing
-  are most of half an hour, and a build of the suite without its
-  comparators.
+  hours. Done when `perf` is one suite in one order, the tests that failed
+  most recently first, and a tier is how long it runs: the first five
+  minutes for `fast`, the first twenty for `pr`, and all of it for `full`.
+  No tier has a list of its own. A test is paired against `main`'s last
+  green commit to a verdict before the next one starts, a test the clock
+  cuts has none, and one worse fails the tier. It needs tests smaller than
+  an arm at a size, each run alone, `main`'s binary built and kept, and a
+  build of the suite without its comparators.
 - [ ] **`perf` red on code that did not move.** Two builds of one engine
   read 9 of 2,168 cells worse (`ci` run 50566990350), so a `full` run is red
   on such a cell whatever merged. Done when a `full` run at a commit against
