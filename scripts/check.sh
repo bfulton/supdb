@@ -243,15 +243,16 @@
 #            tree, the lean read's copy made plain again and a read of a
 #            freed box) first. The sequence lock's copies
 #            are a race no other check sees: a torn copy is thrown away and
-#            every test passes. Not in the default set: it needs a nightly
-#            toolchain with rust-src, where alone the sanitizer is, and
-#            builds the standard library twice over
+#            every test passes. SAN_LEG names the part of it one machine
+#            runs (scripts/sanbins.py), as CI's legs do (main.yml). Not in the
+#            default set: it needs a nightly toolchain with rust-src, where
+#            alone the sanitizer is, and builds the standard library twice over
 #   asan     the same tests under AddressSanitizer (scripts/asan.sh): every
 #            test binary but the ones it names with their reasons, failing a
 #            report (a read of freed memory, or past an allocation's end), a
 #            failed test and a binary that ran none, its red input (a read
-#            of a freed box) first. Not in the default set: it needs the
-#            tsan group's nightly
+#            of a freed box) first. SAN_LEG is as the tsan group's. Not in the
+#            default set: it needs that group's nightly
 #   miri     the tests of the key index, of the block decoder and of a
 #            segment's reads under Miri (scripts/miri.sh): those of each
 #            module in which one has a case for it, a process a test, failing
