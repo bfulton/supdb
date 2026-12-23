@@ -1521,13 +1521,13 @@ impl Reader {
         }
     }
 
-    /// Partition `pi` entered by a scan's walk, `first` where the scan
-    /// begins there: one test of the store's word, which says a phase of
-    /// long scans in no fill.
+    /// Partition `pi` entered by a scan that has left the one before it:
+    /// one test of the store's word, which says a phase of long scans in no
+    /// fill.
     #[inline(always)]
-    pub(super) fn scan_enter(&self, np: usize, pi: usize, first: bool) {
+    pub(super) fn scan_enter(&self, np: usize, pi: usize) {
         if self.shared.advice.load(AtomicOrdering::Relaxed) & (ADVICE_FAR | ADVICE_FILL) == 0 {
-            self.scan_enters(np, pi, first);
+            self.scan_enters(np, pi, false);
         }
     }
 

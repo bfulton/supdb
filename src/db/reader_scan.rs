@@ -219,13 +219,12 @@ impl Reader {
         // The partitions tile the key space in order, so the first that
         // may reach the start is found by binary search and every one
         // after it may; filtering each in turn was a fence compare per
-        // partition below the start, on every scan.
+        // partition below the start, on every scan. No scan is of no key
+        // (`Reader::scan`), so the limit is asked of as a partition is
+        // left, and a scan of one is asked nothing about the next.
+        debug_assert!(limit > 0);
         let first = self.first_reaching(np, from);
         for (pi, seg) in self.segs()[..np].iter().enumerate().skip(first) {
-            if seen >= limit {
-                break;
-            }
-            self.scan_enter(np, pi, pi == first);
             let src = Sources { seg, l0 };
             // One cursor for the blocks this scan walks in the partition
             // (`Options::zpages_scan_cursor`); under the seam's off each
@@ -277,6 +276,10 @@ impl Reader {
                 match &seg.hi {
                     Some(h) => {
                         cursor = h.as_slice();
+                        if seen >= limit {
+                            break;
+                        }
+                        self.scan_enter(np, pi + 1);
                         continue;
                     }
                     None => break,
@@ -671,7 +674,13 @@ impl Reader {
             }
             self.count_takes(takes);
             match &seg.hi {
-                Some(h) => cursor = h.as_slice(),
+                Some(h) => {
+                    cursor = h.as_slice();
+                    if seen >= limit {
+                        break;
+                    }
+                    self.scan_enter(np, pi + 1);
+                }
                 None => break,
             }
         }
@@ -1632,12 +1641,9 @@ impl Reader {
         let mut cursor: &[u8] = from;
         // Every segment is a partition here, and the first that may reach
         // the start is found by binary search; see `first_reaching`.
+        debug_assert!(limit > 0);
         let first = self.first_reaching(self.segs().len(), from);
         for (pi, seg) in self.segs().iter().enumerate().skip(first) {
-            if seen >= limit {
-                break;
-            }
-            self.scan_enter(self.segs().len(), pi, pi == first);
             cursor = seg.cursor_from(cursor);
             // A covered partition walks through a cursor that keeps its
             // group across the unsealed keys it meets
@@ -1656,7 +1662,13 @@ impl Reader {
                         &mut f,
                     )?;
                     match &seg.hi {
-                        Some(h) => cursor = h.as_slice(),
+                        Some(h) => {
+                            cursor = h.as_slice();
+                            if seen >= limit {
+                                break;
+                            }
+                            self.scan_enter(self.segs().len(), pi + 1);
+                        }
                         None => break,
                     }
                     continue;
@@ -1730,7 +1742,13 @@ impl Reader {
                 seen += usize::from(answered);
             }
             match &seg.hi {
-                Some(h) => cursor = h.as_slice(),
+                Some(h) => {
+                    cursor = h.as_slice();
+                    if seen >= limit {
+                        break;
+                    }
+                    self.scan_enter(self.segs().len(), pi + 1);
+                }
                 None => break,
             }
         }
@@ -1970,7 +1988,6 @@ impl Reader {
         // use until that turn's end.
         let mut pi = self.first_reaching(np, from);
         let mut pw: Option<PWalk> = None;
-        self.scan_enter(np, pi, true);
         while pi < np {
             let s = &parts[pi];
             let w = self.pwalk_seek(s, s.cursor_from(from));
@@ -1981,7 +1998,7 @@ impl Reader {
             }
             self.pwalk_close(pw.take());
             pi += 1;
-            self.scan_enter(np, pi, false);
+            self.scan_enter(np, pi);
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
         let tombs = self.has_tombstones();
@@ -1996,7 +2013,7 @@ impl Reader {
                 }
                 while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
                     pi += 1;
-                    self.scan_enter(np, pi, false);
+                    self.scan_enter(np, pi);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                 }
@@ -2007,7 +2024,7 @@ impl Reader {
                     && pi + 1 < np
                 {
                     pi += 1;
-                    self.scan_enter(np, pi, false);
+                    self.scan_enter(np, pi);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                     l0 = seek_l0(pi, parts[pi].lo.as_slice());
