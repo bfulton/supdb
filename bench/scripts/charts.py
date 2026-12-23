@@ -14,14 +14,14 @@ here so that a cell prints what `bench` would.
 FASTER is not drawn, nor any arm not named here; `bench cells` counts every
 comparator a row holds.
 
-Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-ingest,
+Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-nosync,
 lmdb-nosync-writemap, rocksdb-tuned-nosync the buffered three (a row whose buffered
 RocksDB is the untuned rocksdb-nosync is drawn without it). A row without one of them
 leaves its lines out. The set is made for a full row with
 `--companion` a quick row, both of those six arms on an otherwise idle
 machine, the quick one first:
 
-    A=supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync-writemap,rocksdb-tuned-nosync
+    A=supdb,lmdb,rocksdb-tuned,supdb-nosync,lmdb-nosync-writemap,rocksdb-tuned-nosync
     bench run --scale quick --arms $A --out OUT
     bench run --scale full --top 3000000 --arms $A --out OUT
 
@@ -96,7 +96,7 @@ SLOTS = {
     ("supdb", "durable"): ["supdb"],
     ("LMDB", "durable"): ["lmdb", "lmdb-nordahead"],
     ("RocksDB", "durable"): ["rocksdb-tuned"],
-    ("supdb", "buffered"): ["supdb-ingest"],
+    ("supdb", "buffered"): ["supdb-nosync", "supdb-ingest"],
     ("LMDB", "buffered"): ["lmdb-nosync-writemap", "lmdb-nosync"],
     ("RocksDB", "buffered"): ["rocksdb-tuned-nosync"],
 }
@@ -1131,6 +1131,8 @@ def arm_text(row, eng, g):
         return f"{eng} (not in this row)"
     if arm == "supdb":
         return "supdb as it ships (supdb)"
+    if arm == "supdb-nosync":
+        return "supdb with buffered commits (supdb-nosync)"
     if arm == "supdb-ingest":
         return "supdb with buffered commits (supdb-ingest)"
     return f"{ARM_TEXT.get(arm, arm)} ({arm})"

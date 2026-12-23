@@ -1,11 +1,46 @@
 # The arms
 
-What each arm of the suite is, setting by setting, with the measurement or
-the page of a comparator's own guide behind each. [`DESIGN.md`](DESIGN.md)
-has the rosters, how a group is matched and how an arm is run, and
+How each arm of a row is configured, and why: the measurement or the page of
+a comparator's own guide behind each setting. [`DESIGN.md`](DESIGN.md#arms)
+has how a group is matched and how an arm is run, and
 [`EVIDENCE.md`](EVIDENCE.md#rocksdbs-settings-paired) the pairings behind
-RocksDB's settings. A command here named `bench/scripts/...` is run from the
-repository's root and any other from `bench/`, at the commit beside it.
+RocksDB's settings. An arm that exists to price one option is documented
+where it is defined, in `src/engines.rs`. A command here named
+`bench/scripts/...` is run from the repository's root and any other from
+`bench/`, at the commit beside it.
+
+## The rosters
+
+"In core" is the roster of `quick` and `full`, "bounded" that of `ooc`, a
+store under a memory limit. What a commit survives is a machine's crash, its
+process's death alone, or neither until the arm's `sync`.
+
+| arm | in | a commit survives | what it is |
+|---|---|---|---|
+| `supdb` | both | a crash | the default |
+| `supdb-nozpages` | both | a crash | no second form of a partition (`Options::zpages` at `Off`) |
+| `supdb-settle` | in core | a crash | files its writes at the commit and builds no forms |
+| `supdb-nosnap` | in core | a crash | a scan snapshot for each handle (`Options::share_snapshot` off) |
+| `supdb-noadvice` | both | a crash | the kernel's plain readahead (`Options::read_advice` at `Normal`) |
+| `supdb-nocache` | both | a crash | no block cache (`Options::scan_block_cache` off) |
+| `supdb-cache256` | in core | a crash | the block cache's budget at 256 MB |
+| `supdb-cache256tofit` | bounded | a crash | the same, counted and kept to fit (`Options::forms_to_fit`) |
+| `supdb-nosync` | in core | its process | the default with no sync at a commit |
+| `supdb-ingest` | in core | its process | that, with partitioning left to the background (`Options::partition_on_flush` off) |
+| `supdb-heldnoframes` | in core | neither | `supdb-ingest` with nothing durable before a `sync` and no log frames built |
+| `supdb-heldpart` | bounded | neither | the default with its log held in memory |
+| `lmdb` | in core | a crash | LMDB as it opens |
+| `lmdb-nordahead` | bounded | a crash | `MDB_NORDAHEAD` |
+| `lmdb-nosync-writemap` | in core | its process | `MDB_NOSYNC` and `MDB_WRITEMAP` |
+| `rocksdb-tuned` | both | a crash | [the settings below](#rocksdbs-settings) |
+| `rocksdb-tuned-smallbuffers` | both | a crash | the same, its write buffers sized to the store |
+| `rocksdb-tuned-lz4` | bounded | a crash | the same as `rocksdb-tuned` with LZ4 |
+| `rocksdb-tuned-lz4-block4k` | bounded | a crash | that in blocks of 4 KiB |
+| `rocksdb-tuned-nosync` | in core | its process | `rocksdb-tuned` with no sync at a commit |
+| `rocksdb-tuned-nosync-smallbuffers` | in core | its process | that, its write buffers sized to the store |
+| `rocksdb-plain` | in core | a crash | PlainTable files |
+| `faster` | both | neither | FASTER as released, its memory on pages of 2 MiB |
+| `faster-readcache` | bounded | neither | the same with FASTER's read cache |
 
 ## Versions
 
@@ -109,17 +144,20 @@ merge in flight whose work is after the window. LMDB has no background work.
 Each pass at an offered rate begins once an engine has nothing in flight
 (`Engine::settle`).
 
-RocksDB stores its blocks uncompressed in every arm but
-`rocksdb-tuned-lz4`, the tuned durable arm with
-[LZ4](https://github.com/lz4/lz4) over its SSTs, which the bounded roster
-(`ooc`) carries: past memory what the device holds is what a read costs,
-and an uncompressed RocksDB there is a shape no deployment would run. Every
-arm runs RocksDB on the system allocator, its own guidance being jemalloc;
-the `rocksdb-alloc` workflow builds the suite with and without the crate's
-prefixed jemalloc, runs `rocksdb-tuned` over the quick ladder from each on
-one hosted runner, and prints the two beside each other with the reps'
-spread. A switch of the suite's RocksDB to jemalloc is made with the row
-that priced it, never by the table alone.
+RocksDB stores its blocks uncompressed in every arm but `rocksdb-tuned-lz4`,
+the tuned durable arm with [LZ4](https://github.com/lz4/lz4) over its SSTs,
+which the bounded roster (`ooc`) carries: past memory what the device holds
+is what a read costs, and an uncompressed RocksDB there is a shape no
+deployment would run. Every arm runs RocksDB on the system allocator, its
+own guidance being jemalloc; the `rocksdb-alloc` workflow builds the suite
+with and without the crate's prefixed jemalloc, runs `rocksdb-tuned` over
+the quick ladder from each on one hosted runner, and prints the two beside
+each other with the reps' spread. Neither is ahead throughout: jemalloc over
+glibc at ten, thirty, a hundred and three hundred thousand keys loads in
+order at 1.08x, 1.05x, 1.09x and 0.85x, reads points at 1.08x, 1.03x, 1.06x
+and 0.90x and scans at 0.99x, 1.21x, 0.79x and 1.09x (`gh workflow run
+rocksdb-alloc.yml`, at `4e65e9f74`). A switch of the suite's RocksDB to
+jemalloc is made with the row that priced it, never by the table alone.
 
 ## RocksDB's settings
 
@@ -231,13 +269,14 @@ FASTER's own single operation, supdb's a read and a put no other thread's
 write of the key comes between, and a read and then a write for every other
 arm.
 
-A store larger than memory is what FASTER's log is made for -- its tail
-in memory, the rest read from the device with `O_DIRECT`, past the page
-cache -- and it sizes its index and that tail at open and reads nothing
-of the group it runs in, so the pass tells it the bound beside the key
-count and it divides the bound (`engines::faster_sizes`): the index at its own benchmark's ratio rounded
-down, the two 64 MiB pages of overflow buckets it allocates at open, an
-eighth of the bound for the process, and the rest to the log in whole pages.
+A store larger than memory is what FASTER's log is made for -- its tail in
+memory, the rest read from the device with `O_DIRECT`, past the page cache
+-- and it sizes its index and that tail at open and reads nothing of the
+group it runs in, so the pass tells it the bound beside the key count and it
+divides the bound (`engines::faster_sizes`): the index at its own
+benchmark's ratio rounded down, the two 64 MiB pages of overflow buckets it
+allocates at open, an eighth of the bound for the process, and the rest to
+the log in whole pages.
 
 Every engine is asked one operation at a time on each thread, so FASTER's
 asynchronous reads of the device are waited for one by one, where its
@@ -253,8 +292,13 @@ reads uniform keys on one thread at 0.93x and 0.87x and loads at 0.84x-0.98x
 (`bench/scripts/pair.sh faster faster-readcache 10000000 --bound 1073741824
 --ops-div 10 --passes load,read,read-threaded,mixes,mixes-scrambled --reps
 2`, at `90c9c0a5c`). Each is the worse somewhere, so both stand in the
-bounded roster. In core no read is of the device, and the two are one. F2,
-the store its authors made for skewed data larger than memory, is not run.
+bounded roster. In core no read is of the device, and the two are one.
+
+Both arms are FASTER as released, and neither is F2, the store its authors
+made of it for skewed data several times memory
+([Kanellis et al., 2025](https://arxiv.org/abs/2305.01516)): a log of the
+records being written and a second of the rest, each under an index of its
+own, with a read cache before the first.
 
 The store is not a crate. `scripts/faster.sh` fetches its sources at the
 commit `vendor/faster/PIN` names and installs the libraries they link, and
@@ -328,21 +372,21 @@ a burst's batches in their commits, as the engine does under every other
 policy; `supdb-heldnfnocache`, with no block cache, files nothing at all.
 
 The two differ on the ordered scan, which `faster` has not got, and on the
-reopen, which its arm does not do. The check that holds a guarantee's arms to one
-set of features (`engines::check_matched`, where a run starts) refuses
-every difference but the ones written down for it by arm and by axis
-(`engines::ALLOWED_GAPS`): `faster`, those two axes, and only where
-`faster` is the arm without the feature. An arm beside it that lacked a
-scan, a difference on any other axis, and a `faster` that had what its
-neighbour lacked are each refused. So the comparison is over the
-workloads both arms have, the loads, the point reads, the mixes without a
-scan and the update bursts, and a figure of the group is drawn where both
-have the cell; `supdb-heldnoframes` runs the scan workloads, E and the recovery
-workloads as well, with nothing beside it there and no figure, and what a
-killed process cost it is its `unrecovered_batches`: of a shuffled load,
-every batch no seal's manifest covered, which at a rung
-that seals nothing is all of them; of an ordered load none, a run's
-records going to the run's own file at each commit under every policy.
+reopen, which its arm does not do. The check that holds a guarantee's arms
+to one set of features (`engines::check_matched`, where a run starts)
+refuses every difference but the ones written down for it by arm and by axis
+(`engines::ALLOWED_GAPS`): `faster`, those two axes, and only where `faster`
+is the arm without the feature. An arm beside it that lacked a scan, a
+difference on any other axis, and a `faster` that had what its neighbour
+lacked are each refused. So the comparison is over the workloads both arms
+have, the loads, the point reads, the mixes without a scan and the update
+bursts, and a figure of the group is drawn where both have the cell;
+`supdb-heldnoframes` runs the scan workloads, E and the recovery workloads
+as well, with nothing beside it there and no figure, and what a killed
+process cost it is its `unrecovered_batches`: of a shuffled load, every
+batch no seal's manifest covered, which at a rung that seals nothing is all
+of them; of an ordered load none, a run's records going to the run's own
+file at each commit under every policy.
 
 `supdb-held1m` and `supdb-held8m` pin the bytes the held log spills at
 (`Options::wal_hold_bytes`) where the arm takes the engine's; both are in
@@ -386,14 +430,16 @@ scan snapshot of its own instead of the one the state publishes
 (`Options::share_snapshot` off). The pair prices the trade directly -- what
 the writer pays at its commits against what a scan past unsealed writes
 costs -- and `scan-mixed`, the threaded scans on the store the mixes leave,
-is the workload that reads it. A cache is matched like a guarantee:
-`supdb`'s block cache has no bound, as LMDB's page cache has none but the
-machine's, RocksDB's holds a third of the machine's memory in core, more
-than any store of the quick ladder, and `supdb-cache256` bounds the engine's at
-256 MB, what `rocksdb-tuned-cache256` gives RocksDB's. Under a bound
-RocksDB's cache is a third of it (`engines::rocks_block_cache`), as supdb
-sizes its own from the group it runs in. An option that is never better than
-the default on any machine class is a question the series answers.
+is the workload that reads it. Supdb reads through the kernel's page cache,
+as LMDB does. Its [block cache](../docs/glossary.md) holds merged results of
+scans and no disk blocks, starts at an eighth of the machine's memory, more
+than any store of the quick ladder, and grows into what the store's files
+leave free. RocksDB reads through its block cache, a third of the machine's
+memory in core. `supdb-cache256` holds Supdb's to 256 MB, what
+`rocksdb-tuned-cache256` gives RocksDB's. Under a bound RocksDB's cache is a
+third of it (`engines::rocks_block_cache`), as supdb sizes its own from the
+group it runs in. An option that is never better than the default on any
+machine class is a question the series answers.
 
 ## Buffers, seals and what a load ends with
 
@@ -463,25 +509,24 @@ RocksDB reads with `ReadOptions::verify_checksums` off (`rocks_read`).
 What each engine checks beside that is what it has no setting to leave
 off:
 
-- supdb. Every commit's batch in the log carries a CRC-32C, checked where
-  an open replays it, which is the recovery workloads' open, as an
-  ordered load's commit markers in its run's file are, and a manifest
-  slot carries one, checked where an open reads it. A segment's
-  superblock carries a checksum, checked at every open of the segment,
-  and its key section a checksum row whatever the switch says, checked
-  whole at the open of a segment this process did not write -- a merge's
-  output, every segment of a reopened store (`Options::key_check` at
-  `KeyCheck::AtOpen`, every arm's but `supdb-keyfirstread`'s, which
-  checks a piece at the first read that touches it) -- and at no read; an ordered index's file carries a CRC, checked at
-  its open. A form file's page carries a CRC, checked at the page's first
-  decode in a process and not again, except in a stride file this process
-  built and read back from the device, whose pages it trusts; only the
-  bounded roster builds form files. The switch the arms turn off reaches the blocks alone, and the
-  suite's stores hold none: no segment of `supdb` or `supdb-ingest`
-  holds a block after the ordered load, the shuffled load or a full
-  rewrite of either, at three hundred thousand keys or three million,
-  where a 300-byte value puts 138 in a store of thirty thousand
-  (`cargo run --release --example check_reach -- 3000000
+- supdb. Every commit's batch in the log carries a CRC-32C, checked where an
+  open replays it, which is the recovery workloads' open, as an ordered
+  load's commit markers in its run's file are, and a manifest slot carries
+  one, checked where an open reads it. A segment's superblock carries a
+  checksum, checked at every open of the segment, and its key section a
+  checksum row whatever the switch says, checked whole at the open of a
+  segment this process did not write -- a merge's output, every segment of a
+  reopened store (`Options::key_check` at `KeyCheck::AtOpen`) -- and at no
+  read; an ordered index's file carries a CRC, checked at its open. A form
+  file's page carries a CRC, checked at the page's first decode in a process
+  and not again, except in a stride file this process built and read back
+  from the device, whose pages it trusts; only the bounded roster builds
+  form files. The switch the arms turn off reaches the blocks alone, and the
+  suite's stores hold none: no segment of `supdb` or `supdb-ingest` holds a
+  block after the ordered load, the shuffled load or a full rewrite of
+  either, at three hundred thousand keys or three million, where a 300-byte
+  value puts 138 in a store of thirty thousand (`cargo run --release
+  --example check_reach -- 3000000
   supdb,supdb-ingest,rocksdb-tuned,rocksdb-tuned-nosync,lmdb`, and the
   control `-- 30000 supdb 300`, at `2a502e8`). So it reaches no cell.
 - supdb under a cipher (`supdb-cipher` and its family). Every chunk of
@@ -639,166 +684,19 @@ thousand keys and a million (`src/enc.rs`, with the test that reproduces
 it on LMDB's C API alone). So the encrypted roster runs to the quick
 scale's top, and past it the encrypted comparator is RocksDB's.
 
-## Arms for a pairing alone
+## Arms in no roster
 
-Two families are arms for a pairing and never the roster's. A write-once
-segment, the format's other producer: `supdb-segment` takes the ordered
-load through the segment writer, finishes the file at `sync` and reads it
-through `Blob`; `supdb-segment-enc` publishes the same file as an
-encrypted envelope and reads it through the reader that keeps what it
-decrypts, and `supdb-segment-encbounded` through the one that keeps
-nothing. The three again with every value in a block
-(`supdb-segmentblocks...`), since the suite's hundred-byte value lies
-inline in the index record and a read there reaches the index alone. They
-take `load`, `read` and `scan`, threaded or not; the shuffled load is left
-out for them and a pass that writes is refused by its first update. And a
-store under a key: `supdb-dirkey` is `supdb`, and `supdb-ingestdirkey`
-`supdb-ingest`, with the kernel encrypting the store's directory
-(`Encryption::Kernel`). Both arms of that pairing stand on a filesystem that
-can encrypt, which `scripts/fscrypt.sh` makes in a file behind a loop
-device, so `ab` names the device at its table's head and its rates are
-read as two arms on one device and not as a disk's. And a store under a
-cipher of the caller's (`Encryption::Cipher`), here AES-256-GCM:
-`supdb-cipher` and `supdb-ingestcipher`. Its pair is `supdb`, or
-`supdb-ingest`, itself, which differs from it by the cipher and the
-store's own cache of plaintext. More price a store under a cipher
-against itself: `supdb-cipherlog` and `supdb-ingestcipherlog`, an
-ordered load through the log with no run under a cipher;
-`supdb-ciphernoauto` and `supdb-ingestciphernoauto`, the compact form's
-controller left out under a cipher (`Options::zpages_under_cipher` off);
-and `supdb-cipherautolandmodel`, the controller pinned on with its
-builds ahead at landing started by the
-controller's budget alone (`Options::zpages_land_cache_pct` at zero),
-where the engine starts them past a share of the store's own cache as
-well. `supdb-cipherautomergeapart` is `supdb-cipher` with the controller
-pinned on and
-its merges asking nothing ahead of their walks of their inputs
-(`Options::merge_read_ahead_cipher` at zero), and
-`supdb-cipherautomergestream` the same with its merges reading their
-inputs beside the store's cache (`StoreCipher::merges_beside_cache`), and
-`supdb-cipherautoaheadflat` the same with its merges asking ahead in one
-window for every input and over their records alone
-(`Options::merge_ahead_shares` off). And three kept
-in one file (`Options::one_file` beside the cipher), the store's
-envelopes extents of its data file where the arms above keep each a
-file of the directory: `supdb-cipheronefile` beside `supdb-cipher`,
-and `supdb-ingestcipherautoonefile` beside `supdb-ingestcipher`, the
-controller pinned on; the
-plain store kept so is `supdb-onefile` beside `supdb`, and
-`supdb-ingestonefile` buffered. And
-two that force the compact form
-there, each coding priced by itself: `supdb-cipherzpages`, every
-partition's form file in the block coding, and `supdb-cipherzstride`,
-every build asking for the stride form. That
-cache follows the room the process has, read as the store runs, unless an
-arm says otherwise, which at the suite's in-core rungs is a store that
-fits it;
-`supdb-cipher64` is the same store with a cache of sixty-four mebibytes,
-which from a million keys up is a store several times its cache, read by
-the chunk it decrypts and gives back. The suite does not reopen a store,
-so an open under a cipher is
-`cargo run --release --features cipher --example cipher_store` and no cell.
+An arm in no roster prices one option: `bench ab --arms BASE,ARM` runs it
+beside the arm it differs from. Each is documented in `src/engines.rs`, at
+its constructor or at the field of `Policy` it sets. Three families need
+more than the default build and a directory:
 
-Further arms exist for a bounded pairing and are in no roster, because each
-prices one engine option against the arm it differs from in one process
-(`bench ab --arms <base>,<arm>`) and is chosen by hand: `supdb-nocache` is
-the default with no block cache, the compact form the controller's to
-choose (a pass asks nothing of the form under the controller: what it
-builds and reads through is its decision, carried by the `zpage_*` rows,
-and only a form file out of service refuses the pass),
-`supdb-nocacheordread` reads a point through the ordered index,
-`supdb-nocachezpages` forces the compact second form for point reads and
-counts (a pass refuses it unless every partition has its form file and the
-reads went through the form files), and `supdb-nocachezpagesnodrop`,
-`supdb-nocachezpagesnowarm`, `supdb-nocachezpagessettle`,
-`supdb-nocachezpagesnomemo` and `supdb-nocachezpagesprefetch` are that arm
-with one of its options moved: the build's release of the raw records off,
-the warm of a form file after its attach off, every build left to the
-settle of the form rather than started as its partition lands, the memo of
-decoded groups off, and a scan's prefetch of the pages it will cross on;
-and `supdb-nocacheautozpageseager` is `supdb-nocache` with the controller
-buying the form at SUSPECT on the model's prediction, once the sampler has
-priced it and the partitions have stood for the settle, instead of after
-the ski rental's wait; `supdb-cache64tofit` is `supdb-cache256tofit` with
-its bound at 64 MB, and `supdb-cache64tofitautozpages` is that arm with the
-compact form the controller's to choose, the block cache's merged forms
-over the hot blocks kept to fit beside the compact form for the rest of the
-store, so that the pair against `supdb-nocache` prices the cache under a
-bound: what the short scans of the Zipfian head gain from the merged forms
-against what the point reads lose to the page cache the cache displaces,
-and `supdb-cache128tofitautozpages` and `supdb-cache256tofitautozpages` are
-the combined arm with the block cache's budget at 128 and 256 MB
-(`Options::scan_cache_bytes`), where the combined arm's is 64;
-`supdb-cache64tofitzpages` is the forced form with the combined arm's block
-cache and budget, the form installed from the start whatever the controller
-would decide; `supdb-nocachezpagesrecordraw` and
-`supdb-cache64tofitzpagesrecordraw` are the two under the record coding
-with every tail stored raw (`Options::zpages_raw_tails`), the heads
-front-coded and the values the records' own bytes;
-`supdb-cache64tofitzpagesdrop` is `supdb-cache64tofitzpages` with each
-partition's raw file and ordered index unmapped and dropped from the page
-cache once its form file serves it (`Options::zpages_drop_raw`), and
-`supdb-cache64tofitzpagesrecordrawdrop` `supdb-cache64tofitzpagesrecordraw`
-with the drop, the two sides of the fit line the drop moves;
-`supdb-nocachezstride` is `supdb-nocachezpages` with every build of a form
-file asking for the stride form -- a partition's values alone at their
-stride, where its keys are one run of numbers at one width and every record
-one inline value of one width -- and making the block form in the same call
-where the partition does not qualify (`Options::zpages_stride` at
-`Forced`); a pass refuses it after the ordered load unless the store holds
-a stride file, beside the forced arm's own rules, and the `zpage_stride_*`
-counters say what the stride files served and why a partition declined;
-`supdb-nocachezstrideprefetch` is it with a walk's pages asked for ahead
-(`Options::zpages_scan_prefetch`), and `supdb-cache64tofitzstride` and
-`supdb-cache64tofitzstrideprefetch` are `supdb-cache64tofitzpages` with the
-stride form, and with the ask beside it; `supdb-cache64tofitzstridedrop` is
-`supdb-cache64tofitzpagesdrop` with the stride form, the arm to read a
-bounded cell from: `supdb-cache64tofitzpages` keeps the raw records in the
-page cache, and under a bound they hold the room the stride files need,
-which then fault at their first touches; no arm moves the trust in this
-process's builds (`Options::zpages_stride_trust_built`), which reaches only
-a build whose read-back read the device, and a forced build keeps its pages
-and reads them back from the cache, so the forced form's every arm checks
-the pages it touches, as a file found on disk is checked;
-`supdb-cache64tofitautozpagessettlebuilds` is
-`supdb-cache64tofitautozpages`, which pins a commit near reads leaving a
-batch under the backlog bound to the scans, with every such commit filing
-its batch and building the blocks it filed into
-(`Options::forms_settle_every`, `forms_settle_builds`);
-`supdb-settlegallop`, `supdb-settleformnear`, `supdb-settlepatchwhole`,
-`supdb-settlevaluenear` and `supdb-settletablenear` are `supdb` with one of
-a settle's asks ahead taken away -- each raw resolve a gallop over the
-heads where its stride is planned (`Options::settle_seek_ahead`), the next
-form's header read where its buffers are asked for
-(`Options::settle_form_ahead`), a copy patched by its rank asked for whole
-(`Options::settle_patch_at_cut`), a written chunk's header asked for
-without its value (`Options::settle_value_ahead`), the block table's own
-lines not asked for (`Options::settle_table_ahead`) -- and
-`supdb-settlenoahead` with all five; `supdb-headsmapped` is `supdb` with
-the ordered indexes' heads read through their mappings throughout, no copy
-of a raw-served partition's held in the process's own memory out of core
-(`Options::heads_owned` off); `supdb-znopointkeys` is `supdb` with no table
-of where the keys read through a form file's memo lie
-(`Options::zpages_point_keys` off); `supdb-zbulknoahead` is `supdb` with
-the bulk walk through a form file (`ZFile::scan_at`) asking for no group's
-lines ahead of its open (`Options::zpages_bulk_ahead` off), and
-`supdb-zbulkaheadwithin` with its ask made for the next group of a page as
-well as the next page's head (`Options::zpages_bulk_ahead_within`);
-`supdb-settlebuildsfiled` and `supdb-ingestsettlebuildsfiled` are `supdb`
-and `supdb-ingest` with a burst's batch filed in the commit building the
-forms its settle filed into (`Options::forms_settle_builds_filed`);
-`supdb-convert16` and `supdb-ingestconvert16` are `supdb` and
-`supdb-ingest` with the upkeep thread's fill converting a sparse form to a
-copy only at the dense count (`Options::forms_convert_from`), and
-`supdb-densefrom` and `supdb-ingestdensefrom` take the line from
-`DENSEFROM`, with the reads a form takes first from `CONVREADS`
-(`Options::forms_convert_reads`), 128 where it is unset, so that unset each
-is a shape of its own; `supdb-zhotfillquiet` is `supdb` with the hot-raw
-fill's quiet looks taking the growth share into their room
-(`Options::zpages_hot_fill_quiet`); `supdb-applydeaf` and
-`supdb-heldpartapplydeaf` are `supdb` and `supdb-heldpart` with the upkeep
-thread's settle hearing the ask to give its forms up only once a batch's
-writes are applied (`Options::settle_apply_looks` off). The forced arm's
-`sync` builds the form files, so its load carries the build, and in memory
-it reads slower than the raw form: it is an arm for the bound, not a
-default.
+- `supdb-cipher` and the arms named after it want `--features cipher`. An
+  open under a cipher is no cell: `cargo run --release --features cipher
+  --example cipher_store` times one.
+- `supdb-dirkey` and `supdb-ingestdirkey` have the kernel encrypt the store's
+  directory, and want the filesystem `scripts/fscrypt.sh` makes. Both arms of
+  such a pairing stand on it, so its rates are of two arms on one device and
+  not a disk's.
+- The write-once `supdb-segment` and its siblings run `load`, `read` and
+  `scan` alone.

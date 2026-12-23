@@ -45,9 +45,8 @@ const BOTTOM: f64 = 48.0;
 /// How an arm is drawn: its engine's colour, and a dash.
 fn style(arm: &str) -> (&'static str, &'static str) {
     match arm {
-        "supdb" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes" | "supdb-heldpart" => {
-            (BLUE, "")
-        }
+        "supdb" | "supdb-nosync" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes"
+        | "supdb-heldpart" => (BLUE, ""),
         "lmdb" | "lmdb-nosync" | "lmdb-nosync-writemap" | "lmdb-nordahead" => (ORANGE, "7,3"),
         "lmdb-writemap" => (ORANGE, "1,3"),
         "rocksdb-tuned" | "rocksdb-tuned-nosync" | "rocksdb-nosync" => (GREEN, "2,3"),
@@ -67,6 +66,13 @@ fn prices_a_mechanism(arm: &str) -> bool {
     arm.starts_with("supdb") && style(arm).0 != BLUE
 }
 
+/// Whether `arm` is drawn in a figure whose row has `arms`: one curve of the
+/// engine's a guarantee, the first of `cells::OWN`, so `supdb-ingest` is the
+/// engine's only in a row without `supdb-nosync`.
+fn is_a_curve(arm: &str, arms: &[String]) -> bool {
+    !prices_a_mechanism(arm) && (arm != "supdb-ingest" || arms.iter().all(|a| a != "supdb-nosync"))
+}
+
 /// The comparator's name as a reader knows it.
 fn pretty(arm: &str) -> &'static str {
     match arm {
@@ -79,6 +85,7 @@ fn pretty(arm: &str) -> &'static str {
         "supdb-settle" => "supdb (settle at commit, no forms)",
         "supdb-cache256" => "supdb (256 MB block cache)",
         "supdb-cache256tofit" => "supdb (256 MB cache, fitted)",
+        "supdb-nosync" => "supdb (nosync)",
         "supdb-ingest" => "supdb (buffered)",
         "supdb-held" => "supdb (log held in memory)",
         "supdb-heldpart" => "supdb (log held in memory)",
@@ -1428,7 +1435,9 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
         for c in &mut curves {
             c.points.retain(|p| p.took.is_none_or(|t| t.held));
         }
-        curves.retain(|c| !prices_a_mechanism(&c.arm) && !c.points.is_empty());
+        curves.retain(|c| !c.points.is_empty());
+        let arms: Vec<String> = curves.iter().map(|c| c.arm.clone()).collect();
+        curves.retain(|c| is_a_curve(&c.arm, &arms));
         if curves.is_empty() {
             continue;
         }
@@ -2774,11 +2783,16 @@ mod tests {
         assert!(at.iter().all(|(p, _)| p.exists()));
         let _ = std::fs::remove_dir_all(&root);
         // One curve of the engine's a guarantee.
-        let drawn: Vec<&str> = crate::engines::ARMS_EVERYWHERE
-            .into_iter()
-            .filter(|a| a.starts_with("supdb") && !prices_a_mechanism(a))
-            .collect();
-        assert_eq!(drawn, ["supdb", "supdb-ingest", "supdb-heldnoframes"]);
+        let drawn = |without: &str| -> Vec<String> {
+            let mut arms: Vec<String> = crate::engines::ARMS_EVERYWHERE.map(String::from).to_vec();
+            arms.retain(|a| a.starts_with("supdb") && a != without);
+            let of = arms.clone();
+            arms.retain(|a| is_a_curve(a, &of));
+            arms
+        };
+        assert_eq!(drawn(""), ["supdb", "supdb-nosync", "supdb-heldnoframes"]);
+        let before = drawn("supdb-nosync");
+        assert_eq!(before, ["supdb", "supdb-ingest", "supdb-heldnoframes"]);
     }
 
     #[test]

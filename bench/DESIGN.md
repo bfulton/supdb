@@ -400,15 +400,15 @@ bounded row is read with them in mind:
 An arm is a shipping supdb configuration or the comparator a user would
 otherwise pick, and every comparison is of one guarantee.
 
-| guarantee | a commit survives | supdb | comparators |
-|---|---|---|---|
-| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-tuned-lz4`, `rocksdb-tuned-lz4-block4k` |
-| buffered | its process's death | `supdb-ingest` | `lmdb-nosync-writemap`, `rocksdb-tuned-nosync`, `rocksdb-tuned-nosync-smallbuffers` |
-| in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster`; bounded: `faster-readcache` |
+| guarantee | a commit survives | the engine's arm |
+|---|---|---|
+| durable per batch | a machine's crash | `supdb`, the default |
+| buffered | its process's death | `supdb-nosync` |
+| in memory | nothing until a checkpoint | `supdb-heldnoframes`; `supdb-heldpart` under a limit |
 
-[`ARMS.md`](ARMS.md) has each arm's configuration, the reason or the
-measurement behind each setting, what each engine verifies, and the arms that
-exist for pairings alone.
+[`ARMS.md`](ARMS.md#the-rosters) names every arm of the rosters. It has each
+arm's configuration, the reason or the measurement behind each setting, what
+each engine verifies, and the arms that exist for pairings alone.
 
 **A group is matched on its features.** Each arm reports what it promises
 from the options it was opened with (`Features`): durability, checksums,

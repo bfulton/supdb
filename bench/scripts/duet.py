@@ -681,7 +681,7 @@ def self_test():
     assert not set(PASSES) & set(UNTIMED)
     assert sorted(names) == sorted([*PASSES, *UNTIMED]), f"the suite's passes and the duet's: {names}"
     with open(beside("../src/engines.rs")) as f:
-        assert {"supdb", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
+        assert {"supdb", "supdb-nosync", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
     try:
         roster("no roster")
         raise AssertionError("a source with no roster was read as one")

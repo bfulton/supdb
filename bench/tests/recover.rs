@@ -60,7 +60,7 @@ fn a_row_carries_both_recoveries_for_every_arm() {
     // is every durable store whole.
     let durable = ["supdb", "lmdb", "rocksdb-tuned"];
     let buffered = [
-        "supdb-ingest",
+        "supdb-nosync",
         "lmdb-nosync-writemap",
         "rocksdb-tuned-nosync",
     ];

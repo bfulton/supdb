@@ -20,10 +20,11 @@ use std::io;
 use std::path::Path;
 
 /// A guarantee's own engine arm, the first of these a comparison has at a
-/// rung: the default where it is durable, and the one arm the engine has
-/// in each of the other two.
-pub const OWN: [&str; 5] = [
+/// rung: the default where it is durable, and the default with its sync
+/// moved where commits are buffered, or `supdb-ingest` in a row without it.
+pub const OWN: [&str; 6] = [
     "supdb",
+    "supdb-nosync",
     "supdb-ingest",
     "supdb-heldnoframes",
     "supdb-held",

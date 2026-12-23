@@ -2179,6 +2179,18 @@ impl Supdb {
     pub fn create(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(path, Policy::default())
     }
+    /// `supdb` with its commits written and not synced, and nothing else
+    /// moved: what `lmdb-nosync-writemap` and `rocksdb-tuned-nosync` are to
+    /// their durable arms, and the engine's arm of the buffered guarantee.
+    pub fn create_nosync(path: &Path) -> Res<Supdb> {
+        Supdb::with_policy(
+            path,
+            Policy {
+                durable: false,
+                ..Policy::default()
+            },
+        )
+    }
 
     pub fn create_ingest(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(
@@ -6427,6 +6439,7 @@ impl Engine for Supdb {
                 "supdb-advicerandom"
             }
             (true, true, true, _) => "supdb-noadvice",
+            (true, true, false, true) if !self.durable => "supdb-nosync",
             (true, true, false, true) => "supdb",
             (false, _, _, _) => "supdb-ingest",
             (true, false, _, _) => unreachable!("no arm partitions and does not drain"),
@@ -7633,9 +7646,9 @@ fn rocks_block_cache(bound: u64) -> Res<u64> {
 /// One setting of `rocksdb-tuned` moved, each an arm of its own
 /// (`ROCKS_PRICED`): what the tuned arm's settings were chosen by, and what
 /// anyone who doubts one can pair again (`bench/ARMS.md`, *RocksDB's
-/// settings*). The rosters hold the two that show the other side of a
-/// choice no one setting serves, `SmallBuffers` in core and `Block4k` under
-/// a bound, and `--arms` opens the rest.
+/// settings*). The rosters hold what shows the other side of a choice no
+/// one setting serves, `SmallBuffers`, and `Block4k` with LZ4 under a bound,
+/// and `--arms` opens the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Moved {
     /// Write buffers sized to the store (`rocks_write_side`) with level 0
@@ -10131,6 +10144,11 @@ use crate::row::Guarantee;
 /// is measured for. The two differ on the scan FASTER has not and the
 /// reopen its arm does not do, which the matching check is told by name
 /// (`ALLOWED_GAPS`).
+///
+/// `supdb-nosync` is the default with its commits not synced and nothing
+/// else moved, and stands for the engine where commits are buffered
+/// (`cells::OWN`). `supdb-ingest`, beside it, says what leaving the
+/// partitioning to the background buys.
 macro_rules! roster {
     ($($also:literal),*) => {
         [
@@ -10145,6 +10163,7 @@ macro_rules! roster {
             "rocksdb-tuned",
             "rocksdb-tuned-smallbuffers",
             "rocksdb-plain",
+            "supdb-nosync",
             "supdb-ingest",
             "lmdb-nosync-writemap",
             "rocksdb-tuned-nosync",
@@ -10154,13 +10173,13 @@ macro_rules! roster {
     };
 }
 #[cfg(faster)]
-pub const ARMS: [&str; 17] = ARMS_EVERYWHERE;
+pub const ARMS: [&str; 18] = ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const ARMS: [&str; 15] = roster!();
+pub const ARMS: [&str; 16] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 17] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 18] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -10454,6 +10473,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "rocksdb-tuned-enc"
         | "rocksdb-tuned" => Guarantee::Durable,
         "supdb-ingest"
+        | "supdb-nosync"
         | "supdb-ingestleave"
         | "supdb-ingestnoseal"
         | "supdb-ingestsync"
@@ -10805,6 +10825,7 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-nocacheautozpageseager" => supdb_arm(Supdb::create_nocache_auto_zpages_eager, dir)?,
         "supdb-cache256" => supdb_arm(Supdb::create_cache256, dir)?,
         "supdb-ingest" => supdb_arm(Supdb::create_ingest, dir)?,
+        "supdb-nosync" => supdb_arm(Supdb::create_nosync, dir)?,
         "supdb-held" => supdb_arm(|d| Supdb::create_held(d, None), dir)?,
         "supdb-heldpart" => supdb_arm(Supdb::create_held_part, dir)?,
         "supdb-held1m" => supdb_arm(|d| Supdb::create_held(d, Some(1 << 20)), dir)?,
@@ -11962,6 +11983,55 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "no arm of that name:\n{}", bad.join("\n"));
+    }
+
+    /// `ARMS.md`'s table of the rosters has a line for each of their arms
+    /// and for no other.
+    #[test]
+    fn the_rosters_table_holds_every_arm_of_them() {
+        let said = include_str!("../ARMS.md");
+        let table = said.split("## The rosters").nth(1).unwrap();
+        let table = table.split("\n## ").next().unwrap();
+        let mut lines: Vec<&str> = table
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `")?.split('`').next())
+            .collect();
+        let mut arms: Vec<&str> = ARMS_EVERYWHERE.to_vec();
+        arms.extend(OOC_ARMS_EVERYWHERE);
+        lines.sort_unstable();
+        arms.sort_unstable();
+        arms.dedup();
+        assert_eq!(lines, arms);
+    }
+
+    /// The engine's buffered arm is the default with its sync moved and
+    /// nothing else.
+    #[test]
+    fn the_buffered_arm_differs_from_the_default_in_the_sync() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-buffered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let of = |name: &str, open: fn(&Path) -> Res<Supdb>| {
+            let e = open(&root.join(name)).unwrap();
+            assert_eq!(e.name(), name);
+            e.db.as_ref().unwrap().options().clone()
+        };
+        let durable = of("supdb", Supdb::create);
+        let mut buffered = of("supdb-nosync", Supdb::create_nosync);
+        assert!(matches!(buffered.sync, supdb::SyncPolicy::EveryN(u32::MAX)));
+        buffered.sync = durable.sync;
+        assert_eq!(format!("{buffered:?}"), format!("{durable:?}"));
+        assert_eq!(guarantee("supdb-nosync"), Some(Guarantee::Buffered));
+        assert_eq!(guarantee_own(Guarantee::Buffered), "supdb-nosync");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The first of `cells::OWN` the roster has in a guarantee.
+    fn guarantee_own(g: Guarantee) -> &'static str {
+        crate::cells::OWN
+            .into_iter()
+            .find(|a| ARMS_EVERYWHERE.contains(a) && guarantee(a) == Some(g))
+            .unwrap()
     }
 
     /// The check fails where two arms are one: `supdb` read twice.
