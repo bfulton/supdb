@@ -309,12 +309,13 @@ fn the_two_segment_layouts_agree_with_checksums_off_too() {
 
 /// The writer's piece decides how the file is written, never what it
 /// holds: the same keys written in pieces of 4 KB, of a megabyte and of
-/// 2 MB make the same bytes, so the piece is priced as a write path alone.
+/// 2 MB make the same bytes, so the piece is priced as a write path alone,
+/// and a size no buffer can have is brought to one that can.
 #[test]
 fn the_write_piece_changes_how_a_segment_is_written_and_not_what() {
     let dir = common::scratch("piece");
     let data = varlen(4_000, 23);
-    let files: Vec<Vec<u8>> = [4096usize, 1 << 20, 2 << 20]
+    let files: Vec<Vec<u8>> = [4096usize, 1 << 20, 2 << 20, 0, usize::MAX]
         .iter()
         .map(|&piece| {
             let path = dir.join(format!("piece-{piece}.sup"));
@@ -333,7 +334,12 @@ fn the_write_piece_changes_how_a_segment_is_written_and_not_what() {
         files[0].len() > 2 * (2 << 20),
         "the segment spans several 2 MB pieces, or the pieces were never tested"
     );
-    for (a, b, what) in [(0, 1, "4 KB and 1 MB"), (1, 2, "1 MB and 2 MB")] {
+    for (a, b, what) in [
+        (0, 1, "4 KB and 1 MB"),
+        (1, 2, "1 MB and 2 MB"),
+        (0, 3, "4 KB and no"),
+        (0, 4, "4 KB and the largest"),
+    ] {
         let first = files[a].iter().zip(&files[b]).position(|(x, y)| x != y);
         assert!(
             files[a].len() == files[b].len() && first.is_none(),
@@ -582,7 +588,8 @@ fn keys_out_of_order_are_refused() {
 /// and the writer's count of it apart, and every offset past it wrong: the
 /// caller that goes on, trying the key again or passing it over, is refused
 /// at the finish, in both layouts and at the head's reserve. A `sync` that
-/// failed at its write kept every byte, and is made again.
+/// failed at its write, with no marked batch part way in it, kept every byte
+/// and is made again.
 #[test]
 fn a_writer_whose_put_failed_part_way_finishes_no_file() {
     let dir = common::scratch("failed-put");
@@ -644,6 +651,85 @@ fn a_writer_whose_put_failed_part_way_finishes_no_file() {
     }
 }
 
+/// A write that fails in the middle of a marked batch, under the `sync` or
+/// the `mark` that writes it, or under the marker: the file holds part of
+/// the batch, no marker makes the rest whole, and every call after it is
+/// refused. What the marker before it stands behind is recovered. A failure
+/// with the whole batch buffered loses nothing, and the call is made again.
+#[test]
+fn a_marked_batch_cut_by_a_failed_write_is_no_later_calls_ok() {
+    let dir = common::scratch("cut-batch");
+    let path = dir.join("s.sup");
+    let refused = |r: supdb::Result<()>, what: &str| {
+        let e = r.expect_err(what);
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {e}");
+    };
+    let (mut cut, mut again, mut marker) = (0, 0, 0);
+    // Batches of many records and of one, whose length moves where the piece
+    // ends: in the batch, in the marker behind it, or behind both.
+    let many = [(150u32, 100usize), (20, 100)];
+    let one = (0..4096).step_by(8).map(|len| (1, len));
+    for (more, len) in many.into_iter().chain(one) {
+        let mut sync_went_on = false;
+        for by_mark in [false, true] {
+            let what = format!("{more} of {len} by mark {by_mark}");
+            let o = SegmentOptions {
+                write_piece: 4096,
+                sync_ahead: 0,
+                ..opts()
+            };
+            let mut w = SegmentWriter::create(&path, &o).unwrap();
+            w.set_inline_max(4096);
+            w.set_marks(true);
+            let key = |i: u32| format!("key-{i:06}").into_bytes();
+            for i in 0..50 {
+                w.put_one(&key(i), &[b'v'; 100]).unwrap();
+            }
+            w.mark().unwrap();
+            w.sync().unwrap();
+            for i in 50..50 + more {
+                w.put_one(&key(i), &vec![b'v'; len]).unwrap();
+            }
+            w.fail_next_write();
+            let first = if by_mark { w.mark() } else { w.sync() };
+            assert!(by_mark || first.is_err(), "{what}: a sync writes");
+            // A mark the buffer took whole, whose failure the sync after it
+            // meets; or a sync that had the batch buffered whole.
+            let whole = if first.is_ok() {
+                w.sync().expect_err(&what);
+                true
+            } else {
+                w.sync().is_ok()
+            };
+            if whole {
+                again += 1;
+                w.mark().unwrap();
+                w.sync().unwrap();
+            } else {
+                cut += 1;
+                // The batch goes in whole and the marker does not.
+                marker += u32::from(by_mark && sync_went_on);
+                refused(w.sync(), &what);
+                refused(w.mark(), &what);
+                refused(w.sync(), &what);
+            }
+            sync_went_on = whole;
+            let got = SegmentWriter::recover_direct(&path).unwrap();
+            let behind = if whole { 50 + more } else { 50 };
+            assert_eq!(got.len(), behind as usize, "{what}: recovered");
+            assert_eq!(w.finish(1).is_ok(), whole, "{what}: the finish");
+            if whole {
+                assert_eq!(open(&path).keys(), 50 + more as usize, "{what}");
+            }
+        }
+    }
+    assert!(
+        cut > 0 && again > 0 && marker > 0,
+        "premise: {cut} {again} {marker}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write refused at each place a caller can meet one, over the shapes a
 /// writer takes: a file whose finish answers `Ok` holds every key given to
 /// it, the one whose call failed included, or the finish is refused. With
@@ -658,8 +744,12 @@ fn a_finish_answers_ok_over_every_key_or_not_at_all() {
     for (inline, piece) in shapes.into_iter().flatten() {
         for sync_every in [0, 4096, 16384] {
             for reserve in [0, 16384] {
-                for at in [0u32, 1, 7, 8, 40, u32::MAX] {
-                    let what = format!("{inline} {piece} {sync_every} {reserve} {at}");
+                // The last put refused, with nothing after it to answer, among
+                // them.
+                let last = (50..60).map(|n| (n - 1, n));
+                let within = [0u32, 1, 7, 8, 40, u32::MAX].map(|at| (at, 60));
+                for (at, n) in within.into_iter().chain(last) {
+                    let what = format!("{inline} {piece} {sync_every} {reserve} {at} of {n}");
                     let o = SegmentOptions {
                         write_piece: piece,
                         sync_ahead: 0,
@@ -672,13 +762,13 @@ fn a_finish_answers_ok_over_every_key_or_not_at_all() {
                     w.set_sync_every(sync_every);
                     w.set_head_reserve(reserve);
                     let mut failed = 0;
-                    for i in 0..60 {
+                    for i in 0..n {
                         if i == at {
                             w.fail_next_write();
                         }
                         failed += u32::from(w.put_one(&key(i), &[b'v'; 1000]).is_err());
                     }
-                    assert!(failed <= 1, "{what}: one write is refused");
+                    assert!(failed == 0 || at != u32::MAX, "{what}: nothing failed");
                     match w.finish(1) {
                         Err(e) => {
                             assert!(at != u32::MAX, "{what}: {e}");
@@ -686,7 +776,7 @@ fn a_finish_answers_ok_over_every_key_or_not_at_all() {
                         }
                         Ok(_) => {
                             whole += 1;
-                            assert_eq!(open(&p).keys(), 60, "{what}: Ok over a short file");
+                            assert_eq!(open(&p).keys(), n as usize, "{what}: Ok over a short file");
                         }
                     }
                 }
@@ -772,9 +862,8 @@ fn a_value_outside_a_key_is_refused_and_no_key_takes_it() {
 }
 
 /// The inline limit, the head reserve and the markers are laid by from the
-/// first key on: one
-/// changed after it leaves the file's offsets another's, and the finish is
-/// refused. Set again to what it was, it changed nothing.
+/// first key on: one changed after it leaves the file's offsets another's,
+/// and the finish is refused. Set again to what it was, it changed nothing.
 #[test]
 fn a_setting_changed_after_the_first_key_refuses_the_finish() {
     let dir = common::scratch("late-setting");

@@ -1,7 +1,7 @@
 //! `ranges_for` against what a read actually touches, byte for byte.
 //!
-//! R6 rests on one property: the ranges the planner reports for a key are
-//! exactly the ranges a subsequent read of that key asks the source for --
+//! A caching reader rests on one property: the ranges the planner reports
+//! for a key are exactly the ranges a subsequent read of that key asks the source for --
 //! not roughly, not a superset that happens to work. A plan that
 //! under-reports makes the caching byte source miss, which it is required to
 //! treat as corruption; a plan that over-reports quietly fetches bytes no
@@ -10,7 +10,7 @@
 //! logs every `(offset, len)` the reader pulls, and the merged log must equal
 //! the merged plan.
 //!
-//! Three traps this file is built around, all found by design rather than by
+//! Four traps this file is built around, all found by design rather than by
 //! accident:
 //!
 //! * **Granularity.** The read path reads a whole stored block per extent --
@@ -22,6 +22,10 @@
 //!   only reads after open. So every comparison here snapshots the log after
 //!   open and diffs from there. `open_ranges` is tested separately to cover
 //!   exactly the open-time reads.
+//! * **What the thread holds.** A read whose bytes the thread's last fetch
+//!   holds asks for nothing (`Blob::fetch`), so the plan is what a read asks
+//!   for on a thread that holds none of them: another reader of the same
+//!   file reads the key first, and leaves the thread holding its own.
 //! * **Vacuity.** A test that passes on an empty set has fooled this project
 //!   before. Present keys must plan non-empty, a key spanning blocks must
 //!   plan more than one block's bytes, and scattered keys must plan disjoint
@@ -164,7 +168,7 @@ impl Rig {
     }
 }
 
-fn assert_exact(rig: &mut Rig, keys: &[Vec<u8>]) {
+fn assert_exact(rig: &mut Rig, other: &Rig, keys: &[Vec<u8>]) {
     for key in keys {
         let plan = rig.blob.ranges_for(key).expect("plan");
         assert_eq!(
@@ -178,6 +182,7 @@ fn assert_exact(rig: &mut Rig, keys: &[Vec<u8>]) {
             "planning is a plan: it must read no data"
         );
 
+        other.blob.read_all(key, |_| {}).expect("another's read");
         let mut n = 0u64;
         rig.blob.read_all(key, |_| n += 1).expect("read_all");
         assert!(n > 0, "fixture key {:?} must exist", key);
@@ -191,6 +196,13 @@ fn assert_exact(rig: &mut Rig, keys: &[Vec<u8>]) {
             plan,
             "read_all of {} touched other bytes than its plan named",
             String::from_utf8_lossy(key)
+        );
+        let mut again = 0u64;
+        rig.blob.read_all(key, |_| again += 1).expect("read again");
+        assert_eq!(again, n);
+        assert!(
+            rig.touched().is_empty(),
+            "a read again of bytes the thread holds asks for none"
         );
 
         // The count reads no data at all: since format v5 it is the sum of
@@ -217,7 +229,7 @@ fn the_plan_is_exactly_what_a_read_touches() {
         .iter()
         .map(|i| names[*i].clone())
         .collect();
-    assert_exact(&mut rig, &probes);
+    assert_exact(&mut rig, &Rig::open(&path), &probes);
 
     // Non-vacuity: the 40,000-value keys cannot fit one 64 KiB block, so
     // their plan must name more than one block's worth of bytes.
@@ -352,7 +364,7 @@ fn the_plan_is_exact_through_compressed_blocks_too() {
         .iter()
         .map(|i| names[*i].clone())
         .collect();
-    assert_exact(&mut rig, &probes);
+    assert_exact(&mut rig, &Rig::open(&path), &probes);
 }
 
 #[test]

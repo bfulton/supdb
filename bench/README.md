@@ -128,7 +128,7 @@ With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 238 of its 295
 
 <!-- printed: the comparators no row holds -->
 
-The suite also runs LMDB with a writable map and RocksDB's PlainTable, which these rows are too old to hold.
+The suite also runs RocksDB's PlainTable, which these rows are too old to hold.
 
 <!-- /printed -->
 

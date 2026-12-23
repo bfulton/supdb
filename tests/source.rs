@@ -61,19 +61,21 @@ const SEAM: &[&str] = &["src/bytes.rs", "src/db/onefile.rs"];
 /// The crate's error vocabulary, which both sides name as they name std's
 /// `io::Error`: the error every public function answers with, its kinds,
 /// its `Result`, and the module that holds them, whose constructors the
-/// encryption side calls to mark a kind (`error::marked`). A path to one of
-/// these items counts on neither side. A list of the items, not a pattern:
-/// any other path from either side is judged as it was.
+/// encryption side calls to mark a kind (`error::marked`); and what the
+/// litmus tests of both sides share (`litmus`). A path to one of these items
+/// counts on neither side. A list of the items, not a pattern: any other
+/// path from either side is judged as it was.
 const NEUTRAL: &[&str] = &[
     "crate::Error",
     "crate::ErrorKind",
     "crate::Result",
     "crate::error",
+    "crate::litmus",
 ];
 
-/// The files of that vocabulary, held the other way: they name nothing of
+/// The files of those items, held the other way: they name nothing of
 /// either side, so that neither reaches the other through them.
-const NEUTRAL_FILES: &[&str] = &["src/error.rs"];
+const NEUTRAL_FILES: &[&str] = &["src/error.rs", "src/litmus.rs"];
 
 /// `NEUTRAL` as module paths, for the walk of a path (`paths_out`).
 fn neutral_paths() -> Vec<Vec<String>> {
@@ -89,7 +91,7 @@ fn neutral_paths() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The paths out of a file of the error vocabulary: every path from
+/// The paths out of a file neither side owns: every path from
 /// `crate` or `super` that leaves it, each a hit at its first word.
 fn neutral_paths_out(file: &str, s: &[char]) -> Vec<usize> {
     let mut hits = Vec::new();
@@ -165,7 +167,9 @@ const FORM: &[&str] = &[
 /// `context`, `damaged`, `reworded` and `copied`, which keep it or the
 /// raw code under it, and `unmarked`, which takes it
 /// off a failure of files the store does not keep), which says of a sync's answer what a
-/// party that hears it keeps. Any other
+/// party that hears it keeps, and what a call refused for good is told by
+/// and answered with (`Linked`, `takes_no_link`, `not_here`, `wanted`,
+/// `mapped`, `SYNCS`). Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
 /// cipher. `File` is the type every one of those opens and creates answers,
@@ -182,6 +186,8 @@ const DOOR: &[&str] = &[
     "map",
     "rename",
     "hard_link",
+    "Linked",
+    "takes_no_link",
     "remove_file",
     "remove_dir",
     "names",
@@ -197,6 +203,9 @@ const DOOR: &[&str] = &[
     "is_at",
     "sync_file",
     "sync_slot",
+    "sync_made",
+    "from_device",
+    "try_exists",
     "hold_one",
     "one_under",
     "one_of",
@@ -207,6 +216,7 @@ const DOOR: &[&str] = &[
     "ride",
     "guard",
     "guarded",
+    "renew_entry",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
@@ -227,6 +237,10 @@ const DOOR: &[&str] = &[
     "reworded",
     "copied",
     "unmarked",
+    "not_here",
+    "wanted",
+    "mapped",
+    "SYNCS",
 ];
 
 /// The stages a line may name.
@@ -1464,7 +1478,7 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
         let (flat, line_flat) = joined(&lines, true);
         for at in neutral_paths_out(f, &flat) {
             errs.push(format!(
-                "{f}:{}: the error vocabulary names an item of the crate's outside it",
+                "{f}:{}: a file on neither side names an item of the crate's outside it",
                 line_flat[at] + 1
             ));
         }
@@ -2135,7 +2149,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     )
     .expect_err("impl super::Db in the vault");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 5 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 8 > 7"),
         "{e}"
     );
     assert!(
@@ -2148,7 +2162,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     });
     let e = check(&src, &listed).expect_err("use super::{Options, Shared}");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 6 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 9 > 7"),
         "{e}"
     );
     // A method given to a seam type by the pager, named by a form.
@@ -3453,11 +3467,13 @@ fn door_measure(src: &BTreeMap<String, String>) -> Result<DoorMeasured, String> 
         if f == "src/ordindex.rs" {
             let open: String = lines
                 .iter()
-                .filter(|l| !l.test && l.scope == "OrdIndex::open")
+                .filter(|l| !l.test && l.scope == "OrdIndex::open_bound")
                 .map(|l| l.code.as_str())
                 .collect();
             if !open.contains("vault::map(") {
-                errs.push("src/ordindex.rs: OrdIndex::open does not map through vault::map".into());
+                errs.push(
+                    "src/ordindex.rs: OrdIndex::open_bound does not map through vault::map".into(),
+                );
             }
         }
     }
@@ -3805,12 +3821,12 @@ fn the_ordered_index_opens_through_the_door() {
         t.replacen(
             "crate::db::vault::map(path)?",
             "crate::bytes::MmapBytes::open(path)?",
-            1,
+            2,
         )
     });
     let e = door_check(&src, &door_listed(&root())).expect_err("a map past the door");
     assert!(
-        e.contains("OrdIndex::open does not map through vault::map"),
+        e.contains("OrdIndex::open_bound does not map through vault::map"),
         "{e}"
     );
 }
@@ -5872,6 +5888,233 @@ fn a_check_that_stops_running_in_ci_is_seen() {
     assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
 }
 
+/// The commands of one line of shell as words, a quoted word one word and a
+/// substitution's command one of its own.
+fn commands(line: &str) -> Vec<Vec<String>> {
+    // An open command: its words, the one being read, whether that is in
+    // double quotes, and what closes the substitution it is in.
+    type Open = (Vec<String>, Option<String>, bool, char);
+    let mut open: Vec<Open> = vec![(Vec::new(), None, false, '\0')];
+    let mut done = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let (words, word, double, close) = open.last_mut().expect("the line's own");
+        match c {
+            '\\' => word.get_or_insert_default().extend(chars.next()),
+            '\'' if !*double => {
+                let word = word.get_or_insert_default();
+                word.extend(chars.by_ref().take_while(|c| *c != '\''));
+            }
+            '"' => {
+                *double = !*double;
+                word.get_or_insert_default();
+            }
+            _ if c == *close && !*double => {
+                words.extend(word.take());
+                done.extend(open.pop().map(|o| o.0));
+            }
+            '`' => open.push((Vec::new(), None, false, '`')),
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                word.get_or_insert_default().push('$');
+                open.push((Vec::new(), None, false, ')'));
+            }
+            ' ' | '\t' if !*double => words.extend(word.take()),
+            ';' | '|' | '&' | '(' | ')' if !*double => {
+                words.extend(word.take());
+                done.push(std::mem::take(words));
+            }
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    done.extend(open.into_iter().map(|(mut words, word, ..)| {
+        words.extend(word);
+        words
+    }));
+    done
+}
+
+/// Whether a command takes a flag GNU's tool has and the one macOS ships has
+/// not: `sed -i` with no suffix joined to it, `grep -P`, `date -d`, `stat
+/// -c`, `readlink -f`, `-e` and `-m`, `head` told to leave out the last
+/// lines or bytes, and the long name of each.
+fn takes_gnu_only(words: &[String]) -> bool {
+    // A tool, its flags here, those that take a value, and the long names.
+    const TOOLS: [(&str, &str, &str, &[&str]); 6] = [
+        ("sed", "i", "efl", &["--in-place"]),
+        ("grep", "P", "efmABCdD", &["--perl-regexp"]),
+        ("date", "d", "frsv", &["--date"]),
+        ("stat", "c", "ft", &["--format", "--printf"]),
+        ("readlink", "fem", "", &["--canonicalize"]),
+        ("head", "", "nc", &["--lines=-", "--bytes=-"]),
+    ];
+    words.iter().enumerate().any(|(i, w)| {
+        let name = w.rsplit('/').next().unwrap_or(w);
+        let Some((tool, gnu, valued, long)) = TOOLS.iter().find(|t| t.0 == name) else {
+            return false;
+        };
+        let mut args = words[i + 1..].iter().take_while(|w| *w != "--");
+        while let Some(arg) = args.next() {
+            if long.iter().any(|l| arg.starts_with(l)) {
+                return true;
+            }
+            let Some(flags) = arg.strip_prefix('-').filter(|f| !f.starts_with('-')) else {
+                continue;
+            };
+            for (at, f) in flags.char_indices() {
+                let joined = &flags[at + f.len_utf8()..];
+                if gnu.contains(f) && (*tool != "sed" || joined.is_empty()) {
+                    return true;
+                }
+                // What follows is its value, a suffix for `sed -i.bak`.
+                if valued.contains(f) || gnu.contains(f) {
+                    // GNU's `stat -f` takes none.
+                    let apart = joined.is_empty() && *tool != "stat";
+                    let next = if apart { args.next() } else { None };
+                    let value = next.map_or(joined, |v| v);
+                    if *tool == "head" && value.starts_with('-') {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        false
+    })
+}
+
+/// The lines of a shell script with such a command, one carried on by a
+/// backslash read as one.
+fn gnu_only(sh: &str) -> Vec<String> {
+    sh.replace("\\\n", " ")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter(|l| commands(l).iter().any(|c| takes_gnu_only(c)))
+        .map(str::to_string)
+        .collect()
+}
+
+/// main runs the scripts on macOS too, where a request does not.
+#[test]
+fn no_script_takes_a_flag_only_gnus_tools_have() {
+    for gnu in [
+        "sed -i 's/a/b/' f",
+        "sed -E -i s/a/b/ f",
+        "x=$(grep -oP 'a' f)",
+        "a | /usr/bin/grep -qP b",
+        "date -u -d @0 +%s",
+        "stat -c %s f",
+        "[ -n \"$(readlink -f f)\" ]",
+        "head -n -1 f",
+        "head -n-1 f",
+        "head -qc -1 f",
+        "head --lines=-1 f",
+        "head --bytes=-1 f",
+        "sed --in-place s/a/b/ f",
+        "sed -e s/a/b/ -i f",
+        "sed 's/a b/c/' f -ni",
+        "grep --perl-regexp a f",
+        "grep -A 2 -P a f",
+        "grep -A2 -P a f",
+        "date --date=@0",
+        "date -d@0",
+        "date +%s -d @0",
+        "stat -c%s f",
+        "stat --format=%s f",
+        "stat --printf=%s f",
+        "stat f -c %s",
+        "stat -f -c %T f",
+        "readlink -e f",
+        "readlink -nm f",
+        "readlink --canonicalize f",
+        "x=`stat -c %s f`",
+        "echo \"a $(date -d \"$x\") b\"",
+    ] {
+        assert_eq!(gnu_only(gnu), [gnu]);
+    }
+    for both in [
+        "sed -i.bak s/a/b/ f",
+        "sed -n 's/ -i //p' f",
+        "grep -E -- -P f",
+        "date -u +%d",
+        "head -n 1 f",
+        "# sed -i s/a/b/ f",
+        "readlink f",
+        "sed -i.bak -e s/a/b/ f",
+        "sed -e -i f",
+        "grep -e -P f",
+        "grep -eP f",
+        "echo \"a; date -d b\"",
+        "date +%s; tar -d f",
+        "stat -f%c f",
+        "stat f | cut -c 1",
+        "date \"$(basename -d)\"",
+        "date +%s\\ -d",
+    ] {
+        assert_eq!(gnu_only(both), Vec::<String>::new(), "{both}");
+    }
+    assert_eq!(gnu_only("stat \\\n  -c %s f\n").len(), 1);
+    let mut read = 0;
+    for dir in ["scripts", "bench/scripts"] {
+        for f in std::fs::read_dir(root().join(dir)).expect("the scripts") {
+            let p = f.expect("a script").path();
+            if p.extension().is_some_and(|e| e == "sh") {
+                let sh = std::fs::read_to_string(&p).expect("a script reads");
+                assert_eq!(gnu_only(&sh), Vec::<String>::new(), "{}", p.display());
+                read += 1;
+            }
+        }
+    }
+    assert!(read > 30, "{read} scripts read");
+}
+
+/// Every cargo line of the coverage run takes the cipher, without which the
+/// cipher's tests are no tests, and its ranges of the fuzz are the test
+/// group's.
+#[test]
+fn the_coverage_run_is_the_test_groups_with_the_cipher() {
+    let read = |p: &str| {
+        let sh = std::fs::read_to_string(root().join(p)).expect("a script reads");
+        let code = sh.replace("\\\n", " ");
+        (code.lines().map(str::trim))
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let cover = read("scripts/cover.sh");
+    let cargo: Vec<_> = (cover.iter())
+        .filter(|l| l.contains("cargo test "))
+        .collect();
+    assert_eq!(cargo.len(), 3, "{cargo:?}");
+    for l in cargo {
+        assert!(l.contains(" --features cipher "), "{l}");
+    }
+    let of = |lines: &[String], head: &str| {
+        let mut got: Vec<Vec<String>> = (lines.iter())
+            .filter_map(|l| l.strip_prefix(head))
+            .map(|l| {
+                let switches = l.split(' ').filter(|w| w.starts_with("ZFUZZ_"));
+                switches.map(str::to_string).collect()
+            })
+            .collect();
+        got.sort();
+        got
+    };
+    let check = read("scripts/check.sh");
+    let from = (check.iter().position(|l| l == "fuzz_ranges() {")).expect("fuzz_ranges");
+    let len = (check[from..].iter().position(|l| l == "}")).expect("its end");
+    let test = of(&check[from..from + len], "fuzz_seeds fuzz_range ");
+    assert_eq!(test.len(), 4, "{test:?}");
+    assert_eq!(of(&cover, "range "), test);
+    for held in [
+        "none=$(empty \"$target/run.log\")",
+        "python3 scripts/cover.py --entered \"$dir/functions.txt\" \"$dir/cover.lcov\" || return 1",
+    ] {
+        assert!(cover.iter().any(|l| l == held), "{held}");
+    }
+}
+
 /// The oldest Rust the crate builds with, as a reader of the usage guide
 /// is told it.
 #[test]
@@ -7304,7 +7547,7 @@ const RACY_SITES: &[(&str, &str)] = &[
     ("MemTable::lean_read", "racy_copy_out"),
     ("MemTable::copy_chain", "copy_racy_into"),
     ("MemTable::lean_overwrite", "racy_copy_in"),
-    ("MemTable::rewrite_in_place", "overwrite_racy"),
+    ("MemTable::rewrite_at", "overwrite_racy"),
 ];
 
 /// The plain copies: of a slice, into a vector, a chunk's value lent as a
@@ -7508,8 +7751,8 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
             "MemTable::lean_read",
         ),
         (
-            "unsafe { racy_copy_in(value.as_ptr(), old as *mut u8, len) }",
-            "unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), old as *mut u8, len) }",
+            "unsafe { racy_copy_in(value.as_ptr(), at as *mut u8, len) }",
+            "unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), at as *mut u8, len) }",
             "MemTable::lean_overwrite",
         ),
         (
@@ -7520,7 +7763,7 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
         (
             "self.vals.overwrite_racy(head as usize, value);",
             "self.vals.fill(head as usize + CHUNK_HDR, value.len(), |b| b.copy_from_slice(value));",
-            "MemTable::rewrite_in_place",
+            "MemTable::rewrite_at",
         ),
     ];
     for (from, to, scope) in swaps {
@@ -7662,6 +7905,7 @@ const RECORD_READS: &[&str] = &[
     "read_lone",
     "read_placed",
     "read_layers",
+    "read_shared_sources",
     "read_sources",
     "scan_in",
     "count_in",
@@ -7915,8 +8159,8 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
             "Reader::read_all leaves its end to read_all_in, which no longer says `return self.read_all_paged(`",
         ),
         (
-            "    fn read_sources<F: FnMut(&[u8])>(",
-            "    fn read_the_sources<F: FnMut(&[u8])>(",
+            "    fn read_sources<F: FnMut(&[u8]), const BELOW: bool>(",
+            "    fn read_the_sources<F: FnMut(&[u8]), const BELOW: bool>(",
             "read_sources: 0 fns of this name",
         ),
     ];
@@ -8850,28 +9094,30 @@ fn every_io_kind_the_library_names_has_its_arm_in_the_map() {
 #[test]
 fn a_kind_the_map_has_no_arm_for_is_found() {
     let mut src = sources(&root());
-    let map = src["src/error.rs"].replace("K::Deadlock", "K::Other");
+    let map = src["src/error.rs"].replace("K::InvalidInput", "K::Other");
     src.insert("src/error.rs".to_string(), map);
     let (named, arms) = io_kinds_named(&src);
     assert!(
-        named.iter().any(|(_, _, k)| k == "Deadlock") && !arms.contains("Deadlock"),
+        named.iter().any(|(_, _, k)| k == "InvalidInput") && !arms.contains("InvalidInput"),
         "the planted gap is found"
     );
 }
 
-/// The error vocabulary names nothing of either side: a path to the
-/// cipher's module planted in `error.rs` is refused.
+/// A file on neither side names nothing of either: a path to the cipher's
+/// module planted in one is refused.
 #[test]
-fn the_error_vocabulary_naming_a_side_fails() {
+fn a_file_on_neither_side_naming_a_side_fails() {
     let listed = couplings(&root());
-    let src = edited("src/error.rs", |t| {
-        format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
-    });
-    let e = check(&src, &listed).expect_err("a path to the cipher from the error module");
-    assert!(
-        e.contains("src/error.rs:") && e.contains("names an item of the crate's outside it"),
-        "{e}"
-    );
+    for f in NEUTRAL_FILES {
+        let src = edited(f, |t| {
+            format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
+        });
+        let e = check(&src, &listed).expect_err("a path to the cipher from a file on no side");
+        assert!(
+            e.contains(&format!("{f}:")) && e.contains("names an item of the crate's outside it"),
+            "{e}"
+        );
+    }
 }
 
 /// The error vocabulary is named by the encryption side as std's is, and
@@ -9227,4 +9473,232 @@ fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
     let more = format!("{listed}tests/db.rs\t{probe}\t1\ta reason\n");
     let e = sleeps_check(&all_sources(&root), &more).expect_err("lowered");
     assert!(e.contains("lower tests/data/sleeps.txt"), "{e}");
+}
+
+// ---------------------------------------------------------------------------
+// The store's threads: each made where its count is kept past what it holds.
+// ---------------------------------------------------------------------------
+
+/// Where the library makes a thread, by (file, scope): `Life::thread`, which
+/// runs a thread's whole body under the count a crash and a close wait for,
+/// and those that hold none of the store's shared state, each with what
+/// waits for it instead.
+const THREADS: &[(&str, &str)] = &[
+    ("src/db.rs", "Life::thread"),
+    // Counted by the job (`LifeJob::run`), and joined by its owner's drop.
+    ("src/db.rs", "SyncHelper::spawn"),
+    // Joined by its writer's finish, on a counted thread.
+    ("src/db.rs", "WriterHelper::spawn"),
+    // Touches no file, and joined by the close (`Db::stop_trimmer`).
+    ("src/db.rs", "start_trimmer"),
+    // Joined before the call that makes them returns.
+    ("src/db.rs", "in_order"),
+    ("src/flatindex.rs", "on_threads"),
+    // Holds the cache weakly, and joined where the cache is dropped.
+    ("src/db/pager.rs", "Pager::make"),
+    // The tests' seams, each joined by the test that asks for it.
+    ("src/db.rs", "Db::release_seal_landing_once_taken"),
+    ("src/db.rs", "Db::release_seal_durable_after"),
+    ("src/db.rs", "Db::look_after_a_landing"),
+    ("src/db.rs", "Db::release_trim_after"),
+];
+
+/// The spawns of the library's own code, by (file, scope, line).
+fn threads_made(src: &BTreeMap<String, String>) -> Vec<(String, String, usize)> {
+    let mut out = Vec::new();
+    // The models' threads are the model checker's.
+    let lib = |f: &str| f.ends_with(".rs") && f != "src/db/loom_models.rs";
+    for (f, text) in src.iter().filter(|(f, _)| lib(f)) {
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            let l = &lines[line_of[*i]];
+            let made = (w == "spawn" || w == "spawn_scoped") && (k == 0 || ws[k - 1].1 != "fn");
+            // `SyncHelper::spawn(..)` and its like are calls of the scopes
+            // the list names.
+            let called = k > 0 && ws[k - 1].1.ends_with("Helper");
+            if made && !called && !l.test {
+                out.push((f.clone(), l.scope.clone(), line_of[*i] + 1));
+            }
+        }
+    }
+    out
+}
+
+/// The spawns no entry of `THREADS` names, and the entries that name none.
+fn threads_check(src: &BTreeMap<String, String>) -> Result<(), String> {
+    let made = threads_made(src);
+    let listed = |f: &str, s: &str| THREADS.contains(&(f, s));
+    let mut errs: Vec<String> = made
+        .iter()
+        .filter(|(f, s, _)| !listed(f, s))
+        .map(|(f, s, ln)| format!("{f}:{ln}: {s} makes a thread that is not Life::thread's"))
+        .collect();
+    for (f, s) in THREADS {
+        if !made.iter().any(|(mf, ms, _)| mf == f && ms == s) {
+            errs.push(format!("{f} {s} makes no thread: take it off THREADS"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+/// Every thread that holds the store's shared state is made by
+/// `Life::thread`, whose count outlives what the thread holds: a thread made
+/// apart from it, with a count kept as a local of its closure, gives the
+/// count up before the state its closure captured.
+#[test]
+fn every_thread_of_the_stores_is_made_under_its_count() {
+    threads_check(&sources(&root())).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A thread made anywhere else is found, however it is made.
+#[test]
+fn a_thread_made_past_its_count_is_found() {
+    for line in [
+        "std::thread::spawn(|| {});",
+        "let _ = std::thread::Builder::new().spawn(|| {});",
+        "let _ = b\n        .spawn(|| {});",
+        "std::thread::scope(|s| { s.spawn(|| {}); });",
+    ] {
+        let src = edited("src/db/zselect.rs", |t| {
+            format!("{t}\nfn planted() {{\n    {line}\n}}\n")
+        });
+        let e = threads_check(&src).expect_err(line);
+        assert!(e.contains("planted makes a thread"), "{line}: {e}");
+    }
+}
+
+/// The library's named threads whose name does not begin as the store's do
+/// (`common::panics::STORES`): a panic on one fails no run.
+fn names_check(src: &BTreeMap<String, String>) -> Result<(), String> {
+    let mut errs = Vec::new();
+    let mut named = 0;
+    let lib = |f: &str| f.ends_with(".rs") && f != "src/db/loom_models.rs";
+    for (f, text) in src.iter().filter(|(f, _)| lib(f)) {
+        let raw: Vec<&str> = text.lines().collect();
+        for (i, l) in regions(text).iter().enumerate().filter(|(_, l)| !l.test) {
+            let made = l.code.contains("thread::Builder::new()");
+            let asked = l.code.contains(".store_thread(") || l.code.contains("thread_named(");
+            // The builders of the callers' names, and a scope's threads,
+            // whose panic is the panic of the thread that made them.
+            let apart = ["Shared::store_thread", "thread_named", "on_threads"].contains(&&*l.scope);
+            if !(made || asked) || apart {
+                continue;
+            }
+            named += 1;
+            // The name is on the line that makes the builder or, as rustfmt
+            // breaks a chain or a call, on the next.
+            let near = raw[i..raw.len().min(i + 2)].join(" ");
+            let prefix = format!("\"{}", common::panics::STORES);
+            // A test's name for a thread that stands for a store's.
+            let stands_in = near.contains(&format!("\"{}\"", common::panics::ASKING));
+            if !near.contains(&prefix) || stands_in {
+                errs.push(format!(
+                    "{f}:{}: {} makes a thread not named {}*",
+                    i + 1,
+                    l.scope,
+                    common::panics::STORES
+                ));
+            }
+        }
+    }
+    if named == 0 {
+        errs.push("no thread the library names is found".into());
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("\n"))
+    }
+}
+
+/// Every thread the library names is named as the store's are, which is how
+/// a panic on one is known for a store's (`src/db/tests/panics.rs`).
+#[test]
+fn every_thread_the_library_names_is_named_as_the_stores() {
+    names_check(&sources(&root())).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A thread by another name is found, made or asked for.
+#[test]
+fn a_thread_by_another_name_is_found() {
+    for body in [
+        "    let b = std::thread::Builder::new().name(\"other\".into());",
+        "    let b = std::thread::Builder::new();",
+        "    let b = shared.store_thread(\"other\", 1);",
+        "    let b = thread_named(\"other\");",
+        "    let b = thread_named(\"supdb-x\");",
+    ] {
+        let src = edited("src/db/zselect.rs", |t| {
+            format!("{t}\nfn planted_name() {{\n{body}\n}}\n")
+        });
+        let e = names_check(&src).expect_err(body);
+        assert!(
+            e.contains("planted_name makes a thread not named"),
+            "{body}: {e}"
+        );
+    }
+}
+
+/// Every test binary has the watch for panics on the store's threads,
+/// which comes with `tests/common`.
+#[test]
+fn every_test_binary_watches_the_stores_threads() {
+    let mut n = 0;
+    for e in std::fs::read_dir(root().join("tests")).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "rs") {
+            n += 1;
+            let text = std::fs::read_to_string(&p).unwrap();
+            assert!(
+                text.lines().any(|l| l.trim() == "mod common;"),
+                "{} has no `mod common;`",
+                p.display()
+            );
+        }
+    }
+    assert!(n > 0, "the test binaries are found");
+}
+
+/// Which panic the child of `a_panic_on_a_stores_thread_fails_the_run`
+/// raises; without it the child does nothing.
+const RED: &str = "SUPDB_TEST_RED_PANIC";
+
+/// The child of the test below: a thread that panics and is not heard.
+#[test]
+fn a_thread_that_panics_unheard() {
+    let Ok(red) = std::env::var(RED) else { return };
+    let (name, words) = red.split_once('/').unwrap();
+    let words = words.to_string();
+    let t = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || panic!("{words}"))
+        .unwrap();
+    assert!(t.join().is_err(), "the thread panicked");
+}
+
+/// A run whose every test passes ends with 101 where a thread of a store
+/// panicked in it, and with 0 where the panic was one a test asked for or a
+/// thread of the test's own.
+#[test]
+fn a_panic_on_a_stores_thread_fails_the_run() {
+    let ran = |red: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_thread_that_panics_unheard", "--exact"])
+            .env(RED, red)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(said.contains("1 passed"), "{red}: {said}");
+        out.status.code()
+    };
+    assert_eq!(ran("supdb-red/a check of the store's"), Some(101));
+    assert_eq!(ran("supdb-red/a test's panic of this thread"), Some(0));
+    assert_eq!(ran("supdb-x/a check of the store's"), Some(0));
+    assert_eq!(ran("red/a check of the test's"), Some(0));
 }

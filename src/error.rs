@@ -53,8 +53,9 @@ pub enum ErrorKind {
     /// A store, a file or a mode this release does not read or make: a
     /// newer release's, or a combination of options it refuses.
     Unsupported,
-    /// The cipher does not fit the store: the wrong key, none given for a
-    /// store kept under one, or one given for a store kept in the clear.
+    /// The key or the cipher does not fit the store: the wrong one, none
+    /// given for a store kept under one, or one given for a store kept in
+    /// the clear.
     WrongKey,
     /// A failure the store keeps until it is opened again (`Db::lost`): it
     /// answers every commit, sync, flush and settle after it with this, the
@@ -165,7 +166,7 @@ fn kind_of(e: &std::io::Error) -> ErrorKind {
         K::AlreadyExists => ErrorKind::Exists,
         K::NotFound => ErrorKind::NoStore,
         K::WouldBlock => ErrorKind::Locked,
-        K::InvalidInput | K::Deadlock => ErrorKind::Refused,
+        K::InvalidInput => ErrorKind::Refused,
         K::Unsupported => ErrorKind::Unsupported,
         K::PermissionDenied => ErrorKind::WrongKey,
         K::StorageFull | K::OutOfMemory | K::WriteZero | K::Interrupted => ErrorKind::Io,

@@ -17,6 +17,9 @@
 #                      (the shell, in place of the run's binaries)
 #   a stranger's       the run's binaries all but one: the profile holds the
 #                      counts of a binary the run does not name
+# and of the profile's functions against the report's, by hand, each exit 1:
+#   counts dropped     a function counted reads as never entered, or is gone
+#   counts of nothing  no function is counted
 # and of scripts/cover.py alone, each exit 2:
 #   no source          an lcov file with no record under src/
 #   a file never run   an lcov file in which no line of a source was reached
@@ -69,6 +72,89 @@ red() {
   echo "cover-red: $name: red"
 }
 
+# A log of two binaries, the first with the failure: its test, its binary
+# and its words are said, and nothing of a test that passed.
+cat >"$work/log" <<'EOF'
+     Running tests/one.rs (one-1)
+test good ... ok
+test bad ... FAILED
+
+failures:
+
+---- bad stdout ----
+thread 'bad' panicked at tests/one.rs:1:1:
+the words
+
+failures:
+    bad
+
+test result: FAILED. 1 passed; 1 failed
+     Running tests/two.rs (two-2)
+test fine ... ok
+test result: ok. 1 passed; 0 failed
+     Running tests/three.rs (three-3)
+test result: ok. 0 passed; 0 failed; 2 ignored
+     Running tests/four.rs (four-4)
+test result: ok. 10 passed; 0 failed
+     Running tests/five.rs (five-5)
+running 0 tests
+   Doc-tests supdb
+
+---- src/lib.rs - f (line 1) stdout ----
+of a doc test
+EOF
+want="     Running tests/one.rs (one-1)
+---- bad stdout ----
+thread 'bad' panicked at tests/one.rs:1:1:
+the words
+   Doc-tests supdb
+---- src/lib.rs - f (line 1) stdout ----
+of a doc test"
+[ "$(sh scripts/cover.sh failed "$work/log")" = "$want" ] || {
+  echo "cover-red: a failed test is not said: $(sh scripts/cover.sh failed "$work/log")" >&2
+  exit 1
+}
+echo "cover-red: a failed test: said"
+# And of the binaries in which none passed: the third, all of its tests
+# ignored, and the fifth, with none and no result.
+want="     Running tests/three.rs (three-3)
+     Running tests/five.rs (five-5)"
+[ "$(sh scripts/cover.sh empty "$work/log")" = "$want" ] || {
+  echo "cover-red: a binary that ran no test is not said: $(sh scripts/cover.sh empty "$work/log")" >&2
+  exit 1
+}
+echo "cover-red: a binary that ran no test: said"
+
+# The report held to the profile's functions: one counted under two hashes,
+# entered in the report; one that is not; one the report does not have; one
+# never entered; and one not the engine's, which reads as never entered.
+functions() { # name entries...
+  name=$1
+  shift
+  for n in "$@"; do
+    printf '  %s:\n    Hash: 0x%s\n    Counters: 1\n    Function count: %s\n' "$name" "$n" "$n"
+  done
+}
+entered() { # exit words
+  status=0
+  out=$(python3 scripts/cover.py --entered "$work/functions" "$work/in.lcov" 2>&1) || status=$?
+  if [ "$status" -ne "$1" ] || ! printf '%s\n' "$out" | tail -n 1 | grep -qF "$2"; then
+    echo "cover-red: counts dropped: exit $status and not $1, or its last line does not say '$2': $out" >&2
+    exit 1
+  fi
+}
+{ functions _R5supdb_two 0 7; functions _R5supdb_none 0; functions rmdir 3; } >"$work/functions"
+printf 'FNDA:7,_R5supdb_two\nFNDA:0,_R5supdb_two\nFNDA:0,_R5supdb_none\nFNDA:0,rmdir\n' >"$work/in.lcov"
+entered 0 ""
+functions _R5supdb_lost 9 >>"$work/functions"
+entered 1 "could not read the profile: 1 of the 2 functions it counts read as never entered"
+echo 'FNDA:0,_R5supdb_lost' >>"$work/in.lcov"
+entered 1 "could not read the profile: 1 of the 2 functions it counts read as never entered"
+echo "cover-red: counts dropped: red"
+functions _R5supdb_none 0 >"$work/functions"
+entered 1 "counts an entry of no function"
+echo "cover-red: counts of nothing: red"
+
 fresh
 rm -f "$work/case/raw/"*.profraw
 red "no counts" "could not read the profile: no process left its counts"
@@ -94,7 +180,7 @@ rm -f "$work/case/raw/$sig"-*.profraw
 red "a binary's gone" "left no counts"
 
 fresh
-readlink -f /bin/sh >"$work/case/objects.txt"
+command -v sh >"$work/case/objects.txt"
 red "another build's" "left no counts"
 
 fresh

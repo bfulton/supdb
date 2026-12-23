@@ -376,7 +376,7 @@ otherwise pick, and every comparison is of one guarantee.
 
 | guarantee | a commit survives | supdb | comparators |
 |---|---|---|---|
-| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `lmdb-writemap`, `rocksdb-tuned`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4` |
+| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4` |
 | buffered | its process's death | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync` |
 | in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster` |
 
@@ -398,8 +398,8 @@ for the sync. LMDB runs as it opens, and loads in order with `MDB_APPEND`.
 RocksDB runs at its defaults except where its own tuning guide, or a pairing
 in the suite's shape, says it does better. FASTER runs at its own benchmark's
 sizes, and under a bound at the division a user of it would make.
-`rocksdb-plain` and `lmdb-writemap` are each comparator's form for a store
-that is all in memory: PlainTable files, and `MDB_WRITEMAP`.
+`rocksdb-plain` is RocksDB's own form for a store that is all in memory,
+PlainTable files. `lmdb` alone stands for LMDB there.
 
 **A cache is matched like a guarantee.** Supdb reads through the kernel's page
 cache, as LMDB does. Its [block cache](../docs/glossary.md) holds merged

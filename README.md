@@ -175,7 +175,7 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 - **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every acknowledged commit must be there after.
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
 - **Damage:** files [altered with their checksums recomputed](tests/forged.rs) must make no reader panic or hang, and are refused where a check covers what was altered.
-- **Concurrency:** the [thread sanitizer](scripts/tsan.sh) runs over the tests of the shared table, the [loom](src/db/loom_models.rs) model checker over the pins, the publish and the other lock-free protocols, and the whole suite on ARM, whose memory order is weaker.
+- **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish and the other lock-free protocols, and the whole suite on ARM, whose memory order is weaker.
 
 ## Prior work
 

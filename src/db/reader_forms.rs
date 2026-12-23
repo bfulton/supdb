@@ -289,6 +289,11 @@ impl Reader {
             let Some(t) = held.as_mut() else { continue };
             let seg = &st.segs[p];
             let rebased = t.blob != seg.blob.id();
+            if froze {
+                // A freeze carries no slot, so what was marked is not, and
+                // the fill after it forms every block with a key over it.
+                t.marked.fill(false);
+            }
             for b in 0..t.slots.len() {
                 let mut sparse = matches!(t.slots[b].as_deref(), Some(Cached::Sparse(_)));
                 let wide = matches!(t.slots[b].as_deref(), Some(Cached::Wide(_)));
@@ -321,7 +326,7 @@ impl Reader {
                         self.note_freed(self.fbytes(&f));
                     }
                     t.dirty[b] = false;
-                    self.publish_marker(p, b);
+                    t.marked[b] = true;
                 }
                 if let Some(d) = t.dense[b].take() {
                     dense_bytes += self.fbytes(&d) as u64;
@@ -341,21 +346,23 @@ impl Reader {
                         }
                     }
                     // A form this table dropped after the publish copied
-                    // it -- a pass shedding or widening the block over
-                    // the old state, or the writer dropping it in an
-                    // operation that holds the old state while a landing
-                    // carries the forms out of it -- stands in the new
-                    // one as the block, where the table vouches for none:
-                    // replaced
-                    // by a marker here, as the branches above replace
-                    // what they drop. Left for the next publish, it stood
-                    // through the settle that follows this look, which
-                    // holds that a block with no form has none published,
-                    // and through every publish of an arm that builds no
-                    // forms at a commit (`commit_forms_build` off), whose
-                    // publish moves `forms_at` past the dirty blocks
-                    // without publishing them.
-                    (None, Some(f)) if !matches!(**f, Cached::Wide(_)) => {
+                    // it -- a pass shedding or widening the block over the
+                    // old state, or the writer dropping it in an operation
+                    // that holds the old state while a landing carries the
+                    // forms out of it -- stands in the new one as the block,
+                    // where the table vouches for none: replaced by a marker
+                    // here. And where the publish copied an empty slot, the
+                    // marker of the drop went to the old state alone, and
+                    // the new one is given its own: the tables may be called
+                    // complete, and an empty slot under them is a clean
+                    // block. Left for the next publish, the form stood
+                    // through the settle that follows this look, which holds
+                    // that a block with no form has none published, and
+                    // through every publish of an arm that builds no forms
+                    // at a commit (`commit_forms_build` off), whose publish
+                    // moves `forms_at` past the dirty blocks without
+                    // publishing them.
+                    (None, published) if t.marked[b] || published.is_some() => {
                         t.dirty[b] = false;
                         self.publish_marker(p, b);
                     }
@@ -402,7 +409,7 @@ impl Reader {
                 match &kept {
                     Some(snap) => t.unbase(seg, snap),
                     None => {
-                        t.fsnap_at = Default::default();
+                        t.snap_at = std::cell::OnceCell::new();
                         t.fsnap_span = Default::default();
                     }
                 }
@@ -412,7 +419,6 @@ impl Reader {
             }
             t.snap_at = std::cell::OnceCell::new();
             t.snap_span = (0, 0);
-            t.fsnap_at = Default::default();
             t.fsnap_span = Default::default();
             t.snap_gen = u64::MAX;
             t.reads.fill(0);
@@ -453,7 +459,7 @@ impl Reader {
         let any = tables.iter().any(|c| c.borrow().is_some());
         *self.fs().tables.borrow_mut() = tables;
         *self.fs().built.borrow_mut() = built;
-        self.fs().cache_bytes.set(cache_bytes);
+        self.set_cache_bytes(cache_bytes);
         self.fs().dirty_any.set(dirty_any || any);
         self.fs().tables_complete.set(complete);
         self.fs().choices.sub_sat(4, dense_bytes);
@@ -611,7 +617,7 @@ impl Reader {
         if !self.understudy {
             if self.depth_plain() >= WRITER_OP {
                 let _ = self.build_rest();
-            } else if self.depth_plain() == 1 {
+            } else if self.outermost() {
                 self.rest_ahead();
             }
             return false;
@@ -628,13 +634,14 @@ impl Reader {
     }
 
     /// A look's rest inside a read, in a store under a cipher: where the
-    /// read is its handle's outermost. Every look a read reaches falls
-    /// ahead of the read's walk -- the settle of what was written since
-    /// the handle last looked (`settle_each`), the install of the builder
-    /// ahead's forms (`install_ahead`) -- where the read has lent its
-    /// caller nothing and holds nothing it was lent itself, each key
-    /// resolved being asked for and done with. A read inside another
-    /// read's callback is lent what that read is, and rests nothing.
+    /// read is its handle's outermost (`outermost`), a snapshot's as any.
+    /// Every look a read reaches falls ahead of the read's walk -- the
+    /// settle of what was written since the handle last looked
+    /// (`settle_each`), the install of the builder ahead's forms
+    /// (`install_ahead`) -- where the read has lent its caller nothing and
+    /// holds nothing it was lent itself, each key resolved being asked for
+    /// and done with. A read inside another read's callback is lent what
+    /// that read is, and rests nothing; and so is a cursor's walk there.
     ///
     /// Without it a read's settle was one pin as long as the backlog: the
     /// first scan after write mixes that had left fifty thousand
@@ -646,8 +653,23 @@ impl Reader {
     /// (`pager::Pager::swamped`), as a long scan does between two walks.
     #[cold]
     pub(super) fn rest_ahead(&self) {
-        let slot = self.slot.or(self.pin_slot);
-        if slot.filter(|_| !self.page_snap.get()).is_some() {
+        if self.slot.or(self.pin_slot).is_some() {
+            self.read_rest();
+        }
+    }
+
+    /// A rest before a key a bounds walk reads in a store under a cipher
+    /// (`piece_bounds_rested`, `snap_bounds_rested`). The walk reads a key a
+    /// block of the partition, and any number of a source's, and is done
+    /// with each before the next: under one hold it held a table's making
+    /// whole, the store's keys over a partition. Its callers hold nothing
+    /// lent across it. A builder's rest for the upkeep thread's pass and the
+    /// writer's operation, a caller's read's for a handle's outermost, and
+    /// none inside a read's callback, which is lent what that read is.
+    pub(super) fn bounds_rest(&self) {
+        if self.understudy || self.depth_plain() >= WRITER_OP {
+            let _ = self.build_rest();
+        } else if self.outermost() && self.slot.or(self.pin_slot).is_some() {
             self.read_rest();
         }
     }
@@ -737,15 +759,19 @@ impl Reader {
     /// `Db::hold_upkeep_applying`): the upkeep thread waits here while `bit`
     /// is set.
     pub(super) fn upkeep_held(shared: &Shared, bit: u8) {
-        if shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit == 0 {
+        // `Db::hold_upkeep_unwanted`'s ends once the writer asks for its
+        // upkeep.
+        let held = || {
+            shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0
+                && (bit != 8 || shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_WANT == 0)
+        };
+        if !held() {
             return;
         }
         shared.upkeep_holding.store(true, AtomicOrdering::Release);
-        while shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0 {
+        while held() {
             // The upkeep thread's, a counted one (`Life::held_while`).
-            shared
-                .life
-                .held_while(|| shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0);
+            shared.life.held_while(held);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         shared.upkeep_holding.store(false, AtomicOrdering::Release);
@@ -827,7 +853,7 @@ impl Reader {
         self.fs().dirty_any.set(false);
         self.fs().tables_complete.set(false);
         self.fs().cache_used.set(false);
-        self.fs().cache_bytes.set(0);
+        self.set_cache_bytes(0);
         self.fs().fill_owed.set(false);
         self.fs().built.borrow_mut().clear();
         self.fs().pending.borrow_mut().clear();
@@ -938,7 +964,7 @@ impl Reader {
                             .mem()
                             .slot_of(k, self.len_bound.get())
                             .map_or(u32::MAX, |i| i as u32);
-                        let tombs = self.has_tombstones();
+                        let tombs = self.cuts();
                         if let Err(e) =
                             self.patch_block(pi, b, table, k, cut, (self.mem(), slot, tombs))
                         {
@@ -1443,6 +1469,14 @@ impl Reader {
     #[inline(never)]
     pub(super) fn forms_off_scan_writer(&self, from: &[u8]) -> bool {
         let off = self.forms_off_now.get();
+        // Inside a scan's callback the regime stands: the scan it is inside
+        // walks by the snapshot and the tables a turn of it drops, and
+        // holds the first as borrowed, by which this one knows it
+        // (`scan_body`). It is not counted in the window either, whose
+        // starts are of scans that could turn it.
+        if self.fs().scan_keys.try_borrow_mut().is_err() {
+            return off;
+        }
         // The flip a test asks for reaches the writer off beside a live
         // handle too, which a claim makes until the writer's next commit.
         if !self.shared.zgate.is_z()
@@ -1671,6 +1705,8 @@ impl Reader {
             covered: false,
             walks: 0,
             rent_keys: 0,
+            heavy: false,
+            short: false,
         }));
         // A mark is every reader's to build at any position, so its own
         // position is no reader's business.
@@ -1768,10 +1804,13 @@ impl Reader {
     }
 
     /// A publish of the forms' position, held in a checked build to what
-    /// it vouches for: every form the state holds as a block is the form
+    /// it vouches for. Every form the state holds as a block is the form
     /// the writer holds for that block, since a reader at the position
-    /// takes it as the block. A form the writer dropped and left standing
-    /// is current to nothing it filed after the drop.
+    /// takes it as the block: a form the writer dropped and left standing
+    /// is current to nothing it filed after the drop. And an empty slot
+    /// under tables called complete means a count of zero taken over every
+    /// base this state has, since a reader takes it as the partition's
+    /// records and no more (`check_empty_slots`).
     #[cfg(debug_assertions)]
     pub(super) fn check_published(&self, st: &State, at: usize) {
         let tables = self.fs().tables.borrow();
@@ -1797,6 +1836,51 @@ impl Reader {
                     "a publish at {at} vouches for the form of block ({p}, {b}) published at {}, \
                      which the writer does not hold",
                     cf.at
+                );
+            }
+        }
+        drop(tables);
+        if self.fs().tables_complete.get() {
+            self.check_empty_slots(st, at);
+        }
+    }
+
+    /// `check_published`'s second half: the overlay of every block `st`
+    /// publishes nothing for, counted from the snapshot as it stands and not
+    /// from what the tables keep of it.
+    #[cfg(debug_assertions)]
+    pub(super) fn check_empty_slots(&self, st: &State, at: usize) {
+        let cache = self.fs().scan_keys.borrow();
+        let (_, snap) = cache.as_ref().expect("complete tables have a snapshot");
+        assert_eq!(
+            snap.bases.len(),
+            st.frozen.len(),
+            "a snapshot under complete tables has a base a frozen table"
+        );
+        let tables = self.fs().tables.borrow();
+        for (p, slots) in st.forms.iter().enumerate() {
+            let held = tables[p].borrow();
+            let t = held
+                .as_ref()
+                .expect("complete tables are every partition's");
+            // The bounds are the runs' own, kept by each, so the walk is
+            // made once a run and partition.
+            let Ok(sb) = TableBounds::of(self, &st.segs[p], slots.len(), snap) else {
+                continue;
+            };
+            for (b, slot) in slots.iter().enumerate() {
+                if !slot.load(AtomicOrdering::Acquire).is_null() {
+                    continue;
+                }
+                let live = sb.live.over(b);
+                let bases: usize = sb.bases.iter().flatten().map(|f| f.over(b)).sum();
+                let pieces: u32 = t.pieces.iter().map(|(_, a)| a[b + 1] - a[b]).sum();
+                assert_eq!(
+                    (live, bases, t.added[b].len(), pieces),
+                    (0, 0, 0, 0),
+                    "a publish at {at} calls complete tables whose block ({p}, {b}) has keys \
+                     above the partition -- live, frozen, filed, in pieces -- and nothing \
+                     published"
                 );
             }
         }
@@ -2749,16 +2833,15 @@ impl Reader {
             if table.snap_gen != self.fs().snap_gen.get() {
                 table.resnap(seg, unsealed, self.fs().snap_gen.get());
             }
-            if b >= table.slots.len()
-                || table.slots[b].is_some()
-                || BuildCtx::overlay_count(table, b) == 0
-                || table.is_unbuildable(b)
-            {
+            if b >= table.slots.len() || table.slots[b].is_some() || table.is_unbuildable(b) {
                 continue;
             }
             if let Err(e) = table.snap_at(self, seg, unsealed) {
                 self.form_not_made(&e);
                 return;
+            }
+            if !table.overlaid(b) {
+                continue;
             }
             let src = Sources { seg, l0 };
             let built = match ctx.materialize(src, None, table, b, unsealed) {
@@ -2846,9 +2929,7 @@ impl Reader {
             }
             r.refaults = refaults;
             r.checked = Some(now);
-            let budget = inject
-                .and_then(|i| i.budget())
-                .or(platform.map(|b| b.budget));
+            let budget = self.cache_page_budget();
             r.room = r
                 .faulted
                 .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_QUIET)
@@ -3109,7 +3190,7 @@ impl Reader {
                         // sources have no key for at all; such a copy is
                         // held to what the two emit.
                         #[cfg(debug_assertions)]
-                        {
+                        if let Some(copied) = &copied {
                             let again = ctx
                                 .copy_of_sources(src, table, b, unsealed)
                                 .expect("the block just read");
@@ -3121,7 +3202,19 @@ impl Reader {
                             );
                         }
                         self.shared.forms_events[12].fetch_add(1, AtomicOrdering::Relaxed);
-                        Cached::Block(copied)
+                        match copied {
+                            Some(copied) => Cached::Block(copied),
+                            // More bytes than a form holds: the block is
+                            // its sources' to walk.
+                            None => match ctx.materialize(src, None, table, b, unsealed) {
+                                Ok(form) => form,
+                                Err(e) if self.block_not_made(table, b, &e) => {
+                                    whole = false;
+                                    continue;
+                                }
+                                Err(_) => return false,
+                            },
+                        }
                     } else {
                         self.shared.forms_events[5].fetch_add(1, AtomicOrdering::Relaxed);
                         // Past the wide bound, where the block's own bytes
@@ -3147,7 +3240,7 @@ impl Reader {
                         .convert_total_ns
                         .fetch_add(t_total.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
                     continue;
-                } else if table.slots[b].is_some() || BuildCtx::overlay_count(table, b) == 0 {
+                } else if table.slots[b].is_some() || !table.overlaid(b) {
                     continue;
                 } else if table.is_unbuildable(b) {
                     whole = false;
@@ -3184,13 +3277,157 @@ impl Reader {
     }
 
     /// The block cache's budget: the one given (`scan_cache_bytes`), or
-    /// the store's own (`scan_cache_auto`), zero for none.
+    /// the store's own (`scan_cache_auto`), zero for none; and of it, for a
+    /// caller's handle, its share (`share_of`).
     pub(super) fn cache_budget(&self) -> usize {
+        let budget = self.whole_budget();
+        if self.counted && budget > 0 {
+            self.share_of(budget)
+        } else {
+            budget
+        }
+    }
+
+    fn whole_budget(&self) -> usize {
         if self.opts.scan_cache_bytes > 0 {
             self.opts.scan_cache_bytes
         } else {
             self.shared.auto_cache_bytes.max(self.fs().auto_grown.get())
         }
+    }
+
+    /// A caller's handle's share of `budget`: what the other callers'
+    /// handles leave of it, or an even part of it where they leave less,
+    /// so that a handle that scans has room beside ones that filled the
+    /// cache and scan no more. Those keep what they built until they build
+    /// again, or drop, so the handles hold past the budget then: never past
+    /// twice it, since the even part is given out of the second only, and a
+    /// handle that comes to nothing of either merges (`no_room`). Without
+    /// that bound, handles that filled one after another each held its part
+    /// of the count at its time, whose sum has no bound. Never nothing,
+    /// which would read as no budget: the block in hand stands whatever is
+    /// left (`shed`).
+    #[cold]
+    #[inline(never)]
+    fn share_of(&self, budget: usize) -> usize {
+        let others = self.others_bytes();
+        let even = budget
+            / self
+                .shared
+                .table_handles
+                .load(AtomicOrdering::Relaxed)
+                .max(1);
+        let second = budget.saturating_mul(2).saturating_sub(others);
+        budget.saturating_sub(others).max(even.min(second)).max(1)
+    }
+
+    /// Whether a block with keys over it is walked in its sources
+    /// (`WideBlock::short`), as with the cache off, for want of room for its
+    /// form: where the other handles leave this one a part of the budget
+    /// that is fewer than `SHARE_BLOCKS` blocks, by what a block of the
+    /// store's keys takes, none is built; and where it holds its part
+    /// already, one in `SHARE_TURNS` is, in place of what is shed for it. A
+    /// form built at every visit over a set of blocks larger than the part
+    /// is shed before a scan comes back to it, which costs more than the
+    /// walk it saves; one in a few follows a set that moves. A budget
+    /// too small with no other handle in it is the caller's own choice, and
+    /// every block is built into it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn no_room(&self) -> bool {
+        let turns = &self.fs().short_turns;
+        let turn = turns.get() + 1;
+        let block = CACHE_BLOCK * self.state().mean_key_bytes;
+        let short = || {
+            let budget = self.whole_budget();
+            let share = self.share_of(budget);
+            if share == budget
+                || share >= SHARE_BLOCKS * block && self.fs().cache_bytes.get() + block <= share
+            {
+                return false;
+            }
+            turns.set(turn % SHARE_TURNS);
+            share < SHARE_BLOCKS * block || turn < SHARE_TURNS
+        };
+        // The store's own budget grows first where the memory has the room.
+        if self.whole_budget() == 0 || !short() || self.grow_auto_budget() && !short() {
+            return false;
+        }
+        if !self.cache_binds() {
+            self.bind_cache();
+        }
+        true
+    }
+
+    /// `no_room` asked again for a block walked for want of room, at one
+    /// walk in `SHARE_TURNS`, which the sum over the handles is made at.
+    pub(super) fn room_now(&self) -> bool {
+        let turn = self.fs().short_turns.get() + 1;
+        if turn < SHARE_TURNS {
+            self.fs().short_turns.set(turn);
+            return false;
+        }
+        !self.no_room()
+    }
+
+    /// What the other callers' handles hold in built blocks, bytes; none
+    /// to a handle of the engine's, whose forms are the ones the callers'
+    /// share and are not shed on their account.
+    pub(super) fn others_bytes(&self) -> usize {
+        if !self.counted {
+            return 0;
+        }
+        self.shared
+            .handles_bytes()
+            .saturating_sub(self.fs().cache_bytes.get())
+    }
+
+    /// The bytes of this handle's built blocks, and with them what a
+    /// caller's handle's slot says of it to the others (`WriteCount`).
+    #[inline(never)]
+    pub(super) fn set_cache_bytes(&self, now: usize) {
+        self.fs().cache_bytes.set(now);
+        if let (true, Some(slot)) = (self.counted, self.slot) {
+            self.shared.write_counts[slot]
+                .built
+                .store(now, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// The page cache's budget as the cache's room is reckoned from it: a
+    /// test's where one has set it, and the platform's, which counts what
+    /// the process holds. Memory the caller stated
+    /// (`Options::memory_budget`) counts nothing, so what the store holds
+    /// comes out of it here: the writer's block cache and the callers'
+    /// handles', the tables that hang them, and the memtables.
+    pub(super) fn cache_page_budget(&self) -> Option<u64> {
+        if let Some(b) = self.opts.inject().and_then(|i| i.budget()) {
+            return Some(b);
+        }
+        let b = self.opts.platform_budget(zfile::Usage::Left)?.budget;
+        Some(if self.opts.memory_budget.is_some() {
+            b.saturating_sub(self.held_bytes())
+        } else {
+            b
+        })
+    }
+
+    /// The store's own memory a stated budget is charged with
+    /// (`cache_page_budget`), bytes.
+    #[cold]
+    #[inline(never)]
+    fn held_bytes(&self) -> u64 {
+        let writers = if self.slot.is_none() {
+            self.fs().cache_bytes.get()
+        } else {
+            self.shared.cache_seen.load(AtomicOrdering::Relaxed)
+        };
+        let mem = self.shared.table_pool.1.as_ref();
+        let mem = mem.map_or(0, |t| t.load(AtomicOrdering::Relaxed));
+        writers as u64
+            + self.shared.handles_bytes() as u64
+            + self.shared.tables_bytes.load(AtomicOrdering::Relaxed)
+            + mem as u64
     }
 
     /// Whether the cache, past the store's own budget and unable to grow
@@ -3216,8 +3453,9 @@ impl Reader {
     /// partitions leave of the page cache's budget given to it, so the
     /// budget holds the cache and what it may grow into, and true where it
     /// grew (`Options::scan_cache_auto_room`). The page cache's budget
-    /// counts the process's anonymous memory, this cache with it, so the
-    /// room shrinks as the cache takes it; under an eighth of the budget
+    /// counts the process's anonymous memory, or of memory the caller
+    /// stated what the store holds (`cache_page_budget`), this cache with
+    /// it, so the room shrinks as the cache takes it; under an eighth of the budget
     /// it already allows, the budget binds as it did, since a smaller step
     /// would read the group's files at every few builds.
     pub(super) fn grow_auto_budget(&self) -> bool {
@@ -3232,11 +3470,7 @@ impl Reader {
         if seam.is_none() && self.opts.scan_cache_auto_bytes() > 0 {
             return false;
         }
-        let Some(page_cache) = seam.or_else(|| {
-            self.opts
-                .platform_budget(zfile::Usage::Left)
-                .map(|b| b.budget)
-        }) else {
+        let Some(page_cache) = self.cache_page_budget() else {
             return false;
         };
         let room = self.settle_room_bytes(page_cache);
@@ -3248,6 +3482,9 @@ impl Reader {
         if grown <= now {
             return false;
         }
+        // The store's budget, of which this handle has what the others
+        // leave (`cache_budget`).
+        let grown = grown.saturating_add(self.others_bytes());
         // A growth into the room beside the raw form is the budget a
         // grant returns to, where one stands.
         if self.fs().auto_credit.get() {
@@ -3284,6 +3521,9 @@ impl Reader {
         let Ok(place) = usize::try_from(place) else {
             return false;
         };
+        // The store's budget, of which this handle has what the others
+        // leave (`share_of`).
+        let place = place.saturating_add(self.others_bytes());
         let fs = self.fs();
         if !fs.auto_credit.replace(true) {
             fs.auto_base.set(now);
@@ -3330,12 +3570,7 @@ impl Reader {
                 .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
             {
                 fs.credit_looked.set(Some(now));
-                let seam = self.opts.inject().and_then(|i| i.budget());
-                if let Some(b) = seam.or_else(|| {
-                    self.opts
-                        .platform_budget(zfile::Usage::Left)
-                        .map(|b| b.budget)
-                }) {
+                if let Some(b) = self.cache_page_budget() {
                     self.hold_copies_place(b);
                 }
             }
@@ -3465,9 +3700,7 @@ impl Reader {
             table.dirty[b] = true;
             self.fs().dirty_any.set(true);
         }
-        self.fs()
-            .cache_bytes
-            .set(self.fs().cache_bytes.get() + bytes);
+        self.set_cache_bytes(self.fs().cache_bytes.get() + bytes);
         if bytes > 0 {
             let mut built = self.fs().built.borrow_mut();
             table.listed[b] = built.len() as u32;
@@ -3480,6 +3713,17 @@ impl Reader {
     /// is `table` when it is the one in hand and borrowed otherwise.
     pub(super) fn unlist(&self, p: usize, b: usize, table: &mut BlockTable) -> usize {
         self.unlist_as(p, b, table, true)
+    }
+
+    /// The writer has dropped its form of a block: whatever was published
+    /// for it is not this handle's to keep current any more, and a reader
+    /// builds it for itself, in this state and in one a landing may have
+    /// made of it already (`BlockTable::marked`).
+    pub(super) fn retract_block(&self, p: usize, b: usize, table: &mut BlockTable) {
+        if self.opts.commit_forms() && self.slot.is_none() {
+            table.marked[b] = true;
+            self.publish_marker(p, b);
+        }
     }
 
     /// `unlist`, with the marker published for the block or, for a test
@@ -3495,15 +3739,11 @@ impl Reader {
         let Some(c) = table.slots[b].take() else {
             return 0;
         };
-        // Whatever was published for the block is not this handle's to
-        // keep current any more: a reader builds it for itself.
-        if retract && self.opts.commit_forms() && self.slot.is_none() {
-            self.publish_marker(p, b);
+        if retract {
+            self.retract_block(p, b, table);
         }
         let bytes = self.fbytes(&c);
-        self.fs()
-            .cache_bytes
-            .set(self.fs().cache_bytes.get() - bytes);
+        self.set_cache_bytes(self.fs().cache_bytes.get() - bytes);
         self.note_freed(bytes);
         let at = std::mem::replace(&mut table.listed[b], u32::MAX);
         if at != u32::MAX {
@@ -3599,13 +3839,9 @@ impl Reader {
                 // form for has none published. This branch once took the
                 // slot and the bytes and nothing else, so a budget alone
                 // left the form standing.
-                if self.opts.commit_forms() && self.slot.is_none() {
-                    self.publish_marker(p, b);
-                }
+                self.retract_block(p, b, t);
                 let bytes = self.fbytes(&c);
-                self.fs()
-                    .cache_bytes
-                    .set(self.fs().cache_bytes.get() - bytes);
+                self.set_cache_bytes(self.fs().cache_bytes.get() - bytes);
                 self.note_freed(bytes);
                 let at = std::mem::replace(&mut t.listed[b], u32::MAX);
                 drop(held);
@@ -3646,33 +3882,24 @@ impl Reader {
         // the table it was read from, which a freeze or a landing has
         // taken out of the live slot but not out of the sources a patch
         // resolves its run from.
-        // At most `read_cap` of them on a pass of the upkeep thread, the
-        // rest kept ahead of whatever the next look carries, and the pass
-        // marked short: a pass that settled a frozen table's whole tail
-        // ran as long as the tail, and a reader waited it out. Where the
-        // pass yields, a step of them at a time, the rest kept the same
-        // way for the pass's next step or the writer's look.
+        // Every one of them before any of the live table's, on every pass:
+        // a patch writes a masked key's run from the one chain its write is
+        // in, so a key written in both tables reads as the table settled
+        // last wrote it. Where the pass yields, a step of them at a time,
+        // oldest table first, and the live log is not read while any is
+        // left (`sync_log`): nothing of the live table's is then in hand to
+        // be filed ahead of them, by this pass's next step or by whoever
+        // the rest is left to.
         let mut budget = if self.understudy && self.opts.upkeep_yields {
             UPKEEP_YIELD_WRITES
         } else {
             usize::MAX
         };
-        let mut carried = std::mem::take(&mut *self.fs().pending_frozen.borrow_mut());
+        let carried = std::mem::take(&mut *self.fs().pending_frozen.borrow_mut());
         let mut rest: PendingFrozen = Vec::new();
-        for (table, mut writes) in carried.drain(..) {
-            if budget == 0 {
-                rest.push((table, writes));
-                continue;
-            }
-            // Sorted by key offset where the budget may cut the batch, so
-            // that the cut falls between keys as it did; a batch taken
-            // whole is grouped by the settle itself.
-            if writes.len() > budget {
-                writes.sort_unstable_by_key(|&(off, ..)| off);
-            }
-            let take = writes.len().min(budget);
-            budget -= take;
-            let later = writes.split_off(take);
+        for (table, mut writes) in carried {
+            let later = writes.split_off(writes.len().min(budget));
+            budget -= writes.len();
             if let Err(e) = self.settle_each(&writes, &table) {
                 self.drop_blocks_for(2);
                 return Err(e);
@@ -3685,9 +3912,8 @@ impl Reader {
             }
         }
         if !rest.is_empty() {
-            let mut pf = self.fs().pending_frozen.borrow_mut();
-            rest.append(&mut pf);
-            *pf = rest;
+            debug_assert!(self.fs().pending.borrow().is_empty());
+            *self.fs().pending_frozen.borrow_mut() = rest;
         }
         let mut pending = std::mem::take(&mut *self.fs().pending.borrow_mut());
         if pending.is_empty() {
@@ -4005,7 +4231,7 @@ impl Reader {
         // of its keys, rather than patched key by key, lost: six pairs at
         // ten thousand read the threaded scan mix at 0.77x for 2.7x the
         // blocks built, the rebuilt block being the one the reads want.
-        let tombs = self.has_tombstones();
+        let tombs = self.cuts();
         let mut density = self.fs().settle_density.get();
         density[0] += 1;
         let mut group_end = 0usize;
@@ -4193,7 +4419,7 @@ impl Reader {
                 // what brings the copy back for a block the reads still
                 // own.
                 if let Some(old) = table.dense[b].take() {
-                    self.fs().cache_bytes.set(
+                    self.set_cache_bytes(
                         self.fs()
                             .cache_bytes
                             .get()
@@ -4455,6 +4681,12 @@ impl Reader {
         let t = std::time::Instant::now();
         let copied = ctx.copy_from_deltas(src, lo..hi, sb)?;
         drop(ctx);
+        // More bytes than a form holds: the block's next build finds it so
+        // and holds it wide.
+        let Some(copied) = copied else {
+            self.unlist(at, b, table);
+            return Ok(());
+        };
         self.shared
             .convert_build_ns
             .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
@@ -4557,6 +4789,8 @@ impl Reader {
         let mut run_scratch = self.fs().settle_run.borrow_mut();
         let run: &mut Vec<u8> = &mut run_scratch;
         run.clear();
+        let mut fits = true;
+        let mut refused = 0u64;
         if masked || lone {
             // Counted where the chain is the run for the lone key's sake.
             if !masked {
@@ -4573,6 +4807,10 @@ impl Reader {
             // every key: 88,742 of the lag point's 88,744.
             for &off in offs.iter() {
                 let v = from.value_at(off);
+                if run.len() + 4 + v.len() > FORM_RUN_MAX {
+                    refused += 1;
+                    break;
+                }
                 run.extend_from_slice(&(v.len() as u32).to_le_bytes());
                 run.extend_from_slice(v);
             }
@@ -4580,7 +4818,7 @@ impl Reader {
             // in a checked build: the claim is that no older source holds
             // the key, and the walk is what would find one.
             #[cfg(debug_assertions)]
-            if lone && !masked {
+            if lone && !masked && refused == 0 {
                 let mut check: Vec<u8> = Vec::new();
                 let ctx = self.build_ctx();
                 let ov = Overlay {
@@ -4643,23 +4881,41 @@ impl Reader {
                 stale: &ctx.stale,
                 cut: false,
             };
-            let mut em = Emit {
-                tombs,
-                scratch: std::mem::take(&mut *offs),
-            };
             let mut pr = PartReader::new(self, src.seg);
-            ctx.emit_over(
-                &mut |_, v: &[u8]| {
-                    run.extend_from_slice(&(v.len() as u32).to_le_bytes());
-                    run.extend_from_slice(v);
-                },
-                &mut em,
-                &ov,
-                0,
-                same.then_some((c, &mut pr)),
-                src,
-            )?;
-            *offs = em.scratch;
+            // The partition's share of the run by its extents first: a run
+            // too long for a form is found so with none of it read. A run a
+            // piece holds was a table's as the block's form took it.
+            let mut left = FORM_RUN_MAX;
+            fits = !same || !seg.blob.has_blocks() || pr.run_fits(c, &mut left);
+            if fits {
+                let mut em = Emit {
+                    tombs,
+                    scratch: std::mem::take(&mut *offs),
+                };
+                ctx.emit_over(
+                    &mut |_, v: &[u8]| {
+                        if run.len() + 4 + v.len() > FORM_RUN_MAX {
+                            refused += 1;
+                            return;
+                        }
+                        run.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        run.extend_from_slice(v);
+                    },
+                    &mut em,
+                    &ov,
+                    0,
+                    same.then_some((c, &mut pr)),
+                    src,
+                )?;
+                *offs = em.scratch;
+            }
+        }
+        // More of a key's values than a form copies: the block goes, and
+        // its next build holds it wide, which a write leaves alone.
+        if !fits || refused > 0 {
+            self.build_ctx().refused(refused);
+            self.unlist(at, b, table);
+            return Ok(());
         }
         self.splice_run(at, b, table, key, (c, same), run)?;
         // A patch is what grows a form in a burst, and nothing shed for
@@ -4680,8 +4936,9 @@ impl Reader {
     /// `b`'s form as the key's whole run: over the run it replaces where it
     /// fits, appended where it does not, inserted where the form lacks the
     /// key; a clean block becomes the one-delta sparse form. The form's
-    /// bytes are re-counted, a form grown past twice its live bytes is
-    /// unlisted for a rebuild, and a sparse form grown dense asks the fill
+    /// bytes are re-counted, a form grown past twice its live bytes, or
+    /// past twice what one is built to hold (`form_room`), is unlisted for
+    /// a rebuild, and a sparse form grown dense asks the fill
     /// to convert it.
     ///
     /// Out of line: `patch_block` returns before it for a block with no
@@ -4698,6 +4955,15 @@ impl Reader {
         run: &[u8],
     ) -> Result<()> {
         let (c, same) = cut;
+        #[cfg(feature = "testing")]
+        self.shared
+            .settle_run_bytes
+            .fetch_add(run.len() as u64, AtomicOrdering::Relaxed);
+        let (ents, held) = table.slots[b].as_deref().map_or((0, 0), Cached::copied);
+        if held + key.len() + run.len() > 2 * form_room(ents) {
+            self.unlist(at, b, table);
+            return Ok(());
+        }
         let before = table.slots[b].as_ref().map_or(0, |c| self.fbytes(c));
         let was_clean = matches!(table.slots[b].as_deref(), Some(Cached::Clean));
         let mut bloated = false;
@@ -4940,9 +5206,7 @@ impl Reader {
             self.list_built(at, b, table);
         } else if !bytes_kept {
             let after = table.slots[b].as_ref().map_or(0, |c| self.fbytes(c));
-            self.fs()
-                .cache_bytes
-                .set(self.fs().cache_bytes.get() + after - before);
+            self.set_cache_bytes(self.fs().cache_bytes.get() + after - before);
         } else {
             debug_assert_eq!(
                 table.slots[b].as_ref().map_or(0, |c| self.fbytes(c)),
@@ -5028,18 +5292,37 @@ impl Reader {
             piece_ranks,
             snap_at: std::cell::OnceCell::new(),
             snap_span: BuildCtx::snap_span(seg, unsealed),
-            fsnap_at: Default::default(),
             fsnap_span: BlockTable::base_spans(seg, unsealed),
             snap_gen: self.fs().snap_gen.get(),
             added,
             filed,
             dirty: vec![false; nblocks],
+            marked: vec![false; nblocks],
             unbuildable: Vec::new(),
             layout: self.layout_of_seg(seg),
             blob: seg.blob.id(),
             keyseq: seg.keyseq,
             _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
         })
+    }
+
+    /// The snapshot's bounds walked for `table` where it has none and the
+    /// store is under a cipher, ahead of the build that would walk them: the
+    /// walk rests (`bounds_rest`), so the scan's cursor over the partition,
+    /// `pr`, is put down across it and placed afresh by its next run.
+    #[inline]
+    pub(super) fn snap_ahead(
+        &self,
+        pr: &mut PartReader<'_>,
+        table: &BlockTable,
+        seg: &Seg,
+        unsealed: &Snapshot,
+    ) -> Result<()> {
+        if self.shared.pager.is_some() && table.snap_at.get().is_none() {
+            pr.close();
+            table.snap_at(self, seg, unsealed)?;
+        }
+        Ok(())
     }
 
     /// A block with no form in this handle's table built and filed into it,

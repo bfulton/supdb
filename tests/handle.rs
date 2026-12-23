@@ -651,6 +651,33 @@ fn a_handle_set_back_from_dirty_reads_no_staged_write() {
     }
 }
 
+/// On a `Db`, whose reads are the writer's own, a snapshot, an isolation and
+/// a release do nothing: it goes on reading all it wrote.
+#[test]
+fn a_dbs_own_reads_take_no_isolation() {
+    let d = common::scratch("db-isolation");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    let read = |db: &Db| {
+        let mut got = Vec::new();
+        db.read_all(b"k", common::vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        got
+    };
+    db.put(b"k", b"1");
+    db.commit().unwrap();
+    db.snapshot();
+    db.put(b"k", b"2");
+    assert_eq!(read(&db), [b"2"], "staged, under a snapshot");
+    db.commit().unwrap();
+    db.set_isolation(Isolation::Latest);
+    db.put(b"k", b"3");
+    assert_eq!(read(&db), [b"3"], "staged, under Latest");
+    db.release();
+    assert_eq!(read(&db), [b"3"]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A scan begun under `Dirty` over a staged write, and from its callback
 /// the handle set back to `Latest` and the store scanned again: the scan
 /// inside reads the log short of where the one it is in read it, and
@@ -689,6 +716,184 @@ fn a_scan_set_back_to_latest_inside_a_dirty_scan_reads_the_commit() {
             same(&all.plain(&r), &committed, &format!("{what}: after both"));
         }
     }
+}
+
+/// A read under `Dirty` that a put of its key lands inside answers one
+/// version of the key: what it held as the read came to it, or the put's
+/// value alone, never values the put replaced beside the one that replaced
+/// them. The put is made from the read's own callback at the first value,
+/// which is the partition's, over a key with nothing in the live table, one
+/// append there, and more than a point read keeps on its frame; by point
+/// read and by scan, through the block cache, over a partition alone and
+/// under a piece, with a tombstone in the store and without.
+#[test]
+fn a_dirty_read_a_put_lands_inside_answers_one_version() {
+    let k = |i: usize| format!("k{i:05}").into_bytes();
+    for (cache, piece, deleted, appends) in [false, true]
+        .into_iter()
+        .flat_map(|c| [false, true].map(|p| (c, p)))
+        .flat_map(|(c, p)| [false, true].map(|d| (c, p, d)))
+        .flat_map(|(c, p, d)| [0usize, 1, 9].map(|a| (c, p, d, a)))
+    {
+        // A point read, a scan from the key, and a scan that comes to the key
+        // after the put, and before it to another key written since: with the
+        // handle's snapshot taken by the scan, and taken before the last
+        // writes; and that scan with the put made inside the walk of the
+        // key's own block, which a long value keeps in no form.
+        for by in [
+            "read",
+            "scan",
+            "scan to it",
+            "kept, scan to it",
+            "kept, wide, scan to it",
+        ] {
+            let wide = by == "kept, wide, scan to it";
+            let what = format!(
+                "{by}, cache {cache}, piece {piece}, a delete {deleted}, {appends} appends"
+            );
+            let opts = Options {
+                scan_block_cache: cache,
+                zpages: supdb::ZPages::Off,
+                ..common::options()
+            };
+            let dir = common::scratch("one-version");
+            let mut db = Db::create(&dir, opts).unwrap();
+            for i in 0..1000 {
+                db.append(&k(i), b"p");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            if piece {
+                // A piece over the partition's range, of another key's.
+                db.append(&k(950), b"q");
+                db.commit().unwrap();
+                db.seal().unwrap();
+                db.settle().unwrap();
+                assert_eq!(db.levels(), (1, 1), "{what}");
+            }
+            if deleted {
+                db.delete(&k(0));
+            }
+            let r = db.reader().unwrap();
+            r.set_isolation(Isolation::Dirty);
+            // Past the first of the scan's blocks, so that its block is
+            // built after the callback has run.
+            let key = k(900);
+            if wide {
+                db.append(&k(898), &vec![b'w'; 300 << 10]);
+            }
+            for i in 0..appends {
+                db.append(&key, format!("a{i}").as_bytes());
+                if by.starts_with("kept") && i == 0 {
+                    db.commit().unwrap();
+                    r.scan(&k(0), 10, kv(&mut |_, _| ())).unwrap();
+                }
+            }
+            let to_it = by.ends_with("scan to it");
+            db.append(&k(if to_it { 750 } else { 1 }), b"beside");
+            // Left staged under the kept snapshot, which a commit's state
+            // would replace; a `Dirty` read takes them all the same.
+            if !by.starts_with("kept") {
+                db.commit().unwrap();
+            }
+            let old: Vec<Vec<u8>> = std::iter::once(b"p".to_vec())
+                .chain((0..appends).map(|i| format!("a{i}").into_bytes()))
+                .collect();
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            let mut wrote = false;
+            let mut on = |of: &[u8], v: &[u8]| {
+                if of == key {
+                    got.push(v.to_vec());
+                }
+                if (!to_it || of == k(if wide { 897 } else { 800 }))
+                    && !std::mem::replace(&mut wrote, true)
+                {
+                    db.put(&key, b"new");
+                }
+            };
+            if by == "read" {
+                r.read_all(&key, vf(&mut |v| on(&key, v))).unwrap();
+            } else {
+                let from = if to_it { k(700) } else { key.clone() };
+                r.scan(&from, 250, kv(&mut on)).unwrap();
+                assert_eq!(
+                    r.block_cache_bytes() > 0,
+                    cache && (to_it || appends > 0 || piece),
+                    "{what}: the path"
+                );
+                let held = usize::from(wide && cache);
+                assert_eq!(r.block_cache_wide(), held, "{what}: a wide block");
+            }
+            assert!(
+                got == old || got == [b"new".to_vec()],
+                "{what}: {:?}",
+                got.iter()
+                    .map(|v| String::from_utf8_lossy(v))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                Call::Read(key.clone()).plain(&r),
+                Answer::Read(1, vec![b"new".to_vec()]),
+                "{what}: the read after it"
+            );
+            drop(r);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// What counts a handle's block cache answers from inside a scan's callback,
+/// which holds the table of the partition it walks: over the blocks of the
+/// other partitions, and of them all once the scan is done.
+#[test]
+fn the_block_caches_counts_are_answered_inside_a_scan() {
+    let mut db = Db::create(
+        &common::scratch("counts-inside"),
+        Options {
+            zpages: supdb::ZPages::Off,
+            partition_bytes: Some(64 << 10),
+            seal_bytes: 1 << 30,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let k = |i: usize| format!("k{i:05}").into_bytes();
+    for i in 0..4000 {
+        db.append(&k(i), &[b'p'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().0 > 1 && db.levels().1 == 0, "partitions");
+    for i in 0..4000 {
+        db.append(&k(i), b"q");
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    r.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap();
+    let counts = |r: &supdb::Reader| {
+        let (clean, sparse, copies, wide) = r.block_cache_kinds();
+        let (blocks, bytes) = r.block_cache_size();
+        assert_eq!(blocks, clean + sparse + copies + wide);
+        assert_eq!(r.block_cache_wide(), wide);
+        assert!(r.block_cache_largest() <= bytes);
+        assert!(r.block_cache_packed().1 <= copies && r.block_cache_identity().0 <= copies);
+        let walked = r.forms_by_partition();
+        let walked = walked.iter().filter(|l| l.contains("walked")).count();
+        (blocks, bytes, walked)
+    };
+    let all = counts(&r);
+    assert!(all.0 > 0 && all.1 == r.block_cache_bytes() && all.2 == 0);
+    let mut inside = None;
+    r.scan(b"", 1, kv(&mut |_, _| inside = Some(counts(&r))))
+        .unwrap();
+    let inside = inside.unwrap();
+    assert!(
+        inside.0 > 0 && inside.0 < all.0 && inside.2 == 1,
+        "{inside:?} inside, {all:?} after"
+    );
 }
 
 /// A handle's census of its memory taken from inside a scan's callback,
@@ -791,6 +996,13 @@ fn a_callback_that_moves_its_handle_leaves_the_read_it_is_in_right() {
                         let dirty = whole(&db, Isolation::Dirty);
                         assert_ne!(dirty, now, "{what}: the staged write is read by nobody");
                         same(&all.plain(&r), &dirty, &format!("{what}: dirty inside"));
+                        // And no more of it than stood at the call.
+                        db.append(&key(3), b"staged after the call");
+                        same(
+                            &all.plain(&r),
+                            &dirty,
+                            &format!("{what}: dirty inside, more staged"),
+                        );
                         r.set_isolation(Isolation::Latest);
                         same(
                             &all.plain(&r),
@@ -809,16 +1021,13 @@ fn a_callback_that_moves_its_handle_leaves_the_read_it_is_in_right() {
                         round += 1;
                         write_round(&mut db, shape.keys, round, seal);
                     });
-                    // A read under `Dirty` reads the live table as it
-                    // stands at each key it comes to, so what the callback
-                    // wrote is its to see or not: it is held to ending.
-                    if begun_under != Isolation::Dirty {
-                        same(
-                            &got,
-                            &want_outer,
-                            &format!("{what}: the read the callback was in"),
-                        );
-                    }
+                    // Under `Dirty` too, whose reads see what was written
+                    // before they began.
+                    same(
+                        &got,
+                        &want_outer,
+                        &format!("{what}: the read the callback was in"),
+                    );
                     // The snapshot the callback left held is the handle's.
                     let after = after.expect("the callback ran");
                     assert_eq!(r.isolation(), Isolation::Snapshot, "{what}");
@@ -843,6 +1052,315 @@ fn a_callback_that_moves_its_handle_leaves_the_read_it_is_in_right() {
             }
         }
     }
+}
+
+/// The last cursor that stands dropped inside a read begun beside it, on a
+/// handle moved while the cursor stood: the read ends the handle's
+/// operations, and the handle is what its caller last asked for, by that
+/// move or by one made in the callback, as is every read after it, and
+/// every cursor made and move after those. With the callback's panic
+/// caught past the read as with its return.
+#[test]
+fn a_cursor_dropped_inside_a_read_begun_beside_it_leaves_the_handle_as_asked() {
+    type Move = (&'static str, fn(&Reader));
+    let none: Move = ("nothing", |_| ());
+    let snap: Move = ("a snapshot", |r| r.snapshot());
+    let release: Move = ("a release", |r| r.release());
+    let latest: Move = ("latest", |r| r.set_isolation(Isolation::Latest));
+    let dirty: Move = ("dirty", |r| r.set_isolation(Isolation::Dirty));
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    // Every combination over one shape of store, the shapes in turn.
+    let shapes: Vec<&Shape> = shapes().filter(|s| !s.staged).collect();
+    let mut turn = shapes.iter().cycle();
+    for begun in [Isolation::Latest, Isolation::Snapshot, Isolation::Dirty] {
+        for before in [none, snap, release, latest, dirty] {
+            for inside in [none, snap, release, latest, dirty] {
+                for panics in [false, true] {
+                    let shape = turn.next().expect("a shape");
+                    let what = format!(
+                        "{}, begun under {begun:?}, {} before and {} inside, panics {panics}",
+                        shape.name, before.0, inside.0
+                    );
+                    let mut db = shape.build("last-cursor");
+                    let r = db.reader().expect("a handle");
+                    r.set_isolation(begun);
+                    // The same moves outside any operation.
+                    let model = db.reader().expect("a handle");
+                    model.set_isolation(begun);
+                    let mut c = Some(r.cursor(b"", usize::MAX));
+                    c.as_mut().unwrap().next_value().expect("cursor");
+                    write_round(&mut db, shape.keys, 1, false);
+                    (before.1)(&r);
+                    (before.1)(&model);
+                    write_round(&mut db, shape.keys, 2, true);
+                    let mut called = false;
+                    let read = std::panic::AssertUnwindSafe(|| {
+                        r.scan(
+                            b"",
+                            1,
+                            kv(&mut |_, _| {
+                                if std::mem::replace(&mut called, true) {
+                                    return;
+                                }
+                                drop(c.take());
+                                (inside.1)(&r);
+                                (inside.1)(&model);
+                                assert!(!panics, "the callback's own");
+                            }),
+                        )
+                        .expect("scan");
+                    });
+                    let ended = std::panic::catch_unwind(read);
+                    assert!(called, "{what}: the premise");
+                    assert_eq!(ended.is_err(), panics, "{what}");
+                    assert_eq!(r.isolation(), model.isolation(), "{what}");
+                    for round in 3..6 {
+                        same(&all.plain(&r), &all.plain(&model), &what);
+                        write_round(&mut db, shape.keys, round, true);
+                    }
+                    // Two cursors, a move, one of them gone, and one
+                    // more made: what the handle reads under is its
+                    // own, and nothing of the read above.
+                    let a = r.cursor(b"", usize::MAX);
+                    let b = r.cursor(b"", usize::MAX);
+                    r.snapshot();
+                    model.snapshot();
+                    drop(b);
+                    let made = Call::Cursor(b"".to_vec(), usize::MAX);
+                    same(&made.plain(&r), &made.plain(&model), &what);
+                    drop(a);
+                    same(&all.plain(&r), &all.plain(&model), &what);
+                    r.release();
+                    same(&all.plain(&r), &whole(&db, Isolation::Latest), &what);
+                }
+            }
+        }
+    }
+}
+
+/// A handle walked at random (`a_handle_walked_at_random_reads_as_asked`)
+/// and what it is to answer: a second handle, moved as it is and never
+/// inside an operation, and what the walked handle's reads see while any
+/// operation of its own is in progress.
+struct Walk<'a> {
+    r: &'a Reader,
+    model: &'a Reader,
+    db: std::cell::RefCell<Db>,
+    /// The cursors that stand, each with what it is to hand over and how
+    /// much of that it has.
+    cursors: std::cell::RefCell<Vec<(supdb::Cursor<'a>, Rows, usize)>>,
+    /// The calls in progress.
+    calls: std::cell::Cell<usize>,
+    /// What a read begun now sees where an operation is in progress: the
+    /// store as the first of them began, or as the last move since took it.
+    seen: std::cell::RefCell<Rows>,
+    rng: std::cell::Cell<u64>,
+    left: std::cell::Cell<u32>,
+    round: std::cell::Cell<usize>,
+    keys: usize,
+    /// The reads that ended the handle's operations with a cursor they
+    /// began beside gone.
+    outlived: std::cell::Cell<u32>,
+    what: String,
+}
+
+impl Walk<'_> {
+    fn draw(&self, n: usize) -> usize {
+        let mut x = self.rng.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng.set(x);
+        (x >> 11) as usize % n
+    }
+
+    fn rows(r: &Reader) -> Rows {
+        let mut rows = Rows::new();
+        r.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |k, v| rows.push((k.to_vec(), v.to_vec()))),
+        )
+        .expect("scan");
+        rows
+    }
+
+    /// What an operation begun now is to read.
+    fn begins(&self) -> Rows {
+        if self.calls.get() == 0 && self.cursors.borrow().is_empty() {
+            *self.seen.borrow_mut() = Self::rows(self.model);
+        }
+        self.seen.borrow().clone()
+    }
+
+    fn moved(&self, set: Option<Isolation>, taken: impl Fn(&Reader)) {
+        let was = self.model.isolation();
+        taken(self.r);
+        taken(self.model);
+        assert_eq!(self.r.isolation(), self.model.isolation(), "{}", self.what);
+        // A snapshot set over a snapshot is a new one.
+        if self.model.isolation() != was || set == Some(Isolation::Snapshot) {
+            *self.seen.borrow_mut() = Self::rows(self.model);
+        }
+    }
+
+    /// A read with more of the walk inside its callback, and now and then a
+    /// panic out of it.
+    fn read(&self, deep: usize) {
+        let want = self.begins();
+        let beside = !self.cursors.borrow().is_empty() && self.calls.get() == 0;
+        let at = self.draw(12);
+        let panics = self.draw(5) == 0;
+        let one =
+            (self.draw(3) == 0 && !want.is_empty()).then(|| want[self.draw(want.len())].0.clone());
+        self.calls.set(self.calls.get() + 1);
+        let mut got = Rows::new();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut n = 0;
+            let mut each = |k: &[u8], v: &[u8]| {
+                got.push((k.to_vec(), v.to_vec()));
+                n += 1;
+                if n == at + 1 {
+                    self.walk(deep + 1);
+                    if panics {
+                        // Past the hook: a caught panic of the walk's own.
+                        std::panic::resume_unwind(Box::new("the walk's own"));
+                    }
+                }
+            };
+            match &one {
+                Some(k) => {
+                    self.r.read_all(k, vf(&mut |v| each(k, v))).expect("read");
+                }
+                None => {
+                    self.r.scan(b"", usize::MAX, kv(&mut each)).expect("scan");
+                }
+            }
+        }));
+        self.calls.set(self.calls.get() - 1);
+        if beside && self.cursors.borrow().is_empty() {
+            self.outlived.set(self.outlived.get() + 1);
+        }
+        match ran {
+            Ok(()) => {
+                let want: Rows = match &one {
+                    Some(key) => want.into_iter().filter(|(k, _)| k == key).collect(),
+                    None => want,
+                };
+                assert!(got == want, "{}: a read answered another store", self.what);
+            }
+            Err(p) if p.is::<&str>() && panics => {}
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    fn walk(&self, deep: usize) {
+        for _ in 0..2 + self.draw(8) {
+            if self.left.get() == 0 {
+                return;
+            }
+            self.left.set(self.left.get() - 1);
+            match self.draw(16) {
+                0..=2 => {
+                    let want = self.begins();
+                    let c = self.r.cursor(b"", usize::MAX);
+                    self.cursors.borrow_mut().push((c, want, 0));
+                }
+                3 | 4 => {
+                    let mut cursors = self.cursors.borrow_mut();
+                    if cursors.is_empty() {
+                        continue;
+                    }
+                    let i = self.draw(cursors.len());
+                    let steps = [1, 7, usize::MAX][self.draw(3)];
+                    let (c, want, at) = &mut cursors[i];
+                    for _ in 0..steps {
+                        let got = c.next_value().expect("cursor");
+                        let row = want.get(*at).map(|(k, v)| (&k[..], &v[..]));
+                        assert_eq!(got, row, "{}: a cursor's row {at}", self.what);
+                        *at += 1;
+                        if row.is_none() {
+                            cursors.remove(i);
+                            break;
+                        }
+                    }
+                }
+                5..=7 => {
+                    let mut cursors = self.cursors.borrow_mut();
+                    if !cursors.is_empty() {
+                        let i = self.draw(cursors.len());
+                        cursors.remove(i);
+                    }
+                }
+                8 => self.moved(None, |r| r.snapshot()),
+                9 => self.moved(None, |r| r.release()),
+                10 => {
+                    let to =
+                        [Isolation::Latest, Isolation::Snapshot, Isolation::Dirty][self.draw(3)];
+                    self.moved(Some(to), |r| r.set_isolation(to));
+                }
+                11 => {
+                    let round = self.round.get() + 1;
+                    self.round.set(round);
+                    let mut db = self.db.borrow_mut();
+                    write_round(&mut db, self.keys, round, self.draw(2) == 0);
+                    if self.draw(3) == 0 {
+                        db.append(&key(round), b"staged");
+                    }
+                }
+                _ if deep < 4 => self.read(deep),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A handle's calls in any order and any nesting: reads and scans inside
+/// each other's callbacks, cursors made, stepped and dropped anywhere among
+/// them, the isolation moved, panics caught out of a callback, and the
+/// writer committing and sealing between. Every read and every cursor
+/// answers the store its handle was asked for (`Walk`). A few walks here,
+/// and more where `SUPDB_HANDLE_WALKS` says how many.
+#[test]
+fn a_handle_walked_at_random_reads_as_asked() {
+    let walks: u64 = std::env::var("SUPDB_HANDLE_WALKS")
+        .map(|n| n.parse().expect("SUPDB_HANDLE_WALKS is a number"))
+        .unwrap_or(48);
+    let shapes: Vec<&Shape> = shapes().filter(|s| !s.staged).collect();
+    let mut outlived = 0;
+    for seed in 0..walks {
+        let shape = shapes[seed as usize % shapes.len()];
+        let db = shape.build("walk");
+        let (r, model) = (db.reader().expect("a handle"), db.reader().expect("two"));
+        let w = Walk {
+            r: &r,
+            model: &model,
+            db: std::cell::RefCell::new(db),
+            cursors: Default::default(),
+            calls: Default::default(),
+            seen: Default::default(),
+            rng: std::cell::Cell::new((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+            left: std::cell::Cell::new(120),
+            round: Default::default(),
+            keys: shape.keys,
+            outlived: Default::default(),
+            what: format!("walk {seed}, {}", shape.name),
+        };
+        while w.left.get() > 0 {
+            w.walk(0);
+        }
+        w.cursors.borrow_mut().clear();
+        assert!(
+            Walk::rows(&r) == Walk::rows(&model),
+            "{}: at the end",
+            w.what
+        );
+        outlived += w.outlived.get();
+    }
+    assert!(
+        outlived > 0,
+        "premise: a read outlived the cursors beside it"
+    );
 }
 
 /// Cursors made, read and ended in any order with the calls begun while
@@ -1127,38 +1645,76 @@ fn a_handle_that_writes_is_called_from_inside_its_callbacks() {
     let put = w.rmw(&key(3), b"modified", |v| {
         ran += 1;
         assert_eq!(v, b"first 3");
-        // The key's own read, a scan, a count and a cursor are served.
-        assert_eq!(value(&w, 3), [b"first 3".to_vec()]);
-        same(&all.plain(&w), &before, "a scan inside a read-modify-write");
+        // The put is made: the key's own read, a scan, a count and a cursor
+        // see it.
+        assert_eq!(value(&w, 3), [b"modified".to_vec()]);
+        let now = all.plain(&other);
+        assert_ne!(format!("{now:?}"), format!("{before:?}"));
+        same(&all.plain(&w), &now, "a scan inside a read-modify-write");
         assert_eq!(Call::Count(key(3)).plain(&w), Answer::Count(1));
         same(
             &Call::Cursor(key(1), 9).plain(&w),
             &Call::Scan(key(1), 9).plain(&w),
             "a cursor inside a read-modify-write",
         );
-        // A write through the handle, of any key, is refused, and so is
-        // another handle's write of the key held.
-        for refused in [
-            w.put(&key(3), b"x"),
-            w.put(&key(280), b"x"),
-            w.append(&key(3), b"x"),
-            w.delete(&key(3)),
-            w.rmw(&key(281), b"x", |_| {}),
-            other.put(&key(3), b"x"),
-        ] {
-            let e = refused.expect_err("a write under the hold");
-            assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
-        }
+        // And its writes land, of any key and through any handle.
+        assert!(w.put(&key(280), b"inside").expect("put"));
+        assert!(w.append(&key(3), b"appended").expect("append"));
+        assert!(w.rmw(&key(281), b"inside", |_| {}).expect("rmw"));
+        assert!(other.append(&key(3), b"other's").expect("append"));
+        assert_eq!(value(&w, 3).len(), 3);
     });
     assert!(put.expect("rmw") && ran == 1);
-    assert_eq!(value(&w, 3), [b"modified".to_vec()]);
-    assert_eq!(value(&other, 3), [b"modified".to_vec()]);
-    for i in [280, 281] {
-        assert_eq!(
-            value(&other, i),
-            [format!("first {i}").into_bytes()],
-            "a refused write landed"
-        );
+    for r in [&w, &other] {
+        let want: [&[u8]; 3] = [b"modified", b"appended", b"other's"];
+        assert_eq!(value(r, 3), want);
+        assert_eq!(value(r, 280), [b"inside"]);
+        assert_eq!(value(r, 281), [b"inside"]);
+    }
+}
+
+/// A read under `Dirty` of a run of ordered ingest is of the run as far as
+/// it had come when the read began: keys its callback appends, and has
+/// committed, are the next read's.
+#[test]
+fn a_dirty_read_of_a_run_ends_where_the_run_stood() {
+    for outer in [
+        Call::Scan(b"".to_vec(), usize::MAX),
+        Call::Cursor(b"".to_vec(), usize::MAX),
+    ] {
+        for commits in [false, true] {
+            let what = format!("{outer:?}, committing {commits}");
+            let mut db = Db::create(
+                &common::scratch("dirty-run"),
+                Options {
+                    direct_ingest: true,
+                    ..Options::default()
+                },
+            )
+            .expect("create");
+            for i in 0..3_000 {
+                db.append(&key(i), b"committed");
+            }
+            db.commit().expect("commit");
+            for i in 3_000..3_010 {
+                db.append(&key(i), b"staged");
+            }
+            let r = db.reader().expect("a handle");
+            r.set_isolation(Isolation::Dirty);
+            let want = outer.expect(&r);
+            // At the first value, pages short of the run's end.
+            let got = outer.run(&r, Some(&[0]), &mut || {
+                for i in 3_010..3_200 {
+                    db.append(&key(i), b"after");
+                }
+                if commits {
+                    db.commit().expect("commit");
+                }
+            });
+            same(&got, &want, &what);
+            let after = whole(&db, Isolation::Dirty);
+            assert_ne!(after, want, "{what}: the premise, the run went on");
+        }
     }
 }
 

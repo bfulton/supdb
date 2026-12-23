@@ -1,9 +1,14 @@
 use super::{Readers, RetireList};
+use crate::litmus;
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::Arc;
+
+/// The rounds of the fenced pairs here, twice the others': their bare copies
+/// show the outcome once in some hundred thousand rounds on x86-64.
+const ROUNDS: u64 = 2 * litmus::ROUNDS;
 
 struct Round {
     rd: Readers,
@@ -36,19 +41,9 @@ enum Pair {
     AsymBare,
 }
 
-/// `at` waited for until it reads `v`: spun, then yielded, so that the
-/// three threads of a round beside the other tests' do not hold cores
-/// that the one they wait for needs.
+/// `at` waited for until it reads `v`.
 fn wait(at: &AtomicU64, v: u64) {
-    let mut spins = 0u32;
-    while at.load(Acquire) != v {
-        if spins < 256 {
-            spins += 1;
-            std::hint::spin_loop();
-        } else {
-            std::thread::yield_now();
-        }
-    }
+    litmus::until(|| at.load(Acquire) == v);
 }
 
 /// A spin of `n` turns: each side's start within a round is moved by
@@ -166,33 +161,27 @@ fn rounds(n: u64, pair: Pair) -> u64 {
 }
 
 /// Without a fence on the leave's side the processors show the pair's
-/// outcome: a leave that read the list empty beside a retirement that
-/// read its pin. Rounds of a million until one shows it, twenty at
-/// most. Asked for on x86-64 and on Apple's aarch64, which show it in
-/// every run: hosted x86-64 missed 23 to 906 times before the rounds
-/// stopped, and Apple's 8,137 to 13,685 times in a million. On ARM
-/// Linux the line is read and nothing asked: the leave's unpin is a
-/// release store (`stlr`) and its read of the length a relaxed load
-/// (`ldr`), which ARMv8 lets pass the store, and Neoverse cores pass it
-/// rarely and in bursts, one chunk of a million after several with
-/// none: hosted ARM Linux read 12, 10, 1, 2 and 0 misses at 2, 7, 4, 7
-/// and 20 million rounds, so twenty million with none is a draw of the
-/// same shape. Under qemu-user, which runs the guest's threads on the
-/// host's with a translation that orders their accesses its own way,
-/// the outcome is not asked for (`supdb_emulated`); nor under the cover
-/// group's instrumentation (`supdb_cover`), whose counter updates
-/// between the pair's store and load keep the processors from showing
-/// it. Both still run every round.
+/// outcome: a leave that read the list empty beside a retirement that read
+/// its pin. Rounds until some show it, twenty million at most
+/// (`litmus::missed_of`). Asked for on x86-64 and on Apple's aarch64, which
+/// show it in every run: hosted x86-64 missed 23 to 906 times before the
+/// rounds stopped, and Apple's 8,137 to 13,685 times in a million. On ARM
+/// Linux the line is read and nothing asked: the leave's unpin is a release
+/// store (`stlr`) and its read of the length a relaxed load (`ldr`), which
+/// ARMv8 lets pass the store, and Neoverse cores pass it rarely and in
+/// bursts, one chunk of a million after several with none: hosted ARM Linux
+/// read 12, 10, 1, 2 and 0 misses at 2, 7, 4, 7 and 20 million rounds, so
+/// twenty million with none is a draw of the same shape. Under qemu-user,
+/// which runs the guest's threads on the host's with a translation that
+/// orders their accesses its own way, the outcome is not asked for
+/// (`supdb_emulated`); nor under the cover group's instrumentation
+/// (`supdb_cover`), whose counter updates between the pair's store and load
+/// keep the processors from showing it. Both still run every round.
 #[test]
 fn a_handles_leave_and_a_retirement_can_miss_each_other() {
-    let _alone = crate::db::spin_alone();
-    let (mut ran, mut missed) = (0, 0);
-    while missed == 0 && ran < 20_000_000 {
-        missed += rounds(1_000_000, Pair::Leave);
-        ran += 1_000_000;
-    }
-    crate::db::litmus_line(&format!("quiet leave bare: {ran} rounds, {missed} missed"));
-    assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
+    let _alone = litmus::alone();
+    let (ran, missed) = litmus::missed_of(20_000_000, |n| rounds(n, Pair::Leave));
+    litmus::line(&format!("quiet leave bare: {ran} rounds, {missed} missed"));
     #[cfg(all(
         not(any(supdb_emulated, supdb_cover)),
         any(
@@ -218,46 +207,40 @@ fn a_handles_leave_and_a_retirement_can_miss_each_other() {
 /// is no pair to test.
 #[test]
 fn a_fenced_reads_pin_and_the_quiet_sweeps_look_never_miss_each_other() {
-    let _alone = crate::db::spin_alone();
+    let _alone = litmus::alone();
     if !super::register_membarrier() {
         println!("no membarrier on this kernel: the pins fence themselves");
         return;
     }
-    let missed = rounds(2_000_000, Pair::Asym);
-    crate::db::litmus_line(&format!("quiet asym: 2000000 rounds, {missed} missed"));
+    let missed = rounds(ROUNDS, Pair::Asym);
+    litmus::line(&format!("quiet asym: {ROUNDS} rounds, {missed} missed"));
     assert_eq!(missed, 0, "a fenced pin and a look that missed each other");
 }
 
-/// The same pair without the look's barrier: where a load after the
-/// pin's store can pass it, the processors show the outcome the barrier
-/// is for. Rounds of a million until one shows it, twenty at most, as
-/// the leave's test runs; under qemu-user and the cover group's
+/// The same pair without the look's barrier: where a load after the pin's
+/// store can pass it, the processors show the outcome the barrier is for.
+/// Rounds until some show it, twenty million at most (`litmus::missed_of`),
+/// as the leave's test runs; under qemu-user and the cover group's
 /// instrumentation the outcome is not asked for (`supdb_emulated`,
-/// `supdb_cover`), and the rounds still run. A load can pass the pin
-/// on x86-64, where the pin and the reads after it are plain moves,
-/// and on aarch64 with RCpc,
-/// where an acquiring load is `ldapr`. On aarch64 without it the pin's
-/// release store (`stlr`) is followed by its recheck's acquiring load
-/// (`ldar`), which ARMv8 orders after it: the read's pin is seen before
-/// its next load with or without the look's barrier, and twenty
-/// million rounds of hosted ARM Linux showed no miss. There the pair is
-/// held to never missing, the order the barrier is not what gives. The
-/// code's correctness rests on the barrier as the language model reads
-/// it, never on aarch64's choice of instructions for the pin.
+/// `supdb_cover`), and the rounds still run. A load can pass the pin on
+/// x86-64, where the pin and the reads after it are plain moves, and on
+/// aarch64 with RCpc, where an acquiring load is `ldapr`. On aarch64 without
+/// it the pin's release store (`stlr`) is followed by its recheck's acquiring
+/// load (`ldar`), which ARMv8 orders after it: the read's pin is seen before
+/// its next load with or without the look's barrier, and twenty million
+/// rounds of hosted ARM Linux showed no miss. There the pair is held to never
+/// missing, the order the barrier is not what gives. The code's correctness
+/// rests on the barrier as the language model reads it, never on aarch64's
+/// choice of instructions for the pin.
 #[test]
 fn a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other() {
-    let _alone = crate::db::spin_alone();
+    let _alone = litmus::alone();
     if !super::register_membarrier() {
         println!("no membarrier on this kernel: the pins fence themselves");
         return;
     }
-    let (mut ran, mut missed) = (0, 0);
-    while missed == 0 && ran < 20_000_000 {
-        missed += rounds(1_000_000, Pair::AsymBare);
-        ran += 1_000_000;
-    }
-    crate::db::litmus_line(&format!("quiet asym bare: {ran} rounds, {missed} missed"));
-    assert!(missed > 0 || ran == 20_000_000, "the rounds ran: {ran}");
+    let (ran, missed) = litmus::missed_of(20_000_000, |n| rounds(n, Pair::AsymBare));
+    litmus::line(&format!("quiet asym bare: {ran} rounds, {missed} missed"));
     #[cfg(all(
         not(any(supdb_emulated, supdb_cover)),
         any(
@@ -279,8 +262,8 @@ fn a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other() {
 
 #[test]
 fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
-    let _alone = crate::db::spin_alone();
-    let missed = rounds(2_000_000, Pair::Release);
-    crate::db::litmus_line(&format!("quiet release: 2000000 rounds, {missed} missed"));
+    let _alone = litmus::alone();
+    let missed = rounds(ROUNDS, Pair::Release);
+    litmus::line(&format!("quiet release: {ROUNDS} rounds, {missed} missed"));
     assert_eq!(missed, 0, "a release and a look that missed each other");
 }

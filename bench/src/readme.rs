@@ -1902,7 +1902,6 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
             continue;
         }
         out.push(match arm {
-            "lmdb-writemap" => "LMDB with a writable map".to_string(),
             "rocksdb-plain" => "RocksDB's PlainTable".to_string(),
             a => return Err(format!("the README has no words for the comparator {a}")),
         });
@@ -3814,14 +3813,9 @@ mod tests {
         };
         assert_eq!(but(&[]).unwrap(), None);
         assert_eq!(
-            but(&["rocksdb-plain", "lmdb-writemap"]).unwrap().unwrap(),
-            "The suite also runs LMDB with a writable map and RocksDB's PlainTable, which these \
-             rows are too old to hold."
+            but(&["rocksdb-plain"]).unwrap().unwrap(),
+            "The suite also runs RocksDB's PlainTable, which these rows are too old to hold."
         );
-        assert!(but(&["rocksdb-plain"])
-            .unwrap()
-            .unwrap()
-            .contains("PlainTable"));
         assert!(but(&["lmdb"]).is_err());
     }
 

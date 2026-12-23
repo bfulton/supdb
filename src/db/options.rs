@@ -24,7 +24,8 @@ pub enum Encryption {
     /// `Db::create` encrypts the directory before it writes anything, and
     /// refuses where the directory cannot be encrypted; `Db::open` holds
     /// the directory to the key, and refuses a directory that is not
-    /// encrypted under it.
+    /// encrypted under it. The kernel holds the key from then until
+    /// `dirkey::lock` gives it up, past the store's close.
     Kernel(dirkey::DirKey),
     /// Everything the store writes to its directory sealed under a cipher
     /// of the caller's (`vault`): the segments, the log, the manifest, and
@@ -174,6 +175,9 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
+/// The least a partition's bytes are taken as (`Options::partition_bytes`).
+pub(super) const PARTITION_LEAST: usize = 1 << 10;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -184,14 +188,20 @@ pub struct Options {
     /// the kernel's encryption of its directory, or under a cipher the
     /// caller supplies (`Encryption`). One of the three, and the choice is
     /// the store's for its life: `Db::open` refuses a store that is not
-    /// kept the way it is asked to open it.
+    /// kept the way it is asked to open it. The one exception is a store
+    /// under the kernel's encryption opened with `Encryption::None`, which
+    /// opens for as long as the kernel holds its key (`dirkey`).
     pub encryption: Encryption,
-    /// Memtable bytes that seal it at the next commit, 32 MiB by default.
-    /// It is the floor: the seal grows with the store, to the store's size over
-    /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
-    /// rewrites and level 0 stays a few pieces a range. Under a bound the
-    /// seal, this floor among it, yields to the bound: a table is sealed
-    /// once its blocks reach the top its room gives it
+    /// Memtable bytes that seal it at the next commit, 32 MiB by default,
+    /// until the store has a partition. From then on the seal grows with the
+    /// store: a commit seals at the larger of this and the store's size over
+    /// `4 * l0_trigger`, one gigabyte at most, so that a merge takes in at
+    /// least a quarter of what it rewrites and level 0 stays a few pieces a
+    /// range. Where a tenth of the store's estimated size (1 MiB at the
+    /// least) is less than that, it seals there: a store of less than about
+    /// seven times this many bytes of keys and values seals sooner, and
+    /// raising this changes nothing there. Under a bound on memory a table
+    /// is sealed once its blocks reach the top its room gives it
     /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
     /// more.
     pub seal_bytes: usize,
@@ -283,8 +293,12 @@ pub struct Options {
     /// refaults where it counts them, at the open and again as the store
     /// runs. Stated, the store reads none of it: every quantity it sizes by
     /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget) is sized by this, with no
-    /// anonymous memory charged against it and no refaults counted. For a
+    /// tables' bound, the compact form's budget, the plaintext a store
+    /// under a cipher holds where `StoreCipher::cache_bytes` is unset) is
+    /// sized by this, with no
+    /// refaults counted and no anonymous memory charged against it but, as
+    /// the scan cache grows, the store's own memtables and block cache, what
+    /// idle handles hold of it (`scan_cache_bytes`) among it. For a
     /// caller that knows its memory better than the platform says, and for
     /// a measurement that has to read the same in two runs.
     pub memory_budget: Option<u64>,
@@ -360,7 +374,7 @@ pub struct Options {
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
     /// The I/O class of the seal and merge threads: `Normal`, the default, or
-    /// `Idle`, the kernel's idle class (Linux only).
+    /// `Low`, the kernel's best-effort class at its lowest level (Linux only).
     pub background_io: BackgroundIo,
     /// The bytes a segment's writer streams between fdatasyncs, so its dirty
     /// pages leave in slices rather than in one flush at the end. Zero, the
@@ -1156,7 +1170,9 @@ pub struct Options {
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
     /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
-    /// default; `None` takes `seal_bytes`.
+    /// default; `None` takes `seal_bytes`. Taken as 1 KiB where it is less:
+    /// a partition is a file, and a store of partitions of a few bytes is
+    /// one of a file for every key.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
@@ -1164,10 +1180,11 @@ pub struct Options {
     /// Under `ReadAdvice::Adaptive`, the bytes a scan must expect to walk
     /// before the kernel's readahead is asked for it, 256 KiB by default. The
     /// span is the scan's limit times the mean bytes a key takes in the live
-    /// segments; a scan below it reads under `MADV_RANDOM`, where a short
-    /// scan's seeks pay for no readahead they never read, and one at or above
-    /// it under the kernel's default, where the readahead is what the scan goes
-    /// on to use. It is not the device's readahead window.
+    /// segments, and for a scan with an end (`Reader::scan_range`,
+    /// `Reader::scan_prefix`) the keys it has walked times that; a scan below
+    /// it reads under `MADV_RANDOM`, where a short scan's seeks pay for no
+    /// readahead they never read, and one at or above it under the kernel's
+    /// default, where the readahead is what the scan goes on to use. It is not the device's readahead window.
     pub scan_readahead_bytes: usize,
     /// Recycle retired WAL files instead of removing them, and pre-write a
     /// file not yet written through ahead of the commits that gain by it
@@ -1204,10 +1221,22 @@ pub struct Options {
     /// scans read over unsealed keys, so a scan over them walks one sorted copy
     /// instead of merging the partition with the writes above it; on by
     /// default. A block is built at a scan's first read of it and kept current
-    /// with the writes to the keys it owns. What the cache costs is memory,
-    /// bounded by `scan_cache_bytes`. Off, every scan merges.
+    /// with the writes to the keys it owns. A block with a key whose values
+    /// pass 256 KiB, or whose values together pass a few megabytes, is merged
+    /// at each scan and not copied. What the cache costs is memory, bounded by
+    /// `scan_cache_bytes`. Off, every scan merges.
     pub scan_block_cache: bool,
-    /// The most bytes the block cache holds in built blocks. Zero, the
+    /// The most bytes the block cache holds in built blocks: the writer's,
+    /// which every handle's scans read while they are whole, and beside
+    /// them the same again for the blocks the caller's handles build for
+    /// themselves, together. A handle has of that what the others leave, or
+    /// an even part of it where they leave less: a handle that filled the
+    /// cache before the others came keeps what it built until it next
+    /// builds or drops, and while such handles sit idle the handles hold up
+    /// to twice the budget between them. A handle that holds its part builds
+    /// one block in eight of those its scans come to past it, in place of
+    /// one it held, and merges the rest as with the cache off; one left
+    /// room for fewer than four blocks merges them all. Zero, the
     /// default, takes a budget from the memory the store may use: an eighth of
     /// the cgroup's bound or of the machine's memory, none where neither can
     /// be read, which the cache keeps to once it first passes it. Past its budget a build sheds the least
@@ -1849,11 +1878,12 @@ pub struct Options {
     pub settle_apply_looks: bool,
     /// Whether a pass on the upkeep thread gives the writer its upkeep
     /// back at the pass's next step once the writer wants it: the log is
-    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time and the
-    /// frozen tables' carried tails `UPKEEP_YIELD_WRITES` writes at a
-    /// time, the fill stops at its next sixty-four blocks, the pass is
-    /// marked short -- nothing of it published, the commit re-posted --
-    /// and the rest is the writer's own to file at its look. The writer takes
+    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time, after
+    /// what tables frozen since left unsettled, `UPKEEP_YIELD_WRITES`
+    /// writes at a time, the fill stops at its next sixty-four blocks, the
+    /// pass is marked short -- nothing of it published, the commit
+    /// re-posted -- and the rest is the writer's own to file at its look,
+    /// the frozen tables' first. The writer takes
     /// its upkeep back at every scan and at most of its publishes, waiting
     /// for the pass in flight, and with the thread filing a burst's
     /// batches that pass covers whatever was lent
@@ -4098,6 +4128,15 @@ impl Options {
         None
     }
 
+    /// The room a stated memory (`memory_budget`) leaves what a store holds
+    /// of it: the memory less the margin, and sixty-four mebibytes at least
+    /// where that much was stated.
+    #[cfg(feature = "cipher")]
+    pub(super) fn stated_room(&self) -> Option<u64> {
+        self.memory_budget
+            .map(|b| zselect::Budget::of(b, 0, None).budget.max(b.min(64 << 20)))
+    }
+
     /// The platform's memory as the store reads it: the caller's statement
     /// (`memory_budget`) where there is one, read from nothing, and the
     /// platform's reading otherwise.
@@ -4154,6 +4193,13 @@ impl Options {
 }
 
 impl Options {
+    /// The most bytes a partition's file is to hold (`partition_bytes`).
+    pub(super) fn partition_limit(&self) -> usize {
+        self.partition_bytes
+            .unwrap_or(self.seal_bytes)
+            .max(PARTITION_LEAST)
+    }
+
     /// The store's kept mappings for its pieces' own buffers, where it
     /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
     /// (`Options::block_pool`), a sixty-fourth of the limit the store
@@ -4503,6 +4549,15 @@ pub(super) const RUN_NOTE_BYTES: usize = 32;
 /// note was on the device (`Db::run_refusals`), and its start read by the
 /// copy's.
 pub(super) const RUN_NOTE_COPY: usize = 3072;
+/// Where a run's file says a sync of it returned, in a sector of the
+/// superblock page of its own between the note's two: a magic, the run's
+/// start and the CRC of the two, written behind the first sync that covered
+/// a commit of the run (`SegmentWriter::say_synced`). A marker names the
+/// syncs before its own batch, so a run of one commit has none that names
+/// its sync, and this is what says its note was on the device
+/// (`RunWalk::names_a_sync`). It reaches the device with the next sync.
+pub(super) const RUN_SYNCED_OFF: usize = 2560;
+pub(super) const RUN_SYNCED_MAGIC: u64 = 0x5355_5044_5255_5359;
 
 /// Where a merge's output says it is one: in the run note's place, under
 /// a magic of its own, with the sequence the output covers, which its

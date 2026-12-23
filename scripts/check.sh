@@ -51,10 +51,11 @@
 #            ranges
 #   modes    the tests of each other shape a store is kept in, once: under
 #            a cipher, with the stride form forced and in one file, and a
-#            range of the fuzz in each, and the library's unit tests on the
-#            build with its cipher, some of which only that build has. The
-#            stride, onefile and cipher groups run everything in each, after
-#            a merge
+#            range of the fuzz in each, a store's lives with the calls its
+#            filesystem or kernel may refuse refused, and the library's
+#            unit tests on the build with its cipher, some of which only
+#            that build has. The stride, onefile and cipher groups run
+#            everything in each, after a merge
 #   stride   on the library built with its cipher (`cipher`), where with
 #            onefile the tests of a store under a cipher run, each group
 #            held to having run three of tests/cipher.rs's by name: the
@@ -64,7 +65,8 @@
 #            and bounded seed ranges of the differential fuzz and of its
 #            readers on threads with the form forced on the store
 #            (ZFUZZ_STRIDE), each failing a range no stride read reached,
-#            and the same two with the store's partitions asked to change
+#            the first again with the block cache on and the options
+#            varied, and the first two with the store's partitions asked to change
 #            form as they run (ZFUZZ_CONVERT), each failing a range in
 #            which none left the stride form.
 #            The test group's binaries, so it builds nothing of its own. Its
@@ -224,18 +226,23 @@
 #            bench/scripts/check.sh. Not in the default set: it is a second
 #            build of the comparators, ten minutes of C++ the first time,
 #            and needs OpenSSL's headers (`sh scripts/deps.sh openssl`)
-#   tsan     the shared table's concurrency tests under ThreadSanitizer
-#            (scripts/tsan.sh): the lib's db::shared_table, tests/share.rs
-#            and tests/shared.rs, with the standard library rebuilt under
-#            the sanitizer, failing every report but a thread left running,
-#            a failed test and a target that ran none, its two red inputs
-#            (in a copy of the tree, the lean read's copy made plain again
-#            and a read of a freed box) first. The sequence lock's copies
+#   tsan     the engine's tests under ThreadSanitizer (scripts/tsan.sh):
+#            every test binary but the ones it names with their reasons,
+#            with the standard library rebuilt under the sanitizer, failing
+#            every report but a thread left running, a failed test and a
+#            binary that ran none, its two red inputs (in a copy of the
+#            tree, the lean read's copy made plain again and a read of a
+#            freed box) first. The sequence lock's copies
 #            are a race no other check sees: a torn copy is thrown away and
 #            every test passes. Not in the default set: it needs a nightly
 #            toolchain with rust-src, where alone the sanitizer is, and
-#            builds the standard library twice over (5 min 38 s from cold
-#            on the four-core host that first ran it)
+#            builds the standard library twice over
+#   asan     the same tests under AddressSanitizer (scripts/asan.sh): every
+#            test binary but the ones it names with their reasons, failing a
+#            report (a read of freed memory, or past an allocation's end), a
+#            failed test and a binary that ran none, its red input (a read
+#            of a freed box) first. Not in the default set: it needs the
+#            tsan group's nightly
 #   loom     the lock-free protocols under the model checker
 #            (scripts/loom.sh): the lib built with `--cfg loom`, under which
 #            the atomics of the reader table's pins, the retire lists, the
@@ -273,24 +280,24 @@
 #            set: it is a second toolchain and a second build of the
 #            comparators, ten minutes of C++ the first time
 #   cover    the engine's lines no test reaches (scripts/cover.sh): the test
-#            group's cargo lines, but tests/source.rs, built with rustc's
-#            coverage instrumentation in a target directory of its own, the
-#            counts every process left merged and read against every test
-#            binary, and the lines counted zero written by file and function
-#            to target/cover/unreached.txt and held to
+#            group's cargo lines, but tests/source.rs, with the library's
+#            cipher, built with rustc's coverage instrumentation in a target
+#            directory of its own, the counts every process left merged and
+#            read against every test binary, and the lines counted zero written
+#            by file and function to target/cover/unreached.txt and held to
 #            tests/data/unreached.txt: a function with more lines unreached
-#            than its row, or with some and no row, fails. Its verdict tells
-#            a run that did not run (a failed test, a binary cargo did not
-#            start) and counts it could not read (none left, one that does
-#            not merge, a binary's missing, counts of another build) from
-#            lines unreached, and each fails by its own words. Not in the
-#            default set: it is the test group again, built a second time
-#            and run at the instrumentation's price, and needs the
-#            toolchain's llvm-tools (`sh scripts/deps.sh cover`).
-#            .github/workflows/cover.yml runs it by hand, and no change's
-#            job does: its rows of kind `race` are branches only some
-#            schedules reach, and a run that meets a new one is red on a
-#            tree nothing changed (the list's head says what brings it back)
+#            than its row, or with some and no row, fails. Its verdict tells a
+#            run that did not run (a failed test, a binary cargo did not start
+#            or that ran no test) and counts it could not read (none left, one
+#            that does not merge, a binary's missing, counts of another build)
+#            from lines unreached, and each fails by its own words. Not in the
+#            default set: it is the test group again, built a second time and
+#            run at the instrumentation's price, and needs the toolchain's
+#            llvm-tools (`sh scripts/deps.sh cover`).
+#            .github/workflows/cover.yml runs it by hand, and no change's job
+#            does: its rows of kind `race` are branches only some schedules
+#            reach, and a run that meets a new one is red on a tree nothing
+#            changed (the list's head says what brings it back)
 #   fuzz     the differential fuzz past the gate's seeds (scripts/fuzz.sh):
 #            range after range of one set of the fuzz's switches (FUZZ_SET,
 #            or every set in turn) from the seed FUZZ_FROM names for
@@ -317,7 +324,7 @@ DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
 CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs perf=20m"
-MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan msrv cost perf"
+MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -532,7 +539,7 @@ for g in $groups; do
     modes)
       say "modes"
       cargo test --profile checked --features cipher --no-fail-fast \
-        --test cipher --test cipher_fds --test crypt --test dirkey
+        --test cipher --test cipher_fds --test crypt --test dirkey --test refused
       # The library's own tests, those only its cipher's build has among
       # them, less what the unit group leaves out as well.
       # shellcheck disable=SC2086
@@ -560,6 +567,10 @@ for g in $groups; do
         ZFUZZ_TO=24
       fuzz_seeds concurrent_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=4
+      # A copy's block forms beside the stride files, and the point read's
+      # and the cursor's steps through the form's options drawn either way.
+      fuzz_seeds fuzz_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CACHE=all \
+        ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
       fuzz_seeds fuzz_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=24
       fuzz_seeds concurrent_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
@@ -692,6 +703,8 @@ for g in $groups; do
       say "wasm"
       # Builds the module and the floor under -D warnings and prints their
       # sizes; the check is that the module still links, and builds clean.
+      # Its red input first: a build that leaves no artifact fails it.
+      sh web/build-red.sh || exit 1
       sh web/build.sh
       # The envelope's layout is written down in src/crypt.rs and again in
       # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one
@@ -717,6 +730,9 @@ for g in $groups; do
       # checked in under tests/data/v4: every segment of a store of files
       # read against the list the engine's reader made of it.
       node web/fixture.test.mjs web/supdb.wasm || exit 1
+      # What the browser library makes of a caller's arguments, a full cache
+      # and a failure, and what its worker answers.
+      node web/reader.test.mjs web/supdb.wasm || exit 1
       ;;
     ships)
       say "ships"
@@ -922,6 +938,10 @@ for g in $groups; do
       say "tsan"
       sh scripts/tsan.sh || exit 1
       ;;
+    asan)
+      say "asan"
+      sh scripts/asan.sh || exit 1
+      ;;
     loom)
       say "loom"
       sh scripts/loom.sh || exit 1
@@ -995,7 +1015,9 @@ for g in $groups; do
       for t in \
         a_store_under_a_key_is_ciphertext_on_the_device_and_reads_as_itself \
         a_locked_store_is_refused_by_name_and_opens_under_its_key \
+        a_policy_that_may_not_be_asked_for_is_told_by_the_directorys_attributes \
         a_directory_under_one_key_refuses_a_store_under_another \
+        a_wrong_key_refused_leaves_the_store_open_under_it_alone \
         a_store_kept_one_way_is_refused_the_other \
         a_store_under_a_key_left_by_a_crash_reopens_with_every_acknowledged_commit \
         a_creation_over_a_store_under_a_key_is_refused_and_changes_nothing; do
@@ -1007,7 +1029,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan asan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

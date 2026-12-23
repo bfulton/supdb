@@ -212,8 +212,8 @@ supdb::db::MemTable::copy_chain
 # with the lean overwrite and the layered path (`MemTable::rmw_shared`)
 # inlined into it where a binary has one such closure, as the probe's and
 # the suite's have, and with them the loop that gives a key's values to
-# the closure under the guard an unwind drops (`give_held`); the put's
-# chunk is laid by the second line.
+# the closure once the put is made (`OldValues::give`); the put's chunk is
+# laid by the second line.
 supdb::db::Reader::rmw
 supdb::db::MemTable::chunks_shared
 # The writer (load_durable, load_buffered, work, merge): a commit, its log,
@@ -275,7 +275,8 @@ scan_at_probe::scans
 # The function is held as if its base had counted that much more, so it still
 # fails where it gains past it. Two lines on one function add up. A line the
 # base's list has as well is spent and allows nothing more: the gain is in the
-# base's count by then. Any later change may remove it. A line is written once
+# base's count by then. One on a function that takes the place of another of its
+# type is its growth past that one, not its whole count. Any later change may remove it. A line is written once
 # the gain has been chosen, with what it buys, never for one nobody asked for.
 # The sync of a run whose file is its log counts the commits it covered itself,
 # one instruction, so that a batch the run refused leaves the commits before it
@@ -287,3 +288,79 @@ scan_at_probe::scans
 # Out of line, once a landed piece: what hands the helper thread the writer's
 # row stands in it, and so not in the write of a piece.
 +seal: supdb::db::AlignedWriter::landed 0.0038
+# An append past what the arena or the slab addresses is refused at its commit
+# in place of a panic: one test an append.
++merge,load_buffered,load_durable,commit_buffered: supdb::db::Db::append_pinned 1.01
+# The seal's threshold holds the part that grows with the store to what a
+# table's records are held to: four instructions a threshold.
++commit_buffered: supdb::db::Reader::threshold_for 0.0041
+# A handle's write says it is in flight in a word of its slot, which a
+# freeze waits on in place of its pin (`WriteInFlight`): the load and the
+# store at its start and the store at its end, in `Reader::write_shared`
+# and `Reader::rmw`, +2.0 and +5.0 an operation, +6.0 where a value's
+# length changes and +6.9 where the key's chain was appended to, each bound
+# with what the lines above give the function.
+# `TableLocal`'s ranges for reuse are kept to the lengths a writer writes
+# (`ready_queue`, `reuse_more`, and in `chunks_shared` the walk of the first
+# lengths): +0.53 and below. In all, shared_update reads 7.0 fewer an
+# operation, shared_rmw 4.0, shared_rmw_resized 30.3 and
+# shared_rmw_appended 1.5; `Db::seal_table` asks whether a table's records
+# pass one segment's keys (`cut_ranges`), 36 a seal (`sh scripts/cost.sh
+# 1a5ddff shared_update shared_update_mixed shared_rmw shared_rmw_resized
+# shared_rmw_appended land` at 262acc0e).
+~shared_update,shared_update_mixed: supdb::db::Reader::write_shared 2.01
+~shared_rmw: supdb::db::Reader::rmw 6.01
+~shared_rmw_resized: supdb::db::Reader::rmw 7.01
+~shared_rmw_appended: supdb::db::Reader::rmw 9.2
+~shared_rmw_resized: supdb::db::MemTable::chunks_shared 0.54
+~shared_rmw_resized: supdb::db::TableLocal::reuse_more 0.14
+~shared_rmw_resized: supdb::db::ready_queue 0.005
+~shared_rmw_resized: alloc::collections::vec_deque::VecDeque::grow 0.005
+~shared_rmw_resized: alloc::raw_vec::RawVec::grow_one (over the engine) 0.0075
+~land: supdb::db::Db::seal_table 0.005
+# One look at a key's chain in the live table (`MemTable::look`) finds the
+# tombstone that masks the older sources and the values after it, so a read, a
+# count or a scan that a put lands inside answers one version of the key.
++read_s,read_z: supdb::db::Reader::read_sources 7.01
++work: supdb::db::Reader::read_sources 0.34
++work: supdb::db::Reader::count 2.84
++work: supdb::db::Reader::emit_unsealed 5.05
++work: supdb::db::Reader::scan 2.41
++land: supdb::db::BuildCtx::copy_block 9.6
+# A form copies a bounded number of bytes (`form_room`, `FORM_RUN_MAX`), so a
+# scan and an append beside a key with a long list copy none of the list: a
+# compare a value built, one a key's run and one a patch.
++land: supdb::db::CopyBuild::push 1.01
++land: supdb::db::CopyBuild::new 0.08
++land: supdb::db::BuildCtx::built 0.5
++land: supdb::db::BuildCtx::materialize 0.134
++land: supdb::db::BuildCtx::deltas_for 0.006
++land: supdb::db::BuildCtx::copy_from_deltas 0.003
++land: supdb::db::Reader::splice_run 0.002
+# The handles hold the block cache's budget together (`Reader::share_of`): each
+# form built or shed asks whether the handle is a caller's, which says in its
+# own slot what it holds.
++land: supdb::db::Reader::set_cache_bytes 0.13
++land: supdb::db::Reader::cache_over_binds 0.056
++land: supdb::db::Reader::list_built_bytes 0.035
++land: supdb::db::Reader::shed 0.009
++land: supdb::db::Reader::held_bytes 0.0025
+# A landing's walk of a segment lent by the piece asks for each record by the
+# record's own length, so that one longer than any window reads whole, and
+# answers a rank whose record does not read as damage and not as a key with no
+# values. The walk and the landing cost less in all.
++land: supdb::blob::Blob::values_at_pieces::{closure#0} 0.2505
++land: supdb::db::BuildCtx::copy_block 0.3985
+# Once a segment opened, out of line: how the header says the keys hash, and
+# where their slots lie.
++land: supdb::blob::Blob::key_hash 0.0027
++land: supdb::blob::Blob::slot_table 0.0025
+# Four instructions a scan where a read's buffer goes back to the thread out of
+# line (`Fetched::give_back`), which takes them out of every compressed read:
+# the compiler places the scan's loop anew. Reads, counts and scans together
+# cost less.
++work: supdb::db::Reader::scan 0.8425
+# A store's file is opened without following a link in its place, and so by an
+# open that takes flags: 26 instructions a file, in a function of its own.
++merge: supdb::bytes::MmapBytes::open_store 0.02
++land: supdb::bytes::MmapBytes::open_store 0.0105
