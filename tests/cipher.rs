@@ -1893,7 +1893,9 @@ fn a_read_in_a_forked_child_is_refused_and_its_parents_reads_stand() {
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let refused = |e: supdb::Error| {
                 assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
-                assert!(e.to_string().contains("forked"), "{e}");
+                let go_on =
+                    "a child that is to open a store is forked once its parent has closed every one";
+                assert!(e.to_string().contains(go_on), "{e}");
             };
             let mut n = 0;
             for i in 0..2000 {

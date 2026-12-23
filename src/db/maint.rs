@@ -3582,9 +3582,10 @@ impl Maint {
         let needs_log = self.slot_needs_log(&[], covered);
         // The slot says a log stands (`MANIFEST_HAS_LOG`). Where the slot
         // this life took did not, the live file's name may be behind no
-        // barrier yet, so one comes first, once.
+        // barrier yet, so one comes first, once: through this party's own
+        // description, which hears of a failure another's fsync reported.
         if !self.has_log {
-            vault::sync_dir(&self.dir).map_err(|e| self.slot_failed(e))?;
+            self.dir_sync().map_err(|e| self.slot_failed(e))?;
             self.has_log = true;
         }
         let says = self.parts_say() | MANIFEST_HAS_LOG;

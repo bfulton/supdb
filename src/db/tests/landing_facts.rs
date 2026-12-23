@@ -266,3 +266,41 @@ fn a_slots_syncs_are_the_callers_where_their_thread_is_refused() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The barrier before the first slot to say that a log stands is made
+/// through the segment work's own description of the directory: a sync of
+/// it that another party's description reported as failed is heard here,
+/// and no slot is written.
+#[cfg(all(feature = "cipher", target_os = "linux"))]
+#[test]
+fn a_first_slot_to_say_a_log_stands_hears_of_a_directory_sync_that_failed() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-log-said-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        publish_in_background: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let slots = || MANIFEST_SLOTS.map(|n| std::fs::read(dir.join(n)).ok());
+    db.with_maint(|m| {
+        // As in a store whose slot does not say it, a checkpoint among them.
+        m.has_log = false;
+        m.publish()
+    })
+    .unwrap();
+    let was = slots();
+    vault::mark_failed_dir(&dir);
+    let e = db
+        .with_maint(|m| {
+            m.has_log = false;
+            m.publish()
+        })
+        .unwrap_err();
+    let heard = "a sync of this directory failed through another description";
+    assert!(e.to_string().contains(heard), "{e}");
+    assert!(slots() == was, "a slot was written");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
