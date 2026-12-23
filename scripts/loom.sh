@@ -230,8 +230,10 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
     code=$?
     # Its own build and not the copy's before it, whose files lay in the
     # same place.
-    [ "$bound" != 1 ] || grep -q "^ *Compiling supdb v" "$rlog" ||
+    [ "$bound" != 1 ] || grep -q "^ *Compiling supdb v" "$rlog" || {
+      show "$rlog"
       fail "the red input $name: the copy was not built ($rlog)"
+    }
     [ "$code" = 0 ] || break
   done
   [ "$code" != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
