@@ -3751,7 +3751,7 @@ mod tests {
         }
         let (raw, want) = segment("aligned");
         let lent_at = |at: usize| {
-            let mut room = flatindex::Aligned::zeroed(raw.len() + 8).unwrap().unwrap();
+            let mut room = flatindex::Aligned::zeroed(raw.len() + 8).unwrap();
             room[at..at + raw.len()].copy_from_slice(&raw);
             room
         };
@@ -3813,7 +3813,7 @@ mod tests {
         impl Split {
             fn new(raw: &[u8], key: (u64, u64), key_at: usize, rest_at: usize) -> Split {
                 let room = |at: usize| {
-                    let mut r = flatindex::Aligned::zeroed(raw.len() + 8).unwrap().unwrap();
+                    let mut r = flatindex::Aligned::zeroed(raw.len() + 8).unwrap();
                     r[at..at + raw.len()].copy_from_slice(raw);
                     r
                 };

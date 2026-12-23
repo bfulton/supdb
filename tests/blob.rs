@@ -3051,7 +3051,11 @@ fn an_answer_of_a_copying_source_is_checked_each_time_and_kept_only_right() {
         for (reader, r) in [("whole", &blob as &dyn KeyRead), ("sparse", &sparse)] {
             let who = format!("{shape}, {reader}");
             for (turn, wrong) in wrongs.iter().chain([&wrongs[0]]).enumerate() {
-                assert_eq!(r.get(key).expect(&who), [value.clone()], "{who} {turn}");
+                assert_eq!(
+                    r.get(key).expect(&who),
+                    std::slice::from_ref(value),
+                    "{who} {turn}"
+                );
                 // Another block in the thread's buffers.
                 r.get(far).expect(&who);
                 *bytes.lock().unwrap() = wrong.clone();
