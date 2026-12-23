@@ -347,7 +347,7 @@ impl Db {
     /// open writes, renames and removes nothing for it. The count widened.
     #[cold]
     #[inline(never)]
-    pub(super) fn widen_below_fence(segs: &mut [Seg]) -> usize {
+    pub(super) fn widen_below_fence(segs: &mut [Seg]) -> Result<usize> {
         let parts: Vec<Fence> = segs
             .iter()
             .filter(|s| s.level > 0)
@@ -355,13 +355,14 @@ impl Db {
             .collect();
         let mut widened = 0;
         for s in segs.iter_mut().filter(|s| s.below_fence) {
-            let Some(first) = s.blob.0.key_at(0) else {
+            let Some(first) = s.first_key()? else {
                 continue;
             };
-            (s.lo, s.hi) = widened_fences(&parts, (&s.lo, &s.hi), first);
+            let widened_to = widened_fences(&parts, (&s.lo, &s.hi), first);
+            (s.lo, s.hi) = widened_to;
             widened += 1;
         }
-        widened
+        Ok(widened)
     }
 
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {

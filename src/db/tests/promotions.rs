@@ -576,3 +576,224 @@ fn a_store_whose_links_are_refused_merges_what_it_would_promote() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A segment under a cipher whose last key's read fails once, met by the
+/// promotion that asks for it.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+mod a_last_key_that_does_not_read {
+    use super::*;
+    use crate::bytes::Bytes as _;
+
+    const KEYS: u32 = 3000;
+
+    /// A value of a kilobyte that does not compress.
+    fn wide(k: u32) -> Vec<u8> {
+        let mut x = (u64::from(k) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut v = Vec::with_capacity(1024);
+        while v.len() < 1024 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        v
+    }
+
+    fn between() -> Vec<u8> {
+        [key(KEYS / 2).as_slice(), b"x"].concat()
+    }
+
+    /// A store closed over one segment of `KEYS` keys, a partition or a
+    /// piece, and with a piece of one key, `over`.
+    fn store(tag: &str, level: usize, over: &[u8]) -> (PathBuf, Options) {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-promote-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let o = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(12)),
+            direct_ingest: false,
+            one_file: false,
+            zpages: ZPages::Off,
+            ..opts()
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for k in 0..KEYS {
+            db.append(&key(k), &wide(k));
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        if level > 0 {
+            db.flush().unwrap();
+        }
+        db.append(over, b"over");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (level, 2 - level), "premise");
+        drop(db);
+        (d, o)
+    }
+
+    /// The greatest segment of `db`, out of the cache, and the byte of its
+    /// envelope inside the chunk that holds what `at` finds in it.
+    fn out_of_cache(db: &Db, d: &Path, at: impl Fn(&Seg) -> usize) -> (PathBuf, u64) {
+        let off = {
+            let _op = db.op();
+            let s = db.segs().iter().max_by_key(|s| s.blob.keys()).unwrap();
+            let base = s.raw().source().slice_at(0, 1).unwrap().as_ptr() as usize;
+            (at(s) - base) as u64
+        };
+        {
+            let _op = db.op();
+            for s in db.segs() {
+                s.raw().source().advise_dontneed_range(0, usize::MAX);
+            }
+        }
+        crate::bytes::wait_for("the chunk given back", || {
+            let _op = db.op();
+            let s = db.segs().iter().max_by_key(|s| s.blob.keys()).unwrap();
+            s.raw().source().mapped_share(off, 1) == Some(0.0)
+        });
+        let envelope = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .max_by_key(|e| e.metadata().unwrap().len())
+            .unwrap()
+            .path();
+        (envelope, crate::crypt::DATA_START + off / 4080 * 4096 + 100)
+    }
+
+    fn last_key(s: &Seg) -> usize {
+        s.last_key().unwrap().unwrap().as_ptr() as usize
+    }
+
+    fn flip((path, at): &(PathBuf, u64)) {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut b = [0u8];
+        f.read_exact_at(&mut b, *at).unwrap();
+        f.write_all_at(&[b[0] ^ 1], *at).unwrap();
+    }
+
+    fn holds(db: &Db, what: &str) {
+        let one = |k: &[u8]| {
+            let mut got = Vec::new();
+            db.read_all(k, |v| got.push(v.to_vec())).unwrap();
+            got
+        };
+        for k in 0..KEYS {
+            assert!(one(&key(k)) == [wide(k)], "{what}: key {k}");
+        }
+        assert_eq!(one(&between()), [b"over".to_vec()], "{what}");
+    }
+
+    /// The range is left to the merge, which names nothing over a file
+    /// that did not read: the store answers the failure, and opened again
+    /// it holds every key. Taken for a segment with no key, the partition
+    /// was closed below keys it held, and a piece laid over by the next one
+    /// was promoted beside it.
+    #[test]
+    fn leaves_its_range_to_the_merge() {
+        for (tag, level) in [("unread-floor", 1), ("unread-piece", 0)] {
+            let (d, o) = store(tag, level, &between());
+            let mut db = Db::open(&d, o.clone()).unwrap();
+            let before = live(&db);
+            let at = out_of_cache(&db, &d, last_key);
+            flip(&at);
+            // A promotion decided over it asks for its first link before the
+            // store's failure is looked at.
+            db.shared
+                .refuse_links
+                .0
+                .store(libc::EIO, AtomicOrdering::Release);
+            let e = db
+                .flush()
+                .expect_err("a flush over a file that did not read");
+            let asked = db.shared.refuse_links.1.load(AtomicOrdering::Acquire);
+            assert_eq!(asked, 0, "{tag}: a promotion was decided");
+            let kept = vault::check(&db.dir).expect_err("premise: the failure kept");
+            assert!(
+                kept.to_string().contains("failed its check"),
+                "{tag}: {kept}, {e}"
+            );
+            assert_eq!(db.promotions().0, 0, "{tag}");
+            assert_eq!(live(&db), before, "{tag}: the segments as they were");
+            flip(&at);
+            drop(db);
+            let db = Db::open(&d, o).unwrap();
+            holds(&db, tag);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// A store whose cache keeps a failure names no promotion, one whose
+    /// own keys all read among them, and takes back the names it linked.
+    #[test]
+    fn stops_every_promotion_after_it() {
+        let (d, o) = store("unread-store", 1, &key(KEYS));
+        let mut db = Db::open(&d, o).unwrap();
+        assert_eq!(db.levels(), (1, 1), "premise: a piece to promote");
+        let before = live(&db);
+        let first_value = |s: &Seg| s.raw().source().slice_at(0, 1).unwrap().as_ptr() as usize;
+        let mut at = out_of_cache(&db, &d, first_value);
+        // The hundredth chunk: values, and no key.
+        at.1 += 100 * 4096;
+        flip(&at);
+        for k in 0..KEYS {
+            let _ = db.read_all(&key(k), |_| {});
+        }
+        assert!(vault::check(&db.dir).is_err(), "premise: a failure kept");
+        flip(&at);
+        db.with_maint(|m| {
+            let _op = m.op();
+            let due = m.merge_due(1, false).unwrap();
+            assert_eq!(due.len(), 1, "premise: a range");
+            m.promote_ranges(due).map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(db.promotions().0, 0);
+        assert_eq!(live(&db), before);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The writer asks for the store's greatest key to know a write for one
+    /// past every key: where it does not read, no write is, and the store
+    /// keeps the failure.
+    #[test]
+    fn leaves_no_write_past_every_key() {
+        for shared in [false, true] {
+            let (d, o) = store("unread-greatest", 1, &between());
+            let mut db = Db::open(&d, o).unwrap();
+            let past = key(KEYS);
+            let op = db.op();
+            assert!(db.nothing_at(&past), "premise: past every key");
+            drop(op);
+            let at = out_of_cache(&db, &d, last_key);
+            flip(&at);
+            // The greatest known short of the store's, as a batch dropped
+            // or a shared table frozen leaves it.
+            db.max_key = key(1);
+            let op = db.op();
+            if shared {
+                db.max_key_stale = true;
+                assert!(!db.nothing_at(&key(2)), "a key the store holds");
+                assert!(db.max_key_stale, "asked again");
+            } else {
+                assert!(db.recount_max_key().is_err());
+            }
+            drop(op);
+            db.append(&past, b"past");
+            let e = db.commit().expect_err("a commit after it");
+            assert!(e.to_string().contains(KEPT_KEYS), "{e}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}

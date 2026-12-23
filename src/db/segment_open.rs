@@ -1090,6 +1090,31 @@ impl Seg {
         Ok(found)
     }
 
+    /// The segment's least key, nothing where it holds none. A key that
+    /// does not read is an error and never nothing, in this and in
+    /// `last_key`: what the store publishes, names or appends by these
+    /// takes a segment with no key for one that stands below no write, so
+    /// a promotion over a partition taken for empty closes its fence below
+    /// keys it holds.
+    pub(super) fn first_key(&self) -> Result<Option<&[u8]>> {
+        self.end_key(0)
+    }
+
+    /// The segment's greatest key, as `first_key`.
+    pub(super) fn last_key(&self) -> Result<Option<&[u8]>> {
+        self.end_key(self.blob.keys().saturating_sub(1))
+    }
+
+    fn end_key(&self, rank: usize) -> Result<Option<&[u8]>> {
+        if self.blob.keys() == 0 {
+            return Ok(None);
+        }
+        match self.raw().key_at(rank) {
+            Some(k) => Ok(Some(k)),
+            None => Err(self.walk_refused()),
+        }
+    }
+
     /// What a walk of the key section answers where a rank is not there:
     /// the store's damage where a piece the walk reached failed its check,
     /// as a read meeting it answers (`PieceChecks::failed_damage`), and

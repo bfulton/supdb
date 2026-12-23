@@ -1116,10 +1116,18 @@ impl Db {
     /// one opened under a key a handle wrote made a piece open above over
     /// keys the shared table's pieces held beside it: partitions promoted
     /// from them did not tile, and a merge refused its own key.
-    pub(super) fn refresh_max_key(&mut self) {
-        self.max_key_stale = false;
+    ///
+    /// Whether it was: a segment whose last key does not read leaves
+    /// `max_key` stale and the store refusing (`seg_keys_lost`).
+    pub(super) fn refresh_max_key(&mut self) -> bool {
         let st = self.state();
-        let mut best = Db::max_seg_key(&st.segs);
+        let mut best = match Db::max_seg_key(&st.segs) {
+            Ok(best) => best,
+            Err(e) => {
+                self.seg_keys_lost(e);
+                return false;
+            }
+        };
         for t in st.frozen.iter().filter(|t| t.shared.is_some()) {
             for e in (0..t.len()).map(|i| t.entry(i)) {
                 let k = t.key_of(e);
@@ -1131,6 +1139,17 @@ impl Db {
         if best > self.max_key {
             self.max_key = best;
         }
+        self.max_key_stale = false;
+        true
+    }
+
+    /// A segment's last key that does not read, met where the writer asks
+    /// for the store's greatest: kept (`Db::lost`), since no write after it
+    /// can be told to be past every key the store holds.
+    #[cold]
+    #[inline(never)]
+    fn seg_keys_lost(&mut self, e: std::io::Error) -> std::io::Error {
+        self.keep(kept_answer(KEPT_KEYS, &e))
     }
 
     /// Whether a run of ordered ingest opens at `key`, a key above the
@@ -1285,20 +1304,14 @@ impl Db {
     }
 
     /// The greatest key any segment holds: the partitions' and pieces'
-    /// last keys.
-    pub(super) fn max_seg_key(segs: &[std::sync::Arc<Seg>]) -> Vec<u8> {
-        let mut best: Vec<u8> = Vec::new();
+    /// last keys. One that does not read is an error: a greatest key short
+    /// of it would take a put over a key the store holds for an append.
+    pub(super) fn max_seg_key(segs: &[std::sync::Arc<Seg>]) -> Result<Vec<u8>> {
+        let mut best: &[u8] = &[];
         for s in segs {
-            let b = s.raw();
-            if b.keys() > 0 {
-                if let Some(k) = b.key_at(b.keys() - 1) {
-                    if k > best.as_slice() {
-                        best = k.to_vec();
-                    }
-                }
-            }
+            best = best.max(s.last_key()?.unwrap_or_default());
         }
-        best
+        Ok(best.to_vec())
     }
 
     /// The greatest key any source holds: the partitions' and pieces' last
@@ -1307,15 +1320,15 @@ impl Db {
     /// log's frames a recovery replays over any run that opens after them.
     /// The open keeps the greatest key its replay applies instead, a
     /// delete's among them, and holds it to this in a checked build.
-    pub(super) fn max_key_of(segs: &[std::sync::Arc<Seg>], mem: &MemTable) -> Vec<u8> {
-        let mut best = Db::max_seg_key(segs);
+    pub(super) fn max_key_of(segs: &[std::sync::Arc<Seg>], mem: &MemTable) -> Result<Vec<u8>> {
+        let mut best = Db::max_seg_key(segs)?;
         for e in (0..mem.len()).map(|i| mem.entry(i)) {
             let k = mem.key_of(e);
             if k > best.as_slice() {
                 best = k.to_vec();
             }
         }
-        best
+        Ok(best)
     }
 
     /// Replace a key's values with one new value: a delete and an append in
@@ -1359,8 +1372,8 @@ impl Db {
     /// at or above every key any source holds, a tombstone's and a staged
     /// write's among them.
     pub(super) fn nothing_at(&mut self, key: &[u8]) -> bool {
-        if self.max_key_stale {
-            self.refresh_max_key();
+        if self.max_key_stale && !self.refresh_max_key() {
+            return false;
         }
         key > self.max_key.as_slice()
     }
@@ -2244,8 +2257,7 @@ impl Db {
         }
         self.note_dropped();
         self.close_direct_with_room()?;
-        self.recount_max_key();
-        Ok(())
+        self.recount_max_key()
     }
 
     /// Drop what is staged: every write since the last commit, as if none
@@ -2382,9 +2394,8 @@ impl Db {
         self.drop_blocks_for(10);
         self.set_mem(std::sync::Arc::new(fresh));
         self.mem_bytes = bytes;
-        self.recount_max_key();
         self.note_dropped();
-        Ok(())
+        self.recount_max_key()
     }
 
     /// The live table's committed writes made again in `fresh` from the
@@ -2498,17 +2509,12 @@ impl Db {
     /// (`max_key_of`).
     #[cold]
     #[inline(never)]
-    pub(super) fn recount_max_key(&mut self) {
+    pub(super) fn recount_max_key(&mut self) -> Result<()> {
         let st = self.state();
-        let mut best: Vec<u8> = Vec::new();
-        for s in st.segs.iter() {
-            let b = s.raw();
-            if let Some(k) = b.keys().checked_sub(1).and_then(|i| b.key_at(i)) {
-                if k > best.as_slice() {
-                    best = k.to_vec();
-                }
-            }
-        }
+        let mut best = match Db::max_seg_key(&st.segs) {
+            Ok(best) => best,
+            Err(e) => return Err(self.seg_keys_lost(e)),
+        };
         for t in st.frozen.iter().chain(std::iter::once(&st.mem)) {
             for e in (0..t.len()).map(|i| t.entry(i)) {
                 let k = t.key_of(e);
@@ -2519,6 +2525,7 @@ impl Db {
         }
         self.max_key = best;
         self.max_key_stale = false;
+        Ok(())
     }
 
     /// The open run's table takes no write from here on: no value goes
@@ -2588,8 +2595,7 @@ impl Db {
         if let Err(e) = self.close_direct_with_room() {
             return Err(self.keep_lost(e));
         }
-        self.recount_max_key();
-        Ok(())
+        self.recount_max_key()
     }
 
     /// What is staged made durable where it is going: the batch's records

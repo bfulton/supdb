@@ -7878,6 +7878,49 @@ fn damage_met_before_the_return_keeps_the_segment_checked_and_its_reads_refused(
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The first digit of `key-<n>` changed where the store in `d`, closed,
+/// keeps it beside `value-<n>`, in its one segment; the digit there before
+/// is `0`, which a second call with `to` puts back.
+fn set_key_digit(d: &std::path::Path, n: &str, to: &[u8; 1]) {
+    use std::io::{Seek, Write};
+    let value = format!("value-{n}");
+    let mut changed = 0;
+    for name in common::store_names(d) {
+        let path = d.join(&name);
+        if name.starts_with("wal")
+            || name.starts_with("manifest")
+            || name == "LOCK"
+            || !path.is_file()
+        {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let Some(value) = bytes
+            .windows(value.len())
+            .position(|w| w == value.as_bytes())
+        else {
+            continue;
+        };
+        let near = value.saturating_sub(64);
+        let Some(at) = bytes[near..value]
+            .windows(9)
+            .rposition(|w| w.starts_with(b"key-") && w[5..] == n.as_bytes()[1..])
+        else {
+            continue;
+        };
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(std::io::SeekFrom::Start((near + at) as u64 + 4))
+            .unwrap();
+        f.write_all(to).unwrap();
+        changed += 1;
+    }
+    assert_eq!(changed, 1, "the piece's key found and changed");
+}
+
+fn change_key(d: &std::path::Path, n: &str) {
+    set_key_digit(d, n, b"1");
+}
+
 /// A store whose one segment is a level-0 piece, written under
 /// `AtFirstRead` and dropped unclosed after its seal (a close flushes, and
 /// a flush would promote it): the next flush of a store reopened over it
@@ -7911,35 +7954,35 @@ fn lone_piece_store(name: &str, damage: bool) -> (std::path::PathBuf, Options) {
     assert_eq!(db.levels(), (0, 1), "premise: a seal leaves a piece");
     drop(db);
     if damage {
-        let mut damaged = 0;
-        for n in common::store_names(&d) {
-            if n.starts_with("wal") || n.starts_with("manifest") || n == "LOCK" {
-                continue;
-            }
-            let path = d.join(&n);
-            if !path.is_file() {
-                continue;
-            }
-            let bytes = std::fs::read(&path).unwrap();
-            let Some(value) = bytes.windows(11).position(|w| w == b"value-01501") else {
-                continue;
-            };
-            let near = &bytes[value.saturating_sub(64)..value];
-            if let Some(at) = near
-                .windows(9)
-                .rposition(|w| w == b"key-01501")
-                .map(|i| value.saturating_sub(64) + i)
-            {
-                use std::io::{Seek, Write};
-                let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-                f.seek(std::io::SeekFrom::Start(at as u64 + 4)).unwrap();
-                f.write_all(b"1").unwrap();
-                damaged += 1;
-            }
-        }
-        assert_eq!(damaged, 1, "the piece's key found and changed");
+        change_key(&d, "01501");
     }
     (d, o)
+}
+
+/// Checked as it is read, an open reads each segment's last key, for the
+/// store's greatest: one that does not read refuses the store by its
+/// segment and its piece, as a first key does, and the store that reads
+/// whole again holds every key. Taken for a segment with no key, a put over
+/// a key the store holds went for an append, and a flush's promotion closed
+/// the partition's fence below keys it held.
+#[test]
+fn an_open_refuses_a_segment_whose_last_key_does_not_read() {
+    let (d, o) = lone_piece_store("first-read-last-key", false);
+    change_key(&d, "02999");
+    let e = Db::open(&d, o.clone())
+        .err()
+        .expect("the open takes a store whose greatest key does not read");
+    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+    set_key_digit(&d, "02999", b"0");
+    let db = Db::open(&d, o).unwrap();
+    for k in 0..3000u32 {
+        assert_eq!(
+            read_vec(&db, format!("key-{k:05}").as_bytes()),
+            vec![format!("value-{k:05}").into_bytes()]
+        );
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A failed piece is the store's to answer, whatever becomes of the

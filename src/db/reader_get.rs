@@ -71,7 +71,8 @@ impl Reader {
     /// key, taken as a fence, must lie strictly above what came before it
     /// (the partition's last key, then the previous piece's last key) and
     /// inside the range. Returns each piece's fence boundary, or `None` when
-    /// something overlaps and a merge is what is needed.
+    /// something overlaps, or a piece's first or last key does not read, and
+    /// a merge is what is needed: it refuses a damaged input by its name.
     pub(super) fn promotion_chain(
         &self,
         range: &Fence,
@@ -81,22 +82,6 @@ impl Reader {
         if pieces.is_empty() {
             return None;
         }
-        let first_of = |si: usize| -> Option<Vec<u8>> {
-            let b = self.segs()[si].raw();
-            if b.keys() == 0 {
-                None
-            } else {
-                b.key_at(0).map(|k| k.to_vec())
-            }
-        };
-        let last_of = |si: usize| -> Option<Vec<u8>> {
-            let b = self.segs()[si].raw();
-            if b.keys() == 0 {
-                None
-            } else {
-                b.key_at(b.keys() - 1).map(|k| k.to_vec())
-            }
-        };
         // An empty piece has nothing to promote; leave it to the merge.
         if pieces.iter().any(|&si| self.segs()[si].blob.keys() == 0) {
             self.z_refused("promotion: an empty piece");
@@ -114,11 +99,32 @@ impl Reader {
             ));
             return None;
         }
-        pieces.sort_by_key(|&si| first_of(si));
+        // Each piece's first and last key, in the order of the first.
+        let mut ends = Vec::with_capacity(pieces.len());
+        for &si in pieces.iter() {
+            let s = &self.segs()[si];
+            match (s.first_key(), s.last_key()) {
+                (Ok(Some(first)), Ok(last)) => {
+                    ends.push((first.to_vec(), last.map(<[u8]>::to_vec), si))
+                }
+                (first, last) => {
+                    self.z_refused(&format!(
+                        "promotion: an end of {} does not read: {:?} {:?}",
+                        s.name,
+                        first.err(),
+                        last.err()
+                    ));
+                    return None;
+                }
+            }
+        }
+        ends.sort();
+        for (at, (_, _, si)) in pieces.iter_mut().zip(&ends) {
+            *at = *si;
+        }
         let mut bounds = Vec::with_capacity(pieces.len());
         let mut prev_last: Option<Vec<u8>> = floor;
-        for &si in pieces.iter() {
-            let first = first_of(si)?;
+        for (first, last, si) in ends {
             // Strictly above everything before it: the fence that opens
             // at the piece's first key above the last key before it.
             if prev_last.as_ref().is_some_and(|pl| *pl >= first) {
@@ -172,7 +178,7 @@ impl Reader {
                 }
             };
             bounds.push(b);
-            prev_last = last_of(si);
+            prev_last = last;
         }
         Some(bounds)
     }

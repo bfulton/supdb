@@ -3060,13 +3060,15 @@ impl Maint {
                 rest.push(f);
                 continue;
             }
-            // The partition's last key, or nothing if it is empty.
-            let floor: Option<Vec<u8>> = {
-                let b = self.segs()[pi].raw();
-                if b.keys() == 0 {
-                    None
-                } else {
-                    b.key_at(b.keys() - 1).map(|k| k.to_vec())
+            // The partition's last key, or nothing if it is empty: one that
+            // does not read leaves the range to the merge, which refuses a
+            // damaged input by its name.
+            let floor: Option<Vec<u8>> = match self.segs()[pi].last_key() {
+                Ok(k) => k.map(<[u8]>::to_vec),
+                Err(e) => {
+                    self.z_refused(&format!("promotion: {e}"));
+                    rest.push(f);
+                    continue;
                 }
             };
             // Counted before the renames, which change the fences the
@@ -3396,6 +3398,9 @@ impl Maint {
             let seg = std::sync::Arc::new(seg);
             replaced.push((std::mem::replace(&mut segs[si], seg.clone()), seg));
         }
+        // A promotion decided over a file that did not read is not named,
+        // as a merge's outputs are not (`compact_run`).
+        vault::check(&self.dir)?;
         self.dir_sync()?;
         self.rank_before_publish(&segs)?;
         Ok(Linked { segs, replaced })

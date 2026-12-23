@@ -944,13 +944,16 @@ pub(super) const KEPT_PREFIX: &str =
 /// What failed, as a kept failure names it: the log's sync or a write of
 /// it that could not be put back (`Db::keep_lost`); a seal's step
 /// (`Maint::stop_seals`); a manifest slot's write or fdatasync; any other
-/// sync or barrier, which `vault` marks (`vault::SyncFailed`); and the
-/// segment work's thread, gone (`Db::go_away`).
+/// sync or barrier, which `vault` marks (`vault::SyncFailed`); a segment's
+/// greatest key, without which no write is known to be past every key
+/// (`Db::seg_keys_lost`); and the segment work's thread, gone
+/// (`Db::go_away`).
 pub(super) const KEPT_LOG: &str =
     "the log may not hold what the store acknowledged after a device error";
 pub(super) const KEPT_SEAL: &str = "a seal failed to make its segments durable";
 pub(super) const KEPT_SLOT: &str = "a manifest slot failed to be written and synced";
 pub(super) const KEPT_SYNC: &str = "a sync of the store's files failed";
+pub(super) const KEPT_KEYS: &str = "a segment's greatest key does not read";
 pub(super) const KEPT_GONE: &str = "the store's segment work has stopped";
 
 /// A kept answer again, for the next call (`Db::lost`): `io::Error` is

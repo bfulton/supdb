@@ -2265,7 +2265,7 @@ impl Db {
         // the run's open checked it (`Seg::below_fence`): read and merged
         // from where its keys lie. Nothing is written for it here.
         let widened = if segs.iter().any(|s| s.below_fence) {
-            Db::widen_below_fence(&mut segs)
+            Db::widen_below_fence(&mut segs)?
         } else {
             0
         };
@@ -2437,10 +2437,10 @@ impl Db {
         let segs_tombs = segs.iter().any(|s| s.tombs);
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
-        let max_key = Db::max_seg_key(&segs).max(replay_max);
+        let max_key = Db::max_seg_key(&segs)?.max(replay_max);
         debug_assert_eq!(
             max_key,
-            Db::max_key_of(&segs, &mem),
+            Db::max_key_of(&segs, &mem)?,
             "the greatest key the replay applied is not the table's greatest"
         );
         let ntables = segs.len();
