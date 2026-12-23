@@ -3601,6 +3601,8 @@ impl Supdb {
                 zpages_auto: true,
                 zdropraw: Some(false),
                 zlandpct: Some(0),
+                settleevery: Some(false),
+                settlebuilds: Some(false),
                 ..Policy::default()
             },
         )
@@ -3616,6 +3618,8 @@ impl Supdb {
                 zpages_auto: true,
                 zdropraw: Some(false),
                 zlandpct: Some(0),
+                settleevery: Some(false),
+                settlebuilds: Some(false),
                 ..Policy::default()
             },
         )
@@ -3632,8 +3636,6 @@ impl Supdb {
                 budget: 256 << 20,
                 tofit: true,
                 notrim: true,
-                zdropraw: Some(false),
-                zlandpct: Some(0),
                 ..Policy::default()
             },
         )
@@ -14464,11 +14466,9 @@ mod tests {
                 g.scan_cache_bytes, budget,
                 "{name}: the one option, the budget"
             );
-            assert_eq!(
-                (g.zpages, g.forms_to_fit),
-                (b.zpages, b.forms_to_fit),
-                "{name}: the rest as the default's"
-            );
+            let mut rest = g.clone();
+            rest.scan_cache_bytes = b.scan_cache_bytes;
+            assert_eq!(moved_options(&rest, b), [""; 0], "{name}: the rest");
             drop(arm);
         }
         for (name, make, raw) in [
@@ -15247,6 +15247,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The options two stores were opened with that differ, each as its
+    /// line of `a`'s: every field, so an arm said to move one option is held
+    /// to the whole of the rest.
+    fn moved_options(a: &supdb::Options, b: &supdb::Options) -> Vec<String> {
+        let (a, b) = (format!("{a:#?}"), format!("{b:#?}"));
+        assert_eq!(a.lines().count(), b.lines().count());
+        a.lines()
+            .zip(b.lines())
+            .filter(|(x, y)| x != y)
+            .map(|(x, _)| x.trim().to_string())
+            .collect()
+    }
+
     /// The three arms that take a part of `supdb-cache256tofit` away
     /// (`supdb-cache256tofitnotrim`, `...noshed`, `...nosweep`) are
     /// `supdb-cache256tofit` with that part's option alone changed: each
@@ -15307,15 +15320,11 @@ mod tests {
                 name.ends_with(named[0]),
                 "{name}: the part off is {named:?}"
             );
-            if a.forms_trim_bytes != 0 {
-                assert_eq!(a.forms_trim_bytes, b.forms_trim_bytes, "{name}");
-            }
-            assert!(a.forms_to_fit && b.forms_to_fit, "{name}: kept to fit");
-            assert_eq!(a.scan_cache_bytes, b.scan_cache_bytes, "{name}: the budget");
-            assert_eq!(a.scan_block_cache, b.scan_block_cache, "{name}");
-            assert_eq!(a.commit_forms, b.commit_forms, "{name}");
-            assert_eq!(a.scan_cache_ahead, b.scan_cache_ahead, "{name}");
-            assert_eq!(a.upkeep, b.upkeep, "{name}");
+            let mut rest = a.clone();
+            rest.forms_trim_bytes = b.forms_trim_bytes;
+            rest.forms_fit_shed = b.forms_fit_shed;
+            rest.forms_fit_sweep = b.forms_fit_sweep;
+            assert_eq!(moved_options(&rest, &b), [""; 0], "{name}: the rest");
             drop(arm);
             // The dispatch opens the arm by its name.
             let opened_d = root.join(format!("{name}-open"));
