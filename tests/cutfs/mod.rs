@@ -1485,7 +1485,26 @@ pub unsafe extern "C" fn close(fd: c_int) -> c_int {
         });
     }
     // SAFETY: the call's own argument.
-    ret_int(unsafe { libc::syscall(libc::SYS_close, fd) })
+    ret_int(unsafe { close_for_real(fd) })
+}
+
+#[cfg(not(supdb_tsan))]
+unsafe fn close_for_real(fd: c_int) -> libc::c_long {
+    // SAFETY: the call's own argument.
+    unsafe { libc::syscall(libc::SYS_close, fd) }
+}
+
+/// Through the thread sanitizer's own `close`, which this layer's stands in
+/// front of: it holds what was done to a descriptor by its number until the
+/// number is closed, and one closed behind its back and given out again is a
+/// race to it.
+#[cfg(supdb_tsan)]
+unsafe fn close_for_real(fd: c_int) -> libc::c_long {
+    extern "C" {
+        fn __interceptor_close(fd: c_int) -> c_int;
+    }
+    // SAFETY: as `close`, which it is.
+    libc::c_long::from(unsafe { __interceptor_close(fd) })
 }
 
 fn ret_int(r: c_long) -> c_int {

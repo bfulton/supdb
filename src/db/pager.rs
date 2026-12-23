@@ -3651,10 +3651,11 @@ impl Drop for PlainBuf {
 
 /// The mapping of `cap` bytes at `at` grown to `to`, its first `len` bytes
 /// kept: its pages moved where the kernel can (`mremap`), and elsewhere
-/// copied into a new mapping and the old one given back.
+/// copied into a new mapping and the old one given back, as under the
+/// thread sanitizer (`blocks::regrow`).
 #[cfg(feature = "cipher")]
 fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(supdb_tsan)))]
     {
         // SAFETY: a mapping of `cap` bytes this module made, moved whole.
         let p = unsafe { libc::mremap(at.cast(), cap, to, libc::MREMAP_MAYMOVE) };
@@ -3667,7 +3668,7 @@ fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
         let _ = len;
         p.cast()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(supdb_tsan))))]
     {
         let p = plain_map(to);
         // SAFETY: `len` bytes written at `at`, into a fresh mapping of

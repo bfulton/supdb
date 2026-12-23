@@ -1097,6 +1097,10 @@ unsafe impl Sync for BlockPool {}
 /// old one freed. A block the kernel or the allocator will not give is
 /// `alloc`'s error, with `p` left as it was, still the caller's.
 ///
+/// Copied under the thread sanitizer (`supdb_tsan`), which does not see a
+/// mapping moved: it takes the first write of one that lands where a file's
+/// was unmapped for a race with that mapping.
+///
 /// # Safety
 /// `p` came from `alloc` or `regrow` with `old` and this `mapped`, `used`
 /// is no more than `old`, and nothing reads `p` after a success.
@@ -1108,7 +1112,7 @@ pub(crate) unsafe fn regrow(
     mapped: bool,
 ) -> std::io::Result<*mut u8> {
     debug_assert!(new > old && used <= old, "a block grown");
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(supdb_tsan)))]
     {
         if maps(old, mapped) && maps(new, mapped) {
             // SAFETY: `p` is a mapping of `old` bytes made by `map` or by
