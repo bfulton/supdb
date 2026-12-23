@@ -313,17 +313,6 @@ impl Reader {
         }
     }
 
-    /// The advice of a scan long enough to want readahead, from `from`: the
-    /// phase, and the segments it reads first. Each partition after them is
-    /// asked of as the walk enters it (`scan_enters`).
-    #[cold]
-    #[inline(never)]
-    pub(super) fn advise_scan(&self, from: &[u8]) {
-        self.advise(false);
-        let np = self.state().parts;
-        self.scan_enters(np, self.first_reaching(np, from), true);
-    }
-
     /// Which phase the store advises its segment mappings by: `true` is
     /// reads far apart, which are advised `MADV_RANDOM` but while the page
     /// cache has room standing unused for what they bring in
@@ -3372,11 +3361,7 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<usize> {
-        if self.scan_wants_readahead(span) {
-            self.advise_scan(from);
-        } else {
-            self.advise(true);
-        }
+        self.advise(!self.scan_wants_readahead(span));
         // `Prefetch` never changes mode, so `advise` above is a no-op for it.
         // Instead the segments are told exactly which value bytes this scan
         // will walk, before it walks them. Errors are dropped: a plan that

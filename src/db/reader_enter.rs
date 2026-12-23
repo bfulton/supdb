@@ -1521,6 +1521,16 @@ impl Reader {
         }
     }
 
+    /// Partition `pi` entered by a scan's walk, `first` where the scan
+    /// begins there: one test of the store's word, which says a phase of
+    /// long scans in no fill.
+    #[inline(always)]
+    pub(super) fn scan_enter(&self, np: usize, pi: usize, first: bool) {
+        if self.shared.advice.load(AtomicOrdering::Relaxed) & (ADVICE_FAR | ADVICE_FILL) == 0 {
+            self.scan_enters(np, pi, first);
+        }
+    }
+
     /// The segments a long scan reads as it enters partition `pi`, left the
     /// kernel's advice: the partition, and the pieces over it. Each is
     /// opened advised for reads far apart, so a scan advises what it walks
@@ -1545,6 +1555,13 @@ impl Reader {
             &[]
         };
         let part = self.segs()[..np].get(pi);
+        // Left it already, by this scan's word or another's: no lock. One
+        // being put back meanwhile is so for a phase that has ended, and the
+        // next long scan leaves it the advice again.
+        let left = |s: &std::sync::Arc<Seg>| s.near.load(AtomicOrdering::Relaxed);
+        if part.is_none_or(left) && pieces.iter().all(left) {
+            return;
+        }
         let mut near = self.shared.near();
         if self.shared.advice.load(AtomicOrdering::Relaxed) & (ADVICE_FAR | ADVICE_FILL) != 0 {
             return;

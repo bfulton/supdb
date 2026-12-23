@@ -167,3 +167,44 @@ fn a_scan_asks_one_segment_whether_a_piece_stands() {
     }
     assert!(parts[1] >= 8 * parts[0].max(1), "premise: {parts:?}");
 }
+
+/// A walk that asked the store's word in a phase of long scans, and found
+/// the phase ended or a fill begun by the time it holds the list, advises
+/// nothing and lists nothing: the look that puts back what is listed may
+/// have been and gone.
+#[test]
+fn a_phase_ended_before_the_list_is_held_advises_nothing() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-phase-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    db.append(b"key", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    let np = r.state().parts;
+    assert!(np >= 1, "premise: a partition");
+    let left = || {
+        r.scan_enters(np, 0, true);
+        let listed = r.shared.near().len();
+        assert_eq!(
+            r.segs()[0].near.load(AtomicOrdering::Relaxed),
+            listed == 1,
+            "listed is left"
+        );
+        listed
+    };
+    let word = &r.shared.advice;
+    for ended in [ADVICE_FAR, ADVICE_FILL, ADVICE_FAR | ADVICE_FILL] {
+        word.store(ended, AtomicOrdering::Relaxed);
+        assert_eq!(left(), 0, "{ended}");
+    }
+    word.store(0, AtomicOrdering::Relaxed);
+    assert_eq!(left(), 1, "in the phase");
+    word.store(ADVICE_FAR, AtomicOrdering::Relaxed);
+    r.far_again();
+    assert_eq!(r.shared.near().len(), 0, "put back");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

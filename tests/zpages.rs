@@ -5280,6 +5280,23 @@ fn phase_changes(keys: usize, cache: bool, pieces: bool) -> PhaseChange {
     assert_eq!(near(), 0, "a phase ended under the scan");
     drop(other);
     drop(r);
+    // A piece that lands over what scans have walked is asked of by the next
+    // scan of the phase, and it alone.
+    let long = |db: &Db| {
+        let r = db.reader().unwrap();
+        let before = db.zpage_counts().seg_advices;
+        r.scan(&spaced_key(100), 1_300, common::kv(&mut |_, _| ()))
+            .unwrap();
+        db.zpage_counts().seg_advices - before
+    };
+    assert_eq!(long(&db), walked, "a phase of scans again");
+    db.append(&spaced_key(200), b"landed");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (parts, l0 + 1), "premise: a piece landed");
+    assert_eq!(long(&db), 1, "the piece landed since");
+    assert_eq!(long(&db), 0, "and once");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
     PhaseChange {
