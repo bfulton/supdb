@@ -5446,6 +5446,55 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A log file left under the header of its last life, which a crash at the
+/// rotation that recycled it leaves (`Options::recycle_wal`): it holds
+/// nothing of its own, and says of the file before it what that life's
+/// said. The open begins it again saying what it found, that nothing synced
+/// the file before it, so a power cut that keeps the commits after and
+/// loses that file's tail reads as the log ending there.
+#[test]
+fn a_log_file_under_its_last_lifes_header_is_begun_again() {
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        direct_ingest: false,
+        ..common::files(base())
+    };
+    // The last life: a log of another store's first file, which says that
+    // everything before it was synced.
+    let other = scratch("dur-stale-header-other");
+    let mut db = Db::create(&other, opts.clone()).unwrap();
+    put_commit(&mut db, "old", "old").unwrap();
+    db.crash();
+    let old = std::fs::read(other.join("wal-00000000")).unwrap();
+    let _ = std::fs::remove_dir_all(&other);
+
+    let d = scratch("dur-stale-header");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    put_commit(&mut db, "k0", "v0").unwrap();
+    assert!(db.wal_unsynced(), "premise: nothing synced");
+    db.crash();
+    std::fs::write(d.join("wal-00000001"), &old).unwrap();
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    assert!(read_vec(&db, b"old").is_empty(), "another life's frames");
+    reads(&db, "k0", "v0", "replayed");
+    put_commit(&mut db, "k1", "v1").unwrap();
+    assert!(
+        db.wal_durable().0.ends_with("wal-00000001"),
+        "premise: the commit went to the recycled file"
+    );
+    db.crash();
+    // The power cut: the first file's frames gone, the second's kept.
+    let first = std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.join("wal-00000000"))
+        .unwrap();
+    first.set_len(24).unwrap();
+    let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("only unsynced commits were lost: {e}"));
+    assert!(whole(&db).is_empty(), "the log ends where the loss begins");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A zero header over a first sector that still holds frames is not a
 /// page a power cut lost -- the page would have gone whole -- but bytes
 /// changed on the device, under acknowledged commits: refused, in words,

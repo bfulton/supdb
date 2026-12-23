@@ -5586,7 +5586,7 @@ fn a_wal_header_torn_by_power_loss_opens_and_is_rewritten() {
     // written and not synced -- nothing in it has, until the first commit
     // into it. A power loss there leaves a prefix of the header, and the
     // store must open on its segments alone, then write a whole header
-    // before appending. The crash experiment tears exactly this in a third
+    // before appending, page 0's behind the file's own. The crash experiment tears exactly this in a third
     // of its trials; this is the one-shot version.
     let d = scratch("torn-header");
     let opts = Options {
@@ -5617,7 +5617,8 @@ fn a_wal_header_torn_by_power_loss_opens_and_is_rewritten() {
     }
     db.flush().unwrap();
     drop(db);
-    for (round, cut) in [0u64, 1, 3, 7].into_iter().enumerate() {
+    // Inside the file's own header, at its end, and inside page 0's.
+    for (round, cut) in [0u64, 1, 3, 7, 8, 9, 23].into_iter().enumerate() {
         let live = newest_wal(&d);
         assert_eq!(
             std::fs::metadata(&live).unwrap().len(),

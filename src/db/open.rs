@@ -2339,8 +2339,9 @@ impl Db {
                     && (!cut || wal_opened.last() == Some(&(wal_id, valid_len))),
             "the live log appended from where its walk ended, its cut synced"
         );
-        // A header written now, over a file replay found without one, says
-        // whether a file before it is loose.
+        // A header written now, over a file replay found without one or
+        // with nothing behind another's, says whether a file before it is
+        // loose.
         let kind = if loose_wals.is_empty() {
             WAL_CHAINED
         } else {

@@ -278,6 +278,31 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
     );
 }
 
+/// A spare taken as the next log file has its new header before it has the
+/// log's name: where the rename fails, or a process dies before it, the
+/// last life's header stands under no log file's name.
+#[test]
+fn a_recycled_file_is_headed_before_it_is_named() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-walhead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (spare, path) = (dir.join("spare-00000001"), dir.join("wal-00000007"));
+    // A directory under the log's name: the rename onto it fails.
+    std::fs::create_dir_all(&path).unwrap();
+    let link = || vault::Link::from([0; 16]);
+    drop(Wal::create(&spare, 1, WAL_CHAINED, 0, link()).unwrap());
+    let kind = |p: &Path| wal_kind(&std::fs::read(p).unwrap());
+    assert_eq!(kind(&spare), Some(WAL_CHAINED), "premise: the last life's");
+    let e = Wal::recycle(&spare, &path, 7, WAL_LOOSE, 0, link()).err();
+    assert!(e.is_some(), "premise: the rename failed");
+    assert_eq!(kind(&spare), Some(WAL_LOOSE), "headed before it was named");
+    std::fs::remove_dir(&path).unwrap();
+    let wal = Wal::recycle(&spare, &path, 7, WAL_LOOSE, 0, link()).unwrap();
+    assert!(wal.loose && !spare.exists());
+    assert_eq!(kind(&path), Some(WAL_LOOSE));
+    drop(wal);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// An open under a cipher cuts the frames it holds back to their last
 /// whole batch (`wal_whole_end`), a pass of checksums over every one of
 /// them, only where a record may stand past where the log's records

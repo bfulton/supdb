@@ -1997,6 +1997,54 @@ fn a_crash_and_a_copy_open_as_what_was_committed() {
     holds(&db, n);
 }
 
+/// A sealed log's file cut inside its header or page 0's, as a power cut
+/// leaves one a rotation had just begun (the twin in the clear is
+/// `tests/db.rs`'s `a_wal_header_torn_by_power_loss_opens_and_is_rewritten`):
+/// the store opens on its segments, and the commits after it are logged
+/// behind headers written whole.
+#[test]
+fn a_sealed_log_cut_inside_its_headers_opens_and_is_begun_again() {
+    let dir = common::scratch_name("torn-sealed-header");
+    let opts = || Options {
+        encryption: Encryption::Cipher(cipher(23)),
+        seal_rotates_wal: true,
+        recycle_wal: false,
+        direct_ingest: false,
+        ..small()
+    };
+    let live = || {
+        let n = names(&dir)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-"))
+            .max();
+        dir.join(n.expect("a log file"))
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    drop(db);
+    // The sealed header is 108 bytes, and page 0's 16 stand behind it.
+    for cut in [107u64, 108, 109, 123] {
+        let log = live();
+        let f = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 108 + 16, "both headers alone");
+        f.set_len(cut).unwrap();
+        drop(f);
+        let mut db = Db::open(&dir, opts()).unwrap();
+        assert_eq!(db.count(b"k").unwrap(), 1, "cut {cut}");
+        let key = format!("after{cut}");
+        db.append(key.as_bytes(), b"x");
+        db.commit().unwrap();
+        drop(db);
+        let mut db = Db::open(&dir, opts()).unwrap();
+        assert_eq!(db.count(key.as_bytes()).unwrap(), 1, "cut {cut}: reopened");
+        // Sealed, so that the next cut meets a log of its headers again.
+        db.flush().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store under a cipher recycles its log's files (`Options::recycle_wal`):
 /// a file a durable segment has retired is kept under a spare's name and
 /// renamed to be the next log, written in place over its last life's

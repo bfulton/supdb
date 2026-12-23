@@ -1264,8 +1264,10 @@ impl Wal {
         Ok(())
     }
 
-    /// Take a retired file as the new WAL: rename it into place and write a
-    /// fresh header over its old one. Everything after the header is the
+    /// Take a retired file as the new WAL: write a fresh header over its
+    /// old one and rename it into place, in that order, so that a process
+    /// that dies between the two leaves no log file under a header of
+    /// another kind than its own. Everything after the header is the
     /// previous life's frames, written under another id, and is overwritten
     /// as this life appends; replay stops at the first frame whose CRC does
     /// not verify under this id. Another id, since a spare is a file this
@@ -1281,7 +1283,9 @@ impl Wal {
     /// is the journal's and the header's bytes are the page cache's, so a
     /// crash can leave the log's name on the last life's header, whole: a
     /// key wrapped for another file, which an open reads as a log with
-    /// nothing in it (`replay`), as a plain log's old header reads.
+    /// nothing in it (`replay`). A plain log's old header names no file, so
+    /// its kind may be another than this rotation's: an open that finds
+    /// nothing behind it begins the file again (`open_append`).
     ///
     /// A spare of an unpaged kind is cut to nothing first: in its bytes a
     /// caller's value can stand where a page header does, and hold one
@@ -1316,69 +1320,15 @@ impl Wal {
                 vault::open_write(spare)?.set_len(0)?;
             }
         }
-        if let (Some(enc), head) = Wal::begin(path, id, kind, durable, link)? {
-            let mut file = vault::open_write(spare)?;
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(&head)?;
-            vault::rename(spare, path)?;
-            return Ok(Wal {
-                #[cfg(feature = "cipher")]
-                record_max: RECORD_MAX,
-                file,
-                path: path.to_path_buf(),
-                id,
-                paged: true,
-                durable,
-                handed: durable,
-                #[cfg(feature = "cipher")]
-                laid: Vec::new(),
-                pages: 0,
-                named: (0, durable),
-                tail: head[head.len() - WAL_PAGE_HEAD..].to_vec(),
-                seq: 0,
-                pending: Vec::new(),
-                batch_at: 0,
-                held_from: 0,
-                touched: 0,
-                marks: std::collections::VecDeque::new(),
-                hold: None,
-                frameless: false,
-                unframed_staged: 0,
-                held_dropped: 0,
-                held_spilled: 0,
-                spills: 0,
-                written: head.len() as u64,
-                synced: 0,
-                seed: wal_seed(id),
-                loose: kind != WAL_CHAINED,
-                after_run: kind == WAL_LOOSE_RUN,
-                dropped: 0,
-                head: head.len() as u64,
-                enc: Some(enc),
-                #[cfg(feature = "cipher")]
-                sealed: Vec::new(),
-                fail_next: None,
-                fail_cut: false,
-                #[cfg(feature = "cipher")]
-                fail_record: None,
-                heads: Vec::new(),
-                stray: false,
-                extent: 0,
-                pads: false,
-                ahead: 0,
-                ahead_run: 0,
-                cap: 0,
-                ahead_writes: 0,
-                ahead_wait_ns: 0,
-            });
-        }
-        vault::rename(spare, path)?;
-        let mut file = vault::open_write(path)?;
-        let (_, head) = Wal::begin(path, id, kind, durable, link)?;
-        let extent = file.len()?;
+        let (enc, head) = Wal::begin(path, id, kind, durable, link)?;
+        let mut file = vault::open_write(spare)?;
+        // A plain log's writes are padded into what the last life wrote; a
+        // sealed one's are records, which nothing pads.
+        let extent = if enc.is_some() { 0 } else { file.len()? };
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&head)?;
-        let wal = Wal {
+        vault::rename(spare, path)?;
+        Ok(Wal {
             #[cfg(feature = "cipher")]
             record_max: RECORD_MAX,
             file,
@@ -1411,14 +1361,14 @@ impl Wal {
             after_run: kind == WAL_LOOSE_RUN,
             dropped: 0,
             extent,
-            pads: true,
+            pads: enc.is_none(),
             ahead: 0,
             ahead_run: 0,
             cap: 0,
             ahead_writes: 0,
             ahead_wait_ns: 0,
             head: head.len() as u64,
-            enc: None,
+            enc,
             #[cfg(feature = "cipher")]
             sealed: Vec::new(),
             fail_next: None,
@@ -1427,8 +1377,7 @@ impl Wal {
             fail_record: None,
             heads: Vec::new(),
             stray: false,
-        };
-        Ok(wal)
+        })
     }
 
     /// Pre-write the file `ahead` past a write's end, up to `cap`
@@ -1462,9 +1411,11 @@ impl Wal {
     }
 
     /// Reopen a WAL for appending at `seq`, after replay has truncated it to
-    /// its last commit frame. A file that does not exist yet, or that
-    /// replay read as a lost header and cut to nothing, gets a header of
-    /// `kind` so the next replay finds one.
+    /// its last commit frame. A file that does not exist yet, one that
+    /// replay read as a lost header and cut to nothing, one cut inside its
+    /// header or page 0's, and a plain one that holds nothing under a
+    /// header of another kind, get a header of `kind` so the next replay
+    /// finds one.
     ///
     /// `settled` says that what the file holds needs no sync: replay
     /// applied none of its frames, every one of them covered by the
@@ -1516,12 +1467,30 @@ impl Wal {
             let paged = kind & WAL_PAGED != 0;
             let head = wal_sealed_len(&e) as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
             let bare = written <= head;
-            if bare && matches!((after, e.link()), (Some(w), Some(l)) if l != w) {
+            // Or one cut inside page 0's header, which is begun again too.
+            if written < head || bare && matches!((after, e.link()), (Some(w), Some(l)) if l != w) {
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 written = 0;
             } else {
                 sealed = Some((e, kind, head));
+            }
+        }
+        // A plain file's header, read ahead of its use below. A file cut
+        // inside it, page 0's among it, is begun again; and so is one that
+        // holds nothing behind a header of another kind than this open
+        // worked out: the last life's, left under this file's name by a
+        // crash at the rotation that recycled it (`recycle`).
+        let mut plain = [0u8; WAL_MAGIC.len()];
+        if written > 0 && sealed.is_none() {
+            file.seek(SeekFrom::Start(0))?;
+            let whole = file.read_exact(&mut plain).is_ok();
+            let page = if wal_paged(&plain) { WAL_PAGE_HEAD } else { 0 };
+            let len = (WAL_MAGIC.len() + page) as u64;
+            if !whole || written < len || (written == len && wal_kind(&plain) != Some(kind)) {
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                written = 0;
             }
         }
         let loose;
@@ -1556,12 +1525,9 @@ impl Wal {
         } else {
             // The kind replay accepted, kept so a sync by policy knows
             // whether the header is to be rewritten chained.
-            let mut h = [0u8; 8];
-            file.seek(SeekFrom::Start(0))?;
-            file.read_exact(&mut h)?;
-            loose = matches!(wal_kind(&h), Some(WAL_LOOSE | WAL_LOOSE_RUN));
-            after_run = wal_kind(&h) == Some(WAL_LOOSE_RUN);
-            paged = wal_paged(&h);
+            loose = matches!(wal_kind(&plain), Some(WAL_LOOSE | WAL_LOOSE_RUN));
+            after_run = wal_kind(&plain) == Some(WAL_LOOSE_RUN);
+            paged = wal_paged(&plain);
             if paged {
                 head += WAL_PAGE_HEAD as u64;
             }
