@@ -457,7 +457,14 @@ pub struct MmapBytes {
 // mapping, which lends only what its pager has checked". A third kind that
 // answered `None` there would be read as authenticated whether or not it
 // checks anything, so a third kind is given its own answer in both.
+//
+// The tag is a word of its own. Folded into the values an `Arc` never has,
+// it leaves the source no more spare values than a segment's other fields
+// have, the compiler lays the segment's reader out behind them
+// (`Seg::blob`), and every read adds the reader's place to the segment's
+// address before it calls it.
 #[cfg(not(target_family = "wasm"))]
+#[repr(u64)]
 enum Own {
     Map(std::sync::Arc<Mapped>),
     Paged(std::sync::Arc<dyn Paging>),
