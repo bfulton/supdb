@@ -620,7 +620,7 @@ fn a_partition_takes_a_former_name_that_still_stands() {
         let segs = live_of(m);
         assert!(m.link_name(&segs[0], &segs[1]).is_err());
         assert!(vault::exists(m.dir.join(&segs[1])));
-        assert!(m.join_ranges()?);
+        assert!(m.join_ranges(true)?);
         Ok(())
     })
     .unwrap();
@@ -633,15 +633,69 @@ fn a_partition_takes_a_former_name_that_still_stands() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Beside a load the last partition keeps its lower fence, at which the
+/// load's pieces are cut: an empty range below it goes to the partition
+/// below, and the last itself, empty, waits for a flush.
+#[test]
+fn the_last_partition_takes_and_gives_no_range_beside_a_load() {
+    for emptied in [200..400, 400..600] {
+        let d = std::env::temp_dir().join(format!(
+            "supdb-next-promote-last-{}-{}",
+            emptied.start,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            publish_in_background: false,
+            join_partitions: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for from in [0, 200, 400] {
+            piece(&mut db, from);
+            db.flush().unwrap();
+        }
+        for k in emptied.clone() {
+            db.delete(&key(k));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.levels(), (3, 0), "premise");
+        let fences =
+            |m: &Maint| -> Vec<Vec<u8>> { m.segs().iter().map(|s| s.lo.clone()).collect() };
+        db.with_maint(|m| {
+            m.r.opts.join_partitions = true;
+            let _op = m.op();
+            let (before, bytes) = (fences(m), m.opts.seal_bytes);
+            // No partition of the three is small, so that none is merged.
+            m.r.opts.seal_bytes = 1;
+            let given = m.join_ranges(false)?;
+            let last = emptied.start == 400;
+            assert_eq!(given, !last);
+            let kept = if last { vec![0, 1, 2] } else { vec![0, 2] };
+            let want: Vec<Vec<u8>> = kept.iter().map(|&i| before[i].clone()).collect();
+            assert_eq!(fences(m), want, "beside a load");
+            assert_eq!(m.join_ranges(true)?, last);
+            assert_eq!(m.segs().len(), 2, "at a flush");
+            m.r.opts.seal_bytes = bytes;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.scan(b"", 1000, |_, _| ()).unwrap(), 400);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The live segments' names, in the live order.
 fn live_of(m: &Maint) -> Vec<String> {
     m.segs().iter().map(|s| s.name.clone()).collect()
 }
 
 /// The partitions a store's deletes left empty go to a neighbour by links,
-/// or are made one by a merge where the filesystem takes none; a link that fails is told
-/// once, leaves every partition as it was and is not asked for again at
-/// once, and the next flush makes the one.
+/// or are made one by a merge where the filesystem takes none; a link that
+/// fails fails no flush, leaves every partition as it was and is not asked
+/// for again at once, and the next flush gives the ranges.
 #[test]
 fn empty_partitions_are_made_one_whatever_their_links_answer() {
     for (code, all) in [0, libc::EPERM, libc::EIO]
@@ -681,22 +735,20 @@ fn empty_partitions_are_made_one_whatever_their_links_answer() {
         sh.refuse_links.0.store(code, AtomicOrdering::Release);
         let flushed = db.flush();
         assert_eq!(asked() > 0, code != 0, "premise, {what}");
+        flushed.unwrap_or_else(|e| panic!("{what}: {e}"));
         if code == libc::EIO {
-            flushed.expect_err("a failed link told");
             assert!(db.levels().0 >= 4, "{what}: {:?}", db.levels());
             assert_eq!(live(&db), named(&d, false), "{what}");
             let before = asked();
             db.with_maint(|m| {
                 let _op = m.op();
-                assert!(!m.join_ranges()?, "{what}: joined");
+                assert!(!m.join_ranges(true)?, "{what}: joined");
                 Ok(())
             })
             .unwrap();
             assert_eq!(asked(), before, "{what}: asked again at once");
             sh.refuse_links.0.store(0, AtomicOrdering::Release);
             db.flush().unwrap();
-        } else {
-            flushed.unwrap_or_else(|e| panic!("{what}: {e}"));
         }
         assert_eq!(live(&db), named(&d, false), "{what}");
         {

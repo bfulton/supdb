@@ -398,6 +398,8 @@ pub(super) struct Merging {
     pub(super) fences: Option<Vec<Fence>>,
     pub(super) handle: MergeHandle,
     pub(super) why: (usize, bool),
+    /// A join of small partitions (`Maint::join_ranges`).
+    pub(super) join: bool,
     pub(super) began: Option<std::time::Instant>,
     /// The ids the merge's outputs took (`Emitter::take_id`), for the
     /// removal of what it wrote where it lands nothing

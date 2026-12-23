@@ -287,10 +287,10 @@ last write is a delete is not promoted, since every record of a partition
 holds a value.
 
 A partition whose every key was deleted gives its range to a neighbour by
-rename, and neighbours under an eighth of the smaller of `seal_bytes` and
-`partition_bytes` are merged into one (`Maint::join_ranges`). So a flushed
-store has no empty partition beside another, and at most sixteen that small
-between two that are larger.
+rename, and small neighbours are merged into one (`Maint::join_ranges`): those
+whose files are under 128 KiB, or a 4096th of a store large enough for that to
+be more. So a flushed store has no empty partition beside another, and at most
+sixteen small ones between two that are larger.
 
 A delete writes a tombstone, and so does a `put`, whose value lies above it.
 A read starts at the newest source with a tombstone for its key. A merge
