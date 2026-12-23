@@ -12,9 +12,10 @@ reader alone.
 ## Building
 
 A program builds the engine under its own release profile, and cargo's default
-one links without whole-program optimization for a baseline machine. The
-benchmark suite measures the engine built as below, so a program that wants the
-engine it measured sets the same, in its own `Cargo.toml`:
+one links without whole-program optimization for a baseline machine, which is
+[slower in every workload measured](measurements.md#the-engine-under-a-dependents-profile).
+The benchmark suite measures the engine built as below, so a program that wants
+the engine it measured sets the same, in its own `Cargo.toml`:
 
 ```toml
 [profile.release]
