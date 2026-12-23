@@ -153,16 +153,16 @@
 //! store answers as a state it once acknowledged, or does not answer. A
 //! file put under another's name fails its first tag, whatever its kind.
 //!
-//! A whole file put back is another matter. A log file put back from a
-//! history the store left behind after a cut, where a later log file holds
-//! records at the sequences it holds past the slot, is refused: no log the
-//! store writes holds a sequence twice (`Wal::overlap`). Where nothing
-//! after it overlaps it, the newest file for one, its link is what refuses
-//! it: each log file's header holds the tag of the last record sealed
-//! before it (`Link`), bound to its key's wrap, and the slot names the link
-//! of the log file it hands on to, so a file of another history, whose
-//! records open under its key as readily as this one's, is not walked
-//! after a history it was not written after (`Wal::replay`).
+//! A whole file put back is another matter: a log file from a history the
+//! store left behind after a cut, whose records open under its key as
+//! readily as this history's. The log is one chain, in which each record's
+//! tag covers the tag of the record before it, and a file's first the tag
+//! of the last record sealed before the file, which its header holds as its
+//! link (`Link`), bound to its key's wrap. The slot says the place in the
+//! chain where what it covers ends (`Place`). An open reads the log from
+//! there, takes nothing that does not follow it, and reads no record before
+//! it: a file before the place is not read, and one at it or after it that
+//! was not written after what the open holds is refused (`Wal::replay`).
 //!
 //! What a directory cannot refuse is the store taken back to an earlier
 //! state of itself: an old copy of the whole directory, or the log cut at a
@@ -319,10 +319,10 @@ impl std::fmt::Debug for Wrapped {
 /// A file's token: what its envelope is named by in the directory.
 pub(crate) type Token = [u8; 16];
 
-/// A slot opened: its manifest, the files behind it, and the oldest log file
-/// it needs with that file's link, where the slot says (`seal_manifest`).
+/// A slot opened: its manifest, the files behind it, and where in the log
+/// what it covers ends, where the slot says (`seal_manifest`).
 #[cfg(feature = "cipher")]
-pub(crate) type SlotOpened = (Vec<u8>, Vec<FileKey>, Option<(u64, Link)>);
+pub(crate) type SlotOpened = (Vec<u8>, Vec<FileKey>, Option<Place>);
 
 /// What a manifest holds of each segment it names: the token its envelope
 /// is under, and its key wrapped under the store's.
@@ -1558,10 +1558,10 @@ pub(crate) struct Vault {
     store_id: [u8; 16],
     /// The first log file of this layout (`log_bound`).
     bound: AtomicU64,
-    /// Each log file's link as the store began or resumed it, of the files
-    /// no slot has retired: what a slot says of the file it hands on to
+    /// The log's place at each freeze no slot covers yet, and at the last
+    /// one does: what a slot says of where the log goes on
     /// (`seal_manifest`).
-    links: Mutex<HashMap<u64, Option<Link>>>,
+    places: Mutex<Places>,
     data: Arc<Maker>,
     files: Mutex<HashMap<String, Entry>>,
     /// One persist at a time: two would write one file twice.
@@ -1665,6 +1665,12 @@ impl Vault {
         match *self {}
     }
     pub(crate) fn finish_open(&self) -> Result<()> {
+        match *self {}
+    }
+    pub(crate) fn note_place(&self, _seq: u64, _place: Place) {
+        match *self {}
+    }
+    pub(crate) fn place_for(&self, _seq: u64) -> Option<Place> {
         match *self {}
     }
     pub(crate) fn holds_segments(&self) -> Result<bool> {
@@ -2713,7 +2719,7 @@ impl Vault {
             owed_marker: Mutex::new(owed_marker),
             store_id,
             bound: AtomicU64::new(u64::MAX),
-            links: Mutex::new(HashMap::new()),
+            places: Mutex::new(Places::default()),
             data: cipher.data.clone(),
             files: Mutex::new(HashMap::new()),
             persisting: Mutex::new(()),
@@ -4337,35 +4343,26 @@ impl Vault {
     /// wrapped key of each segment it names behind them:
     /// `SUPDBMAE\x02 | u64 seq | u32 len | salt | nonce | ciphertext | tag`,
     /// sealed under a key of the slot's own (`seal_store`), the plaintext
-    /// being `u32 len | manifest | u64 log | u8 known | link | (token | u8
-    /// len | wrapped key)*` and the sequence, which is in the clear, bound
-    /// by the tag. `log` is the oldest log file the slot needs
-    /// (`Manifest::needs_log`), and `link` that file's link, where the
-    /// store knows it (`known`): what an open holds the file to, so that a
-    /// file put in its place from another history of the store, whose
-    /// records open under its key, is not taken for the one the slot was
-    /// written before (`Wal::replay`).
+    /// being `u32 len | manifest | place | (token | u8 len | wrapped key)*`
+    /// and the sequence, which is in the clear, bound by the tag. `place`
+    /// is where in the log what the slot covers, every commit below
+    /// `covered`, ends (`Place`, `place_bytes`): an open reads the log from
+    /// there and nothing of it before.
     pub(crate) fn seal_manifest(
         &self,
         seq: u64,
         manifest: &[u8],
         files: &[FileKey],
-        needs_log: u64,
+        covered: u64,
     ) -> Result<Vec<u8>> {
-        let link = {
-            let mut links = lock(&self.links);
-            links.retain(|&id, _| id >= needs_log);
-            links.get(&needs_log).copied().flatten()
-        };
+        let place = lock(&self.places).of_slot(covered);
         let mut body = crypt::Wiped(Vec::with_capacity(
-            4 + manifest.len() + 25 + files.len() * (17 + WRAPPED),
+            4 + manifest.len() + PLACE_BYTES + files.len() * (17 + WRAPPED),
         ));
         body.0
             .extend_from_slice(&(manifest.len() as u32).to_le_bytes());
         body.0.extend_from_slice(manifest);
-        body.0.extend_from_slice(&needs_log.to_le_bytes());
-        body.0.push(u8::from(link.is_some()));
-        body.0.extend_from_slice(&link.unwrap_or_default());
+        body.0.extend_from_slice(&place_bytes(place.as_ref()));
         for (token, wrapped) in files {
             body.0.extend_from_slice(token);
             body.0.push(wrapped.bytes().len() as u8);
@@ -4425,14 +4422,10 @@ impl Vault {
         let mut rest = &body[4 + mlen as usize..];
         let mut log = None;
         if !v1 {
-            let head = rest.get(..25).ok_or_else(short)?;
-            let id = u64::from_le_bytes(head[..8].try_into().unwrap());
-            log = match head[8] {
-                0 => None,
-                1 => Some((id, head[9..25].try_into().unwrap())),
-                _ => return Err(refused("manifest's log link is malformed")),
-            };
-            rest = &rest[25..];
+            let head = rest.get(..PLACE_BYTES).ok_or_else(short)?;
+            log = place_of(head)
+                .ok_or_else(|| refused("manifest's place in the log is malformed"))?;
+            rest = &rest[PLACE_BYTES..];
         }
         let mut files = Vec::new();
         while !rest.is_empty() {
@@ -4454,6 +4447,18 @@ impl Vault {
 
     // -- the log -------------------------------------------------------
 
+    /// The log's place at sequence `seq` noted (`Place`): every record
+    /// before `place` holds sequences below `seq` alone.
+    pub(crate) fn note_place(&self, seq: u64, place: Place) {
+        lock(&self.places).at.insert(seq, place);
+    }
+
+    /// The nearest place noted at `seq` or below it: where a walk of the
+    /// log for the records from `seq` on begins.
+    pub(crate) fn place_for(&self, seq: u64) -> Option<Place> {
+        lock(&self.places).of(seq)
+    }
+
     /// The cipher of a log file begun now as of `kind`, after the history
     /// `link` ends, and the wrap its header holds: a key drawn for the file
     /// and wrapped under the store's, bound to the file's id, its kind and
@@ -4469,7 +4474,6 @@ impl Vault {
     ) -> Result<(LogCipher, Wrapped)> {
         let key = Key::draw()?;
         let wrapped = self.wrap(&log_aad_bound(id, kind, &link), &key)?;
-        lock(&self.links).insert(id, Some(link));
         let as_chained = self.wrap(&log_aad_bound(id, chained, &link), &key)?;
         Ok((
             LogCipher::new(
@@ -4515,7 +4519,6 @@ impl Vault {
         let Some(key) = self.unwrap(&of(kind), wrapped)? else {
             return Ok(None);
         };
-        lock(&self.links).insert(id, link);
         let as_chained = match link {
             Some(_) => self.wrap(&of(chained), &key)?,
             None => self.wrap_v2(&of(chained), &key)?,
@@ -4587,8 +4590,10 @@ pub struct CipherCounts {
     /// was opened, for the cache to give way ahead of.
     pub expected: u64,
     /// Records the walk of a sealed log at an open took past one that
-    /// failed its check: a torn record in the middle of the log, with
-    /// records the manifest covers behind it.
+    /// failed its check: a torn record in the middle of a log v0.1.0 left,
+    /// with records the manifest covers behind it. An open of a store this
+    /// release has written a manifest of reads no covered record and counts
+    /// none.
     pub looked_past: u64,
     /// The mappings the process made for its keys and the ciphers made of
     /// them (`pager::secret`), each left out of a core file, and of those
@@ -4645,9 +4650,129 @@ fn log_aad_bound(id: u64, kind: u8, link: &Link) -> [u8; 29] {
 /// A log file's link to the history before it: the tag of the last record
 /// sealed into the file before it, or that file's own link where it held
 /// none; zeroes for the store's first. Written in a file's header and
-/// bound to its key's wrap, so a file put after a history it was not
+/// bound to its key's wrap, and what the file's first record is sealed
+/// after (`LogCipher::aad`), so a file put after a history it was not
 /// written after does not open there (`Wal::replay`).
 pub(crate) type Link = [u8; TAG];
+
+/// The link of a store's first log file, and what a record of a file of
+/// v0.1.0's form, whose tag covers no record before it, is opened after.
+#[cfg(feature = "cipher")]
+pub(crate) const NO_LINK: Link = [0; TAG];
+
+/// A place in a sealed log: between two records, or before a file's first.
+/// A slot says one, where what it covers ends, and the open reads the log
+/// from there: nothing of a covered record is read, so nothing that befell
+/// one -- a tear, a hole of any length -- is asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// The log file.
+    pub(crate) id: u64,
+    /// That file's own link; none for a file of v0.1.0's form.
+    pub(crate) own: Option<Link>,
+    /// Where in the file's stream the record before the place ends.
+    pub(crate) at: u64,
+    /// The tag of that record, or before a file's first the file's link:
+    /// what the record or the file after the place was sealed after.
+    pub(crate) tag: Link,
+    /// Whether every record behind the place holds a sequence the place
+    /// was taken for or one above it. A log that held commits below it in
+    /// the process then (`Wal::spill`) may write them behind the place.
+    pub(crate) exact: bool,
+    /// Whether a sync of the file had returned when the place was taken: a
+    /// power cut after that does not take the file's header.
+    pub(crate) synced: bool,
+}
+
+/// A place's bytes in a slot: a byte of flags, then the file's id, its
+/// link, the offset and the tag, zeroes where there is none.
+#[cfg(feature = "cipher")]
+const PLACE_BYTES: usize = 1 + 8 + TAG + 8 + TAG;
+/// The flags of a place's first byte: a place is said, the file has a link,
+/// the place is exact, and the file was synced. Any other bit is refused.
+#[cfg(feature = "cipher")]
+const PLACE_SAID: u8 = 0x80;
+#[cfg(feature = "cipher")]
+const PLACE_LINKED: u8 = 2;
+#[cfg(feature = "cipher")]
+const PLACE_EXACT: u8 = 4;
+#[cfg(feature = "cipher")]
+const PLACE_SYNCED: u8 = 8;
+
+#[cfg(feature = "cipher")]
+fn place_bytes(place: Option<&Place>) -> [u8; PLACE_BYTES] {
+    let mut b = [0u8; PLACE_BYTES];
+    if let Some(p) = place {
+        b[0] = PLACE_SAID;
+        if p.own.is_some() {
+            b[0] |= PLACE_LINKED;
+        }
+        if p.exact {
+            b[0] |= PLACE_EXACT;
+        }
+        if p.synced {
+            b[0] |= PLACE_SYNCED;
+        }
+        b[1..9].copy_from_slice(&p.id.to_le_bytes());
+        b[9..25].copy_from_slice(&p.own.unwrap_or_default());
+        b[25..33].copy_from_slice(&p.at.to_le_bytes());
+        b[33..].copy_from_slice(&p.tag);
+    }
+    b
+}
+
+/// What `place_bytes` wrote, none for no place; nothing for bytes it does
+/// not write.
+#[cfg(feature = "cipher")]
+fn place_of(b: &[u8]) -> Option<Option<Place>> {
+    if b.iter().all(|&x| x == 0) {
+        return Some(None);
+    }
+    let flags = PLACE_SAID | PLACE_LINKED | PLACE_EXACT | PLACE_SYNCED;
+    if b[0] & PLACE_SAID == 0 || b[0] & !flags != 0 {
+        return None;
+    }
+    let own: Link = b[9..25].try_into().unwrap();
+    Some(Some(Place {
+        id: u64::from_le_bytes(b[1..9].try_into().unwrap()),
+        own: (b[0] & PLACE_LINKED != 0).then_some(own),
+        at: u64::from_le_bytes(b[25..33].try_into().unwrap()),
+        tag: b[33..PLACE_BYTES].try_into().unwrap(),
+        exact: b[0] & PLACE_EXACT != 0,
+        synced: b[0] & PLACE_SYNCED != 0,
+    }))
+}
+
+/// The places of the log the store has noted, by the sequence each was
+/// taken for (`Vault::note_place`).
+#[cfg(feature = "cipher")]
+#[derive(Default)]
+struct Places {
+    at: std::collections::BTreeMap<u64, Place>,
+    /// The sequence of the place the last slot said: those below it are
+    /// nobody's, since no slot written later covers less.
+    said: u64,
+}
+
+#[cfg(feature = "cipher")]
+impl Places {
+    fn of(&self, seq: u64) -> Option<Place> {
+        self.at.range(..=seq).next_back().map(|(&s, &p)| Place {
+            exact: p.exact && s == seq,
+            ..p
+        })
+    }
+
+    /// The place a slot that covers up to `covered` says.
+    fn of_slot(&mut self, covered: u64) -> Option<Place> {
+        let said = self.said;
+        self.at.retain(|&s, _| s >= said);
+        if let Some((&s, _)) = self.at.range(..=covered).next_back() {
+            self.said = s;
+        }
+        self.of(covered)
+    }
+}
 
 /// What precedes a record's ciphertext in a log: its length and its nonce.
 #[cfg(feature = "cipher")]
@@ -4880,14 +5005,19 @@ impl LogCipher {
     }
 
     /// What a record's tag covers beside its bytes: the file, where in it
-    /// the record lies, and its length -- a record moved, repeated or cut
-    /// is not the record.
-    fn aad(&self, at: u64, len: u32) -> [u8; 20] {
-        let mut a = [0u8; 20];
+    /// the record lies, its length, and `prev`, the tag of the record
+    /// before it or, for a file's first, the file's link -- a record moved,
+    /// repeated or cut is not the record, and one that follows another
+    /// than it was sealed after does not open there. The bytes, and how
+    /// many of them: a file of v0.1.0's form, which has no link, leaves
+    /// `prev` out.
+    fn aad(&self, at: u64, len: u32, prev: &Link) -> ([u8; 36], usize) {
+        let mut a = [0u8; 36];
         a[..8].copy_from_slice(&self.id.to_le_bytes());
         a[8..16].copy_from_slice(&at.to_le_bytes());
-        a[16..].copy_from_slice(&len.to_le_bytes());
-        a
+        a[16..20].copy_from_slice(&len.to_le_bytes());
+        a[20..].copy_from_slice(prev);
+        (a, if self.link.is_some() { 36 } else { 20 })
     }
 
     /// The failure a read of the store met, if one has (`Pager::check`):
@@ -4917,9 +5047,10 @@ impl LogCipher {
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&nonce);
         out.extend_from_slice(plain);
+        let (aad, n) = self.aad(at, len, &self.last);
         let tag = self
             .aead
-            .encrypt(&nonce, &self.aad(at, len), &mut out[RECORD_HEAD..]);
+            .encrypt(&nonce, &aad[..n], &mut out[RECORD_HEAD..]);
         out.extend_from_slice(&tag);
         self.last = tag;
         Ok(())
@@ -4931,17 +5062,19 @@ impl LogCipher {
     /// where its plaintext ends in `plain` and where it ends in the file.
     /// A file's unwritten tail reads as zeroes, a record of no bytes whose
     /// tag is zeroes, and it is the tag that refuses it: nothing here asks
-    /// what a length is.
+    /// what a length is. `after` is what the first of them follows, the
+    /// tag of the record before `from` or the file's link.
     pub(crate) fn open_records(
         &self,
         file: &LogStream<'_>,
         from: usize,
+        after: Link,
         plain: &mut PlainBuf,
     ) -> Opened {
         let mut o = Opened {
             ends: Vec::new(),
             stop: from,
-            #[cfg(feature = "cipher")]
+            tag: after,
             last: None,
         };
         self.open_on_from(file, &mut o, plain);
@@ -4952,12 +5085,25 @@ impl LogCipher {
     /// it ends.
     fn open_on_from(&self, file: &LogStream<'_>, o: &mut Opened, plain: &mut PlainBuf) {
         let mut p = o.stop;
-        while let Some(end) = self.open_record(file, p, plain) {
+        while let Some(end) = self.open_record(file, p, &o.tag, plain) {
             o.ends.push((plain.len(), end as u64));
             o.last = Some(p);
+            o.tag = file.tag_before(end);
             p = end;
         }
         o.stop = p;
+    }
+
+    /// Whether the file's records, walked from its first at `head`, reach
+    /// `at`: asked where the record that ends there is not the one a slot's
+    /// place names, to tell a tear from a file whose records run on by
+    /// another history.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reaches(&self, file: &LogStream<'_>, head: usize, at: usize) -> bool {
+        let mut plain = PlainBuf::with(&[], file.len());
+        let after = self.link.unwrap_or(NO_LINK);
+        self.open_records(file, head, after, &mut plain).stop >= at
     }
 
     /// Past the record `o` ended at, the first record of this file's
@@ -4984,6 +5130,7 @@ impl LogCipher {
                     o.ends.push((plain.len(), end as u64));
                     o.last = Some(end - TAG - (plain.len() - at) - RECORD_HEAD);
                     o.stop = end;
+                    o.tag = file.tag_before(end);
                     self.open_on_from(file, o, plain);
                     return Ok(true);
                 }
@@ -4998,10 +5145,17 @@ impl LogCipher {
         Ok(false)
     }
 
-    /// The record at `p` of a log file's bytes, decrypted and appended to
-    /// `plain`, and where it ends in the file; none, and `plain` as it was,
-    /// where it is not whole or fails its check.
-    fn open_record(&self, file: &LogStream<'_>, p: usize, plain: &mut PlainBuf) -> Option<usize> {
+    /// The record at `p` of a log file's bytes, sealed after `prev`,
+    /// decrypted and appended to `plain`, and where it ends in the file;
+    /// none, and `plain` as it was, where it is not whole or fails its
+    /// check.
+    fn open_record(
+        &self,
+        file: &LogStream<'_>,
+        p: usize,
+        prev: &Link,
+        plain: &mut PlainBuf,
+    ) -> Option<usize> {
         let end = record_end(file, p)?;
         let body = p + RECORD_HEAD;
         let len = (end - TAG - body) as u32;
@@ -5009,10 +5163,8 @@ impl LogCipher {
         let tag: [u8; TAG] = file.get(end - TAG);
         let at = plain.len();
         file.extend(body, end - TAG, &mut |b| plain.extend_from_slice(b));
-        if !self
-            .aead
-            .decrypt(&nonce, &self.aad(p as u64, len), &mut plain[at..], &tag)
-        {
+        let (aad, n) = self.aad(p as u64, len, prev);
+        if !self.aead.decrypt(&nonce, &aad[..n], &mut plain[at..], &tag) {
             plain.truncate(at);
             return None;
         }
@@ -5033,7 +5185,7 @@ impl LogCipher {
     ) -> Result<Option<usize>> {
         while let Some(e) = record_end(file, p) {
             spend(e - p)?;
-            if self.open_record(file, p, plain).is_some() {
+            if self.open_record(file, p, &NO_LINK, plain).is_some() {
                 return Ok(Some(e));
             }
             p = e;
@@ -5137,7 +5289,7 @@ impl LogCipher {
             {
                 if let Some(e) = record_end(&flat, q) {
                     spend(e - q)?;
-                    if self.open_record(&flat, q, plain).is_some() {
+                    if self.open_record(&flat, q, &NO_LINK, plain).is_some() {
                         #[cfg(test)]
                         LOOK_TOOK.with(|t| t.borrow_mut().push(q));
                         return Ok(Some(e));
@@ -5172,7 +5324,7 @@ impl LogCipher {
                 if c == next || (c > after && &file[q + 4..q + 12] == prefix) {
                     if let Some(e) = record_end(flat, q) {
                         spend(e - q)?;
-                        if self.open_record(flat, q, plain).is_some() {
+                        if self.open_record(flat, q, &NO_LINK, plain).is_some() {
                             LOOK_TOOK.with(|t| t.borrow_mut().push(q));
                             return Ok(Some(e));
                         }
@@ -5188,11 +5340,15 @@ impl LogCipher {
 #[cfg(test)]
 thread_local! {
     /// A test's: this thread's walks look past a failed record of a sealed
-    /// log as a writer from before the one scan did (`by_nonce_whole_each`).
+    /// log as v0.1.0's did (`by_nonce_whole_each`).
     pub(crate) static OLD_LOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A test's: where in its file each record this thread's looks past a
     /// failed one found begins, in the order found.
     pub(crate) static LOOK_TOOK: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Whether a log file is begun as v0.1.0 began one and no place of the
+    /// log is noted for a slot: the store such a build leaves, for a test
+    /// of what this one makes of it.
+    pub(crate) static OLD_FORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What `open_records` read of a log file: each record's ends in the
@@ -5201,9 +5357,10 @@ thread_local! {
 #[cfg(feature = "cipher")]
 pub(crate) struct Opened {
     pub(crate) ends: Vec<(usize, u64)>,
-    stop: usize,
-    #[cfg(feature = "cipher")]
-    #[cfg(feature = "cipher")]
+    pub(crate) stop: usize,
+    /// What the record at `stop` would follow: the tag of the last that
+    /// opened, or what the first was held to.
+    pub(crate) tag: Link,
     last: Option<usize>,
 }
 
@@ -5214,18 +5371,7 @@ impl Opened {
     /// stands past them to look for (`LogCipher::open_past`).
     #[cfg(feature = "cipher")]
     pub(crate) fn room_past(&self, file: &LogStream<'_>) -> bool {
-        file.len() - self.stop >= RECORD_HEAD + TAG
-    }
-
-    /// What the file hands on where its walk stands: the tag of the record
-    /// that ends where the walk stopped, or, before any record, `own`, the
-    /// file's own link.
-    #[cfg(feature = "cipher")]
-    pub(crate) fn link_here(&self, file: &LogStream<'_>, own: Option<Link>) -> Option<Link> {
-        match self.last {
-            Some(_) => Some(file.tag_before(self.stop)),
-            None => own,
-        }
+        file.len().saturating_sub(self.stop) >= RECORD_HEAD + TAG
     }
 }
 
@@ -9215,7 +9361,7 @@ pub(crate) mod tests {
         );
         let mut plain = PlainBuf::with(b"HEAD", 0);
         let got = log
-            .open_records(&LogStream::whole(&file), 68, &mut plain)
+            .open_records(&LogStream::whole(&file), 68, [7; TAG], &mut plain)
             .ends;
         assert_eq!(&*plain, b"HEADfirst batchthe second, longer batch3");
         assert_eq!(got, vec![(15, ends[0]), (39, ends[1]), (40, ends[2])]);
@@ -9225,7 +9371,7 @@ pub(crate) mod tests {
             bad[at] ^= 1;
             let mut plain = PlainBuf::with(&[], 0);
             let got = log
-                .open_records(&LogStream::whole(&bad), 68, &mut plain)
+                .open_records(&LogStream::whole(&bad), 68, [7; TAG], &mut plain)
                 .ends;
             assert_eq!((&*plain, got.len()), (&b"first batch"[..], 1), "byte {at}");
         }
@@ -9233,7 +9379,7 @@ pub(crate) mod tests {
         for cut in 68..file.len() {
             let mut plain = PlainBuf::with(&[], 0);
             let got = log
-                .open_records(&LogStream::whole(&file[..cut]), 68, &mut plain)
+                .open_records(&LogStream::whole(&file[..cut]), 68, [7; TAG], &mut plain)
                 .ends;
             assert_eq!(
                 got.len(),
@@ -9244,7 +9390,12 @@ pub(crate) mod tests {
         let mut moved = file[..68].to_vec();
         moved.extend_from_slice(&file[ends[0] as usize..ends[1] as usize]);
         assert!(log
-            .open_records(&LogStream::whole(&moved), 68, &mut PlainBuf::with(&[], 0))
+            .open_records(
+                &LogStream::whole(&moved),
+                68,
+                [7; TAG],
+                &mut PlainBuf::with(&[], 0)
+            )
             .ends
             .is_empty());
         // Another file's cipher, and another file's wrapped key.
@@ -9260,16 +9411,26 @@ pub(crate) mod tests {
         );
         let (other, _) = v.log_begin(4, 5, 4, [7; TAG]).unwrap();
         assert!(other
-            .open_records(&LogStream::whole(&file), 68, &mut PlainBuf::with(&[], 0))
+            .open_records(
+                &LogStream::whole(&file),
+                68,
+                [7; TAG],
+                &mut PlainBuf::with(&[], 0)
+            )
             .ends
             .is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
         let mut zeros = file.clone();
         zeros.extend_from_slice(&[0u8; 64]);
         assert_eq!(
-            log.open_records(&LogStream::whole(&zeros), 68, &mut PlainBuf::with(&[], 0))
-                .ends
-                .len(),
+            log.open_records(
+                &LogStream::whole(&zeros),
+                68,
+                [7; TAG],
+                &mut PlainBuf::with(&[], 0)
+            )
+            .ends
+            .len(),
             3
         );
     }
@@ -9291,7 +9452,7 @@ pub(crate) mod tests {
         let real = dir("log-lives");
         let held = Vault::create(&real, &cipher(1)).unwrap();
         let v = held.vault();
-        let (mut first, wrapped) = v.log_begin(4, 5, 4, [7; TAG]).unwrap();
+        let (mut first, wrapped) = v.log_begin_v2(4, 5).unwrap();
         let plain_of = |life: usize, i: usize| -> Vec<u8> {
             (0..20 + i)
                 .map(|j| (life * 97 + i * 31 + j) as u8)
@@ -9316,7 +9477,7 @@ pub(crate) mod tests {
         file[h + 4..h + 12].copy_from_slice(&[0xa5; 8]);
         file[h + 12..h + 16].copy_from_slice(&0u32.to_le_bytes());
         let reader = || {
-            v.log_resume(4, 5, 4, Some([7; TAG]), wrapped.bytes())
+            v.log_resume(4, 5, 4, None, wrapped.bytes())
                 .unwrap()
                 .unwrap()
         };
@@ -9328,7 +9489,7 @@ pub(crate) mod tests {
             LOOK_TOOK.with(|t| t.borrow_mut().clear());
             let src = LogStream::whole(f);
             let mut plain = PlainBuf::with(&[], 0);
-            let mut o = log.open_records(&src, HEAD, &mut plain);
+            let mut o = log.open_records(&src, HEAD, NO_LINK, &mut plain);
             while log
                 .open_past(&src, &mut o, &mut |_| Ok(()), &mut plain, |_| Some(true))
                 .unwrap()
@@ -9398,7 +9559,7 @@ pub(crate) mod tests {
         let real = dir("log-laid");
         let held = Vault::create(&real, &cipher(1)).unwrap();
         let v = held.vault();
-        let (mut log, wrapped) = v.log_begin(4, 5, 4, [7; TAG]).unwrap();
+        let (mut log, wrapped) = v.log_begin_v2(4, 5).unwrap();
         // Records of no byte, of a few, of a page's room exactly and of
         // several pages.
         let sizes = [11usize, 24, 0, 1, 300, PAGE - SKIP, 97, 5, 513, 40];
@@ -9415,7 +9576,7 @@ pub(crate) mod tests {
             ends.push((want.len(), stream.len() as u64));
         }
         let log = v
-            .log_resume(4, 5, 4, Some([7; TAG]), wrapped.bytes())
+            .log_resume(4, 5, 4, None, wrapped.bytes())
             .unwrap()
             .unwrap();
         // The stream laid: its head, then a header of filler ahead of every
@@ -9450,7 +9611,7 @@ pub(crate) mod tests {
         // past where they stop, every record found taken.
         let opened = |src: &LogStream<'_>| {
             let mut plain = PlainBuf::with(&[], 0);
-            let mut o = log.open_records(src, HEAD, &mut plain);
+            let mut o = log.open_records(src, HEAD, NO_LINK, &mut plain);
             let first = (plain.to_vec(), o.ends.clone());
             let mut found = 0;
             while log
@@ -9719,6 +9880,112 @@ pub(crate) mod tests {
         assert!(Vault::create(&real, &cipher(1)).is_err());
         assert!(!pager::REFUSE_EVICTOR.get(), "the premise: refused");
         assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
+    /// A slot's place reads back as it was written, with each of its flags,
+    /// and bytes no place is written as are none: another flag, or a place
+    /// that says it is not one beside bytes that are not zeroes.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_place_reads_back_and_bytes_no_place_has_are_refused() {
+        assert_eq!(place_of(&place_bytes(None)), Some(None));
+        let mut n = 0;
+        for own in [None, Some([3; TAG])] {
+            for (exact, synced) in [(false, false), (false, true), (true, false), (true, true)] {
+                let p = Place {
+                    id: 0x0102_0304_0506_0708,
+                    own,
+                    at: 0x1112_1314_1516_1718,
+                    tag: [5; TAG],
+                    exact,
+                    synced,
+                };
+                let b = place_bytes(Some(&p));
+                assert_eq!(place_of(&b), Some(Some(p)));
+                for flag in [1, 0x10, 0x20, 0x40] {
+                    let mut bad = b;
+                    bad[0] |= flag;
+                    assert_eq!(place_of(&bad), None, "flag {flag:#x} of {p:?}");
+                    n += 1;
+                }
+                let mut bad = b;
+                bad[0] &= !PLACE_SAID;
+                assert_eq!(place_of(&bad), None, "no place, and bytes of one: {p:?}");
+            }
+        }
+        assert_eq!(n, 32);
+    }
+
+    /// The place a slot says is the last noted at what it covers or below,
+    /// exact only where it was noted there and as exact: from one noted
+    /// below, records the slot covers stand behind it. What lies below the
+    /// place the last slot said is let go.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_slot_says_the_last_place_at_what_it_covers_or_below() {
+        let place = |at: u64, exact: bool| Place {
+            id: 1,
+            own: Some([3; TAG]),
+            at,
+            tag: [5; TAG],
+            exact,
+            synced: false,
+        };
+        let mut p = Places::default();
+        for (seq, exact) in [(5, true), (9, false), (12, true)] {
+            p.at.insert(seq, place(seq * 100, exact));
+        }
+        assert_eq!(p.of(4), None);
+        for (seq, at, exact) in [
+            (5, 500, true),
+            (7, 500, false),
+            (9, 900, false),
+            (12, 1200, true),
+            (13, 1200, false),
+        ] {
+            assert_eq!(p.of(seq), Some(place(at, exact)), "{seq}");
+        }
+        assert_eq!(p.of_slot(9), Some(place(900, false)));
+        assert_eq!(p.of_slot(9), Some(place(900, false)), "the same slot again");
+        assert_eq!(p.of(5), None, "below what the last slot covers");
+        assert_eq!(p.of_slot(12), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12).map(|p| p.at), Some(1200));
+        assert_eq!(p.of(9), None);
+    }
+
+    /// A record of a log file opens only behind the record it was sealed
+    /// after: one of another life of the file, under the same key and at
+    /// the same offset, is no record of a life whose record before it is
+    /// another.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_log_record_opens_only_behind_the_one_it_was_sealed_after() {
+        let real = dir("chained-records");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        let v = held.vault();
+        let (mut enc, _) = v.log_begin(3, 1, 1, NO_LINK).unwrap();
+        let mut life = |second: &[u8]| {
+            enc.resume_after(NO_LINK);
+            let mut file = Vec::new();
+            for plain in [&b"first"[..], second, b"third"] {
+                let mut r = Vec::new();
+                enc.seal_into(file.len() as u64, plain, &mut r).unwrap();
+                file.extend_from_slice(&r);
+            }
+            file
+        };
+        let (a, b) = (life(b"one life"), life(b"another!"));
+        let third = a.len() - (RECORD_HEAD + 5 + TAG);
+        let opened = |file: &[u8]| {
+            let mut plain = PlainBuf::with(&[], file.len());
+            let o = enc.open_records(&LogStream::whole(file), 0, NO_LINK, &mut plain);
+            (o.stop, plain.to_vec())
+        };
+        assert_eq!(opened(&b), (b.len(), b"firstanother!third".to_vec()));
+        let spliced = [&b[..third], &a[third..]].concat();
+        assert_eq!(opened(&spliced), (third, b"firstanother!".to_vec()));
+        drop(held);
         let _ = std::fs::remove_dir_all(&real);
     }
 

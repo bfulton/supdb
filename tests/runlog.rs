@@ -1919,7 +1919,10 @@ fn a_run_begun_behind_a_sync_refuses_a_gap_before_it() {
         Ok(_) => panic!("a store missing a synced run opened"),
         Err(e) => e,
     };
-    assert!(e.to_string().contains("a record is lost"), "{e}");
+    assert!(
+        e.to_string().contains("a durable commit is missing"),
+        "said by the log's first page before the third run is asked: {e}"
+    );
     assert_eq!(
         begun_runs(&d),
         runs[1..].to_vec(),
@@ -2351,6 +2354,63 @@ fn a_closed_run_whose_synced_note_is_damaged_is_refused() {
     );
     assert_eq!(std::fs::metadata(run_file(&d, 0)).unwrap().len(), len);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A run of one commit names no sync in its marker: a sector of its first
+/// page says one covered it, written behind the first that returned, and
+/// where the run closed before its sync the header of the log file behind it
+/// says so. Its note damaged, the open refuses it and leaves the directory
+/// as it found it: with the run standing open, closed after the sync, and
+/// closed before the sync that covered it.
+#[test]
+fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Shape {
+        Open,
+        Closed,
+        Loose,
+    }
+    for shape in [Shape::Open, Shape::Closed, Shape::Loose] {
+        let d = scratch(&format!("noteless-one-{shape:?}"));
+        let mut db = Db::create(&d, torn(buffered())).unwrap();
+        db.hold_seal_durable(true);
+        ordered_batch(&mut db, 0);
+        if shape != Shape::Loose {
+            db.sync().unwrap();
+        }
+        if shape != Shape::Open {
+            db.seal().unwrap();
+            wait_for("the run's piece to link", || {
+                names(&d, "")
+                    .iter()
+                    .any(|x| x.starts_with("seg-00000000-") || x.starts_with("pcs-00000000-"))
+            });
+        }
+        if shape == Shape::Loose {
+            assert_eq!(db.runs_unsynced(), (None, 1), "premise: closed unsynced");
+            db.sync().unwrap();
+        }
+        db.crash();
+        note_lost(&d, 0);
+        let before = names(&d, "");
+        let len = std::fs::metadata(run_file(&d, 0)).unwrap().len();
+        let e = match Db::open(&d, inline(buffered())) {
+            Ok(db) => panic!("{shape:?}: opened, the batch held {}", holds(&db, 0)),
+            Err(e) => e.to_string(),
+        };
+        let words = match shape {
+            Shape::Loose => "a durable commit is missing",
+            _ => "has no note to read",
+        };
+        assert!(e.contains(words), "{shape:?}: {e}");
+        assert_eq!(
+            names(&d, ""),
+            before,
+            "{shape:?}: the refused open changed the directory"
+        );
+        assert_eq!(std::fs::metadata(run_file(&d, 0)).unwrap().len(), len);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A run with no note whose markers name a sync had its note on the
@@ -4324,16 +4384,20 @@ fn a_runs_file_cut_at_any_page_opens_under_explicit() {
 }
 
 /// A run damaged inside commits a later marker names synced: refused
-/// where the history reaches it, with the directory as found; and where
-/// the history ends before it -- the run before it cut short -- removed as
-/// any run past the end is, since what it lost was never reachable. Both
-/// decided before the open changes anything.
+/// where the history reaches it, with the directory as found, and where
+/// the history ends before it -- the run before it cut short -- and the
+/// log's first page says that run was synced. With the log as it was before
+/// it said so, nothing says a commit is missing, and the damaged run is
+/// removed as any run past the end is. All decided before the open changes
+/// anything.
 #[test]
 fn a_damaged_run_is_refused_where_the_history_reaches_it_and_removed_where_not() {
-    for reached in [true, false] {
-        let d = scratch(&format!("damaged-reach-{reached}"));
+    for (reached, said) in [(true, true), (false, true), (false, false)] {
+        let d = scratch(&format!("damaged-reach-{reached}-{said}"));
         let mut db = Db::create(&d, torn(buffered())).unwrap();
         let (mut n, _) = two_runs(&mut db, &d, 2);
+        let log = db.wal_durable().0;
+        let unsaid = std::fs::read(&log).unwrap();
         db.sync().unwrap();
         for _ in 0..2 {
             ordered_batch(&mut db, n);
@@ -4359,13 +4423,19 @@ fn a_damaged_run_is_refused_where_the_history_reaches_it_and_removed_where_not()
                 .unwrap();
             f.set_len(len - (256 << 10)).unwrap();
         }
+        if !said {
+            std::fs::write(&log, &unsaid).unwrap();
+        }
         let before = names(&d, "");
         let r = Db::open(&d, inline(buffered()));
-        if reached {
+        if said {
             let e = r
                 .err()
-                .expect("a damaged run the history reaches is refused");
-            assert!(e.to_string().contains("refused"), "{e}");
+                .expect("damage to what a sync covered, and named, is refused");
+            assert!(
+                e.to_string().contains("a durable commit is missing"),
+                "{reached}: {e}"
+            );
             assert_eq!(
                 names(&d, ""),
                 before,

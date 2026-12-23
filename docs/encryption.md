@@ -189,27 +189,30 @@ directory made without the key does, each held by the test named
   slot, as after a torn write, and opens as the state it names, or is
   refused where the log no longer reaches back to it
   (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
-- a byte changed in a log record: the `open` is refused where a page's
-  header names the commit, and otherwise -- the last commit synced -- the
-  log ends before that record, as at a torn write, and the store opens as
-  a state it acknowledged, or, under a mark past it, is refused
+- a byte changed in a log record past what the newest slot covers: the
+  `open` is refused where a page's header names the commit, and otherwise
+  -- the last commit synced -- the log ends before that record, as at a
+  torn write, and the store opens as a state it acknowledged, or, under a
+  mark past it, is refused
   (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
-  `a_changed_byte_is_refused_or_is_where_the_log_ends`);
+  `a_changed_byte_is_refused_or_is_where_the_log_ends`). The slot says the
+  place in the log where what it covers ends, and an `open` reads nothing
+  before it: a byte changed there changes no answer
+  (`a_sealed_log_with_a_covered_record_changed_opens_whole`);
 - a byte changed in a log file's header: the `open` is refused, the
   directory as found; a header the store wrote for another file, which a
   crash at a rotation leaves, reads as a log with nothing in it
   (`a_changed_byte_in_a_logs_header_is_refused`,
   `a_loose_log_chained_in_place_opens_either_side_of_the_write`);
 - a log file put back from a history the store left behind after a cut of
-  it, where a later log file holds records at the sequences it holds past
-  the manifest: the `open` is refused, the directory as found
-  (`a_retired_log_put_back_from_another_history_is_refused`);
-- a log file put back from such a history where nothing after it holds
-  its sequences: each log file's header holds the tag of the last record
-  sealed before it, bound to its key, and a slot names that of the log
-  file it hands on to, so the `open` is refused
+  it: the slot's place holds the tag of the last record it covers, every
+  record's tag covers the one before it, and each log file's header holds
+  the tag of the last record sealed before the file, so the `open` is
+  refused, the directory as found
   (`a_log_file_from_another_history_after_a_cut_is_refused`,
-  `a_log_file_from_another_history_behind_its_own_is_refused`);
+  `a_log_file_from_another_history_behind_its_own_is_refused`); one from
+  before the slot's place is not read
+  (`a_retired_log_put_back_from_another_history_is_not_read`);
 - with a mark you hold (below), another store under the same key put in
   this one's place, and the store taken back to a copy from before the
   mark, or its log cut at a record's end past it: the `open` is refused,

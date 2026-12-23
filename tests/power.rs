@@ -3712,11 +3712,6 @@ fn a_life_after(
         std::fs::write(p.join(f), b).unwrap();
     }
     let mut db = Db::open(&p, opts.clone()).unwrap();
-    assert_eq!(
-        db.cipher_counts().unwrap().looked_past,
-        1,
-        "the premise: the open looked past the hole"
-    );
     for c in from..from + n {
         for j in 0..3 {
             db.append(&key(c * 3 + j), &val(c * 3 + j));
@@ -3738,13 +3733,6 @@ fn holds_past_the_hole(name: &str, opts: &Options, found: &[(String, Vec<u8>)], 
     for (f, b) in found {
         std::fs::write(p.join(f), b).unwrap();
     }
-    let db = Db::open(&p, opts.clone()).unwrap();
-    assert_eq!(
-        db.cipher_counts().unwrap().looked_past,
-        1,
-        "{name}: the open looked past the hole"
-    );
-    drop(db);
     holds_a_prefix(&p, opts, n, n).unwrap_or_else(|e| panic!("{name}: {e}"));
     let _ = std::fs::remove_dir_all(&p);
 }
@@ -5014,6 +5002,127 @@ fn a_creation_failed_after_its_lock_leaves_the_directory_as_found() {
                 "{name}: the data file's sync was not failed: {failed:?}"
             );
         }
+    }
+}
+
+/// A refused creation's put back, cut before each step it takes: what a
+/// power cut or a death there leaves is the store the creation had made,
+/// under its first slot, whole and empty, or a creation that never
+/// finished, which an open reads as no store and the next creation takes.
+/// The sync refused is the creation's last, so that both slots stand and
+/// all that a put back removes is there.
+#[test]
+fn a_refused_creations_put_back_cut_at_any_step_leaves_no_store_part_way() {
+    for (name, opts) in [("backcut", base()), ("backcut-one", one(base()))]
+        .into_iter()
+        .chain(ciphered([
+            ("backcut-cipher", base()),
+            ("backcut-one-cipher", one(base())),
+        ]))
+    {
+        let d = std::fs::canonicalize(scratch(name)).unwrap();
+        let syncs = |s: &cutfs::Session| {
+            let t = s.trail();
+            t.iter()
+                .filter(|l| l.contains(" fsync ") || l.contains(" fdatasync "))
+                .count()
+        };
+        let s = cutfs::watch(&[&d]);
+        let db = Db::create(&d, opts.clone()).unwrap();
+        let last = syncs(&s);
+        drop((db, s));
+        // One creation, its last sync refused, cut before step `at` where
+        // one is asked for: the session, and the names each step changed.
+        let refused = |at: Option<u64>| {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                std::fs::remove_file(e.path()).unwrap();
+            }
+            sync_dir(&d);
+            let s = cutfs::watch(&[&d]);
+            let mut n = 0;
+            s.fault(Box::new(move |w: &str, _: &Path| {
+                n += usize::from(w == "fsync" || w == "fdatasync");
+                (n == last && w.ends_with("sync")).then_some(libc::EIO)
+            }));
+            if let Some(at) = at {
+                s.cut_at(at);
+            }
+            let e = Db::create(&d, opts.clone()).err().expect("refused");
+            assert!(e.to_string().contains("Input/output error"), "{name}: {e}");
+            s
+        };
+        let s = refused(None);
+        assert!(names(&d).is_empty(), "{name}: {:?}", names(&d));
+        let trail: Vec<String> = s
+            .trail()
+            .into_iter()
+            .filter(|l| l.starts_with('s'))
+            .collect();
+        drop(s);
+        let total = trail.len() as u64;
+        let removes = trail.iter().rev().skip(1);
+        let back = removes
+            .take_while(|l| l.contains(" unlink ") || l.contains(" rename "))
+            .count() as u64;
+        assert!(back >= 5, "{name}: the premise, a put back: {trail:#?}");
+        let mut seen = [0u32; 2];
+        for at in total - back..=total {
+            for mode in std::iter::once(Mode::Drop).chain((0..12).map(|t| Mode::Tear(at * 131 + t)))
+            {
+                let s = refused(Some(at));
+                s.restore(mode);
+                drop(s);
+                let left = names(&d);
+                let slot = left.iter().any(|n| n == "manifest");
+                seen[usize::from(slot)] += 1;
+                let tag = format!("{name}: cut before step {at} of {total}, {mode:?}: {left:?}");
+                match Db::open(&d, opts.clone()) {
+                    Ok(db) => {
+                        assert!(slot, "{tag}: a store with no slot opened");
+                        assert!(read_vec(&db, b"k").is_empty(), "{tag}");
+                    }
+                    Err(e) => {
+                        assert!(!slot, "{tag}: {e}");
+                        assert_eq!(e.kind(), supdb::ErrorKind::NoStore, "{tag}: {e}");
+                        let made = Db::create(&d, opts.clone());
+                        drop(made.unwrap_or_else(|e| panic!("{tag}: made again: {e}")));
+                    }
+                }
+            }
+        }
+        assert!(
+            seen.iter().all(|&n| n > 0),
+            "{name}: the premise, cuts either side of the slot: {seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A creation that found its directory standing, and finds it gone once it
+/// comes to make its `LOCK` -- another creation had made the directory, was
+/// refused, and took it back -- makes it again and is a store.
+#[test]
+fn a_creation_whose_directory_is_taken_back_before_its_lock_makes_it_again() {
+    for (name, opts) in [("goneback", base())]
+        .into_iter()
+        .chain(ciphered([("goneback-cipher", base())]))
+    {
+        let d = scratch(name);
+        let at = d.clone();
+        let seamed = Options {
+            create_seam: Some(supdb::CreateSeam(std::sync::Arc::new(move || {
+                std::fs::remove_dir(&at).unwrap();
+            }))),
+            ..opts.clone()
+        };
+        let mut db = Db::create(&d, seamed).unwrap_or_else(|e| panic!("{name}: {e}"));
+        db.append(b"k", b"v");
+        db.commit().unwrap();
+        db.close().unwrap();
+        let db = Db::open(&d, opts).unwrap();
+        assert_eq!(read_vec(&db, b"k"), vec![b"v".to_vec()], "{name}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

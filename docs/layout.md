@@ -157,8 +157,24 @@ ext    = the last ".xxx" of the name, if it is at most 8 bytes and holds no '-';
 | `x-<32 hex>.o` | An ordered index's envelope. |
 | `x-<32 hex>.z` | A form file's envelope. |
 | `x-…<name>.tmp` | An envelope before its rename. |
-| `manifest`, `manifest.alt` | A sealed slot: `"SUPDBMAE\x02" ‖ seq u64 ‖ sealed_len u32 ‖ sealed`. The plaintext holds the slot image of section 3, with its table in format 5. |
+| `manifest`, `manifest.alt` | A sealed slot: `"SUPDBMAE\x02" ‖ seq u64 ‖ sealed_len u32 ‖ sealed`. The plaintext holds the slot image of section 3, with its table in format 5, and the slot's place in the log. |
 | `wal-<id>` | A sealed log: magic `"SUPDBWF"`, then the kind byte as in section 5.1. |
+
+A sealed log is one chain of records over all its files. A record is `len u32 ‖ nonce (12) ‖ ciphertext ‖ tag (16)`, laid in the log's stream (section 5.2). Its tag covers, beside the ciphertext, `id u64 ‖ offset u64 ‖ len u32 ‖ previous (16)`: the file's id, where in the file's stream the record begins, and the tag of the record before it. A file's header holds the file's link, 16 bytes at offset 16: the tag of the last record sealed before the file, or that file's own link where it held none, or zeroes in the store's first file. A file's first record has the link as its previous tag.
+
+A slot's plaintext is `image_len u32 ‖ image ‖ place (49) ‖ files`. The place is where in the log the sequences the slot covers end:
+
+| Offset | Size | Type | Field | Value |
+|---|---|---|---|---|
+| 0 | 1 | u8 | `flags` | 0x80, plus 2 where the file has a link, plus 4 where the place is exact, plus 8 where a sync of the file had returned. 0, with every other byte zero, for a slot that says no place. |
+| 1 | 8 | u64 | `id` | The log file. |
+| 9 | 16 | bytes | `own` | That file's link. |
+| 25 | 8 | u64 | `at` | Where in the file's stream the last record before the place ends. |
+| 33 | 16 | bytes | `tag` | That record's tag, or the file's link where the place is before its first record. |
+
+A place is exact where no record behind it holds a sequence the slot covers. An open reads the log from the place. It reads no file of a smaller id, and no record before `at`. The file the place is in may be begun again there: its header then holds the place's `tag` as its link, and it is read from its first record. A record that does not open behind the place ends the file's walk. Where flag 8 is set and the file is the log's last, an open refuses a file whose first 512 bytes are zeroes.
+
+v0.1.0 wrote sealed logs of magic `"SUPDBWE"`, with no link in the header and no previous tag under a record's, and slots of magic `"SUPDBMAE\x01"`, with no place.
 
 In format 5 under a cipher, the table's rows name the `x-` envelopes.
 
@@ -347,6 +363,8 @@ Page header:
 | 4 | 8 | u64 | `durable` | Every commit with a sequence below this was on the device when the header was written. |
 | 12 | 4 | u32 | `check` | `crc32c(magic ‖ durable as u64 ‖ id as u64 ‖ page_index as u64) ^ wal_seed(id)`, where `page_index` = the header's page number (0 for the header at offset 8). |
 
+Page 0's header is written once more where the file began behind a run that closed unsynced (`WAL_LOOSE_RUN`). The first sync that covers the run writes the chained kind and, in the same sector, a page header whose `durable` is the file's first sequence.
+
 The frame walk does not read page headers. It skips them by position. Their only use is the open's check that no header that verifies names a `durable` past the history the walk reached (section 5.6).
 
 Example: id 7, page 1, `durable` 5 gives `53 55 50 47 05 00 00 00 00 00 00 00 98 6d 7a 7c`.
@@ -443,7 +461,9 @@ Every segment a store writes has this order, called *records first*. Section 6.1
 | 1024 | 360 | Extension (section 6.2) |
 | 1384 | 664 | Zero |
 | 2048 | 32 | Note: a run's note or a merge note (section 6.3), or zero |
-| 2080 | 992 | Zero |
+| 2080 | 480 | Zero |
+| 2560 | 24 | A run's word that a sync of it returned (section 6.3), or zero |
+| 2584 | 488 | Zero |
 | 3072 | 32 | A copy of a run's note, or zero |
 | 3104 | 992 | Zero |
 
@@ -526,6 +546,8 @@ The reader tries 2048, then 3072, and takes the first note whose kind is one of 
 
 Example: unchained, `start` 100, `seed` `0x0123456789ABCDEF`:
 `33 4e 55 52 44 50 55 53 64 00 00 00 00 00 00 00 ef cd ab 89 67 45 23 01 3b 24 a1 cf 00 00 00 00`.
+
+Once a sync that covered a commit of the run has returned, the writer puts a word at 2560. It is `kind u64 ‖ start u64 ‖ crc u64`, with kind `0x5355504452555359` (`RUN_SYNCED_MAGIC`, bytes `59 53 55 52 44 50 55 53`), the run's `start`, and the CRC-32C of bytes 0..16, zero-extended. The next sync of the file covers it, and the finish writes it again. An open refuses a run with no valid note that has this word, since the note was on the device before it.
 
 A merge note marks a merge's output. It is at 2048 only, and 3072 stays zero:
 
@@ -849,7 +871,7 @@ A run's records take sequence numbers one each, from the note's `start`, in file
 
 When a run closes, or an open resumes it, the file is cut at its last good marker and finished as a segment in place, with generation 1:
 
-- The superblock page is written whole: slots, extension, and the note again at 2048 and 3072.
+- The superblock page is written whole: slots, extension, the note again at 2048 and 3072, and the word at 2560 where the file had it.
 - The section header is written at 4096. Its `recs_len` covers the whole stream, markers included.
 - The fence, directory, hash table, row and an empty block table follow the last marker (section 6.5).
 
@@ -1100,7 +1122,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Superblock field 9 bits 1-7 and 16-63 | 0 | refused if set |
 | segment | Superblock fields 5, 8 | = fields 4, 7 | checked equal to fields 4 and 7 |
 | segment | Slot B | Copy of slot A | used only when slot A is invalid; a damaged slot A is therefore silent damage |
-| segment | Page bytes 144..512, 656..1024, 1384..2048, 2080..3072, 3104..4096 | 0 | ignored, under the rule below |
+| segment | Page bytes 144..512, 656..1024, 1384..2048, 2080..2560, 2584..3072, 3104..4096 | 0 | ignored, under the rule below |
 | segment | Extension words 6, 7 (`hash`) | Written | ignored, under a checksum |
 | segment | Extension words 10-17 | 0 | used: a zero length or offset means no copy (section 6.2) |
 | segment | Extension words 14, 17, high 32 bits | 0 | ignored, under a checksum |

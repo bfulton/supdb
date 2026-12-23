@@ -1402,7 +1402,7 @@ impl StoreLock {
     ///
     /// A lock is the lock of the file its name names once it is held: a
     /// refused creation unlinks the `LOCK` it made while it holds it
-    /// (`give_back`), and a taker that opened the file before the unlink
+    /// (`unlink`), and a taker that opened the file before the unlink
     /// and took its `flock` after holds a file no name reaches, beside a
     /// third taker's new `LOCK` -- two opens of one store at once. So the
     /// file held is held to the name's, and taken again where it is not.
@@ -1450,10 +1450,10 @@ impl StoreLock {
         })
     }
 
-    /// The `LOCK` a refused creation made, unlinked while it is still held
-    /// and then given up: a taker waiting to lock the unlinked file finds
-    /// it is no longer the name's and takes the name's (`take`).
-    pub(super) fn give_back(self, dir: &Path) -> Result<()> {
+    /// The `LOCK` a refused creation made, unlinked while it is still held:
+    /// a taker waiting to lock the unlinked file finds it is no longer the
+    /// name's and takes the name's (`take`).
+    pub(super) fn unlink(&self, dir: &Path) -> Result<()> {
         vault::remove_file(dir.join(StoreLock::NAME))
     }
 
@@ -1499,7 +1499,7 @@ mod store_lock_tests {
     }
 
     /// A taker that opened `LOCK` before a refused creation unlinked it
-    /// (`give_back`) and took its `flock` after holds a file no name
+    /// (`unlink`) and took its `flock` after holds a file no name
     /// reaches: it takes the name's file instead, and a third taker is
     /// refused, as one open of a store refuses another.
     #[test]
@@ -1534,7 +1534,8 @@ mod store_lock_tests {
         at_seam.recv().unwrap();
         // A: the lock of a creation that is refused, given back.
         let a = StoreLock::take(&dir).unwrap();
-        a.give_back(&dir).unwrap();
+        a.unlink(&dir).unwrap();
+        drop(a);
         assert!(
             !dir.join(StoreLock::NAME).exists(),
             "the premise: the name unlinked"
@@ -1557,6 +1558,31 @@ mod store_lock_tests {
         assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
         drop(b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused creation's put back leaves the directory it made where a
+    /// name stands in it, which another creation has made since, and
+    /// answers the refusal alone; an empty one it removes.
+    #[test]
+    fn a_put_back_leaves_a_directory_another_creation_is_in() {
+        use crate::db::{put_back, Found};
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-lock-another-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = Found {
+            dir: false,
+            lock: false,
+        };
+        let another = StoreLock::take(&dir).unwrap();
+        let e = put_back(&dir, made, None, std::io::Error::other("the refusal"));
+        assert_eq!(e.to_string(), "the refusal");
+        assert!(super::vault::is_at(&another.file, dir.join(StoreLock::NAME)).unwrap());
+        another.unlink(&dir).unwrap();
+        drop(another);
+        let e = put_back(&dir, made, None, std::io::Error::other("the refusal"));
+        assert_eq!(e.to_string(), "the refusal");
+        assert!(!dir.exists(), "an empty directory the creation made");
     }
 
     /// A forked child that drops its copy of the lock leaves it its

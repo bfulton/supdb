@@ -5109,16 +5109,65 @@ fn a_loose_log_chained_in_place_opens_either_side_of_the_write() {
     }
 }
 
+/// A sealed log of one synced commit, which no page's header names, with a
+/// byte of its header's id, link or wrapped key changed: the key does not
+/// open as what the header says, and the open refuses the file rather than
+/// read it as a log with nothing in it, the directory as found.
+#[test]
+fn a_changed_header_over_a_sealed_logs_only_commit_is_refused() {
+    let _one = one_at_a_time();
+    let dir = common::scratch_name("one-commit-header");
+    let opts = || Options {
+        sync: supdb::SyncPolicy::Always,
+        direct_ingest: false,
+        ..under(16)
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    db.put(&k(0), &v(0, 1));
+    db.commit().unwrap();
+    drop(db);
+    let whole = snapshot(&dir);
+    let (name, log) = whole
+        .iter()
+        .find(|(n, _)| n.starts_with("wal-"))
+        .cloned()
+        .expect("premise: a log file");
+    assert!(log.len() <= 4096, "premise: one page, {}", log.len());
+    for at in [8, 15, 16, 31, 32, 60, 107] {
+        restore(&dir, &whole);
+        let mut bad = log.clone();
+        bad[at] ^= 1;
+        std::fs::write(dir.join(&name), &bad).unwrap();
+        let before = snapshot(&dir);
+        let e = match Db::open(&dir, opts()) {
+            Ok(_) => panic!("byte {at}: opened"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            e.contains("does not open under the store's key"),
+            "byte {at}: {e}"
+        );
+        assert!(
+            snapshot(&dir) == before,
+            "byte {at}: the directory was changed"
+        );
+    }
+    restore(&dir, &whole);
+    let db = Db::open(&dir, opts()).unwrap();
+    assert_eq!(db.read_all(&k(0), vf(&mut |_| {})).unwrap(), 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A log file the store retired, put back from a copy taken before the
 /// store ran on from a cut of it, holds records past what the slot covers,
-/// written in another history: its tail and the live log's would be
-/// spliced into a state the store never held, the live log's records at
-/// the sequences the old tail took skipped. No log the store writes holds
-/// a sequence twice past the slot, so the open refuses one that does, the
-/// directory as found. And a file the slot retired that a crash left in
-/// place, all of it covered, opens.
+/// written in another history: its tail and the live log's, read
+/// together, would be a state the store never held. The slot says where in
+/// the log what it covers ends, and the file is before that: the open
+/// reads nothing of it and holds the history it was written in, as it does
+/// over a file the slot retired that a crash left in place.
 #[test]
-fn a_retired_log_put_back_from_another_history_is_refused() {
+fn a_retired_log_put_back_from_another_history_is_not_read() {
     let _one = one_at_a_time();
     let dir = common::scratch_name("splice");
     let opts = || Options {
@@ -5175,43 +5224,22 @@ fn a_retired_log_put_back_from_another_history_is_refused() {
     // The copy from before the cut put back.
     restore(&dir, &ran_on);
     std::fs::write(dir.join(&first), &whole).unwrap();
-    // And an envelope no slot names, which the open sweeps
-    // (`Vault::sweep`): the refusal is decided before it is removed. A
-    // store of files' alone, whose envelopes are files of the directory's.
-    let envelope = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .find(|n| n.starts_with("x-") && n.len() == 34);
-    assert!(
-        envelope.is_some() || common::one_file_switch(),
-        "premise: an envelope"
-    );
-    if let Some(envelope) = envelope {
-        std::fs::copy(
-            dir.join(&envelope),
-            dir.join(format!("x-{}", "e".repeat(32))),
-        )
-        .unwrap();
+    let db = Db::open(&dir, opts()).unwrap();
+    for i in 0..50 {
+        let mut got = Vec::new();
+        db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        let want = match i {
+            0..5 => Some(v(i, 4)),
+            5..10 => Some(v(i, 1)),
+            _ => None,
+        };
+        assert_eq!(
+            got.last(),
+            want.as_ref(),
+            "key {i}: the store's own history"
+        );
     }
-    let before = snapshot(&dir);
-    let e = match Db::open(&dir, opts()) {
-        Ok(db) => {
-            let at = |i: u32| {
-                let mut got = Vec::new();
-                db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
-                    .unwrap();
-                got.last().cloned()
-            };
-            panic!(
-                "opened as a splice: key 0 {:?}, key 20 {:?}",
-                at(0).map(|x| String::from_utf8_lossy(&x).into_owned()),
-                at(20).map(|x| String::from_utf8_lossy(&x).into_owned())
-            )
-        }
-        Err(e) => e.to_string(),
-    };
-    assert!(e.contains("the log holds two histories"), "refused as {e}");
-    assert!(snapshot(&dir) == before, "the directory was changed");
 }
 
 /// An open under a cipher that refuses a damaged log decides it before

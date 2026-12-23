@@ -18023,18 +18023,15 @@ fn holds_the_first(db: &Db, n: u32, what: &str) {
 
 /// Under a cipher, with a seal behind the first twenty batches -- the log
 /// not rotated by it, so its covered records stand before the rest -- a
-/// changed byte in a covered record ended the walk there, and the open
-/// dropped the twenty acknowledged batches after the seal. What failed held
-/// only sequences below those of the record of this file's behind it,
-/// which begins below what the seal covers: nothing the open applies, so
-/// the walk goes on past it and reads all forty. A byte changed past the
-/// seal is a record the open would apply: refused where a raised header
-/// names it, and the log's end, as at a torn write, at the last commit,
-/// which no header names yet.
+/// changed byte in a covered record: the open reads the log from the place
+/// the slot says its coverage ends, and holds all forty. A byte changed
+/// past the seal is in a record the open would apply: refused where a
+/// raised header names it, and the log's end, as at a torn write, at the
+/// last commit, which no header names yet.
 #[cfg(target_os = "linux")]
 #[test]
 #[cfg(feature = "cipher")]
-fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
+fn a_sealed_log_with_a_covered_record_changed_opens_whole() {
     let d = scratch("dur-sealed-covered");
     let opts = Options {
         direct_ingest: false,

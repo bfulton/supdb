@@ -609,22 +609,21 @@ pub(super) const CREATE_TEMP: &str = "manifest.tmp";
 /// run's file made ahead, the data file of a store in one file, and a
 /// cipher's marker under its own temp name or its own.
 pub(super) fn unfinished_create(names: &[String]) -> bool {
-    let marker = vault::MARKER;
-    let marker_tmp = format!("{marker}.tmp");
     let ours = |n: &str| {
         n == StoreLock::NAME
-            || n == CREATE_TEMP
             || n == "wal-00000000"
             || n == "spare-00000000"
             || n == "direct-00000000.tmp"
             || n == onefile::NAME
-            || n == marker
-            || n == marker_tmp
+            || begins_create(n)
     };
-    let begun = names
-        .iter()
-        .any(|n| n == CREATE_TEMP || n == marker || *n == marker_tmp);
-    begun && names.iter().all(|n| ours(n))
+    names.iter().any(|n| begins_create(n)) && names.iter().all(|n| ours(n))
+}
+
+/// Whether `n` is a name that says a creation was begun and no slot of it
+/// landed: the slot's temp name, or a cipher's marker under either name.
+fn begins_create(n: &str) -> bool {
+    n == CREATE_TEMP || n.strip_suffix(".tmp").unwrap_or(n) == vault::MARKER
 }
 
 /// What a directory's listing holds, for a creation and an open alike
@@ -701,13 +700,25 @@ pub(super) const NOT_PUT_BACK: &str =
 /// step of it failed with `e`, its vault and its store let go: the names
 /// it made removed -- every name but the lock, since the directory held
 /// nothing else of anyone's under it (`dir_verdict`) -- the `LOCK` unlinked
-/// while it is still held where the creation made it (`StoreLock::give_back`),
+/// while it is still held where the creation made it (`StoreLock::unlink`),
 /// the directory synced, and the directory itself removed and its parent
 /// synced where the creation made it. Under the kernel's key the
 /// directory's policy stays: the kernel sets one on an empty directory and
 /// takes none back. With no lock, nothing was decided under one and nothing
 /// of the store's was made but the directory. `e` is answered; a put back
 /// that fails is said beside it.
+///
+/// The names go in an order that leaves no store part way: a second slot,
+/// which leaves the whole store under its first; the first slot by a
+/// rename back to its temp name, which makes the directory a creation that
+/// never finished in one step; what the slot named; and last the names
+/// that say a creation was begun (`unfinished_create`). A death at any step
+/// leaves a store an open opens, or none, which a creation takes again.
+///
+/// The directory is removed with the lock still held, by a call that takes
+/// an empty one alone: one another creation has made its `LOCK` in since is
+/// that creation's. One that found the directory and has yet to make its
+/// `LOCK` finds it gone and makes it again (`Db::create`).
 pub(super) fn put_back(
     dir: &Path,
     found: Found,
@@ -716,24 +727,29 @@ pub(super) fn put_back(
 ) -> std::io::Error {
     let back = (|| -> Result<()> {
         if let Some(lock) = lock {
-            for n in vault::names(dir)? {
-                if n != StoreLock::NAME {
-                    vault::remove_file(dir.join(&n))?;
-                }
+            let [first, second] = MANIFEST_SLOTS;
+            let mut names = vault::names(dir)?;
+            if names.iter().any(|n| n == second) {
+                vault::remove_file(dir.join(second))?;
+            }
+            if let Some(slot) = names.iter_mut().find(|n| *n == first) {
+                vault::rename(dir.join(first), dir.join(CREATE_TEMP))?;
+                *slot = CREATE_TEMP.into();
+            }
+            names.retain(|n| n != StoreLock::NAME && n != second);
+            names.sort_by_key(|n| begins_create(n));
+            for n in &names {
+                vault::remove_file(dir.join(n))?;
             }
             if !found.lock {
-                lock.give_back(dir)?;
+                lock.unlink(dir)?;
             }
             vault::sync_dir(dir)?;
-        }
-        if !found.dir && vault::names(dir)?.is_empty() {
-            vault::remove_dir(dir)?;
-            match dir.parent() {
-                Some(p) if !p.as_os_str().is_empty() => vault::sync_dir(p)?,
-                // A name of one component, in the working directory.
-                Some(_) => vault::sync_dir(".")?,
-                None => {}
+            if !found.dir {
+                remove_empty(dir)?;
             }
+        } else if !found.dir {
+            remove_empty(dir)?;
         }
         Ok(())
     })();
@@ -743,6 +759,21 @@ pub(super) fn put_back(
             &e,
             format!("{e}; and what the creation made was not all put back: {b}: {NOT_PUT_BACK}"),
         ),
+    }
+}
+
+/// `dir` removed and its parent synced where `dir` is empty, and left where
+/// it is not: a name in it is another's, made since.
+fn remove_empty(dir: &Path) -> Result<()> {
+    match vault::remove_dir(dir) {
+        Ok(()) => match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => vault::sync_dir(p),
+            // A name of one component, in the working directory.
+            Some(_) => vault::sync_dir("."),
+            None => Ok(()),
+        },
+        Err(_) if !vault::names(dir)?.is_empty() => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -1304,7 +1335,7 @@ pub(super) fn manifest_image(
             if let Some(places) = &places {
                 out.extend_from_slice(places);
             }
-            v.seal_manifest(seq, &out, &files, needs_log)
+            v.seal_manifest(seq, &out, &files, covered_seq)
         }
         // A store kept in one file: its own format version, and behind
         // the manifest the place of each segment it names and of the
@@ -1342,11 +1373,11 @@ pub(super) fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
     match v {}
     #[cfg(feature = "cipher")]
     return {
-        let (plain, files, log_link) = v.open_manifest(buf)?;
+        let (plain, files, place) = v.open_manifest(buf)?;
         manifest_of_version_1(dir, &plain)?;
         let mut m = manifest_parse(&plain)?;
         v.adopt_all(&Db::with_ords(&m.names), files)?;
-        m.log_link = log_link;
+        m.place = place;
         Ok(m)
     };
 }
@@ -1453,10 +1484,10 @@ pub(super) fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Resul
 /// What a manifest names: its publish sequence, the WAL sequence it
 /// covers, and the live segments.
 pub(super) struct Manifest {
-    /// Under a cipher, the oldest log file the slot needs and that file's
-    /// link to the history before it, where the slot says
-    /// (`vault::Vault::seal_manifest`): what the open holds the file to.
-    pub(super) log_link: Option<(u64, vault::Link)>,
+    /// Under a cipher, where in the log what the slot covers ends, where
+    /// the slot says (`vault::Vault::seal_manifest`): the open reads the
+    /// log from there.
+    pub(super) place: Option<vault::Place>,
     /// The layout the slot was read in, its magic's version byte: 3 or 4.
     /// A test's: the open asks the store's format, not the slot's layout.
     #[cfg(test)]
@@ -1614,7 +1645,7 @@ pub(super) fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
         Vec::new()
     };
     Ok(Manifest {
-        log_link: None,
+        place: None,
         #[cfg(test)]
         version,
         slot: 0,

@@ -269,8 +269,31 @@ impl Db {
     /// and that slot needs a later one, so where the file is gone a newer
     /// slot retired it and the open is falling back past that slot's
     /// writes, which no log holds now. Refused with every file as found.
-    pub(super) fn log_refusal(dir: &Path, slot: &str, needs_log: u64) -> Result<()> {
-        if needs_log == 0 {
+    /// Under a cipher, where the slot says a `place`, the same of the file
+    /// that is in and every file after it: with none of them there the log
+    /// from the place on is gone. And where that file is the last, with
+    /// its header lost, and the slot says a sync had covered it, no power
+    /// cut took the header, and with it went the key of whatever the file
+    /// holds past the place, which nothing else can say.
+    pub(super) fn log_refusal(
+        dir: &Path,
+        slot: &str,
+        needs_log: u64,
+        place: Option<vault::Place>,
+        listed: &[String],
+    ) -> Result<()> {
+        let id_of = |n: &String| n.strip_prefix("wal-")?.parse::<u64>().ok();
+        let last = listed.iter().filter_map(id_of).max();
+        let needs_log = match place {
+            Some(p) if last < Some(p.id) => p.id,
+            _ => needs_log,
+        };
+        if let Some(p) = place.filter(|p| p.synced && last == Some(p.id)) {
+            if Wal::head_lost_at(&Db::wal_path(dir, p.id))? {
+                return Err(Wal::header_gone(slot, p.id));
+            }
+        }
+        if needs_log == 0 && place.is_none() {
             return Ok(());
         }
         let name = format!("wal-{needs_log:08}");
@@ -848,6 +871,7 @@ impl Db {
                 at,
                 i == 0,
                 None,
+                None,
                 &mut None,
                 |_, _, _, _| {},
                 &mut fill,
@@ -918,7 +942,7 @@ impl Db {
         walks: &RunWalks,
         sealed_floor: bool,
         acts: bool,
-        slot_link: Option<(u64, vault::Link)>,
+        place: Option<vault::Place>,
         mark: Option<u64>,
         mut replays: Option<&mut Vec<u64>>,
     ) -> Result<bool> {
@@ -1001,14 +1025,20 @@ impl Db {
         // replay holds it: a file of another history is refused here,
         // before anything is removed.
         let mut link = None;
+        let mut walked = false;
         for (i, &id) in chain.iter().enumerate() {
-            Wal::link_from_slot(slot_link, i.checked_sub(1).map(|b| chain[b]), id, &mut link)?;
+            let walk = Wal::walk_of(place, i.checked_sub(1).map(|b| chain[b]), id, &mut link)?;
+            if matches!(walk, LogWalk::Covered) {
+                continue;
+            }
+            let first = !std::mem::replace(&mut walked, true);
             let (next, _, e) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
                 at,
                 if sealed_floor { sealed } else { at },
-                i == 0,
+                first,
+                walk.place(),
                 None,
                 &mut link,
                 |_, _, _, _| {},
@@ -2443,7 +2473,13 @@ impl Db {
                     bytes += k.len() + v.len();
                 }
             };
+            // Under a cipher from the log's place at `from`, as an open's
+            // walk is: a store may hold covered holes before it.
+            let place = vault::under(&self.dir).and_then(|v| v.place_for(from));
             for &id in &ids {
+                if place.is_some_and(|p| id < p.id) {
+                    continue;
+                }
                 let path = Db::wal_path(&self.dir, id);
                 next = Wal::replay(
                     &path,
@@ -2451,6 +2487,7 @@ impl Db {
                     next,
                     from,
                     true,
+                    place.filter(|p| p.id == id),
                     None,
                     &mut None,
                     &mut apply,
@@ -3040,8 +3077,11 @@ impl Db {
             if let Err(e) = d.w.sync() {
                 return Err(self.run_failed(e));
             }
-            if let Some(d) = self.direct.as_mut() {
-                d.unsynced = false;
+            d.unsynced = false;
+            if !d.w.0.said_synced {
+                if let Err(e) = d.w.0.say_synced() {
+                    return Err(self.run_failed(e));
+                }
             }
         }
         let Some(d) = self.direct.as_ref() else {
@@ -3201,6 +3241,7 @@ impl Db {
             owed
         };
         let end_seq = self.wal.seq;
+        self.wal.note_place();
         // First, since it moves the held state to the latest, and the name
         // below is cut against the same state.
         let first_partition = self.seals_first_partition();

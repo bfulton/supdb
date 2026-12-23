@@ -314,6 +314,7 @@ impl Db {
         };
         let mut new_wal = self.next_wal(self.wal_id + 1, kind)?;
         new_wal.seq = self.wal.seq;
+        new_wal.run_end = if after_run { self.wal.seq } else { 0 };
         // What the old file was handed is the first sync's to make durable,
         // which syncs the old file before this one (`sync_wal`).
         new_wal.handed = self.wal.handed;

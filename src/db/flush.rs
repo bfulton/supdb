@@ -724,6 +724,7 @@ impl Db {
         let inline_max = self.opts.inline_bytes;
         let ord_durable = self.opts.ord_durable;
         let end_seq = self.wal.seq;
+        self.wal.note_place();
         let limit = self.partition_limit();
         let mem = table.clone();
         let shared = self.shared.clone();
