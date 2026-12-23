@@ -346,16 +346,17 @@ impl Reader {
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     w.walks = w.walks.saturating_add(1);
                     room = w.short && self.room_now();
-                    // No price asked: a covered block is under the wide bound in
-                    // every source, and past it none is built without `wide_copy`.
-                    recopy = w.covered && w.walks >= 2;
                     wide_copy = hot_wide && self.wide_copy_pays(w, entries);
+                    // No price asked of a covered block, which is under the wide
+                    // bound in every source, and past it none is built without
+                    // `wide_copy`.
+                    recopy = wide_copy || w.covered && w.walks >= 2;
                 }
                 if room {
                     self.unlist(pi, b, table);
                     self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
-                if recopy || wide_copy {
+                if recopy {
                     self.recopy_slot(src, table, (pi, b), unsealed, wide_copy.then_some(entries))?;
                 }
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
