@@ -421,6 +421,25 @@ fn every_switch_is_read_and_read_through_its_row() {
     assert_eq!(text.matches(concat!("env::", "var(\"")).count(), 0);
 }
 
+/// A generator of a seed's own is made from the seed and a number no other
+/// is made from: two of one number draw the same, and some pairs of what
+/// the two choose never come up.
+#[test]
+fn no_two_of_a_seeds_generators_are_one() {
+    let text = include_str!("fuzz.rs");
+    let mut of: Vec<&str> = text
+        .split(" ^ 0x")
+        .skip(1)
+        .filter_map(|t| t.split([')', ',', ';']).next())
+        .filter(|t| t.contains('_'))
+        .collect();
+    let all = of.len();
+    assert!(all >= 12, "premise: the generators' numbers: {of:?}");
+    of.sort_unstable();
+    of.dedup();
+    assert_eq!(of.len(), all, "a number twice, of {of:?}");
+}
+
 /// The ranges themselves refuse, each as a run of its own.
 #[test]
 fn a_range_with_a_switch_it_does_not_take_is_red() {
@@ -4378,7 +4397,7 @@ fn seed_draws(seed: u64, want_cache: bool) -> (Cfg, Rng) {
     // the bytes kept of it, where a log with frames makes the table again.
     if env_flag("ZFUZZ_ROLLBACK") && !cfg.held_frames && share_mode() == 0 {
         let of = pinned().unwrap_or(seed);
-        cfg.in_place |= Rng::new(of ^ 0x5AA2_E0D3_0000_0007).chance(75);
+        cfg.in_place |= Rng::new(of ^ 0x5AA2_E0D3_0000_0008).chance(75);
     }
     (cfg, rng)
 }
