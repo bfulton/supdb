@@ -550,10 +550,17 @@ src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	vault
 src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
 src/db.rs	Maint::merged_set	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::unlink_promoted	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
+src/db.rs	Reader::bounds_rest	pager	code	1	stays	a bounds walk asks whether the store has a cache before each key it reads, and rests there where it has
+src/db.rs	Reader::snap_ahead	pager	code	1	stays	a scan puts its cursor down before the bounds a build walks where the store has a cache
 src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	cipher	test	3	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	crypt	test	2	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	pager	test	6	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
+src/db.rs	a_bounds_walk_holds_a_rests_worth_whatever_it_passes	vault::tests	test	1	stays	cipher_looks: what the walk of a table's bounds holds of the cache, by the cache's own peak
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	kind of form file	test	2	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	seg/ord/form ident	test	10	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cipher	test	4	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	crypt	test	2	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	vault::tests	test	1	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
+src/db.rs	advance_piece	pager	code	1	stays	a bounds walk passes a piece's heads by the top level where the store has a cache
