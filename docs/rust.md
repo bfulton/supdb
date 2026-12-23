@@ -75,7 +75,10 @@ let page = db.scan_page(b"user:", 100, |key, value| { /* one page */ })?;
 
 A read lends each value where it lies, for the length of the callback. The
 limit of a scan counts keys, each scan reads one state of the store however
-long it is, and it returns the number of keys it handed over.
+long it is, and it returns the number of keys it handed over. Under
+`Isolation::Dirty` it may miss some of the staged batch, and never a
+committed key, where the writer leaves an ordered load or takes the batch
+back while the scan is under way.
 
 ## What a store promises
 
@@ -83,7 +86,9 @@ long it is, and it returns the number of keys it handed over.
 
 - A durable commit is one log append and one `fdatasync`: the WAL's, or, for
   keys that arrive above the store's greatest, by `append` or by `put`, the
-  segment they are written into. Batches are atomic, and `Txn` builds one.
+  segment they are written into, while the store is in the clear, the live
+  table is empty and their values are of at most `Options::inline_bytes`
+  (256 by default). Batches are atomic, and `Txn` builds one.
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size
   fails the commit that would have carried it. `rollback` drops what is
@@ -203,7 +208,7 @@ matches on and whose text names the step that failed:
 | `Exists`, `NoStore` | `create` over something, or `open` over nothing |
 | `Locked` | the store is open elsewhere |
 | `Refused` | the call was wrong: a key too long, a write out of place |
-| `Unsupported` | a format or a combination of options this release does not take |
+| `Unsupported` | a format, an option out of its bounds or a combination of options this release does not take |
 | `WrongKey` | the key or the cipher does not fit the store |
 | `Kept` | an earlier failed sync or seal, answered until the store is reopened |
 | `Internal` | a fault of the library's own |
@@ -238,8 +243,9 @@ db.commit()?;                        // the reader sees this from here on
 
 A checkpoint: the store as of the call, made a store of its own at a path
 that does not exist yet. The segments are hard-linked where the path is on
-the store's filesystem, so it costs a flush and takes no space until the
-live store's merges retire what the two share; elsewhere they are copied.
+the store's filesystem and that filesystem has hard links, so it costs a
+flush and takes no space until the live store's merges retire what the two
+share; elsewhere, and from a store kept in one file, they are copied.
 A checkpoint is of a store in the clear: under either encryption it is
 refused.
 

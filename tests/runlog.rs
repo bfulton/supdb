@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use supdb::{Db, Options, SyncPolicy};
+use supdb::{Db, KeyCheck, Options, SyncPolicy};
 
 mod common;
 use common::{scratch, vf, wait_for, wait_for_with};
@@ -463,6 +463,76 @@ fn a_damaged_note_of_a_runs_range_brings_no_deleted_key_back() {
         let _ = std::fs::remove_dir_all(&c);
     }
     assert_eq!(opened, 3, "whole, as v0.1.0 wrote it, and empty");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An open that asks a segment for the first key of a noted run reads and
+/// checks the pieces that answer it, and leaves the rest to
+/// `Options::key_check`: a damaged record of another piece is refused at the
+/// open, at its own read, or not at all, as in a store with no note.
+#[test]
+fn a_runs_note_has_an_open_check_no_more_than_it_is_told_to() {
+    let opts = |key_check| {
+        inline(torn(Options {
+            key_check,
+            ..common::options()
+        }))
+    };
+    let d = scratch("note-checks");
+    // The piece's facts beside its index, for an open that checks at the
+    // first read to take.
+    let mut db = Db::create(&d, opts(KeyCheck::AtFirstRead)).unwrap();
+    let value = |i: u64| format!("value-{i:08}").into_bytes();
+    for i in 0..8 * BATCH {
+        db.append(&key(i), &value(i));
+    }
+    db.commit().unwrap();
+    db.crash();
+    drop(Db::open(&d, opts(KeyCheck::AtFirstRead)).unwrap());
+    assert_eq!(names(&d, "cov-").len(), 1, "premise: the range noted");
+    let segs = names(&d, "seg-");
+    assert_eq!(segs.len(), 1, "premise: one piece");
+    let path = d.join(&segs[0]);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let sound = value(4 * BATCH);
+    let at = |v: &[u8]| bytes.windows(v.len()).position(|w| w == v);
+    let (own, other) = (at(&value(0)).unwrap(), at(&sound).unwrap());
+    bytes[other] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+
+    let refused = |e: supdb::Error| {
+        let e = e.to_string();
+        assert!(e.contains("key index checksum mismatch"), "{e}");
+    };
+    refused(Db::open(&d, opts(KeyCheck::AtOpen)).err().unwrap());
+    let db = Db::open(&d, opts(KeyCheck::AtFirstRead)).unwrap();
+    assert_eq!(values(&db, &key(0)), [value(0)]);
+    refused(db.read_all(&key(4 * BATCH), |_| {}).unwrap_err());
+    db.crash();
+    let db = Db::open(&d, opts(KeyCheck::Never)).unwrap();
+    assert_eq!(values(&db, &key(0)), [value(0)]);
+    assert_ne!(values(&db, &key(4 * BATCH)), [sound], "read unchecked");
+    db.crash();
+    // A damaged piece the answer is read from is told as that, and never
+    // has the run called missing.
+    bytes[other] ^= 1;
+    let mut told = 0;
+    for at in (own..bytes.len()).step_by(1 << 12) {
+        bytes[at] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        match Db::open(&d, opts(KeyCheck::AtFirstRead)) {
+            Ok(db) => db.crash(),
+            Err(e) => {
+                refused(e);
+                told += 1;
+            }
+        }
+        bytes[at] ^= 1;
+    }
+    assert!(
+        told > 1,
+        "the first piece, which every open reads, and the slot's"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 

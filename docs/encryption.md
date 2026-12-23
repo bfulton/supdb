@@ -184,9 +184,9 @@ directory made without the key does, each held by the test named
   (`the_marker_refuses_what_is_not_the_store`);
 - a byte changed in a segment or its ordered index: the read that first
   wants it answers with an error, and so does every read and every write
-  after it; one
-  changed in a form file takes that form out of service and the store reads
-  the segment instead (`a_changed_byte_is_refused_or_is_where_the_log_ends`,
+  after it; where the `open` itself reads that chunk of an index, the index
+  is made again from the segment; one changed in a form file takes that form
+  out of service and the store reads the segment instead (`a_changed_byte_is_refused_or_is_where_the_log_ends`,
   `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store`);
 - a segment's ordered index, or another segment's envelope, put under a
   segment's name: its first chunk fails its check; a segment put under its
@@ -194,7 +194,7 @@ directory made without the key does, each held by the test named
   (`a_file_in_another_kinds_place_fails_its_check`);
 - a byte changed in the newer manifest slot: the `open` takes the older
   slot, as after a torn write, and opens as the state it names, or is
-  refused where the log no longer reaches back to it
+  refused where a segment or log file it needs is gone
   (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
   in the byte that says the slot's version it may read as a newer
   release's store, and the `open` is refused for that;
@@ -272,9 +272,10 @@ What is not detected:
 #### Versions
 
 A store made by v0.1.0 opens, and its marker is written anew at that open,
-after which v0.1.0 refuses it by the marker's version. A build refuses a
-marker of a version it does not read, by name, before it touches anything.
-An envelope names its version the same way, and is refused the same way.
+after which v0.1.0 refuses it as "not the marker of a store under a
+cipher". A build refuses a marker of a version it does not read, by name,
+before it touches anything. An envelope names its version the same way, and
+is refused the same way.
 
 #### What it costs
 
@@ -282,7 +283,9 @@ What it costs beside the cipher: an ordered load is written to the log as
 well as to its segment, and it is Linux only. Every option a store in the
 clear runs with, a store under a cipher runs with, the compact form's
 controller under `ZPages::Auto` among them; `ZPages::Always` builds the
-compact form there as anywhere, in either of its layouts. One mechanism
+compact form there as anywhere, in either of its layouts.
+`Options::key_check` does nothing there, since each chunk is authenticated
+as it is decrypted. One mechanism
 that reads a file as its mapping lies does not act under a cipher: the
 copy of the ordered index's heads is not made. And `Db::checkpoint` is
 refused, under a cipher as under `Encryption::Kernel`, before it touches

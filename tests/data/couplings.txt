@@ -159,6 +159,7 @@ src/db.rs	Direct::<item>	run logged	code	1	S4 (conditional; else stays)	Direct.l
 src/db.rs	Emitter::<item>	MergeRest/NoRest	code	2	R4	the emitter takes the walk's rest, for the wait an output's envelope is (MergeRest::unheld)
 src/db.rs	Emitter::enter	vault::expect	code	1	S6	a merge's output said to the store's cache where it is opened (vault::expect); the door's call, nothing for a plain store
 src/db.rs	Encryption::<item>	cipher	code	2	stays	the public mode enum
+src/db.rs	<item>	cipher	code	2	stays	the row of merge_read_ahead_cipher among the bounds of the numbers (src/db/bounds.rs): its name and its field
 src/db.rs	Encryption::<item>	crypt	code	1	stays	the public mode enum
 src/db.rs	Encryption::<item>	dirkey	code	2	stays	the public mode enum
 src/db.rs	Encryption::<item>	vault::StoreCipher	code	1	stays	the public mode enum
