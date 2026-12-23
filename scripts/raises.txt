@@ -516,8 +516,8 @@ tests/data/cost-entries.txt	Db::take_guarded_names	0	1	a test seam that takes aw
 tests/data/cost-entries.txt	Reader::scan_range	0	1	a scan that ends at a key: the scan's own walk a page at a time, which the scan probes count
 tests/data/cost-entries.txt	Reader::scan_prefix	0	1	a scan of the keys under a prefix, over the same walk
 tests/data/hidden.txt	Options::direct_puts	0	1	the comparison arm of puts above the greatest key written as appends (supdb-putlog)
-tests/data/door.txt	thread src/db.rs *	107	110	an open reads and checks its segments on a thread a core (in_order): the count of cores asked, the scope and the spawn
 tests/data/door.txt	cfgout src/lib.rs mod not_lent	0	1	the doctests of what does not compile outside the crate, moved off the crate's front page into a module only rustdoc's tests build
 tests/data/couplings.txt	src/db.rs vault::counted code	2	3	an open's helper threads say at the door that the open joins them
 tests/data/couplings.txt	src/db.rs vault::plain_name code	0	1	the manifest parse holds each name to the door's plain-name test before it is joined to the store's directory, so a slot cannot name a file outside the store
 tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-file store's table of extents holds each name the same way before it is joined to the store's directory
+tests/data/cost-entries.txt	Reader::seals_at_landing_hold	0	1	a test seam (testing) that counts the seals waiting at the landing's hold, moved from Db, whose line is gone, so that a thread beside a writer closing a run at the hold reads it (tests/db.rs, a_durable_flush_is_answered_at_its_seals_readable_landing), at no key, entry, block or step of an operation

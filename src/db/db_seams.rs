@@ -1200,24 +1200,6 @@ impl Db {
         (Db::frozen_held(self.state()), self.shared.frozen_bytes)
     }
 
-    /// A test's: `hold_seal_landing(false)` after `after`, from a thread
-    /// of its own, for a test whose thread is the writer waiting on the
-    /// seals the hold keeps.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn release_seal_landing_after(
-        &self,
-        after: std::time::Duration,
-    ) -> std::thread::JoinHandle<()> {
-        let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(after);
-            shared
-                .seal_hold
-                .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
-        })
-    }
-
     /// A test's: `hold_seal_landing(false)` from a thread of its own once
     /// the writer has taken the segment work's error
     /// (`put_segment_work_err`) and a moment more, for a test whose writer
@@ -2059,14 +2041,6 @@ impl Db {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .1
-    }
-
-    /// A test's: the seal threads waiting now at a hold of
-    /// `hold_seal_landing`, each having written nothing.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn seals_at_landing_hold(&self) -> usize {
-        self.shared.seals_at_landing.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: while `on`, the segment work's poll lands nothing while a
