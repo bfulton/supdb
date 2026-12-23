@@ -455,3 +455,11 @@ fn a_sealed_log_with_no_record_walked_first_hands_on_its_own_link() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `streaming_writes`' test of a run whose commit failed, where the run's
+/// file is a memory file and the write that fails is the log's.
+#[cfg(feature = "testing")]
+#[test]
+fn a_failed_commit_of_a_logged_run_gives_up_no_block_of_its_batch() {
+    streaming_writes::a_failed_commit_gives_up_no_block(opts(), true);
+}

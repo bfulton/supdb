@@ -1858,6 +1858,10 @@ pub(super) const RUN_FAULT_TWICE: u8 = 4;
 /// The next write's first `pwritev` writes half of its first part and
 /// answers that count, as a short write does, and the loop goes on.
 pub(super) const RUN_FAULT_SHORT: u8 = 5;
+/// The next write past the file's head that ends off a block, a commit's
+/// tail behind its whole pieces, fails having written nothing.
+#[cfg(all(test, feature = "testing"))]
+pub(super) const RUN_FAULT_TAIL: u8 = 6;
 /// The bits of `AlignedWriter::fault` a test's seam sets.
 pub(super) const RUN_FAULT_SEAM: u8 = 0x07;
 /// A test's writeback error is set on the writer (`HelperFault`): every

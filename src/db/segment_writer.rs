@@ -920,6 +920,12 @@ pub(super) fn run_write_fault(
     if seam < RUN_FAULT_WRITE {
         return pwritev_at(file, at, parts);
     }
+    #[cfg(all(test, feature = "testing"))]
+    if seam == RUN_FAULT_TAIL
+        && (at == 0 || parts.iter().map(|p| p.len()).sum::<usize>() % 4096 == 0)
+    {
+        return pwritev_at(file, at, parts);
+    }
     if seam == RUN_FAULT_SHORT {
         *fault &= !RUN_FAULT_SEAM;
         let mut short = true;
@@ -1301,6 +1307,21 @@ impl AlignedWriter {
     /// Bytes the file holds; the buffer's are not among them.
     pub(super) fn file_written(&self) -> u64 {
         self.written
+    }
+
+    /// Bytes of the file a returned fdatasync covered, the writer's own or
+    /// its helper's. The helper moves its extent past a sync that failed as
+    /// well, its error stored first, so the extent is read before the error
+    /// is asked for, and counts for nothing behind one.
+    pub(super) fn file_synced(&self) -> u64 {
+        let ahead = self.helper.as_ref().map_or(0, |h| {
+            let to = h.shared.synced.load(AtomicOrdering::Acquire);
+            match h.shared.error.load(AtomicOrdering::Acquire) {
+                0 => to,
+                _ => 0,
+            }
+        });
+        self.synced.max(ahead)
     }
 
     /// `flush`, with no writeback hint over what it writes.
@@ -4923,6 +4944,10 @@ impl PieceWriter {
 
     pub(super) fn file_written(&self) -> u64 {
         self.0.file_written()
+    }
+
+    pub(super) fn file_synced(&self) -> u64 {
+        self.0.out.file_synced()
     }
 
     pub(super) fn end_with(&mut self, tombstone: bool) -> Result<()> {
