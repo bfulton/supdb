@@ -4396,6 +4396,64 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
     }
 }
 
+/// A creation makes its directory's own name durable, and the name of
+/// each directory it made above it, before its first slot: at every step a
+/// power cut leaves what every returned commit promised, or no store where
+/// none returned. And so where the directory was standing with nothing in
+/// it, which a creation killed right after it made it leaves.
+#[test]
+fn a_store_in_a_directory_the_creation_made_stands_after_a_cut() {
+    let opts = no_runs(base());
+    for made in [true, false] {
+        let root = scratch(&format!("cut-made-dir-{made}"));
+        let d = if made {
+            root.join("above").join("store")
+        } else {
+            root.join("store")
+        };
+        let s = cutfs::watch(&[&root]);
+        let life = || {
+            if !made {
+                std::fs::create_dir(&d).unwrap();
+            }
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            db.put(b"k", b"v");
+            db.commit().unwrap();
+            let acked = !s.taken();
+            db.crash();
+            acked
+        };
+        assert!(life());
+        let total = s.steps();
+        assert!(total > 5, "premise: the life took {total} steps");
+        s.restore(Mode::Drop);
+        assert!(d.exists(), "made {made}: the store's directory is gone");
+        let mut acks = 0;
+        for at in 1..=total + 1 {
+            for e in std::fs::read_dir(&root).unwrap().flatten() {
+                std::fs::remove_dir_all(e.path()).unwrap();
+            }
+            sync_dir(&root);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            let acked = life();
+            s.restore(Mode::Drop);
+            acks += u32::from(acked);
+            match Db::open(&d, opts.clone()) {
+                Ok(db) => {
+                    let n = db.count(b"k").unwrap();
+                    assert!(n == 1 || !acked, "made {made}, step {at}: the commit");
+                    db.crash();
+                }
+                Err(e) => assert!(!acked, "made {made}, step {at}: {e}"),
+            }
+        }
+        assert!(acks > 0, "premise: a cut after the commit returned");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// A log file an open makes, or finds with nothing in it, has a name no
 /// barrier may have covered: the first commit an open's life acknowledges
 /// covers it. The first open of a checkpoint, which holds no log; the
@@ -4415,7 +4473,13 @@ fn a_commit_after_an_open_covers_the_name_of_a_log_file_that_held_nothing() {
         db.put(b"a", b"before");
         let at = if case == "bare" {
             db.commit().unwrap();
+            db.flush().unwrap();
             db.close().unwrap();
+            let logs = names(&d).into_iter().filter(|n| n.starts_with("wal-"));
+            for n in logs {
+                let f = std::fs::OpenOptions::new().write(true).open(d.join(n));
+                f.unwrap().set_len(24).unwrap();
+            }
             d.clone()
         } else {
             db.checkpoint(&c).unwrap();

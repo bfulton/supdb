@@ -223,6 +223,14 @@ impl Db {
         // Whether the creation makes the directory itself, which a refusal
         // then takes back (`put_back`).
         let made_dir = !vault::exists(dir);
+        // The directories whose names the creation makes durable below:
+        // the store's, whoever made it, since a creation killed before its
+        // barrier leaves one the next finds standing, and each missing one
+        // above it, which this makes.
+        let mut fresh: Vec<&Path> = vec![dir];
+        while let Some(p) = Some(parent_of(fresh[fresh.len() - 1])).filter(|p| !vault::exists(p)) {
+            fresh.push(p);
+        }
         // The door (tests/data/door.txt): the store's real directory, which holds the marker before
         // any vault exists.
         #[allow(clippy::disallowed_methods)]
@@ -308,6 +316,21 @@ impl Db {
             // the go-ahead under it; taken already everywhere else (above).
             if lock.is_none() {
                 lock = Some(go_ahead(dir)?);
+            }
+            // The directory's own name behind a barrier, and each made for
+            // it, before a slot can land in it: a store that opens stands
+            // under a name a power cut keeps, whatever killed its creation.
+            // A directory found standing in one this process may not read
+            // is its caller's to have made durable.
+            for p in fresh.iter().rev() {
+                let over = parent_of(p);
+                match vault::sync_dir(over) {
+                    Err(e) if !made_dir && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                    r => r.map_err(|e| {
+                        let what = format!("{} could not be synced: {e}", over.display());
+                        vault::reworded(&e, format!("the name {} in {what}", p.display()))
+                    })?,
+                }
             }
             // The creation's temp name, behind a barrier before anything
             // else of the store is made: every state a crash leaves before
@@ -2369,11 +2392,8 @@ impl Db {
         // sync: a file a killed process rotated into had its name behind
         // no barrier (`rotate_wal`), and the first sync by policy, which
         // makes its frames durable, owes its name the same (`sync_wal`).
-        // So does a live file the replay took nothing from: one made below,
-        // as in a checkpoint, which holds no log, or one a killed process
-        // had made and not yet named durably, which says nothing of it.
-        let replayed_dir_owed = !applied.get(live_wal).is_some_and(|&a| a)
-            || (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
+        let replayed_dir_owed =
+            (0..applied.len()).any(|i| unsynced(i) && !(cut_named && i == live_wal));
         // The live file goes on after the last record its walk kept; a file
         // with no header yet takes the link the history before it ends at.
         // So does the file the log ended at, which is cut to its header:
@@ -2394,6 +2414,10 @@ impl Db {
             named.max(sealed),
             after,
         )?;
+        // So does a live file that holds a header alone: one just made, as
+        // in a checkpoint, which holds no log, or one a killed process had
+        // made and not yet named durably, which says nothing of it.
+        let live_name_owed = replayed_dir_owed || wal.written <= wal.head;
         if let Some((cap, frames)) = wal_hold(&opts) {
             wal.set_hold(cap, frames);
         }
@@ -2844,7 +2868,7 @@ impl Db {
                 .map(|(id, len)| (vault::real(Db::wal_path(dir, id)), len))
                 .collect(),
             run_fault_open: 0,
-            wal_dir_unsynced: replayed_dir_owed,
+            wal_dir_unsynced: live_name_owed,
             upkeeper: None,
             upkeep_log: (0, 0),
             points_log: (0, 0),

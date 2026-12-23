@@ -4833,7 +4833,8 @@ fn a_header_an_open_writes_beside_an_unsynced_closed_file_is_loose() {
 /// frames the open synced itself, cutting a torn tail off them, reopens to
 /// a log nothing is owed: a sync and a flush after it issue no fdatasync
 /// of the log beyond the open's own, which the trace begins with where the
-/// open cut a tail and nowhere else. (A commit of nothing under `Always`
+/// open cut a tail and nowhere else, but the one that names a live file
+/// with nothing in it. (A commit of nothing under `Always`
 /// syncs the log whatever was replayed.)
 #[test]
 fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
@@ -4919,12 +4920,26 @@ fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
                 assert_eq!(at_open, vec![], "{tag}: the open synced nothing");
             }
             every_key_of(&db, &[('a', 100)], tag);
-            assert!(!db.wal_unsynced(), "{tag}: the reopened log owes nothing");
+            // A live file of a header alone owes its name the directory's
+            // sync, and its frames nothing.
+            let (frames, loose, name, bare) = db.wal_owed();
+            assert_eq!(
+                (frames, loose),
+                (false, 0),
+                "{tag}: the reopened log owes nothing"
+            );
+            assert_eq!(name, bare, "{tag}: a name is owed by a bare file alone");
             db.sync().unwrap();
             db.flush().unwrap();
+            // What a bare file's name is owed is paid by the first call that
+            // promises anything, the file synced behind it, once.
+            let mut owed = at_open.clone();
+            if bare {
+                owed.push((live.clone(), Some(WAL_HEAD)));
+            }
             assert_eq!(
                 db.wal_syncs_traced(),
-                at_open,
+                owed,
                 "{tag}: a reopen with nothing replayed synced its log"
             );
             if how == 4 {
@@ -4940,7 +4955,7 @@ fn a_reopen_with_nothing_replayed_owes_its_log_no_sync() {
                 db.sync().unwrap();
                 let after = db.wal_syncs_traced();
                 assert!(
-                    after[at_open.len()..].iter().all(|(_, e)| e.is_some()),
+                    after[owed.len()..].iter().all(|(_, e)| e.is_some()),
                     "{tag}: the first sync after the open rewrote the live header: {after:?}"
                 );
             }
@@ -11990,21 +12005,6 @@ fn a_run_below_the_slots_ids_is_not_lost_when_the_newest_slot_is_damaged() {
     let _ = std::fs::remove_dir_all(&c);
 }
 
-/// A store whose ordered load goes into a run and whose flush's drain,
-/// with nothing to promote by link (`Options::promote` off), merges the
-/// run's piece into the store's partitions, and the slots that drain
-/// leaves: the slot the drain left owed its fdatasync synced before the
-/// merge starts, so the slot before the merge's landing names the run's
-/// piece, and the merge's landing retires its temp name.
-/// What `oo_merged_run` leaves: the closed store's copy, its options, the
-/// bytes of the slot it was born with, and every key it acknowledged.
-struct OoMerged {
-    c: PathBuf,
-    opts: Options,
-    birth: Vec<u8>,
-    model: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
-}
-
 /// The same run taken by an open after a crash and not by its own life's
 /// close: the piece the open makes of it is named by the sequence the slot
 /// before covers, which it goes on covering, and starts there. With the
@@ -12289,6 +12289,21 @@ fn a_fallback_over_a_gap_in_the_log_is_refused_before_anything_is_removed() {
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&c);
     }
+}
+
+/// A store whose ordered load goes into a run and whose flush's drain,
+/// with nothing to promote by link (`Options::promote` off), merges the
+/// run's piece into the store's partitions, and the slots that drain
+/// leaves: the slot the drain left owed its fdatasync synced before the
+/// merge starts, so the slot before the merge's landing names the run's
+/// piece, and the merge's landing retires its temp name.
+/// What `oo_merged_run` leaves: the closed store's copy, its options, the
+/// bytes of the slot it was born with, and every key it acknowledged.
+struct OoMerged {
+    c: PathBuf,
+    opts: Options,
+    birth: Vec<u8>,
+    model: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
 }
 
 fn oo_merged_run(tag: &str) -> OoMerged {
