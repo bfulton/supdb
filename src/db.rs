@@ -515,6 +515,9 @@ mod shared_table;
 mod put_index;
 
 #[cfg(test)]
+#[path = "db/tests/leave_run.rs"]
+mod leave_run;
+#[cfg(test)]
 #[path = "db/tests/table_ends.rs"]
 mod table_ends;
 

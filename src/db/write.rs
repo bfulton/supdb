@@ -1250,39 +1250,43 @@ impl Db {
                 )
             })
             .collect();
-        self.r
-            .mem()
-            .truncate_entries(self.wkey.writing(), committed);
+        // The batch goes into the fresh table before that table is the live
+        // one, so that a handle under `Isolation::Dirty` meets it there
+        // from the publish on. Its frames follow the close, whose segment
+        // is named by the log's position. A block refused refuses the
+        // batch, which the commit drops whole, the run open as above.
+        let mut moved = 0;
+        for (k, v) in &tail {
+            if let Err(e) = fresh.room(
+                self.wkey.writing(),
+                k.len(),
+                MemTable::append_bytes(v),
+                &self.r.shared.readers,
+            ) {
+                self.refuse_write(e);
+                return false;
+            }
+            fresh.append(
+                self.wkey.writing(),
+                fresh.hash(k),
+                k,
+                v,
+                &self.r.shared.readers,
+            );
+            moved += k.len() + v.len();
+        }
         // The run is handed whatever the close answers, so a failure of it
         // is the store's lost durability, which every commit, sync and
         // flush answers from here (`Db::lost`).
         if let Err(e) = self.close_direct_under(fresh) {
             let _ = self.keep_lost(e);
         }
-        for (k, v) in tail {
-            // Room before the log's append, as every write's: a block
-            // refused refuses the batch, which the commit drops whole.
-            let mem = self.r.mem();
-            if let Err(e) = mem.room(
-                self.wkey.writing(),
-                k.len(),
-                MemTable::append_bytes(&v),
-                &self.r.shared.readers,
-            ) {
-                self.refuse_write(e);
-                return false;
-            }
-            self.wal.append(&k, &v);
-            let mem = self.r.mem();
-            mem.append(
-                self.wkey.writing(),
-                mem.hash(&k),
-                &k,
-                &v,
-                &self.r.shared.readers,
-            );
-            self.mem_bytes += k.len() + v.len();
+        #[cfg(test)]
+        super::leave_run::left();
+        for (k, v) in &tail {
+            self.wal.append(k, v);
         }
+        self.mem_bytes += moved;
         true
     }
 
@@ -3100,7 +3104,8 @@ impl Db {
     /// `close_direct_with_room` under `fresh`, the live table the writer
     /// made for it. A run forming with nothing committed has no file and
     /// nothing to close: its table is replaced by the fresh one; a closed
-    /// run's table is frozen under it.
+    /// run's table is frozen under it, what the run has not committed cut
+    /// from it at the freeze: the caller has it in `fresh`, or has none.
     pub(super) fn close_direct_under(&mut self, fresh: std::sync::Arc<MemTable>) -> Result<()> {
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
@@ -3110,6 +3115,9 @@ impl Db {
             self.set_mem(fresh);
             return Ok(());
         };
+        self.r
+            .mem()
+            .truncate_entries(self.wkey.writing(), d.committed);
         let table = self.freeze_under(fresh);
         self.close_run(d, table)
     }
