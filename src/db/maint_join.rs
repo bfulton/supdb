@@ -873,7 +873,10 @@ impl Maint {
             .collect();
         let mut merged = Vec::with_capacity(outputs.len() + kept.len());
         let mut kept_seqs = 0u64;
+        // Of the outputs, in their order (`MergeOut`).
+        let mut kept_keys = kept_keys.iter().peekable();
         for name in &outputs {
+            let keeps_keys = kept_keys.next_if(|n| *n == name).is_some();
             let mut out = Seg::open(
                 &self.dir,
                 name,
@@ -900,7 +903,7 @@ impl Maint {
             // (`Options::identity_by_keys`). The partition at the output's
             // fences is the one it rewrote, the partitions tiling the keys;
             // a piece cut at the same fences is not a partition.
-            if self.opts.identity_by_keys && kept_keys.contains(name) {
+            if self.opts.identity_by_keys && keeps_keys {
                 let segs = self.segs();
                 let parts = &segs[..segs.partition_point(|s| s.level > 0)];
                 let rewrote = part_at(parts, &out.lo, &out.hi).map(|i| &parts[i]);

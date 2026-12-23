@@ -1547,7 +1547,8 @@ impl<R: MergeRest> Emitter<'_, R> {
 }
 
 /// A merge's outputs, and those of them it wrote no key into but keys a
-/// partition among its inputs held (`Emitter::fresh`).
+/// partition among its inputs held (`Emitter::fresh`), in the outputs'
+/// order.
 #[derive(Default)]
 pub(super) struct MergeOut {
     pub(super) names: Vec<String>,
