@@ -1219,6 +1219,77 @@ fn marker_excl(dir: &Path) -> Result<OsFile> {
     Ok(d)
 }
 
+/// A directory of the caller's side made under a temporary name and
+/// renamed into place, the name this process's to fill, rename and remove
+/// for as long as it holds the directory's `flock`: a checkpoint's
+/// (`Maint::checkpoint_into`).
+pub(crate) struct ClaimedDir {
+    path: PathBuf,
+    _held: File,
+}
+
+impl ClaimedDir {
+    /// The directory at `path`, made where there is none, and emptied of
+    /// what a crash left in it. Refused, with nothing of it touched, where
+    /// another holds it. A filesystem with no lock for a directory gives
+    /// the name to whoever asks.
+    pub(crate) fn take(path: PathBuf) -> Result<ClaimedDir> {
+        use std::os::unix::fs::OpenOptionsExt;
+        loop {
+            match std::fs::create_dir(&path) {
+                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
+            let opened = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&path);
+            let held = match opened {
+                // Renamed or removed by its holder since the look above.
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                r => File::os(r?),
+            };
+            if let Err(std::fs::TryLockError::WouldBlock) = held.try_lock() {
+                return Err(Error::new(
+                    ErrorKind::WouldBlock,
+                    format!("{} is being written by another", path.display()),
+                ));
+            }
+            // The lock may be of a directory its holder has renamed away.
+            if !is_at(&held, &path)? {
+                continue;
+            }
+            for e in std::fs::read_dir(&path)? {
+                let e = e?;
+                if e.file_type()?.is_dir() {
+                    std::fs::remove_dir_all(e.path())?;
+                } else {
+                    std::fs::remove_file(e.path())?;
+                }
+            }
+            return Ok(ClaimedDir { path, _held: held });
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The directory renamed to `to`, or removed where it cannot be.
+    pub(crate) fn name(self, to: &Path) -> Result<()> {
+        if let Err(e) = rename(&self.path, to) {
+            self.remove();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The directory removed, before its lock is given up.
+    pub(crate) fn remove(self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// The marker `bytes` written whole and durable: under a temporary name,
 /// synced, renamed into place, and the directory synced. By a creation,
 /// in a directory that holds no store yet, or under `marker_excl`.
@@ -6691,7 +6762,8 @@ pub(crate) fn remove_dir(path: impl AsRef<Path>) -> Result<()> {
     std::fs::remove_dir(path)
 }
 
-/// Whether `f`, a lock's file (`open_lock`), is the file `path` names now:
+/// Whether `f`, a lock's file (`open_lock`) or a directory held as one
+/// (`ClaimedDir`), is the file `path` names now:
 /// the same device and inode. A lock taken on a file unlinked between its
 /// open and its `flock` excludes nothing, since the next open makes a new
 /// file under the name. False where the name is gone.

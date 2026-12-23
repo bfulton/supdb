@@ -318,6 +318,60 @@ fn a_checkpoint_left_half_made_is_never_under_its_name_and_the_next_removes_it()
     let _ = std::fs::remove_dir_all(root_of(&d));
 }
 
+/// A checkpoint to a place another is being made for is refused, and
+/// takes nothing of what that one has written: the directory under the
+/// temp name is held by whoever fills it, here the test. Removed as a
+/// crash's leaving, the first went on to name a store short of the files
+/// it had linked by then.
+#[test]
+fn a_checkpoint_leaves_alone_the_one_being_made_for_the_same_place() {
+    let (d, c) = dirs("both");
+    let mut db = a_store_with_everything(&d, small(true));
+    let tmp = checkpoint_tmp(&c);
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::write(tmp.join("linked"), b"by the other").unwrap();
+    let held = std::fs::File::open(&tmp).unwrap();
+    held.try_lock().unwrap();
+    let e = db.checkpoint(&c).expect_err("the name is another's");
+    assert!(e.to_string().contains("being written by another"), "{e}");
+    assert_eq!(std::fs::read(tmp.join("linked")).unwrap(), b"by the other");
+    assert!(!c.exists());
+    // Given up, as its process's death gives it up: a crash's leaving.
+    drop(held);
+    db.checkpoint(&c).unwrap();
+    assert!(!tmp.exists() && !c.join("linked").exists());
+    let ck = Db::open(&c, small(true)).unwrap();
+    assert_eq!(dump(&ck), dump(&db));
+    drop(ck);
+    drop(db);
+    let _ = std::fs::remove_dir_all(root_of(&d));
+}
+
+/// A checkpoint made inside the store's own directory is no file of the
+/// store's: the store reopens as it was, in files and in one file, and the
+/// checkpoint is a store beside it.
+#[test]
+fn a_checkpoint_inside_the_stores_directory_is_no_part_of_the_store() {
+    for one_file in [false, true] {
+        let (d, _) = dirs(&format!("inside-{one_file}"));
+        let opts = || Options {
+            one_file,
+            ..small(true)
+        };
+        let mut db = a_store_with_everything(&d, opts());
+        let c = d.join("backup");
+        db.checkpoint(&c).unwrap();
+        let held = dump(&db);
+        drop(db);
+        let db = Db::open(&d, opts()).unwrap();
+        assert_eq!(dump(&db), held, "one file {one_file}");
+        let ck = Db::open(&c, small(true)).unwrap();
+        assert_eq!(dump(&ck), held, "one file {one_file}: the checkpoint");
+        drop((ck, db));
+        let _ = std::fs::remove_dir_all(root_of(&d));
+    }
+}
+
 /// A checkpoint carries on from the store's sequence, which its manifest
 /// records as the store's does. Two things read it. The pieces over one
 /// range order by the sequence their names carry, so a piece the
