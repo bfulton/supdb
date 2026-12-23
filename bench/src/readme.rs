@@ -76,9 +76,12 @@ impl Page {
     }
 }
 
-/// The name the README gives a comparator arm's engine.
+/// The name the README gives the engine a comparator arm stands for, none
+/// for an arm that prices a setting of one and is in no count.
 fn engine_of(comparator: &str) -> Option<&'static str> {
-    if comparator.starts_with("lmdb") {
+    if !cells::stands_for_engine(comparator) {
+        None
+    } else if comparator.starts_with("lmdb") {
         Some("LMDB")
     } else if comparator.starts_with("rocksdb") {
         Some("RocksDB")
@@ -1066,17 +1069,11 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
         .collect();
     let mut out = Vec::new();
     for arm in crate::engines::ARMS_EVERYWHERE {
-        if !cells::COMPARATORS.contains(&arm) || ran.contains(arm) {
+        if engine_of(arm).is_none() || ran.contains(arm) {
             continue;
         }
         out.push(match arm {
-            "lmdb-writemap" => "LMDB with a writable map".to_string(),
             "rocksdb-plain" => "RocksDB's PlainTable".to_string(),
-            "rocksdb-tuned-smallbuffers" => {
-                "RocksDB with write buffers sized to the store".to_string()
-            }
-            // The same of its buffered arm, said once.
-            "rocksdb-tuned-nosync-smallbuffers" => continue,
             a => return Err(format!("the README has no words for the comparator {a}")),
         });
     }
@@ -1735,7 +1732,7 @@ mod tests {
     fn a_comparator_no_row_holds_is_named_until_one_does() {
         let all: Vec<_> = crate::engines::ARMS_EVERYWHERE
             .into_iter()
-            .filter(|a| cells::COMPARATORS.contains(a))
+            .filter(|a| engine_of(a).is_some())
             .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
             .collect();
         let but = |gone: &[&str]| {
@@ -1748,23 +1745,9 @@ mod tests {
         };
         assert_eq!(but(&[]).unwrap(), None);
         assert_eq!(
-            but(&["rocksdb-plain", "lmdb-writemap"]).unwrap().unwrap(),
-            "The suite also runs LMDB with a writable map and RocksDB's PlainTable, which these \
-             rows are too old to hold."
+            but(&["rocksdb-plain"]).unwrap().unwrap(),
+            "The suite also runs RocksDB's PlainTable, which these rows are too old to hold."
         );
-        let small = [
-            "rocksdb-tuned-smallbuffers",
-            "rocksdb-tuned-nosync-smallbuffers",
-        ];
-        assert_eq!(
-            but(&small).unwrap().unwrap(),
-            "The suite also runs RocksDB with write buffers sized to the store, which these rows \
-             are too old to hold."
-        );
-        assert!(but(&["rocksdb-plain"])
-            .unwrap()
-            .unwrap()
-            .contains("PlainTable"));
         assert!(but(&["lmdb"]).is_err());
     }
 
@@ -1907,6 +1890,23 @@ mod tests {
             counts(&two),
             BTreeMap::from([("LMDB", BTreeMap::from([(Verdict::Won, 1)]))])
         );
+    }
+
+    /// The counts are of the arms that stand for their engine: what prices
+    /// a setting of one is won or lost in none of them, nor said unpaired.
+    #[test]
+    fn an_arm_that_prices_a_setting_is_in_no_count() {
+        let at = |arm, v| (arm, Durable, "read", "reads_per_s", 10_000, v);
+        let mut r = row(&[
+            at("supdb", 2.0),
+            at("rocksdb-tuned", 1.0),
+            at("rocksdb-tuned-smallbuffers", 9.0),
+            at("rocksdb-tuned-block4k", 9.0),
+        ]);
+        let one = BTreeMap::from([("RocksDB", BTreeMap::from([(Verdict::Won, 1)]))]);
+        assert_eq!(counts(&cells_of(std::slice::from_ref(&r))), one);
+        r.measurements[2].samples.pop();
+        assert!(rule(&cells_of(&[r])).contains("so the 1 cells are 1 different ones. Another 0"));
     }
 
     /// The machine, the sizes, the rounds, the shape of a record and what a

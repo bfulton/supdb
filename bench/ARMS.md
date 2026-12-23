@@ -12,9 +12,17 @@ that is all in memory: `rocksdb-tuned`'s write side, and tables a read
 reaches through a mapping and a hash of the whole key, with no block and no
 block cache between ("PlainTable Format" in RocksDB's wiki). Hashed so, the
 format keeps no order a scan could walk, so its scans and E have no cell.
-`lmdb-writemap` is `lmdb` with `MDB_WRITEMAP`: a commit is an `msync` of the
-map's own pages. Both are the comparator at its best where the store fits,
-and neither is in the bounded roster.
+It is in no bounded roster, where the store does not fit.
+
+`lmdb-writemap` is `lmdb` with `MDB_WRITEMAP`, and in no roster: `--arms`
+opens it. A commit there is an `msync` of the map's whole used length. Over
+`lmdb` at ten, thirty, a hundred and three hundred thousand keys it loads in
+order at 0.60x, 0.43x, 0.35x and 0.25x on ARM and 0.46x, 0.35x, 0.31x and
+0.32x on x86-64, runs mix A at 0.19x, 0.11x, 0.08x and 0.14x and at 0.21x,
+0.12x, 0.09x and 0.12x, and reads points and scans, on one thread and three,
+at 0.98x-1.02x and 0.98x-1.10x (`bench run --scale quick`, medians, both
+machines of the hosted run `51272641715`, at `5dfd819ca`). So `lmdb` alone
+stands for LMDB where commits are durable.
 
 A comparator runs one stated configuration in both groups, the two
 differing in the sync alone: RocksDB at its defaults but where a quote of

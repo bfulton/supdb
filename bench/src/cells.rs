@@ -134,12 +134,26 @@ impl Verdict {
 pub struct Reps<'a> {
     pub samples: &'a [f64],
     pub whole: usize,
+    /// What the arm took of an offered rate, where the workload offers one
+    /// (`run::BESIDE_RATES`).
+    pub took: Option<Took>,
+}
+
+/// What an arm took of the updates it was offered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Took {
+    /// Whether it held the rate in every rep (`run::held_rate`).
+    pub held: bool,
+    /// The updates a second it made, the median of its reps.
+    pub made: f64,
 }
 
 /// A cell against one comparator: the verdict; the ratio of the two
 /// medians in whichever direction the quantity is good, over one where
 /// the engine is the better, which is the factor a title prints; and the
-/// geometric mean of the rounds' factors, where the arms have rounds.
+/// geometric mean of the rounds' factors, where the arms have rounds. Of
+/// a cell one arm alone held the offered rate in, the factor is the
+/// updates the two made.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Standing {
     pub verdict: Verdict,
@@ -147,6 +161,9 @@ pub struct Standing {
     pub mean: Option<f64>,
     /// The samples each arm holds, the engine's first.
     pub samples: (usize, usize),
+    /// Whether one arm alone held the rate the two were offered, which is
+    /// what the verdict is by.
+    pub by_rate: bool,
 }
 
 /// Read amplification: every byte the device reads an operation, on
@@ -201,14 +218,15 @@ pub(crate) fn base(quantity: &str) -> &str {
 /// device's latency an I/O), the parts of the load's device bytes, the
 /// memory a held snapshot kept, the batches a kill took, the bytes an
 /// open read and the records. So a quantity the suite gains is a
-/// diagnostic until it is named here. And the reads beside a writer that
-/// goes as fast as its engine lets it are beside a different number of
-/// updates on every arm, so their rate and tails are diagnostics, where the
-/// reads beside an offered rate are cells and the rate they were offered
-/// is not.
-pub fn diagnostic(workload: &str, quantity: &str) -> bool {
-    let of_a_read = matches!(quantity, "reads_per_s" | "p50_us" | "p99_us" | "p999_us");
-    if (crate::run::is_beside_unpaced(workload) && of_a_read)
+/// diagnostic until it is named here. And where a row holds the reads
+/// beside updates offered at a rate (`paced`, `is_paced`), those are its
+/// cells of reads beside a writer: how far the arms' reads and commits get
+/// beside a writer that goes as fast as its engine lets it is of another
+/// number of updates on every arm, so of that pass the bytes the device
+/// wrote an update are a cell and the times are not. The rate offered is
+/// none either.
+pub fn diagnostic(paced: bool, workload: &str, quantity: &str) -> bool {
+    if (paced && crate::run::is_beside_unpaced(workload) && is_time(quantity))
         || (crate::run::is_beside_paced(workload) && quantity == "updates_per_s")
     {
         return true;
@@ -216,6 +234,13 @@ pub fn diagnostic(workload: &str, quantity: &str) -> bool {
     let base = base(quantity);
     let time = base.ends_with("_per_s") || base.ends_with("_us") || base.ends_with("_ms");
     !(time || base == READ_AMPLIFICATION || AMPLIFICATIONS.contains(&base))
+}
+
+/// Whether a row holds reads beside updates offered at a rate.
+pub fn is_paced(row: &Row) -> bool {
+    row.measurements
+        .iter()
+        .any(|m| crate::run::is_beside_paced(&m.workload))
 }
 
 /// What a sample of the quantity is raised to before it is read, where
@@ -274,8 +299,21 @@ fn ahead(up: bool, a: &[f64], b: &[f64]) -> Option<bool> {
 /// left out that the samples do not name. No standing at all where either
 /// arm has no median above zero. A quantity with a floor (`near_zero`)
 /// has every sample under it raised to it first, and is level where both
-/// medians are under it.
+/// medians are under it. Where the two were offered a rate (`Took`), a cell
+/// goes to the arm that held it where the other did not, and there is none
+/// where neither did.
 pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
+    if let (Some(m), Some(t)) = (mine.took, theirs.took) {
+        if !(m.held && t.held) {
+            return (m.held || t.held).then(|| Standing {
+                verdict: if m.held { Verdict::Won } else { Verdict::Lost },
+                factor: m.made / t.made,
+                mean: None,
+                samples: (mine.samples.len(), theirs.samples.len()),
+                by_rate: true,
+            });
+        }
+    }
     let up = up(quantity);
     let floor = near_zero(quantity);
     let raised = |r: Reps| -> Vec<f64> {
@@ -295,6 +333,7 @@ pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
                 factor: 1.0,
                 mean: None,
                 samples,
+                by_rate: false,
             });
         }
     }
@@ -310,6 +349,7 @@ pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
             factor,
             mean: None,
             samples,
+            by_rate: false,
         });
     }
     let logs: f64 = a
@@ -329,6 +369,7 @@ pub fn standing(quantity: &str, mine: Reps, theirs: Reps) -> Option<Standing> {
         factor,
         mean: Some((logs / a.len() as f64).exp()),
         samples,
+        by_rate: false,
     })
 }
 
@@ -430,8 +471,15 @@ pub fn percent(n: usize, of: usize) -> usize {
     (200 * n + of) / (2 * of)
 }
 
-/// The shares of `cells` (`Shares`): the one count `bench cells` prints
-/// and the README is held to.
+/// Whether a comparator arm stands for its engine in the counts: every one
+/// but those that price a setting of it, which are read beside it.
+pub fn stands_for_engine(comparator: &str) -> bool {
+    comparator != "lmdb-writemap" && !crate::engines::prices_rocksdb(comparator)
+}
+
+/// The shares of `cells` (`Shares`), of the comparators that stand for
+/// their engines: the one count `bench cells` prints and the README is held
+/// to.
 pub fn shares<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Option<Shares> {
     let mut sh = Shares {
         cells: 0,
@@ -440,7 +488,8 @@ pub fn shares<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Option<Shares> {
         today_ran: 0,
         first: 0,
     };
-    for c in cells {
+    let of = |c: &&Cell| stands_for_engine(&c.comparator);
+    for c in cells.into_iter().filter(of) {
         let won = c.standing.verdict == Verdict::Won;
         sh.cells += 1;
         sh.today += usize::from(won);
@@ -488,13 +537,15 @@ pub fn best_fixed(class: &str, row: &Row) -> Vec<Cell> {
         if !is_time(quantity) {
             return None;
         }
-        let mine = at(OWN[0])?;
+        // A rate not held has no time to take a ratio of.
+        let held = |r: &Reps| r.took.is_none_or(|t| t.held);
+        let mine = at(OWN[0]).filter(held)?;
         let up = up(quantity);
         let median = |r: Reps| Samples::new(r.samples.to_vec()).median();
         let (best, reps) = FIXED
             .iter()
             .filter(|f| f.2)
-            .filter_map(|f| Some((f.0, at(f.0)?)))
+            .filter_map(|f| Some((f.0, at(f.0).filter(held)?)))
             .filter(|(_, r)| median(*r) > 0.0)
             .max_by(|a, b| {
                 let (a, b) = (median(a.1), median(b.1));
@@ -521,10 +572,7 @@ fn each_cell(
 ) -> Vec<Cell> {
     let (comparisons, _) = comparisons(row, &[]);
     let mut cells = Vec::new();
-    for c in comparisons
-        .iter()
-        .filter(|c| !diagnostic(&c.workload, &c.quantity))
-    {
+    for c in comparisons.iter().filter(|c| !c.diagnostic) {
         let Some(mine) = c.curves.iter().find(|k| k.arm == own) else {
             continue;
         };
@@ -711,7 +759,7 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
         if !gave.contains(&c.guarantee) {
             gave.push(c.guarantee);
         }
-        if diagnostic(&c.workload, &c.quantity) {
+        if c.diagnostic {
             continue;
         }
         let mut sizes: Vec<u64> = c
@@ -772,6 +820,7 @@ fn line(c: &Cell) -> String {
     // The rounds' mean where the arms have rounds, and the reps
     // each holds where they have not.
     let by = match c.standing.mean {
+        _ if c.standing.by_rate => "one alone held the rate offered, by its updates".into(),
         Some(mean) => format!("{mean:>8.3}x over {} rounds", c.standing.samples.0),
         None if c.standing.verdict == Verdict::Level => "next to nothing on both sides".to_string(),
         None => format!(
@@ -985,6 +1034,7 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            rocksdb: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: measurements
@@ -1011,6 +1061,7 @@ mod tests {
         let reps = |samples| Reps {
             samples,
             whole: samples.len(),
+            took: None,
         };
         standing(named(up), reps(mine), reps(theirs))
     }
@@ -1168,7 +1219,11 @@ mod tests {
     /// ratio still said.
     #[test]
     fn arms_whose_samples_are_not_the_same_rounds_are_unpaired() {
-        let reps = |samples, whole| Reps { samples, whole };
+        let reps = |samples, whole| Reps {
+            samples,
+            whole,
+            took: None,
+        };
         let (m, c) = ([300.0; 5], [100.0; 5]);
         let unpaired = |mine, theirs| {
             let s = standing("reads_per_s", mine, theirs).expect("a standing");
@@ -1214,7 +1269,11 @@ mod tests {
     fn a_snapshot_that_kept_nothing_stands_ahead_of_one_that_kept_its_store() {
         let q = "kept_disk_bytes_per_byte";
         let verdict = |m: &[f64], c: &[f64]| {
-            let of = |samples, whole| Reps { samples, whole };
+            let of = |samples, whole| Reps {
+                samples,
+                whole,
+                took: None,
+            };
             standing(q, of(m, 3), of(c, 3)).map(|s| (s.verdict, s.factor))
         };
         let (none, store) = ([0.0; 3], [2.5; 3]);
@@ -1223,20 +1282,155 @@ mod tests {
         assert_eq!(verdict(&none, &[0.04; 3]), Some((Verdict::Level, 1.0)));
     }
 
-    /// Reads beside a writer at its engine's own rate are no cell, and
-    /// beside an offered rate they are; what the writer did is one of the
-    /// first and not of the second.
+    /// The times of a pass whose writer goes at its engine's own rate are
+    /// no cell of a row that holds an offered rate, where the device's bytes
+    /// are; and a row without one is counted by them.
     #[test]
-    fn reads_are_a_cell_where_every_arm_reads_beside_the_same_updates() {
-        for q in ["reads_per_s", "p50_us", "p99_us", "p999_us"] {
-            assert!(diagnostic("beside-rewrite", q) && diagnostic("beside", q));
-            assert!(!diagnostic("beside-10k", q) && !diagnostic("beside-100k", q));
+    fn the_times_beside_a_writer_are_cells_where_every_arm_has_the_same_updates() {
+        let d = Durable;
+        let unpaced = |arm| {
+            [
+                (
+                    arm,
+                    d,
+                    "beside-rewrite",
+                    "reads_per_s",
+                    10_000,
+                    &[1.0; 3][..],
+                ),
+                (arm, d, "beside-rewrite", "updates_per_s", 10_000, &[1.0; 3]),
+                (
+                    arm,
+                    d,
+                    "beside-rewrite",
+                    "device_bytes_per_byte",
+                    10_000,
+                    &[1.0; 3],
+                ),
+            ]
+        };
+        let paced = |arm| {
+            [
+                (arm, d, "beside-10k", "reads_per_s", 10_000, &[1.0; 3][..]),
+                (arm, d, "beside-10k", "updates_per_s", 10_000, &[1e4; 3]),
+            ]
+        };
+        let old = [unpaced("supdb"), unpaced("lmdb")].concat();
+        let new = [&old[..], &paced("supdb"), &paced("lmdb")].concat();
+        let of = |ms: &[M]| {
+            let r = row("1", ms);
+            let mut of: Vec<_> = of_row("c", &r, &[])
+                .0
+                .into_iter()
+                .map(|c| (c.workload, c.quantity))
+                .collect();
+            of.sort();
+            of.iter()
+                .map(|(w, q)| format!("{w} {q}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            of(&old),
+            [
+                "beside-rewrite device_bytes_per_byte",
+                "beside-rewrite reads_per_s",
+                "beside-rewrite updates_per_s"
+            ]
+        );
+        assert_eq!(
+            of(&new),
+            [
+                "beside-10k reads_per_s",
+                "beside-rewrite device_bytes_per_byte"
+            ]
+        );
+        assert!(diagnostic(true, "beside", "commit_p99_us"));
+        assert!(!diagnostic(true, "beside-30k", "commit_p99_us"));
+    }
+
+    /// A rate offered is won by the arm that held it in every rep where the
+    /// other did not, whatever the samples, and by neither where neither
+    /// did; one whose row has no rate made is a rung without the arm.
+    #[test]
+    fn an_offered_rate_one_arm_alone_held_is_that_arms_cell() {
+        let of = |ours: &[f64], theirs: Option<&[f64]>| -> Vec<(Verdict, f64)> {
+            let mut ms: Vec<M> = Vec::new();
+            for (arm, made) in [("supdb", Some(ours)), ("lmdb", theirs)] {
+                let Some(made) = made else { continue };
+                let reads = made.iter().filter(|m| **m >= 95_000.0).count();
+                ms.push((arm, Durable, "beside-100k", "updates_per_s", 10_000, made));
+                if reads > 0 {
+                    let r = &[1.0; 3][..reads];
+                    ms.push((arm, Durable, "beside-100k", "reads_per_s", 10_000, r));
+                }
+            }
+            let r = row("1", &ms);
+            let cells = of_row("c", &r, &[]).0;
+            assert!(cells.iter().all(|c| c.quantity == "reads_per_s"));
+            for c in &cells {
+                assert_eq!(c.standing.by_rate, c.standing.verdict != Verdict::Level);
+                assert_eq!(line(c).contains("one alone held"), c.standing.by_rate);
+            }
+            cells
+                .iter()
+                .map(|c| (c.standing.verdict, c.standing.factor))
+                .collect()
+        };
+        let (held, missed) = ([95_000.0; 3], [38_000.0; 3]);
+        // A rep missed is a rate not held.
+        let once = [95_000.0, 94_999.0, 95_000.0];
+        assert_eq!(of(&held, Some(&held)), [(Verdict::Level, 1.0)]);
+        assert_eq!(of(&held, Some(&missed)), [(Verdict::Won, 2.5)]);
+        assert_eq!(of(&missed, Some(&held)), [(Verdict::Lost, 0.4)]);
+        assert_eq!(of(&held, Some(&once)), [(Verdict::Won, 1.0)]);
+        assert_eq!(of(&once, Some(&held)), [(Verdict::Lost, 1.0)]);
+        assert_eq!(of(&missed, Some(&missed)), []);
+        assert_eq!(of(&once, Some(&once)), []);
+        assert_eq!(of(&held, None), []);
+        // The best fixed layout is of the arms that have the time.
+        let fixed = |ours: &[f64], theirs: &[f64]| {
+            let (w, q) = ("beside-100k", "reads_per_s");
+            let r = row(
+                "1",
+                &[
+                    ("supdb", Durable, w, "updates_per_s", 10_000, ours),
+                    ("supdb", Durable, w, q, 10_000, &[1.0; 2]),
+                    ("supdb-nocache", Durable, w, "updates_per_s", 10_000, theirs),
+                    ("supdb-nocache", Durable, w, q, 10_000, &[1.0; 2]),
+                ],
+            );
+            let of = best_fixed("c", &r);
+            of.iter().filter(|c| c.quantity == q).count()
+        };
+        let (held, once) = ([95_000.0; 2], [95_000.0, 1.0]);
+        assert_eq!(fixed(&held, &held), 1);
+        assert_eq!((fixed(&held, &once), fixed(&once, &held)), (0, 0));
+    }
+
+    /// The arms that price a comparator's setting are read as cells and are
+    /// in no engine's share.
+    #[test]
+    fn an_arm_that_prices_a_setting_stands_for_no_engine() {
+        let main = ["lmdb", "lmdb-nordahead", "lmdb-nosync", "rocksdb-tuned"];
+        let more = ["rocksdb-tuned-lz4", "rocksdb-plain", "rocksdb-tuned-nosync"];
+        let prices = [
+            "lmdb-writemap",
+            "rocksdb-tuned-smallbuffers",
+            "rocksdb-tuned-block4k",
+            "rocksdb-tuned-nosync-smallbuffers",
+        ];
+        for c in COMPARATORS {
+            let stands = main.contains(&c) || more.contains(&c);
+            let stands = stands || ["rocksdb-nosync", "faster"].contains(&c);
+            assert_eq!(stands_for_engine(c), stands, "{c}");
+            assert_eq!(!stands, prices.contains(&c), "{c}");
         }
-        for q in ["updates_per_s", "commit_p99_us", "commit_p999_us"] {
-            assert!(!diagnostic("beside-rewrite", q) && !diagnostic("beside", q));
-        }
-        assert!(diagnostic("beside-30k", "updates_per_s"));
-        assert!(!diagnostic("beside-30k", "commit_p99_us"));
+        let q = "reads_per_s";
+        let at = |arm| (arm, Durable, "read", q, 10_000, &[1.0; 3][..]);
+        let r = row("1", &[at("supdb"), at(FIRST[0]), at("lmdb"), at(prices[1])]);
+        let cells = of_row("c", &r, &[]).0;
+        assert_eq!(cells.len(), 2);
+        assert_eq!(shares(&cells).unwrap().cells, 1);
     }
 
     /// The cells are the times and three amplifications; a bounded
@@ -1253,7 +1447,7 @@ mod tests {
             "refaults_per_op_upd10pct",
             "read_us_per_io",
         ] {
-            assert!(diagnostic("read", q), "{q}");
+            assert!(diagnostic(false, "read", q), "{q}");
         }
         for q in [
             "reads_per_s",
@@ -1264,14 +1458,14 @@ mod tests {
             READ_AMPLIFICATION,
             "device_read_bytes_per_op_3t",
         ] {
-            assert!(!diagnostic("read", q), "{q}");
+            assert!(!diagnostic(false, "read", q), "{q}");
         }
         // Every one of the five counts is a diagnostic, and so is what
         // the list of cells does not name: a quantity the suite gains is
         // one until it is named a cell.
         assert!(crate::run::COUNTS
             .iter()
-            .all(|(q, _)| diagnostic("read", q)));
+            .all(|(q, _)| diagnostic(false, "read", q)));
         for q in [
             "handed_bytes_per_byte",
             "fs_bytes_per_byte",
@@ -1286,7 +1480,7 @@ mod tests {
             "a_quantity_nobody_named",
             "ops",
         ] {
-            assert!(diagnostic("read", q), "{q}");
+            assert!(diagnostic(false, "read", q), "{q}");
         }
         // The times, by their names, under any suffix; and space under
         // a held snapshot.
@@ -1304,7 +1498,7 @@ mod tests {
             "held_disk_bytes_per_byte",
             "kept_disk_bytes_per_byte",
         ] {
-            assert!(!diagnostic("read", q), "{q}");
+            assert!(!diagnostic(false, "read", q), "{q}");
         }
         assert!(!up("held_disk_bytes_per_byte") && !up("kept_disk_bytes_per_byte"));
         // An amplification is a cost, read amplification by its parts'
@@ -1326,7 +1520,11 @@ mod tests {
     #[test]
     fn read_amplification_next_to_nothing_on_both_sides_is_level() {
         let read = |mine: &[f64], theirs: &[f64]| {
-            let reps = |samples| Reps { samples, whole: 3 };
+            let reps = |samples| Reps {
+                samples,
+                whole: 3,
+                took: None,
+            };
             standing(READ_AMPLIFICATION, reps(mine), reps(theirs)).expect("a standing")
         };
         let s = read(&[0.0, 0.0, 0.004], &[0.9, 0.0, 0.5]);
@@ -1347,7 +1545,11 @@ mod tests {
         assert_eq!(read(&[500.0; 3], &[0.0; 3]).verdict, Verdict::Lost);
         // And no other quantity has the floor: a cost of nothing on both
         // sides has no standing.
-        let reps = |samples| Reps { samples, whole: 3 };
+        let reps = |samples| Reps {
+            samples,
+            whole: 3,
+            took: None,
+        };
         assert!(standing("p50_us", reps(&[0.0; 3]), reps(&[0.0; 3])).is_none());
     }
 
@@ -1358,7 +1560,11 @@ mod tests {
     #[test]
     fn an_engine_that_kept_no_disk_under_a_snapshot_is_held_against_one_that_did() {
         let kept = |mine: &[f64], theirs: &[f64]| {
-            let reps = |samples| Reps { samples, whole: 3 };
+            let reps = |samples| Reps {
+                samples,
+                whole: 3,
+                took: None,
+            };
             standing("held_disk_bytes_per_byte", reps(mine), reps(theirs)).expect("a standing")
         };
         let s = kept(&[5.0; 3], &[0.0; 3]);

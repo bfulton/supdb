@@ -70,7 +70,7 @@ bytes unless a row says otherwise.
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
 | `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
 | `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit; device bytes per byte updated |
-| `beside-10k`, `beside-30k`, `beside-100k` | the same reads while the writer is offered that many updates a second (`beside-paced` among the passes) | reads/s; p50, p99 and p99.9 of a read; p99 of a commit from when it was due |
+| `beside-10k`, `beside-30k`, `beside-100k` | the same reads while the writer is offered that many updates a second (`beside-paced` among the passes) | reads/s; p50, p99 and p99.9 of a read; p99 of a commit from when it was due, at 100,000 |
 | `multi` | keys of eight values: appended a value a round, then read whole, and read again with each read timed (`multi-latency`) | values/s; keys/s; p99 of a key's read |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
 
@@ -291,10 +291,10 @@ open system would have formed behind it. A rewrite that ends inside the
 minimum pass goes through the keys again. The row records whether the engine
 rewrote itself inside the window (`rewrites`).
 
-The writer of `beside-rewrite` goes as fast as its engine lets it, so each
-arm's reads are beside a different number of updates. What the writer did is
-its cell; the reads' rate and tails there are diagnostics, read with
-`updates_per_s` of the same row beside them, and are in no count.
+The writer of `beside-rewrite` goes as fast as its engine lets it, so the
+times of each arm are taken beside a different number of updates: they are
+diagnostics, and the device's bytes an update are the pass's cell. A row
+without the offered rates below is counted by the times too.
 
 The reads are compared where every arm reads beside the same updates:
 `beside-10k`, `beside-30k` and `beside-100k` offer the writer that many a
@@ -304,11 +304,13 @@ commit it kept waiting. Each begins once the store owes no merges, and lasts
 half a second, the last a whole one, which at these rates writes less than
 one of RocksDB's buffers holds: its cells are of reads beside commits, and
 `beside-rewrite` is where the segment work runs. An arm that takes under 95%
-of the rate has no read cell there and is named in the row with what it took
-(`left_out`).
+of the rate in any rep has not held it, and is named in the row with what it
+took (`left_out`). The cell goes to the arm that held the rate where the
+other did not, and where neither did there is none.
 
 A tail is drawn only over enough samples in every rep, a hundred for a p99
-and a thousand for a p99.9, and the row records the count of each.
+and a thousand for a p99.9: of the offered rates only `beside-100k` makes a
+hundred commits, and none a thousand. The row records the count of each.
 
 ### Recovery
 
@@ -390,7 +392,7 @@ otherwise pick, and every comparison is of one guarantee.
 
 | guarantee | a commit survives | supdb | comparators |
 |---|---|---|---|
-| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `lmdb-writemap`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-block4k`, `rocksdb-tuned-lz4` |
+| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-block4k`, `rocksdb-tuned-lz4` |
 | buffered | its process's death | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync`, `rocksdb-tuned-nosync-smallbuffers` |
 | in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster` |
 
@@ -415,8 +417,8 @@ loads and another its reads, as its write buffers' size does, the arm runs
 RocksDB's own and an arm beside it in the row runs the other. FASTER runs at
 its own benchmark's sizes, and under a bound at the division a user of it
 would make.
-`rocksdb-plain` and `lmdb-writemap` are each comparator's form for a store
-that is all in memory: PlainTable files, and `MDB_WRITEMAP`.
+`rocksdb-plain` is RocksDB's own form for a store that is all in memory,
+PlainTable files. `lmdb` alone stands for LMDB there.
 
 **A cache is matched like a guarantee.** `supdb`'s block cache has no bound
 in core, as LMDB's page cache has none but the machine's, and RocksDB's is a
@@ -1042,7 +1044,9 @@ size: a bar hides the knee, and the knee is the finding.
   fewer, so a cell where both arms keep next to nothing is level. Where the two arms'
   samples are not the same rounds (they hold different counts, or one
   holds fewer than the reps it ran, as after a cold cell refused) the
-  cell is unpaired and has no verdict. The titles word a comparator by
+  cell is unpaired and has no verdict. A cell of a rate offered that one
+  arm alone held is that arm's, its factor the updates the two made. The
+  titles word a comparator by
   the verdict (ahead, level, behind, a mixed one "on mixed rounds", and
   no word for an unpaired one), the factor beside the word the rounds'
   mean, and `bench cells` lists it at every rung and counts it by
@@ -1099,6 +1103,11 @@ size: a bar hides the knee, and the knee is the finding.
   comparator. Read amplification under one byte an
   operation is read as one byte, so a cell both arms read next to
   nothing in is level.
+- The README's counts, and the shares `bench cells` prints, are against the
+  arms that stand for their engine (`cells::stands_for_engine`). An arm that
+  prices one setting of a comparator, as `rocksdb-tuned-smallbuffers` and
+  `rocksdb-tuned-block4k` do, is in the roster as a price: `bench cells`
+  reads it a line of its own and no count holds it.
 - A figure is a comparison: in the memory guarantee, whose two arms do
   not run the same workloads, a cell one arm has alone is drawn nowhere.
 - One typeface, two sizes. Black on white. A palette that reads in

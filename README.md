@@ -4,7 +4,7 @@
 
 Supdb is an embedded key-value storage engine for Rust: a log-structured merge-tree read through `mmap`, with one writer, any number of reader threads, snapshots, atomic batches, and a commit that is durable when it returns. A key holds one value or an ordered list of them. The engine picks its data layouts at run time, from what it measures.
 
-It wins 70% of its [benchmarks](#results) against RocksDB, 67% against LMDB and 35% against FASTER, at the cost of more stored bytes and more code.
+It wins 70% of its [benchmarks](#results) against RocksDB, 66% against LMDB and 33% against FASTER, at the cost of more stored bytes and more code.
 
 ## Usage
 
@@ -50,33 +50,33 @@ Look elsewhere, or read [the design](docs/design.md) first:
 
 | Competitor | Won | Mixed win | Level | Mixed loss | Lost |
 |---|---|---|---|---|---|
-| [RocksDB](https://github.com/facebook/rocksdb) | 809 | 39 | 139 | 30 | 139 |
-| [LMDB](https://github.com/LMDB/lmdb) | 585 | 52 | 92 | 17 | 122 |
-| [FASTER](https://github.com/microsoft/FASTER) | 142 | 54 | 82 | 37 | 91 |
+| [RocksDB](https://github.com/facebook/rocksdb) | 871 | 46 | 141 | 32 | 146 |
+| [LMDB](https://github.com/LMDB/lmdb) | 619 | 61 | 94 | 30 | 128 |
+| [FASTER](https://github.com/microsoft/FASTER) | 145 | 55 | 82 | 40 | 124 |
 
-A cell is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,430 cells are 1,080 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. The stores hold up to 3M keys in memory and 10M under a limit of 1 or 1.25 GiB. A commit holds 1,000 puts in the loads and 100 updates in the mixes. Mixes A to F have the proportions of [YCSB](https://github.com/brianfrankcooper/YCSB)'s workloads and, but where their hot keys are adjacent, its draws; YCSB itself commits each write, and the rows counted here hold none of it.
+A cell is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. The stores hold up to 3M keys in memory and 10M under a limit of 1 or 1.25 GiB. A commit holds 1,000 puts in the loads and 100 updates in the mixes. Mixes A to F have the proportions of [YCSB](https://github.com/brianfrankcooper/YCSB)'s workloads and, but where their hot keys are adjacent, its draws; YCSB itself commits each write, and the rows counted here hold none of it.
 
 Where keys are numbered Supdb can place their values by arithmetic. Over random ids it wins 76% against RocksDB, 67% against LMDB and 35% against FASTER; over numbered keys, in the same 1,934 cells of rows of the same commits, 78% against RocksDB, 74% against LMDB and 33% against FASTER. The table is of other commits.
 
-In memory Supdb's block cache has no bound and RocksDB's is 256 MB. With Supdb's held to 256 MB as well, it wins 214 of its 271 durable rates and latencies against RocksDB there, and 214 without. Under a memory limit it wins 192 of 288 cells against RocksDB uncompressed, as it opens, and 174 of 288 against RocksDB with LZ4, as its guide recommends.
+In memory Supdb's block cache has no bound and RocksDB's is 256 MB. With Supdb's held to 256 MB as well, it wins 238 of its 295 durable rates and latencies against RocksDB there, and 238 without. Under a memory limit it wins 198 of 304 cells against RocksDB uncompressed, as it opens, and 182 of 304 against RocksDB with LZ4, as its guide recommends.
 
-The suite also runs LMDB with a writable map, RocksDB with write buffers sized to the store and RocksDB's PlainTable, which these rows are too old to hold.
+The suite also runs RocksDB's PlainTable, which these rows are too old to hold.
 
 [Benchmarks](bench/README.md#what-the-readme-counts) says how the cells are counted. Every engine is [compiled](bench/ARMS.md) for one level of the processor. Supdb is built with link-time optimization, which a program [sets for itself](docs/rust.md#building), and the others, which are C and C++, without it.
 
-Supdb loses 352 of 2,430 cells: 139 of 1,156 to RocksDB, 122 of 868 to LMDB and 91 of 406 to FASTER. It loses more than half of these kinds:
+Supdb loses 398 of 2,614 cells: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. It loses more than half of these kinds:
 
 - To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); in the ordered load, stored bytes (14 of 20); under a held snapshot, growth of its files (12 of 12); while one thread reads and another updates, p99 commit latency (10 of 16).
 - To LMDB: after a crash, open time (24 of 24) and open time from a cold cache (24 of 24); in the ordered load, stored bytes (16 of 16) and bytes written (11 of 16); under a held snapshot, growth of its files (12 of 12).
-- To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8) and bytes read (3 of 4); in mix F, rate (6 of 10); in mix F with adjacent hot keys, rate (6 of 10).
+- To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99 read latency (9 of 10), p99.9 read latency (9 of 10), read rate (8 of 10), median read latency (7 of 10), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8) and bytes read (3 of 4); in mix F, rate (6 of 10); in mix F with adjacent hot keys, rate (6 of 10).
 
-The other 156 lost cells are of kinds it loses half of or fewer.
+The other 169 lost cells are of kinds it loses half of or fewer.
 
-Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 147 of 1,044 cells. These are its rates and latencies lost there, how many more on mixed rounds, and the farthest behind any of them is:
+Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. These are its rates and latencies lost there, how many more on mixed rounds, and the farthest behind any of them is:
 
 | Under a memory limit | RocksDB | LMDB | FASTER |
 |---|---|---|---|
-| While one thread reads and another updates | 9 of 24 and 6 mixed, 0.11x at 3M | 0 of 12 and 1 mixed, 0.61x at 3M | 12 of 12, 0.016x at 3M |
+| While one thread reads and another updates | 16 of 56 and 8 mixed, 0.033x at 3M | 6 of 28 and 5 mixed, 0.002x at 3M | 22 of 28 and 2 mixed, 0.016x at 3M |
 | In the shuffled load | none of 16 | none of 8 | 8 of 8, 0.16x at 3M |
 | In point reads | none of 32 | none of 16 | 3 of 16, 0.32x at 3M |
 | With eight values a key | 0 of 24 and 1 mixed, 0.67x at 10M | 4 of 12, 0.46x at 10M | not run |
@@ -110,16 +110,16 @@ The suite also runs Supdb with one layout choice held fixed. These are the rates
 
 | Held fixed | Won | Level or mixed | Lost |
 |---|---|---|---|
-| No compressed copy of the records | 83 | 355 | 35 |
-| No block cache | 73 | 330 | 70 |
-| A block cache of 256 MB | 26 | 284 | 10 |
-| A block cache of 256 MB, or what fits the memory limit | 33 | 93 | 26 |
+| No compressed copy of the records | 90 | 380 | 43 |
+| No block cache | 79 | 355 | 79 |
+| A block cache of 256 MB | 27 | 306 | 11 |
+| A block cache of 256 MB, or what fits the memory limit | 35 | 96 | 37 |
 
-Against the best of these for each of 474 cells, chosen after the fact, the default takes 1.09x the time at the median and 1.43x at the 90th percentile.
+Against the best of these for each of 514 cells, chosen after the fact, the default takes 1.09x the time at the median and 1.48x at the 90th percentile.
 
 ## How a change is accepted
 
-On today's suite at 10K to 300K keys, the first version can run 466 of the 922 cells. Of those 466, it wins 17% and today's engine 70%.
+On today's suite at 10K to 300K keys, the first version can run 492 of the 1,002 cells. Of those 492, it wins 16% and today's engine 70%.
 
 <!-- first-version: bench/runs/first-version/quick/20261219T145815Z-f0e2f38.json -->
 

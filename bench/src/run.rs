@@ -2702,22 +2702,8 @@ pub fn run(
                             Vec::new()
                         };
                         // And what it has no value for, by the same rule.
-                        let without: Vec<(String, String)> = one
-                            .snapshot_held
-                            .filter(|_| rep > 0)
-                            .iter()
-                            .flat_map(SnapshotHeld::left_out)
-                            .map(|(q, why)| (format!("{SNAPSHOT_HOLD} {q}"), why.to_string()))
-                            .chain(
-                                one.beside_paced
-                                    .iter()
-                                    .filter(|_| rep > 0)
-                                    .filter_map(BesidePaced::left_out),
-                            )
-                            .map(|(cell, why)| {
-                                (arm.clone(), format!("{cell} at {size}, rep {rep}: {why}"))
-                            })
-                            .collect();
+                        let without =
+                            without(&one.snapshot_held, &one.beside_paced, arm, size, rep);
                         if let Some(l) = &ledger {
                             l.write_cut(size, rep, arm, &cut)
                                 .map_err(|e| ledger_err("a cut pass", e))?;
@@ -2899,6 +2885,32 @@ pub fn run(
     ))
 }
 
+/// What the row is without of a pass, each by its arm and with why
+/// (`Row::left_out`): what a held snapshot kept where the pass could not
+/// say, and the rates the arm did not hold. None of the warm-up rep, which
+/// is no row's.
+fn without(
+    held: &Option<SnapshotHeld>,
+    paced: &[BesidePaced],
+    arm: &str,
+    size: u64,
+    rep: usize,
+) -> Vec<(String, String)> {
+    if rep == 0 {
+        return Vec::new();
+    }
+    let kept = held.iter().flat_map(SnapshotHeld::left_out);
+    kept.map(|(q, why)| (format!("{SNAPSHOT_HOLD} {q}"), why.to_string()))
+        .chain(paced.iter().filter_map(BesidePaced::left_out))
+        .map(|(cell, why)| {
+            (
+                arm.to_string(),
+                format!("{cell} at {size}, rep {rep}: {why}"),
+            )
+        })
+        .collect()
+}
+
 /// The row for the samples taken so far.
 ///
 /// Taken by reference so a run can write it after every rung and again at
@@ -2939,6 +2951,7 @@ fn row_of(
         // The run stopped at its ledger's head where this is an error.
         build: build_of(&plan.arms).unwrap_or_else(|e| format!("{}; {e}", build())),
         left_out: [left_out(plan), left.to_vec()].concat(),
+        rocksdb: engines::rocksdb_settings(&plan.arms, plan.bound_bytes()),
         commits: Commits {
             load: plan.batch as u64,
             mix: MIX_BATCH as u64,
@@ -3304,7 +3317,7 @@ impl BesidePaced {
     /// Whether the arm took the rate it was offered. One that did not read
     /// beside fewer updates than the others, which is another cell.
     fn held(&self) -> bool {
-        self.got.updates_s >= BESIDE_HELD * self.offered as f64
+        held_rate(self.offered, self.got.updates_s)
     }
 
     /// The quantities as the row names them under `workload`: of an arm
@@ -4718,8 +4731,20 @@ pub fn is_beside_unpaced(workload: &str) -> bool {
 
 /// Whether a workload is reads beside updates offered at a rate.
 pub fn is_beside_paced(workload: &str) -> bool {
-    BESIDE_RATES.iter().any(|o| o.workload == workload)
+    offered_rate(workload).is_some()
 }
+
+/// The updates a second `workload` offers, where it offers a rate.
+pub fn offered_rate(workload: &str) -> Option<u64> {
+    let of = BESIDE_RATES.iter().find(|o| o.workload == workload);
+    of.map(|o| o.rate)
+}
+
+/// Whether an arm that made `made` updates a second held the `offered`.
+pub fn held_rate(offered: u64, made: f64) -> bool {
+    made >= BESIDE_HELD * offered as f64
+}
+
 const BESIDE_READ_SEED: u64 = 0xBE51;
 const BESIDE_WRITE_SEED: u64 = 0xBE52;
 const BESIDE_VALUE_SEED: u64 = 0xBE53;
@@ -4757,8 +4782,31 @@ fn beside_rewrite(
     )
 }
 
-/// `beside_rewrite` with the updates offered at a rate (`Offered`), so that every arm's reads are beside the same
-/// writes: batch `i` is due `i` batches' time from the start, the writer
+/// `beside_rewrite` with the bytes the device wrote an update, to the end
+/// of a `sync` and the merges it leaves: a buffered commit's bytes are in no
+/// device before the one, nor all of a store's rewriting before the other.
+fn beside_rewrite_priced(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    plan: &Plan,
+    payload: &Payload,
+    counting: &mut Counting<'_>,
+) -> Result<Beside, String> {
+    let at = counting.store_dir.clone();
+    let dev = env::DeviceWrites::of(&at);
+    let (mut got, device, _) = device_bytes(e, (&at, dev.as_ref()), true, |e| {
+        let got = beside_rewrite(e, arm, size, plan, payload, counting)?;
+        e.sync()?;
+        Ok(got)
+    })?;
+    let of = got.updates as f64 * (plan.keys.key_len() + plan.value_size) as f64;
+    got.device_bpb = device.map(|w| w.device as f64 / of);
+    Ok(got)
+}
+
+/// `beside_rewrite` with the updates offered at a rate (`Offered`), so that
+/// every arm's reads are beside the same writes: batch `i` is due `i` batches' time from the start, the writer
 /// waits for it, and its commit is timed from when it was due, so a stall
 /// is in the time of every commit it kept waiting. The store owes no
 /// merges at the start (`Engine::settle`).
@@ -5832,16 +5880,8 @@ fn one_pass(
         // The tails beside the segment work, last on this store, so that
         // no cell before it is of a store it rewrote.
         if passes.beside && !engines::write_once(arm) {
-            let at = counting.store_dir.clone();
-            let dev = env::DeviceWrites::of(&at);
-            let (mut got, device, _) = device_bytes(e.as_mut(), (&at, dev.as_ref()), true, |e| {
-                let got = beside_rewrite(e, arm, size, plan, payload, &mut counting)?;
-                e.sync()?;
-                Ok(got)
-            })?;
-            let of = got.updates as f64 * (plan.keys.key_len() + plan.value_size) as f64;
-            got.device_bpb = device.map(|w| w.device as f64 / of);
-            beside = Some(got);
+            let (e, c) = (e.as_mut(), &mut counting);
+            beside = Some(beside_rewrite_priced(e, arm, size, plan, payload, c)?);
         }
         if passes.beside_paced && !engines::write_once(arm) {
             for offered in BESIDE_RATES {
@@ -12601,6 +12641,8 @@ mod tests {
         open_fails: bool,
         /// How long every batch waits, where not zero.
         slow_ms: u64,
+        /// What was asked of it, a run of batches one entry.
+        calls: Vec<&'static str>,
         /// When each batch came.
         at: Vec<Instant>,
         freshened: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -12650,6 +12692,9 @@ mod tests {
         fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
             self.batches += 1;
             self.at.push(Instant::now());
+            if self.calls.last() != Some(&"write") {
+                self.calls.push("write");
+            }
             self.keys.extend(items.iter().map(|(k, _)| key_number(k)));
             let (bytes, faults) = OWN_COUNTS.with(|c| c.get());
             OWN_COUNTS.with(|c| c.set((bytes + WRITER_BYTES, faults)));
@@ -12670,6 +12715,11 @@ mod tests {
             Ok(0)
         }
         fn sync(&mut self) -> engines::Res<()> {
+            self.calls.push("sync");
+            Ok(())
+        }
+        fn settle(&mut self) -> engines::Res<()> {
+            self.calls.push("settle");
             Ok(())
         }
         fn size_bytes(&self) -> u64 {
@@ -12693,6 +12743,7 @@ mod tests {
             got,
             open_fails,
             slow_ms: 0,
+            calls: Vec::new(),
             at: Vec::new(),
             freshened: Default::default(),
         }
@@ -12747,6 +12798,43 @@ mod tests {
         }
     }
 
+    /// A rewrite is priced to the end of a sync, where a buffered commit's
+    /// bytes reach the device, and of what the sync leaves in flight.
+    #[test]
+    fn a_rewrite_is_priced_to_the_end_of_its_sync() {
+        let mut plan = Plan::new(Scale::Quick, vec![], 1_500, 4);
+        plan.min_pass_secs = 0.0;
+        let payload = Payload::new(100, 0.5, 0xE1);
+        let mut e = rewriting(100, false);
+        let mut c = Counting::new(None, Path::new("."), None).unwrap();
+        beside_rewrite_priced(&mut e, "rewriting", 1_500, &plan, &payload, &mut c).unwrap();
+        assert_eq!(e.calls, ["write", "sync", "settle"]);
+    }
+
+    /// The `threads` store is opened with FASTER's log whole, and no other
+    /// store of a pass is.
+    #[test]
+    fn the_threads_store_alone_is_opened_with_its_log_whole() {
+        let root = std::env::temp_dir().join(format!("supdb-next-logwhole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut plan = Plan::new(Scale::Quick, vec![], 10_000, 4);
+        plan.min_pass_secs = 0.0;
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+        for (passes, whole) in [("load", false), ("mixes-threaded", true)] {
+            plan.passes = Passes::parse(passes).unwrap();
+            engines::OPENED_AT.with(|o| o.borrow_mut().clear());
+            one_pass("supdb", &root.join("s"), 10_000, 1, &plan, &payload, None).unwrap();
+            let opened = engines::OPENED_AT.with(|o| o.take());
+            let last = opened.last().expect("a store opened");
+            assert_eq!(last.log_whole, whole, "{passes}: {opened:?}");
+            assert_eq!(
+                opened.iter().filter(|s| s.log_whole).count(),
+                usize::from(whole)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Updates offered at a rate are made at it, whatever the engine could
     /// take, and a commit is timed from when it was due: one slow commit is
     /// in the time of those it held up.
@@ -12797,6 +12885,13 @@ mod tests {
         .unwrap();
         assert!(p.got.commit_p99_us > 500_000.0, "{p:?}");
         let (cell, why) = p.left_out().expect("not held");
+        // The row says so of a rep it holds, and no rate held is in it.
+        let mut held = p;
+        held.got.updates_s = 100_000.0;
+        let named = [("rewriting".into(), format!("{cell} at 1500, rep 2: {why}"))];
+        assert_eq!(without(&None, &[held, p], "rewriting", 1_500, 2), named);
+        assert_eq!(without(&None, &[p], "rewriting", 1_500, 0), []);
+        assert_eq!(e.calls, ["settle", "write"], "nothing owed at the start");
         assert_eq!(cell, "beside-100k reads and tails");
         assert!(why.contains("of the 100000 offered"), "{why}");
         let cells: Vec<_> = p.cells().iter().map(|(q, _)| *q).collect();
@@ -13552,6 +13647,7 @@ mod tests {
             compress: COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            rocksdb: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: ms,

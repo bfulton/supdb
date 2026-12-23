@@ -67,22 +67,33 @@ proportions, held snapshots, and crash recovery, with durability matched ([`DESI
 
 The rows are of virtual machines with 4 CPUs (Intel Xeon @ 2.10GHz, Intel Xeon @ 2.30GHz and Intel Xeon @ 2.80GHz) and 16 GB of memory. In memory stores hold 10K to 3M keys, over 7 rounds with every engine in one process, interleaved. Under a memory limit of 1 or 1.25 GiB stores hold 3M to 10M keys, over 3 rounds with each engine's round in a process of its own. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A commit holds 1,000 puts in the loads and 100 updates in the mixes.
 
-A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,430 cells are 1,080 different ones. Another 5 have no verdict, a round of theirs being missing. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
+A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,614 cells are 1,164 different ones. Another 5 have no verdict, a round of theirs being missing. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
 
 Every kind of rate or latency lost under a memory limit, the farthest behind first, as
 `Supdb`'s over the competitor's:
 
 | Under a memory limit | To | Lost | Mixed loss | Of | Farthest behind |
 |---|---|---|---|---|---|
+| While one thread reads and another updates, p99 read latency | LMDB | 1 | 1 | 4 | 0.002x at 3M |
+| While one thread reads and another updates, p99.9 read latency | LMDB | 1 | 2 | 4 | 0.006x at 3M |
 | While one thread reads and another updates, p99.9 commit latency | FASTER | 4 | 0 | 4 | 0.016x at 3M |
+| While one thread reads and another updates, read rate | LMDB | 1 | 1 | 4 | 0.017x at 3M |
+| While one thread reads and another updates, p99.9 read latency | FASTER | 3 | 1 | 4 | 0.027x at 3M |
+| While one thread reads and another updates, p99.9 read latency | RocksDB | 2 | 2 | 8 | 0.033x at 3M |
+| While one thread reads and another updates, p99 read latency | RocksDB | 3 | 0 | 8 | 0.072x at 3M |
 | While one thread reads and another updates, p99.9 commit latency | RocksDB | 3 | 4 | 8 | 0.11x at 3M |
 | While one thread reads and another updates, p99 commit latency | FASTER | 4 | 0 | 4 | 0.13x at 3M |
 | While one thread reads and another updates, p99 commit latency | RocksDB | 4 | 0 | 8 | 0.16x at 3M |
 | In the shuffled load, p99 commit latency | FASTER | 4 | 0 | 4 | 0.16x at 3M |
+| While one thread reads and another updates, median read latency | LMDB | 3 | 0 | 4 | 0.17x at 3M |
+| While one thread reads and another updates, read rate | RocksDB | 2 | 0 | 8 | 0.19x at 3M |
+| While one thread reads and another updates, read rate | FASTER | 2 | 1 | 4 | 0.23x at 3M |
 | In point reads, p99 read latency | FASTER | 2 | 0 | 4 | 0.32x at 3M |
+| While one thread reads and another updates, p99 read latency | FASTER | 3 | 0 | 4 | 0.34x at 3M |
 | In the shuffled load, rate | FASTER | 4 | 0 | 4 | 0.39x at 10M |
 | With eight values a key, read rate | LMDB | 2 | 0 | 4 | 0.46x at 10M |
 | In mix F with adjacent hot keys, rate | FASTER | 2 | 0 | 4 | 0.49x at 3M |
+| While one thread reads and another updates, median read latency | FASTER | 2 | 0 | 4 | 0.53x at 3M |
 | In mix A with adjacent hot keys, rate | FASTER | 1 | 1 | 4 | 0.55x at 3M |
 | While one thread reads and another updates, update rate | FASTER | 4 | 0 | 4 | 0.57x at 10M |
 | In the ordered load, p99 commit latency | LMDB | 2 | 0 | 4 | 0.58x at 10M |

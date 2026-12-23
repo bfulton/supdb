@@ -376,6 +376,7 @@ fn cmd_machine() -> i32 {
         compress: run::COMPRESS,
         build: String::new(),
         left_out: Vec::new(),
+        rocksdb: Vec::new(),
         commits: Default::default(),
         fresh_process: None,
         measurements: vec![],

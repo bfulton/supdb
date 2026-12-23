@@ -800,7 +800,7 @@ fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String
         .filter(|((w, a, z, q), n)| {
             **n >= MIN_HISTORY
                 && !is_floor(w)
-                && !is_comparator(a.trim_end_matches(SMALL_BUFFERED))
+                && !is_comparator(arm_of(a))
                 && !crate::run::is_ops(q)
                 && !crate::run::is_secs(q)
                 && !crate::run::is_cpu(q)
@@ -848,7 +848,7 @@ pub fn history(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
 /// the store and blocks of 4 KiB, under the names the arms have at
 /// RocksDB's own buffers and its guide's blocks: every one of them but
 /// those the row records at the 64 MiB RocksDB ships
-/// (`write_buffer_bytes`) and the arm of small buffers by name.
+/// (`write_buffer_bytes`).
 fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
     let shipped = |arm: &str| {
         row.measurements.iter().any(|m| {
@@ -862,23 +862,45 @@ fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
         .iter()
         .map(|m| &m.arm)
         .filter(|a| a.starts_with("rocksdb-tuned") || *a == "rocksdb-plain")
-        .filter(|a| !a.ends_with("-smallbuffers") && !shipped(a))
+        .filter(|a| !shipped(a))
         .cloned()
         .collect()
 }
 
-/// What the name of an arm's series says after the arm's (`series_arm`).
-const SMALL_BUFFERED: &str = " at buffers of the store's size";
+/// The arm whose series each arm of a row belongs to: its own, and of a
+/// RocksDB arm one of the settings the row says it was opened with
+/// (`Row::rocksdb`), so that a change of what an arm is opened with is no
+/// move of its rates. A row from before it said them is told apart by its
+/// write buffers alone (`small_buffered`).
+struct SeriesArms {
+    opened: HashMap<String, String>,
+}
 
-/// The arm whose series a row's cell belongs to: its own, and of an arm in
-/// `small` (`small_buffered`) one of those rows alone, so that a change of
-/// what an arm is opened with is no move of its rates.
-fn series_arm(small: &std::collections::HashSet<String>, arm: &str) -> String {
-    if small.contains(arm) {
-        format!("{arm}{SMALL_BUFFERED}")
-    } else {
-        arm.to_string()
+impl SeriesArms {
+    fn of(row: &Row) -> SeriesArms {
+        let mut opened: HashMap<String, String> = row.rocksdb.iter().cloned().collect();
+        if opened.is_empty() {
+            for arm in small_buffered(row) {
+                opened.insert(arm, "buffers of the store's size".into());
+            }
+        }
+        SeriesArms { opened }
     }
+
+    fn name(&self, arm: &str) -> String {
+        match self.opened.get(arm) {
+            Some(with) => format!("{arm}{SERIES_OF}{with}"),
+            None => arm.to_string(),
+        }
+    }
+}
+
+/// Between an arm's name and what its series was opened with.
+const SERIES_OF: &str = " opened with ";
+
+/// The arm of a series (`SeriesArms::name`).
+fn arm_of(series: &str) -> &str {
+    series.split(SERIES_OF).next().unwrap_or(series)
 }
 
 pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
@@ -890,11 +912,11 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     let mut prior: HashMap<Key, Vec<(f64, f64)>> = HashMap::new();
     let mut prior_med: HashMap<Key, Vec<f64>> = HashMap::new();
     for r in &window {
-        let small = small_buffered(r);
+        let series = SeriesArms::of(r);
         for m in r.measurements.iter().filter(|m| judged(m)) {
             let k = (
                 m.workload.clone(),
-                series_arm(&small, &m.arm),
+                series.name(&m.arm),
                 m.size,
                 m.quantity.clone(),
             );
@@ -907,7 +929,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         }
     }
 
-    let small = small_buffered(row);
+    let series = SeriesArms::of(row);
     let mut findings = Vec::with_capacity(row.measurements.len());
     for m in row.measurements.iter().filter(|m| judged(m)) {
         let Some(up) = higher_is_better(&m.quantity) else {
@@ -921,7 +943,7 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
         let med = samples.median();
         let k = (
             m.workload.clone(),
-            series_arm(&small, &m.arm),
+            series.name(&m.arm),
             m.size,
             m.quantity.clone(),
         );
@@ -1218,6 +1240,7 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            rocksdb: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
@@ -1450,6 +1473,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                rocksdb: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![
@@ -1555,6 +1579,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                rocksdb: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],
@@ -2372,6 +2397,7 @@ mod tests {
         for (arm, small) in [
             ("rocksdb-tuned", "rocksdb-tuned-smallbuffers"),
             ("rocksdb-tuned-nosync", "rocksdb-tuned-nosync-smallbuffers"),
+            ("rocksdb-plain", "rocksdb-tuned-smallbuffers"),
         ] {
             for (was, stands) in [(None, false), (Some(464_000.0), false), (shipped, true)] {
                 let (dir, _) = fixture(0);
@@ -2400,6 +2426,44 @@ mod tests {
             assert!(judged_against(&now, &dir));
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// A RocksDB arm's history is the rows that opened it with the same
+    /// settings, and no other's: neither those of another string nor those
+    /// from before a row said one. Another arm's settings are nothing to it.
+    #[test]
+    fn a_rocksdb_arms_history_is_the_rows_of_its_settings() {
+        let of = |utc: &str, said: &[(&str, &str)]| {
+            let mut r = row(utc, 4, [100.0; 5], [5.0; 5]);
+            for m in &mut r.measurements {
+                m.arm = "rocksdb-tuned".into();
+            }
+            let said = said.iter().map(|(a, s)| (a.to_string(), s.to_string()));
+            r.rocksdb = said.collect();
+            r
+        };
+        let (dir, _) = fixture(0);
+        let a = [("rocksdb-tuned", "a=1"), ("rocksdb-plain", "b=1")];
+        for i in 0..WINDOW {
+            of(&format!("20260110T{i:02}0000Z"), &a)
+                .write(&dir)
+                .unwrap();
+        }
+        let joins = |said: &[(&str, &str)]| {
+            let rep = gate(&of("20260203T000000Z", said), &dir).unwrap();
+            assert!(rep.gone.is_empty(), "{:?}", rep.gone);
+            rep.findings
+                .iter()
+                .all(|f| !matches!(f.verdict, Verdict::InsufficientHistory(_)))
+        };
+        assert!(joins(&a));
+        assert!(joins(&[("rocksdb-tuned", "a=1"), ("rocksdb-plain", "b=2")]));
+        assert!(!joins(&[
+            ("rocksdb-tuned", "a=2"),
+            ("rocksdb-plain", "b=1")
+        ]));
+        assert!(!joins(&[]));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

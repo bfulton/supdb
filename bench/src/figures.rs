@@ -14,7 +14,7 @@
 //! (`bench cells`) and no curve: a figure compares engines.
 
 use crate::cells::{
-    at_rung, diagnostic, standing, Reps, Standing, Verdict, READ_AMPLIFICATION, READ_PARTS,
+    at_rung, diagnostic, standing, Reps, Standing, Took, Verdict, READ_AMPLIFICATION, READ_PARTS,
 };
 use crate::row::{Guarantee, Row};
 use crate::run::{FLOOR_ARM, VALUE_SIZE};
@@ -201,6 +201,8 @@ pub(crate) struct Point {
     pub(crate) samples: Vec<f64>,
     /// The reps the arm ran at the rung (`reps_run`).
     whole: usize,
+    /// What the arm took of an offered rate, where the workload offers one.
+    pub(crate) took: Option<Took>,
 }
 
 impl Point {
@@ -214,6 +216,7 @@ impl Point {
             hi,
             samples: s.values,
             whole,
+            took: None,
         }
     }
 
@@ -221,6 +224,7 @@ impl Point {
         Reps {
             samples: &self.samples,
             whole: self.whole,
+            took: self.took,
         }
     }
 }
@@ -262,6 +266,9 @@ pub(crate) struct Comparison {
     unit: String,
     pub(crate) guarantee: Guarantee,
     pub(crate) curves: Vec<Curve>,
+    /// Whether it is a diagnostic of its row and no cell
+    /// (`cells::diagnostic`).
+    pub(crate) diagnostic: bool,
 }
 
 /// (workload, quantity, unit, guarantee) -> arm -> points.
@@ -1219,6 +1226,54 @@ pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
         .is_some_and(|c| !c.samples.is_empty() && c.samples.iter().all(|n| *n >= need as f64))
 }
 
+/// Gives each arm of a workload that offers a rate what it took of it
+/// (`Took`), from the updates it made in every rep: an arm has held the
+/// rate where it held it in all of them. One that did not has no reads or
+/// tails of the reps it missed, and stands in those quantities by the miss
+/// (`cells::standing`), beside the arms that have them.
+fn mark_missed(groups: &mut Groups) {
+    let mut took: BTreeMap<(String, Guarantee, String, u64), Took> = BTreeMap::new();
+    for ((workload, quantity, _, guarantee), arms) in groups.iter() {
+        let offered = crate::run::offered_rate(workload);
+        let Some(offered) = offered.filter(|_| quantity == "updates_per_s") else {
+            continue;
+        };
+        for (arm, p) in arms
+            .iter()
+            .flat_map(|(a, ps)| ps.iter().map(move |p| (a, p)))
+        {
+            let held = |made: &f64| crate::run::held_rate(offered, *made);
+            took.insert(
+                (workload.clone(), *guarantee, arm.clone(), p.size),
+                Took {
+                    held: p.samples.iter().all(held),
+                    made: p.median,
+                },
+            );
+        }
+    }
+    for ((workload, quantity, _, guarantee), arms) in groups.iter_mut() {
+        if quantity == "updates_per_s" {
+            continue;
+        }
+        let of = took
+            .iter()
+            .filter(|((w, g, ..), _)| w == workload && g == guarantee);
+        for ((_, _, arm, size), t) in of {
+            let points = arms.entry(arm.clone()).or_default();
+            match points.iter_mut().find(|p| p.size == *size) {
+                Some(p) => p.took = Some(*t),
+                None if !t.held => points.push(Point {
+                    took: Some(*t),
+                    ..Point::new(*size, &[], 0)
+                }),
+                None => {}
+            }
+        }
+        arms.retain(|_, points| !points.is_empty());
+    }
+}
+
 /// The row's comparisons, but for the guarantees in `drawn`, which a newer
 /// row of its class gave, and the row's floors.
 pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, Floors) {
@@ -1312,6 +1367,8 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
             .or_default()
             .push(Point::new(size, &sum, whole));
     }
+    mark_missed(&mut groups);
+    let paced = crate::cells::is_paced(row);
     let mut out = Vec::new();
     for ((workload, quantity, unit, guarantee), mut arms) in groups {
         let order = arm_order(arms.keys());
@@ -1334,6 +1391,7 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
             continue;
         }
         out.push(Comparison {
+            diagnostic: diagnostic(paced, &workload, &quantity),
             workload,
             quantity,
             unit,
@@ -1360,9 +1418,14 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
         unit,
         guarantee,
         mut curves,
+        diagnostic,
     } in comparisons
     {
-        curves.retain(|c| !prices_a_mechanism(&c.arm));
+        // A miss is a standing and no number to draw.
+        for c in &mut curves {
+            c.points.retain(|p| p.took.is_none_or(|t| t.held));
+        }
+        curves.retain(|c| !prices_a_mechanism(&c.arm) && !c.points.is_empty());
         if curves.is_empty() {
             continue;
         }
@@ -1372,7 +1435,9 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
             Guarantee::Memory => "memory",
         };
         let name = format!("{}-{workload}-{quantity}-{g}.svg", row.scale.as_str());
-        let (svg, title) = figure(row, &workload, &quantity, &unit, guarantee, &curves, floors);
+        let (svg, title) = figure(
+            row, &workload, &quantity, &unit, guarantee, &curves, floors, diagnostic,
+        );
         let path = out.join(name);
         std::fs::write(&path, svg)?;
         written.push(Rendered {
@@ -1385,6 +1450,7 @@ fn render_row(row: &Row, out: &Path, drawn: &[Guarantee]) -> io::Result<Vec<Rend
     Ok(written)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn figure(
     row: &Row,
     workload: &str,
@@ -1393,6 +1459,7 @@ fn figure(
     guarantee: Guarantee,
     curves: &[Curve],
     floors: Floors,
+    diagnostic: bool,
 ) -> (String, String) {
     let record = row.keys.key_len() + row.value_size;
     let floor = floor_for(workload, quantity, guarantee, floors, record);
@@ -1421,7 +1488,7 @@ fn figure(
     let x = |size: u64| LEFT + ((size as f64).log10() - lx0) / (lx1 - lx0) * plot_w;
     let y = |v: f64| TOP + plot_h - (v / ytop) * plot_h;
 
-    let (title, context) = message(workload, guarantee, quantity, curves, smax);
+    let (title, context) = message(workload, guarantee, quantity, curves, smax, diagnostic);
     let provenance = format!(
         "{} · {} · {}-{}-{} · {}",
         row.class(),
@@ -1680,6 +1747,7 @@ fn message(
     quantity: &str,
     curves: &[Curve],
     top: u64,
+    diagnostic: bool,
 ) -> (String, String) {
     let noun = workload_noun(workload);
     let what = match quantity {
@@ -1743,7 +1811,7 @@ fn message(
     // The guarantee's own engine arm against each comparator, by the one
     // rule (`cells::standing`).
     // A diagnostic is no cell: its title says what it shows and no more.
-    let against = if diagnostic(workload, quantity) {
+    let against = if diagnostic {
         Vec::new()
     } else {
         at_rung(quantity, curves, top).map_or(Vec::new(), |(_, against)| against)
@@ -2095,6 +2163,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                rocksdb: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
@@ -2269,6 +2338,7 @@ mod tests {
                 compress,
                 build: String::new(),
                 left_out: Vec::new(),
+                rocksdb: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
@@ -2425,6 +2495,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                rocksdb: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements,
@@ -2537,6 +2608,7 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            rocksdb: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: ms,
@@ -2627,6 +2699,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                rocksdb: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: ms,
@@ -2740,6 +2813,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                rocksdb: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements,
@@ -2811,6 +2885,30 @@ mod tests {
         loads.push(m("wal-floor-rung", "ops_per_s", FLOOR_ARM, d, 1.0e6));
         loads.push(far);
         assert_eq!(line(&loads), 2.0e6);
+        // An arm that did not hold an offered rate in every rep has no
+        // point under it, and a figure all of whose arms missed is none.
+        let beside = |supdb: f64| {
+            let (w, q) = ("beside-10k", "reads_per_s");
+            let of = |q, arm, v| m(w, q, arm, Guarantee::Durable, v);
+            row(vec![
+                of("updates_per_s", "supdb", supdb),
+                of("updates_per_s", "lmdb", 1.0),
+                of(q, "supdb", 2.0e6),
+                of(q, "lmdb", 1.0e6),
+            ])
+        };
+        let out = root.join("missed");
+        std::fs::create_dir_all(&out).unwrap();
+        let reads = |supdb| -> Vec<Rendered> {
+            let mut drawn = render_row(&beside(supdb), &out, &[]).unwrap();
+            drawn.retain(|d| d.path.to_string_lossy().contains("reads_per_s"));
+            drawn
+        };
+        let held = reads(2.0e4);
+        assert_eq!(held.len(), 1);
+        let svg = std::fs::read_to_string(&held[0].path).unwrap();
+        assert!(svg.contains(pretty("supdb")) && !svg.contains(pretty("lmdb")));
+        assert!(reads(1.0).is_empty());
         // FASTER alone, as every row before the held arm has it.
         let alone = row(vec![
             m("read", "reads_per_s", "faster", mem, 2.0e6),

@@ -358,7 +358,7 @@ cost runs/quick/20261204T190351Z-f22b2fc.json`), a quick rep's timed phases
 summed over arms and rungs are 168 s, and the minimum adds 132 s to them;
 the loads' and the appends' builds made again add their opens and primes
 beside that, untimed. A quick row of five reps is then some eleven minutes
-longer than its 33-50 on a hosted leg (`perf-record`, 90 minutes allowed).
+longer than its 33-50 on a hosted leg (`perf-record`).
 A `full` row pays the same at its rungs to 300,000 keys and little above,
 where its passes already last longer than the minimum. An `ooc` row's
 passes are tens of seconds at its divided counts, and the minimum reaches

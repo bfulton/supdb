@@ -7631,10 +7631,12 @@ fn rocks_block_cache(bound: u64) -> Res<u64> {
     }
 }
 
-/// One setting of `rocksdb-tuned` moved, each an arm of its own in no roster
+/// One setting of `rocksdb-tuned` moved, each an arm of its own
 /// (`ROCKS_PRICED`): what the tuned arm's settings were chosen by, and what
 /// anyone who doubts one can pair again (`bench/ARMS.md`, *RocksDB's
-/// settings*).
+/// settings*). The rosters hold the two that show the other side of a
+/// choice no one setting serves, `SmallBuffers` in core and `Block4k` under
+/// a bound, and `--arms` opens the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Moved {
     /// Write buffers sized to the store (`rocks_write_side`) with level 0
@@ -7662,11 +7664,18 @@ enum Moved {
     /// Every log a new file, as RocksDB ships it, whose syncs then each
     /// move the file's size with the blocks.
     NoRecycleLog,
+    /// One retired log kept to be written over, and two, where the tuned
+    /// arm keeps four.
+    RecycleOne,
+    RecycleTwo,
+    /// The compactions its load queued left running at its `sync`, which
+    /// flushes the memtables alone, as supdb's leaves a merge in flight.
+    NoCompactionWait,
 }
 
 /// The arms that price one setting of the tuned RocksDB: the arm, whether
 /// its commits reach the device, and the setting it moves.
-const ROCKS_PRICED: [(&str, bool, Moved); 16] = [
+const ROCKS_PRICED: [(&str, bool, Moved); 22] = [
     ("rocksdb-tuned-smallbuffers", true, Moved::SmallBuffers),
     (
         "rocksdb-tuned-nosync-smallbuffers",
@@ -7694,6 +7703,16 @@ const ROCKS_PRICED: [(&str, bool, Moved); 16] = [
         "rocksdb-tuned-nosync-norecyclelog",
         false,
         Moved::NoRecycleLog,
+    ),
+    ("rocksdb-tuned-recycle1", true, Moved::RecycleOne),
+    ("rocksdb-tuned-nosync-recycle1", false, Moved::RecycleOne),
+    ("rocksdb-tuned-recycle2", true, Moved::RecycleTwo),
+    ("rocksdb-tuned-nosync-recycle2", false, Moved::RecycleTwo),
+    ("rocksdb-tuned-nowait", true, Moved::NoCompactionWait),
+    (
+        "rocksdb-tuned-nosync-nowait",
+        false,
+        Moved::NoCompactionWait,
     ),
 ];
 
@@ -7765,15 +7784,22 @@ fn rocks_settings(s: &Sizing, moved: Option<Moved>) -> Res<RocksSettings> {
         // Not on the page: RocksDB's own `options.h` has it "more efficient
         // because the blocks are already allocated and fdatasync does not
         // need to update the inode after each write".
-        recycle: (!is(Moved::NoRecycleLog)).then_some(4),
+        recycle: match moved {
+            Some(Moved::NoRecycleLog) => None,
+            Some(Moved::RecycleOne) => Some(1),
+            Some(Moved::RecycleTwo) => Some(2),
+            _ => Some(4),
+        },
     })
 }
 
 /// The flags that run db_bench, RocksDB's own tool, as `arm`'s store of
 /// `keys` of the suite's records is opened in core (`bench db-bench-flags`,
-/// `scripts/comparators.sh`). db_bench's own defaults are RocksDB's but for
-/// the compression and the dynamic level sizes, which are said. It has no
-/// flag for the log files kept to be written over
+/// `scripts/comparators.sh`). Where db_bench opens a store with a default
+/// of its own and not RocksDB's, RocksDB's is said: the two tools' options
+/// files then differ in the logs kept and in what no read, load or scan of
+/// theirs reaches (its listener, FIFO compaction, missing families). It
+/// has no flag for the log files kept to be written over
 /// (`recycle_log_file_num`), with and without which the suite's ordered
 /// load, a thousand records a sync as its own is, reads level.
 pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
@@ -7794,6 +7820,14 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
     let mut flags = vec![
         "--compression_type=none".to_string(),
         "--level_compaction_dynamic_level_bytes=1".to_string(),
+        "--enable_pipelined_write=0".to_string(),
+        "--delayed_write_rate=16777216".to_string(),
+        "--cache_high_pri_pool_ratio=0.5".to_string(),
+        "--index_shortening_mode=1".to_string(),
+        "--table_cache_numshardbits=6".to_string(),
+        "--pin_top_level_index_and_filter=1".to_string(),
+        "--hard_pending_compaction_bytes_limit=274877906944".to_string(),
+        "--dump_malloc_stats=0".to_string(),
         format!("--cache_size={}", set.cache),
         format!("--bloom_bits={}", set.bloom),
         "--cache_index_and_filter_blocks=1".to_string(),
@@ -8106,6 +8140,125 @@ impl Rocks {
     }
 }
 
+#[cfg(feature = "rocksdb")]
+impl Rocks {
+    /// The bytes of the logs in the store's directory that RocksDB says it
+    /// no longer needs: those numbered below the least it is to keep.
+    fn retired_logs_bytes(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let least = self
+            .db
+            .property_int_value(rocksdb::properties::MIN_LOG_NUMBER_TO_KEEP)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let retired = |name: &std::ffi::OsStr| {
+            let number = name.to_str().and_then(|n| n.strip_suffix(".log"));
+            number
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n < least)
+        };
+        std::fs::read_dir(&self.path)
+            .into_iter()
+            .flat_map(|files| files.flatten())
+            .filter(|f| retired(&f.file_name()))
+            .filter_map(|f| f.metadata().ok())
+            .map(|m| m.blocks() * 512)
+            .sum()
+    }
+}
+
+/// The newest options file of the RocksDB store at `dir`, as its lines of
+/// `name=value`.
+#[cfg(feature = "rocksdb")]
+fn rocks_options(dir: &Path) -> Res<std::collections::BTreeMap<String, String>> {
+    let newest = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .flatten()
+        .map(|d| d.path())
+        .filter(|p| p.to_string_lossy().contains("/OPTIONS-"))
+        .max()
+        .ok_or("RocksDB names its options in no file")?;
+    Ok(std::fs::read_to_string(newest)
+        .map_err(|e| e.to_string())?
+        .lines()
+        .filter_map(|l| l.trim().split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect())
+}
+
+/// What `arm` opens RocksDB with that RocksDB would not, as one string: the
+/// options its options file names apart from a stock store's, in order, and
+/// the block cache, which no options file names. Of a store of 300,000 of
+/// the suite's records under `bound`, so that it says the same of an arm at
+/// every rung, and the cache by its share of the memory, so that it says
+/// the same on every machine.
+#[cfg(feature = "rocksdb")]
+fn rocks_said(arm: &str, bound: Option<u64>) -> Res<String> {
+    let sizing = Sizing {
+        keys: 300_000,
+        value: crate::run::VALUE_SIZE as u64,
+        batch: crate::run::BATCH as u64,
+        bound,
+        ..Sizing::map(1)
+    };
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("supdb-bench-said-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let said = (|| {
+        let (stock, ours) = (root.join("stock"), root.join("arm"));
+        drop(Rocks::create(&stock, true)?);
+        let e = open_sized(arm, &ours, &sizing)?;
+        let cache = e.block_cache_bytes().unwrap_or(0);
+        drop(e);
+        let stock = rocks_options(&stock)?;
+        let mut said: Vec<String> = rocks_options(&ours)?
+            .into_iter()
+            .filter(|(k, v)| stock.get(k) != Some(v))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let third = rocks_block_cache(bound.unwrap_or(0))?;
+        let of = if cache == third {
+            "a third of the memory".to_string()
+        } else {
+            cache.to_string()
+        };
+        let moved = rocks_priced(arm).map(|(.., m)| m);
+        let hyper = arm.starts_with("rocksdb-tuned") && rocks_settings(&sizing, moved)?.hyper;
+        said.push(format!(
+            "block cache {}{of}",
+            if hyper { "HyperClock " } else { "" }
+        ));
+        Ok(said.join("; "))
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    said
+}
+
+/// `rocks_said` of each RocksDB arm of `arms`, or why it could not be read:
+/// what the row records (`Row::rocksdb`). Each is read once a process.
+pub fn rocksdb_settings(arms: &[String], bound: Option<u64>) -> Vec<(String, String)> {
+    #[cfg(not(feature = "rocksdb"))]
+    return Vec::new();
+    #[cfg(feature = "rocksdb")]
+    {
+        type Said = std::collections::HashMap<(String, Option<u64>), String>;
+        static SAID: std::sync::Mutex<Option<Said>> = std::sync::Mutex::new(None);
+        let mut held = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let held = held.get_or_insert_with(Said::new);
+        arms.iter()
+            .filter(|a| a.starts_with("rocksdb"))
+            .map(|a| {
+                let said = held.entry((a.clone(), bound)).or_insert_with(|| {
+                    rocks_said(a, bound).unwrap_or_else(|e| format!("not read: {e}"))
+                });
+                (a.clone(), said.clone())
+            })
+            .collect()
+    }
+}
+
 /// The read options of every RocksDB read the suite makes: its defaults
 /// with `verify_checksums` off. The checksum axis is matched downward, as
 /// LMDB has no checksum to turn on (`Features::checksums`), and off is
@@ -8332,6 +8485,9 @@ impl Engine for Rocks {
             return Ok(());
         }
         self.db.flush_wal(true).map_err(|e| e.to_string())?;
+        if self.moved == Some(Moved::NoCompactionWait) {
+            return self.db.flush().map_err(|e| e.to_string());
+        }
         if self.tuned {
             let mut w = rocksdb::WaitForCompactOptions::default();
             w.set_flush(true);
@@ -8339,8 +8495,16 @@ impl Engine for Rocks {
         }
         Ok(())
     }
+    /// The flushes and compactions in flight or queued waited out, and none
+    /// started: the memtable stands.
+    fn settle(&mut self) -> Res<()> {
+        let w = rocksdb::WaitForCompactOptions::default();
+        self.db.wait_for_compact(&w).map_err(|e| e.to_string())
+    }
+    /// The store's files less the retired logs RocksDB keeps to write over
+    /// (`recycle_log_file_num`), which hold nothing of the store's.
     fn size_bytes(&self) -> u64 {
-        dir_size(&self.path)
+        dir_size(&self.path).saturating_sub(self.retired_logs_bytes())
     }
     fn sst_levels(&self) -> Option<(u64, u64)> {
         // A file below level 0 is a compaction's: a flush writes level 0.
@@ -8979,6 +9143,13 @@ thread_local! {
     /// The sizing of the open in progress on this thread (`open_sized`), which an
     /// arm's constructor, a `fn(&Path)`, reads at its open (`sizing`).
     static SIZING: std::cell::Cell<Sizing> = std::cell::Cell::new(Sizing::default());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every sizing `open_sized` was handed on this thread.
+    pub(crate) static OPENED_AT: std::cell::RefCell<Vec<Sizing>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The sizing of the open in progress, as `open_sized` set it.
@@ -9701,11 +9872,11 @@ use crate::row::Guarantee;
 /// shipping supdb configuration or the comparator a user would otherwise
 /// pick. Comparisons are made within a guarantee, never across one.
 ///
-/// LMDB and RocksDB each stand in it twice in the durable group: as a
-/// deployment configures them, and in the form their own documentation
-/// names for a store that fits in memory -- LMDB writing through its map
-/// (`MDB_WRITEMAP`), RocksDB on PlainTable files -- which is the harder
-/// one to read ahead of and is in no bounded roster, where neither fits.
+/// RocksDB stands in it in the durable group both as a deployment
+/// configures it and on PlainTable files, the form its own documentation
+/// names for a store that fits in memory, which is in no bounded roster,
+/// where the store does not fit. LMDB's own form for one,
+/// `lmdb-writemap`, is opened by name (`ARMS.md`).
 ///
 /// `faster` is last, and in the roster where it is built (`cfg(faster)`,
 /// Linux x86-64): the store a user would otherwise pick for point gets and
@@ -9726,7 +9897,6 @@ macro_rules! roster {
             "supdb-nocache",
             "supdb-cache256",
             "lmdb",
-            "lmdb-writemap",
             "rocksdb-tuned",
             "rocksdb-tuned-smallbuffers",
             "rocksdb-plain",
@@ -9739,13 +9909,13 @@ macro_rules! roster {
     };
 }
 #[cfg(faster)]
-pub const ARMS: [&str; 18] = ARMS_EVERYWHERE;
+pub const ARMS: [&str; 17] = ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const ARMS: [&str; 16] = roster!();
+pub const ARMS: [&str; 15] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 18] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 17] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -10267,6 +10437,8 @@ pub fn reopen(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
 
 /// Open `arm`'s store at `dir` under `sizing`, its pass's.
 pub fn open_sized(arm: &str, dir: &Path, sizing: &Sizing) -> Res<Box<dyn Engine>> {
+    #[cfg(test)]
+    OPENED_AT.with(|o| o.borrow_mut().push(*sizing));
     let map_gb = sizing.map_gb;
     sized(sizing, || open_arm(arm, dir, map_gb))
 }
@@ -12583,14 +12755,6 @@ mod tests {
         assert!(faster_sizes(1_000_000, Some(200 * MIB)).is_err());
     }
 
-    /// The minor faults of this thread.
-    #[cfg(faster)]
-    fn faults() -> i64 {
-        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) }, 0);
-        u.ru_minflt
-    }
-
     #[cfg(faster)]
     fn sixteen(i: u64) -> [u8; 16] {
         format!("{i:016}").into_bytes().try_into().unwrap()
@@ -12645,15 +12809,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A FASTER store told to stand whole takes no page of its log in a
-    /// write after its open, and one not told takes them as its tail moves:
-    /// a page of 32 MiB is 8,192 first touches of the writer's.
+    /// A FASTER store told to stand whole holds its log from its open, and
+    /// one not told takes the log's pages as its tail moves: over the same
+    /// writes, more than a page of 32 MiB beyond what the first grows by,
+    /// whatever the machine's pages are.
     #[cfg(faster)]
     #[test]
     fn a_faster_log_told_to_stand_whole_takes_no_page_after_its_open() {
         let root =
             std::env::temp_dir().join(format!("supdb-bench-fasterlog-{}", std::process::id()));
-        for whole in [true, false] {
+        let anon = || crate::run::anon_resident_bytes().expect("resident bytes") as i64;
+        let grew = [true, false].map(|whole| {
             let _ = std::fs::remove_dir_all(&root);
             let sizing = Sizing {
                 keys: 600_000,
@@ -12661,18 +12827,18 @@ mod tests {
                 ..Sizing::map(1)
             };
             let mut e = sized(&sizing, || Faster::create(&root)).unwrap();
-            // The index's buckets touched by a first pass over the keys.
             let mut written = 0u64;
-            let before = faults();
+            let before = anon();
             for i in 0..600_000u64 {
                 e.write_batch(&[(&sixteen(i), &[1; FASTER_VALUE])]).unwrap();
                 written += 136;
             }
-            let took = faults() - before;
+            let took = anon() - before;
             assert!(written > 2 * (32 << 20), "past the two pages of an open");
-            assert_eq!(took < 8192, whole, "{took} faults, whole: {whole}");
             drop(e);
-        }
+            took
+        });
+        assert!(grew[1] > grew[0] + (32 << 20), "{grew:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -12842,7 +13008,8 @@ mod tests {
         let value = |i: u32| vec![i as u8; 1 + i as usize % 200];
         for arm in ["rocksdb-plain", "lmdb-writemap"] {
             assert_eq!(guarantee(arm), Some(Guarantee::Durable), "{arm}");
-            assert!(ARMS.contains(&arm) && !OOC_ARMS.contains(&arm), "{arm}");
+            assert_eq!(ARMS.contains(&arm), arm == "rocksdb-plain", "{arm}");
+            assert!(!OOC_ARMS.contains(&arm), "{arm}");
             let dir = root.join(arm);
             let mut e = open(arm, &dir, 1).unwrap();
             assert_eq!(e.name(), arm);
@@ -12879,21 +13046,138 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The newest options file of the RocksDB store at `dir`, as its lines
-    /// of `name=value`.
     fn rocks_options(dir: &Path) -> std::collections::BTreeMap<String, String> {
-        let opts = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|d| d.unwrap().path())
-            .filter(|p| p.to_string_lossy().contains("/OPTIONS-"))
-            .max()
-            .expect("RocksDB names its options in a file");
-        std::fs::read_to_string(opts)
-            .unwrap()
-            .lines()
-            .filter_map(|l| l.trim().split_once('='))
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
+        super::rocks_options(dir).unwrap()
+    }
+
+    /// The tuned RocksDB writes its retired logs over and its bytes on disk
+    /// are none of theirs: of eight logs filled and flushed in turn,
+    /// two files stand, the live one and one kept, and the kept one is no byte
+    /// of the store's. The logs of what is not flushed are its bytes.
+    #[test]
+    fn a_log_kept_to_be_written_over_is_no_byte_of_rocksdbs_store() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("supdb-bench-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // The files a store's logs are, by inode, over eight flushes; the
+        // logs that stand after them; the store's bytes and its directory's.
+        let after = |moved: Option<Moved>| {
+            let dir = root.join(format!("{moved:?}"));
+            let shape = RocksShape {
+                moved,
+                ..RocksShape::TUNED
+            };
+            let sizing = Sizing {
+                keys: 80_000,
+                value: 100,
+                batch: 1000,
+                ..Sizing::map(1)
+            };
+            let mut e = sized(&sizing, || Rocks::with(&dir, shape)).unwrap();
+            let logs = || -> Vec<u64> {
+                let files = std::fs::read_dir(&dir).unwrap().flatten();
+                files
+                    .filter(|f| f.path().extension().is_some_and(|x| x == "log"))
+                    .map(|f| f.metadata().unwrap().ino())
+                    .collect()
+            };
+            let write = |e: &mut Rocks, from: u64| {
+                for b in 0..10 {
+                    let keys: Vec<Vec<u8>> = (0..1000)
+                        .map(|i| format!("{:016}", from + b * 1000 + i).into_bytes())
+                        .collect();
+                    let items: Vec<(&[u8], &[u8])> =
+                        keys.iter().map(|k| (&k[..], &[9u8; 100][..])).collect();
+                    e.write_batch(&items).unwrap();
+                }
+            };
+            let mut inodes = std::collections::BTreeSet::new();
+            for n in 0..8 {
+                write(&mut e, n * 10_000);
+                inodes.extend(logs());
+                e.sync().unwrap();
+            }
+            let flushed = (e.size_bytes(), dir_size(&dir));
+            let stand = logs().len();
+            write(&mut e, 80_000);
+            let live = (e.size_bytes(), dir_size(&dir));
+            (inodes.len(), stand, flushed, live)
+        };
+        let (inodes, stand, kept, live) = after(None);
+        assert_eq!((inodes, stand), (2, 2), "the logs written over");
+        let (_, alone, none, _) = after(Some(Moved::NoRecycleLog));
+        assert_eq!((alone, none.0), (1, none.1));
+        // A log of a mebibyte and more.
+        assert!(kept.1 > kept.0 + (1 << 20), "{kept:?}");
+        // The live log is one written over, so of the length it had.
+        let log = kept.1 - kept.0;
+        assert!(
+            kept.0 <= none.0 + log + (log >> 2),
+            "{kept:?} against {none:?}"
+        );
+        assert!(live.0 > kept.0 + 1_100_000, "{live:?} after {kept:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A RocksDB arm settled has no flush or compaction running or queued,
+    /// and its memtable as it stood: level 0 filled past its trigger with
+    /// the compaction held to 2 MB a second is what it waits for. The
+    /// `sync` that waits for none leaves it.
+    #[test]
+    fn a_rocksdb_store_settles_by_waiting_out_its_compactions() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        ROCKS_TEST_RATE.with(|r| r.set(Some(2 << 20)));
+        let mut e = Rocks::create_moved(&root, false, Moved::NoCompactionWait).unwrap();
+        ROCKS_TEST_RATE.with(|r| r.set(None));
+        let owed = |e: &Rocks| {
+            let of = |p: &str| e.db.property_int_value(p).unwrap().unwrap();
+            of("rocksdb.num-running-compactions") + of("rocksdb.compaction-pending")
+        };
+        for n in 0..4u64 {
+            let keys: Vec<Vec<u8>> = (0..20_000)
+                .map(|i| format!("{:016}", i * 4 + n).into_bytes())
+                .collect();
+            let items: Vec<(&[u8], &[u8])> =
+                keys.iter().map(|k| (&k[..], &[9u8; 100][..])).collect();
+            e.write_batch(&items).unwrap();
+            e.sync().unwrap();
+        }
+        assert!(owed(&e) > 0, "a compaction is owed");
+        e.write_batch(&[(b"k", b"v")]).unwrap();
+        e.settle().unwrap();
+        assert_eq!(owed(&e), 0);
+        assert_eq!(e.memtable_entries(), Some(1), "and nothing is flushed");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What the row says a RocksDB arm was opened with is what the arm
+    /// opens with that a stock store does not, and moves with a setting.
+    #[test]
+    fn a_rocksdb_arms_settings_are_one_string() {
+        let of = |arm: &str, bound| -> String {
+            let arms = ["supdb".to_string(), arm.to_string(), "lmdb".to_string()];
+            let said = rocksdb_settings(&arms, bound);
+            assert_eq!(said.len(), 1);
+            assert_eq!(said[0].0, arm);
+            said[0].1.clone()
+        };
+        let tuned = of("rocksdb-tuned", None);
+        assert!(tuned.contains("recycle_log_file_num="), "{tuned}");
+        assert!(tuned.contains("block_size=16384"), "{tuned}");
+        let ends = "; block cache HyperClock a third of the memory";
+        assert!(tuned.ends_with(ends), "{tuned}");
+        assert_eq!(of("rocksdb-tuned-nosync", None), tuned);
+        for (arm, sync, moved) in ROCKS_PRICED {
+            // A wait is no option of RocksDB's.
+            let same = moved == Moved::NoCompactionWait;
+            assert_eq!(of(arm, None) == tuned, same, "{arm} {sync}");
+        }
+        let bound = of("rocksdb-tuned", Some(1 << 30));
+        assert!(bound.ends_with("; block cache a third of the memory"));
+        assert_eq!(of("rocksdb-nosync", None), "block cache 33554432");
+        assert!(of("rocksdb-none", None).starts_with("not read: "));
     }
 
     /// db_bench is handed the arm's own options: every option in which the
@@ -12934,6 +13218,21 @@ mod tests {
                     flags.remove("cache_type"),
                     (!arm.ends_with("lrucache")).then_some("auto_hyper_clock_cache")
                 );
+                // The header's default, which no arm sets.
+                assert_eq!(flags.remove("cache_high_pri_pool_ratio"), Some("0.5"));
+                // What db_bench would open with that RocksDB does not.
+                for name in [
+                    "enable_pipelined_write",
+                    "delayed_write_rate",
+                    "table_cache_numshardbits",
+                    "pin_top_level_index_and_filter",
+                    "hard_pending_compaction_bytes_limit",
+                    "dump_malloc_stats",
+                ] {
+                    assert!(flags.contains_key(name), "{name}");
+                }
+                assert_eq!(flags.remove("index_shortening_mode"), Some("1"));
+                assert_eq!(set["index_shortening"], "kShortenSeparators");
                 assert_eq!(flags.remove("compression_type"), Some("none"));
                 assert_eq!(set["compression"], "kNoCompression");
                 assert_eq!(set["filter_policy"], "bloomfilter");
@@ -12943,6 +13242,7 @@ mod tests {
                 for (name, v) in &flags {
                     let v = match *v {
                         "1" if set[*name] == "true" => "true",
+                        "0" if set[*name] == "false" => "false",
                         v => v,
                     };
                     assert_eq!(set[*name], v, "{arm} at {keys}: {name}");
@@ -13021,6 +13321,10 @@ mod tests {
                 &[("data_block_index_type", "kDataBlockBinaryAndHash")],
             ),
             (Moved::NoRecycleLog, &[("recycle_log_file_num", "0")]),
+            (Moved::RecycleOne, &[("recycle_log_file_num", "1")]),
+            (Moved::RecycleTwo, &[("recycle_log_file_num", "2")]),
+            // A wait is no option of RocksDB's.
+            (Moved::NoCompactionWait, &[]),
         ];
         assert_eq!(moves.len() * 2, ROCKS_PRICED.len());
         let base = root.join("base");
