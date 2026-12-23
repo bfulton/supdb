@@ -3591,19 +3591,35 @@ impl Reader {
         let fs = self.fs();
         if !fs.auto_credit.replace(true) {
             fs.auto_base.set(now);
+            self.shared
+                .copies_stand
+                .fetch_add(1, AtomicOrdering::Release);
         }
         fs.auto_grown.set(place);
-        self.shared
-            .copies_stand
-            .store(true, AtomicOrdering::Release);
         self.shared
             .cache_copies_grants
             .fetch_add(1, AtomicOrdering::Relaxed);
         true
     }
 
+    /// This handle's grant of the records' place given back, and whether it
+    /// had one: the budget is what it was before it, and the store counts
+    /// one fewer (`Shared::copies_stand`).
+    pub(super) fn give_copies_back(&self) -> bool {
+        let fs = self.fs();
+        let had = fs.auto_credit.replace(false);
+        if had {
+            fs.auto_grown.set(fs.auto_base.get());
+            self.shared
+                .copies_stand
+                .fetch_sub(1, AtomicOrdering::Release);
+        }
+        had
+    }
+
     /// The look at a grant of the records' place, at the commit's
-    /// maintenance and only while one stands
+    /// maintenance, or at a scan of a caller's handle that finds the log
+    /// or the state moved, and only while one stands
     /// (`Options::scan_cache_copies_fit`). A point read come near takes the
     /// grant back: the budget is what it was before it. Otherwise the grant
     /// is held to the place as it stands (`hold_copies_place`), the page
@@ -3618,11 +3634,7 @@ impl Reader {
             return;
         }
         if !self.shared.points_far.load(AtomicOrdering::Acquire) {
-            fs.auto_credit.set(false);
-            fs.auto_grown.set(fs.auto_base.get());
-            self.shared
-                .copies_stand
-                .store(false, AtomicOrdering::Release);
+            self.give_copies_back();
             self.shared
                 .cache_copies_revokes
                 .fetch_add(1, AtomicOrdering::Relaxed);

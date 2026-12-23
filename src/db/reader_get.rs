@@ -3509,6 +3509,11 @@ impl Reader {
         self.scan_tick(1, t);
         if use_cache && moved {
             let t = self.tick_start();
+            // A handle of the caller's has no commit to look at its grant
+            // of the records' place at.
+            if self.counted {
+                self.hold_copies_look();
+            }
             self.settle_pending()?;
             self.scan_tick(2, t);
         }

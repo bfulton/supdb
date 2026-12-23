@@ -523,6 +523,66 @@ fn a_copys_dead_bytes_are_checked_once_in_its_entries() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A handle's grant of the raw records' place ends as the writer's does: at
+/// the handle's scan after a point read came near, the budget what it was
+/// before; and with the handle. One handle's end leaves another's standing.
+#[test]
+fn a_handles_grant_of_the_records_place_is_given_back() {
+    let d = std::env::temp_dir().join(format!("supdb-next-grant-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        scan_cache_copies_fit: true,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..3000 {
+        db.put(format!("k{k:05}").as_bytes(), &[b'x'; 96]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let scan = |h: &Reader| h.scan(b"", 100, |_, _| {}).unwrap();
+    let grant = |h: &Reader| {
+        let _in = h.entered();
+        assert!(h.grant_copies(1 << 30, 4096), "the premise: a grant");
+    };
+    let stand = |db: &Db| db.shared.copies_stand.load(AtomicOrdering::Acquire);
+    let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    scan(&a);
+    scan(&b);
+    assert!(db.points_far(), "the premise: no point read is near");
+    grant(&a);
+    grant(&a);
+    assert_eq!(stand(&db), 1, "a grant made again is one");
+    grant(&b);
+    assert_eq!(stand(&db), 2);
+    drop(b);
+    assert_eq!(stand(&db), 1, "a dropped handle's grant");
+    // Far still, the scan leaves the grant.
+    db.put(b"k00001", b"y");
+    db.commit().unwrap();
+    scan(&a);
+    assert_eq!(stand(&db), 1, "a grant with no point read near");
+    assert_eq!(a.count(b"k00002").unwrap(), 1);
+    assert!(!db.points_far(), "the premise: a point read is near");
+    db.put(b"k00001", b"z");
+    db.commit().unwrap();
+    scan(&a);
+    assert_eq!(stand(&db), 0, "a grant past a point read come near");
+    assert_eq!(a.fs().auto_grown.get(), 4096, "the budget before the grant");
+    assert_eq!(
+        db.shared.cache_copies_revokes.load(AtomicOrdering::Relaxed),
+        1
+    );
+    drop(a);
+    assert_eq!(stand(&db), 0, "a grant given back once");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A freeze carries no claim the forms were not published for: with no handle
 /// to publish for the writer leaves its blocks unpublished, and a state that
 /// called itself whole over them would have a reader take each for clean.

@@ -75,7 +75,7 @@ impl Maint {
         // own budget never having bound: the misfit is its bytes either
         // way (`z_misfit_is_the_caches`), and no point read is near to
         // buy anything.
-        let beside = self.shared.copies_stand.load(AtomicOrdering::Acquire)
+        let beside = self.shared.copies_stand.load(AtomicOrdering::Acquire) != 0
             || (self.z_misfit_caches && self.shared.points_far.load(AtomicOrdering::Acquire));
         let model_raw = !self.z_auto || self.z_leaves_raw;
         let census_raw = model_raw || beside;
