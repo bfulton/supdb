@@ -1879,9 +1879,6 @@ pub struct SegmentWriter {
     /// the times the writer went from holding the one to the other.
     pub(super) held_most: usize,
     pub(super) turns: u64,
-    /// Where the last record's value bytes land in the file, and their
-    /// length, for a one-value inline record in the records-first layout.
-    pub(super) last_value: (u64, u32),
     /// `set_deferred_keys`: how many keys were taken in with no copy of
     /// them kept -- `key_arena`, `spans`, `rec_offs` and `hashes` stay
     /// empty and the finish is handed the keys (`finish_unsynced_from`)
@@ -2108,7 +2105,6 @@ impl SegmentWriter {
         SegmentWriter {
             out,
             pos: crate::format::SUPER,
-            last_value: (0, 0),
             deferred: None,
             last_key: Vec::new(),
             buffers_mapped: opts.maps(),
@@ -2309,17 +2305,11 @@ impl SegmentWriter {
 
     /// `put_one` for a record already laid out in a stream the caller keeps
     /// as the file's record section: `rec_len`
-    /// bytes, its tail `tail_at` in and a value `value_len` long. The
+    /// bytes, its value `value_len` of them. The
     /// bookkeeping the three calls do, and no byte copied; the bytes reach
     /// the file through `stream_out`, which is the caller's to call before
     /// anything else is written.
-    pub(super) fn put_encoded(
-        &mut self,
-        key: &[u8],
-        rec_len: usize,
-        tail_at: usize,
-        value_len: u32,
-    ) -> Result<()> {
+    pub(super) fn put_encoded(&mut self, key: &[u8], rec_len: usize, value_len: u32) -> Result<()> {
         if self.open_key.is_some() {
             return Err(misuse("segment writer: begin while a key is open"));
         }
@@ -2344,7 +2334,6 @@ impl SegmentWriter {
             ));
         }
         self.payload += (key.len() + value_len as usize) as u64;
-        self.last_value = (self.pos + tail_at as u64, value_len);
         self.pos += rec_len as u64;
         match self.deferred {
             Some(n) => {
@@ -2372,9 +2361,7 @@ impl SegmentWriter {
     /// `put_encoded` over a batch of `n` records laid one after another in
     /// the caller's stream, accounted at once: `first` and `last` the
     /// batch's first and last keys, `rec_bytes` and `payload` the sums of
-    /// its records' lengths and of their keys' and values' bytes, and
-    /// `last_rec` the last record's length, its tail's offset in it and
-    /// its value's length. What `put_encoded` counts of each record, the
+    /// its records' lengths and of their keys' and values' bytes. What `put_encoded` counts of each record, the
     /// count and the last key kept and nothing else of a key, summed: for
     /// a writer whose keys are deferred (`set_deferred_keys`) alone, and a
     /// caller whose batch holds its keys in increasing order -- the table
@@ -2389,7 +2376,6 @@ impl SegmentWriter {
         n: usize,
         rec_bytes: usize,
         payload: u64,
-        last_rec: (usize, usize, u32),
     ) -> Result<()> {
         if n == 0 {
             return Ok(());
@@ -2417,17 +2403,7 @@ impl SegmentWriter {
                 "segment writer: a streamed record needs the records-first layout",
             ));
         }
-        let (last_len, last_tail_at, last_value_len) = last_rec;
-        if last_len > rec_bytes {
-            return Err(err(
-                "segment writer: a batch's last record longer than the batch",
-            ));
-        }
         self.payload += payload;
-        self.last_value = (
-            self.pos + (rec_bytes - last_len) as u64 + last_tail_at as u64,
-            last_value_len,
-        );
         self.pos += rec_bytes as u64;
         self.last_key.clear();
         self.last_key.extend_from_slice(last);
@@ -3345,7 +3321,6 @@ impl SegmentWriter {
                 .into());
         };
         let records = self.lens.len();
-        let value_len = if records == 1 { self.raw.len() } else { 0 };
         // A run past what one extent's length holds is cut into several:
         // its values' bytes held to the limit before the run is encoded,
         // since `value` took each length as 32 bits and a run's offsets are
@@ -3415,7 +3390,7 @@ impl SegmentWriter {
                 let key = &self.key_arena[start..start + len];
                 let tail: &[u8] = if inline { &self.run } else { &[] };
                 self.rec_buf.clear();
-                let (wrote, tail_at) = flatindex::stream_record_tail_at(
+                let (wrote, _) = flatindex::stream_record_tail_at(
                     &mut self.rec_buf,
                     key,
                     &[ext],
@@ -3436,20 +3411,6 @@ impl SegmentWriter {
                 } else {
                     self.hold_record()?;
                     &self.key_arena[start..start + len]
-                };
-                // The value is the last `value_len` bytes of the tail in
-                // either record form, a one-value run being the value
-                // itself or a length and the value; the record is padded
-                // after the tail, so the tail's place comes from the
-                // encoder and not from the record's end.
-                self.last_value = if inline {
-                    let run_len = self.run.len();
-                    (
-                        self.pos + (tail_at + run_len - value_len) as u64,
-                        value_len as u32,
-                    )
-                } else {
-                    (0, 0)
                 };
                 self.pos += wrote as u64;
                 self.rec_offs.push(self.recs_len as u32);
@@ -3604,7 +3565,6 @@ impl SegmentWriter {
                     self.hold_record()?;
                     &self.key_arena[start..start + len]
                 };
-                self.last_value = (0, 0);
                 self.pos += wrote as u64;
                 self.rec_offs.push(self.recs_len as u32);
                 self.recs_len += wrote;
@@ -3689,13 +3649,12 @@ impl SegmentWriter {
         if !marks {
             out.clear();
         }
-        let (wrote, tail_at) =
+        let (wrote, _) =
             flatindex::stream_record_tail_at(out, key, &[ext], value, self.compact_records)
                 .ok_or_else(|| misuse("segment writer: record exceeds the flat index's limits"))?;
         if !marks {
             self.out.write_all(&self.rec_buf)?;
         }
-        self.last_value = (self.pos + tail_at as u64, n as u32);
         self.pos += wrote as u64;
         self.rec_offs.push(self.recs_len as u32);
         self.recs_len += wrote;
@@ -3732,25 +3691,22 @@ impl SegmentWriter {
     }
 
     /// The record `put_one` writes for `key` and `value`, laid into
-    /// `rec`, exactly `one_len` bytes, every byte of it written; where its
-    /// value begins in it.
+    /// `rec`, exactly `one_len` bytes, every byte of it written.
     #[inline]
-    pub(crate) fn lay_one(&self, rec: &mut [u8], key: &[u8], value: &[u8]) -> usize {
+    pub(crate) fn lay_one(&self, rec: &mut [u8], key: &[u8], value: &[u8]) {
         flatindex::record_into_lean(
             rec,
             key,
             &[Self::one_ext(value.len())],
             value,
             self.compact_records,
-        )
+        );
     }
 
     /// A batch of `n` records the caller laid one after another in `recs`
     /// with `lay_one`, keys in increasing order from `first` to `last`,
-    /// `payload` their keys' and values' bytes and `last_rec` the last
-    /// record's length, its value's offset in it and its value's length:
-    /// accounted at once (`put_encoded_run`) and written in one write,
-    /// the bytes `put_one` would have written a record at a time. For a
+    /// `payload` their keys' and values' bytes: accounted at once
+    /// (`put_encoded_run`) and written in one write, the bytes `put_one` would have written a record at a time. For a
     /// writer whose keys are deferred and that marks no commits
     /// (`Options::seal_lays_runs`).
     pub(crate) fn put_laid_run(
@@ -3760,7 +3716,6 @@ impl SegmentWriter {
         last: &[u8],
         n: usize,
         payload: u64,
-        last_rec: (usize, usize, u32),
     ) -> Result<()> {
         if self.marks {
             return Err(err(
@@ -3769,7 +3724,7 @@ impl SegmentWriter {
         }
         // The accounting first: the layout's head is written at the first
         // record, ahead of the records' bytes.
-        self.put_encoded_run(first, last, n, recs.len(), payload, last_rec)?;
+        self.put_encoded_run(first, last, n, recs.len(), payload)?;
         self.out.write_all(recs)?;
         Ok(())
     }
@@ -5265,7 +5220,7 @@ impl PieceWriter {
 
     /// `SegmentWriter::lay_one`.
     #[inline]
-    pub(super) fn lay_one(&self, rec: &mut [u8], key: &[u8], value: &[u8]) -> usize {
+    pub(super) fn lay_one(&self, rec: &mut [u8], key: &[u8], value: &[u8]) {
         self.0.lay_one(rec, key, value)
     }
 
@@ -5278,28 +5233,21 @@ impl PieceWriter {
         last: &[u8],
         n: usize,
         payload: u64,
-        last_rec: (usize, usize, u32),
     ) -> Result<()> {
         if !self.3 {
             return Err(err(
                 "segment writer: a batch accounted at once needs its keys deferred",
             ));
         }
-        self.0.put_laid_run(recs, first, last, n, payload, last_rec)
+        self.0.put_laid_run(recs, first, last, n, payload)
     }
 
     /// `SegmentWriter::put_encoded`, the key into the ordered index.
-    pub(super) fn put_encoded(
-        &mut self,
-        k: &[u8],
-        rec_len: usize,
-        tail_at: usize,
-        value_len: u32,
-    ) -> Result<()> {
+    pub(super) fn put_encoded(&mut self, k: &[u8], rec_len: usize, value_len: u32) -> Result<()> {
         if !self.3 {
             self.1.push(k);
         }
-        self.0.put_encoded(k, rec_len, tail_at, value_len)
+        self.0.put_encoded(k, rec_len, value_len)
     }
 
     /// `SegmentWriter::put_encoded_run`, for a writer whose keys are
@@ -5311,15 +5259,13 @@ impl PieceWriter {
         n: usize,
         rec_bytes: usize,
         payload: u64,
-        last_rec: (usize, usize, u32),
     ) -> Result<()> {
         if !self.3 {
             return Err(err(
                 "segment writer: a batch accounted at once needs its keys deferred",
             ));
         }
-        self.0
-            .put_encoded_run(first, last, n, rec_bytes, payload, last_rec)
+        self.0.put_encoded_run(first, last, n, rec_bytes, payload)
     }
 
     pub(super) fn stream_out(&mut self, from: usize, to: usize) -> Result<()> {
