@@ -161,7 +161,15 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
 pub fn is_floor(workload: &str) -> bool {
     matches!(
         workload,
-        "wal-floor" | "scan-floor" | "mem-floor" | "page-floor" | "seek-floor" | "seek-floor-again"
+        "wal-floor"
+            | crate::run::WAL_FLOOR_RUNG
+            | "scan-floor"
+            | "chase-floor"
+            | "page-floor"
+            | "seek-floor"
+            | "seek-floor-again"
+            // A banked row's, a walk round part of the buffer.
+            | "mem-floor"
     )
 }
 
@@ -692,10 +700,13 @@ pub fn every_rep_refused(row: &Row) -> Vec<(String, u64)> {
 }
 
 /// A floor finding that says the machine is out of band: below the
-/// window for every floor, and above it as well for the seek floors,
-/// whose faster side is the host's cache rather than the device.
+/// window for every floor but the rungs' own log floors, which are a
+/// figure's reference at each rung and would be as many controls again as
+/// there are rungs, and above it as well for the seek floors, whose faster
+/// side is the host's cache rather than the device.
 fn floor_out_of_band(f: &Finding) -> bool {
     is_floor(&f.workload)
+        && f.workload != crate::run::WAL_FLOOR_RUNG
         && (f.verdict == Verdict::Regressed
             || (is_seek_floor(&f.workload) && f.verdict == Verdict::Flagged))
 }
@@ -941,7 +952,12 @@ pub fn short_passes(row: &Row) -> Vec<String> {
         return out;
     }
     for m in &row.measurements {
-        if m.size.is_none() || is_audit(&m.workload) || m.samples.is_empty() {
+        // A floor is a count of its own and no pass.
+        if m.size.is_none()
+            || is_audit(&m.workload)
+            || is_floor(&m.workload)
+            || m.samples.is_empty()
+        {
             continue;
         }
         let Some((w, q)) = crate::run::secs_cell(&m.workload, &m.quantity) else {
@@ -1226,6 +1242,30 @@ mod tests {
         assert_eq!(rep.comparators_low().len(), 1, "{text}");
         assert!(text.contains("comparators: 1 below their window"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The log floor at the sitting's start is the gate's word on the host's
+    /// device; the rungs' own is a figure's reference, which below its window
+    /// is shown and withholds no arm's verdict.
+    #[test]
+    fn a_rungs_log_floor_is_no_control_over_the_host() {
+        for (name, control) in [("wal-floor", true), ("wal-floor-rung", false)] {
+            let (dir, _) = fixture(WINDOW);
+            let log = |v: f64| floor(name, "ops_per_s", "ops/s", v);
+            for (i, path) in std::fs::read_dir(dir.join("quick")).unwrap().enumerate() {
+                let path = path.unwrap().path();
+                let mut r = Row::read(&path).unwrap();
+                r.measurements.push(log(1e6 + i as f64));
+                std::fs::write(&path, serde_json::to_string(&r).unwrap()).unwrap();
+            }
+            let mut new = row("20260201T000000Z", 4, [50.0; 5], [5.0; 5]);
+            new.measurements.push(log(1e5));
+            let rep = gate(&new, &dir).unwrap();
+            let text = rep.render();
+            assert_eq!(rep.regressed(), !control, "{name}\n{text}");
+            assert_eq!(text.contains("OUT OF BAND"), control, "{name}\n{text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A comparator below its window never fails the gate by itself: the
@@ -2175,6 +2215,7 @@ mod tests {
         assert_eq!(crate::run::count_of("read_bytes_per_opx"), None);
         assert_eq!(higher_is_better("p50_us"), Some(false));
         assert!(is_floor("seek-floor") && is_floor("seek-floor-again"));
+        assert!(is_floor("mem-floor") && is_floor("chase-floor") && is_floor("wal-floor-rung"));
         assert!(is_seek_floor("seek-floor-again") && !is_seek_floor("page-floor"));
     }
 
@@ -2225,6 +2266,8 @@ mod tests {
             cell("read-cold", "secs", vec![min / 50.0; 5]),
             cell("read-latency", "p99_us", vec![1.0; 5]),
             cell("read-latency", "secs", vec![min; 5]),
+            // A floor is a count of its own and records no seconds.
+            cell("wal-floor-rung", "ops_per_s", vec![1.0; 5]),
         ];
         let mut new = row("20260201T000000Z", 4, [1.0; 5], [1.0; 5]);
         new.measurements = whole.clone();

@@ -1889,7 +1889,7 @@ fn start_floors(
         let wal = wal_floor(root, plan, payload)?;
         let scan = scan_floor(root, floor_bytes)?;
         let seek = seek_floors(floor, bounded, &mut s, rep)?;
-        let mem = mem_floor();
+        let mem = chase_floor();
         let (page, held) = page_floor()?;
         hold_floor(plan, fresh, held);
         if rep > 0 {
@@ -1912,7 +1912,7 @@ fn start_floors(
                 scan,
             );
             s.push(
-                "mem-floor",
+                "chase-floor",
                 None,
                 FLOOR_ARM,
                 Guarantee::Buffered,
@@ -2713,15 +2713,23 @@ pub fn run(
             // device the next pass reads from. The rep's fragment, and the
             // mark that the rep is whole.
             let mut after = Samples::new();
-            let page = match crate::duet::on() {
+            let floors = match crate::duet::on() {
                 true => None,
                 false => {
                     let (page, held) = page_floor()?;
                     hold_floor(plan, &mut fresh, held);
-                    Some(page)
+                    Some((page, rung_wal_floor(&root, plan, size, &payload)?))
                 }
             };
-            if let Some(page) = page.filter(|_| rep > 0) {
+            if let Some((page, wal)) = floors.filter(|_| rep > 0) {
+                after.push(
+                    WAL_FLOOR_RUNG,
+                    Some(size),
+                    FLOOR_ARM,
+                    Guarantee::Durable,
+                    ("ops_per_s", "ops/s"),
+                    wal,
+                );
                 after.push(
                     "page-floor",
                     None,
@@ -8964,37 +8972,105 @@ fn load(
     )
 }
 
-/// The durable-write floor: the load's records, framed as length-prefixed
-/// key and value, appended to one file in batches of `plan.batch` with one
-/// `fdatasync` closing each -- what a WAL does with nothing around it.
-/// Records per second. A store's durable load cannot beat this on this
-/// device; how far below it lands is the engine's own cost.
+/// The log floor at a sitting's start: numbered keys and the plan's values,
+/// framed as length-prefixed key and value, appended to one fresh file in
+/// batches of `plan.batch` with one `fdatasync` closing each. Records per
+/// second. The gate's control over the host's device, the same in every row;
+/// what a durable load is read beside is taken beside it (`rung_wal_floor`).
 fn wal_floor(root: &Path, plan: &Plan, payload: &Payload) -> Result<f64, String> {
     let path = root.join("wal-floor.dat");
     let _ = std::fs::remove_file(&path);
     let mut f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let km = KeyMap::numbered();
+    let rate = log_batches::<KEY_SIZE>(&mut f, plan, &km, payload, true);
+    drop(f);
+    let _ = std::fs::remove_file(&path);
+    rate
+}
+
+/// The workload of `rung_wal_floor`'s cell.
+pub const WAL_FLOOR_RUNG: &str = "wal-floor-rung";
+
+/// What the device takes of a rung's own records: the plan's keys and values
+/// written over a file that already has its length and its blocks, one
+/// `fdatasync` a batch, once a rep of each rung. Records per second. It is a
+/// reference and not a bound: a device's speed moves between this and a load,
+/// and an engine may write less than a frame of every record.
+fn rung_wal_floor(root: &Path, plan: &Plan, size: u64, payload: &Payload) -> Result<f64, String> {
+    let path = root.join("wal-floor-rung.dat");
+    let _ = std::fs::remove_file(&path);
+    let mut f = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let km = plan.keymap(size);
+    let rate = by_width!(km.width(), written_twice::<N>(&mut f, plan, &km, payload));
+    drop(f);
+    let _ = std::fs::remove_file(&path);
+    rate
+}
+
+/// The batches written once to give the log its length, that length synced,
+/// and again from its start, timed.
+fn written_twice<const N: usize>(
+    log: &mut impl Log,
+    plan: &Plan,
+    km: &KeyMap,
+    payload: &Payload,
+) -> Result<f64, String> {
+    log_batches::<N>(log, plan, km, payload, false)?;
+    log.rewind().map_err(|e| e.to_string())?;
+    log_batches::<N>(log, plan, km, payload, true)
+}
+
+/// A log the floors write: a file, or in a test what was asked of one.
+trait Log {
+    fn append(&mut self, batch: &[u8]) -> std::io::Result<()>;
+    fn barrier(&mut self) -> std::io::Result<()>;
+    /// Its length and blocks durable, and the next write at its start.
+    fn rewind(&mut self) -> std::io::Result<()>;
+}
+
+impl Log for std::fs::File {
+    fn append(&mut self, batch: &[u8]) -> std::io::Result<()> {
+        self.write_all(batch)
+    }
+    fn barrier(&mut self) -> std::io::Result<()> {
+        self.sync_data()
+    }
+    fn rewind(&mut self) -> std::io::Result<()> {
+        self.sync_all()?;
+        std::io::Seek::rewind(self)
+    }
+}
+
+/// `WAL_FLOOR_BATCHES` batches of the plan's, framed, a barrier closing each
+/// where `barriers`: the records a second.
+fn log_batches<const N: usize>(
+    log: &mut impl Log,
+    plan: &Plan,
+    km: &KeyMap,
+    payload: &Payload,
+    barriers: bool,
+) -> Result<f64, String> {
     let mut vrng = Rng::new(0xF10);
-    let mut kb = [0u8; KEY_SIZE];
-    let mut buf: Vec<u8> = Vec::with_capacity(plan.batch * (KEY_SIZE + plan.value_size + 8));
+    let mut kb = [0u8; N];
+    let mut buf: Vec<u8> = Vec::with_capacity(plan.batch * (N + plan.value_size + 8));
     let records = WAL_FLOOR_BATCHES * plan.batch as u64;
     let t = Instant::now();
     for i in 0..records {
-        db_key_into(i, &mut kb);
+        km.key_into(i, &mut kb);
         let v = payload.get(&mut vrng);
         buf.extend_from_slice(&(kb.len() as u32).to_le_bytes());
         buf.extend_from_slice(&kb);
         buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
         buf.extend_from_slice(v);
         if (i + 1) % plan.batch as u64 == 0 {
-            f.write_all(&buf).map_err(|e| e.to_string())?;
-            f.sync_data().map_err(|e| e.to_string())?;
+            log.append(&buf).map_err(|e| e.to_string())?;
+            if barriers {
+                log.barrier().map_err(|e| e.to_string())?;
+            }
             buf.clear();
         }
     }
-    let secs = t.elapsed().as_secs_f64();
-    drop(f);
-    let _ = std::fs::remove_file(&path);
-    Ok(records as f64 / secs)
+    Ok(records as f64 / t.elapsed().as_secs_f64())
 }
 
 /// The sequential-read floor: a file of `bytes`, mapped and walked once
@@ -9154,13 +9230,6 @@ fn fadvise(_f: &std::fs::File, _advice: libc::c_int) -> std::io::Result<()> {
     ))
 }
 
-/// The random-access floor: one dependent load at a time around a
-/// permutation of the buffer's cache lines, which is the shape every cost
-/// this engine pays in a block table, a piece's index and a memtable
-/// chain. Chases per second. It is here because the other two floors are
-/// both sequential and neither sees a host whose memory latency has
-/// moved: a row where the engine's rates fall and the floors do not is
-/// the engine's, and telling those apart is the gate's whole job.
 /// A fresh anonymous mapping the page floor touched, held until the row
 /// ends. Pages freed are cheap again for whoever allocates next -- that
 /// is what the floor measures -- so a floor that freed its pages would
@@ -10097,24 +10166,32 @@ fn page_floor() -> Result<(f64, FreshPages), String> {
     Ok((PAGE_FLOOR_PAGES as f64 / secs, FreshPages { ptr, len }))
 }
 
-fn mem_floor() -> f64 {
-    let lines = MEM_FLOOR_BYTES / 64;
-    // A permutation of the lines as one cycle, so no prefetcher can
-    // guess the next address and every load waits for the one before.
+/// `lines` lines as one cycle in a random order, each line's successor, so
+/// that no prefetcher can guess the next address, every load waits for the
+/// one before and a walk meets every line before it meets one again
+/// (Sattolo's shuffle: a line is never swapped with itself, which is what
+/// closes a cycle early).
+fn chase_ring(lines: usize) -> Vec<u32> {
     let mut next: Vec<u32> = (0..lines as u32).collect();
     let mut rng = Rng::new(0xF30);
     for i in (1..lines).rev() {
-        let j = (rng.next() % (i as u64 + 1)) as usize;
-        next.swap(i, j);
+        next.swap(i, (rng.next() % i as u64) as usize);
     }
-    // `next[i]` holds a permutation; walk it as a cycle by writing each
-    // line's successor into the line itself.
-    let mut buf: Vec<u32> = vec![0; lines * 16];
-    let mut at = 0usize;
-    for _ in 0..lines {
-        let to = next[at] as usize;
-        buf[at * 16] = to as u32;
-        at = to;
+    next
+}
+
+/// The random-access floor: one dependent load at a time around a
+/// cycle through every cache line of the buffer (`chase_ring`), which is the shape every cost
+/// this engine pays in a block table, a piece's index and a memtable
+/// chain. Chases per second. It is here because the other two floors are
+/// both sequential and neither sees a host whose memory latency has
+/// moved: a row where the engine's rates fall and the floors do not is
+/// the engine's, and telling those apart is the gate's whole job.
+fn chase_floor() -> f64 {
+    // Each line's successor written into the line itself.
+    let mut buf: Vec<u32> = vec![0; MEM_FLOOR_BYTES / 4];
+    for (at, to) in chase_ring(MEM_FLOOR_BYTES / 64).into_iter().enumerate() {
+        buf[at * 16] = to;
     }
     let t = Instant::now();
     let mut at = 0usize;
@@ -11380,6 +11457,83 @@ mod tests {
         let named: Vec<u64> = scans.iter().map(|(p, _)| *p).collect();
         assert_eq!(named, LAG_PCT);
         assert_eq!(bursts.len(), 3, "the drained point writes nothing");
+    }
+
+    /// The chase floor's ring is one cycle: a walk from any line meets every
+    /// line of the buffer before it is back.
+    #[test]
+    fn the_chase_floors_ring_is_one_cycle_through_every_line() {
+        for lines in [1usize, 2, 1_000, MEM_FLOOR_BYTES / 64] {
+            let ring = chase_ring(lines);
+            let (mut at, mut steps) = (0usize, 0usize);
+            loop {
+                at = ring[at] as usize;
+                steps += 1;
+                if at == 0 {
+                    break;
+                }
+            }
+            assert_eq!(steps, lines);
+        }
+    }
+
+    /// What the log floors ask of their file.
+    #[derive(Default)]
+    struct LogAsks {
+        asks: Vec<&'static str>,
+        batches: Vec<Vec<u8>>,
+    }
+
+    impl Log for LogAsks {
+        fn append(&mut self, batch: &[u8]) -> std::io::Result<()> {
+            self.asks.push("append");
+            self.batches.push(batch.to_vec());
+            Ok(())
+        }
+        fn barrier(&mut self) -> std::io::Result<()> {
+            self.asks.push("barrier");
+            Ok(())
+        }
+        fn rewind(&mut self) -> std::io::Result<()> {
+            self.asks.push("rewind");
+            Ok(())
+        }
+    }
+
+    /// The rung's log floor writes the rung's own records, of any shape of
+    /// key, a barrier a batch, into a file its first writing made as long:
+    /// no barrier carries the file's growth.
+    #[test]
+    fn the_rungs_log_floor_writes_its_records_over_a_file_as_long() {
+        let payload = Payload::new(100, 0.5, 0xE1);
+        let n = WAL_FLOOR_BATCHES as usize;
+        for shape in [KeyShape::Numbered, KeyShape::Ids, KeyShape::Long] {
+            let mut plan = Plan::new(Scale::Quick, vec![], 1_000, 4);
+            plan.keys = shape;
+            let km = plan.keymap(200_000);
+            let mut log = LogAsks::default();
+            let twice = |log: &mut LogAsks| -> Result<f64, String> {
+                by_width!(km.width(), written_twice::<N>(log, &plan, &km, &payload))
+            };
+            assert!(twice(&mut log).unwrap() > 0.0);
+            assert_eq!(log.asks[..n], vec!["append"; n]);
+            assert_eq!(log.asks[n], "rewind");
+            assert_eq!(log.asks[n + 1..], ["append", "barrier"].repeat(n));
+            let bytes = |b: &[Vec<u8>]| b.iter().map(Vec::len).sum::<usize>();
+            assert_eq!(bytes(&log.batches[..n]), bytes(&log.batches[n..]));
+            // The second record of the timed pass, after the first's frame.
+            let width = shape.key_len();
+            let record = &log.batches[n][width + 100 + 8..];
+            assert_eq!(record[..4], (width as u32).to_le_bytes());
+            fn key<const N: usize>(km: &KeyMap) -> Result<Vec<u8>, String> {
+                let mut kb = [0u8; N];
+                km.key_into(1, &mut kb);
+                Ok(kb.to_vec())
+            }
+            let key = || -> Result<Vec<u8>, String> { by_width!(width, key::<N>(&km)) };
+            let key = key().unwrap();
+            assert_eq!(record[4..4 + width], key[..], "{shape:?}");
+        }
     }
 
     /// The shuffled load asks, after it, whether a forced arm's form covers

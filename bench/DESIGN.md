@@ -307,14 +307,17 @@ under each of its three key checks (`Options::key_check`).
 
 ### Floors
 
-The floors read the host with no engine in the way. They say what "as fast as
-possible" is on it, and they are the gate's control over it.
+The floors read the host with no engine in the way. They are the gate's
+control over it, and the figures draw two of them beside the engines. The
+log's is a reference and not a bound: a device's speed moves between the floor
+and a load, and an engine may write less than every record's frame.
 
 | floor | what it reads |
 |---|---|
-| `wal-floor` | 1,000-record batches appended to one file, an `fdatasync` each |
+| `wal-floor` | 1,000-record batches of numbered keys appended to a fresh file, an `fdatasync` each, at the sitting's start |
+| `wal-floor-rung` | the rung's own records the same way over a file already as long, once a rep of each rung: the figures' reference, which the gate shows and does not judge the host by |
 | `scan-floor` | a sequential walk of a mapped file the top rung's size, 4 GiB at most |
-| `mem-floor` | dependent loads around a permutation of a 64 MiB buffer |
+| `chase-floor` | dependent loads round one cycle through every line of a 64 MiB buffer (a banked row's `mem-floor` went round 26 MiB of it) |
 | `page-floor` | the first touch of each page of a fresh anonymous mapping |
 | `seek-floor`, `seek-floor-again` | bounded rows alone: single-page reads at random offsets of the scan floor's file, dropped from the cache first |
 

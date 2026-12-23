@@ -151,8 +151,9 @@ fn workload_noun(w: &str) -> &'static str {
     }
 }
 
-/// The floors a run recorded, as medians: records per second for one
-/// durable framed append, bytes per second for one mapped sequential walk.
+/// The floors a run recorded, as medians: records per second written with a
+/// barrier a batch, beside the rungs or, in a row without those, at the
+/// sitting's start; bytes per second for one mapped sequential walk.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Floors {
     wal_ops_s: Option<f64>,
@@ -160,7 +161,8 @@ pub(crate) struct Floors {
 }
 
 /// Which floor a figure is read against, in the figure's own unit, and
-/// its label. The one-barrier floor bounds a durable load; the mmap floor
+/// its label. A durable load is drawn beside the log's, a
+/// reference and not a bound (`run::rung_wal_floor`); the mmap floor
 /// bounds a scan, converted from bytes to entries of the row's `record`
 /// bytes, key and value.
 fn floor_for(
@@ -172,7 +174,7 @@ fn floor_for(
 ) -> Option<(f64, &'static str)> {
     match (workload, quantity, guarantee) {
         ("load" | "load-shuffled" | "load-put", "ops_per_s", Guarantee::Durable) => {
-            floors.wal_ops_s.map(|f| (f, "one-barrier floor"))
+            floors.wal_ops_s.map(|f| (f, "one barrier a batch"))
         }
         ("scan", "entries_per_s", _) => floors
             .scan_bytes_s
@@ -1150,6 +1152,7 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
     type Part<'a> = Option<(&'a Vec<f64>, &'a String)>;
     let mut parts: BTreeMap<(&str, &str, Guarantee, &str, u64), [Part; 2]> = BTreeMap::new();
     let mut floors = Floors::default();
+    let mut rungs: Vec<f64> = Vec::new();
     for m in row.measurements.iter().filter(|m| {
         !crate::gate::is_audit(&m.workload)
             && !crate::run::is_ops(&m.quantity)
@@ -1159,6 +1162,12 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
     }) {
         // Before its interval is drawn: an older row is read for the
         // guarantees no newer one drew, which is most often none of its.
+        if m.arm == FLOOR_ARM && m.size.is_some() {
+            if m.workload == crate::run::WAL_FLOOR_RUNG {
+                rungs.push(Samples::new(m.samples.clone()).median());
+            }
+            continue;
+        }
         if m.size.is_some() && drawn.contains(&m.guarantee) {
             continue;
         }
@@ -1253,6 +1262,11 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
             guarantee,
             curves,
         });
+    }
+    // Beside the rungs where the row has it there, over them all: the
+    // figure's line is one.
+    if !rungs.is_empty() {
+        floors.wal_ops_s = Some(Samples::new(rungs).median());
     }
     (out, floors)
 }
@@ -2626,6 +2640,29 @@ mod tests {
         ] {
             assert!(svg.contains(text), "the pair's figure says {text:?}");
         }
+        // A floor taken at a rung is no engine's curve and no figure of its
+        // own: over the rungs it is the durable load's reference, before the
+        // one of the sitting's start.
+        let d = Guarantee::Durable;
+        let mut start = m("wal-floor", "ops_per_s", FLOOR_ARM, d, 9.0e6);
+        start.size = None;
+        let mut far = m("wal-floor-rung", "ops_per_s", FLOOR_ARM, d, 3.0e6);
+        far.size = Some(30_000);
+        let mut loads = vec![
+            m("load", "ops_per_s", "supdb", d, 2.0e6),
+            m("load", "ops_per_s", "lmdb", d, 1.0e6),
+            start,
+        ];
+        let line = |ms: &[crate::row::Measurement]| {
+            let (cs, floors) = comparisons(&row(ms.to_vec()), &[]);
+            assert_eq!(cs.len(), 1, "the load's figure alone");
+            assert_eq!(cs[0].curves.len(), 2);
+            floor_for("load", "ops_per_s", d, floors, 116).unwrap().0
+        };
+        assert_eq!(line(&loads), 9.0e6, "a row without the rungs' own");
+        loads.push(m("wal-floor-rung", "ops_per_s", FLOOR_ARM, d, 1.0e6));
+        loads.push(far);
+        assert_eq!(line(&loads), 2.0e6);
         // FASTER alone, as every row before the held arm has it.
         let alone = row(vec![
             m("read", "reads_per_s", "faster", mem, 2.0e6),
