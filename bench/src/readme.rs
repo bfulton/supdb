@@ -3356,6 +3356,20 @@ mod tests {
             "{counts}"
         );
         assert!(counts.contains("The other 0 lost cells"), "{counts}");
+        // The most lost of one place is first, before the order of the words.
+        let mut two = cells.clone();
+        for c in &cells {
+            for _ in 0..2 {
+                let mut c = c.clone();
+                (c.quantity, c.standing.verdict) = ("reads_per_s".into(), Verdict::Lost);
+                two.push(c);
+            }
+        }
+        let first = losses(&two).unwrap();
+        assert!(
+            first.contains("updates, read rate (10 of 10) and p99 read latency (2 of 5)."),
+            "{first}"
+        );
         // And how many are behind on mixed rounds, which are not lost.
         let counts = losses(&behind(13.8, Verdict::MixedLoss)).unwrap();
         assert!(
