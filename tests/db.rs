@@ -7312,6 +7312,27 @@ fn deleted_every_other(d: &std::path::Path, o: Options, shape: DelShape) -> (Db,
     (db, m)
 }
 
+/// A scan of no key answers none, over every place a store keeps its
+/// keys and through every scan path, on the writer and on a handle.
+#[test]
+fn a_scan_of_no_key_answers_none() {
+    use DelShape::*;
+    for (arm, o) in scan_path_arms() {
+        for shape in [Unsealed, Piece, OverPartitions, PieceOverPartitions] {
+            let what = format!("{arm} {shape:?}");
+            let d = scratch(&format!("no-key-{arm}-{shape:?}"));
+            let (db, m) = deleted_every_other(&d, o.clone(), shape);
+            let r = db.reader().unwrap();
+            for src in [&*db, &r] {
+                common::scans_of_no_key(src, b"key-00009", &what);
+            }
+            drop(r);
+            drop((db, m));
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+}
+
 /// A scan's limit counts the keys it answers, wherever the deletes and the
 /// values they took lie: with eight of the first sixteen keys deleted, a
 /// scan of ten hands over ten keys' values, through every scan path
@@ -8400,6 +8421,63 @@ fn a_read_across_the_return_to_the_plain_mapping_answers_as_written() {
     drop(h);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The segments long scans left the kernel's advice (`ReadAdvice::Adaptive`)
+/// are put back by the next point read across a return to the plain mapping,
+/// which goes on over the mapping it had: one a scan walked before the
+/// return, and one a scan of a state from before it walks after. The lists
+/// own no segment, and what they named goes with the states that held it.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_scans_advice_is_put_back_across_the_return_to_the_plain_mapping() {
+    for after in [false, true] {
+        let (d, o) = first_read_store(&format!("first-read-advice-{after}"));
+        let o = Options {
+            publish_in_background: false,
+            scan_readahead_bytes: 1,
+            ..o
+        };
+        let mut db = Db::open(&d, o).unwrap();
+        let lazy = db.segments_checked_as_read();
+        assert!(lazy > 0, "premise: segments on their checks");
+        // The segments' mappings, each as the kernel has it advised.
+        let normal = || {
+            let maps = common::mappings_advised_random(&d.to_string_lossy());
+            let sup = maps.iter().filter(|(p, _)| p.ends_with(".sup"));
+            sup.filter(|(_, random)| !random).count()
+        };
+        let h = db.reader().unwrap();
+        read_vec(&h, b"key-00001");
+        assert_eq!(normal(), 0, "premise: a store read at points");
+        let walk = |h: &Reader| h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+        h.snapshot();
+        if !after {
+            assert_eq!(walk(&h), 3000);
+            assert!(normal() > 0, "premise: a scan's segments");
+        }
+        db.settle().unwrap();
+        assert_eq!(
+            (db.segments_checked_as_read(), db.key_check_counts()[0]),
+            (0, lazy),
+            "premise: every segment returned under the pin"
+        );
+        if after {
+            assert_eq!(walk(&h), 3000);
+            assert!(normal() > 0, "premise: a scan of the state before");
+        }
+        // The states before the return go, and the segments they held.
+        h.release();
+        db.put(b"key-99999", b"after");
+        db.commit().unwrap();
+        db.settle().unwrap();
+        drop(h);
+        assert!(normal() > 0, "{after}: the mapping goes on as it was left");
+        assert_eq!(read_vec(&db, b"key-00001").len(), 1);
+        assert_eq!((normal(), db.near_listed()), (0, 0), "{after}: put back");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// After its return to the plain mapping a segment's key section is read

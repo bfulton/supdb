@@ -584,14 +584,14 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
 - **I/O stalls.** A read of a page that is not in memory is a page fault,
   and it blocks the calling thread. The store does not remove this: there is
   no asynchronous read, and a caller that wants several reads in flight uses
-  several threads. It reduces the stalls. Mappings are advised as random
-  while the store answers point reads and as the kernel's default while it
-  scans (`ReadAdvice::Adaptive`), out of core a scan asks for its pages
-  ahead with `MADV_WILLNEED`, and the compact form takes a point read to one
-  page. Appending a commit to the log and syncing it read no segment.
+  several threads. It reduces the stalls. Mappings are advised random under
+  point reads, and the kernel's default where a long scan walks or the page
+  cache has unused room (`ReadAdvice::Adaptive`), out of core a scan asks for
+  pages ahead with `MADV_WILLNEED`, and the compact form takes a point read
+  to one page. Appending a commit to the log and syncing it read no segment.
 - **Error handling.** Checksums are verified as [The segment](#the-segment)
   says, once for each open and not each time the kernel reads a page in, so
-  a page that the device returns wrong later, with no error, is not caught.
+  a page the device returns wrong later, with no error, is not caught.
   An I/O error under a mapped read, or a file cut short by another process,
   arrives as `SIGBUS` and ends the process. The store installs no signal
   handler, which would be the host program's to do;

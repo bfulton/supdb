@@ -3788,13 +3788,14 @@ const GATE_STRIDE: u8 = 2;
 pub(super) struct ZFile {
     /// The file, mapped. Advised `MADV_RANDOM` at attach whenever the store
     /// advises its mappings at all (`ReadAdvice` other than `Normal`), and
-    /// then left alone, as the ordered companion's mapping is, whatever
-    /// mode the store is in at that moment or later: only point reads and
-    /// counts read a form file -- the scans of a covered partition are walked
-    /// raw -- and a point read is random in every phase of the store, so
-    /// `Reader::advise`, which follows the workload over the segments, does
-    /// not walk this. The stage that makes scans read form files is the one
-    /// to decide what their advice is in a scan phase.
+    /// left so whatever mode the store is in then or later, but while the
+    /// page cache has room for what is read around a fault
+    /// (`Maint::fill_look`): only point reads and counts read a form file --
+    /// the scans of a covered partition are walked raw -- and a point read is
+    /// random in every phase of the store, so `Reader::advise`, which follows
+    /// the workload over the segments, does not walk this. The stage that
+    /// makes scans read form files is the one to decide what their advice is
+    /// in a scan phase.
     map: MmapBytes,
     /// The file, open, for the advice a mapping cannot give: the clean
     /// pages of a form file a re-code took out of service dropped from the
@@ -5894,15 +5895,28 @@ impl ZFile {
         popcount(&self.bad)
     }
 
+    /// The file's mapping advised for reads far apart, or by the kernel's
+    /// default (`Reader::advise_forms`).
+    pub(super) fn advise(&self, random: bool) {
+        if random {
+            self.map.advise_random();
+        } else {
+            self.map.advise_normal();
+        }
+    }
+
     /// The share of the file a read would find in memory now, asked of
     /// its mapping (`Bytes::resident_share`): whether a build that reads
     /// the form reads memory or the device. Over the whole file whichever
     /// body it holds, so a stride file's row and trailer count as region B
     /// and the trailer do.
     pub(super) fn pages_resident(&self) -> f64 {
-        self.map
-            .resident_share(0, self.map.len() as usize)
-            .unwrap_or(0.0)
+        self.resident_in(0, self.map.len() as usize)
+    }
+
+    /// `pages_resident` of `len` bytes at `at`.
+    pub(super) fn resident_in(&self, at: u64, len: usize) -> f64 {
+        self.map.resident_share(at, len).unwrap_or(0.0)
     }
 
     /// Heap bytes the form file keeps resident: the fence and the filter, and
@@ -6800,6 +6814,18 @@ pub(super) struct ZEvents {
     /// trims gave back.
     pub rewarm_trims: AtomicU64,
     pub rewarm_trim_bytes: AtomicU64,
+    /// The looks at the page cache's unused room that read it, the fills
+    /// begun, and those ended for want of room (`Maint::fill_look`).
+    pub fill_looks: AtomicU64,
+    pub fills: AtomicU64,
+    pub fill_ends: AtomicU64,
+    /// Segment mappings given an advice by a change of the store's phase
+    /// or a fill, one a segment each time (`Reader::scan_enters`,
+    /// `Reader::far_again`, `Reader::advise_fill`).
+    pub seg_advices: AtomicU64,
+    /// Segments left the kernel's advice for a stretch of commits with no
+    /// read between (`Maint::quiet_look`).
+    pub quiets: AtomicU64,
     /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files left for want of room.
     pub raw_rewarms: AtomicU64,
@@ -10543,6 +10569,9 @@ pub struct ZInject {
     /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
     /// over pages dirty, under writeback, locked or mapped leaves its range.
     pub drop_skips: AtomicU64,
+    /// Looks of a settle's wait for the raw files that read a count going
+    /// up and down, counted down by the looks (`ZInject::swing_raw`).
+    pub raw_swings: AtomicU64,
     /// Second drops of an ordered index whose count after is read as every
     /// page the cache held under writeback, counted down by the drops
     /// (`ZInject::redrop_busy`): the kernel's answer under another
@@ -10585,6 +10614,7 @@ impl Default for ZInject {
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
+            raw_swings: AtomicU64::new(0),
             redrop_busies: AtomicU64::new(0),
             room_limit: AtomicU64::new(0),
             room_others: AtomicU64::new(0),
@@ -10690,6 +10720,20 @@ impl ZInject {
     /// read nothing resident.
     pub fn hold_asked(&self, looks: u64) {
         self.asked_holds.store(looks, Ordering::Release);
+    }
+
+    /// The next `looks` looks of a settle's wait for the raw files read a
+    /// page and two pages held by turns, as beside a reclaim that takes a
+    /// page for each that comes back.
+    pub fn swing_raw(&self, looks: u64) {
+        self.raw_swings.store(looks, Ordering::Release);
+    }
+
+    /// The bytes a look at the raw files reads held, if any swing is left
+    /// (`swing_raw`).
+    pub(super) fn take_raw_swing(&self) -> Option<u64> {
+        let left = self.raw_swings.load(Ordering::Acquire);
+        take_one(&self.raw_swings).then_some((1 + left % 2) * 4096)
     }
 
     /// A settle's ask for the raw form's files names its first file
@@ -10913,6 +10957,9 @@ impl ZInject {
     pub(super) fn late_ask(&self) -> Option<Duration> {
         match *self {}
     }
+    pub(super) fn take_raw_swing(&self) -> Option<u64> {
+        match *self {}
+    }
     pub(super) fn take_asked_hold(&self) -> bool {
         match *self {}
     }
@@ -10969,19 +11016,33 @@ impl ZInject {
 /// that costs a syscall and no file. `None` off Linux and where the call
 /// fails. `RUSAGE_THREAD` is Linux's 1, named here because the libc
 /// crate this tree builds with does not name it for this target.
+pub(super) fn thread_major_faults() -> Option<u64> {
+    const RUSAGE_THREAD: libc::c_int = 1;
+    major_faults_of(RUSAGE_THREAD)
+}
+
+/// The process's major faults, cumulative, every thread's
+/// (`getrusage(RUSAGE_SELF)`): whether anything it read lately came from
+/// the device. `None` off Linux and where the call fails.
+pub(super) fn process_major_faults() -> Option<u64> {
+    major_faults_of(libc::RUSAGE_SELF)
+}
+
 // The door (tests/data/door.txt): getrusage (G3: Memory).
 #[allow(clippy::disallowed_methods)]
-pub(super) fn thread_major_faults() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        const RUSAGE_THREAD: libc::c_int = 1;
-        // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
-        // write.
-        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrusage(RUSAGE_THREAD, &mut ru) } == 0 {
-            return Some(ru.ru_majflt as u64);
-        }
+#[cfg(target_os = "linux")]
+fn major_faults_of(who: libc::c_int) -> Option<u64> {
+    // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
+    // write.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(who, &mut ru) } == 0 {
+        return Some(ru.ru_majflt as u64);
     }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn major_faults_of(_who: libc::c_int) -> Option<u64> {
     None
 }
 

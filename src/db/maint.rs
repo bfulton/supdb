@@ -611,6 +611,9 @@ impl Maint {
             if self.shared.zgate.load() != gate
                 || !(suspect || self.zsel.phase() == zselect::Phase::Fits)
                 || self.z_ask_pending
+                // The segments a stretch of commits left the kernel's advice
+                // are put back a step at a time (`quiet_look`).
+                || !self.quiet.is_empty()
                 || self.z_conv_waits
             {
                 return false;
@@ -1328,6 +1331,13 @@ impl Maint {
             z_handed_gen: u64::MAX,
             z_refresh_due: false,
             z_leaves_raw: false,
+            fill_bounded: false,
+            fill_wait: 0,
+            fill_faults: 0,
+            z_loading: false,
+            quiet: Vec::new(),
+            quiet_at: 0,
+            z_log_mark: 0,
             z_misfit_caches: false,
             z_past_fill: false,
             z_coding_pick: None,
@@ -1795,10 +1805,11 @@ impl Maint {
             // time over an ordered load, inside the sync the load ends in.
             // Counted through the `Arc` it is published in: counted before
             // it, the segment was moved once more on its way into it.
+            let random = self.opens_random();
             let seg = std::sync::Arc::new(Seg::open_landed(
                 &self.dir,
                 name,
-                self.advice_random(),
+                random,
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 facts.get(i).cloned().flatten(),
@@ -3353,6 +3364,7 @@ impl Maint {
         self.publish_segs(segs);
         for (old, new) in &replaced {
             self.builds_follow(old, new);
+            self.advice_follows(old, new, false);
         }
         self.publish()?;
         let old_names: Vec<String> = named.into_iter().map(|(_, old, _)| old).collect();
@@ -3428,11 +3440,12 @@ impl Maint {
             // it verified is not hashed again and a piece that failed under
             // it stays failed; and unchecked where it had none, the open
             // having verified it or its writer handed it.
+            let random = self.opens_random();
             let opened = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
                 Some(checks) if !checks.all() => Seg::open_first_read(
                     &self.dir,
                     new,
-                    self.advice_random(),
+                    random,
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
                     &self.shared.store_checks,
@@ -3441,7 +3454,7 @@ impl Maint {
                 _ => Seg::open(
                     &self.dir,
                     new,
-                    self.advice_random(),
+                    random,
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
                     KeyCheck::Never,

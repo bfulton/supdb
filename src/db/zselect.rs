@@ -2743,6 +2743,78 @@ pub struct Budget {
     pub gives: u64,
 }
 
+/// The least room a fill is begun for (`fill_begins`).
+pub const FILL_LEAST: u64 = 16 << 20;
+
+/// Whether point reads of `total` bytes of files, `held` of them in the
+/// page cache, are read around while `room` more fits it: a page a read
+/// did not ask for costs it a longer transfer now and saves a later read a
+/// round trip where it is still held then, so it is taken where the cache
+/// would hold half the files or more once its room is full, and where the
+/// room is worth a change of advice.
+pub fn fill_begins(total: u64, held: u64, room: u64) -> bool {
+    let takes = total.saturating_sub(held).min(room);
+    takes >= FILL_LEAST && held.saturating_add(takes) >= total / 2
+}
+
+/// Whether a fill's look is worth the count of the files' pages: not where
+/// `most`, all the page cache can be holding of them, would not have one
+/// begun.
+pub fn fill_may_begin(total: u64, most: u64, room: u64) -> bool {
+    room >= FILL_LEAST && most.saturating_add(room) >= total / 2
+}
+
+/// The pieces of files of `lens` bytes, laid end to end, that `ranges`
+/// (`fill_ranges`) fall on: each file by its place, the offset in it and
+/// the length.
+pub fn fill_pieces(
+    ranges: impl Iterator<Item = (u64, u64)>,
+    lens: impl Iterator<Item = u64>,
+    mut each: impl FnMut(usize, u64, u64),
+) {
+    let mut lens = lens.enumerate();
+    let (mut file, mut base) = (lens.next(), 0u64);
+    for (mut at, end) in ranges {
+        while let Some((i, len)) = file.filter(|_| at < end) {
+            if at >= base + len {
+                base += len;
+                file = lens.next();
+                continue;
+            }
+            let n = end.min(base + len) - at;
+            each(i, at - base, n);
+            at += n;
+        }
+    }
+}
+
+/// The ranges a fill's look counts the pages of, of `total` bytes of files
+/// laid end to end: all of it where that is little, else as many bytes in
+/// `FILL_RANGES` ranges spread evenly, so that a look at a large store asks
+/// for no more pages than one at a small one.
+pub fn fill_ranges(total: u64) -> impl Iterator<Item = (u64, u64)> {
+    let whole = total <= FILL_RANGES * FILL_RANGE;
+    let (n, len) = if whole {
+        (1, total)
+    } else {
+        (FILL_RANGES, FILL_RANGE)
+    };
+    (0..n).map(move |i| {
+        let at = (u128::from(total) * u128::from(i) / u128::from(n)) as u64;
+        (at, at + len)
+    })
+}
+
+/// How many ranges `fill_ranges` spreads, and the bytes of each.
+const FILL_RANGES: u64 = 64;
+const FILL_RANGE: u64 = 2 << 20;
+
+/// Whether a fill begun ends at `room`: what is read around from here on
+/// pushes out what the reads before it brought in.
+pub fn fill_ends(room: u64) -> bool {
+    room < FILL_LEAST / 4
+}
+
 /// What the model leaves for the kernel's own and the page cache's slack: a
 /// twentieth of the limit, and sixty-four mebibytes at least, or a tenth
 /// where that is less. Under 276 MiB of ten million keys written, read,
@@ -3389,6 +3461,105 @@ mod tests {
             assert_eq!((b.anon, b.refaults, b.slack()), (0, None, None));
         }
         assert_eq!(Budget::stated(0, 0).budget, 0);
+    }
+
+    /// The pages a look asks the kernel about are the store's while it is
+    /// small and never more than a hundred and twenty-eight mebibytes of
+    /// them, spread over the whole of it, in order and apart.
+    #[test]
+    fn a_fills_look_asks_for_a_bounded_number_of_pages() {
+        const MOST: u64 = 128 << 20;
+        for total in [
+            0,
+            1,
+            4096,
+            MOST - 1,
+            MOST,
+            MOST + 1,
+            1 << 30,
+            120 << 30,
+            1 << 50,
+        ] {
+            let ranges: Vec<(u64, u64)> = fill_ranges(total).collect();
+            let asked: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+            assert_eq!(asked, total.min(MOST), "{total}");
+            assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0), "{total}");
+            assert!(ranges.iter().all(|r| r.1 <= total), "{total}");
+            if total >= 1 << 30 {
+                assert_eq!(ranges.len(), 64, "{total}");
+                let gap = total / 64 + 1;
+                assert!(ranges.windows(2).all(|w| w[1].0 - w[0].0 <= gap), "{total}");
+                assert!(total - ranges[63].0 <= gap, "{total}");
+            }
+        }
+    }
+
+    /// A fill is begun for room worth it, by the files' own missing bytes
+    /// where those are fewer, and only where the cache will hold half the
+    /// files; it ends well under the room one is begun for, so that no
+    /// reading of the room is both.
+    #[test]
+    fn a_fill_is_begun_where_the_cache_will_hold_half_the_files() {
+        const M: u64 = 1 << 20;
+        assert!(fill_begins(1000 * M, 300 * M, 200 * M));
+        assert!(!fill_begins(1000 * M, 300 * M, 199 * M));
+        // The files' missing bytes, not the room, are what it takes.
+        assert!(fill_begins(100 * M, 84 * M, 1000 * M));
+        assert!(!fill_begins(100 * M, 85 * M, 1000 * M));
+        assert!(!fill_begins(100 * M, 100 * M, 1000 * M));
+        assert!(!fill_begins(0, 0, 1000 * M));
+        assert!(fill_begins(100 * M, 60 * M, FILL_LEAST));
+        assert!(!fill_begins(100 * M, 60 * M, FILL_LEAST - 1));
+        assert!(fill_ends(0) && fill_ends(4 * M - 1));
+        assert!(!fill_ends(4 * M) && !fill_ends(FILL_LEAST));
+    }
+
+    /// The files' pages are counted only where the answer can turn on them.
+    #[test]
+    fn a_fills_look_counts_pages_only_where_a_fill_could_begin() {
+        const M: u64 = 1 << 20;
+        assert!(fill_may_begin(1000 * M, 300 * M, 200 * M));
+        assert!(!fill_may_begin(1000 * M, 299 * M, 200 * M));
+        assert!(fill_may_begin(1000 * M, u64::MAX, FILL_LEAST));
+        assert!(!fill_may_begin(10 * M, u64::MAX, FILL_LEAST - 1));
+        // Whatever is held, up to `most`, one it refuses would not begin.
+        for held in (0..300).step_by(7) {
+            assert!(!fill_begins(1000 * M, held * M, 199 * M));
+        }
+    }
+
+    /// A range falls on the files it covers, at its own offset in each, an
+    /// empty file on none.
+    #[test]
+    fn a_fills_ranges_fall_on_the_files_at_their_offsets() {
+        let pieces = |ranges: &[(u64, u64)], lens: &[u64]| {
+            let mut got = Vec::new();
+            fill_pieces(ranges.iter().copied(), lens.iter().copied(), |i, at, n| {
+                got.push((i, at, n))
+            });
+            got
+        };
+        assert_eq!(
+            pieces(&[(3, 5), (8, 25)], &[10, 0, 10, 10]),
+            [(0, 3, 2), (0, 8, 2), (2, 0, 10), (3, 0, 5)]
+        );
+        assert_eq!(
+            pieces(&[(12, 14), (15, 16)], &[10, 10]),
+            [(1, 2, 2), (1, 5, 1)]
+        );
+        assert_eq!(pieces(&[(0, 0)], &[10]), []);
+        // Every range of a store past the sample, whole.
+        let total = 5u64 << 30;
+        let mut asked = 0;
+        fill_pieces(
+            fill_ranges(total),
+            [total / 5; 5].into_iter(),
+            |i, at, n| {
+                assert!(at + n <= total / 5 && i < 5);
+                asked += n;
+            },
+        );
+        assert_eq!(asked, FILL_RANGES * FILL_RANGE);
     }
 
     #[test]

@@ -1498,6 +1498,14 @@ impl Db {
             .sum()
     }
 
+    /// The segments listed for the next point read to put back
+    /// (`Shared::near`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn near_listed(&self) -> usize {
+        self.shared.near().len()
+    }
+
     /// The store's partitions in key order, each as its fences, its
     /// file's bytes and its keys: what a test holds the cuts to, wherever
     /// the store keeps its files and whatever the directory names them.

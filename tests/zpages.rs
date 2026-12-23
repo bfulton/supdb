@@ -1644,10 +1644,14 @@ fn the_default_is_the_controller_and_an_off_store_makes_nothing() {
     // landing, the flush its load ends in, so it left its bounds once and
     // walked none, the walks being among the counts held to zero.
     assert_eq!(c.land_bounds_left, 1, "{c:?}");
+    // And one is of the segments, forms or none: the scan of the whole
+    // store left each it walked the kernel's advice.
+    assert_eq!(c.seg_advices, c.partitions, "{c:?}");
     assert_eq!(
         supdb::db::ZCounts {
             partitions: 0,
             land_bounds_left: 0,
+            seg_advices: 0,
             ..c
         },
         Default::default(),
@@ -4889,6 +4893,968 @@ fn advised(dir: &Path, suffix: &str) -> Vec<bool> {
         .collect()
 }
 
+/// The pages the cache holds of the files at `paths`.
+#[cfg(target_os = "linux")]
+fn cached_of(paths: &[PathBuf]) -> usize {
+    paths
+        .iter()
+        .map(|p| common::cached_pages(p, 0, common::store_len(p) as usize))
+        .sum()
+}
+
+/// While the page cache has room standing unused for the files the point
+/// reads are answered from, and those files are out of it, a read is read
+/// around: the mappings keep the kernel's advice in a phase of point reads,
+/// and a few reads bring in windows and not pages. Once the room is gone
+/// they are advised for reads far apart again, and a read brings in its own
+/// pages. Over a store read raw and one read through its form files, each
+/// file's pages counted by the kernel; and with no room, with room and
+/// nothing read from the device, or with a merge in flight, no fill is
+/// begun.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
+    let turns = |db: &Db| {
+        let c = db.zpage_counts();
+        (c.fills, c.fill_ends)
+    };
+    // Two seconds of ticks, past any look put off, with `faults` taken
+    // before each.
+    let ticks = |db: &Db, faults: u64| {
+        for _ in 0..20 {
+            let inject = db.options().zpages_inject.clone().unwrap();
+            inject.add_faults_between(faults);
+            wait_steps(db, 1);
+        }
+    };
+    for form in [false, true] {
+        let what = format!("form {form}");
+        let n = 240_000usize;
+        // Values that do not compress, so that either form is past what a
+        // fill is begun for.
+        let load = |db: &mut Db| {
+            let mut rng = Rng(0xF111);
+            for i in 0..n {
+                let v: Vec<u8> = (0..13).flat_map(|_| rng.next().to_le_bytes()).collect();
+                db.append(&spaced_key(i), &v);
+                if i % 2_000 == 1_999 {
+                    db.commit().unwrap();
+                }
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            Model::new()
+        };
+        let (budget, refaults) = if form { (1 << 20, 1e6) } else { (1 << 30, 0.0) };
+        let (dir, mut db, _, inject) = auto_store_loaded(
+            &format!("fill-{form}"),
+            budget,
+            refaults,
+            FAULT_1MS,
+            |o| {
+                o.partition_bytes = Some(4 << 20);
+                o.seal_bytes = 4 << 20;
+                // Its files are found and advised by name.
+                o.one_file = false;
+                // Nor merged away between the listing and the look, as a
+                // scan has an idle store merge the pieces it holds.
+                o.merge_plan_idle = false;
+            },
+            |_| {},
+            load,
+        );
+        if !form {
+            // Room, and reads from the device, while a merge is in flight.
+            db.hold_merge_landing(true);
+            let mut i = 0;
+            while db.stats().merges_in_flight == 0 {
+                assert!(i < 4 * n, "premise, {what}: no merge begun");
+                db.append(&spaced_key(i * 7 % n), &[7; 100]);
+                i += 1;
+                if i % 2_000 == 0 {
+                    db.commit().unwrap();
+                }
+            }
+            for p in common::store_paths(&dir) {
+                if p.to_string_lossy().ends_with(".sup") {
+                    common::written_back(&p);
+                    unmap_pages(&p);
+                    evict(&p);
+                }
+            }
+            inject.set_slack(1 << 30);
+            wait_secs(&db, 1, 1);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (0, 0), "{what}: a merge in flight");
+            assert!(db.stats().merges_in_flight >= 1, "{what}: it held");
+            inject.set_slack(0);
+            db.hold_merge_landing(false);
+            db.settle().unwrap();
+        }
+        let r = db.reader().unwrap();
+        // Where no room is read, no look is made.
+        if form {
+            ticks(&db, 1);
+            assert_eq!(db.zpage_counts().fill_looks, 0, "{what}: no room read");
+            let keys: Vec<Vec<u8>> = (0..n).map(spaced_key).collect();
+            let compact = drive_to(&db, &r, &keys, &inject, &mut 0, 640, 1, 3, 400);
+            assert!(compact, "premise: {:?}", db.zpage_counts());
+        }
+        let suffix = if form { ".zpg" } else { ".sup" };
+        let files: Vec<PathBuf> = common::store_paths(&dir)
+            .into_iter()
+            .filter(|p| p.to_string_lossy().ends_with(suffix))
+            .collect();
+        let bytes: u64 = files.iter().map(common::store_len).sum();
+        assert!(bytes > 24 << 20, "premise, {what}: {bytes} bytes of files");
+        let cold = || {
+            for p in &files {
+                common::written_back(p);
+                unmap_pages(p);
+                evict(p);
+            }
+            let left = cached_of(&files);
+            assert!(left < 256, "premise, {what}: {left} pages left");
+        };
+        // Eight reads far apart, and the pages they brought in.
+        let far = |from: usize| {
+            for i in 0..8 {
+                let mut got = 0;
+                let k = spaced_key(from + i * (n / 8));
+                r.read_all(&k, common::vf(&mut |_| got += 1)).unwrap();
+                assert!(got >= 1, "{what}");
+            }
+        };
+        cold();
+        far(11);
+        assert!(db.advice_random(), "{what}: a phase of point reads");
+        // Room of none: looks, and no fill. Room, and nothing read from the
+        // device: no fill.
+        let looks = db.zpage_counts().fill_looks;
+        inject.set_slack(0);
+        wait_secs(&db, 1, 1);
+        ticks(&db, 1);
+        assert!(db.zpage_counts().fill_looks > looks, "{what}: looks made");
+        ticks(&db, 0);
+        inject.set_slack(1 << 30);
+        ticks(&db, 0);
+        assert_eq!(turns(&db), (0, 0), "{what}");
+        assert!(advised(&dir, suffix).iter().all(|&r| r), "{what}");
+        cold();
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (1, 0), "{what}: one fill begun");
+        assert!(db.advice_random(), "{what}: the phase is as it was");
+        assert!(advised(&dir, suffix).iter().all(|&r| !r), "{what}: filling");
+        // A scan's phase and back leaves a fill as it is, and asks for
+        // nothing it has.
+        let asked = db.zpage_counts().seg_advices;
+        check_long_scan(&db);
+        assert_eq!(db.zpage_counts().seg_advices, asked, "{what}: a scan in it");
+        assert!(!db.advice_random(), "{what}: a phase of scans");
+        cold();
+        far(23);
+        assert!(db.advice_random(), "{what}: point reads again");
+        assert!(advised(&dir, suffix).iter().all(|&r| !r), "{what}: filling");
+        let around = cached_of(&files);
+        // Between the two thresholds a fill goes on, and one ended is not
+        // begun again.
+        inject.set_slack(8 << 20);
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (1, 0), "{what}: room for a little more");
+        inject.set_slack(0);
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (1, 1), "{what}: the room gone");
+        inject.set_slack(8 << 20);
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (1, 1), "{what}: room too little to begin for");
+        assert!(advised(&dir, suffix).iter().all(|&r| r), "{what}: filled");
+        cold();
+        let left = cached_of(&files);
+        far(37);
+        let alone = cached_of(&files) - left;
+        assert!(
+            alone <= 8 * 4 && around >= 8 * 8,
+            "{what}: eight reads brought in {around} pages in a fill and {alone} after it"
+        );
+        if !form {
+            // Segments a scan walked before a fill: a point read in it
+            // leaves them read around as the rest are, and its end puts
+            // them back with the rest.
+            check_long_scan(&db);
+            inject.set_slack(1 << 30);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (2, 1), "{what}: a second fill");
+            far(41);
+            assert!(db.advice_random(), "{what}: point reads in it");
+            assert!(advised(&dir, suffix).iter().all(|&r| !r), "{what}: scanned");
+            inject.set_slack(0);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (2, 2), "{what}: the room gone again");
+            assert!(advised(&dir, suffix).iter().all(|&r| r), "{what}: ended");
+            // Ended in the phase of scans, it leaves the scan's its advice.
+            check_long_scan(&db);
+            inject.set_slack(1 << 30);
+            ticks(&db, 1);
+            inject.set_slack(0);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (3, 3), "{what}: a fill between scans");
+            assert!(!db.advice_random(), "{what}: in a phase of scans");
+            let near = advised(&dir, suffix).iter().filter(|&&r| !r).count();
+            assert!(near >= 1 && near < files.len(), "{what}: {near} scanned");
+        }
+        if form {
+            // A stretch of commits with no read between leaves the form
+            // files the kernel's advice with their segments, and the reads
+            // after it have them put back.
+            wait_secs(&db, 1, 1);
+            for i in 0..6 {
+                db.append(&spaced_key(i), b"more");
+                db.commit().unwrap();
+                if i % 2 == 1 {
+                    wait_steps(&db, 1);
+                }
+            }
+            for s in [suffix, ".sup"] {
+                assert!(advised(&dir, s).iter().all(|&r| !r), "{what}: quiet {s}");
+            }
+            far(43);
+            wait_steps(&db, 2);
+            for s in [suffix, ".sup"] {
+                assert!(advised(&dir, s).iter().all(|&r| r), "{what}: read {s}");
+            }
+            // Form files attached while a fill stands, a rewrite's here,
+            // are read around as the rest are.
+            inject.set_slack(1 << 30);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (2, 1), "{what}: a second fill");
+            for i in 0..n / 8 {
+                db.append(&spaced_key(i * 8), &[7; 100]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            let whole = |c: &supdb::db::ZCounts| c.form_files == c.partitions;
+            assert!(tick_until(&db, 400, whole), "{:?}", db.zpage_counts());
+            assert!(files.iter().any(|p| !p.exists()), "premise: rewritten");
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (2, 1), "{what}: the same fill");
+            assert!(
+                advised(&dir, suffix).iter().all(|&r| !r),
+                "{what}: attached"
+            );
+            assert!(
+                advised(&dir, ".sup").iter().all(|&r| !r),
+                "{what}: and the segments landed in it"
+            );
+        }
+        // A look that finds the files in memory begins nothing, and puts
+        // the next off: ten steps for one count of the pages.
+        far(47);
+        inject.set_slack(0);
+        wait_secs(&db, 1, 1);
+        ticks(&db, 1);
+        let (began, ended) = turns(&db);
+        assert_eq!(began, ended, "premise, {what}: no fill stands");
+        for p in common::store_paths(&dir) {
+            if p.to_string_lossy().ends_with(".sup") || p.to_string_lossy().ends_with(".zpg") {
+                std::fs::read(&p).unwrap();
+            }
+        }
+        inject.set_slack(1 << 30);
+        let looks = db.zpage_counts().fill_looks;
+        ticks(&db, 1);
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (began, ended), "{what}: held already");
+        let made = db.zpage_counts().fill_looks - looks;
+        assert!((3..=4).contains(&made), "{what}: {made} looks in 40 steps");
+        // A fill that stands when the platform stops giving a limit ends:
+        // nothing would say when its room is gone.
+        for p in common::store_paths(&dir) {
+            if p.to_string_lossy().ends_with(".sup") || p.to_string_lossy().ends_with(".zpg") {
+                common::written_back(&p);
+                unmap_pages(&p);
+                evict(&p);
+            }
+        }
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (began + 1, ended), "{what}: one more fill");
+        inject.set_slack(u64::MAX);
+        wait_secs(&db, 2, 1);
+        assert_eq!(turns(&db), (began + 1, ended + 1), "{what}: no limit read");
+        assert!(db.advice_random(), "premise, {what}: point reads");
+        assert!(advised(&dir, suffix).iter().all(|&r| r), "{what}: no limit");
+        drop(r);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// While the writer commits with no read between, the segments are left the
+/// kernel's advice, a bounded count of them a step of the controller, and
+/// once a read has come they are put back at the same rate: a store of many
+/// segments asks the kernel for no more in a step than the bound. A step
+/// with no commit, or with reads between the commits, asks for nothing. A
+/// phase of scans or a fill that begins in the stretch keeps its segments
+/// the kernel's advice past the stretch, until its own end.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_stretch_of_commits_with_no_read_leaves_the_segments_the_kernels_advice() {
+    const STEP: u64 = 64;
+    let (dir, mut db, _, inject) = auto_store_loaded(
+        "quiet-advice",
+        1 << 30,
+        0.0,
+        FAULT_1MS,
+        |o| {
+            o.partition_bytes = Some(160 << 10);
+            // Its files are advised by name.
+            o.one_file = false;
+            // No segment lands but the load's.
+            o.l0_trigger = 100;
+        },
+        |_| {},
+        // Values that do not compress, and files past what a fill is begun
+        // for.
+        |db| {
+            let mut rng = Rng(0x9A17);
+            for i in 0..20_000 {
+                let v: Vec<u8> = (0..128).flat_map(|_| rng.next().to_le_bytes()).collect();
+                db.append(&spaced_key(i), &v);
+                if i % 500 == 499 {
+                    db.commit().unwrap();
+                }
+            }
+            db.flush().unwrap();
+            Model::new()
+        },
+    );
+    let segs = db.levels().0 as u64;
+    assert!(segs > STEP + 8 && segs <= 3 * STEP, "premise: {segs}");
+    assert_eq!(db.levels().1, 0, "premise: partitions alone");
+    let normal = |_: &Db| {
+        let a = advised(&dir, ".sup");
+        assert_eq!(a.len() as u64, segs, "premise: every segment mapped");
+        a.iter().filter(|&&r| !r).count() as u64
+    };
+    let point = |db: &Db| {
+        let r = db.reader().unwrap();
+        assert!(r.count(&spaced_key(7)).unwrap() > 0);
+    };
+    // Two commits and a step: the second finds no read since the first.
+    let mut i = 0;
+    let mut commits = |db: &mut Db, read: bool| {
+        for _ in 0..2 {
+            db.append(&spaced_key(i * 7 % 20_000), b"more");
+            db.commit().unwrap();
+            i += 1;
+            if read {
+                point(db);
+            }
+        }
+        wait_steps(db, 1);
+    };
+    let begun = |db: &Db| db.zpage_counts().quiets;
+    point(&db);
+    // Where the page cache is counted against no limit, nothing.
+    for _ in 0..4 {
+        commits(&mut db, false);
+    }
+    assert_eq!((begun(&db), normal(&db)), (0, 0), "no limit");
+    inject.set_slack(0);
+    point(&db);
+    wait_secs(&db, 2, 1);
+    assert_eq!((begun(&db), normal(&db)), (0, 0), "a store read at points");
+    let first = begun(&db);
+    for _ in 0..3 {
+        commits(&mut db, true);
+        wait_steps(&db, 1);
+    }
+    assert_eq!(
+        (begun(&db), normal(&db)),
+        (first, 0),
+        "reads between, or none"
+    );
+    // The stretch: the bound a step, and then every segment, once.
+    commits(&mut db, false);
+    assert_eq!(normal(&db), STEP, "a step");
+    for _ in 0..4 {
+        commits(&mut db, false);
+    }
+    assert_eq!(normal(&db), segs, "every segment");
+    assert_eq!(begun(&db) - first, segs, "each once");
+    assert!(db.advice_random(), "the phase is as it was");
+    // A read ends it, the bound a step.
+    point(&db);
+    wait_steps(&db, 1);
+    assert_eq!(normal(&db), segs - STEP, "a step back");
+    wait_steps(&db, 4);
+    assert_eq!(normal(&db), 0, "put back");
+    // One that stands when the platform stops giving a limit ends too.
+    for _ in 0..4 {
+        commits(&mut db, false);
+    }
+    assert_eq!(normal(&db), segs, "a stretch under a limit");
+    inject.set_slack(u64::MAX);
+    wait_secs(&db, 2, 1);
+    for _ in 0..4 {
+        commits(&mut db, false);
+    }
+    assert_eq!(normal(&db), 0, "and none without one");
+    inject.set_slack(0);
+    point(&db);
+    wait_secs(&db, 2, 1);
+    // Commits that stop end it as a read does.
+    for _ in 0..4 {
+        commits(&mut db, false);
+    }
+    assert_eq!(normal(&db), segs, "a stretch");
+    wait_steps(&db, 4);
+    assert_eq!(normal(&db), 0, "over with its commits");
+    // One in a phase of scans, whose segments are the scans' to leave the
+    // advice and the point read's to put back, asks for nothing.
+    db.scan(b"", 5_000, common::kv(&mut |_, _| ())).unwrap();
+    assert!(!db.advice_random(), "premise: a phase of scans");
+    let (walked, before) = (normal(&db), begun(&db));
+    assert!(walked >= 1 && walked < segs, "premise: {walked}");
+    for _ in 0..4 {
+        commits(&mut db, false);
+    }
+    assert_eq!((normal(&db), begun(&db)), (walked, before), "in scans");
+    point(&db);
+    assert_eq!(normal(&db), 0, "the scan's put back");
+    // A long scan ends one: what it walked and what it did not are the
+    // phase of scans' to put back, at the next point read.
+    for _ in 0..4 {
+        commits(&mut db, false);
+    }
+    assert_eq!(normal(&db), segs, "a second stretch");
+    check_long_scan(&db);
+    wait_steps(&db, 4);
+    assert!(!db.advice_random(), "premise: a phase of scans");
+    assert_eq!(normal(&db), segs, "left to the scans");
+    point(&db);
+    assert_eq!(normal(&db), 0, "and put back by the point read");
+    // A fill that stands at its end keeps them, and puts them back.
+    for _ in 0..4 {
+        commits(&mut db, false);
+    }
+    assert_eq!(normal(&db), segs, "a third stretch");
+    for p in common::store_paths(&dir) {
+        if p.to_string_lossy().ends_with(".sup") {
+            common::written_back(&p);
+            unmap_pages(&p);
+            evict(&p);
+        }
+    }
+    let fill = |db: &Db, slack: u64| {
+        inject.set_slack(slack);
+        for _ in 0..20 {
+            inject.add_faults_between(1);
+            wait_steps(db, 1);
+        }
+        let c = db.zpage_counts();
+        (c.fills, c.fill_ends)
+    };
+    let began = fill(&db, 1 << 30);
+    assert_eq!(began, (1, 0), "premise: a fill");
+    assert_eq!(normal(&db), segs, "the fill's");
+    assert_eq!(fill(&db, 0), (1, 1), "premise: the room gone");
+    assert_eq!(normal(&db), 0, "put back with the fill");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A piece that spans the partitions is merged with each as the scan comes
+/// to it, one partition after another: a long scan leaves the kernel's
+/// advice to every partition it comes to and to the piece, from a start
+/// inside a partition and from one past a partition's last key and below
+/// its fence, which walks on to the next before its first key.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_scan_under_a_spanning_piece_advises_each_partition_it_comes_to() {
+    let dir = scratch("advice-spanning");
+    let mut db = Db::create(
+        &dir,
+        forced_files(|o| {
+            o.zpages = ZPages::Off;
+            o.scan_block_cache = false;
+            o.partition_bytes = Some(64 << 10);
+            o.seal_bytes = 64 << 20;
+            o.scan_readahead_bytes = 16 << 10;
+            o.l0_trigger = 5;
+            // Every seal through the log's table, a piece of its own.
+            o.direct_ingest = false;
+            // A scan has an idle store merge the piece, and a merge reads
+            // its inputs by mappings of its own, advised its own way.
+            o.merge_plan_idle = false;
+        }),
+    )
+    .unwrap();
+    // Five seals reach the trigger; the sixth is cut with no fence to split
+    // at, the partitioning held until it has landed.
+    db.hold_merge_start(true);
+    for round in 0..6usize {
+        for i in (0..6_000).rev() {
+            if i % 6 == round {
+                db.append(&spaced_key(i), &[round as u8; 100]);
+            }
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+    common::wait_for("the sixth seal beside the partitioning held", || {
+        db.stats().merges_in_flight == 1 && db.levels() == (0, 6)
+    });
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    assert!(!db.pieces_aligned() && db.levels().1 == 1, "premise");
+    let parts = db.partition_ranges();
+    assert!(parts.len() >= 5, "premise: {}", parts.len());
+    let point = || assert!(db.count(&spaced_key(6)).unwrap() > 0);
+    let normal = || advised(&dir, ".sup").iter().filter(|&&r| !r).count();
+    let all: Vec<Vec<u8>> = (0..6_000).map(spaced_key).collect();
+    let of = |p: usize| {
+        let (lo, hi) = (&parts[p].lo, parts[p].hi.as_ref());
+        all.iter()
+            .filter(|k| *k >= lo && hi.is_none_or(|h| *k < h))
+            .collect::<Vec<_>>()
+    };
+    let n = of(2).len();
+    assert!(n >= 200, "premise: {n} keys");
+    // From the second partition's middle to the third's: both, and the
+    // piece.
+    let start = of(1)[of(1).len() / 2].clone();
+    point();
+    assert_eq!(normal(), 0);
+    db.scan(&start, n, common::kv(&mut |_, _| ())).unwrap();
+    assert!(!db.advice_random(), "premise: a long scan");
+    assert_eq!(normal(), 3, "two partitions and the piece");
+    point();
+    assert_eq!(normal(), 0, "put back");
+    // From past every key of the second partition, its last being a key of
+    // the piece's or not, and below its fence.
+    let mut start = of(1).last().unwrap().to_vec();
+    start.push(0);
+    assert!(
+        Some(&start) < parts[1].hi.as_ref(),
+        "premise: below the fence"
+    );
+    db.scan(&start, n / 2, common::kv(&mut |_, _| ())).unwrap();
+    assert!(!db.advice_random(), "premise: a long scan");
+    assert_eq!(normal(), 3, "the one it left, the next, and the piece");
+    // A short scan is a read far from the last, as a point read is.
+    db.scan(&start, 2, common::kv(&mut |_, _| ())).unwrap();
+    assert!(db.advice_random(), "a short scan ends the phase");
+    assert_eq!(normal(), 0, "and puts them back");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The segments scans walked are listed for the point read that ends their
+/// phase, and with none the list lets go what merges have retired: it is
+/// bounded by the segments standing, whatever has been rewritten.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_list_of_what_scans_walked_is_bounded_by_what_stands() {
+    let dir = scratch("advice-list");
+    let mut db = Db::create(
+        &dir,
+        forced_files(|o| {
+            o.zpages = ZPages::Off;
+            o.partition_bytes = Some(64 << 10);
+            o.scan_readahead_bytes = 16 << 10;
+        }),
+    )
+    .unwrap();
+    let mut most = 0;
+    for round in 0..40u8 {
+        for i in 0..4_000 {
+            db.put(&spaced_key(i), &[round; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        most = most.max(db.segments());
+        db.scan(b"", 4_000, common::kv(&mut |_, _| ())).unwrap();
+        assert!(!db.advice_random(), "premise: a phase of scans");
+    }
+    let given = db.zpage_counts().seg_advices as usize;
+    assert!(
+        given >= 20 * most,
+        "premise: {given} advised, {most} at once"
+    );
+    let listed = db.near_listed();
+    assert!(listed <= 4 * most.max(4), "{listed} listed, {most} at once");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Point reads, long scans, a writer whose merges replace the segments and
+/// fills that begin and end, all at once: every read is answered, fills are
+/// begun beside them, and once they are done and a point read has come
+/// every segment is advised for reads far apart.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn fills_begin_and_end_beside_reads_scans_and_merges() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let n = 40_000usize;
+    let (dir, mut db, _, inject) = auto_store_loaded(
+        "fill-beside",
+        1 << 30,
+        0.0,
+        FAULT_1MS,
+        |o| {
+            o.partition_bytes = Some(1 << 20);
+            o.seal_bytes = 1 << 20;
+            // Its files are found and advised by name.
+            o.one_file = false;
+        },
+        |_| {},
+        |db| {
+            let mut rng = Rng(0xBE51);
+            for i in 0..n {
+                let v: Vec<u8> = (0..128).flat_map(|_| rng.next().to_le_bytes()).collect();
+                db.append(&spaced_key(i), &v);
+                if i % 1_000 == 999 {
+                    db.commit().unwrap();
+                }
+            }
+            db.flush().unwrap();
+            Model::new()
+        },
+    );
+    let (stop, read) = (AtomicBool::new(false), AtomicU64::new(0));
+    let readers: Vec<Reader> = (0..3).map(|_| db.reader().unwrap()).collect();
+    std::thread::scope(|t| {
+        for (id, r) in readers.into_iter().enumerate() {
+            let (stop, read) = (&stop, &read);
+            t.spawn(move || {
+                let mut rng = Rng(id as u64 + 1);
+                while !stop.load(Ordering::Relaxed) {
+                    let i = rng.next() as usize % n;
+                    if id == 0 {
+                        let got = r.scan(&spaced_key(i / 2), 2_000, common::kv(&mut |_, _| ()));
+                        assert_eq!(got.unwrap(), 2_000);
+                    } else {
+                        assert!(r.count(&spaced_key(i)).unwrap() >= 1);
+                    }
+                    read.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        // Rounds of a rewrite of some keys, the files out of the cache and
+        // the room there, then the room gone. A panic here ends the readers.
+        let rounds = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for round in 0..12usize {
+                for i in 0..2_000 {
+                    db.append(&spaced_key((i * 13 + round) % n), &[round as u8; 200]);
+                }
+                db.commit().unwrap();
+                db.flush().unwrap();
+                db.settle().unwrap();
+                for p in common::store_paths(&dir) {
+                    if p.to_string_lossy().ends_with(".sup") {
+                        common::written_back(&p);
+                        unmap_pages(&p);
+                        evict(&p);
+                    }
+                }
+                for slack in [1 << 30, 0] {
+                    inject.set_slack(slack);
+                    wait_secs(&db, 1, 1);
+                    for _ in 0..12 {
+                        inject.add_faults_between(1);
+                        wait_steps(&db, 1);
+                    }
+                }
+            }
+        }));
+        stop.store(true, Ordering::Relaxed);
+        if let Err(e) = rounds {
+            std::panic::resume_unwind(e);
+        }
+    });
+    let c = db.zpage_counts();
+    assert!(read.load(Ordering::Relaxed) >= 1_000, "premise: reads made");
+    assert!(c.fills >= 6 && c.fills == c.fill_ends, "{c:?}");
+    assert!(db.count(&spaced_key(7)).unwrap() >= 1);
+    wait_steps(&db, 4);
+    assert!(db.advice_random());
+    let random = advised(&dir, ".sup");
+    assert!(random.iter().all(|&r| r), "{random:?}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A scan long enough to put the store in a phase of scans.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+fn check_long_scan(db: &Db) {
+    let mut n = 0;
+    db.scan(b"", 20_000, common::kv(&mut |_, _| n += 1))
+        .unwrap();
+    assert!(n >= 20_000);
+}
+
+/// A long scan between two point reads advises the segments it walks and
+/// the point read after it puts those back, and no other segment of the
+/// store is asked of: the same count over a store of a few partitions and
+/// one of many. Asked of each way a scan walks (`Walked`), of a scan made whole
+/// and of one made in a cursor's pages with point reads between, and each
+/// answer checked against the kernel's own word for every mapping.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_change_of_phase_advises_the_segments_the_scan_walked_and_no_other() {
+    for by in [
+        Walked::Bulk,
+        Walked::Forms,
+        Walked::Cache,
+        Walked::Unsealed,
+        Walked::Pieces,
+    ] {
+        let what = format!("{by:?}");
+        let few = phase_changes(4_000, by);
+        let many = phase_changes(32_000, by);
+        let both = format!("{what}: {few:?} {many:?}");
+        assert!(many.parts >= 4 * few.parts, "premise, {both}");
+        // Two partitions, and the piece over each.
+        let walked = if by == Walked::Pieces { 4 } else { 2 };
+        for s in [few, many] {
+            assert_eq!(
+                (s.walked, s.there, s.back),
+                (walked, walked, walked),
+                "{both}"
+            );
+            // Three pages of 1,024 keys, each over two partitions at the
+            // most, and each put back: where the boundaries fall is each
+            // store's own.
+            assert!(s.paged <= 3 * 2 * walked, "{both}");
+        }
+    }
+}
+
+/// How a scan walks a store: the partitions in bulk, through their form
+/// files, through the block cache, through it with unsealed keys over every
+/// block, or merged with the pieces standing over them.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Walked {
+    Bulk,
+    Forms,
+    Cache,
+    Unsealed,
+    Pieces,
+}
+
+/// What a long scan of 1,300 keys between two point reads did to the
+/// segments' advice, over a store of `keys`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+struct PhaseChange {
+    parts: usize,
+    /// The segments the kernel was left to read around after the scan, the
+    /// advices the scan gave, those of the point read after it, and those
+    /// of 3,000 keys by a cursor with point reads between.
+    walked: u64,
+    there: u64,
+    back: u64,
+    paged: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn phase_changes(keys: usize, by: Walked) -> PhaseChange {
+    let pieces = by == Walked::Pieces;
+    let dir = scratch(&format!("advice-switch-{keys}-{by:?}"));
+    let mut db = Db::create(
+        &dir,
+        forced_files(|o| {
+            if by != Walked::Forms {
+                o.zpages = ZPages::Off;
+            }
+            o.scan_block_cache = matches!(by, Walked::Cache | Walked::Unsealed);
+            o.partition_bytes = Some(160 << 10);
+            o.scan_readahead_bytes = 64 << 10;
+            // The pieces laid below are merged by nothing.
+            o.l0_trigger = 100;
+        }),
+    )
+    .unwrap();
+    ordered_load(&mut db, keys, 0xAD76);
+    db.settle().unwrap();
+    match by {
+        Walked::Pieces => {
+            for i in 0..keys {
+                db.append(&spaced_key(i), b"over");
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+        }
+        Walked::Unsealed => {
+            for i in (0..keys).step_by(16) {
+                db.append(&spaced_key(i), b"over");
+            }
+            db.commit().unwrap();
+        }
+        Walked::Forms => {
+            db.zpages_settle().unwrap();
+            let c = db.zpage_counts();
+            assert_eq!(c.form_files, c.partitions, "premise: {c:?}");
+        }
+        Walked::Bulk | Walked::Cache => {}
+    }
+    let (parts, l0) = db.levels();
+    assert_eq!(
+        l0,
+        if pieces { parts } else { 0 },
+        "premise: {parts} partitions"
+    );
+    let point = |r: &Reader| assert!(r.count(&spaced_key(7)).unwrap() > 0);
+    let near = || advised(&dir, ".sup").iter().filter(|&&r| !r).count() as u64;
+    let asked = |f: &mut dyn FnMut()| {
+        let before = db.zpage_counts().seg_advices;
+        f();
+        db.zpage_counts().seg_advices - before
+    };
+    let r = db.reader().unwrap();
+    point(&r);
+    assert_eq!(near(), 0, "a store read at points");
+    let there = asked(&mut || {
+        let n = r
+            .scan(&spaced_key(100), 1_300, common::kv(&mut |_, _| ()))
+            .unwrap();
+        assert!(n >= 1_300, "{n}");
+    });
+    let walked = near();
+    assert!(!r.advice_random(), "premise: a long scan");
+    // The same scan again finds them so.
+    let again = asked(&mut || {
+        r.scan(&spaced_key(100), 1_300, common::kv(&mut |_, _| ()))
+            .unwrap();
+    });
+    assert_eq!((again, near()), (0, walked), "asked once a phase");
+    let back = asked(&mut || point(&r));
+    assert_eq!(near(), 0, "put back");
+    let paged = asked(&mut || {
+        let mut c = r.cursor(&spaced_key(100), 3_000);
+        for i in 0..3_000 {
+            assert!(c.next_value().unwrap().is_some());
+            if i % 500 == 0 {
+                point(&r);
+            }
+        }
+    });
+    point(&r);
+    assert_eq!(near(), 0, "put back after the pages");
+    // A point read through another handle ends the phase under a scan,
+    // which leaves the segments it enters after as they are: nothing would
+    // put them back.
+    let other = db.reader().unwrap();
+    let mut n = 0;
+    r.scan(
+        &spaced_key(100),
+        1_300,
+        common::kv(&mut |_, _| {
+            if n == 0 {
+                assert!(near() >= 1, "premise: the scan's first segments");
+                point(&other);
+            }
+            n += 1;
+        }),
+    )
+    .unwrap();
+    assert!(n >= 1_300, "{n}");
+    assert_eq!(near(), 0, "a phase ended under the scan");
+    drop(other);
+    drop(r);
+    // A piece that lands over what scans have walked is asked of by the next
+    // scan of the phase, and it alone.
+    // (Unsealed keys would be sealed with it, into a piece a partition.)
+    if by != Walked::Unsealed {
+        let long = |db: &Db| {
+            let r = db.reader().unwrap();
+            let before = db.zpage_counts().seg_advices;
+            r.scan(&spaced_key(100), 1_300, common::kv(&mut |_, _| ()))
+                .unwrap();
+            db.zpage_counts().seg_advices - before
+        };
+        assert_eq!(long(&db), walked, "a phase of scans again");
+        db.append(&spaced_key(200), b"landed");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (parts, l0 + 1), "premise: a piece landed");
+        assert_eq!(long(&db), 1, "the piece landed since");
+        assert_eq!(long(&db), 0, "and once");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    PhaseChange {
+        parts,
+        walked,
+        there,
+        back,
+        paged,
+    }
+}
+
+/// A point read through a reader that holds a snapshot puts back the
+/// segments a scan walked that were published since it was taken, which the
+/// state it reads does not name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_phase_a_snapshots_reader_changes_reaches_the_segments_published_since() {
+    let dir = scratch("advice-snapshot");
+    let mut db = Db::create(
+        &dir,
+        forced_files(|o| {
+            o.zpages = ZPages::Off;
+            o.partition_bytes = Some(160 << 10);
+        }),
+    )
+    .unwrap();
+    let model = ordered_load(&mut db, 3000, 0xAD74);
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    r.snapshot();
+    // Every key written again: the merge makes segments of its own.
+    let before = common::store_paths(&dir);
+    let mut rewritten = model.clone();
+    for (k, v) in ordered_load(&mut db, 3000, 0xAD75) {
+        rewritten.get_mut(&k).unwrap().extend(v);
+    }
+    db.settle().unwrap();
+    let live: Vec<PathBuf> = common::store_paths(&dir)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "sup") && !before.contains(p))
+        .collect();
+    assert!(!live.is_empty(), "premise: segments the snapshot lacks");
+    let of_live = || -> Vec<bool> {
+        common::mappings_advised_random(&dir.to_string_lossy())
+            .into_iter()
+            .filter(|(p, _)| live.iter().any(|l| l.to_string_lossy() == p.as_str()))
+            .map(|(_, random)| random)
+            .collect()
+    };
+    for random in [true, false, true] {
+        if random {
+            let key = model.keys().next().unwrap();
+            assert!(r.count(key).unwrap() > 0);
+        } else {
+            check_scan(&db, &rewritten, "the live segments");
+        }
+        assert_eq!(r.advice_random(), random, "premise: the phase");
+        let segments = of_live();
+        assert_eq!(segments.len(), live.len(), "{segments:?}");
+        assert!(
+            segments.iter().all(|&a| a == random),
+            "{random}: {segments:?}"
+        );
+    }
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_form_file_is_advised_random_whatever_mode_the_store_was_in_when_it_was_attached() {
@@ -4938,7 +5904,11 @@ fn a_form_file_is_advised_random_whatever_mode_the_store_was_in_when_it_was_atta
         "{c:?}"
     );
     assert!(!db.advice_random(), "nothing read since the scan");
-    assert!(advised(&dir, ".sup").iter().all(|r| !r), "the segments");
+    let sup = advised(&dir, ".sup");
+    assert!(
+        sup.iter().any(|&r| r) && sup.iter().any(|&r| !r),
+        "the segments scanned, and those landed since: {sup:?}"
+    );
     let z = advised(&dir, ".zpg");
     assert_eq!(z.len() as u64, c.form_files, "every form file is mapped");
     assert!(
@@ -10900,17 +11870,34 @@ fn the_builders_turn_comes_at_a_jobs_end_and_not_only_at_a_step() {
 /// Two builds ahead at once (`Options::zpages_ahead_builders`): the second
 /// slot runs beside the first, and every partition is still built ahead
 /// once, its form file on disk and nothing attached; with one builder the
-/// second slot never runs.
+/// second slot never runs, nor with two while the writer commits with no
+/// read between.
 #[cfg(target_os = "linux")]
 #[test]
 fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
-    for builders in [2usize, 1] {
-        let (dir, db, _model, inject, raw) =
-            land_store_with(&format!("auto-ahead2-{builders}"), 50, |o| {
+    for (builders, commits) in [(2usize, false), (1, false), (2, true)] {
+        let (dir, mut db, _model, inject, raw) =
+            land_store_with(&format!("auto-ahead2-{builders}-{commits}"), 50, |o| {
                 o.zpages_ahead_builders = builders;
                 o.partition_bytes = Some(400 << 10);
             });
+        let commit = |db: &mut Db| {
+            for _ in 0..2 {
+                db.append(&spaced_key(0), b"a commit");
+                db.commit().unwrap();
+            }
+        };
+        if commits {
+            // The writer's commits seen by a step before the first build.
+            commit(&mut db);
+            wait_steps(&db, 1);
+            commit(&mut db);
+        }
         inject.set_budget(raw * 3 / 2);
+        while commits && db.zpage_counts().prebuilt < db.zpage_counts().partitions {
+            wait_steps(&db, 1);
+            commit(&mut db);
+        }
         assert!(
             tick_until_built(&db, |c| c.prebuilt >= c.partitions),
             "built ahead: {:?}",
@@ -10924,7 +11911,7 @@ fn two_builds_ahead_run_beside_each_other_and_build_each_partition_once() {
             "builders {builders}: each partition built ahead once: {c:?}"
         );
         assert_eq!(form_files(&dir).len() as u64, c.partitions, "on disk");
-        if builders == 2 {
+        if builders == 2 && !commits {
             assert!(c.ahead_paired > 0, "no second build ahead ran: {c:?}");
         } else {
             assert_eq!(c.ahead_paired, 0, "{c:?}");
@@ -16000,7 +16987,9 @@ fn raw_resident(dir: &Path) -> (u64, u64) {
 /// partitions' record regions are mapped when it returns. With no room in the group
 /// nothing is asked, and nothing is mapped: the mapping reads no region
 /// the ask left out. And a region the scans have faulted in is mapped
-/// either way, which is what the count is of.
+/// either way, which is what the count is of. And a count of resident
+/// pages that goes up and down, never past the most it has read, ends the
+/// wait at the looks a stall is.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_settle_maps_the_raw_files_it_asked_back() {
@@ -16009,6 +16998,8 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
         All,
         /// All, the first file asked coming in after the rest.
         AllLate,
+        /// All, and the looks at what is back going up and down.
+        AllSwinging,
         Half,
         /// For half of the ordered indexes and no partition.
         Indexes,
@@ -16017,6 +17008,7 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
     for room in [
         Room::All,
         Room::AllLate,
+        Room::AllSwinging,
         Room::Half,
         Room::Indexes,
         Room::None,
@@ -16044,7 +17036,7 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
             "{what}: the raw files out of the cache: {cold} of {size}"
         );
         inject.set_slack(match room {
-            Room::All | Room::AllLate => 1 << 30,
+            Room::All | Room::AllLate | Room::AllSwinging => 1 << 30,
             Room::Half => size / 2,
             Room::Indexes => resident_under(&dir, "ord-").0 / 2,
             Room::None => 0,
@@ -16060,6 +17052,9 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
         if room == Room::AllLate {
             inject.ask_first_late(80);
         }
+        if room == Room::AllSwinging {
+            inject.swing_raw(100);
+        }
         let mut db = db;
         db.settle().unwrap();
         let c = db.zpage_counts();
@@ -16072,6 +17067,16 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
                     warm * 10 >= size * 9 && recs >= 0.9 && ord >= 0.9,
                     "{what}: the files back and mapped: {warm} of {size} resident, \
                      records {recs:.2} and indexes {ord:.2} mapped"
+                );
+            }
+            Room::AllSwinging => {
+                assert_eq!(c.raw_settles, 1, "{what}: {c:?}");
+                // The first look, the second, which may be the most, and
+                // the ten a stall is.
+                let looks = 100 - inject.raw_swings.load(std::sync::atomic::Ordering::Acquire);
+                assert!(
+                    (11..=12).contains(&looks),
+                    "{what}: {looks} looks at a count that never passes its most"
                 );
             }
             Room::Half => {

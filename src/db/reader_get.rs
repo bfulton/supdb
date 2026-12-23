@@ -225,24 +225,24 @@ impl Reader {
     /// Put the segment mappings in `random` if they are not already there.
     ///
     /// A no-op unless the mode actually changes, so the steady state costs a
-    /// `Cell` load and a compare. On a change it is one `madvise` per live
-    /// segment -- a cost priced over a store of several segments, since the
-    /// earlier measurement was over a single mapping.
+    /// load and a compare. On a change it is one `madvise` for each segment
+    /// long scans walk or walked (`scan_enters`).
     /// Will this scan walk enough contiguous bytes for readahead to pay?
     ///
     /// The span is the limit times what a key costs on disk, taken from the
     /// segments themselves rather than assumed (`Db::mean_key_bytes_of`). It
     /// does not need to be tight: the crossing it is compared against is flat
     /// for a factor of three either side.
-    pub(super) fn scan_wants_readahead(&self, limit: usize) -> bool {
-        let mean = self.state().mean_key_bytes;
-        if mean == 0 {
-            // Nothing sealed: the scan is answered from the memtable and
-            // touches no mapping, so the advice is moot. Say no and leave the
-            // segments as they are rather than switching them for nothing.
-            return false;
+    ///
+    /// `None` where the span is nought, which one test asks of both: the
+    /// scan is of no key, or nothing is sealed, and a scan answered from the
+    /// memtable touches no mapping, so the segments are left as they are.
+    #[inline(always)]
+    pub(super) fn scan_wants_readahead(&self, limit: usize) -> Option<bool> {
+        match limit.saturating_mul(self.state().mean_key_bytes) {
+            0 => None,
+            n => Some(n >= self.opts.scan_readahead_bytes),
         }
-        limit.saturating_mul(mean) >= self.opts.scan_readahead_bytes
     }
 
     /// A read, scan or point, for the read mode the idle seals follow
@@ -314,28 +314,48 @@ impl Reader {
     #[cold]
     #[inline(never)]
     pub(super) fn advise_switch(&self, random: bool) {
-        self.set_advice_random(random);
-        // Segments only. A segment's pages are walked in whichever way the
-        // workload is walking them, so the advice follows the phase; the
-        // ordered companion is reached only by a binary search and a
-        // form file only by point reads and counts, and both are left on
-        // `MADV_RANDOM` in both.
-        for s in self.segs() {
-            if random {
-                s.blob.advise_random();
-            } else {
-                s.blob.advise_normal();
-            }
+        let word = &self.shared.advice;
+        if random {
+            word.fetch_or(ADVICE_FAR, AtomicOrdering::AcqRel);
+            self.far_again();
+        } else {
+            word.fetch_and(!ADVICE_FAR, AtomicOrdering::AcqRel);
         }
     }
 
-    /// Which mode the segment mappings are in: `true` is `MADV_RANDOM`.
+    /// The advice of a scan from `from`: the phase, and for a `long` one,
+    /// long enough to want readahead, the segments it reads first. Each
+    /// partition after them is asked of as the walk moves on to it
+    /// (`scan_enter`). The walk finds its first partition again: asked of
+    /// there, every short scan paid for the question.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn advise_scan(&self, long: bool, from: &[u8]) {
+        self.advise(!long);
+        if long {
+            let np = self.state().parts;
+            self.scan_enters(self.first_reaching(np, from), true);
+        }
+    }
+
+    /// Which phase the store advises its segment mappings by: `true` is
+    /// reads far apart, which are advised `MADV_RANDOM` but while the page
+    /// cache has room standing unused for what they bring in
+    /// (`Maint::fill_look`).
     ///
     /// The store's own record of what it last asked for, which is what a
     /// check needs to compare against the mappings themselves -- the
     /// interesting failure is the two disagreeing.
     pub fn advice_random(&self) -> bool {
-        self.shared.advice_random.load(AtomicOrdering::Relaxed)
+        self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0
+    }
+
+    /// Whether a segment opened now is advised `MADV_RANDOM`: as the store's
+    /// first ones were, but while a fill stands. A long scan leaves the
+    /// kernel's advice to those it walks (`scan_enters`).
+    pub(super) fn opens_random(&self) -> bool {
+        self.opts.read_advice.starts_random()
+            && self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL == 0
     }
 
     /// Whether reads route to the pieces over their range, for a test to
@@ -788,6 +808,11 @@ impl Reader {
             ask_join_ms: get(&ev.ask_join_ms),
             rewarm_trims: get(&ev.rewarm_trims),
             rewarm_trim_bytes: get(&ev.rewarm_trim_bytes),
+            fill_looks: get(&ev.fill_looks),
+            fills: get(&ev.fills),
+            fill_ends: get(&ev.fill_ends),
+            seg_advices: get(&ev.seg_advices),
+            quiets: get(&ev.quiets),
             raw_rewarms: get(&ev.raw_rewarms),
             raw_rewarm_files: get(&ev.raw_rewarm_files),
             raw_rewarm_bytes: get(&ev.raw_rewarm_bytes),
@@ -3836,7 +3861,19 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<usize> {
-        self.advise(!self.scan_wants_readahead(span));
+        let long = match self.scan_wants_readahead(span) {
+            Some(long) => long,
+            // Asked of the span, which is the product's own: a walk of a
+            // longer scan (`scan_rested`, `scan_below`, `Cursor::fill`) is
+            // of one key at the least, so a limit of nought is a scan's
+            // whole span.
+            None if span == 0 => return Ok(0),
+            None => false,
+        };
+        debug_assert!(limit > 0, "a walk of no key in a scan of {span}");
+        if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.advice_random()) {
+            self.advise_scan(long, from);
+        }
         // `Prefetch` never changes mode, so `advise` above is a no-op for it.
         // Instead the segments are asked for the value bytes this scan will
         // walk, before it walks them, and a long scan is walked a window at
@@ -3988,7 +4025,7 @@ impl Reader {
         // routed flush this is the shape the store is in. An earlier
         // version had this path, a refactor dropped it, and the scan axis
         // paid for it.
-        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
+        if !self.state().segs_bare && !self.state().pieces_stand() {
             return self.scan_partitions(from, limit, mc, unsealed, f);
         }
         self.scan_merged::<F, false>(from, limit, mc, unsealed, f)
@@ -4054,7 +4091,7 @@ impl Reader {
         if cfg!(feature = "cipher") && stops {
             return self.scan_merged::<_, true>(from, limit, mc, &unsealed, f);
         }
-        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
+        if !self.state().segs_bare && !self.state().pieces_stand() {
             return self.scan_partitions(from, limit, mc, &unsealed, f);
         }
         self.scan_merged::<_, false>(from, limit, mc, &unsealed, f)
