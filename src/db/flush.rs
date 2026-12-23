@@ -1230,14 +1230,16 @@ impl Db {
     }
 
     /// The live log told of what a slot on the device covers past what the
-    /// log's last page names (`Wal::name_covered`), as a `sync` returns:
-    /// under a policy whose log drops what a slot covers, that slot alone
+    /// log's last page names (`Wal::name_covered`), as every call returns
+    /// whose `Ok` is durability (`sync`, `flush`, `close`, and a checkpoint
+    /// by its flush): where the log holds none of the commits -- one that
+    /// drops what a slot covers, a run's records in the clear -- that slot
     /// says those commits were durable, and an open that finds it damaged
     /// is to refuse the slot before it and not answer the store without
     /// them. The slot an open took is one, which that open synced itself
     /// (`Shared::log_covered`): what the page an earlier process left names
     /// is not known, so the first `sync` after an open writes the word.
-    fn name_covered(&mut self) -> crate::Result<()> {
+    pub(super) fn name_covered(&mut self) -> crate::Result<()> {
         let covered = self.shared.log_covered.load(AtomicOrdering::Acquire);
         if covered > self.wal.named.1 {
             self.wal.name_covered(covered)?;
@@ -1404,7 +1406,7 @@ impl Db {
         // Every commit so far is in a segment a slot on the device names:
         // what a mark may say (`cipher_mark`).
         self.flushed = self.flushed.max(self.wal.seq);
-        Ok(())
+        self.name_covered()
     }
 
     /// `flush`'s drain, whose `Ok` makes every commit before it durable.

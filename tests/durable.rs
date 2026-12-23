@@ -12355,6 +12355,21 @@ fn oo_refused_then_whole(d: &Path, opts: &Options, words: &str, model: &SsModel,
     db.crash();
 }
 
+/// The newest slot of `d` damaged: the open answers the store whole, where
+/// the commits stand without that slot, or is refused, and the store opens
+/// whole once the slot is put back.
+fn oo_refused_or_whole(d: &Path, opts: &Options, model: &SsModel, tag: &str) {
+    let newest = &oo_by_age(d)[0];
+    let saved = std::fs::read(newest).unwrap();
+    oo_damage(newest);
+    let db = Db::open(d, opts.clone()).unwrap_or_else(|_| {
+        std::fs::write(newest, &saved).unwrap();
+        Db::open(d, opts.clone()).expect("the store with its slot put back opens")
+    });
+    oo_holds(&db, model, tag);
+    db.crash();
+}
+
 /// The word a `sync` leaves in the log of what the slot covers
 /// (`Wal::name_covered`) is left whatever stands between the seal and the
 /// `sync`: a reopen, whose life takes the slot as what is covered and has
@@ -12403,16 +12418,90 @@ fn a_sync_after_a_reopen_or_a_later_commit_names_what_the_slot_covers() {
     }
 }
 
+/// Every call whose `Ok` is durability leaves in the log what the slot on
+/// the device covers (`Wal::name_covered`): with that slot damaged the one
+/// before it is refused, and not answered without the commits, the records
+/// of a run of ordered ingest among them, which no log file holds and whose
+/// temp name retired. Over a store that goes on after a reopen too, and over
+/// a drop after the call, which promises nothing and takes nothing back.
+#[test]
+fn a_call_that_promises_durability_names_what_the_slot_covers() {
+    for (form, base) in oo_forms() {
+        for call in ["sync", "flush", "close", "checkpoint"] {
+            if call == "checkpoint" && !form.starts_with("clear") {
+                continue;
+            }
+            for (at, sync) in [SyncPolicy::Explicit, SyncPolicy::EveryN(1000)]
+                .into_iter()
+                .enumerate()
+            {
+                for (direct_puts, reopened) in
+                    [(true, false), (true, true), (false, false), (false, true)]
+                {
+                    let tag = &format!("promise-{form}-{call}-{at}-{direct_puts}-{reopened}");
+                    let root = scratch(&format!("oo-{tag}"));
+                    std::fs::create_dir_all(&root).unwrap();
+                    let d = root.join("store");
+                    let opts = Options {
+                        sync,
+                        direct_puts,
+                        ..base.clone()
+                    };
+                    let mut db = Db::create(&d, opts.clone()).unwrap();
+                    let mut model = SsModel::new();
+                    let mut put = |db: &mut Db, is: std::ops::Range<u32>| {
+                        for i in is {
+                            db.put(key(i).as_bytes(), b"kept");
+                            model.insert(key(i).into_bytes(), vec![b"kept".to_vec()]);
+                        }
+                        db.commit().unwrap();
+                    };
+                    put(&mut db, 0..17);
+                    if reopened {
+                        db.close().unwrap();
+                        db = Db::open(&d, opts.clone()).unwrap();
+                        put(&mut db, 17..34);
+                    }
+                    match call {
+                        "sync" => db.sync().unwrap(),
+                        "flush" => db.flush().unwrap(),
+                        "checkpoint" => db.checkpoint(&root.join("copy")).unwrap(),
+                        _ => {}
+                    }
+                    if call == "close" {
+                        db.close().unwrap();
+                    } else {
+                        drop(db);
+                    }
+                    let stores = [
+                        Some(&d),
+                        (call == "checkpoint").then_some(&root.join("copy")),
+                    ]
+                    .map(|p| p.cloned());
+                    for d in stores.into_iter().flatten() {
+                        oo_refused_or_whole(&d, &opts, &model, tag);
+                    }
+                    let _ = std::fs::remove_dir_all(&root);
+                }
+            }
+        }
+    }
+}
+
 /// A slot written before any log file had retired needs the store's first
 /// one: with the slot that retired it damaged, the slot before is refused
 /// and not answered without the commits a `sync` had covered in that file.
 /// Over a slot a seal wrote, over a checkpoint's, which is written before
 /// the store has a log file at all, and over the slots an open writes in
-/// place of an older release's, whose store had retired some.
+/// place of an older release's, whose store had retired some. And the same
+/// stores loaded in runs of ordered ingest, which are refused or whole.
 #[test]
 fn a_slot_from_before_a_log_file_retired_is_not_taken_past_it() {
     for (form, base) in oo_forms() {
-        for from in ["seal", "checkpoint", "upgrade"] {
+        for (from, runs) in ["seal", "checkpoint", "upgrade"]
+            .into_iter()
+            .flat_map(|f| [(f, false), (f, true)])
+        {
             // A checkpoint is of a store in the clear alone, and the older
             // release's slot built here is of files.
             if from == "checkpoint" && !form.starts_with("clear")
@@ -12420,13 +12509,14 @@ fn a_slot_from_before_a_log_file_retired_is_not_taken_past_it() {
             {
                 continue;
             }
-            let tag = &format!("retired-{form}-{from}");
+            let tag = &format!("retired-{form}-{from}-{runs}");
             let root = scratch(&format!("oo-{tag}"));
             std::fs::create_dir_all(&root).unwrap();
             let mut d = root.join("store");
             let opts = Options {
                 sync: SyncPolicy::EveryN(1000),
-                direct_ingest: false,
+                direct_ingest: runs,
+                direct_puts: runs,
                 seal_rotates_wal: true,
                 seal_bytes: 40 << 10,
                 l0_trigger: 1000,
@@ -12438,7 +12528,9 @@ fn a_slot_from_before_a_log_file_retired_is_not_taken_past_it() {
             let mut db = Db::create(&d, opts.clone()).unwrap();
             let mut model = SsModel::new();
             let mut put = |db: &mut Db, is: std::ops::Range<u32>| {
-                for i in is.rev() {
+                let n = is.len();
+                for j in 0..n as u32 {
+                    let i = if runs { is.start + j } else { is.end - 1 - j };
                     db.put(key(i).as_bytes(), &[b'v'; 100]);
                     model.insert(key(i).into_bytes(), vec![vec![b'v'; 100]]);
                 }
@@ -12465,11 +12557,17 @@ fn a_slot_from_before_a_log_file_retired_is_not_taken_past_it() {
             let first = wal_names(&d);
             db.crash();
             let mut db = Db::open(&d, opts.clone()).expect("a store no slot of which is damaged");
-            assert_eq!(first.len(), 1, "{tag}: premise: {first:?}");
+            assert!(runs || first.len() == 1, "{tag}: premise: {first:?}");
             put(&mut db, 70..700);
             db.seal().unwrap();
             db.settle().unwrap();
             db.crash();
+            if runs {
+                // What a run held is in no log file: its piece says it.
+                oo_refused_or_whole(&d, &opts, &model, tag);
+                let _ = std::fs::remove_dir_all(&root);
+                continue;
+            }
             let left = wal_names(&d);
             assert!(!left.contains(&first[0]), "{tag}: premise: {left:?}");
             oo_refused_then_whole(&d, &opts, OO_LOG, &model, tag);
