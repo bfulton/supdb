@@ -207,7 +207,6 @@ Reader::delete_if	-	the same write's delete, as Reader::delete
 Db::put_if	-	a write on condition: a point read, which the read probes count through read_all, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
 Db::delete_if	-	the same write's delete: the point read, and Db::delete's path, which work counts
 Blob::key_row_crc	-	the row an ordered index is bound to, read at a segment's open and a merge input's, once a segment, at no key or step of an operation
-Reader::writer_turns	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Blob::check_as_read	-	an opened segment's source made the checked one in place (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 Blob::verify_key_pieces	-	the segment work's verify ahead of the reads under KeyCheck::AtFirstRead, a batch at a time off every read's path, at no key, entry, block or step of an operation
 Db::mapped_by_site	-	the suite's read of the jobs' mappings standing by site, process-wide, at no key, entry, block or step of an operation

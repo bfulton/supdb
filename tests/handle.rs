@@ -537,6 +537,49 @@ fn a_call_inside_a_callback_answers_as_it_does_outside() {
     }
 }
 
+/// A handle made, and the state of the block a key is in asked, inside every
+/// callback of the store's own reads: the handle reads what the store holds,
+/// and the state is answered, or is none where the walk the callback is of
+/// has the block's table in hand. The read goes on as it would have.
+#[test]
+fn a_handle_is_made_and_a_block_is_asked_after_inside_the_stores_callbacks() {
+    for shape in shapes() {
+        let db = shape.build("made-inside");
+        let all = Call::Scan(b"".to_vec(), usize::MAX);
+        let holds = all.plain(&db.reader().expect("a handle"));
+        // The store's own reads see what is staged.
+        let model = db.reader().expect("a handle");
+        model.set_isolation(Isolation::Dirty);
+        let own = all.plain(&model);
+        for outer in &calls(shape.keys) {
+            let what = format!("{}, inside {outer:?}", shape.name);
+            let want = outer.expect(&model);
+            let (at, mut made) = (places(&want), 0);
+            let got = outer.run(&db, Some(&at), &mut || {
+                made += 1;
+                let r = db.reader().expect("a handle");
+                same(&all.plain(&r), &holds, &what);
+                for i in [0, shape.keys / 2, shape.keys - 1] {
+                    let _ = db.block_state(&key(i));
+                }
+            });
+            assert_eq!(made, at.len(), "{what}: the premise");
+            same(&got, &want, &what);
+            same(&all.plain(&db), &own, &what);
+        }
+        // Between two values of a cursor, which holds nothing of the files.
+        let r = db.reader().expect("a handle");
+        let mut c = r.cursor(b"", usize::MAX);
+        while c.next_value().expect("cursor").is_some() {
+            let _ = r.block_state(&key(0));
+        }
+        // Nor does a handle under a snapshot, between two of its reads.
+        drop(c);
+        r.snapshot();
+        let _ = r.block_state(&key(shape.keys / 2));
+    }
+}
+
 /// What a store holds, read through a handle made for the reading and
 /// under `isolation`, outside any callback: every key and value, in order.
 fn whole(db: &Db, isolation: Isolation) -> Answer {
