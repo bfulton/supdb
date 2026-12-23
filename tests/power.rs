@@ -3615,7 +3615,7 @@ fn every_step_of_a_settle_that_merges_what_deletes_made_due_holds_the_store() {
 fn settled_cuts(name: &str, opts: &Options) {
     const N: usize = 400;
     let key = |i: usize| format!("key-{i:05}").into_bytes();
-    let gone = |i: usize| i % 10 != 0;
+    let gone = |i: usize| !i.is_multiple_of(10);
     let d = scratch(name);
     let found = {
         let mut db = Db::create(&d, opts.clone()).unwrap();
