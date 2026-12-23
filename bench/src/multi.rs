@@ -23,10 +23,10 @@
 
 use crate::engines::{Batch, Engine};
 use crate::hist::Hist;
+use crate::run::now;
 use crate::workload::{
     mix64, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng, KEY_MAX,
 };
-use std::time::Instant;
 
 /// The workload of keys of several values, in every row.
 pub const MULTI_WORKLOAD: &str = "multi";
@@ -220,7 +220,7 @@ pub fn append(
     let mut kb = [0u8; COMPOSITE_MAX];
     let mut values = 0u64;
     debug_assert!(shape.most() <= 256, "a round is marked in one byte");
-    let t = Instant::now();
+    let t = now();
     for r in 0..shape.most() {
         let perm = Permutation::new(keys, shape.salt ^ ((r as u64 + 1) << 20));
         for i in 0..keys {
@@ -254,9 +254,10 @@ pub fn append(
 }
 
 /// `reads` point reads of a key's every value over the store `append`
-/// left in `form`, and on to `min` seconds (`run::stretch`), each read's
-/// bytes held to what the key was given: the reads made, their seconds and
-/// the p99 of a read in microseconds.
+/// left in `form`, and on to `min` seconds (`run::stretch`), the bytes read
+/// held to what the keys were given: the reads made, their seconds and,
+/// where `clocked`, the p99 of a read in microseconds. A pass for the rate
+/// is not clocked, since a clock on either side of a read is in the rate.
 #[allow(clippy::too_many_arguments)]
 pub fn read(
     e: &mut dyn Engine,
@@ -266,33 +267,44 @@ pub fn read(
     plan: &crate::run::Plan,
     shape: &Shape,
     form: Form,
+    clocked: bool,
     min: f64,
 ) -> Result<(u64, f64, f64), String> {
     let Form { native, own } = form;
     let keys = shape.keys_for(size);
     let km = KeyMap::new(shape.keys.unwrap_or(plan.keys), keys);
     let mut kb = [0u8; COMPOSITE_MAX];
-    let seed = shape.salt ^ 0x2EAD;
+    let seed = shape.salt ^ if clocked { 0x7A11 } else { 0x2EAD };
     let mut g = KeyGen::new(KeyDist::Uniform, keys, seed);
     let mut h = Hist::new();
     let mut got = 0u64;
-    let t = Instant::now();
+    let mut one = |k: u64| -> Result<u64, String> {
+        let bytes = if native {
+            let n = key_of(&km, k, None, &mut kb);
+            e.get(&kb[..n])?
+        } else if own {
+            let n = key_of(&km, k, None, &mut kb);
+            e.read_all(&kb[..n])?
+        } else {
+            let n = key_of(&km, k, Some(0), &mut kb);
+            e.range(&kb[..n], shape.count(k) as usize)?
+        };
+        Ok(bytes as u64)
+    };
+    let t = now();
     let reads = crate::run::stretch(t, reads, min, |_, more| {
-        for _ in 0..more {
-            let k = g.next();
-            let t0 = Instant::now();
-            let bytes = if native {
-                let n = key_of(&km, k, None, &mut kb);
-                e.get(&kb[..n])?
-            } else if own {
-                let n = key_of(&km, k, None, &mut kb);
-                e.read_all(&kb[..n])?
-            } else {
-                let n = key_of(&km, k, Some(0), &mut kb);
-                e.range(&kb[..n], shape.count(k) as usize)?
-            };
-            h.record(t0.elapsed().as_nanos() as u64);
-            got += bytes as u64;
+        if clocked {
+            for _ in 0..more {
+                let k = g.next();
+                let t0 = now();
+                let bytes = one(k)?;
+                h.record(t0.elapsed().as_nanos() as u64);
+                got += bytes;
+            }
+        } else {
+            for _ in 0..more {
+                got += one(g.next())?;
+            }
         }
         Ok(())
     })?;
@@ -323,10 +335,12 @@ pub fn run(
     own_form: bool,
 ) -> Result<Multi, String> {
     let (form, values, append_s) = append(e, arm, size, plan, shape, own_form)?;
-    let (reads, read_s, p99) = read(e, arm, size, reads, plan, shape, form, plan.min_pass_secs)?;
+    let min = plan.min_pass_secs;
+    let (made, read_s, _) = read(e, arm, size, reads, plan, shape, form, false, min)?;
+    let (_, _, p99) = read(e, arm, size, reads, plan, shape, form, true, min)?;
     Ok(Multi {
         appends_s: values as f64 / append_s,
-        reads_s: reads as f64 / read_s,
+        reads_s: made as f64 / read_s,
         read_p99_us: p99,
     })
 }
@@ -410,8 +424,14 @@ mod tests {
                     };
                     let mut e = crate::engines::open_sized(arm, &dir, &sizing).unwrap();
                     assert_eq!(e.appends(), arm == "supdb", "{arm}");
+                    let c0 = crate::run::CLOCK_READS.with(|c| c.get());
                     let got = run(e.as_mut(), arm, 4_000, 300, &plan(), &shape, own)
                         .unwrap_or_else(|e| panic!("{arm} own {own}: {e}"));
+                    // The starts of the appends, of the rate's pass and of
+                    // the pass that times each of its three hundred reads:
+                    // no read of the rate's has a clock beside it.
+                    let clocks = crate::run::CLOCK_READS.with(|c| c.get()) - c0;
+                    assert_eq!(clocks, 3 + 300, "{arm}");
                     assert!(got.appends_s > 0.0 && got.reads_s > 0.0 && got.read_p99_us > 0.0);
                     // The form taken: LMDB's duplicates hold the hundred
                     // bytes and not the held-out values' 4 KiB.

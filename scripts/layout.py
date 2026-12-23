@@ -4,9 +4,11 @@
     python3 scripts/layout.py DIR          read DIR/store, check it against
                                            DIR/expected.txt (and, for a store
                                            of files, DIR/segments.txt)
-    python3 scripts/layout.py --red DIR    copy DIR, flip one byte inside a live
-                                           segment's key section, and require
-                                           that the reader exits 1
+    python3 scripts/layout.py --red DIR    copy DIR, damage a live segment (a
+                                           byte of its key section, its
+                                           extension's magic, the extension's
+                                           payload), and require each time
+                                           that the reader exits 1 and says so
 
 DIR may also be the store directory itself; then expected.txt and
 segments.txt are looked for beside it.
@@ -854,9 +856,9 @@ class Segment:
         got = [(w[2], w[3]), (w[4], w[5]), (w[6], w[7]), (w[8], w[9])]
         need(got == want, "%s: extension spans %s, want %s" % (name, got, want))
         need(not any(w[10:18]) and w[19] == 0, "%s: extension reserve words not zero" % name)
-        payload = sum(len(k) + sum(len(v) for v in vs) for k, vs, _ in self.kv)
-        self.payload_word = w[18]
-        self.payload_sum = payload
+        payload = sum(len(k) * len(vs) + sum(len(v) for v in vs) + (len(k) + 16 if tomb else 0)
+                      for k, vs, tomb in self.kv)
+        need(w[18] == payload, "%s: extension payload %d, the records sum to %d" % (name, w[18], payload))
 
 
 # ---------------------------------------------------------------- section 6.3, 7
@@ -1478,6 +1480,13 @@ def scan_text(seg_files):
     return out
 
 
+def extended(segs):
+    """A reader takes a segment with no extension; every one a store writes
+    has it, and one that reads as absent here is section 6.2 not checked."""
+    for nm, seg in segs:
+        need(seg is None or seg.ext_ok, "%s: no extension (magic, generation or checksum)" % nm)
+
+
 def compare_segments(store, path):
     with open(path) as f:
         want = [l.rstrip("\n") for l in f if not l.startswith("#")]
@@ -1550,6 +1559,7 @@ def run(target, verbose=False):
     st = Store(sdir)
     st.open()
     st.check_sidecars()
+    extended(st.segs)
     st.walk_runs()
     reached = st.walk_logs()
     # Section 5.6: a verified page header naming a durable past the walk refuses the open.
@@ -1575,44 +1585,74 @@ def run(target, verbose=False):
     return msg
 
 
+def resum(st, path, name, crc):
+    """The table of places given a row's new `head_crc`, and its own checksum
+    again, so that what the damage reaches is the segment's own check."""
+    d, at = bytearray(st.slot["raw"]), st.slot["table_at"]
+    base, length, _ = st.rows[name]
+    row = d.index(name.encode() + struct.pack("<QQ", base, length), at) + len(name) + 16
+    struct.pack_into("<I", d, row, crc)
+    tlen = u32(d, at + 8)
+    struct.pack_into("<I", d, at + 12, crc32c(struct.pack("<Q", st.slot["seq"]) + bytes(d[at + 16:at + 16 + tlen])))
+    with open(path, "wb") as f:
+        f.write(d)
+
+
 def red(target):
-    """--red: flip one byte inside a live segment's key section of a copy."""
+    """--red: a live segment of a copy damaged three ways, a byte of its key
+    section, its extension's magic, and the extension's payload under a
+    checksum that holds."""
     target = os.path.abspath(target)
     top = target if os.path.isdir(os.path.join(target, "store")) else os.path.dirname(target)
     if not os.path.isdir(os.path.join(top, "store")):
         raise CannotRun("no store in %s" % target)
-    tmp = tempfile.mkdtemp(prefix="layout-red-")
-    try:
-        copy = os.path.join(tmp, "fixture")
-        shutil.copytree(top, copy)
-        st = Store(os.path.join(copy, "store"))
-        st.open()
-        nm, seg = st.segs[len(st.segs) // 2]
-        # A byte inside the record region, past the header: covered by the row.
-        at = seg.key_off + seg.recs_off + seg.recs_len // 2
-        if st.format == 5:
-            path = os.path.join(copy, "store", "store.one")
-            at += st.rows[nm][0]
-        else:
-            path = os.path.join(copy, "store", fitted_name(nm))
-        with open(path, "r+b") as f:
-            f.seek(at)
-            b = f.read(1)
-            f.seek(at)
-            f.write(bytes([b[0] ^ 0x01]))
-        # The verdict is the reader's own exit status, run as a separate process.
-        import subprocess
-        r = subprocess.run([sys.executable, os.path.abspath(__file__), copy],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-        said = r.stdout.strip().splitlines()[-1:] or [""]
-        if r.returncode == 1:
-            print("layout red: flipped byte %d of %s; the reader exited 1: %s" % (at, os.path.basename(path), said[0]))
-            print("layout red: ok")
-            return 0
-        print("layout red: flipped byte %d of %s; the reader exited %d: %s" % (at, os.path.basename(path), r.returncode, said[0]))
-        return 1
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    import subprocess
+    # What is changed of the segment's bytes, and what the reader has to say.
+    def key_byte(d, seg):
+        # Inside the record region, past the header: covered by the row.
+        d[seg.key_off + seg.recs_off + seg.recs_len // 2] ^= 1
+
+    def magic(d, seg):
+        d[1024] ^= 1
+
+    def payload(d, seg):
+        struct.pack_into("<Q", d, 1024 + 8 * 18, u64(d, 1024 + 8 * 18) + 1)
+        struct.pack_into("<Q", d, 1376, fnv_super(bytes(d[1024:1376])))
+
+    for what, damage, words in (
+        ("a byte of the key section", key_byte, ""),
+        ("the extension's magic", magic, "no extension"),
+        ("the extension's payload", payload, "extension payload"),
+    ):
+        tmp = tempfile.mkdtemp(prefix="layout-red-")
+        try:
+            copy = os.path.join(tmp, "fixture")
+            shutil.copytree(top, copy)
+            st = Store(os.path.join(copy, "store"))
+            st.open()
+            nm, seg = st.segs[len(st.segs) // 2]
+            if st.format == 5:
+                path, at = os.path.join(copy, "store", "store.one"), st.rows[nm][0]
+            else:
+                path, at = os.path.join(copy, "store", fitted_name(nm)), 0
+            d = bytearray(seg.d)
+            damage(d, seg)
+            with open(path, "r+b") as f:
+                f.seek(at)
+                f.write(d)
+            if st.format == 5 and words:
+                resum(st, os.path.join(copy, "store", st.slot["file"]), nm, crc32c(bytes(d[:4096])))
+            # The verdict is the reader's own exit status, run as a separate process.
+            r = subprocess.run([sys.executable, os.path.abspath(__file__), copy],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            said = (r.stdout.strip().splitlines()[-1:] or [""])[0]
+            print("layout red: %s of %s; the reader exited %d: %s" % (what, nm, r.returncode, said))
+            if r.returncode != 1 or words not in said:
+                return 1
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    print("layout red: ok")
+    return 0
 
 
 def main(argv):

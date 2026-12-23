@@ -13,7 +13,7 @@
 # start, and the only thing that would ever have said so was a dispatch on a
 # day the runner was down -- the day the watchdog is the thing you need.
 #
-# Five rules, then:
+# Six rules, then:
 #
 #   1. Every `run:` block parses as bash.
 #   2. No `run:` block contains a `${{ }}` expression. GitHub substitutes
