@@ -1936,7 +1936,12 @@ impl Reader {
     /// newest -- the partition, level 0 oldest first, the frozen memtables
     /// oldest first, the live one -- and a tombstone in the newest source
     /// that holds the key cuts everything older, as in `read_all`.
-    pub(super) fn scan_merged<F: FnMut(&[u8], &[u8])>(
+    ///
+    /// Under `STOPS`, which a walk of a store under a cipher asks for, it
+    /// ends at a key as well once it has passed `SCAN_REST_BYTES` of
+    /// records, a deleted key's among them, and leaves the least key above
+    /// the last it passed where the walk goes on (`FormsState::stopped`).
+    pub(super) fn scan_merged<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
         &self,
         from: &[u8],
         limit: usize,
@@ -2005,6 +2010,10 @@ impl Reader {
         let mut scratch: Vec<usize> = Vec::new();
         let mut seen = 0usize;
         let mut padv = false;
+        // Under `STOPS`: the bytes passed, and what a record that handed
+        // over nothing may have held in line beside its key.
+        let mut passed = 0u64;
+        let unseen = self.opts.inline_bytes as u64;
         while seen < limit {
             if padv {
                 padv = false;
@@ -2095,9 +2104,16 @@ impl Reader {
             let mut answered = false;
             let mut emit = |v: &[u8]| {
                 answered = true;
+                if STOPS {
+                    passed += v.len() as u64;
+                }
                 f(key, v)
             };
+            let mut over = 0u64;
             if pkey == Some(key) {
+                if STOPS {
+                    over += 1;
+                }
                 if start == 0 {
                     if let Some(w) = pw.as_ref() {
                         w.values(&mut emit)?;
@@ -2107,6 +2123,9 @@ impl Reader {
             }
             for (j, c) in l0.iter_mut().enumerate() {
                 if c.key == Some(key) {
+                    if STOPS {
+                        over += 1;
+                    }
                     if j + 1 >= start {
                         c.seg.raw().values_at(c.rank, &mut emit).map_err(|e| {
                             vault::context(std::io::Error::from(e), "segment scan read")
@@ -2135,6 +2154,16 @@ impl Reader {
             }
             if answered {
                 seen += 1;
+            }
+            if STOPS {
+                passed += over * (key.len() as u64 + unseen);
+                if passed >= SCAN_REST_BYTES || seen == limit {
+                    let mut on = Vec::with_capacity(key.len() + 1);
+                    on.extend_from_slice(key);
+                    on.push(0);
+                    self.fs().stopped.set(Some(on));
+                    break;
+                }
             }
         }
         self.pwalk_close(pw.take());

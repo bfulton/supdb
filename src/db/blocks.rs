@@ -163,8 +163,14 @@ pub(crate) fn big_maps() -> Vec<(&'static str, usize)> {
 /// and goes once per megabytes written, so the lock is nobody's wait.
 static LIVE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LIVE` held, for a test of a child forked while another thread had it.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hold_live() -> impl Sized {
+    live()
 }
 
 /// The stores' block pools, for the census to ask which blocks they hold
@@ -821,6 +827,12 @@ impl BlockPool {
             self.misses.load(Ordering::Relaxed),
             self.missed_bytes.load(Ordering::Relaxed),
         )
+    }
+
+    /// The pool's lock held, as `hold_live` holds the list's.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn hold(&self) -> impl Sized + '_ {
+        self.held()
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, Held> {

@@ -167,7 +167,9 @@ const FORM: &[&str] = &[
 /// `context`, `damaged`, `reworded` and `copied`, which keep it or the
 /// raw code under it, and `unmarked`, which takes it
 /// off a failure of files the store does not keep), which says of a sync's answer what a
-/// party that hears it keeps. Any other
+/// party that hears it keeps, and what a call refused for good is told by
+/// and answered with (`Linked`, `takes_no_link`, `not_here`, `wanted`,
+/// `mapped`, `SYNCS`). Any other
 /// `vault::name` a form writes is counted under its own name. `vault::real`
 /// is not one: it is the log's name passed through to the directory under a
 /// cipher. `File` is the type every one of those opens and creates answers,
@@ -184,6 +186,8 @@ const DOOR: &[&str] = &[
     "map",
     "rename",
     "hard_link",
+    "Linked",
+    "takes_no_link",
     "remove_file",
     "remove_dir",
     "names",
@@ -209,6 +213,7 @@ const DOOR: &[&str] = &[
     "ride",
     "guard",
     "guarded",
+    "renew_entry",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
@@ -229,6 +234,10 @@ const DOOR: &[&str] = &[
     "reworded",
     "copied",
     "unmarked",
+    "not_here",
+    "wanted",
+    "mapped",
+    "SYNCS",
 ];
 
 /// The stages a line may name.
@@ -2137,7 +2146,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     )
     .expect_err("impl super::Db in the vault");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 5 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 8 > 7"),
         "{e}"
     );
     assert!(
@@ -2150,7 +2159,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     });
     let e = check(&src, &listed).expect_err("use super::{Options, Shared}");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 6 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 9 > 7"),
         "{e}"
     );
     // A method given to a seam type by the pager, named by a form.
@@ -3455,11 +3464,13 @@ fn door_measure(src: &BTreeMap<String, String>) -> Result<DoorMeasured, String> 
         if f == "src/ordindex.rs" {
             let open: String = lines
                 .iter()
-                .filter(|l| !l.test && l.scope == "OrdIndex::open")
+                .filter(|l| !l.test && l.scope == "OrdIndex::open_bound")
                 .map(|l| l.code.as_str())
                 .collect();
             if !open.contains("vault::map(") {
-                errs.push("src/ordindex.rs: OrdIndex::open does not map through vault::map".into());
+                errs.push(
+                    "src/ordindex.rs: OrdIndex::open_bound does not map through vault::map".into(),
+                );
             }
         }
     }
@@ -3807,12 +3818,12 @@ fn the_ordered_index_opens_through_the_door() {
         t.replacen(
             "crate::db::vault::map(path)?",
             "crate::bytes::MmapBytes::open(path)?",
-            1,
+            2,
         )
     });
     let e = door_check(&src, &door_listed(&root())).expect_err("a map past the door");
     assert!(
-        e.contains("OrdIndex::open does not map through vault::map"),
+        e.contains("OrdIndex::open_bound does not map through vault::map"),
         "{e}"
     );
 }
@@ -5874,41 +5885,110 @@ fn a_check_that_stops_running_in_ci_is_seen() {
     assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
 }
 
-/// The lines of a shell script that take a flag GNU's tool has and the one
-/// macOS ships has not: `sed -i` with no suffix joined to it, `grep -P`,
-/// `date -d`, `stat -c`, `readlink -f` and `head -n -N`.
-fn gnu_only(sh: &str) -> Vec<&str> {
-    let short = |w: &str, f: char| {
-        let flags = w.strip_prefix('-').filter(|r| !r.starts_with('-'));
-        flags.is_some_and(|r| r.contains(f) && r.chars().all(|c| c.is_ascii_alphabetic()))
-    };
-    let gnu = |l: &&str| {
-        // Quotes, substitutions and separators end a word as a blank does.
-        let words: Vec<&str> = (l.split([' ', '\t', '(', ')', '`', ';', '|', '&', '"', '\'']))
-            .filter(|w| !w.is_empty())
-            .collect();
-        words.iter().enumerate().any(|(i, tool)| {
-            let flag = match tool.rsplit('/').next().unwrap_or(tool) {
-                "sed" => 'i',
-                "grep" => 'P',
-                "date" => 'd',
-                "stat" => 'c',
-                "readlink" => 'f',
-                "head" => {
-                    let n = words.get(i + 1..i + 3).unwrap_or(&[]);
-                    return n.first() == Some(&"-n") && n[1].starts_with('-');
-                }
-                _ => return false,
+/// The commands of one line of shell as words, a quoted word one word and a
+/// substitution's command one of its own.
+fn commands(line: &str) -> Vec<Vec<String>> {
+    // An open command: its words, the one being read, whether that is in
+    // double quotes, and what closes the substitution it is in.
+    type Open = (Vec<String>, Option<String>, bool, char);
+    let mut open: Vec<Open> = vec![(Vec::new(), None, false, '\0')];
+    let mut done = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let (words, word, double, close) = open.last_mut().expect("the line's own");
+        match c {
+            '\\' => word.get_or_insert_default().extend(chars.next()),
+            '\'' if !*double => {
+                let word = word.get_or_insert_default();
+                word.extend(chars.by_ref().take_while(|c| *c != '\''));
+            }
+            '"' => {
+                *double = !*double;
+                word.get_or_insert_default();
+            }
+            _ if c == *close && !*double => {
+                words.extend(word.take());
+                done.extend(open.pop().map(|o| o.0));
+            }
+            '`' => open.push((Vec::new(), None, false, '`')),
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                word.get_or_insert_default().push('$');
+                open.push((Vec::new(), None, false, ')'));
+            }
+            ' ' | '\t' if !*double => words.extend(word.take()),
+            ';' | '|' | '&' | '(' | ')' if !*double => {
+                words.extend(word.take());
+                done.push(std::mem::take(words));
+            }
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    done.extend(open.into_iter().map(|(mut words, word, ..)| {
+        words.extend(word);
+        words
+    }));
+    done
+}
+
+/// Whether a command takes a flag GNU's tool has and the one macOS ships has
+/// not: `sed -i` with no suffix joined to it, `grep -P`, `date -d`, `stat
+/// -c`, `readlink -f`, `-e` and `-m`, `head` told to leave out the last
+/// lines or bytes, and the long name of each.
+fn takes_gnu_only(words: &[String]) -> bool {
+    // A tool, its flags here, those that take a value, and the long names.
+    const TOOLS: [(&str, &str, &str, &[&str]); 6] = [
+        ("sed", "i", "efl", &["--in-place"]),
+        ("grep", "P", "efmABCdD", &["--perl-regexp"]),
+        ("date", "d", "frsv", &["--date"]),
+        ("stat", "c", "ft", &["--format", "--printf"]),
+        ("readlink", "fem", "", &["--canonicalize"]),
+        ("head", "", "nc", &["--lines=-", "--bytes=-"]),
+    ];
+    words.iter().enumerate().any(|(i, w)| {
+        let name = w.rsplit('/').next().unwrap_or(w);
+        let Some((tool, gnu, valued, long)) = TOOLS.iter().find(|t| t.0 == name) else {
+            return false;
+        };
+        let mut args = words[i + 1..].iter().take_while(|w| *w != "--");
+        while let Some(arg) = args.next() {
+            if long.iter().any(|l| arg.starts_with(l)) {
+                return true;
+            }
+            let Some(flags) = arg.strip_prefix('-').filter(|f| !f.starts_with('-')) else {
+                continue;
             };
-            (words[i + 1..].iter())
-                .take_while(|w| w.starts_with('-') && **w != "--")
-                .any(|w| short(w, flag))
-        })
-    };
-    sh.lines()
+            for (at, f) in flags.char_indices() {
+                let joined = &flags[at + f.len_utf8()..];
+                if gnu.contains(f) && (*tool != "sed" || joined.is_empty()) {
+                    return true;
+                }
+                // What follows is its value, a suffix for `sed -i.bak`.
+                if valued.contains(f) || gnu.contains(f) {
+                    // GNU's `stat -f` takes none.
+                    let apart = joined.is_empty() && *tool != "stat";
+                    let next = if apart { args.next() } else { None };
+                    let value = next.map_or(joined, |v| v);
+                    if *tool == "head" && value.starts_with('-') {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+        false
+    })
+}
+
+/// The lines of a shell script with such a command, one carried on by a
+/// backslash read as one.
+fn gnu_only(sh: &str) -> Vec<String> {
+    sh.replace("\\\n", " ")
+        .lines()
         .map(str::trim)
         .filter(|l| !l.starts_with('#'))
-        .filter(gnu)
+        .filter(|l| commands(l).iter().any(|c| takes_gnu_only(c)))
+        .map(str::to_string)
         .collect()
 }
 
@@ -5924,6 +6004,29 @@ fn no_script_takes_a_flag_only_gnus_tools_have() {
         "stat -c %s f",
         "[ -n \"$(readlink -f f)\" ]",
         "head -n -1 f",
+        "head -n-1 f",
+        "head -qc -1 f",
+        "head --lines=-1 f",
+        "head --bytes=-1 f",
+        "sed --in-place s/a/b/ f",
+        "sed -e s/a/b/ -i f",
+        "sed 's/a b/c/' f -ni",
+        "grep --perl-regexp a f",
+        "grep -A 2 -P a f",
+        "grep -A2 -P a f",
+        "date --date=@0",
+        "date -d@0",
+        "date +%s -d @0",
+        "stat -c%s f",
+        "stat --format=%s f",
+        "stat --printf=%s f",
+        "stat f -c %s",
+        "stat -f -c %T f",
+        "readlink -e f",
+        "readlink -nm f",
+        "readlink --canonicalize f",
+        "x=`stat -c %s f`",
+        "echo \"a $(date -d \"$x\") b\"",
     ] {
         assert_eq!(gnu_only(gnu), [gnu]);
     }
@@ -5935,21 +6038,78 @@ fn no_script_takes_a_flag_only_gnus_tools_have() {
         "head -n 1 f",
         "# sed -i s/a/b/ f",
         "readlink f",
+        "sed -i.bak -e s/a/b/ f",
+        "sed -e -i f",
+        "grep -e -P f",
+        "grep -eP f",
+        "echo \"a; date -d b\"",
+        "date +%s; tar -d f",
+        "stat -f%c f",
+        "stat f | cut -c 1",
+        "date \"$(basename -d)\"",
+        "date +%s\\ -d",
     ] {
-        assert_eq!(gnu_only(both), Vec::<&str>::new(), "{both}");
+        assert_eq!(gnu_only(both), Vec::<String>::new(), "{both}");
     }
+    assert_eq!(gnu_only("stat \\\n  -c %s f\n").len(), 1);
     let mut read = 0;
     for dir in ["scripts", "bench/scripts"] {
         for f in std::fs::read_dir(root().join(dir)).expect("the scripts") {
             let p = f.expect("a script").path();
             if p.extension().is_some_and(|e| e == "sh") {
                 let sh = std::fs::read_to_string(&p).expect("a script reads");
-                assert_eq!(gnu_only(&sh), Vec::<&str>::new(), "{}", p.display());
+                assert_eq!(gnu_only(&sh), Vec::<String>::new(), "{}", p.display());
                 read += 1;
             }
         }
     }
     assert!(read > 30, "{read} scripts read");
+}
+
+/// Every cargo line of the coverage run takes the cipher, without which the
+/// cipher's tests are no tests, and its ranges of the fuzz are the test
+/// group's.
+#[test]
+fn the_coverage_run_is_the_test_groups_with_the_cipher() {
+    let read = |p: &str| {
+        let sh = std::fs::read_to_string(root().join(p)).expect("a script reads");
+        let code = sh.replace("\\\n", " ");
+        (code.lines().map(str::trim))
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let cover = read("scripts/cover.sh");
+    let cargo: Vec<_> = (cover.iter())
+        .filter(|l| l.contains("cargo test "))
+        .collect();
+    assert_eq!(cargo.len(), 3, "{cargo:?}");
+    for l in cargo {
+        assert!(l.contains(" --features cipher "), "{l}");
+    }
+    let of = |lines: &[String], head: &str| {
+        let mut got: Vec<Vec<String>> = (lines.iter())
+            .filter_map(|l| l.strip_prefix(head))
+            .map(|l| {
+                let switches = l.split(' ').filter(|w| w.starts_with("ZFUZZ_"));
+                switches.map(str::to_string).collect()
+            })
+            .collect();
+        got.sort();
+        got
+    };
+    let check = read("scripts/check.sh");
+    let from = (check.iter().position(|l| l == "fuzz_ranges() {")).expect("fuzz_ranges");
+    let len = (check[from..].iter().position(|l| l == "}")).expect("its end");
+    let test = of(&check[from..from + len], "fuzz_seeds fuzz_range ");
+    assert_eq!(test.len(), 4, "{test:?}");
+    assert_eq!(of(&cover, "range "), test);
+    for held in [
+        "none=$(empty \"$target/run.log\")",
+        "python3 scripts/cover.py --entered \"$dir/functions.txt\" \"$dir/cover.lcov\" || return 1",
+    ] {
+        assert!(cover.iter().any(|l| l == held), "{held}");
+    }
 }
 
 /// The oldest Rust the crate builds with, as a reader of the usage guide

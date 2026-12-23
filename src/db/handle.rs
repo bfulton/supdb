@@ -654,6 +654,9 @@ pub(super) struct FormsState {
     /// ext-kv scan phase spent 15 minutes a rep in that walk, twice -- once
     /// through the live table and once through the frozen one.
     pub(super) scan_keys: std::cell::RefCell<Option<(u64, std::sync::Arc<Snapshot>)>>,
+    /// Where a walk that stopped at its bytes goes on from
+    /// (`Reader::scan_merged` under `STOPS`), until its caller takes it.
+    pub(super) stopped: std::cell::Cell<Option<Vec<u8>>>,
     /// The unsealed keys for a scan made from inside a scan's callback
     /// (`Reader::scan_nested`), with the state's generation, its live
     /// table and the entries of it the snapshot covers: an order of the
@@ -947,6 +950,7 @@ impl FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
             scan_keys: std::cell::RefCell::new(None),
+            stopped: std::cell::Cell::new(None),
             nested_keys: std::cell::RefCell::new(None),
             snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
@@ -1398,7 +1402,7 @@ impl StoreLock {
     ///
     /// A lock is the lock of the file its name names once it is held: a
     /// refused creation unlinks the `LOCK` it made while it holds it
-    /// (`give_back`), and a taker that opened the file before the unlink
+    /// (`unlink`), and a taker that opened the file before the unlink
     /// and took its `flock` after holds a file no name reaches, beside a
     /// third taker's new `LOCK` -- two opens of one store at once. So the
     /// file held is held to the name's, and taken again where it is not.
@@ -1431,7 +1435,9 @@ impl StoreLock {
                     dir.display()
                 ),
             ),
-            std::fs::TryLockError::Error(e) => e,
+            std::fs::TryLockError::Error(e) => {
+                vault::wanted(e, "a lock on its `LOCK` file (flock)")
+            }
         }
     }
 
@@ -1446,10 +1452,10 @@ impl StoreLock {
         })
     }
 
-    /// The `LOCK` a refused creation made, unlinked while it is still held
-    /// and then given up: a taker waiting to lock the unlinked file finds
-    /// it is no longer the name's and takes the name's (`take`).
-    pub(super) fn give_back(self, dir: &Path) -> Result<()> {
+    /// The `LOCK` a refused creation made, unlinked while it is still held:
+    /// a taker waiting to lock the unlinked file finds it is no longer the
+    /// name's and takes the name's (`take`).
+    pub(super) fn unlink(&self, dir: &Path) -> Result<()> {
         vault::remove_file(dir.join(StoreLock::NAME))
     }
 
@@ -1495,7 +1501,7 @@ mod store_lock_tests {
     }
 
     /// A taker that opened `LOCK` before a refused creation unlinked it
-    /// (`give_back`) and took its `flock` after holds a file no name
+    /// (`unlink`) and took its `flock` after holds a file no name
     /// reaches: it takes the name's file instead, and a third taker is
     /// refused, as one open of a store refuses another.
     #[test]
@@ -1530,7 +1536,8 @@ mod store_lock_tests {
         at_seam.recv().unwrap();
         // A: the lock of a creation that is refused, given back.
         let a = StoreLock::take(&dir).unwrap();
-        a.give_back(&dir).unwrap();
+        a.unlink(&dir).unwrap();
+        drop(a);
         assert!(
             !dir.join(StoreLock::NAME).exists(),
             "the premise: the name unlinked"
@@ -1553,6 +1560,31 @@ mod store_lock_tests {
         assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
         drop(b);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refused creation's put back leaves the directory it made where a
+    /// name stands in it, which another creation has made since, and
+    /// answers the refusal alone; an empty one it removes.
+    #[test]
+    fn a_put_back_leaves_a_directory_another_creation_is_in() {
+        use crate::db::{put_back, Found};
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-lock-another-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = Found {
+            dir: false,
+            lock: false,
+        };
+        let another = StoreLock::take(&dir).unwrap();
+        let e = put_back(&dir, made, None, std::io::Error::other("the refusal"));
+        assert_eq!(e.to_string(), "the refusal");
+        assert!(super::vault::is_at(&another.file, dir.join(StoreLock::NAME)).unwrap());
+        another.unlink(&dir).unwrap();
+        drop(another);
+        let e = put_back(&dir, made, None, std::io::Error::other("the refusal"));
+        assert_eq!(e.to_string(), "the refusal");
+        assert!(!dir.exists(), "an empty directory the creation made");
     }
 
     /// A forked child that drops its copy of the lock leaves it its
@@ -1659,6 +1691,9 @@ pub struct Cursor<'a> {
     pub(super) walked: usize,
     /// The most keys the next page takes (`fill`).
     pub(super) page: usize,
+    /// Where the cursor began to read, under `Isolation::Dirty`
+    /// (`Reader::since`).
+    pub(super) since: Option<Begun>,
     /// The page's copies.
     pub(super) bufs: CursorBufs,
     /// The next item `next_value` hands over.
@@ -1739,6 +1774,10 @@ impl Cursor<'_> {
     pub fn next_value(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
         if self.at == self.bufs.items.len() {
             self.fill()?;
+            // A page under a cipher may have passed deleted keys alone.
+            while self.bufs.items.is_empty() && self.next.is_some() {
+                self.fill()?;
+            }
             if self.at == self.bufs.items.len() {
                 return Ok(None);
             }
@@ -1761,7 +1800,8 @@ impl Cursor<'_> {
     }
 
     /// The next page, walked in the cursor's state: at most `SCAN_REST`
-    /// keys, as a long scan under a cipher walks between its rests, and no
+    /// keys, and under a cipher no more than a long scan walks between its
+    /// rests (`Reader::scan_walk`), wherever the cursor was made; and no
     /// key more once those copied come to the buffer a thread keeps
     /// (`CURSOR_BUFS_KEPT`), so a page holds that and one key's values at
     /// the most, whatever they come to. The walk hands over what it was
@@ -1806,7 +1846,7 @@ impl Cursor<'_> {
         // The first key past a full page, where the next one starts.
         let mut over: Option<Vec<u8>> = None;
         let span = self.walked.saturating_add(want);
-        let walked = r.scan_body(&from, want, span, |k, v| {
+        let mut see = |k: &[u8], v: &[u8]| {
             let (at, n) = (buf.len(), k.len() + v.len());
             if at >= CURSOR_BUFS_KEPT {
                 if over.is_some() {
@@ -1835,12 +1875,23 @@ impl Cursor<'_> {
                 key: k.len() as u32,
                 value: v.len() as u32,
             });
-        });
+        };
+        let paged = cfg!(feature = "cipher") && attn_paged(r.attn.get());
+        let walked = match self.since.filter(|&s| !paged && r.written_since(s)) {
+            Some(s) => r
+                .scan_since(&from, want, s, false, &mut see)
+                .map(|n| (n, None)),
+            #[cfg(feature = "cipher")]
+            None if paged => r.scan_walk(&from, (want, self.left), span, self.since, see),
+            None => r
+                .scan_body::<_, false>(&from, want, span, see)
+                .map(|n| (n, None)),
+        };
         if let Some(was) = moved {
             r.set_view(was);
         }
-        let n = match walked {
-            Ok(n) => n,
+        let (n, on) = match walked {
+            Ok(walked) => walked,
             Err(e) => {
                 if borrowed {
                     r.shared.readers.page_idle_at(r.own());
@@ -1857,23 +1908,36 @@ impl Cursor<'_> {
             Some(_) => self.bufs.keys(),
         };
         self.left -= kept;
-        if over.is_some() || self.page < SCAN_REST {
+        // A walk under a cipher may have passed keys that hold nothing and
+        // no other, which say nothing of what a key takes.
+        if kept > 0 && (over.is_some() || self.page < SCAN_REST) {
             self.page = page_of(self.bufs.buf.len(), kept);
         }
-        if n < want && over.is_none() || self.left == 0 {
+        let ended = if paged { on.is_none() } else { n < want };
+        if ended && over.is_none() || self.left == 0 {
             if borrowed {
                 r.shared.readers.page_idle_at(r.own());
             }
             return Ok(());
         }
-        // The key the page had no room for, or the least above its last:
-        // the last with a zero after it.
-        self.next = Some(over.unwrap_or_else(|| {
-            let last = self.bufs.items.last().expect("a page of keys");
-            let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
-            next.push(0);
-            next
-        }));
+        // The key the page had no room for; or where a walk under a cipher
+        // says the next begins, since it may have passed keys that hold
+        // nothing; or the least above the page's last: the last with a zero
+        // after it.
+        let next = match (over.or(on), self.bufs.items.last()) {
+            (Some(next), _) => next,
+            (None, Some(last)) => {
+                let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
+                next.push(0);
+                next
+            }
+            (None, None) => {
+                if borrowed {
+                    r.shared.readers.page_idle_at(r.own());
+                }
+                return self.end(Err(page_of_no_values()));
+            }
+        };
         // A rest, where nothing but cursors is in progress on the handle
         // (`Reader::only_cursors`).
         if r.only_cursors() {
@@ -1881,6 +1945,7 @@ impl Cursor<'_> {
         } else if borrowed {
             r.shared.readers.page_idle_at(r.own());
         }
+        self.next = Some(next);
         Ok(())
     }
 
@@ -2009,6 +2074,10 @@ pub(super) const RESTED: u32 = 1 << 29;
 /// The bits `Reader::depth` carries beside the depth.
 pub(super) const MARKS: u32 = MOVED | RESTED;
 
+/// The live table's log length, entries and watermark where a scan under
+/// `Isolation::Dirty` began (`Reader::since`).
+pub(super) type Begun = (usize, usize, u64);
+
 /// What a handle's reads see: the isolation, and under it the state, the
 /// bounds on the live table's log and entries, and the watermark, as
 /// `Reader::enter_by` takes them at an operation's start and `snapshot`
@@ -2117,6 +2186,10 @@ impl Drop for Reader {
             // clears (`zfootprint_track`).
             self.own().zcpages.store(0, AtomicOrdering::Relaxed);
             self.shared.readers.release(slot);
+        }
+        // Behind the slot, which the evictor may be waiting for.
+        if let (true, Some(p)) = (self.counted, self.shared.pager.as_ref()) {
+            p.leave();
         }
     }
 }

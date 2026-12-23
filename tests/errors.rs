@@ -425,6 +425,48 @@ fn a_misuse_is_not_damage() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The segment writer's refusals of a call it was made wrong: none is
+/// damage, which no file here has.
+#[test]
+fn a_segment_writers_misuse_is_not_damage() {
+    use supdb::{SegmentOptions, SegmentWriter};
+    let dir = scratch("writer-misuse");
+    std::fs::create_dir_all(&dir).unwrap();
+    let writer = |n: &str| SegmentWriter::create(&dir.join(n), &SegmentOptions::default()).unwrap();
+    type Wrong = fn(&mut SegmentWriter) -> supdb::Result<()>;
+    let wrong: [(&str, Wrong); 7] = [
+        ("increasing order", |w| {
+            w.put_one(b"k", b"v")?;
+            w.put_one(b"k", b"v")
+        }),
+        ("increasing order", |w| {
+            w.put_one(b"k", b"v")?;
+            w.begin(b"a")
+        }),
+        ("begin while", |w| {
+            w.begin(b"k")?;
+            w.begin(b"l")
+        }),
+        ("begin while", |w| {
+            w.begin(b"k")?;
+            w.put_one(b"l", b"v")
+        }),
+        ("end without begin", |w| w.end()),
+        ("65,535", |w| w.begin(&vec![b'k'; 1 << 16])),
+        ("65,535", |w| w.put_one(&vec![b'k'; 1 << 16], b"v")),
+    ];
+    for (i, (words, f)) in wrong.into_iter().enumerate() {
+        let e = f(&mut writer(&i.to_string())).expect_err(words);
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(e.to_string().contains(words), "{words}: {e}");
+    }
+    let mut w = writer("open");
+    w.begin(b"k").unwrap();
+    let e = w.finish(1).expect_err("a key still open");
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn dir_is_empty(dir: &std::path::Path) -> bool {
     std::fs::read_dir(dir).unwrap().next().is_none()
 }

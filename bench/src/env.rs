@@ -244,6 +244,43 @@ fn no_disk_under(link: &std::path::Path, depth: usize) -> bool {
 mod tests {
     use super::*;
 
+    /// An x86 host is told by its processor's flag where nothing names the
+    /// hypervisor. An ARM one has no such flag, and is told by its vendor or
+    /// its device tree, or not at all, which is not bare metal.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_guest_is_told_on_arm_as_on_x86() {
+        let of = |product: &str, vendor: &str, kind: &str, cpuinfo: &str, tree: &str, x86| {
+            let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
+            hypervisor(&Signs {
+                product: some(product),
+                vendor: some(vendor),
+                kind: some(kind),
+                cpuinfo: cpuinfo.into(),
+                tree: some(tree),
+                x86,
+            })
+        };
+        let flags = "processor : 0\nflags : fpu hypervisor sse2\n";
+        assert_eq!(of("", "", "", flags, "", true), "hypervisor");
+        assert_eq!(
+            of("PowerEdge", "Dell Inc.", "", "flags : fpu\n", "", true),
+            "none"
+        );
+        assert_eq!(
+            of("Virtual Machine", "Microsoft", "", "", "", false),
+            "hyper-v"
+        );
+        assert_eq!(of("", "", "xen", "", "", false), "xen");
+        assert_eq!(of("", "", "zvm", "", "", false), "hypervisor");
+        assert_eq!(of("m7g.xlarge", "Amazon EC2", "", "", "", false), "ec2");
+        assert_eq!(of("m7g.metal", "Amazon EC2", "", "", "", false), "none");
+        assert_eq!(of("", "", "", "", "linux,kvm", false), "kvm");
+        assert_eq!(of("", "", "", "", "acme,vmm", false), "hypervisor");
+        assert_eq!(of("Altra", "Ampere", "", "", "", false), "none");
+        assert_eq!(of("", "", "", "processor : 0\n", "", false), "unknown");
+    }
+
     /// A device under the kernel's virtual devices is RAM-backed by this
     /// test, a disk under its bus is not, and a name with no entry is not.
     #[test]
@@ -754,40 +791,96 @@ fn kernel() -> String {
 }
 
 /// `none` on bare metal, the hypervisor's name where the host gives one,
-/// `hypervisor` where it only says there is one.
+/// `hypervisor` where it only says there is one, and `unknown` where
+/// nothing says either way.
 #[cfg(not(target_os = "macos"))]
 fn virtualised() -> String {
-    // DMI names the product on most clouds and VMMs.
-    if let Some(p) = trimmed("/sys/class/dmi/id/product_name") {
-        let l = p.to_ascii_lowercase();
-        for (needle, name) in [
-            ("firecracker", "firecracker"),
-            ("kvm", "kvm"),
-            ("qemu", "qemu"),
-            ("vmware", "vmware"),
-            ("virtualbox", "virtualbox"),
-            ("hyper-v", "hyper-v"),
-            ("virtual machine", "hyper-v"),
-            ("xen", "xen"),
-            ("google compute engine", "gce"),
-            ("amazon ec2", "ec2"),
-        ] {
-            if l.contains(needle) {
-                return name.into();
-            }
-        }
+    let dmi = |f: &str| trimmed(&format!("/sys/class/dmi/id/{f}"));
+    hypervisor(&Signs {
+        product: dmi("product_name"),
+        vendor: dmi("sys_vendor"),
+        kind: trimmed("/sys/hypervisor/type"),
+        cpuinfo: read("/proc/cpuinfo").unwrap_or_default(),
+        tree: trimmed("/proc/device-tree/hypervisor/compatible"),
+        x86: cfg!(any(target_arch = "x86_64", target_arch = "x86")),
+    })
+    .into()
+}
+
+/// What a Linux host says of the machine it runs on.
+#[cfg(not(target_os = "macos"))]
+struct Signs {
+    /// DMI's product and vendor, which most clouds and VMMs name themselves
+    /// in.
+    product: Option<String>,
+    vendor: Option<String>,
+    /// What the kernel says it is a guest of.
+    kind: Option<String>,
+    cpuinfo: String,
+    /// The device tree's node of a hypervisor, which an ARM guest may have in
+    /// place of DMI.
+    tree: Option<String>,
+    x86: bool,
+}
+
+/// The hypervisor by a host's signs. An x86 processor says itself whether it
+/// is a guest's, by the `hypervisor` flag, so its absence is bare metal. An
+/// ARM one has no such flag: a guest there is told by its DMI or its device
+/// tree, and where neither names a hypervisor and no DMI names a machine at
+/// all, nothing was told.
+#[cfg(not(target_os = "macos"))]
+fn hypervisor(on: &Signs) -> &'static str {
+    let named = |s: &Option<String>, of: &[(&str, &'static str)]| {
+        let l = s.as_ref()?.to_ascii_lowercase();
+        Some(of.iter().find(|(needle, _)| l.contains(needle))?.1)
+    };
+    const PRODUCTS: [(&str, &str); 10] = [
+        ("firecracker", "firecracker"),
+        ("kvm", "kvm"),
+        ("qemu", "qemu"),
+        ("vmware", "vmware"),
+        ("virtualbox", "virtualbox"),
+        ("hyper-v", "hyper-v"),
+        ("virtual machine", "hyper-v"),
+        ("xen", "xen"),
+        ("google compute engine", "gce"),
+        ("amazon ec2", "ec2"),
+    ];
+    if let Some(h) = named(&on.product, &PRODUCTS).or_else(|| named(&on.kind, &PRODUCTS)) {
+        return h;
     }
-    if let Some(t) = trimmed("/sys/hypervisor/type") {
-        return t.to_ascii_lowercase();
+    if on.kind.is_some() {
+        return "hypervisor";
     }
-    let flags = read("/proc/cpuinfo").unwrap_or_default();
-    if flags
-        .lines()
-        .any(|l| l.starts_with("flags") && l.split_whitespace().any(|f| f == "hypervisor"))
-    {
-        return "hypervisor".into();
+    if on.x86 {
+        let flag =
+            |l: &str| l.starts_with("flags") && l.split_whitespace().any(|f| f == "hypervisor");
+        return if on.cpuinfo.lines().any(flag) {
+            "hypervisor"
+        } else {
+            "none"
+        };
     }
-    "none".into()
+    if let Some(h) = named(&on.tree, &PRODUCTS) {
+        return h;
+    }
+    if on.tree.is_some() {
+        return "hypervisor";
+    }
+    // EC2 names the size of the instance in the product, and its bare
+    // metal sizes end in `metal`.
+    if let Some(h) = named(&on.vendor, &PRODUCTS) {
+        let metal = |p: &String| p.contains("metal");
+        return match h {
+            "ec2" if on.product.as_ref().is_some_and(metal) => "none",
+            h => h,
+        };
+    }
+    if on.product.is_some() || on.vendor.is_some() {
+        "none"
+    } else {
+        "unknown"
+    }
 }
 
 #[cfg(target_os = "macos")]

@@ -180,7 +180,8 @@ pub mod reserve;
 #[cfg(target_family = "wasm")]
 pub mod wasmapi;
 
-/// What does not compile outside the crate, held by doctests.
+/// What does not compile outside the crate, and what a document outside it
+/// says does, held by doctests.
 #[cfg(doctest)]
 mod not_lent;
 
