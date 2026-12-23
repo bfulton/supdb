@@ -147,6 +147,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         let _op = db.op();
         assert!(db.r.state().segs_bare, "premise: and known to be");
     }
+    let op = db.op();
     let old = db.publish_writer(|cur| State {
         forms: Reader::forms_for(&cur.segs),
         forms_moved: std::sync::atomic::AtomicBool::new(false),
@@ -175,6 +176,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         layout: cur.layout.clone(),
     });
     db.published(old);
+    drop(op);
     let mut handed = 0;
     assert_eq!(db.scan(&key(1), 3, |_, _| handed += 1).unwrap(), 3);
     assert_eq!(handed, 0, "premise: counted, and nothing handed over");
@@ -1454,12 +1456,17 @@ fn a_scans_cursor_is_put_down_before_the_bounds_its_build_walks() {
 
 /// A settled store of `n` keys under a cipher.
 fn store_of_keys(name: &str, n: u32) -> Db {
+    store_of_keys_sealed_at(name, n, Options::default().seal_bytes)
+}
+
+fn store_of_keys_sealed_at(name: &str, n: u32, seal_bytes: usize) -> Db {
     let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
         Options {
             encryption: Encryption::Cipher(vault::tests::cipher(7)),
+            seal_bytes,
             ..Options::default()
         },
     )
@@ -1669,6 +1676,136 @@ fn a_writers_operation_beside_a_cursor_of_the_stores_holds_what_it_reads() {
         .unwrap();
 }
 
+/// A read that began beside a cursor and ends the handle's last operation,
+/// the cursor dropped in its callback, says of the handle what the move
+/// made while the cursor stood leaves it: a snapshot's pin is known to the
+/// quiet sweep for one, and holds nothing of a cipher's cache, and a
+/// snapshot released is neither.
+#[test]
+fn a_read_that_outlives_the_cursor_it_began_beside_settles_the_handles_move() {
+    for paged in [false, true] {
+        for release in [false, true] {
+            let what = format!("cipher {paged}, release {release}");
+            let mut db = if paged {
+                store_of_keys(&format!("outlives-{release}"), 200)
+            } else {
+                let dir = std::env::temp_dir().join(format!(
+                    "supdb-next-outlives-{release}-{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let mut db = Db::create(&dir, Options::default()).unwrap();
+                for i in 0..200 {
+                    db.put(&rest_key(i), &i.to_le_bytes());
+                }
+                db.commit().unwrap();
+                db
+            };
+            let r = db.reader().unwrap();
+            let slot = r.slot.unwrap();
+            let flagged = |r: &Reader| {
+                r.shared.write_counts[slot]
+                    .snapshot
+                    .load(AtomicOrdering::SeqCst)
+            };
+            if release {
+                r.snapshot();
+                assert!(flagged(&r), "{what}: premise");
+            }
+            let mut c = Some(r.cursor(b"", usize::MAX));
+            c.as_mut().unwrap().next_value().unwrap().unwrap();
+            db.put(&rest_key(0), b"later");
+            db.commit().unwrap();
+            if release {
+                r.release();
+            } else {
+                r.snapshot();
+            }
+            let mut calls = 0;
+            r.read_all(&rest_key(1), |_| {
+                calls += 1;
+                drop(c.take());
+            })
+            .unwrap();
+            assert_eq!(calls, 1, "{what}: premise");
+            assert_eq!(r.depth.get(), 0, "{what}");
+            assert!(r.moved_under.borrow().is_empty(), "{what}");
+            assert_eq!(flagged(&r), !release, "{what}: what the quiet sweep reads");
+            assert!(!r.snap_owed.get(), "{what}");
+            assert_eq!(r.page_snap.get(), paged && !release, "{what}");
+            if paged {
+                assert_eq!(held_from(&r).is_none(), !release, "{what}: the slot");
+            }
+            assert_eq!(
+                r.held.load(AtomicOrdering::Relaxed).is_null(),
+                release,
+                "{what}: the state held"
+            );
+        }
+    }
+}
+
+std::thread_local! {
+    /// The most of the writer's operations this thread had nested
+    /// (`nested`).
+    static DEEPEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One of the writer's operations begins, `deep` of them in progress with
+/// it (`Reader::enter_writer`).
+pub(super) fn nested(deep: u32) {
+    DEEPEST.set(DEEPEST.get().max(deep));
+}
+
+/// The writer's operations nest -- a commit seals, and the seal takes the
+/// live table -- and however deep they go the handle's depth stays under
+/// the marks it carries beside it, a cursor of the store's own that nobody
+/// ends beneath them included, and is known for a writer's.
+#[test]
+fn the_writers_nested_operations_reach_no_mark() {
+    for forgotten in [false, true] {
+        let mut db = store_of_keys_sealed_at(&format!("nested-{forgotten}"), 200, 4096);
+        if forgotten {
+            let mut c = db.cursor(b"", usize::MAX);
+            c.next_value().unwrap().unwrap();
+            std::mem::forget(c);
+        }
+        let marks = db.r.depth.get() & MARKS;
+        assert_eq!(marks, if forgotten { RESTED } else { 0 }, "premise");
+        let mut ops = Vec::new();
+        for deep in 1..RESTED / WRITER_OP {
+            ops.push(db.r.enter_writer());
+            assert_eq!(db.r.depth.get() & MARKS, marks, "{deep} deep");
+            assert_eq!(
+                db.r.depth_plain(),
+                deep * (1 + WRITER_OP) + u32::from(forgotten),
+                "{deep} deep"
+            );
+            assert!(db.r.depth_plain() >= WRITER_OP, "{deep} deep");
+        }
+        // One more would carry into the marks, and is caught at its start.
+        #[cfg(debug_assertions)]
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::mem::forget(db.r.enter_writer());
+        }))
+        .is_err());
+        for op in ops {
+            std::mem::forget(op);
+            db.r.leave_writer();
+        }
+        assert_eq!(db.r.depth.get(), marks | u32::from(forgotten));
+        // And as the store nests them: a commit that seals.
+        DEEPEST.set(0);
+        for i in 0..200 {
+            db.put(&rest_key(i), b"sealed");
+        }
+        db.commit().unwrap();
+        assert_eq!(DEEPEST.get(), 2);
+        db.flush().unwrap();
+        assert_eq!(db.r.depth.get(), marks | u32::from(forgotten));
+    }
+}
+
 /// Any number of cursors standing is no operation of the writer's
 /// (`WRITER_OP`): a scan inside another read's callback, whose settle looks
 /// up from its work, leaves the slot's word to the read whose callback it is.
@@ -1748,4 +1885,266 @@ fn a_cursor_past_the_most_a_handle_holds_is_refused() {
     r.cursors.set(cursors);
     drop(first);
     assert_eq!(r.depth.get(), 0);
+}
+
+/// A walk of a handle's operations drawn at random, held at every step to
+/// what the handle's slot, its marks and its isolation have to say.
+struct CountsWalk<'a, 'w> {
+    r: &'a Reader,
+    /// The store's writer, which commits inside the walk's callbacks; none
+    /// where the walk is of the store's own handle.
+    db: Option<&'w std::cell::RefCell<Db>>,
+    cursors: Vec<Cursor<'a>>,
+    rng: u64,
+    /// The epoch each call in progress was lent at, at the latest.
+    lent: Vec<u64>,
+    /// Each key's value now, and as the snapshot the handle was last asked
+    /// for took them.
+    now: Vec<u32>,
+    snap: Option<Vec<u32>>,
+    steps: u64,
+}
+
+impl CountsWalk<'_, '_> {
+    fn draw(&mut self, n: u64) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 11) % n
+    }
+
+    fn check(&self, at: &str) {
+        let (r, calls) = (self.r, self.lent.len() as u32);
+        let page = held_from(r);
+        assert_eq!(r.depth_plain(), calls + r.cursors.get(), "{at}: depth");
+        assert_eq!(
+            r.isolation_now() == Isolation::Snapshot,
+            self.snap.is_some(),
+            "{at}: asked"
+        );
+        if r.depth_plain() == 0 {
+            assert_eq!(r.depth.get(), 0, "{at}: a mark left");
+            assert!(
+                r.moved.get().is_none() && r.moved_under.borrow().is_empty(),
+                "{at}: a move left"
+            );
+            let snap = self.snap.is_some();
+            assert_eq!(
+                r.isolation.get() == Isolation::Snapshot,
+                snap,
+                "{at}: isolation"
+            );
+            assert_eq!(
+                (r.page_snap.get(), page.is_none()),
+                (snap, snap),
+                "{at}: the slot at rest"
+            );
+            assert!(!r.snap_owed.get(), "{at}: a snapshot owed");
+            if let Some(slot) = r.slot {
+                let said = r.shared.write_counts[slot]
+                    .snapshot
+                    .load(AtomicOrdering::SeqCst);
+                assert_eq!(said, snap, "{at}: the snapshot's flag");
+                let pin = r.own().epoch.load(AtomicOrdering::SeqCst);
+                assert_eq!(pin != u64::MAX, snap, "{at}: the pin");
+            }
+        } else if calls == 0 {
+            assert_eq!(page, None, "{at}: cursors alone hold nothing");
+        } else {
+            let page = page.expect("a call in progress with its slot saying it holds nothing");
+            let from = r.own().epoch.load(AtomicOrdering::SeqCst).max(page);
+            assert!(
+                from <= *self.lent.last().unwrap(),
+                "{at}: holds from {from}, lent at {:?}",
+                self.lent
+            );
+        }
+    }
+
+    /// `key`'s value where the walk knows what a read begun now sees.
+    fn want(&self, key: usize) -> Option<u32> {
+        match &self.snap {
+            Some(s) => Some(s[key]),
+            None => (self.r.depth.get() == 0).then(|| self.now[key]),
+        }
+    }
+
+    /// Inside a call's callback: what it was lent stands through what is
+    /// drawn there, and one in eight ends in a panic.
+    fn inside(&mut self, deep: u32, lent: &[&[u8]], more: bool, boom: bool) {
+        let epoch = self.r.shared.readers.epoch.load(AtomicOrdering::SeqCst);
+        self.lent
+            .push(self.lent.last().map_or(epoch, |&e| e.min(epoch)));
+        self.check("in a callback");
+        let copy: Vec<Vec<u8>> = lent.iter().map(|b| b.to_vec()).collect();
+        if more {
+            for _ in 0..self.draw(5) {
+                self.step(deep + 1);
+            }
+        }
+        for (a, b) in lent.iter().zip(&copy) {
+            assert_eq!(a, b, "bytes lent to a callback moved");
+        }
+        if boom {
+            std::panic::resume_unwind(Box::new(7u8));
+        }
+        self.lent.pop();
+    }
+
+    /// `f`, a call whose callback may end in the walk's own panic.
+    fn caught(&mut self, f: impl FnOnce(&mut Self)) {
+        let calls = self.lent.len();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        if let Err(e) = ran {
+            if !e.is::<u8>() {
+                std::panic::resume_unwind(e);
+            }
+            self.lent.truncate(calls);
+        }
+    }
+
+    fn step(&mut self, deep: u32) {
+        const KEYS: u64 = 3000;
+        self.steps += 1;
+        let r = self.r;
+        let k = self.draw(KEYS) as usize;
+        let key = rest_key(k as u32);
+        let want = self.want(k);
+        if self.draw(3) == 0 {
+            r.shared.readers.bump();
+        }
+        let boom = self.draw(8) == 0;
+        match self.draw(18) {
+            0..=2 if deep < 5 => self.caught(|w| {
+                r.read_all(&key, |v| {
+                    if let Some(want) = want {
+                        assert_eq!(v, want.to_le_bytes(), "key {k}");
+                    }
+                    w.inside(deep, &[v], true, boom);
+                })
+                .unwrap();
+            }),
+            3..=5 if deep < 5 => self.caught(|w| {
+                let (limit, mut i) = (1 + w.draw(4) as usize, 0);
+                r.scan(&key, limit, |key, v| {
+                    if let (Some(want), 0) = (want, i) {
+                        assert_eq!(v, want.to_le_bytes(), "key {k}");
+                    }
+                    w.inside(deep, &[key, v], i == 0, boom);
+                    i += 1;
+                })
+                .unwrap();
+            }),
+            6 | 7 if self.cursors.len() < 6 => {
+                let limit = [0, 1, 5, 1500, usize::MAX][self.draw(5) as usize];
+                self.cursors.push(r.cursor(&key, limit));
+            }
+            8 | 9 if !self.cursors.is_empty() => {
+                let i = self.draw(self.cursors.len() as u64) as usize;
+                for _ in 0..[1, 3, 1100][self.draw(3) as usize] {
+                    if self.cursors[i].next_value().unwrap().is_none() {
+                        break;
+                    }
+                }
+            }
+            10 | 11 if !self.cursors.is_empty() => {
+                let i = self.draw(self.cursors.len() as u64) as usize;
+                drop(self.cursors.swap_remove(i));
+            }
+            12 | 13 if r.slot.is_some() => {
+                let to = [Isolation::Latest, Isolation::Dirty, Isolation::Snapshot]
+                    [self.draw(3) as usize];
+                match (to, self.draw(2)) {
+                    // Kept where one stands.
+                    (Isolation::Snapshot, 0) => {
+                        r.snapshot();
+                        self.snap.get_or_insert_with(|| self.now.clone());
+                    }
+                    (Isolation::Latest, 0) => {
+                        let stood = r.isolation_now() == Isolation::Snapshot;
+                        r.release();
+                        assert!(!stood || r.isolation_now() == Isolation::Latest);
+                        self.snap = None;
+                    }
+                    // Taken again where one stands.
+                    _ => {
+                        r.set_isolation(to);
+                        self.snap = (to == Isolation::Snapshot).then(|| self.now.clone());
+                    }
+                }
+            }
+            14 | 15 => {
+                if let Some(db) = self.db {
+                    let v = self.now[k].wrapping_add(1 << 16);
+                    let land = self.draw(8) == 0;
+                    let mut db = db.borrow_mut();
+                    db.put(&key, &v.to_le_bytes());
+                    db.commit().unwrap();
+                    if land {
+                        db.flush().unwrap();
+                        db.settle().unwrap();
+                    }
+                    self.now[k] = v;
+                }
+            }
+            _ => assert_eq!(r.count(&key).unwrap(), 1),
+        }
+        self.check("after a step");
+    }
+}
+
+/// Whatever a caller does with a handle -- reads and scans nested in each
+/// other's callbacks, cursors made, stepped and dropped in any order and at
+/// any depth, the isolation set, commits and landings beside it, callbacks
+/// that panic -- the slot holds from the start of the calls in progress and
+/// says it holds nothing where cursors alone are, a snapshot reads what it
+/// took, and nothing is left on the handle once all of it has ended.
+#[test]
+fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
+    let env = |n: &str, d: u64| {
+        std::env::var(n)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(d)
+    };
+    let (from, to) = (env("WALK_FROM", 0), env("WALK_TO", 40));
+    let mut steps = 0;
+    for seed in from..to {
+        let mut db = store_of_keys(&format!("walk-{seed}"), 3000);
+        db.commit().unwrap();
+        let own = seed % 5 == 4;
+        let db = std::cell::RefCell::new(db);
+        let (theirs, writer);
+        let (r, db_of): (&Reader, _) = if own {
+            writer = db.borrow();
+            (&writer.r, None)
+        } else {
+            theirs = db.borrow().reader().unwrap();
+            (&theirs, Some(&db))
+        };
+        let mut w = CountsWalk {
+            r,
+            db: db_of,
+            cursors: Vec::new(),
+            rng: (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            lent: Vec::new(),
+            now: (0..3000).collect(),
+            snap: None,
+            steps: 0,
+        };
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..400 {
+                w.step(0);
+            }
+            w.cursors.clear();
+            w.check("at the end");
+        }));
+        if let Err(e) = ran {
+            eprintln!("seed {seed}, step {}", w.steps);
+            std::mem::forget(std::mem::take(&mut w.cursors));
+            std::panic::resume_unwind(e);
+        }
+        steps += w.steps;
+    }
+    assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
 }

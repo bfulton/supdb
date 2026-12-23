@@ -1836,6 +1836,7 @@ impl Maint {
         // The live table that replaces a handed one, made before the
         // publish: a block the kernel or the allocator will not give fails
         // the landing here, as a failed rank does, with nothing published.
+        self.r.reads_pinned();
         // SAFETY: this handle is pinned for its operation, as the publish
         // below reads the state.
         let live = std::sync::Arc::ptr_eq(
@@ -1906,6 +1907,7 @@ impl Maint {
     /// Whether `table` is the one a landing retires next: the oldest frozen
     /// table, or with none frozen the live one.
     pub(super) fn lands_next(&self, table: &std::sync::Arc<MemTable>) -> bool {
+        self.r.reads_pinned();
         // SAFETY: this handle is pinned for its operation, and a state is
         // freed only past every pinned slot.
         let st = unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) };
@@ -2494,6 +2496,7 @@ impl Maint {
         landed: Option<&std::sync::Arc<MemTable>>,
         fresh: Option<std::sync::Arc<MemTable>>,
     ) {
+        self.r.reads_pinned();
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap

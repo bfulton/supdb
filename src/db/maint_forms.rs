@@ -287,19 +287,18 @@ impl Maint {
                 }
             }
         }
-        // The rank reads the state (whether the store shares its live
-        // table), which the upkeep reads inside an operation.
         if returned == 0 {
             return false;
         }
-        let ranked = {
-            let _op = self.op();
-            !self
-                .shared
-                .fail_return_rank
-                .swap(false, AtomicOrdering::AcqRel)
-                && self.rank_before_publish(&segs).is_ok()
-        };
+        // The rank reads the state (whether the store shares its live
+        // table) and the publish the one it replaces, which the upkeep
+        // reads inside an operation.
+        let _op = self.op();
+        let ranked = !self
+            .shared
+            .fail_return_rank
+            .swap(false, AtomicOrdering::AcqRel)
+            && self.rank_before_publish(&segs).is_ok();
         if !ranked {
             for r in ready {
                 if let Some(l) = r.lazy.as_deref() {
@@ -308,8 +307,10 @@ impl Maint {
             }
             return false;
         }
-        self.publish_segs(segs);
+        // Before a reader can see it: whoever finds the segments returned
+        // finds them counted.
         self.shared.key_returns[0].fetch_add(returned, AtomicOrdering::Relaxed);
+        self.publish_segs(segs);
         true
     }
 
