@@ -6053,6 +6053,52 @@ fn no_script_takes_a_flag_only_gnus_tools_have() {
     assert!(read > 30, "{read} scripts read");
 }
 
+/// Every cargo line of the coverage run takes the cipher, without which the
+/// cipher's tests are no tests, and its ranges of the fuzz are the test
+/// group's.
+#[test]
+fn the_coverage_run_is_the_test_groups_with_the_cipher() {
+    let read = |p: &str| {
+        let sh = std::fs::read_to_string(root().join(p)).expect("a script reads");
+        let code = sh.replace("\\\n", " ");
+        (code.lines().map(str::trim))
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+    };
+    let cover = read("scripts/cover.sh");
+    let cargo: Vec<_> = (cover.iter())
+        .filter(|l| l.contains("cargo test "))
+        .collect();
+    assert_eq!(cargo.len(), 3, "{cargo:?}");
+    for l in cargo {
+        assert!(l.contains(" --features cipher "), "{l}");
+    }
+    let of = |lines: &[String], head: &str| {
+        let mut got: Vec<Vec<String>> = (lines.iter())
+            .filter_map(|l| l.strip_prefix(head))
+            .map(|l| {
+                let switches = l.split(' ').filter(|w| w.starts_with("ZFUZZ_"));
+                switches.map(str::to_string).collect()
+            })
+            .collect();
+        got.sort();
+        got
+    };
+    let check = read("scripts/check.sh");
+    let from = (check.iter().position(|l| l == "fuzz_ranges() {")).expect("fuzz_ranges");
+    let len = (check[from..].iter().position(|l| l == "}")).expect("its end");
+    let test = of(&check[from..from + len], "fuzz_seeds fuzz_range ");
+    assert_eq!(test.len(), 4, "{test:?}");
+    assert_eq!(of(&cover, "range "), test);
+    for held in [
+        "none=$(empty \"$target/run.log\")",
+        "python3 scripts/cover.py --entered \"$dir/functions.txt\" \"$dir/cover.lcov\" || return 1",
+    ] {
+        assert!(cover.iter().any(|l| l == held), "{held}");
+    }
+}
+
 /// The oldest Rust the crate builds with, as a reader of the usage guide
 /// is told it.
 #[test]
