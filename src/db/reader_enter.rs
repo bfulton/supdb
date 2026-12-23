@@ -314,7 +314,11 @@ impl Reader {
     /// (`paged_begin`), which the slot's own word says.
     #[inline(never)]
     pub(super) fn leave_slow(&self) {
-        if self.attn_open.get() & ATTN_LISTS != 0 && self.fs().log_gen.get() != self.state().gen {
+        // A cursor that stands may walk by the lists still.
+        if self.attn_open.get() & ATTN_LISTS != 0
+            && self.cursors.get() == 0
+            && self.fs().log_gen.get() != self.state().gen
+        {
             self.lists_end();
         }
         if self.attn.get() & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
@@ -341,14 +345,15 @@ impl Reader {
 
     /// What the next end is to compare with (`Reader::lists_at`), once this
     /// one's look is made: the state in hand, where the lists are all there
-    /// is to look at.
+    /// is to look at and no cursor held it off them (`Reader::leave_slow`).
     fn lists_looked(&self) {
         let open = self.attn_open.get() & (ATTN_ENDS | ATTN_LISTS);
-        self.lists_at.set(if open == ATTN_LISTS {
-            self.state().gen
-        } else {
-            LISTS_LOOK
-        });
+        self.lists_at
+            .set(if open == ATTN_LISTS && self.cursors.get() == 0 {
+                self.state().gen
+            } else {
+                LISTS_LOOK
+            });
     }
 
     /// Whether the outermost operation of a handle, at its end, read the
