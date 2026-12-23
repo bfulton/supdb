@@ -39,9 +39,17 @@ commit named with it, which `git fetch origin
   an ordered load and three hundred after a shuffled one, and slower than
   RocksDB's from 100,000 keys, or 30,000 after a shuffled load. A cold open of
   a closed store trails LMDB's at every size and RocksDB's from 30,000,
-  because it checks every key section (`Options::key_check`). A merge held at
-  its landing by the crash adds half again, and no test bounds an open's time
-  or its reads. Done when its phases are stamped, a recovery is in a bounded
+  because it checks every key section (`Options::key_check`). The check at first
+  read opens three to eleven times faster at ten million keys under 256 MiB and
+  then reads at 0.88 to 0.91 of the rate, and at 0.70 to 0.73 on the scrambled
+  A, B and C (`sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000
+  --reps 3 --arms supdb,supdb-keyatopen --passes
+  read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled,recover` at
+  `a863b79`, where it was the default). A merge held at its landing by the crash
+  adds half again, and no test bounds an open's time or its reads. Candidates:
+  reads verified from what the background verify read ahead, and an open that
+  checks the key section's headers and leaves the rest to a verify paced behind
+  the reads. Done when its phases are stamped, a recovery is in a bounded
   row, the check of an unnamed segment reads what it needs and not the whole
   file, and both opens read level with RocksDB's, growing with what the log
   holds and not with the store.
@@ -131,7 +139,10 @@ commit named with it, which `git fetch origin
   machine of sixteen cores or more, over a ladder that passes its last-level
   cache and its memory.
 - **The bounded figure across what it turns on.** The bounded rows hold stores
-  of 0.26 to 1.08 times their bound, of values that compress by half. Done
+  of 0.26 to 1.08 times their bound, of values that compress by half. At ten
+  times it Supdb is killed in the pass that updates beside a reader (`sh
+  bench/scripts/ooc.sh 348127232 --arms supdb --top 30000000 --bottom 30000000
+  --reps 1`, at `f4ea9119`). Done
   when the bounded roster is committed at twice the bound at ten million keys
   and at five and ten times it at thirty million, each at the suite's values
   and at values that do not compress.
@@ -169,6 +180,14 @@ commit named with it, which `git fetch origin
 
 ### Correctness and durability
 
+- **A partition's form history is lost when its segment returns to the plain
+  mapping.** Under `KeyCheck::AtFirstRead`, once every piece is verified
+  `Maint::key_check_return` publishes a new segment and attaches its form file
+  again. The attach and any damage met in it are counted twice, and the
+  partition's rebuild count starts over, so the cap of `ZREBUILDS` is not held
+  across the return. Done when that state is carried or the return waits for
+  it, and the form tests of `tests/zpages.rs` pass with the check at first read
+  as the default.
 - **A read-modify-write inside a read-modify-write's closure, through another
   handle, leaves the thread waiting on its own hold.**
   (`Options::shared_writers`, experimental.) The inner call clears the word

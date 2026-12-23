@@ -106,7 +106,7 @@ isolation is one of three:
 
 | `Isolation` | what a read sees | in standard terms |
 |---|---|---|
-| `Latest`, the default | every commit that returned before the read began, nothing staged; one read or scan sees one version throughout, and two may see two | read committed, with a snapshot per operation |
+| `Latest`, the default | every commit that returned before the read began, nothing staged; one read or scan sees one version throughout | linearizable beside one writer: a read or commit takes effect at one moment of its call |
 | `Snapshot` | the store as of `Reader::snapshot`, until `Reader::release` | snapshot isolation; a snapshot is a prefix of the commit order, so a read-only transaction over it is serializable, and may be stale |
 | `Dirty` | the writer's staged batch as well, which may yet be rolled back | read uncommitted |
 

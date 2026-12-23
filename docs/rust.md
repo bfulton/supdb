@@ -77,7 +77,8 @@ long it is, and it returns the number of keys it handed over.
 
 - A durable commit is one log append and one `fdatasync`: the WAL's, or, for
   keys that arrive above the store's greatest while the live table is empty,
-  by `append` or by `put`, the segment they are written into. Batches are atomic, and `Txn` builds one.
+  by `append` or by `put`, the segment they are written into. Batches are
+  atomic, and `Txn` builds one.
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size
   fails the commit that would have carried it. `rollback` drops what is
@@ -92,10 +93,10 @@ long it is, and it returns the number of keys it handed over.
   log. Reads go on, and the reopen replays every log no manifest covers.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
-  a machine's crash takes at most the last `n - 1` that returned. `Explicit` promises nothing
-  until `sync`, `flush` or `close`, and a crash of the process takes what
-  came after the last of those too. Under each, what a crash leaves is a
-  prefix of the commits, every one whole.
+  a machine's crash takes at most the last `n - 1` that returned. `Explicit`
+  promises nothing until `sync`, `flush` or `close`, and a crash of the process
+  takes what came after the last of those too. Under each, what a crash leaves
+  is a prefix of the commits, every one whole.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.
@@ -187,6 +188,12 @@ A mistake in a call is never reported as damage.
 Readers on other threads, beside the writer, with no lock between them: a
 `Reader` has the read API, reads whatever the writer has committed, and
 holds a snapshot when asked to.
+
+Beside the one writer, reads under `Isolation::Latest`, the default, are
+linearizable. A read sees every commit that had returned when it began, and
+never an older state than one a read that had ended by then saw, through
+whichever handle. A read or a scan is of one state, and the next may be of a
+newer one. A snapshot is taken as a read is made, and stays there.
 
 ```rust,no_run
 use supdb::{Db, Isolation, Options};

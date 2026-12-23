@@ -761,14 +761,17 @@ which not one engine cell was held within a tenth judged nothing, and fails
 as a check that did not run. So does a sitting that did not run, a row that
 holds a phase that did nothing, and a build paired with itself.
 
-**One suite is in both builds**, the head's committed `bench/`, so they
-differ in the engine alone. The comparators are then the control: an engine
+**One suite is in both builds**, so they differ in the engine alone
+(`one_suite`, `scripts/pair-gate.sh`): two suites over one engine read the
+shuffled load up to thirteen in a hundred slower. It is the head's committed
+`bench/` or, where that does not compile over the base's engine, the base's. The comparators are then the control: an engine
 cell whose interval is below one, but no lower than the lowest median of the
 comparators in its pass, is printed as *leaned* and judged neither way. Where
-the head's suite does not build over the base's engine, the base keeps its
-own, the read says so, and the ordered load of the arm that runs straight
-after a comparator that moved is withheld at that rung ([the
-counts](EVIDENCE.md#the-arm-after-a-redefined-comparator)).
+each suite compiles over its own engine alone, each build keeps its own, the
+read says so, and the ordered load of the arm that runs straight after a
+comparator that moved is withheld at that rung ([the
+counts](EVIDENCE.md#the-arm-after-a-redefined-comparator)). A duet, which has
+no comparator, does not run then.
 
 **Its red input runs first**: a build that reports its engine arms a tenth
 slower has to read worse (feature `liar`), and the head against itself has to

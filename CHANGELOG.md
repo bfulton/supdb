@@ -52,6 +52,14 @@ the open, and refuses a newer one by its version.
   implements `DerefMut`.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
+- A thread the system refuses is an error, or work done without it, and never a
+  panic. A panic of a store's own thread is raised once every thread of the
+  store has ended.
+- A merge or a promotion that fails leaves no file behind and is tried again,
+  and a damaged segment keeps only its own range from being merged. On a
+  filesystem without hard links a range is merged where it would have been
+  promoted.
+- A block that cannot be read fails the scan that reads it, and no commit.
 - `lz4_flex` is asked for without its `frame` feature, so a dependent builds
   one crate fewer.
 
@@ -64,6 +72,12 @@ the open, and refuses a newer one by its version.
 - `Blob::block_extents`, `Blob::block_table_bytes`,
   `blob::sparse_open_ranges_via`, `blob::sparse_fence_ranges_via` and
   `Reader::form_choices` are gone.
+
+### Fixed
+
+- A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
+  raised that far, reads back from a store opened under
+  `KeyCheck::AtFirstRead`, where it read as absent.
 
 ## 0.1.0 (2026-12-03)
 
