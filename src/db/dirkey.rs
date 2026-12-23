@@ -238,8 +238,8 @@ mod sha512 {
 
     fn compress(h: &mut [u64; 8], block: &[u8; 128]) {
         let mut w = [0u64; 80];
-        for (w, b) in w.iter_mut().zip(block.chunks_exact(8)) {
-            *w = b.iter().fold(0, |x, &b| x << 8 | u64::from(b));
+        for (w, b) in w.iter_mut().zip(block.as_chunks::<8>().0) {
+            *w = u64::from_be_bytes(*b);
         }
         for i in 16..80 {
             let (a, b) = (w[i - 15], w[i - 2]);

@@ -1181,7 +1181,7 @@ fn first_bound(dir: &Path) -> Result<u64> {
 /// marker has its name leaves the store under `from`. One whose words are
 /// that the new marker was written and not made durable leaves it under
 /// `to`, and a power loss may put it back under `from`: keep both keys, and
-/// ask [`cipher_key_id`](crate::cipher_key_id) which the marker names.
+/// ask `cipher_key_id` which the marker names.
 /// Asked again with the same two, this answers that `from` is wrong; asked
 /// from `to` to `to`, it writes the marker again and syncs it.
 pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
@@ -2935,7 +2935,7 @@ impl Vault {
     }
 
     /// A test's: the marker's bound as v0.1.0's marker leaves it.
-    #[cfg(all(test, feature = "cipher"))]
+    #[cfg(all(test, feature = "cipher", target_os = "linux"))]
     pub(crate) fn unbounded(&self) {
         self.bound.store(u64::MAX, Ordering::Relaxed);
     }
@@ -4388,7 +4388,7 @@ impl Vault {
 
     /// `log_begin` as v0.1.0 began a file, for a test of what this release
     /// makes of one: no link, and the wrap under the store's key itself.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cipher", target_os = "linux"))]
     pub(crate) fn log_begin_v2(&self, id: u64, kind: u8) -> Result<(LogCipher, Wrapped)> {
         let key = Key::draw()?;
         let wrapped = self.wrap_v2(&log_aad(id, kind), &key)?;

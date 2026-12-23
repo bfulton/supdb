@@ -574,7 +574,7 @@ pub(crate) struct One {
     fail_move: AtomicBool,
     /// A test's: the next reservation is cut short by a signal, as `tmpfs`
     /// answers one (`reserve`).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     interrupt: AtomicBool,
     /// A test's: run inside a file's sync, after the sync has read how
     /// many writes the file has had and before it returns, which is where
@@ -713,7 +713,7 @@ impl One {
             most: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             fail_move: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             interrupt: AtomicBool::new(false),
             #[cfg(test)]
             mid_sync: Mutex::new(None),
@@ -3079,6 +3079,7 @@ mod tests {
     }
 
     /// A reservation a signal cuts short is asked again.
+    #[cfg(target_os = "linux")]
     #[cfg(target_os = "linux")]
     #[test]
     fn a_reservation_a_signal_cuts_short_is_asked_again() {

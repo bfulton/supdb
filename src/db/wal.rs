@@ -403,6 +403,7 @@ pub(super) fn wal_header(kind: u8) -> [u8; 8] {
 #[derive(Clone, Copy)]
 pub(super) struct After {
     pub(super) link: vault::Link,
+    #[cfg(feature = "cipher")]
     pub(super) linked: bool,
 }
 
@@ -2833,6 +2834,7 @@ impl Wal {
         if id == l {
             *link = Some(After {
                 link: p,
+                #[cfg(feature = "cipher")]
                 linked: true,
             });
         } else if id > l {
