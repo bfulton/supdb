@@ -620,7 +620,11 @@ fn asked_for(l: &Line, workload: &str) -> Result<(), String> {
             ));
         }
     }
-    if a.deletes > 0 || a.commits != a.puts.div_ceil(commit) {
+    // Full commits and a last short one; and a mix that inserts commits those
+    // it holds where its count ends, a short one more (`run::one_mix`).
+    let least = a.puts.div_ceil(commit);
+    let most = least + u64::from(workload == MIX_E);
+    if a.deletes > 0 || !(least..=most).contains(&a.commits) {
         return Err(format!(
             "{} records put and {} deleted in {} commits, where a commit is {commit}",
             a.puts, a.deletes, a.commits
@@ -927,6 +931,8 @@ pub(crate) mod tests {
         assert_eq!(ok(MIX_A, of(5_200, 0, 4_800, 0, 48)), Ok(()));
         assert_eq!(ok(YCSB_A, of(5_000, 0, 5_000, 0, 5_000)), Ok(()));
         assert_eq!(ok(MIX_E, of(0, 9_450, 550, 0, 6)), Ok(()));
+        // 550 in five full ones and two short.
+        assert_eq!(ok(MIX_E, of(0, 9_450, 550, 0, 7)), Ok(()));
         assert_eq!(ok(UPDATES, of(0, 0, 150, 0, 2)), Ok(()));
         for (w, l, said) in [
             (MIX_A, of(5_260, 0, 4_740, 0, 48), "5260 gets of 10000"),
@@ -934,6 +940,8 @@ pub(crate) mod tests {
             (UPDATES, of(1, 0, 9_999, 0, 100), "1 gets of 10000"),
             (YCSB_A, of(5_000, 0, 5_000, 0, 50), "in 50 commits"),
             (MIX_A, of(5_000, 0, 5_000, 0, 5_000), "in 5000 commits"),
+            (MIX_E, of(0, 9_450, 550, 0, 8), "in 8 commits"),
+            (UPDATES, of(0, 0, 150, 0, 3), "in 3 commits"),
             (UPDATES, of(0, 0, 100, 1, 2), "100 puts of 101"),
         ] {
             let why = ok(w, l).err();

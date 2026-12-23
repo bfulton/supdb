@@ -30,7 +30,7 @@ const GAP: f64 = 40.0;
 const MARK: f64 = 12.0;
 const TICKS: usize = 120;
 /// The height a second with nothing done is under the least rate.
-const NOTHING: f64 = 8.0;
+const NOTHING: f64 = 12.0;
 const PLOT: f64 = W - LEFT - RIGHT;
 /// A panel's top, in means of the arm's own run: a second past it is drawn
 /// at it, and the panel says how many are.
@@ -245,25 +245,16 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
             .filter(|r| r.workload == workload && !r.killed)
     };
     let secs = all().map(|r| r.line.ops.len()).max().unwrap_or(1).max(1) as f64;
-    let steady: Vec<String> = (arms.iter())
-        .map(|a| {
-            let runs = runs_of(row, workload, a);
-            let of = || runs.iter().map(|r| Whole::of(&r.line));
-            let share = of().map(|w| w.under_half * 100.0).fold(0.0f64, f64::max);
-            let idle = of().map(|w| w.idle).max().unwrap_or(0);
-            format!("{} {share:.1}%, {idle} s", pretty(a))
-        })
-        .collect();
     let title = format!("{workload}: each engine's rate, second by second");
-    let context = match steady.is_empty() {
-        true => "No engine finished it here".into(),
-        false => format!(
-            "Seconds under half the mean rate, and the longest with nothing done: {}",
-            steady.join("; ")
-        ),
+    let context = match arms.is_empty() {
+        true => "No engine finished it here",
+        false => {
+            "Slow is a second under half its run's mean rate, and idle the longest stretch with \
+             nothing done"
+        }
     };
     let mut s = String::new();
-    head(&mut s, h, &title, &context, row);
+    head(&mut s, h, &title, context, row);
     text(&mut s, LEFT, TOP - 5.0, "start", MUTED, &store_said(row));
     let mut top = TOP + 10.0;
     let mut foot = top;
@@ -300,7 +291,12 @@ pub fn steadiness(row: &LongRow, workload: &str) -> Option<String> {
         text(&mut s, lx, top + 10.0, "start", col, pretty(arm));
         for (j, r) in runs.iter().take(4).enumerate() {
             let w = Whole::of(&r.line);
-            let said = format!("mean {}/s, worst {}", si(w.mean), si(w.worst as f64));
+            let said = format!(
+                "{}/s, {:.1}% slow, idle {} s",
+                si(w.mean),
+                w.under_half * 100.0,
+                w.idle
+            );
             text(
                 &mut s,
                 lx,
@@ -395,6 +391,12 @@ fn stands(standing: &moves::Standing) -> (String, String) {
         n => format!(", and was killed in {n}"),
     };
     let under = match best.median.is_finite() {
+        true if standing.whole == 1 => {
+            format!(
+                "The best of them, {name}, takes {:.2}x its time",
+                best.median
+            )
+        }
         true => format!(
             "The best of them, {name}, takes {:.2}x its time in the median run, {:.2}x at the \
              least and {:.2}x at the most{killed}",
@@ -428,8 +430,11 @@ pub fn moving(row: &LongRow) -> Option<String> {
     // What the panels cannot say: what is drawn, the mark under them, and
     // each run that has no line, killed.
     let mut notes = vec![match defaults.is_empty() {
-        true => "Operations a second of a held layout".to_string(),
-        false => "Operations a second, the default in blue over a held layout in grey".into(),
+        true => format!("Operations a second of a held layout, {}", store_said(row)),
+        false => format!(
+            "Operations a second, the default in blue over a held layout in grey, {}",
+            store_said(row)
+        ),
     }];
     if defaults.iter().any(|r| turned(r)) {
         let each = if defaults.len() > 1 {
@@ -470,7 +475,6 @@ pub fn moving(row: &LongRow) -> Option<String> {
     let (d0, d1) = (low.log10().floor(), top_rate.log10().ceil());
     let mut s = String::new();
     head(&mut s, h, &title, &under, row);
-    text(&mut s, LEFT + PLOT, 64.0, "end", MUTED, &store_said(row));
     for (i, arm) in panels.iter().enumerate() {
         let top = TOP + 14.0 + i as f64 * (PANEL + gap);
         let bottom = top + PANEL;
@@ -769,8 +773,8 @@ mod tests {
         let want = [0.25, 0.0, 0.0, 0.0, 1.0, 0.25].map(|v| foot - v * PANEL);
         let ys: Vec<f64> = got.iter().map(|p| p.1).collect();
         assert_eq!(ys, want);
-        assert!(svg.contains(">1 s past the top<") && svg.contains(">mean 200/s, worst 0<"));
-        assert!(svg.contains("nothing done: supdb 50.0%, 3 s<"), "{svg}");
+        assert!(svg.contains(">1 s past the top<"));
+        assert!(svg.contains(">200/s, 50.0% slow, idle 3 s<"), "{svg}");
         assert!(svg.contains(">merge, 1<"));
         let mut two = one.clone();
         two.run = 2;
@@ -845,6 +849,7 @@ mod tests {
             svg.contains(">0.50x the default&#39;s time<")
                 || svg.contains(">0.50x the default's time<")
         );
+        assert!(svg.contains(">The best of them, the compact form, takes 0.50x its time<"));
         // Runs with no layout beside them are not said to be won.
         let mut more = row(&[zpages(1, &[500, 20])]);
         more.runs.extend([base(2), base(3)]);
@@ -924,8 +929,11 @@ mod tests {
         // From ten to a thousand, over the axis.
         let grey = &lines(&svg, GREY)[0];
         let ys: Vec<f64> = grey.iter().map(|p| p.1).collect();
-        assert_eq!(ys, [top, foot, top, foot - 8.0 - 38.0]);
-        assert_eq!(lines(&svg, BLUE)[0][3].1, foot - 8.0);
+        assert_eq!(
+            ys,
+            [top, foot, top, foot - NOTHING - (PANEL - NOTHING) / 2.0]
+        );
+        assert_eq!(lines(&svg, BLUE)[0][3].1, foot - NOTHING);
         assert_eq!(grey[0].0, (x(0.5) * 10.0).round() / 10.0);
     }
 
