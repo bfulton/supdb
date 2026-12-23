@@ -6310,6 +6310,53 @@ fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
     std::fs::remove_dir_all(&at).expect("removed");
 }
 
+/// A test that waits for the processors to show a reordering asks for it
+/// neither under qemu nor in the cover group's build, whose counts between
+/// the pair's store and load hide it: the lines of `text` that ask by an
+/// attribute that does not say both.
+fn asked_under_cover(text: &str) -> Vec<usize> {
+    let lines: Vec<&str> = text.lines().collect();
+    (0..lines.len())
+        .filter(|&i| lines[i].contains("\"the processors never showed the pair's outcome\""))
+        .filter(|&i| {
+            let from = lines[..i]
+                .iter()
+                .rposition(|l| l.trim_start().starts_with("#[cfg("));
+            let attr = from.map_or(String::new(), |a| lines[a..i].concat());
+            // The attribute is the assertion's: no statement ends between.
+            attr.contains(';') || !attr.contains("not(any(supdb_emulated, supdb_cover")
+        })
+        .map(|i| i + 1)
+        .collect()
+}
+
+#[test]
+fn no_reordering_is_asked_for_in_the_cover_groups_build() {
+    let (mut asked, mut errs) = (0, Vec::new());
+    for (file, text) in sources(&root()) {
+        asked += text
+            .matches("the processors never showed the pair's outcome")
+            .count();
+        errs.extend(
+            asked_under_cover(&text)
+                .iter()
+                .map(|l| format!("{file}:{l}")),
+        );
+    }
+    assert!(errs.is_empty(), "asked for under cover: {errs:?}");
+    assert!(asked >= 9, "{asked} read");
+    let ask = "assert!(m > 0, \"the processors never showed the pair's outcome\");";
+    let kept = "#[cfg(not(any(supdb_emulated, supdb_cover)))]\n";
+    assert!(asked_under_cover(&format!("{kept}{ask}")).is_empty());
+    for bad in [
+        "",
+        "#[cfg(not(supdb_emulated))]\n",
+        &format!("{kept}let a = 1;\n"),
+    ] {
+        assert_eq!(asked_under_cover(&format!("{bad}{ask}")).len(), 1, "{bad}");
+    }
+}
+
 /// Every cargo line of the coverage run takes the cipher, without which the
 /// cipher's tests are no tests, and its ranges of the fuzz are the test
 /// group's.
@@ -6328,20 +6375,8 @@ fn the_coverage_run_is_the_test_groups_with_the_cipher() {
         .filter(|l| l.contains("cargo test "))
         .collect();
     assert_eq!(cargo.len(), 3, "{cargo:?}");
-    for l in &cargo {
+    for l in cargo {
         assert!(l.contains(" --features cipher "), "{l}");
-    }
-    // It leaves out the tests the sanitizers do for the same reason, and no
-    // other: each names a module the library has.
-    let left: Vec<&str> = (cargo.iter())
-        .flat_map(|l| l.split(" --skip ").skip(1))
-        .map(str::trim)
-        .collect();
-    assert_eq!(left.len(), 3, "{left:?}");
-    let asan = read("scripts/asan.sh").join("\n");
-    for l in left {
-        let named = l.replace("db::quiet_litmus::", "db::*litmus::");
-        assert!(asan.contains(&format!("\"lib::{named}*=$litmus\"")), "{l}");
     }
     let of = |lines: &[String], head: &str| {
         let mut got: Vec<Vec<String>> = (lines.iter())
