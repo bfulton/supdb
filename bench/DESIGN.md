@@ -297,8 +297,10 @@ mix A of the second family. At the end of each it records two quantities.
 
 An engine that maps its files is answered for by the second, and one that
 reads them into a cache of its own by the first, so they are read together.
-Both are recorded beside the
-bytes on disk, and neither is a cell or judged by the gate.
+The README's table gives each engine the two of one arm in one row, the pair
+with the greatest sum, at the largest store in memory and under each limit.
+Both are recorded beside the bytes on disk, and neither is a cell or judged by
+the gate.
 
 In memory the group's limit is the machine's memory. The run makes it for its
 memory passes and removes it at its end. A run has no cell of the page cache
