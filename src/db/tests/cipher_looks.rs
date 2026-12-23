@@ -1643,12 +1643,17 @@ fn a_scans_cursor_is_put_down_before_the_bounds_its_build_walks() {
 
 /// A settled store of `n` keys under a cipher.
 fn store_of_keys(name: &str, n: u32) -> Db {
+    store_of_keys_sealed_at(name, n, Options::default().seal_bytes)
+}
+
+fn store_of_keys_sealed_at(name: &str, n: u32, seal_bytes: usize) -> Db {
     let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
         Options {
             encryption: Encryption::Cipher(vault::tests::cipher(7)),
+            seal_bytes,
             ..Options::default()
         },
     )
@@ -1856,6 +1861,136 @@ fn a_writers_operation_beside_a_cursor_of_the_stores_holds_what_it_reads() {
     db.commit().unwrap();
     db.read_all(b"after", |_| assert!(held_from(&db.r).is_some()))
         .unwrap();
+}
+
+/// A read that began beside a cursor and ends the handle's last operation,
+/// the cursor dropped in its callback, says of the handle what the move
+/// made while the cursor stood leaves it: a snapshot's pin is known to the
+/// quiet sweep for one, and holds nothing of a cipher's cache, and a
+/// snapshot released is neither.
+#[test]
+fn a_read_that_outlives_the_cursor_it_began_beside_settles_the_handles_move() {
+    for paged in [false, true] {
+        for release in [false, true] {
+            let what = format!("cipher {paged}, release {release}");
+            let mut db = if paged {
+                store_of_keys(&format!("outlives-{release}"), 200)
+            } else {
+                let dir = std::env::temp_dir().join(format!(
+                    "supdb-next-outlives-{release}-{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let mut db = Db::create(&dir, Options::default()).unwrap();
+                for i in 0..200 {
+                    db.put(&rest_key(i), &i.to_le_bytes());
+                }
+                db.commit().unwrap();
+                db
+            };
+            let r = db.reader().unwrap();
+            let slot = r.slot.unwrap();
+            let flagged = |r: &Reader| {
+                r.shared.write_counts[slot]
+                    .snapshot
+                    .load(AtomicOrdering::SeqCst)
+            };
+            if release {
+                r.snapshot();
+                assert!(flagged(&r), "{what}: premise");
+            }
+            let mut c = Some(r.cursor(b"", usize::MAX));
+            c.as_mut().unwrap().next_value().unwrap().unwrap();
+            db.put(&rest_key(0), b"later");
+            db.commit().unwrap();
+            if release {
+                r.release();
+            } else {
+                r.snapshot();
+            }
+            let mut calls = 0;
+            r.read_all(&rest_key(1), |_| {
+                calls += 1;
+                drop(c.take());
+            })
+            .unwrap();
+            assert_eq!(calls, 1, "{what}: premise");
+            assert_eq!(r.depth.get(), 0, "{what}");
+            assert!(r.moved_under.borrow().is_empty(), "{what}");
+            assert_eq!(flagged(&r), !release, "{what}: what the quiet sweep reads");
+            assert!(!r.snap_owed.get(), "{what}");
+            assert_eq!(r.page_snap.get(), paged && !release, "{what}");
+            if paged {
+                assert_eq!(held_from(&r).is_none(), !release, "{what}: the slot");
+            }
+            assert_eq!(
+                r.held.load(AtomicOrdering::Relaxed).is_null(),
+                release,
+                "{what}: the state held"
+            );
+        }
+    }
+}
+
+std::thread_local! {
+    /// The most of the writer's operations this thread had nested
+    /// (`nested`).
+    static DEEPEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One of the writer's operations begins, `deep` of them in progress with
+/// it (`Reader::enter_writer`).
+pub(super) fn nested(deep: u32) {
+    DEEPEST.set(DEEPEST.get().max(deep));
+}
+
+/// The writer's operations nest -- a commit seals, and the seal takes the
+/// live table -- and however deep they go the handle's depth stays under
+/// the marks it carries beside it, a cursor of the store's own that nobody
+/// ends beneath them included, and is known for a writer's.
+#[test]
+fn the_writers_nested_operations_reach_no_mark() {
+    for forgotten in [false, true] {
+        let mut db = store_of_keys_sealed_at(&format!("nested-{forgotten}"), 200, 4096);
+        if forgotten {
+            let mut c = db.cursor(b"", usize::MAX);
+            c.next_value().unwrap().unwrap();
+            std::mem::forget(c);
+        }
+        let marks = db.r.depth.get() & MARKS;
+        assert_eq!(marks, if forgotten { RESTED } else { 0 }, "premise");
+        let mut ops = Vec::new();
+        for deep in 1..RESTED / WRITER_OP {
+            ops.push(db.r.enter_writer());
+            assert_eq!(db.r.depth.get() & MARKS, marks, "{deep} deep");
+            assert_eq!(
+                db.r.depth_plain(),
+                deep * (1 + WRITER_OP) + u32::from(forgotten),
+                "{deep} deep"
+            );
+            assert!(db.r.depth_plain() >= WRITER_OP, "{deep} deep");
+        }
+        // One more would carry into the marks, and is caught at its start.
+        #[cfg(debug_assertions)]
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::mem::forget(db.r.enter_writer());
+        }))
+        .is_err());
+        for op in ops {
+            std::mem::forget(op);
+            db.r.leave_writer();
+        }
+        assert_eq!(db.r.depth.get(), marks | u32::from(forgotten));
+        // And as the store nests them: a commit that seals.
+        DEEPEST.set(0);
+        for i in 0..200 {
+            db.put(&rest_key(i), b"sealed");
+        }
+        db.commit().unwrap();
+        assert_eq!(DEEPEST.get(), 2);
+        db.flush().unwrap();
+        assert_eq!(db.r.depth.get(), marks | u32::from(forgotten));
+    }
 }
 
 /// Any number of cursors standing is no operation of the writer's
