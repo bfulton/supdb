@@ -2578,6 +2578,70 @@ fn an_open_after_a_failed_sync_makes_the_range_and_the_pending_segment_again() {
     }
 }
 
+/// And of a run the open finishes as a piece: each sync the open makes of
+/// the run's file failed in turn, and of the piece's ordered index beside
+/// it. The next open holds every commit, and so does the one after a cut.
+#[test]
+fn a_run_whose_finish_failed_its_sync_is_finished_again_from_the_device() {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let opts = Options {
+        direct_ingest: true,
+        direct_puts: true,
+        seal_bytes: 1 << 20,
+        ..common::files(base())
+    };
+    for (file, kept) in [
+        ("direct-", false),
+        ("direct-", true),
+        ("ord-", false),
+        ("ord-", true),
+    ] {
+        let mut failed = 0;
+        for nth in 0.. {
+            let tag = &format!("{file}{kept}-{nth}");
+            let d = scratch(&format!("lost-finish-{tag}"));
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            for i in 0..400 {
+                db.put(&key(i), &[7; 100]);
+            }
+            db.commit().unwrap();
+            db.crash();
+            let mut at = 0;
+            s.fault(Box::new(move |w: &str, p: &Path| {
+                let of = matches!(w, "fsync" | "fdatasync") && named(p, file);
+                at += usize::from(of);
+                (of && at == nth + 1).then_some(libc::EIO)
+            }));
+            let first = Db::open(&d, opts.clone());
+            if s.faults() == 0 {
+                drop(first.expect(tag));
+                drop(s);
+                let _ = std::fs::remove_dir_all(&d);
+                break;
+            }
+            failed += 1;
+            assert!(first.is_err(), "{tag}: the open answers the failure");
+            if kept {
+                s.keep_pages();
+            }
+            let holds = |db: &Db| (0..400).all(|i| read_vec(db, &key(i)) == [[7; 100]]);
+            let mut db = Db::open(&d, opts.clone()).expect(tag);
+            assert!(holds(&db), "{tag}: after the failure");
+            db.sync().unwrap();
+            s.cut_now();
+            gone(db, &opts);
+            s.restore(Mode::Drop);
+            drop(s);
+            let db = Db::open(&d, opts.clone()).expect(tag);
+            assert!(holds(&db), "{tag}: after the cut");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        assert!(failed > 0, "premise: a sync of {file} failed");
+    }
+}
+
 /// A rotation that cannot rename the spare it took into place removes it, and the rotation made again goes on in a new file with
 /// every acknowledged commit.
 #[test]

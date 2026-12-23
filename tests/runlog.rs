@@ -4600,3 +4600,45 @@ fn a_batch_dropped_from_a_log_with_no_frames_leaves_no_gap_before_a_run() {
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
+
+/// The piece an open makes of a run in a partitioned store carries the last
+/// partition's fence, so that the partitions below it stand untouched when
+/// it is merged.
+#[test]
+fn a_run_an_open_took_is_a_piece_of_the_last_partition() {
+    let d = scratch("piece-last");
+    let opts = || Options {
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 1,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    for b in 0..4 {
+        ordered_batch(&mut db, b);
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = db.levels().0;
+    assert!(parts > 1, "premise: {parts} partitions");
+    db.hold_seal_landing(true);
+    ordered_batch(&mut db, 4);
+    db.crash();
+    let last = |d: &std::path::Path| -> String {
+        let of = names(d, "par-");
+        let open = of.iter().find(|n| n.ends_with("-.sup")).expect("the last");
+        open.split('-').nth(3).unwrap().to_string()
+    };
+    let mut db = Db::open(&d, inline(opts())).unwrap();
+    if !opts().one_file {
+        let pieces = names(&d, "pcs-");
+        assert_eq!(pieces.len(), 1, "{pieces:?}");
+        assert_eq!(pieces[0].split('-').nth(3).unwrap(), last(&d), "{pieces:?}");
+        assert!(names(&d, "seg-").is_empty());
+    }
+    db.settle().unwrap();
+    for b in 0..5 {
+        assert!(holds(&db, b), "batch {b}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
