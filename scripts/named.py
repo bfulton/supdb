@@ -27,6 +27,11 @@ rows and figures. `docs/design.md` is also held to its length, WORDS at
 most, and its table "The source by file" to naming each file under `src/`
 once and no file that is gone.
 
+Two more are held to what they repeat: `CITATION.cff` to the newest release
+`CHANGELOG.md` dates and to the licence and repository of `Cargo.toml`, and
+`THIRD-PARTY.md` to naming every crate the manifests of the crate and the
+suite depend on.
+
 Exit 0 green, 1 red.
 """
 import os
@@ -191,6 +196,29 @@ def check_length(name, text):
     return n, ([f"named: {name}: {n} words, past {WORDS}"] if n > WORDS else [])
 
 
+def check_citation(cff, log, manifest):
+    """The citation's version and date are the newest release's, and its
+    licence and repository the manifest's."""
+    said = dict(re.findall(r'^([\w-]+): *"?([^"\n]*?)"?$', cff, re.M))
+    toml = dict(re.findall(r'^([\w-]+) = "([^"]*)"$', manifest, re.M))
+    top = re.search(r"^## (\d+\.\d+\.\d+) \((\d{4}-\d\d-\d\d)\)$", log, re.M)
+    if not top:
+        return ["named: CHANGELOG.md: no release with a date"]
+    want = {"version": top[1], "date-released": top[2], "license": toml.get("license"), "repository-code": toml.get("repository")}
+    return [f"named: CITATION.cff: {k} is {said.get(k)}, not {v}" for k, v in want.items() if v is None or said.get(k) != v]
+
+
+def check_parts(text, manifests):
+    """Every crate a manifest depends on from outside this tree is named."""
+    names = set()
+    for m in manifests:
+        for table in re.findall(r"^\[(?:[^\]\n]*\.)?(?:dev-|build-)?dependencies\]\n(.*?)(?=^\[|\Z)", m, re.M | re.S):
+            names |= {n for n, how in re.findall(r"^([\w-]+) = (.*)$", table, re.M) if "path = " not in how}
+    if not names:
+        return ["named: THIRD-PARTY.md: the manifests name no dependency"]
+    return [f"named: THIRD-PARTY.md: `{n}` is not named" for n in sorted(names - set(spans(text)))]
+
+
 def tracked_source():
     ls = subprocess.run(("git", "ls-files", "-z"), capture_output=True, text=True, check=True)
     files, others = {}, []
@@ -252,6 +280,27 @@ def red():
     if spans("`a` <!-- `b` -->\n```\n`c`\n```\n") != ["a"]:
         print("named red: a span inside a comment or a code block is read", file=sys.stderr)
         return 1
+    log = "## Unreleased\n\n## 0.2.0 (2027-01-02)\n\n## 0.1.0 (2026-12-03)\n"
+    toml = '[package]\nlicense = "MIT"\nrepository = "https://a.b"\n'
+    cff = 'version: 0.2.0\ndate-released: 2027-01-02\nlicense: MIT\nrepository-code: "https://a.b"\n'
+    cites = [("a true citation", cff, log, 0), ("no dated release", cff, "## Unreleased\n", 1)]
+    cites += [(f"a citation with {a} for {b}", cff.replace(b, a), log, 1)
+              for a, b in (("0.1.0", "0.2.0"), ("2026-12-03", "2027-01-02"), ("ISC", "MIT"), ("a.c", "a.b"))]
+    for what, text, changes, want in cites:
+        got = len(check_citation(text, changes, toml))
+        if got != want:
+            print(f"named red: {what}: {got} lines, not {want}", file=sys.stderr)
+            return 1
+    deps = ['[dependencies]\none = "1"\nown = { path = ".." }\n\n[build-dependencies]\ntwo = "1"\n',
+            "[target.'cfg(x)'.dev-dependencies]\nthree = { version = \"1\" }\n[features]\nfour = []\n"]
+    for text, want in (("`one` `two`, `three`", 0), ("`one` `three`", 1), ("`one` `two`", 1), ("`two` `three` one", 1)):
+        got = len(check_parts(text, deps))
+        if got != want:
+            print(f"named red: the parts {text}: {got} lines, not {want}", file=sys.stderr)
+            return 1
+    if not check_parts("`one`", ["[package]\n"]):
+        print("named red: manifests with no dependency are let through", file=sys.stderr)
+        return 1
     print("named red: ok")
     return 0
 
@@ -272,6 +321,12 @@ def main():
         if name == DESIGN:
             words, over = check_length(name, text)
             bad += over + check_table(name, text, src)
+    held = {}
+    for p in ("CITATION.cff", "CHANGELOG.md", "Cargo.toml", "THIRD-PARTY.md", "bench/Cargo.toml"):
+        with open(p, encoding="utf-8") as f:
+            held[p] = f.read()
+    bad += check_citation(held["CITATION.cff"], held["CHANGELOG.md"], held["Cargo.toml"])
+    bad += check_parts(held["THIRD-PARTY.md"], (held["Cargo.toml"], held["bench/Cargo.toml"]))
     for line in bad:
         print(line, file=sys.stderr)
     if not bad:

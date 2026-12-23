@@ -10,9 +10,10 @@ specification.
 
 ```sh
 cd bench
-cargo build --release
+sh ../scripts/deps.sh                           # what every arm needs, FASTER's sources among it
+cargo build --release                           # about ten minutes and 5 GB the first time
 ./target/release/bench run --scale quick        # tens of minutes
-./target/release/bench run --scale full         # hours, on a quiet machine
+./target/release/bench run --scale full         # hours, and days past memory, on a quiet machine; `--top` stops it
 sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
@@ -22,7 +23,7 @@ sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB b
 ./target/release/bench cells --encrypted ROW     # a row of the encrypted roster
 ./target/release/bench readme --print ../README.md  # the README's results, from the rows it names
 ./target/release/bench machine                  # the host as a row records it
-python3 scripts/charts.py ROW OUT                # a printable set of one row's durable and buffered arms
+python3 scripts/charts.py ROW OUT                # a printable set of one row's durable and buffered arms; needs matplotlib
 sh scripts/pair.sh A B SIZE [ab options]          # two arms paired, a sitting in each order
 sh scripts/zram.sh -- pair.sh A B SIZE --bound BYTES --passes read  # the same in memory, for counts only; never a row
 ```

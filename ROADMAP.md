@@ -131,18 +131,29 @@ commit named with it, which `git fetch origin
   layout by more than a tenth in two sittings.
 - **Rows the defaults were not chosen on.** The rows behind the README's table
   are of consecutive numbers, which Supdb has a layout for, and of one
-  100-byte value a key. Done when a full row and both bounded rows of random
+  100-byte value a key, which it keeps inside the record. Done when a full row and both bounded rows of random
   ids, a row of 1 KB values and a release's held-out row are committed at the
   engine the README quotes, its results say what they read, and the rows of
   ids carry the counts that show RocksDB is a tree of levels (`sst_levels`,
   `appended_per_record`).
+- **The README's rows are older than the suite.** None holds `lmdb-writemap` or
+  `rocksdb-plain`, each comparator's form for a store all in memory. Its rows
+  of random ids are of older commits than its table's, and its row of the first
+  version is taken under a limit of five seconds on a mix, which the series
+  does not take. Done when rows of one commit hold the whole roster over
+  numbers and over ids, in memory and under a limit, and the first version's
+  row runs each mix in full.
+- **What the suite does not run.** No workload deletes a key or replays a trace
+  of a real application, and no row has several threads commit durably at once
+  (`--passes mixes-threaded` runs them and is kept out of the rows). Done when
+  each is a workload with a row, beside every comparator that can run it.
 - **A row from one dedicated machine.** The rows come from virtual machines of
   three CPU models, with no hardware counters and no more than three reader
   threads. Most of their stores in memory are smaller than the host's shared
   cache, and `full`, specified to reach 1.5 times the machine's memory, stops
   at three million keys. Done when a full row is taken on one dedicated
   machine of sixteen cores or more, over a ladder that passes its last-level
-  cache and its memory.
+  cache and, with no limit set on it, its memory.
 - **The bounded figure across what it turns on.** The bounded rows hold stores
   of 0.26 to 1.08 times their bound, of values that compress by half. At ten
   times it Supdb is killed in the pass that updates beside a reader (`sh
@@ -844,6 +855,10 @@ Work on what holds the engine, not on the engine itself.
   identical code, and the rule allows what that reads at; a sitting gives each
   arm every predecessor (`run::rep_order`); and each of the rest has a test
   that fails without it, a planted loss's among them.
+- **A release of the measured commit.** No tag names the commits the README's
+  rows were taken at, and a clone lacks them until it fetches the pull
+  requests' refs. Done when the owner has tagged and archived a release whose
+  commit the README's rows are of, and `CITATION.cff` cites it.
 - **A check that has run answers from its record.** Whether a tree was checked
   under another commit's name is read by hand. Done when each group is keyed by
   a hash of what it reads and exits with the recorded code where that key has
@@ -859,6 +874,10 @@ Work on what holds the engine, not on the engine itself.
   device. An open's time and a load's commit tail are judged; a commit tail that
   doubles is not resolved. Done when each has a check that has caught a planted slowdown and
   passes on code that did not move.
+- **The CPU an operation takes judges nothing.** The duet prints it and fails no
+  change by it. Done when one build has been read against itself over every
+  test (`bench/scripts/duet.py run --judge-cpu`), and the passes where that
+  reads level are judged.
 - **The scales are named for their size.** `bench run --scale quick` takes most
   of an hour, and `full` is also a length of `perf`. Done when they are `small`
   and `large`, and rows saved under the old names still read.

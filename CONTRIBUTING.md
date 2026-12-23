@@ -30,6 +30,9 @@ it where it has not.
 `cargo supdev setup profile` adds perf and valgrind. CI calls the same
 check script with the same group names, so what passes here passes there.
 
+A crate added to a manifest is named, with its licence, in
+[`THIRD-PARTY.md`](THIRD-PARTY.md), which the `lists` group holds.
+
 ## The suite
 
 `bench/` is the benchmark suite and its own cargo workspace. It measures
@@ -49,6 +52,11 @@ under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
 
 A row is kept or left out by whether the machine was disturbed, never by
 what it reads.
+
+A row names the commit it was taken at. Main is merged by squash, so a clone
+has that commit once it fetches the pull requests:
+
+    git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'
 
 ## How a change lands
 
