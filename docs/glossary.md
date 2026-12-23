@@ -141,7 +141,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 
 - **level-0 piece.** An L0 SSTable: a segment a seal wrote. It may overlap
   other pieces, and a Bloom filter guards it. Named `pcs-` where it was cut
-  at the partitions' fences, else `seg-` (`PieceWriter`).
+  at the partitions' fences or at the key section's limit, else `seg-`
+  (`PieceWriter`).
 - **tail.** The level-0 pieces, taken together. The merge keeps them few
   (`Options::l0_trigger`).
 - **partition.** An L1 SSTable: a segment a merge wrote, or a piece

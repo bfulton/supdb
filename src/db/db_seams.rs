@@ -2195,7 +2195,8 @@ impl Db {
         true
     }
 
-    /// A test's: every handle's shared write waits `micros` between taking
+    /// A test's: every handle's shared write waits `micros`, or until the
+    /// hold is lifted (0, or `Reader::release_shared_writes`), between taking
     /// the state and writing the live table it holds
     /// (`Options::shared_writers`), so that a freeze lands inside the write.
     #[cfg(feature = "testing")]
@@ -2614,12 +2615,17 @@ impl Db {
     /// lock, and the reopen is refused as a second open. The upkeep thread
     /// and the others that read the store's files end with it too, since
     /// a test may cut a file back once this returns, and so do the
-    /// threads of an encrypted store's registration (`vault::crash`);
+    /// threads of an encrypted store's registration (`vault::crash`), and
+    /// the handles' writes, each refused from here on (`end_writes`);
     /// the trim thread, which touches no file, runs on until the process
     /// ends.
     #[doc(hidden)]
     pub fn crash(self) {
         let me = std::mem::ManuallyDrop::new(self);
+        {
+            let _op = me.op();
+            me.end_writes();
+        }
         // A dead process's record of the guards it made goes with it: the
         // open after finds them on disk.
         vault::forget_guards(&me.dir);
@@ -2703,10 +2709,7 @@ impl Db {
 
     pub(super) fn close_inner(&mut self) -> Result<()> {
         {
-            // What is staged first: the tables made past it take no write,
-            // the writer's own included.
             let _op = self.op();
-            self.commit_staged()?;
             if self.mem().shared.is_some() {
                 self.mem().freeze_goes()?;
             }

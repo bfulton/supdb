@@ -403,6 +403,7 @@ Reader::live_settled	-	main #30-#33: a test seam or a counter: reads or sets the
 Reader::placed_live_probes	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::release_shared_closed	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::release_shared_grace	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::release_shared_writes	-	a test seam: lifts the hold of the handles' writes from a handle's thread, at no key, entry, block or step of an operation
 Reader::release_unshare	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::rewrite_holding	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::rewrites_made	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

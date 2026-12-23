@@ -1953,7 +1953,8 @@ impl Db {
     /// one, closed here, or the one writer's. The flag is stored before
     /// the table is closed, for a write that reads it closed to read. A
     /// write that read it open is not waited for: a close waits for it
-    /// (`close_shared`), and a drop, which keeps nothing of it, does not.
+    /// (`close_shared`), and a drop or a crash, which keeps nothing of it,
+    /// does not.
     pub(super) fn end_writes(&self) {
         self.shared.ended.store(true, AtomicOrdering::SeqCst);
         let mem = self.mem();
