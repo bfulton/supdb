@@ -1556,6 +1556,9 @@ mod store_lock_tests {
         // A: the lock of a creation that is refused, given back.
         let a = StoreLock::take(&dir).unwrap();
         a.give_back(&dir).unwrap();
+        // Held on the unlinked file until the creation has put back the
+        // rest of what it made.
+        drop(a);
         assert!(
             !dir.join(StoreLock::NAME).exists(),
             "the premise: the name unlinked"
