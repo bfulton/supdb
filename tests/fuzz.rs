@@ -241,9 +241,6 @@
 //!   lost a commit, and a range of the gate's length with none of one of
 //!   them fails. No draw of the seed's own moves.
 //! - `ZFUZZ_NOPUT=1`, `ZFUZZ_NOBURST=1`: no puts, or no ordered bursts.
-//! - `ZFUZZ_SEEDKEY=1`: the store's first write is a key of its own, and
-//!   one goes ahead of every write of the empty key, so that no write of
-//!   the empty key is the first of its memtable.
 //! - `ZFUZZ_VERBOSE=1`: print each seed's configuration, and at its end a
 //!   hash of its record's writes and events, which the draws alone decide,
 //!   so that two builds' streams are compared seed by seed.
@@ -303,16 +300,13 @@ const SWITCHES: &[(&str, Takes)] = &[
     ("ZFUZZ_OPTVARY", Takes::Flag),
     ("ZFUZZ_PIN_CFG", Takes::Number),
     ("ZFUZZ_POWER", Takes::Word(&["0", "1"])),
-    ("ZFUZZ_RECYCLE", Takes::Flag),
     ("ZFUZZ_ROLLBACK", Takes::Flag),
     ("ZFUZZ_SCANEVERY", Takes::Flag),
-    ("ZFUZZ_SEEDKEY", Takes::Flag),
     ("ZFUZZ_SEEDS", Takes::Numbers(u64::MAX)),
     ("ZFUZZ_SETTLEBUILDS", Takes::Flag),
     ("ZFUZZ_SETTLELATE", Takes::Flag),
     ("ZFUZZ_SHAPES", Takes::Numbers(KEY_SHAPES as u64 - 1)),
     ("ZFUZZ_SHARE", Takes::Word(&["1", "all"])),
-    ("ZFUZZ_SNAPS", Takes::Flag),
     ("ZFUZZ_SPARSE", Takes::Flag),
     ("ZFUZZ_STRIDE", Takes::Flag),
     ("ZFUZZ_SYNCVARY", Takes::Flag),
