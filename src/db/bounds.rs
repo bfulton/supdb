@@ -188,8 +188,8 @@ static BOUNDS: &[Bounds] = &[
         Number::Usize(&mut o.frozen_bytes)
     }),
     // A shared table's index is made whole for its cap, half of it in bytes
-    // and up to as much again for a power of two, and its pages are touched as it is made
-    // (`index_populated`).
+    // and up to as much again for a power of two, and its pages are touched
+    // as it is made (`index_populated`).
     b("shared_table_bytes", 0, 16 * GIB, |o| {
         Number::Usize(&mut o.shared_table_bytes)
     }),
@@ -281,10 +281,10 @@ pub(super) fn check(opts: &mut Options) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "testing")]
 impl Options {
     /// A test's: every number of the options by name, with the least and
     /// the most it may be.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn numbers() -> impl Iterator<Item = (&'static str, u64, u64)> {
         BOUNDS.iter().map(|b| (b.name, b.least, b.most))
@@ -292,6 +292,7 @@ impl Options {
 
     /// A test's: the number `name` set to `to`, or to the most its type
     /// holds, whatever its bounds.
+    #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn set_number(&mut self, name: &str, to: u64) {
         let b = BOUNDS.iter().find(|b| b.name == name);
