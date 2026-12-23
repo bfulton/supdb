@@ -21344,14 +21344,14 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     };
     // Values past the inline limit lie in blocks, and the reserve is then
     // what the merges' writers hold of their outputs as well: more than the
-    // cuts of every key, and no more than every record twice beside them.
+    // cuts of every key, and no more than every record three times beside them.
     let most = tops_of("room-top-blocks", (limit, others, kernel), 400)
         .iter()
         .map(|&(_, r)| r)
         .max()
         .unwrap();
     assert!(
-        most > 20_000 * 24 && most <= 20_000 * (24 + 2 * 64),
+        most > 20_000 * 24 && most <= 20_000 * (24 + 3 * 64),
         "a reserve of {most} bytes"
     );
     let base = at("room-top-base", limit, others, kernel);

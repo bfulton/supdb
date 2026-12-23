@@ -446,7 +446,7 @@ A segment (`seg-`, `par-` and `pcs-` files, and a finished run) is one file:
 | Region | Start | Length |
 |---|---|---|
 | Superblock page | 0 | 4096 |
-| Data blocks 0 to `m` − 1, in table order, unpadded | 4096 | each block's stored length |
+| Data blocks 0 to `m` − 1, in table order, each at its table offset, up to 7 zero bytes between two of them | 4096 | each block's stored length |
 | Zero padding | | to a multiple of 8 |
 | Key section, its checksum row last | `key_off` | superblock field 4 |
 | Data blocks `m` to the last, in table order, unpadded | right after the key section | each block's stored length |
@@ -454,7 +454,7 @@ A segment (`seg-`, `par-` and `pcs-` files, and a finished run) is one file:
 | Block table | `blk_off` | `16 + 96·nblocks` |
 | End of file | superblock field 12 | |
 
-Every segment a store writes has this order. `m` is 0, and `key_off` 4096, in a run and in a segment whose blocks, as it was written, never came to more than both its records and sixteen times the block size: this order is called *records first*. No field names `m`: a reader takes each region from its offset. Section 6.13 gives the other shapes a reader accepts.
+Every segment a store writes has this order. `m` is 0, and `key_off` 4096, in a run and in a segment whose blocks, as it was written, never came to more than both its records and the lesser of a mebibyte and sixteen times the block size: this order is called *records first*. No field names `m`: a reader takes each region from its offset. Section 6.13 gives the other shapes a reader accepts.
 
 ### 6.1 Superblock page
 
@@ -1150,7 +1150,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Gaps between key-section regions | 0 | ignored, under a checksum |
 | segment | Fence pad up to the next region | 0 | ignored, under a checksum |
 | segment | `Ext.last` | Set | used only to read the last value; not checked against the run |
-| segment | Zero pad before the block table | 0 | ignored, under the rule below |
+| segment | Zero pads between two blocks, before the key section and before the block table | 0 | ignored, under the rule below |
 | segment | Block entry `cap` | = `stored` | ignored, under the rule below |
 | segment | Block entry flags bit 0 | 0 | ignored, under the rule below |
 | segment | Block entry flags bits 3-7 | 0 | ignored, under the rule below |

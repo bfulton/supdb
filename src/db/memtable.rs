@@ -472,7 +472,7 @@ pub(super) fn room_reread(
     let Some(room) = shared.table_pool.2.as_ref() else {
         return;
     };
-    let reserve = merge_reserve(segs, opts.partition_limit());
+    let reserve = merge_reserve(segs, opts.partition_limit(), opts.merges_most());
     room.ordered(&mut || {
         let top = opts.room_top(
             &shared.table_pool,
