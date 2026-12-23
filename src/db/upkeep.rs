@@ -1936,6 +1936,11 @@ impl Db {
             heads_beside_copies: ld(&sh.heads_events[2]),
             merges_in_flight: sh.in_merge.load(AtomicOrdering::Acquire),
             merge_in_flight_bytes: sh.in_merge_bytes.load(AtomicOrdering::Acquire),
+            merges_put_off: ld(&sh.merges_put_off),
+            merge_put_off_for: match sh.merge_put_off_for.load(AtomicOrdering::Relaxed) {
+                0 => None,
+                code => Some(code),
+            },
             open_replayed_log_bytes: self.open_replayed[0],
             open_replayed_table_bytes: self.open_replayed[1],
             forms_rebased: ld(&sh.forms_rebased),

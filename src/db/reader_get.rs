@@ -193,16 +193,6 @@ impl Reader {
         }
     }
 
-    // The starvation lesson that shaped `merge_due`: EVERY range that is
-    // over its bound merges in one job, not just the worst. A per-range
-    // merge has to run once per range where the whole-store merge ran once,
-    // so picking a single range per seal starved it -- with sixteen ranges
-    // and one merge in flight, pieces accumulated faster than they were
-    // consumed and a read ended up walking ten of them. That starvation
-    // cost more than the whole-store rewrite it replaced (the canonical read
-    // comparison went from 0.846x to 0.561x), which is the measurement that
-    // produced the rule.
-
     pub(super) fn l0_len(&self) -> usize {
         self.segs().iter().filter(|s| s.level == 0).count()
     }

@@ -1977,7 +1977,10 @@ impl Db {
 
     /// End every value of `key` written before this point; later appends
     /// start fresh. Durable at the next `commit`, exactly like an append,
-    /// and reclaimed by the next merge that reaches the key. A deleted key
+    /// and reclaimed by the next merge that reaches the key: the store
+    /// merges a range on its own once enough pieces lie over it or its
+    /// deletes come to a quarter of its keys, and [`Db::flush`] merges
+    /// every range that holds a piece. A deleted key
     /// counts toward the store's greatest, so ordered appends go through
     /// the log, not a direct run, until they pass it. A key longer than
     /// [`MAX_KEY_LEN`] is refused as `append` refuses it.
@@ -2295,16 +2298,26 @@ impl Db {
     /// what those policies mean. A handle under `Isolation::Dirty` reads
     /// what is staged under every policy.
     ///
-    /// What the store does after a commit -- the seal at the threshold,
-    /// a finished seal's or merge's landing -- is no part of the commit,
-    /// and a failure of it does not fail the commit that came before it:
-    /// it is kept for the next `commit`, which answers it once and commits
-    /// nothing, as the first commit after a failure the segment work met
-    /// on its own does. So a store with a damaged segment that is due to be
-    /// merged, and nothing else due, refuses one commit for each seal that
-    /// lands. The block cache is upkeep a commit does too, and a failure of
-    /// that is no commit's: the read that needs the bytes answers it. A
-    /// failed
+    /// What the store does after a commit -- the seal at the threshold, a
+    /// finished seal's or merge's landing -- is no part of the commit, and
+    /// a failure of it does not fail the commit that came before it. It is
+    /// answered elsewhere:
+    ///
+    /// - By the next `commit`, once, which commits nothing: a seal that
+    ///   failed, or a merge that writes made due and that failed for
+    ///   anything but want of room. So a store with a damaged segment
+    ///   that is due to be merged, and nothing else due, refuses one commit
+    ///   for each seal that lands.
+    /// - By no commit, and only by the `settle` or the `flush` that waits
+    ///   for it: a merge that failed for want of room, which a later
+    ///   seal, scan, `flush` or `settle` makes again
+    ///   (`Stats::merges_put_off`); and any merge that opening the store
+    ///   began, or that followed from it.
+    ///
+    /// The block cache is upkeep a commit does too, and a failure of that is
+    /// no commit's: the read that needs the bytes answers it.
+    ///
+    /// A failed
     /// sync or barrier, a seal's step or a manifest slot's is the
     /// store's to keep (`SyncPolicy`, `Db::lost`): the commit that meets
     /// it, and every commit after it until the store is reopened, is

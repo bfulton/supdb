@@ -412,6 +412,9 @@ fn oracle_opts(z: bool, inline: bool, raw_tails: bool) -> Options {
             Options::default().inline_bytes
         },
         l0_trigger: 2,
+        // A partition a few keys long stands beside its neighbours, so the
+        // reads end over several whatever a landing met.
+        join_partitions: false,
         ..Options::default()
     };
     // The `z` store asks for the stride form under the stride switch, as

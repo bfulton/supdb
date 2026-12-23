@@ -63,7 +63,9 @@ fn write(w: &mut PieceWriter, rows: &Rows) -> Result<()> {
 /// one side to the other, and its file.
 fn written(path: &Path, o: &SegmentOptions, rows: &Rows, bounded: bool, lz4: bool) -> (usize, u64) {
     let mut w = PieceWriter::create(path, o, 0, 256).unwrap();
-    w.0.bounded = bounded;
+    if !bounded {
+        w.0.pending_blocks.holds = Holds::All;
+    }
     w.0.compress = lz4;
     let mut turns = 0u64;
     let mut was = None;
@@ -295,6 +297,12 @@ fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
                 w.value(v);
             }
             w.end_with(i % 97 == 5).unwrap();
+            // A turn takes the file back: a spread sync covers none of what
+            // is written there after it.
+            assert!(
+                w.0.out.synced <= w.0.out.written,
+                "round {round}, key {i}: more is synced than was written"
+            );
             turned += u64::from(was.is_some() && was != w.0.mode);
             was = w.0.mode;
         }

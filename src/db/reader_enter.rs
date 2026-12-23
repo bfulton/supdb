@@ -1719,8 +1719,9 @@ impl Reader {
     /// taking them all at once under a load merged twice as often and
     /// wrote a tenth more before the flush (the suite's shuffled load at
     /// ten million keys). Otherwise a range is selected when it holds at
-    /// least `threshold` pieces. `maybe_compact` uses the trigger as the
-    /// threshold; a flush uses one.
+    /// least `threshold` pieces, or pieces whose deletes are a share of its
+    /// partition's keys (`dead_due`). `maybe_compact` uses the trigger as
+    /// the threshold; a flush uses one.
     ///
     /// `every` names the ranges of every piece aligned to no live range,
     /// and without it of the first such piece alone. One function under
@@ -1747,15 +1748,18 @@ impl Reader {
     ) -> Vec<Fence> {
         let segs = self.segs();
         let l0 = &segs[segs.partition_point(|s| s.level > 0)..];
-        // The pieces aligned to each partition, and the partitions under
-        // the pieces aligned to none. Where `parts` are all of them, which
+        // The pieces aligned to each partition and the deletes in them, and
+        // the partitions under the pieces aligned to none. Where `parts` are all of them, which
         // tile the keys, such a piece is over one at least; of fewer, a
         // piece aligned to one left out is over none.
-        let mut held = vec![0usize; parts.len()];
+        let mut held = vec![(0usize, 0usize); parts.len()];
         let mut wide: Vec<std::ops::Range<usize>> = Vec::new();
         for s in l0 {
             match part_at(parts, &s.lo, &s.hi) {
-                Some(i) => held[i] += 1,
+                Some(i) => {
+                    held[i].0 += 1;
+                    held[i].1 += s.dels;
+                }
                 None => {
                     let under = fences_met(parts, &s.lo, &s.hi);
                     if under.is_empty() {
@@ -1773,7 +1777,9 @@ impl Reader {
         // such a key out, and the scans walk the store by merging until no
         // partition holds one.
         let mut due: Vec<bool> = if wide.is_empty() {
-            let trigger = |(p, n): (&std::sync::Arc<Seg>, &usize)| p.bare || *n >= threshold;
+            let trigger = |(p, &(n, dels)): (&std::sync::Arc<Seg>, &(usize, usize))| {
+                p.bare || n >= threshold || (dels > 0 && dead_due(dels, p.blob.keys()))
+            };
             parts.iter().zip(&held).map(trigger).collect()
         } else {
             vec![false; parts.len()]
@@ -1787,6 +1793,44 @@ impl Reader {
             .filter(|(_, due)| *due)
             .map(|(p, _)| (p.lo.clone(), p.hi.clone()))
             .collect()
+    }
+
+    /// Whether a range is so far behind its merges that a landing plans the
+    /// next whatever the store is doing: one that holds `deep` pieces, or
+    /// one due by its deletes. Out of line of the landings, which ask it
+    /// only where nothing else has them plan.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn range_behind(&self, deep: usize) -> bool {
+        let mut behind = false;
+        self.each_range(|p, pieces, dels| {
+            behind |= pieces >= deep || dead_due(dels, p.blob.keys());
+        });
+        behind
+    }
+
+    /// `f` of each partition, with the count of the pieces cut at its
+    /// fences and of the deletes they hold: one walk of the segments, each
+    /// piece found among the partitions by its lower fence.
+    fn each_range(&self, mut f: impl FnMut(&Seg, usize, usize)) {
+        let mut parts: Vec<(&Seg, usize, usize)> = self
+            .segs()
+            .iter()
+            .filter(|s| s.level > 0)
+            .map(|s| (&**s, 0, 0))
+            .collect();
+        debug_assert!(parts.windows(2).all(|w| w[0].0.lo < w[1].0.lo));
+        for s in self.segs().iter().filter(|s| s.level == 0) {
+            if let Ok(i) = parts.binary_search_by(|p| p.0.lo.cmp(&s.lo)) {
+                if parts[i].0.hi == s.hi {
+                    parts[i].1 += 1;
+                    parts[i].2 += s.dels;
+                }
+            }
+        }
+        for (p, pieces, dels) in parts {
+            f(p, pieces, dels);
+        }
     }
 
     /// The first of the partitions `segs[..np]` that may hold a key at or

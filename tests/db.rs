@@ -7219,6 +7219,11 @@ fn a_promotion_takes_no_piece_that_holds_a_key_with_no_value() {
             };
             let mut db = Db::create(&d, o.clone()).unwrap();
             let mut m = ScanModel::default();
+            // Keys enough that the deletes above are no share of them that
+            // has the range merged (`dead_due`).
+            for k in 0..64 {
+                m.append(&mut db, &format!("a-{k:05}"), &format!("v{k}"));
+            }
             for k in 0..4 {
                 m.append(&mut db, &key(k), &format!("v{k}"));
             }
@@ -8006,16 +8011,10 @@ fn a_store_that_shares_its_live_table_returns_its_segments_to_the_plain_mapping(
     };
     let mut db = Db::open(&d, o).unwrap();
     assert!(db.shares(), "the premise: the store shares on demand");
-    // The segments the open left to their reads: those still checked and
-    // those the upkeep's turns have returned since, read with no return
-    // between, since a return a millisecond after the open is one of them.
-    let lazy = loop {
-        let returned = db.key_check_counts()[0];
-        let checked = db.segments_checked_as_read();
-        if db.key_check_counts()[0] == returned {
-            break checked + returned;
-        }
-    };
+    // The open left every segment to its reads. Taken from what the store
+    // holds: the upkeep's turns return them from the open on, and publish a
+    // return before they count it.
+    let lazy = (db.levels().0 + db.levels().1) as u64;
     assert!(lazy > 0);
     // The return made by the upkeep's own turns, not inside the settle.
     wait_for_with(
@@ -12352,7 +12351,7 @@ fn a_wide_blocks_window_stops_at_the_scans_limit() {
         forms_copy_hot_wide: false,
         ..common::options()
     };
-    let mut db = Db::create(&d, opts).unwrap();
+    let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut m = ScanModel::default();
     let key = |k: u32| format!("key-{k:05}");
     for k in (0..600).step_by(3) {
@@ -12361,6 +12360,16 @@ fn a_wide_blocks_window_stops_at_the_scans_limit() {
     db.commit().unwrap();
     db.flush().unwrap();
     m.flushed();
+    // And none merged for the deletes it holds.
+    db.close().unwrap();
+    let mut db = Db::open(
+        &d,
+        Options {
+            compact: false,
+            ..opts
+        },
+    )
+    .unwrap();
     let tail = |k: u32| format!("key-00600x{k:04}");
     for round in 0..4u32 {
         for k in 0..1280u32 {
@@ -19518,7 +19527,7 @@ fn reader_handles_across_seals_see_every_value_once_and_in_order() {
 /// created only to be deleted, all committed and none sealed. The seal
 /// is landed by nothing but the settle, since the segment work is
 /// inline, so the reads below are made while it runs; and the table has
-/// a few megabytes of values and the seal syncs at every block, so the
+/// a few megabytes of values and the seal syncs at every piece, so the
 /// seal outlasts the writer's commits below by a wide margin -- only a
 /// writer's commit could land a finished seal under them. A table of a
 /// few hundred kilobytes did not: this disk's syncs are fast, and the

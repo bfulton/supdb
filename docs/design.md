@@ -225,12 +225,12 @@ A commit appends its batch to the log as frames, ends it with a commit
 frame, and, where the policy syncs, makes one `fdatasync`. Each record takes
 the next sequence number in one count for the store's whole history, so a
 manifest says what it covers with one number. The same writes go to the
-**live table**, the active memtable, which is a hash table.
+**live table**, the active memtable, a hash table.
 
-The log is laid in 4,096-byte pages. Each page begins with a header that
-names the sequence a sync had made durable when the page was begun. That
+The log is laid in 4,096-byte pages. Each begins with a header naming
+the sequence a sync had made durable when the page was begun. That
 tells damage from a torn tail at open: a commit that a header names was
-durable, so losing it is damage and the open refuses, while the last commit
+durable, so losing it is damage and the open refuses; the last commit
 may have been torn by the crash and ends the log before it.
 
 When the live table reaches the **seal threshold**, the commit freezes it,
@@ -250,7 +250,7 @@ durable manifest covers every record in it, and is kept to be written over
 as a later one (`Options::recycle_wal`).
 
 A **run of ordered ingest** is the path for keys that arrive above the
-store's greatest key with an inline value. They are already in their final
+store's greatest key with an inline value. They are in their final
 order, so a commit appends them to a segment open for append and syncs that
 file, and the log is not written. The keys wait in an ordered table in
 memory for reads and scans. When the run closes, its file joins level 0 as
@@ -262,29 +262,33 @@ manifest comes to cover is never written to the log.
 
 ## Compaction and routing
 
-Compaction, called a **merge** here, is what routes a read. It rewrites
-level-0 pieces, and the partitions under them, into new partitions cut to a
-target size (`Options::partition_bytes`, 64 MiB). A partition's boundary is
-a **fence**, a short prefix of the first key above it. The published version
-holds the fences in one array, so finding the one partition a key can be in
-is a search of memory.
+Compaction, called a **merge** here, routes a read. It rewrites level-0 pieces,
+and the partitions under them, into new partitions cut to a target size
+(`Options::partition_bytes`, 64 MiB). A partition's boundary is a **fence**, a
+short prefix of the first key above it. The published version holds the fences
+in one array, so a key's partition is found in memory.
 
 A partition's range is due for a merge when `Options::l0_trigger` (4) pieces
-lie over it. A merge takes ranges that are due, up to 64 MiB of partitions
-at a time, and leaves the rest of the store alone. `flush` merges every
-range that has a piece.
+lie over it, or deletes of a quarter of its keys. A merge takes due
+ranges, up to 64 MiB of partitions at a time. A seal's landing starts one,
+a merge's the next while the store is scanned, or a range holds eight pieces
+or is due by its deletes. `flush` merges every range with a piece.
 
 Pieces may overlap, so a read considers each piece over its key, newest
 first. Each has a blocked Bloom filter held in memory, of 10 bits a key and
 4 probes in one 64-byte block, so a piece without the key usually costs one
-cache line. Partitions carry no filter: any structure that is consulted on
-every lookup and grows with the number of keys pays a miss of its own, and
+cache line. Partitions carry no filter: it would cost each lookup a miss, and
 the fences have already said which file to read.
 
 Where pieces lie wholly above their partition's last key, they become
 partitions by rename. This is **promotion**. A piece holding a key whose
 last write is a delete is not promoted, since every record of a partition
 holds a value.
+
+An emptied partition gives its range to a neighbour by rename, and small ones
+are merged (`Maint::join_ranges`): under 128 KiB, or a 4096th of a store past
+512 MiB. A flushed store has none empty beside another, and at most sixteen
+small between two larger.
 
 A delete writes a tombstone, and so does a `put`, whose value lies above it.
 A read starts at the newest source with a tombstone for its key. A merge
@@ -351,32 +355,30 @@ four pieces beside each partition it rewrites, and writes both:
  bytes written per new byte  = 1 (log) + 1 (seal) + 1 + D / (4 T)     4.8 to 5.9
 ```
 
-These are key and value bytes, before the format's own overhead. Were `T`
-fixed, the factor would grow with the store. A leveled LSM-tree bounds it by
-adding levels; this one bounds it by growing the memtable, and so keeps the
-one level a read has to probe. Keys that take the run of ordered ingest are
+These are key and value bytes, before the format's own overhead. A leveled
+LSM-tree bounds the factor by adding levels; this one by growing the
+memtable, and so keeps the one level a read has to probe. Keys that take the run of ordered ingest are
 written once: the file a commit appends to is the file the partition keeps.
 
 The table stops growing when its records reach a quarter of the index's
 limit, 1 GiB (`MemTable::recs_bound`), and under a memory limit it is also
 sealed at its share of the room (`Options::room_top`). Past either point `T`
-stands still and the factor grows with the store. What the growing table
-costs is memory, and a log whose length, and so whose replay after a crash,
-follows the store's size.
+stands still and the factor grows with the store. The growing table costs
+memory, and a log whose replay after a crash follows the store's size.
 
 **Space.** A partition takes about 1.4 times its key and value bytes in the
 suite's shape (`DATA_PER_FILE`), most of the rest being the index. To that
-add the values that newer pieces supersede, until their range is merged; the
-outputs of a merge beside its inputs, until it lands; the log and one
+add the values that newer pieces supersede or delete, until their range is
+merged; the outputs of a merge beside its inputs, until it lands; the log and one
 retired file of it; and a compact form where one is built, which is a second
 copy.
 
 **A held snapshot** keeps every file, table and version that was retired
 after it was taken, until it is released. Rewriting the store under a
-snapshot therefore keeps the old store as well, in memory for what was in
-tables and on disk for what was in files. The writer never waits for it.
+snapshot therefore keeps the old store as well. The writer never waits for
+it.
 
-These are derived from the code. What the suite measures of them is
+What the suite measures of these is
 `device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
 `bytes_on_disk_per_byte` and `kept_disk_bytes_per_byte`
 ([`bench/DESIGN.md`](../bench/DESIGN.md)).

@@ -349,8 +349,8 @@ scan_at_probe::scans
 +land: supdb::db::Maint::maybe_compact_at 0.004
 +land: supdb::db::Maint::promote_ranges 0.0029
 +land: supdb::db::Maint::retire_segs 0.014
-+land: supdb::db::Maint::start_compact 0.0071
-+land: supdb::db::Reader::merge_due_in 0.0019
++land: supdb::db::Maint::start_compact 0.0078
++land: supdb::db::Reader::merge_due_in 0.0064
 +land: supdb::db::State::aligned_run 0.004
 +land: supdb::db::State::carry_published 0.0019
 +land: supdb::db::fences_met 0.0092
@@ -426,6 +426,24 @@ scan_at_probe::scans
 # read's end past the state it is of: a compare of two generations there
 # (`Reader::lists_stand`), and none for a handle that keeps no list.
 +shared_read_scanned: supdb::db::Reader::leave 5
+# A landing's look for neighbouring partitions to make one, so that a store
+# flushed in small batches keeps few, and its plan's for pieces whose deletes
+# make their range due.
++land: supdb::db::Maint::join_ranges 0.0119
+# A merge's start, two in the run: its options and its three boxes, which the
+# compiler leaves out of line of it.
++land: supdb::db::Maint::merge_opts 0.0016
++land: alloc::boxed::box_new_uninit 0.001
+# Once a segment: the path beside which a writer of its caller's puts the
+# blocks it holds past a bound, made and dropped, and once a piece, whether the
+# writer spreads its syncs, in either layout.
++seal: supdb::db::SegmentWriter::create 0.0013
++seal: core::ptr::drop_glue (over the engine) 0.0013
++commit_durable,commit_buffered: supdb::db::PieceWriter::create 0.0011
++commit_durable,commit_buffered: supdb::db::AlignedWriter::stream_flush 0.0012
+# A key's values asked against an extent's count ahead of its bytes, so that a
+# key of 2^30 values or more is cut into several extents and not refused.
++merge: supdb::db::SegmentWriter::end_with 4.09
 # A landing's walk of a segment lent by the piece asks for each record by the
 # record's own length, so that one longer than any window reads whole, and
 # answers a rank whose record does not read as damage and not as a key with no

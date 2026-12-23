@@ -31,7 +31,7 @@ fn the_writers_facts_are_the_walks() {
         facts.1,
         Tombs {
             any: true,
-            bare: true
+            dels: 455
         },
         "keys ended with a tombstone, some with no value"
     );
@@ -86,8 +86,33 @@ fn the_writers_facts_are_the_walks() {
             s = (s + crate::flatindex::SLOT_BYTES) & (mask * crate::flatindex::SLOT_BYTES);
         }
     }
-    assert_eq!((walked.tombs, walked.bare), (handed.tombs, handed.bare));
+    assert_eq!(
+        (walked.tombs, walked.bare, walked.dels),
+        (handed.tombs, handed.bare, handed.dels)
+    );
     assert!(walked.bare, "the walk found the records with no value");
+    // The ordered index's facts keep how many such records there are. A
+    // word no writer writes is no facts, and the records are read.
+    let facts = piece_facts(
+        handed.bloom.as_ref().unwrap(),
+        Tombs { any: true, dels: 3 },
+        0,
+    );
+    let read = |word: u64| {
+        let mut f = facts.clone();
+        f[16..24].copy_from_slice(&word.to_le_bytes());
+        let body = f.len() - 4;
+        let crc = crate::block::crc32(&f[..body]);
+        f[body..].copy_from_slice(&crc.to_le_bytes());
+        stored_facts(&f, 5000).map(|f| (f.1.any, f.1.dels))
+    };
+    assert_eq!(facts[16..24], (3u64 | 3 << 2).to_le_bytes());
+    assert_eq!(read(3 | 3 << 2), Some((true, 3)));
+    assert_eq!(read(2 | 5000 << 2), Some((false, 5000)));
+    assert_eq!(read(3), None);
+    assert_eq!(read(1), Some((true, 0)));
+    assert_eq!(read(1 | 3 << 2), None);
+    assert_eq!(read(3 | 5001 << 2), None);
     assert_eq!(
         walked.bloom.as_ref().unwrap().blocks,
         handed.bloom.as_ref().unwrap().blocks,

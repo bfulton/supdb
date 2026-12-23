@@ -20,6 +20,17 @@ pub(super) fn merge_refusal_named(
     vault::reworded(&e, format!("{e} (a merge {shape}, over {inputs} inputs)"))
 }
 
+/// The system's code where `e` says there was no room for what was asked, on
+/// the device, in a quota or in memory: a failure that may pass by itself.
+/// A failed sync is kept whatever its code, and is none.
+#[cold]
+#[inline(never)]
+pub(super) fn no_room(e: &std::io::Error) -> Option<i32> {
+    crate::error::raw_code(e)
+        .filter(|c| [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM].contains(c))
+        .filter(|_| !vault::is_sync_failure(e))
+}
+
 /// Whether `e` is a writer's refusal of a key section past its limit.
 pub(super) fn is_recs_refusal(e: &std::io::Error) -> bool {
     e.to_string().contains(RECS_REFUSED)
@@ -695,9 +706,10 @@ impl<'a> Slicer<'a> {
     }
 
     /// The slices, their fences and the count of keys pushed, or nothing
-    /// when no key was.
+    /// when no key was and no fence was given: a given fence is an input's
+    /// range, which the set that lands has to hold.
     pub(super) fn finish(mut self) -> Option<MergeSlices> {
-        if self.total == 0 {
+        if self.total == 0 && self.fences.is_none() {
             return None;
         }
         match self.fences {
@@ -2120,6 +2132,9 @@ pub(super) struct SealCounts {
     /// closed, promoted on their keys; for a test that asserts the arm.
     pub(super) promoted: AtomicU64,
     pub(super) promoted_open: AtomicU64,
+    /// Partitions that held no key and gave their range to a neighbour
+    /// (`Maint::fold_ranges`).
+    pub(super) ranges_given: AtomicU64,
     /// Seals a commit under the threshold started because no seal was
     /// writing (`Options::seal_idle`).
     pub(super) idle_seals: AtomicU64,

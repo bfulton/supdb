@@ -4881,14 +4881,24 @@ fn on_a_merge() -> bool {
 }
 
 /// A device out of space at each write in turn of a merge's outputs, a
-/// partition's or its index's: every commit goes on, the merge is made again
-/// once there is room, by a flush that answers `Ok`, and a power cut after
-/// it leaves every commit.
+/// partition's or its index's: every commit and every seal goes on, the merge
+/// is made again once there is room, by a flush that answers `Ok`, and a
+/// power cut after it leaves every commit. A flush that merges answers the
+/// refusal it waited for; one that leaves the merges to the background
+/// (`partition_on_flush` off) answers none, and the settle after it may.
 #[test]
 fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
+    full_at_a_merges_write("full-merge", true);
+    full_at_a_merges_write("full-merge-later", false);
+}
+
+fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
     const COMMITS: usize = 24;
-    let opts = common::files(base());
-    let d = scratch("full-merge");
+    let opts = Options {
+        partition_on_flush,
+        ..common::files(base())
+    };
+    let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     let (mut met, mut answered) = (0, 0);
     for k in 1.. {
@@ -4921,18 +4931,32 @@ fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
             db.commit()
                 .unwrap_or_else(|e| panic!("write {k}: commit {c}: {e}"));
             match c % 7 {
-                3 => told("a seal", db.seal()),
-                5 => told("a flush", db.flush()),
+                3 => db
+                    .seal()
+                    .unwrap_or_else(|e| panic!("write {k}: a seal: {e}")),
+                5 if partition_on_flush => told("a flush", db.flush()),
+                5 => db
+                    .flush()
+                    .unwrap_or_else(|e| panic!("write {k}: a flush: {e}")),
                 _ => (),
             }
         }
-        told("a flush", db.flush());
+        match partition_on_flush {
+            true => told("a flush", db.flush()),
+            // Who waits for the merges here.
+            false => {
+                db.flush()
+                    .unwrap_or_else(|e| panic!("write {k}: a flush: {e}"));
+                told("a settle", db.settle());
+            }
+        }
         let hit = s.faults() - faults;
         assert!(hit <= 1, "write {k}: one write refused, and {hit} were");
-        assert_eq!(
-            full, hit,
-            "write {k}: refused, and answered this many times"
+        assert!(
+            full <= hit,
+            "write {k}: {hit} refused, and answered {full} times"
         );
+        assert_eq!(db.stats().merges_put_off, hit, "write {k}: counted");
         db.flush()
             .unwrap_or_else(|e| panic!("write {k}: a flush with room again: {e}"));
         db.settle().unwrap();
@@ -4948,8 +4972,143 @@ fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
             break;
         }
     }
-    eprintln!("full-merge: {met} writes refused, {answered} answered by a call");
+    eprintln!("{name}: {met} writes refused, {answered} answered by a call");
     assert!(met > 3, "premise: a merge's writes were refused: {met}");
+    // Off, whether the settle is what meets it is the background's timing.
+    assert!(
+        answered > 0 || !partition_on_flush,
+        "premise: a flush met one"
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A write of a merge's outputs, a partition's or its index's.
+fn an_output(w: &str, p: &std::path::Path) -> bool {
+    writes_to(w) && (named(p, "par-") || named(p, "ord-"))
+}
+
+/// A store that leaves its merges to the background, each of a merge's calls
+/// that `hits` names refused with `code`, and the first call of its commits that
+/// answers: `None` once a merge was refused and `COMMITS` more were taken.
+/// With it the merges put off since that first refusal, and the seconds.
+fn refused_for_long(
+    d: &std::path::Path,
+    s: &cutfs::Session,
+    code: i32,
+    hits: impl Fn(&str, &std::path::Path) -> bool + Send + 'static,
+    publish_in_background: bool,
+) -> (Db, Option<supdb::Error>, u64, u64) {
+    const COMMITS: usize = 400;
+    let opts = Options {
+        partition_on_flush: false,
+        publish_in_background,
+        ..common::files(base())
+    };
+    let mut db = Db::create(d, opts).unwrap();
+    s.fault(Box::new(move |w, p| {
+        (on_a_merge() && hits(w, p)).then_some(code)
+    }));
+    let faults = s.faults();
+    let began = std::time::Instant::now();
+    let mut c = 0;
+    while s.faults() == faults {
+        assert!(began.elapsed().as_secs() < 60, "premise: a merge writes");
+        write(&mut db, c);
+        if let Err(e) = db.commit() {
+            return (db, Some(e), 0, 0);
+        }
+        c += 1;
+    }
+    let since = std::time::Instant::now();
+    for c in c..c + COMMITS {
+        write(&mut db, c);
+        if let Err(e) = db.commit() {
+            return (db, Some(e), 0, 0);
+        }
+    }
+    let put_off = db.stats().merges_put_off;
+    (db, None, put_off, since.elapsed().as_secs())
+}
+
+/// A device that stays full to every merge, a quota or the memory as well:
+/// each commit is taken, the merges refused are counted with the reason, and
+/// they are begun by the store's own clock and not by the commits. With room
+/// again the store merges, and the reason is gone.
+#[test]
+fn a_device_that_stays_full_to_the_merges_is_not_asked_at_every_commit() {
+    for code in [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM] {
+        let d = scratch(&format!("full-for-long-{code}"));
+        let s = cutfs::watch(&[&d]);
+        let (mut db, told, put_off, secs) = refused_for_long(&d, &s, code, an_output, true);
+        assert!(told.is_none(), "{code}: a commit answered {told:?}");
+        eprintln!("full-for-long {code}: {put_off} merges put off, {secs} s");
+        assert!(put_off > 0, "{code}: a refused merge is counted");
+        assert_eq!(db.stats().merge_put_off_for, Some(code));
+        assert!(put_off <= 4 + 2 * secs, "{code}: {put_off} in {secs} s");
+        s.fault(Box::new(|_, _| None));
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let after = db.stats();
+        assert!(after.merges_put_off >= put_off, "the count only goes up");
+        assert_eq!(after.merge_put_off_for, None, "a merge landed since");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A settle answers the merge it waits for that found no room, which the
+/// flush before it began and did not wait for. The store has no thread of its
+/// own here, so that nobody but the settle can be the one to join it.
+#[test]
+fn a_settle_answers_the_merge_it_waits_for_that_found_no_room() {
+    let d = scratch("full-settle");
+    let s = cutfs::watch(&[&d]);
+    let (mut db, told, _, _) = refused_for_long(&d, &s, libc::ENOSPC, an_output, false);
+    assert!(told.is_none(), "a commit answered {told:?}");
+    db.flush().unwrap();
+    let e = db.settle().expect_err("no room, and pieces to merge");
+    assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}");
+    s.fault(Box::new(|_, _| None));
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.stats().merge_put_off_for, None, "a merge landed since");
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A merge's sync that finds no room, as where a filesystem allocates late,
+/// is a failed sync, which the store keeps, and no merge put off.
+#[test]
+fn a_merges_sync_that_finds_no_room_is_kept_and_not_put_off() {
+    let d = scratch("full-sync");
+    let s = cutfs::watch(&[&d]);
+    let sync = |w: &str, _: &std::path::Path| w.contains("sync");
+    let (mut db, told, _, _) = refused_for_long(&d, &s, libc::ENOSPC, sync, true);
+    let e = told.expect("a commit answers it");
+    assert!(e.to_string().contains("until it is reopened"), "{e}");
+    let stats = db.stats();
+    assert_eq!((stats.merges_put_off, stats.merge_put_off_for), (0, None));
+    db.commit().expect_err("kept, and answered again");
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A merge's write that fails for anything but room is the next commit's to
+/// tell, and no merge put off.
+#[test]
+fn a_merges_failed_write_is_told_to_a_commit() {
+    let d = scratch("merge-eio");
+    let s = cutfs::watch(&[&d]);
+    let (db, told, _, _) = refused_for_long(&d, &s, libc::EIO, an_output, true);
+    let e = told.expect("a commit answers it");
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    let stats = db.stats();
+    assert_eq!((stats.merges_put_off, stats.merge_put_off_for), (0, None));
+    drop(db);
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -6145,6 +6304,239 @@ fn closed_store(name: &str, opts: &Options, n: usize) -> (PathBuf, Vec<(String, 
     drop(db);
     let files = files_of(&d);
     (d, files)
+}
+
+/// A range the deletes emptied given to the partition above it, or, where
+/// it is the last, to the one below, cut before every step from the open
+/// before the delete: whatever the cut, the store opens with the keys it
+/// had or, once the delete's commit returned, without the deleted ones,
+/// takes a commit and a flush, and then has no empty partition. In a store
+/// of files, cuts are taken before the new name's link, the slot's write
+/// that names it and the old name's removal.
+#[test]
+fn every_step_of_a_range_given_to_a_neighbour_holds_the_store() {
+    let plain = [("files", base()), ("one", one(base()))];
+    let coded = ciphered([("enc-files", base()), ("enc-one", one(base()))]);
+    for (arm, opts) in plain.into_iter().chain(coded) {
+        for last in [false, true] {
+            // Each part of the store one table and one partition.
+            let opts = Options {
+                seal_bytes: 64 << 10,
+                partition_bytes: Some(64 << 10),
+                ..opts.clone()
+            };
+            given_ranges_cuts(&format!("give-{arm}-{last}"), &opts, last);
+        }
+    }
+}
+
+fn given_ranges_cuts(name: &str, opts: &Options, last: bool) {
+    const N: usize = 600;
+    let key = |i: usize| format!("key-{i:05}").into_bytes();
+    let gone = if last { 400..N } else { 200..400 };
+    let d = scratch(name);
+    let found = {
+        let off = Options {
+            join_partitions: false,
+            ..opts.clone()
+        };
+        let mut db = Db::create(&d, off).unwrap();
+        for part in 0..3 {
+            for i in part * 200..(part + 1) * 200 {
+                db.append(&key(i), b"value");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels(), (3, 0), "{name}: premise");
+        drop(db);
+        files_of(&d)
+    };
+    let s = cutfs::watch(&[&d]);
+    // Whether the delete's commit returned before the cut.
+    let run = |s: &cutfs::Session| -> bool {
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        for i in gone.clone() {
+            db.delete(&key(i));
+        }
+        db.commit().unwrap();
+        let acked = !s.taken();
+        db.flush().unwrap();
+        let parts = db.partition_ranges();
+        assert_eq!(parts.len(), 2, "{name}: premise: the range was given");
+        s.cut_now();
+        drop(db);
+        acked
+    };
+    lay(&d, &found);
+    s.restore(Mode::Drop);
+    let before = s.steps();
+    run(&s);
+    let total = s.steps() - before;
+    assert!(total > 10, "{name}: {total} steps");
+    let mut cuts = Vec::new();
+    for at in 1..=total + 1 {
+        for mode in [Mode::Drop, Mode::Tear(at * 131)] {
+            s.restore(Mode::Drop);
+            lay(&d, &found);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            let acked = run(&s);
+            let cut = s.cut_step();
+            s.restore(mode);
+            let what = format!("{name}: cut before step {at} ({cut:?}), {mode:?}");
+            cuts.extend(cut.map(|c| c.1));
+            let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let held = |db: &Db| -> Vec<usize> {
+                (0..N)
+                    .filter(|&i| !read_vec(db, &key(i)).is_empty())
+                    .collect()
+            };
+            let all: Vec<usize> = (0..N).collect();
+            let without: Vec<usize> = all.iter().copied().filter(|i| !gone.contains(i)).collect();
+            let got = held(&db);
+            assert!(
+                got == without || (!acked && got == all),
+                "{what}: {} keys, the delete acknowledged {acked}",
+                got.len()
+            );
+            db.append(b"key-99999", b"after");
+            db.commit().unwrap();
+            db.flush().unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(held(&db), got, "{what}: after a flush");
+            let empty = db.partition_ranges().iter().filter(|p| p.keys == 0).count();
+            assert_eq!(empty, 0, "{what}");
+            drop(db);
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    eprintln!("{name}: {total} steps");
+    if !opts.one_file && name.starts_with("give-files") {
+        for call in ["link", "write", "unlink"] {
+            assert!(
+                cuts.iter().any(|c| c.contains(call)),
+                "{name}: no cut before a {call}: {cuts:?}"
+            );
+        }
+    }
+}
+
+/// A settle that merges range after range, each due by its deletes, cut
+/// before every step of the settle: whatever the cut, the store opens
+/// without the deleted keys and with the rest, and a settle of it then
+/// leaves no range due. Cuts are taken before the writes of its slots.
+#[test]
+fn every_step_of_a_settle_that_merges_what_deletes_made_due_holds_the_store() {
+    let plain = [("files", base()), ("one", one(base()))];
+    let coded = ciphered([("enc-files", base()), ("enc-one", one(base()))]);
+    for (arm, opts) in plain.into_iter().chain(coded) {
+        let opts = Options {
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(64 << 10),
+            // No range due by its count of pieces, and a merge a range.
+            l0_trigger: 64,
+            merge_bytes_cap: 1,
+            merge_parallel: 1,
+            merge_parallel_quiet: 0,
+            join_partitions: false,
+            ..opts
+        };
+        settled_cuts(&format!("dead-{arm}"), &opts);
+    }
+}
+
+fn settled_cuts(name: &str, opts: &Options) {
+    const N: usize = 400;
+    let key = |i: usize| format!("key-{i:05}").into_bytes();
+    let gone = |i: usize| !i.is_multiple_of(10);
+    let d = scratch(name);
+    let found = {
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for part in 0..2 {
+            for i in part * 200..(part + 1) * 200 {
+                db.append(&key(i), b"value");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels(), (2, 0), "{name}: premise");
+        drop(db);
+        files_of(&d)
+    };
+    let s = cutfs::watch(&[&d]);
+    // Whether the deletes' commit returned before the cut, and the step the
+    // settle began at.
+    let run = |s: &cutfs::Session| -> (bool, usize) {
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        for i in (0..N).filter(|&i| gone(i)) {
+            db.delete(&key(i));
+        }
+        db.commit().unwrap();
+        let acked = !s.taken();
+        let merges = db.seal_waits().merges;
+        db.hold_merge_start(true);
+        db.seal().unwrap();
+        common::wait_for("a merge held at its start", || {
+            db.stats().merges_in_flight == 1
+        });
+        let at = s.steps();
+        db.hold_merge_start(false);
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (2, 0), "{name}: premise: no piece left");
+        let merged = db.seal_waits().merges - merges;
+        assert_eq!(merged, 2, "{name}: premise: a merge a range");
+        s.cut_now();
+        drop(db);
+        (acked, at as usize)
+    };
+    lay(&d, &found);
+    s.restore(Mode::Drop);
+    let before = s.steps();
+    let (_, settle) = run(&s);
+    let total = s.steps() - before;
+    assert!(total > 10, "{name}: {total} steps");
+    let settle = settle - before as usize;
+    let mut slots = 0;
+    for at in settle as u64..=total + 1 {
+        for mode in [Mode::Drop, Mode::Tear(at * 131)] {
+            s.restore(Mode::Drop);
+            lay(&d, &found);
+            s.restore(Mode::Drop);
+            s.cut_at(at);
+            let (acked, _) = run(&s);
+            let cut = s.cut_step();
+            s.restore(mode);
+            let what = format!("{name}: cut before step {at} ({cut:?}), {mode:?}");
+            if cut.is_some_and(|c| c.1.contains("manifest")) {
+                slots += 1;
+            }
+            let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let held = |db: &Db| -> Vec<usize> {
+                (0..N)
+                    .filter(|&i| !read_vec(db, &key(i)).is_empty())
+                    .collect()
+            };
+            let all: Vec<usize> = (0..N).collect();
+            let without: Vec<usize> = all.iter().copied().filter(|&i| !gone(i)).collect();
+            let got = held(&db);
+            assert!(
+                got == without || (!acked && got == all),
+                "{what}: {} keys, the deletes acknowledged {acked}",
+                got.len()
+            );
+            // What the log replayed sealed, as it was before the cut.
+            db.seal().unwrap_or_else(|e| panic!("{what}: {e}"));
+            db.settle().unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(held(&db), got, "{what}: after a settle");
+            assert_eq!(db.levels().1, 0, "{what}: a range still due");
+            drop(db);
+        }
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    eprintln!("{name}: {total} steps, the settle from {settle}, {slots} cuts at a slot");
+    assert!(slots > 0, "{name}: no cut before a slot of the settle's");
 }
 
 /// A store whose marker is of v0.1.0's layout has it written anew at its

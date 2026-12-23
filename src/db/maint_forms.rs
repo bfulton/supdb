@@ -235,7 +235,7 @@ impl Maint {
                     b,
                     Tombs {
                         any: old.tombs,
-                        bare: old.bare,
+                        dels: old.dels,
                     },
                 )
             });

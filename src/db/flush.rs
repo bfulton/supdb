@@ -1272,10 +1272,16 @@ impl Db {
         Ok(())
     }
 
-    /// Wait for whatever seal and merge are in flight, starting nothing new
-    /// (a joined seal may still trigger a merge when compaction is on and
-    /// the level-0 count says so). For an experiment that wants a store in a
-    /// known shape before it measures.
+    /// Wait for whatever seal and merge are in flight, and merge every range
+    /// due by the deletes sealed over it, so that a store that stands still
+    /// after it holds none of their dead values. Nothing else is started (a
+    /// joined seal may still trigger a merge when compaction is on and the
+    /// level-0 count says so), and what is in memory is not sealed. For an
+    /// experiment that wants a store in a known shape before it measures.
+    ///
+    /// An `Ok` leaves no range due: as long as one is and cannot be merged,
+    /// for a full disk or a damaged segment, every settle tries it and
+    /// answers why, and reads, commits and flushes elsewhere go on.
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
     /// of the settle that meets it and of every settle after it until the
@@ -1577,7 +1583,9 @@ impl Db {
     /// and what was owed is scheduled and lands before it returns. A store
     /// dropped before that landing, without its `close`, joins the merge,
     /// lands nothing of it and drops what was owed; the next open removes
-    /// the merge's outputs, which no manifest names.
+    /// the merge's outputs, which no manifest names. A merge that fails for
+    /// want of room is made again, and told to no call but a `settle` that
+    /// waits for it (`Stats::merges_put_off` counts it).
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) -- a failed
     /// sync of the log or of an ordered run's file, a seal that fails to

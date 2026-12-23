@@ -516,7 +516,7 @@ impl Seg {
                     Seg::read_around(&blob, random, || Seg::bloom_and_tombs(&blob, Walk::Facts))?
                 }
             };
-            let Tombs { any: tombs, bare } = tombs;
+            let (tombs, dels) = (tombs.any, tombs.dels);
             return Ok(Seg {
                 keyseq: KeySeq(blob.id()),
                 blob: SegBlob(blob),
@@ -533,7 +533,8 @@ impl Seg {
                 ord_rebuilt,
                 lazy: None,
                 tombs,
-                bare,
+                bare: dels > 0,
+                dels,
                 data,
                 z: zfile::ZCell::new(),
                 hot_reads16: AtomicU64::new(0),
@@ -589,6 +590,7 @@ impl Seg {
                 lazy: None,
                 tombs: false,
                 bare: false,
+                dels: 0,
                 data,
                 z: zfile::ZCell::new(),
                 hot_reads16: AtomicU64::new(0),
@@ -619,7 +621,7 @@ impl Seg {
             Some(f) => f,
             None => Seg::read_around(&blob, random, || Seg::bloom_and_tombs(&blob, Walk::Facts))?,
         };
-        let Tombs { any: tombs, bare } = tombs;
+        let (tombs, dels) = (tombs.any, tombs.dels);
         Ok(Seg {
             keyseq: KeySeq(blob.id()),
             blob: SegBlob(blob),
@@ -636,7 +638,8 @@ impl Seg {
             ord_rebuilt,
             lazy: None,
             tombs,
-            bare,
+            bare: dels > 0,
+            dels,
             data,
             z: zfile::ZCell::new(),
             hot_reads16: AtomicU64::new(0),
@@ -764,7 +767,7 @@ impl Seg {
         let b = Seg::ord_builder(blob, Walk::WriteFacts)?;
         let tombs = Tombs {
             any: seg.tombs,
-            bare: seg.bare,
+            dels: seg.dels,
         };
         let row = row_crc_in(blob);
         // Bound to the row as every index the store writes is
@@ -963,7 +966,7 @@ impl Seg {
             // only a flagged record is asked whether it holds one.
             if exts.iter().any(|e| e.is_tombstone()) {
                 tombs.any = true;
-                tombs.bare |= exts.iter().all(|e| e.records() == 0);
+                tombs.dels += usize::from(exts.iter().all(|e| e.records() == 0));
             }
         }
         Ok((bloom, tombs))

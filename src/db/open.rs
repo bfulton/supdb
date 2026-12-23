@@ -752,6 +752,8 @@ impl Db {
                 in_seal: AtomicUsize::new(0),
                 in_merge: AtomicUsize::new(0),
                 in_merge_bytes: AtomicU64::new(0),
+                merges_put_off: AtomicU64::new(0),
+                merge_put_off_for: std::sync::atomic::AtomicI32::new(0),
                 forms_short: std::sync::atomic::AtomicBool::new(false),
                 seal_hold: std::sync::atomic::AtomicU16::new(0),
                 #[cfg(feature = "testing")]
@@ -2900,6 +2902,8 @@ impl Db {
             in_seal: AtomicUsize::new(0),
             in_merge: AtomicUsize::new(0),
             in_merge_bytes: AtomicU64::new(0),
+            merges_put_off: AtomicU64::new(0),
+            merge_put_off_for: std::sync::atomic::AtomicI32::new(0),
             forms_short: std::sync::atomic::AtomicBool::new(false),
             seal_hold: std::sync::atomic::AtomicU16::new(0),
             #[cfg(feature = "testing")]

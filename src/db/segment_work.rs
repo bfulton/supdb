@@ -1508,6 +1508,26 @@ pub(super) struct Maint {
     /// was due at and whether a landing's chain asked; each merge in flight
     /// keeps its own (`Merging::why`).
     pub(super) merge_why: (usize, bool),
+    /// The merges started now are the open's (`Maint::plan_at_open`) or
+    /// chained from one of them (`Maint::collect`): nobody asked for them,
+    /// so their failure is posted for no commit, which would refuse it for
+    /// a range it has nothing to do with. The settle or the flush that
+    /// meets the range answers.
+    pub(super) unasked: bool,
+    /// A flush or a settle waits for the merges joined now: one that fails
+    /// for want of room is its answer. Joined by anything else, such a merge
+    /// is made again after a while (`failing`) and nobody is told: the commit
+    /// that would hear of it has lost nothing and can do nothing about it.
+    pub(super) waited_for: bool,
+    /// Whether every merge joined in this turn of `collect` was one of
+    /// those: what is chained from another may hold ranges that writes made
+    /// due, and is asked for.
+    pub(super) landed_unasked: bool,
+    /// Whether a seal has landed since the open. From then on every chained
+    /// merge is asked for: its ranges may hold that seal's pieces, whose own
+    /// plan begins one merge and leaves the rest to the chain, in this turn
+    /// or a later one.
+    pub(super) seal_landed: bool,
     /// A plan that gave up owes another (`Maint::start_compact`): it read
     /// its due ranges before a landing it then collected, so what it would
     /// have started was planned against a store that landing rewrote. Paid

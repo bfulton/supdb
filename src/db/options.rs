@@ -313,7 +313,8 @@ pub struct Options {
     /// moment longer than the call.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
-    /// partitioning merge, 4 by default.
+    /// partitioning merge, 4 by default. Fewer are merged where the deletes
+    /// in them come to a quarter of the range's keys.
     pub l0_trigger: usize,
     /// The measurement instrument: false keeps every segment in the
     /// unrouted L0 fan, which is milestone 3's behaviour exactly.
@@ -325,7 +326,9 @@ pub struct Options {
     /// instead of a Bloom check on each of several overlapping ones, at the
     /// price of a second pass over what was just sealed inside the flush. Off,
     /// the flush promotes what it can by link and leaves the rest to the
-    /// background merges, which start once a range holds `l0_trigger` pieces.
+    /// background merges, which start once a range is due one (`l0_trigger`);
+    /// one that fails for want of room is made again, and told to no call
+    /// but a `settle` that waits for it (`Stats::merges_put_off` counts it).
     pub partition_on_flush: bool,
     /// The store's open fixes glibc's mmap threshold for the process at
     /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the
@@ -389,9 +392,13 @@ pub struct Options {
     /// the store's other threads' requests and never starves. Linux only,
     /// and nothing under a scheduler that weighs none.
     pub background_io: BackgroundIo,
-    /// The bytes a segment's writer streams between fdatasyncs, so its dirty
-    /// pages leave in slices rather than in one flush at the end. Zero, the
-    /// default, syncs at the end only.
+    /// The bytes a segment's writer hands its file between fdatasyncs of its
+    /// own, so its dirty pages leave in slices rather than in one flush at
+    /// the end; it hands them a piece at a time
+    /// (`SegmentOptions::write_piece`), so a value below one syncs at each. Zero,
+    /// the default, leaves them to the writer's helper thread
+    /// (`SegmentOptions::sync_ahead`) and the end. A run of ordered ingest
+    /// takes none: its commits' syncs are its spread.
     pub seal_sync_every: usize,
     /// Promote pieces instead of merging them when nothing needs merging:
     /// a range's pieces whose keys all lie above its partition's last key,
@@ -401,6 +408,13 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub promote: bool,
+    /// Whether small neighbouring partitions are made one, and an empty one
+    /// gives its range to a neighbour (`Maint::join_ranges`). False leaves
+    /// each as the promotion or the merge that made it did, for a test that
+    /// needs one to stand.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub join_partitions: bool,
     /// Whether a flush that does not partition (`partition_on_flush`
     /// false) schedules the partitioning it skipped: what promotion alone
     /// turns into partitions -- a lone tombstone-free piece that fits one,
@@ -1185,13 +1199,15 @@ pub struct Options {
     /// refuses a larger one.
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
-    /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
-    /// default; `None` takes `seal_bytes`, or 1 KiB where that is less, and an
-    /// open refuses less than 1 KiB. A partition is a file, an index and a
-    /// mapping, and a seal whose keys touch every partition writes a piece for
-    /// each, so partitions much smaller than the default are for small stores:
-    /// the first partitioning cuts no more than one for each thousand keys, or
-    /// 4,096 where that is more.
+    /// cuts, and how many keys one holds before a merge splits it. A target
+    /// below 4 MiB is not held to where it would leave a partition fewer
+    /// than a thousand keys. 64 MiB by default; `None` takes `seal_bytes`, or
+    /// 1 KiB where that is less, and an open refuses less than 1 KiB. A
+    /// partition is a file, an index and a mapping, and a seal whose keys
+    /// touch every partition writes a piece for each, so partitions much
+    /// smaller than the default are for small stores: the first partitioning
+    /// cuts no more than one for each thousand keys, or 4,096 where that is
+    /// more.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
@@ -3901,6 +3917,15 @@ impl Options {
         true
     }
     #[cfg(feature = "testing")]
+    pub(crate) fn join_partitions(&self) -> bool {
+        self.join_partitions
+    }
+    #[cfg(not(feature = "testing"))]
+    #[inline(always)]
+    pub(crate) fn join_partitions(&self) -> bool {
+        true
+    }
+    #[cfg(feature = "testing")]
     pub(crate) fn compact(&self) -> bool {
         self.compact
     }
@@ -4274,6 +4299,8 @@ impl Default for Options {
             partition_bytes: Some(64 << 20),
             #[cfg(feature = "testing")]
             promote: true,
+            #[cfg(feature = "testing")]
+            join_partitions: true,
             flush_schedules: true,
             asym_pins: false,
             point_via_ord: false,
