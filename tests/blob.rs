@@ -3094,8 +3094,8 @@ fn a_block_whose_chunk_size_is_not_its_files_is_refused() {
 /// bytes, or the block's as long as the block's, had those handed out as
 /// values.
 ///
-/// Both of those, and every bit of the entry of a block of each kind the
-/// table gives no checksums a chunk: a read is refused or is right.
+/// Both of those, and every bit of the entry of a block of each kind: a
+/// read is refused or is right.
 #[test]
 fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
     let dir = common::scratch("block-entry");
@@ -3113,8 +3113,10 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
     };
     // A block of two chunks, the first key inside its stored length and the
     // next two inside its length were the last chunk's place as long as its
-    // stored bytes; a run longer than a block's row of checksums, that
-    // compresses to nothing; and a block too short to chunk, that does.
+    // stored bytes; a run longer than a block's row of checksums, that does
+    // not compress; a block too short to chunk, that does; and one stored
+    // as it is that is itself a stream LZ4 decodes.
+    let text: Vec<u8> = noise(600).repeat(2);
     let want = [
         (b"a0".to_vec(), vec![3u8; 100]),
         (b"a1".to_vec(), vec![7u8; 4200]),
@@ -3122,6 +3124,8 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
         (b"a3".to_vec(), noise(600)),
         (b"b0".to_vec(), noise(70_000)),
         (b"c0".to_vec(), vec![5u8; 2000]),
+        (b"d0".to_vec(), noise(70_000)),
+        (b"e0".to_vec(), lz4_flex::block::compress(&text)),
     ];
     let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
     w.set_compress(true);
@@ -3139,7 +3143,7 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
     let table = u64_at(slot + 48);
     assert_eq!(
         (&raw[table..table + 4], u64_at(table + 8)),
-        (&b"SBLK"[..], 3)
+        (&b"SBLK"[..], 5)
     );
     let entry = |i: usize| table + 16 + 32 * i;
     let kind = |i: usize| {
@@ -3157,6 +3161,7 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
         "plain, and too long for a row"
     );
     assert_eq!(kind(2), (false, false, false), "one stream");
+    assert_eq!(kind(4), (true, false, true), "plain, with its row");
 
     let check = |bytes: &[u8], what: &str| -> usize {
         let damaged = dir.join("damaged.supdb");
@@ -3196,7 +3201,11 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
             "the block's four keys, through each reader"
         );
     }
-    for i in 0..3 {
+    // A length that made a plain block the stream it holds.
+    let mut bytes = raw.clone();
+    bytes[entry(4) + 12..entry(4) + 16].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    assert_eq!(check(&bytes, "a plain block's length"), 3);
+    for i in 0..5 {
         // The reserve word (bytes 16 to 20) says nothing to a reader.
         for bit in (0..32 * 8).filter(|b| !(128..160).contains(b)) {
             let mut bytes = raw.clone();
