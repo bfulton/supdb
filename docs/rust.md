@@ -120,10 +120,12 @@ may see part of a transaction that is still running.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.
-- `sync` makes the commits before it durable and moves nothing. `flush` also
-  writes them into segments and merges what has not been merged, so it returns
-  after those merges, and first waits for one that is already running. With
-  `Options::partition_on_flush` off it leaves the merges to the background.
+- `sync` makes the commits before it durable, and is all that durability needs.
+  `flush` is for a program about to read a lot: it also waits for a merge that
+  is running and rewrites each partition the new writes fall in, so a few writes
+  scattered over the whole key range rewrite the whole store. With
+  `Options::partition_on_flush` off it writes the new data alone and leaves the
+  rest to a merge in the background.
 
 ### Damage
 
