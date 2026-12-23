@@ -851,7 +851,7 @@ pub fn history(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
 /// RocksDB's own buffers and its guide's blocks: every one of them but
 /// those the row records at the 64 MiB RocksDB ships
 /// (`write_buffer_bytes`).
-fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
+pub(crate) fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
     let shipped = |arm: &str| {
         row.measurements.iter().any(|m| {
             m.arm == arm

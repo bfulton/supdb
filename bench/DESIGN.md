@@ -136,8 +136,11 @@ recorded in the row's audit and not waited for, for every engine alike
 (`Engine::background`).
 
 `load` appends where the engine has a call for keys that come in order:
-supdb's `append` and LMDB's `MDB_APPEND`. `load-put` makes the same load by
-`put` on every engine.
+supdb's `append` and LMDB's `MDB_APPEND`. RocksDB's call for sorted keys, an
+`SstFileWriter`'s file ingested, puts nothing in the store until a finished
+file is ingested, and the load commits every thousand records, so RocksDB
+loads by its write batches. `load-put` makes the same load by `put` on every
+engine.
 
 Two byte quantities are read when the guarantee is met.
 
@@ -181,10 +184,12 @@ engine that ended its scans early or missed a key would post a higher rate
 for it.
 
 `threads` runs on a store loaded fresh for it, each thread's updates
-committed a hundred at a time. Its mixes are those of FASTER's own
-benchmark, which takes no checkpoint between its load and its run where this
+committed a hundred at a time. Its two mixes are among the four of FASTER's
+own benchmark, which takes no checkpoint between its load and its run where this
 store is synced first, so an in-core row runs it for the arms of FASTER's
-guarantee, and `--passes mixes-threaded` for every arm. A read-modify-write
+guarantee, and `--passes mixes-threaded` for every arm. Every other workload
+writes from one thread, so no counted write against RocksDB or LMDB is one of
+several threads', which RocksDB's group commit is for. A read-modify-write
 is atomic where the engine has one, as supdb and FASTER have (`Reader::rmw`,
 `Rmw`); elsewhere it is a get and a put.
 
@@ -293,7 +298,8 @@ rewrote itself inside the window (`rewrites`).
 
 The writer of `beside-rewrite` goes as fast as its engine lets it, so the
 times of each arm are taken beside a different number of updates: they are
-diagnostics, and the device's bytes an update are the pass's cell. A row
+diagnostics, as are the bytes read an operation, and the device's bytes an
+update are the pass's cell. A row
 without the offered rates below is counted by the times too.
 
 The reads are compared where every arm reads beside the same updates:
@@ -301,11 +307,15 @@ The reads are compared where every arm reads beside the same updates:
 second, a batch of a thousand at a time, each due at its own moment. A
 commit is timed from when it was due, so a stall is in the time of every
 commit it kept waiting. Each begins once the store owes no merges, and lasts
-half a second, the last a whole one, which at these rates writes less than
-one of RocksDB's buffers holds: its cells are of reads beside commits, and
-`beside-rewrite` is where the segment work runs. An arm that takes under 95%
+half a second, the last a whole one, on a store read through since the
+merges ended. The reader stays a closed loop: a stall is one slow read of it,
+so its tails are of the reads it made and not of reads arriving at a rate. At
+these rates the tuned RocksDB fills no write buffer, so its reads are beside
+commits alone; Supdb and the RocksDB arms of small buffers seal, flush and
+merge beside the reads, and the row's `rewrites` says how often. An arm that takes under 95%
 of the rate in any rep has not held it, and is named in the row with what it
-took (`left_out`). The cell goes to the arm that held the rate where the
+took (`left_out`), with no read, tail or byte read of that rate in the row. The
+cell goes to the arm that held the rate where the
 other did not, and where neither did there is none.
 
 A tail is drawn only over enough samples in every rep, a hundred for a p99
@@ -392,7 +402,7 @@ otherwise pick, and every comparison is of one guarantee.
 
 | guarantee | a commit survives | supdb | comparators |
 |---|---|---|---|
-| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-block4k`, `rocksdb-tuned-lz4` |
+| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4`, `rocksdb-tuned-lz4-block4k` |
 | buffered | its process's death | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync`, `rocksdb-tuned-nosync-smallbuffers` |
 | in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster` |
 
@@ -404,27 +414,30 @@ exist for pairings alone.
 from the options it was opened with (`Features`): durability, checksums,
 ordered scans, reopening. A run refuses a group whose arms differ on any
 axis, but for the differences written down by arm and by axis
-(`engines::ALLOWED_GAPS`), each a thing that arm has no setting for: FASTER
-has no ordered scan and its arm does not reopen a store. Such an arm has no
+(`engines::ALLOWED_GAPS`): FASTER has no ordered scan, and its arm does not
+reopen a store. Such an arm has no
 cell in those workloads. Block checksums are matched downward, since LMDB has
 none: every arm that can leave them off at a read does.
 
 **A comparator runs one stated configuration**, the same in both groups but
-for the sync. LMDB runs as it opens, and loads in order with `MDB_APPEND`.
+for the sync and what only a sync makes worth doing. LMDB runs as it opens, and loads in order with `MDB_APPEND`.
 RocksDB runs at its defaults except where its own tuning guide, or a pairing
 in the suite's shape, says it does better. Where one setting serves its
-loads and another its reads, as its write buffers' size does, the arm runs
-RocksDB's own and an arm beside it in the row runs the other. FASTER runs at
-its own benchmark's sizes, and under a bound at the division a user of it
-would make.
+loads and another its reads, as its write buffers' size does, an arm beside
+it in the row runs the other. FASTER runs at its own benchmark's index and a
+log of four times the records, more than its benchmark's 2.9, and under a
+bound its index, its overflow and its log divide it. Every engine is asked
+one operation at a time on each thread, so FASTER's asynchronous reads of the
+device are waited for one by one. Its read cache and its log compaction are
+off, as it ships them, and F2 is not run.
 `rocksdb-plain` is RocksDB's own form for a store that is all in memory,
 PlainTable files. `lmdb` alone stands for LMDB there.
 
 **A cache is matched like a guarantee.** `supdb`'s block cache has no bound
 in core, as LMDB's page cache has none but the machine's, and RocksDB's is a
-third of the machine's memory, more than any in-core rung's store. `supdb-
-cache256` holds the engine's to 256 MB. Under a bound each takes its share
-of the bound.
+third of the machine's memory, more than any store of the quick ladder.
+`supdb-cache256` holds the engine's to 256 MB. Under a bound each takes its
+share of the bound, FASTER's log the whole of its own, with no read cache.
 
 **Every arm is one build** (`.cargo/config.toml`): one machine level and one
 code-generation policy for the engine's Rust and the comparators' C and C++.
@@ -489,7 +502,8 @@ ladder cannot pass.
 The roster is the default, the options whose difference is what a read past
 the page cache costs (`supdb-nocache`, `supdb-cache256tofit`,
 `supdb-noadvice`), the raw form alone (`supdb-nozpages`), LMDB with its
-readahead off, as its documentation says for a store larger than memory,
+readahead off, which its documentation says may help a store larger than
+memory,
 RocksDB tuned, with and without LZ4, and FASTER beside `supdb-heldpart`. It
 runs under 1.25 GiB at three and ten million keys, and under 1 GiB at ten
 million: under the first LMDB's file at ten million keys is at the edge of
@@ -1091,14 +1105,19 @@ size: a bar hides the knee, and the knee is the finding.
   (`bytes_on_disk_per_byte`, and `kept_disk_bytes_per_byte` under a held
   snapshot). Stored bytes are a cell like any other: the design may
   spend them for its rates, an acceptable loss, and the cell still reads
-  lost. The list is of the cells (`cells::diagnostic`): a quantity is a
+  lost. Write amplification is counted of `beside-rewrite`'s updates as well,
+  the device's bytes an update. The list is of the cells (`cells::diagnostic`): a quantity is a
   cell only as a time, named as a rate or a duration, or as one of the
   three, and anything else is a diagnostic, so a quantity the suite
   gains is one until it is named a cell. The diagnostics today: which
   thread read, the faults, the refaults, the device's latency an I/O,
   the two parts of the load's device bytes, the memory a held snapshot
-  kept, the batches a kill took, the bytes an open read and the
-  records. A diagnostic is recorded and drawn, has no verdict and is in
+  kept, the batches a kill took, the bytes an open read, the records, the
+  rate a paced pass was offered and, in a row that holds paced passes, the
+  reads, the updates and the tails of `beside-rewrite`. Those leave the count
+  because each engine makes its own number of updates there, and the paced
+  passes ask the same question at one rate; a row with no paced pass is
+  counted by them, as before. A diagnostic is recorded and drawn, has no verdict and is in
   no count, and its figure's title says what it shows and names no
   comparator. Read amplification under one byte an
   operation is read as one byte, so a cell both arms read next to
@@ -1106,7 +1125,7 @@ size: a bar hides the knee, and the knee is the finding.
 - The README's counts, and the shares `bench cells` prints, are against the
   arms that stand for their engine (`cells::stands_for_engine`). An arm that
   prices one setting of a comparator, as `rocksdb-tuned-smallbuffers` and
-  `rocksdb-tuned-block4k` do, is in the roster as a price: `bench cells`
+  `rocksdb-tuned-lz4-block4k` do, is in the roster as a price: `bench cells`
   reads it a line of its own and no count holds it.
 - A figure is a comparison: in the memory guarantee, whose two arms do
   not run the same workloads, a cell one arm has alone is drawn nowhere.

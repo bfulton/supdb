@@ -116,7 +116,7 @@ testing = ["supdb/testing"]
 # name (`engines::CIPHER_REFUSED`). The binary's stamp says which it
 # linked (`build.rs`, `bench stamp`), and every row carries it.
 cipher = ["supdb/cipher"]
-# LMDB as released, through `heed`: the `lmdb` arms.
+# LMDB's 0.9 line, as `heed` carries it (ARMS.md, *Versions*): the `lmdb` arms.
 lmdb = ["dep:heed"]
 # RocksDB, and FASTER where it builds (Linux on x86-64, `build.rs`).
 rocksdb = ["dep:rocksdb"]

@@ -1061,7 +1061,10 @@ fn settings(rows: &[Row]) -> Result<String, String> {
 }
 
 /// The comparators the suite runs and none of the rows holds, which a reader
-/// would otherwise take to be counted; none where there are none.
+/// would otherwise take to be counted; none where there are none. The tuned
+/// RocksDB is one of them where the rows' was opened as another is, with
+/// write buffers sized to the store, whatever its arm is called: what a row
+/// recorded says which (`gate::small_buffered`).
 fn absent(rows: &[Row]) -> Result<Option<String>, String> {
     let ran: BTreeSet<&str> = rows
         .iter()
@@ -1077,9 +1080,43 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
             a => return Err(format!("the README has no words for the comparator {a}")),
         });
     }
+    let tuned = "rocksdb-tuned";
+    let small = |r: &&Row| crate::gate::small_buffered(r).contains(tuned);
+    let sized: Vec<f64> = rows
+        .iter()
+        .filter(small)
+        .flat_map(|r| &r.measurements)
+        .filter(|m| m.arm == tuned && m.quantity == "write_buffer_bytes")
+        .flat_map(|m| m.samples.iter().copied())
+        .collect();
+    let mut held = String::new();
+    if ran.contains(tuned) && rows.iter().any(|r| small(&r)) {
+        let has = |r: &Row| r.measurements.iter().any(|m| m.arm == tuned);
+        if rows.iter().any(|r| has(r) && !small(&r)) {
+            return Err("the rows' tuned RocksDB is two configurations".into());
+        }
+        let (lo, hi) = (
+            sized.iter().copied().fold(f64::INFINITY, f64::min),
+            sized.iter().copied().fold(0.0, f64::max),
+        );
+        if sized.is_empty() {
+            return Err("the rows do not say their RocksDB's write buffers".into());
+        }
+        held = format!(
+            "RocksDB in these rows has write buffers of {:.1} to {:.0} MB, sized to the store, \
+             and blocks of 4 KiB. ",
+            lo / 1e6,
+            hi / 1e6
+        );
+        out.push(
+            "RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a \
+             cache of a third of the memory"
+                .to_string(),
+        );
+    }
     Ok((!out.is_empty()).then(|| {
         format!(
-            "The suite also runs {}, which these rows are too old to hold.",
+            "{held}The suite also runs {}, which these rows are too old to hold.",
             listed(&out)
         )
     }))
@@ -1735,20 +1772,46 @@ mod tests {
             .filter(|a| engine_of(a).is_some())
             .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
             .collect();
-        let but = |gone: &[&str]| {
+        let buffered = |gone: &[&str], buffer: Option<[f64; 2]>| {
             let of: Vec<_> = all
                 .iter()
                 .copied()
                 .filter(|m| !gone.contains(&m.0))
                 .collect();
-            absent(&[row(&of)])
+            let mut r = row(&of);
+            if let Some(b) = buffer {
+                r.measurements.push(Measurement {
+                    workload: crate::run::AUDIT_WORKLOAD.into(),
+                    quantity: "write_buffer_bytes".into(),
+                    samples: b.to_vec(),
+                    ..r.measurements
+                        .iter()
+                        .find(|m| m.arm == "rocksdb-tuned")
+                        .unwrap()
+                        .clone()
+                });
+            }
+            absent(&[r])
         };
+        let shipped = Some([67_108_864.0; 2]);
+        let but = |gone: &[&str]| buffered(gone, shipped);
         assert_eq!(but(&[]).unwrap(), None);
         assert_eq!(
             but(&["rocksdb-plain"]).unwrap().unwrap(),
             "The suite also runs RocksDB's PlainTable, which these rows are too old to hold."
         );
         assert!(but(&["lmdb"]).is_err());
+        // A row whose tuned RocksDB had buffers of the store's size holds
+        // that one, and lacks the one the arm is.
+        let old = buffered(&["rocksdb-plain"], Some([464_000.0, 32_000_000.0]));
+        assert_eq!(
+            old.unwrap().unwrap(),
+            "RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and \
+             blocks of 4 KiB. The suite also runs RocksDB's PlainTable and RocksDB with its own \
+             write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the \
+             memory, which these rows are too old to hold."
+        );
+        assert!(buffered(&[], None).is_err(), "buffers no row says");
     }
 
     /// The default's own choices are counted against the arms that fix a

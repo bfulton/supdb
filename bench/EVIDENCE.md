@@ -5,6 +5,134 @@ measurements its choices rest on, each with the command that makes it and
 the commit it was made at. [`ARMS.md`](ARMS.md) has the ones behind an arm's
 settings.
 
+## RocksDB's settings, paired
+
+The pairings behind [`ARMS.md`](ARMS.md#rocksdbs-settings)'s table, each a
+setting moved alone in both arms and two sittings of opposite orders, with
+the nosync pair beside the one named. A factor is the first named setting
+over the second. The arm a pairing calls `rocksdb-tuned` is the one of its
+commit.
+
+**The write buffers.** RocksDB's own buffers over buffers sized to the store
+with level 0 at eight files, from ten thousand keys to three million
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-stockwrite SIZE --passes
+load,read,read-threaded,scan,mixes,beside --reps 5`, at `60cf4d71`, where
+`rocksdb-tuned` is the arm of small buffers). Where commits are durable they
+load 0.75x-1.12x in order and 0.52x-0.84x shuffled and update at 0.37x-0.83x
+beside a reader. They read beside a rewrite 1.25x-3.6x to a million keys and
+level at three, and scan 1.07x-1.47x in most sittings to a million. Mix E
+goes the other way in the smallest stores: small buffers over RocksDB's own
+read it 1.54x and 1.81x with adjacent hot keys and 4.56x and 1.36x with
+scattered ones at ten thousand keys, in every round of two sittings, and
+2.81x and split at a hundred thousand (`bench ab --arms
+rocksdb-tuned,rocksdb-tuned-smallbuffers --size N --passes
+mixes,mixes-scrambled`, at `92e93ad8`). The buffered arm's are paired apart,
+its `sync` writing no log: `rocksdb-tuned-nosync-smallbuffers` prices them.
+
+**Level 0 and the level sizes**, of the arms of small buffers. At three
+million keys, ordered and shuffled loads of both arms, six rounds a sitting,
+eight files over four read 1.06x-1.33x on six of the eight cells by most
+rounds and level on the durable ordered load. Level sizes scaled to the
+buffer read the durable shuffled load 0.901 and 0.952 and are RocksDB's
+defaults (`SUPDB_ROCKS_L0=8` and `SUPDB_ROCKS_LEVELS=1` against none, `bench
+run --scale quick --top 3000000 --bottom 3000000 --reps 1 --passes load
+--arms rocksdb-tuned,rocksdb-tuned-nosync`, the options rotated within each
+round, at `b5213446`). Two buffers merged at a flush, where RocksDB merges
+one, read the durable shuffled load faster by most rounds of both sittings
+and the buffered one slower by most of both, so the arm merges one
+(`SUPDB_ROCKS_MERGE=2` against none, the same command, at `d73932bc`). Level
+0's slowdown and stop keep RocksDB's distance from the trigger, sixteen and
+thirty-two files past it: at 20 and 36 over a trigger of eight, the buffered
+shuffled load meets the slowdown in two runs of six
+(`shuffled_stalls_l0_delays` 1, the same command, at `26e8d67a`). Level 0 at
+eight files beside RocksDB's own buffers (`l0eight`) reads level or slower on
+the durable loads at three million keys, 0.93x-0.98x, and level on the
+buffered, so the tuned arm keeps four (`bench/scripts/pair.sh rocksdb-tuned
+rocksdb-tuned-l0eight 3000000 --passes load,read,read-threaded,scan,mixes`,
+at `92e93ad8`).
+
+**The pin of level 0's index and filter blocks.** With it over without:
+RocksDB's single-threaded point reads 1.08x, its threaded reads 1.19x-1.27x
+and the mixes B, C and D 1.10x-1.17x, its ordered and shuffled loads
+0.93x-0.94x in one sitting and level in the other (`bench run --scale quick
+--reps 1 --passes load,read,read-threaded,mixes --arms
+rocksdb-tuned,rocksdb-tuned-nosync` against the same with
+`SUPDB_ROCKS_NOPIN=1`, six alternated rounds in each of two sittings, at
+`f9449a3c`). `rocksdb-tuned-nopin` is the arm without it.
+
+**Blocks of 16 KiB** over 4 KiB, at a hundred thousand and a million keys:
+reads on two threads 1.03x-1.22x in every sitting, scans 0.95x-1.47x and
+better in seven of eight, the durable shuffled load 0.94x and 0.95x at a
+million and level at a hundred thousand, the other loads level
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-block16k SIZE --passes
+load,read,read-threaded,scan,mixes`, at `92e93ad8`). At ten and thirty
+thousand keys, durable, blocks of 4 KiB over 16 scan 0.64x-0.89x and read and
+load neither way (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-block4k
+SIZE --passes load,read,read-threaded,scan --reps 5`, at `d28ae0d1`). Under a
+bound of 1 GiB at ten million keys, blocks of 4 KiB over 16 read points
+1.36x-1.61x on one to three threads and scans 0.61x and 0.62x, the loads
+level or 1.1x (the same with `10000000 --bound 1073741824 --ops-div 10
+--reps 2`, at `11082119`).
+
+**`bytes_per_sync`** (`bytespersync`): the durable loads 1.01x-1.10x with it,
+the rest level. **A cache of a third of the memory** over 256 MB
+(`thirdcache`), at three million keys, where 256 MB does not hold the store:
+reads 1.07x-1.11x on one thread and 1.26x-1.34x on two and three, in every
+round, the loads level. **A hash index in each data block** (`datahash`) read
+no quantity the same way in every sitting, and is off, as RocksDB ships it.
+Each is the block pairing's command with its arm, at `92e93ad8`, whose
+`rocksdb-tuned` has a cache of 256 MB and blocks of 4 KiB.
+
+**Recycled logs.** Four kept over none, durable: YCSB's A and F 1.51x-1.73x
+and B and D 1.27x-1.40x at a million keys in both sittings
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-recyclelog SIZE --passes
+load,ycsb`, at `11082119`). None kept over four, durable, the loads alone:
+0.97x and 0.94x in order and 0.93x and 1.01x shuffled at ten thousand keys,
+0.95x and 0.93x and 0.97x and 0.98x at a hundred thousand, 0.96x and 1.01x
+and 1.01x and 0.98x at three hundred thousand, and 1.02x and 0.95x and 1.03x
+and 1.06x at a million. One kept over four, durable, reads level: 1.02x and
+1.08x in order and 1.03x and 1.04x shuffled at a hundred thousand keys,
+0.99x twice and 1.01x and 1.02x at a million, and YCSB's workloads split
+between the sittings (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-ARM
+SIZE --passes load`, with `norecyclelog` and `recycle1`, at `0dcba0bae`,
+whose `rocksdb-tuned` keeps four). So the arm keeps one.
+
+**HyperClockCache** over the LRU cache, sized by itself: points 1.14x-1.36x
+on two and three threads in every sitting, both guarantees, at a hundred
+thousand and a million keys, and one thread, scans and loads level
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-hyperclock SIZE --passes
+load,read,read-threaded,scan`, at `11082119`). The LRU cache over it at ten
+and thirty thousand keys: reads 0.69x-0.97x on two and three threads in every
+sitting of both guarantees and one thread neither way, and scans 0.97x-1.38x
+at ten thousand, better in three sittings of four, and neither way at thirty
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-lrucache SIZE --passes
+load,read,read-threaded,scan --reps 15`, at `d28ae0d1`). Under a bound of 1
+GiB at ten million keys HyperClockCache over the LRU cache read no cell
+better in one sitting, points 0.93x-1.02x and scans 0.79x
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-hyperclock 10000000
+--bound 1073741824 --ops-div 10 --passes read,read-threaded,scan --reps 2`,
+at `11082119`).
+
+**The small buffers' stalls.** RocksDB's own stall time read zero in every
+rep of both loads of both arms of small buffers at every quick rung, in two
+sittings (`load_stall_us` and `shuffled_stall_us` in the row's audit,
+RocksDB's own count of the time `DelayWrite` held a writer; `bench run
+--scale quick --reps 3 --passes load --arms
+supdb,rocksdb-tuned,rocksdb-tuned-nosync`, at `b5213446`).
+
+**The forms of `multi`.** LMDB's duplicates over composite keys read faster
+by most rounds at a hundred and three hundred thousand keys in both sittings,
+1.04x-1.20x, and level below; a value past LMDB's key size, as the held-out
+workload's of up to 4 KiB are, takes composite keys. The form RocksDB's
+"Prefix Seek" page (as edited on 3 August 2021) gives for "representing
+multi-maps" -- a fixed prefix extractor of the key before its round, prefix
+Bloom filters in the tables and the memtable, an iterator bounded by
+`prefix_same_as_start` -- read 0.53x-0.93x of composite keys by most rounds
+of both sittings from ten to a hundred thousand keys and split at three
+hundred thousand (`SUPDB_MULTI_FORM=own` against `composite`, six alternated
+rounds a sitting, `bench run --scale quick --reps 1 --passes multi --arms
+lmdb,lmdb-nosync,rocksdb-tuned,rocksdb-tuned-nosync`, at `7501efd7`).
+
 ## The store read through before each family of mixes
 
 A pass an arm skips leaves the next pass a different machine for that

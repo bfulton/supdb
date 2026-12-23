@@ -138,6 +138,12 @@ for n in 10000 30000 100000 300000; do
     tail -n 20 "$out/tools/rocksdb-$n.txt" >&2
     exit 2
   fi
+  # The two run one configuration, by the options files each store wrote.
+  if ! apart=$("$t/release/bench" db-bench-apart rocksdb-tuned "$n" "$out/tools/dbb" 2>&1); then
+    echo "comparators: db_bench's store at $n is not opened as rocksdb-tuned's is" >&2
+    echo "$apart" >&2
+    exit 2
+  fi
   grep EVENT_LOG "$out/tools/dbb/LOG" > "$out/tools/rocksdb-$n-events.txt" || exit 2
   rm -rf "$out/tools/lmdb" && mkdir -p "$out/tools/lmdb" || exit 2
   # `lmdb_map_gb`: three times the payload, at least 8 GB; 8 at every quick rung.

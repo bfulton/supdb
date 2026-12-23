@@ -7477,7 +7477,7 @@ pub struct Rocks {
 /// Whether `arm`'s keys of several values are kept in its engine's own form
 /// for them (`Engine::multimap`) rather than under composite keys read by
 /// an ordered scan: the form that read faster for the engine in `multi`'s
-/// shape (`bench/DESIGN.md`). LMDB's duplicates did, at every quick rung
+/// shape (`bench/EVIDENCE.md`). LMDB's duplicates did, at every quick rung
 /// or level; RocksDB's prefix seek read slower from ten to a hundred
 /// thousand keys, and RocksDB keeps the composite keys, but on PlainTable
 /// files, which have no other order to read them in.
@@ -7487,7 +7487,7 @@ pub fn multimap_form(arm: &str) -> bool {
 
 /// The commits a RocksDB write buffer holds at least: the count at which
 /// RocksDB's own stall time read zero at every quick rung, both loads and
-/// both guarantees, with the buffers merged alone (`bench/DESIGN.md`).
+/// both guarantees, with the buffers merged alone (`bench/EVIDENCE.md`).
 const ROCKS_WB_COMMITS: u64 = 4;
 
 /// The buffers RocksDB is given where a buffer is small: enough that a
@@ -7687,7 +7687,8 @@ enum Tuned {
 }
 
 /// The arms that price one setting of the tuned RocksDB: the arm, the one
-/// it differs from, and the setting it moves.
+/// it differs from, and the setting it moves. The rosters hold
+/// `-smallbuffers` in core and `rocksdb-tuned-lz4-block4k` under a bound.
 const ROCKS_PRICED: [(&str, Tuned, Moved); 22] = [
     (
         "rocksdb-tuned-smallbuffers",
@@ -7851,11 +7852,7 @@ fn rocks_settings(s: &Sizing, sync: bool, moved: Option<Moved>) -> Res<RocksSett
 /// `keys` of the suite's records is opened in core (`bench db-bench-flags`,
 /// `scripts/comparators.sh`). Where db_bench opens a store with a default
 /// of its own and not RocksDB's, RocksDB's is said: the two tools' options
-/// files then differ in the logs kept and in what no read, load or scan of
-/// theirs reaches (its listener, FIFO compaction, missing families). It
-/// has no flag for the log files kept to be written over
-/// (`recycle_log_file_num`), with and without which the suite's ordered
-/// load, a thousand records a sync as its own is, reads level.
+/// files then differ in no option but `DB_BENCH_ALONE`'s (`db_bench_apart`).
 pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
     let moved = match (arm, rocks_priced(arm)) {
         ("rocksdb-tuned", _) => None,
@@ -7883,6 +7880,7 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
         "--pin_top_level_index_and_filter=1".to_string(),
         "--hard_pending_compaction_bytes_limit=274877906944".to_string(),
         "--dump_malloc_stats=0".to_string(),
+        "--auto_readahead_size=1".to_string(),
         format!("--cache_size={}", set.cache),
         format!("--bloom_bits={}", set.bloom),
         "--cache_index_and_filter_blocks=1".to_string(),
@@ -7916,10 +7914,69 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
     Ok(flags.join(" "))
 }
 
+/// The options the store db_bench opens under `db_bench_flags` may differ
+/// from the arm's in: the log files kept to be written over, for which it
+/// has no flag, and with and without which the suite's ordered load, a
+/// thousand records a sync as its own is, reads level; the name it gives the
+/// same filter; and what no read, load or scan of its reaches.
+#[cfg(feature = "rocksdb")]
+const DB_BENCH_ALONE: [&str; 5] = [
+    "recycle_log_file_num",
+    "filter_policy",
+    "listeners",
+    "create_missing_column_families",
+    "compaction_options_fifo",
+];
+
+/// The options in which the RocksDB store at `dir`, db_bench's, differs from
+/// `arm`'s of `keys` keys, by the options files the two wrote, past the ones
+/// it may (`DB_BENCH_ALONE`): none, where the two run one configuration.
+pub fn db_bench_apart(arm: &str, keys: u64, dir: &Path) -> Res<Vec<String>> {
+    #[cfg(not(feature = "rocksdb"))]
+    return Err(format!("{arm} {keys} {}: no RocksDB", dir.display()));
+    #[cfg(feature = "rocksdb")]
+    {
+        let sizing = Sizing {
+            keys,
+            value: crate::run::VALUE_SIZE as u64,
+            batch: crate::run::BATCH as u64,
+            ..Sizing::map(1)
+        };
+        let ours = std::env::temp_dir().join(format!("supdb-bench-apart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ours);
+        let opened = open_sized(arm, &ours, &sizing).map(drop);
+        let set = opened.and_then(|()| rocks_options(&ours));
+        let _ = std::fs::remove_dir_all(&ours);
+        let (set, theirs) = (set?, rocks_options(dir)?);
+        let names: std::collections::BTreeSet<&String> = set.keys().chain(theirs.keys()).collect();
+        Ok(names
+            .into_iter()
+            .filter(|n| !DB_BENCH_ALONE.contains(&n.as_str()) && set.get(*n) != theirs.get(*n))
+            .map(|n| {
+                let of = |m: &std::collections::BTreeMap<String, String>| {
+                    m.get(n).cloned().unwrap_or_else(|| "absent".into())
+                };
+                format!("{n}: {arm} {}, db_bench {}", of(&set), of(&theirs))
+            })
+            .collect())
+    }
+}
+
 /// Whether `arm` prices one setting of the tuned RocksDB (`ROCKS_PRICED`):
 /// a comparator's code, whatever it moves.
 pub fn prices_rocksdb(arm: &str) -> bool {
     rocks_priced(arm).is_some()
+}
+
+/// The version of LMDB this build's `lmdb` arms run, by LMDB's own word.
+pub fn lmdb_version() -> Option<String> {
+    #[cfg(not(feature = "lmdb"))]
+    return None;
+    #[cfg(feature = "lmdb")]
+    {
+        let v = heed::lmdb_version();
+        Some(format!("{}.{}.{}", v.major, v.minor, v.patch))
+    }
 }
 
 /// What a RocksDB arm is opened as.
@@ -7962,15 +8019,16 @@ impl Rocks {
     }
 
     /// The deployed shape rather than the shipped one, stated in full so the
-    /// claim can name it: in core RocksDB's lock-free block cache, of a third
-    /// of the machine's memory, so every block a read wants is in memory
+    /// claim can name it: a block cache of a third of the machine's memory, so every block a read wants is in memory
     /// after the first touch, as it is for the mapped engines, and under a
-    /// bound its LRU cache of a third of the bound (`rocks_block_cache`), a
-    /// 10-bit Bloom filter per SST with index and filter blocks cached and level 0's pinned, blocks of 16 KiB, tables
-    /// handed to the device a mebibyte at a time, and six background jobs,
-    /// each as "Setup Options and Basic Tuning" sets it, the write side
-    /// RocksDB's own, its memtables flushed and its compactions waited out
-    /// at `sync` (see `with`). Not a tuning contest: one stated
+    /// bound one of a third of the bound (`rocks_block_cache`), a 10-bit
+    /// Bloom filter per SST with index and filter blocks cached and level
+    /// 0's pinned, blocks of 16 KiB, tables handed to the device a mebibyte
+    /// at a time, and six background jobs, each as "Setup Options and Basic
+    /// Tuning" sets it. In core the cache is RocksDB's lock-free one, and
+    /// one retired log is kept to be written over, each by a pairing
+    /// (`EVIDENCE.md`). The write side is RocksDB's own, its memtables
+    /// flushed and its compactions waited out at `sync` (see `with`). Not a tuning contest: one stated
     /// configuration a reader can recognise as a deployment.
     pub fn create_tuned(path: &Path) -> Res<Rocks> {
         Rocks::with(path, RocksShape::TUNED)
@@ -8039,11 +8097,11 @@ impl Rocks {
     /// RocksDB's own point-read specialist, `rocksdb-plain`: the tuned
     /// write side over PlainTable files, which a read reaches through a
     /// mapping and a hash of the key with no block and no block cache
-    /// between, as its "PlainTable Format" page configures them
-    /// (`allow_mmap_reads`, a prefix extractor for the hash). The prefix is
-    /// the whole key, so a hash slot is a key's and not a run's. In that
-    /// mode the format keeps no order across prefixes ("it doesn't support
-    /// total order seek"), so the arm has no ordered scan, and a file of it
+    /// between, as its "PlainTable Format" page has the prefix extractor for
+    /// the hash and its Tuning Guide `allow_mmap_reads`. The prefix is the
+    /// whole key, so a hash slot is a key's and not a run's. In that mode
+    /// the format keeps no order across prefixes ("Non-prefix-based `Seek()`
+    /// is not supported"), so the arm has no ordered scan, and a file of it
     /// is in memory or read a page fault at a time.
     pub fn create_plain(path: &Path) -> Res<Rocks> {
         Rocks::with(
@@ -9300,15 +9358,16 @@ fn shared_table_bytes() -> usize {
 /// bytes of its log held in memory, and the fraction of those pages it
 /// updates in place, the rest read-only and copied to the tail on update.
 ///
-/// In core, what its own benchmark does (`cc/benchmark-dir/benchmark.cc`):
+/// In core, its own benchmark's index (`cc/benchmark-dir/benchmark.cc`):
 /// half as many 64-byte buckets as keys, rounded up to the power of two the
-/// index requires, and a log four times the records' bytes, so the whole
+/// index requires; and a log four times the records' bytes, more than its
+/// benchmark's 2.9, so the whole
 /// store is in memory, and in its mutable region until a checkpoint makes
 /// what is there read-only, at the default fraction of 0.9 -- which needs
 /// four read-only pages of 32 MiB beside the mutable ones, so a log of at
 /// least 1 GiB.
 ///
-/// Under a bound, the division a user of it would make, since FASTER fixes
+/// Under a bound, a division of it, since FASTER fixes
 /// both sizes at open and its log fills to its size, reads its log's files
 /// with `O_DIRECT` and so has no page cache to lean on, and is killed past
 /// the bound: the index at the same ratio rounded down instead, so it never
@@ -9997,20 +10056,21 @@ use crate::row::Guarantee;
 /// shipping supdb configuration or the comparator a user would otherwise
 /// pick. Comparisons are made within a guarantee, never across one.
 ///
-/// RocksDB stands in it in the durable group both as a deployment
-/// configures it and on PlainTable files, the form its own documentation
-/// names for a store that fits in memory, which is in no bounded roster,
-/// where the store does not fit. LMDB's own form for one,
-/// `lmdb-writemap`, is opened by name (`ARMS.md`).
+/// RocksDB stands in the durable group three times: as a deployment
+/// configures it, with write buffers sized to the store, and on PlainTable
+/// files, the form its own documentation names for a store that fits in
+/// memory, which is in no bounded roster, where the store does not fit.
+/// LMDB's flag for one, `lmdb-writemap`, is opened by name (`ARMS.md`).
 ///
 /// `faster` is last, and in the roster where it is built (`cfg(faster)`,
 /// Linux x86-64): the store a user would otherwise pick for point gets and
 /// puts alone. Its guarantee is its own (`Guarantee::Memory`): a write is
-/// in the process until a checkpoint. `supdb-held` is ahead of it, the one
-/// supdb arm of that guarantee (`SyncPolicy::Explicit`), and in the roster
-/// where `faster` is and nowhere else, since the pair is what it is
-/// measured for. The two differ on what FASTER has no setting for, which
-/// the matching check is told by name (`ALLOWED_GAPS`).
+/// in the process until a checkpoint. `supdb-heldnoframes` is ahead of it,
+/// the one supdb arm of that guarantee here (`SyncPolicy::Explicit`), and in
+/// the roster where `faster` is and nowhere else, since the pair is what it
+/// is measured for. The two differ on the scan FASTER has not and the
+/// reopen its arm does not do, which the matching check is told by name
+/// (`ALLOWED_GAPS`).
 macro_rules! roster {
     ($($also:literal),*) => {
         [
@@ -10051,9 +10111,10 @@ pub const ARMS_EVERYWHERE: [&str; 17] = roster!("supdb-heldnoframes", "faster");
 /// default, so that the roster carries what the controller, which reads
 /// its own faults to decide, buys past memory -- against the durable
 /// comparators, LMDB with its readahead off,
-/// which is how LMDB's documentation configures a store larger than
-/// memory, and RocksDB tuned, with its guide's blocks, which its scans
-/// want, with those under LZ4, and under LZ4 with the 4 KiB ones it ships, which its point reads want. The cache arm whose budget counts contents
+/// which LMDB's documentation says may help a store larger than memory, and
+/// RocksDB tuned, with its guide's blocks, which its scans
+/// want, with those under LZ4, and under LZ4 with the 4 KiB ones it ships,
+/// which its point reads want. The cache arm whose budget counts contents
 /// (`supdb-cache256`) ran here until a bound killed it: its budget is kept
 /// only where a scan builds a block, so the lag sweep's full rewrite
 /// builds the whole store's forms and the first scan sheds them into the
@@ -10065,13 +10126,13 @@ pub const ARMS_EVERYWHERE: [&str; 17] = roster!("supdb-heldnoframes", "faster");
 /// about reads from the device, and a buffered load reads nothing a
 /// durable one does not. FASTER's group is, where FASTER is built, with
 /// `supdb-heldpart` beside it -- `supdb` under FASTER's promise, the
-/// bounded roster's own shape, where the in-core roster's `supdb-held` is
-/// the buffered arm's (`Supdb::create_held_part`): a store larger than
+/// bounded roster's own shape, where the in-core roster's
+/// `supdb-heldnoframes` is the buffered arm's (`Supdb::create_held_part`): a store larger than
 /// memory is what FASTER's log
 /// is made for, its tail in memory and the rest read from the device past
 /// the page cache, so its reads past the bound are a different engine's
 /// answer to the same question, with its index and the in-memory part of
-/// its log divided from the bound as a user of it would divide them
+/// its log divided from the bound
 /// (`faster_sizes`). `--arms` overrides it as it does `ARMS`.
 macro_rules! ooc_roster {
     ($($also:literal),*) => {
@@ -10131,9 +10192,9 @@ const NO_ENC: &str = "the encrypted comparators are a build of their own: \
     cargo build --release --no-default-features --features enc --bin bench";
 
 /// What an `lmdb` arm's name answers in the build of the encrypted
-/// comparators, where LMDB's 1.0 line stands in the released one's place.
+/// comparators, where LMDB's 1.0 line stands in the 0.9 line's place.
 #[cfg(not(feature = "lmdb"))]
-const NO_LMDB: &str = "this build holds LMDB's 1.0 line in the released one's place \
+const NO_LMDB: &str = "this build holds LMDB's 1.0 line in the 0.9 line's place \
     (feature enc): lmdb3, lmdb3-nosync, lmdb3-enc, lmdb3-nosync-enc";
 
 /// Whether the arm writes one file, once, from keys in order: the segment
@@ -12854,7 +12915,8 @@ mod tests {
     #[test]
     fn faster_divides_a_bound_between_its_index_and_its_log() {
         const MIB: u64 = 1 << 20;
-        // In core, its own benchmark's sizes, unchanged.
+        // In core, its own benchmark's index, and a log of four times the
+        // records.
         assert_eq!(
             faster_sizes(300_000, None).unwrap(),
             (262_144, 1 << 30, 0.9)
@@ -13371,6 +13433,23 @@ mod tests {
         assert!(of("rocksdb-none", None).starts_with("not read: "));
     }
 
+    /// `ARMS.md` names the versions of the comparators this tree links.
+    #[test]
+    fn the_comparators_versions_are_the_ones_said() {
+        let said = include_str!("../ARMS.md");
+        let lock = include_str!("../Cargo.lock");
+        let rocks = lock.split("name = \"librocksdb-sys\"\nversion = \"").nth(1);
+        let rocks = rocks.and_then(|l| l.split('"').next()?.split_once('+'));
+        let faster = &include_str!("../vendor/faster/PIN")[..7];
+        for line in [
+            format!("| RocksDB | {} |", rocks.unwrap().1),
+            format!("| LMDB | {}, ", lmdb_version().unwrap()),
+            format!("`{faster}`"),
+        ] {
+            assert!(said.contains(&line), "{line}");
+        }
+    }
+
     /// db_bench is handed the arm's own options: every option in which the
     /// tuned store, or one that prices a setting, differs from a store at
     /// RocksDB's defaults is a flag of the same value, and every flag is an
@@ -13411,6 +13490,8 @@ mod tests {
                     flags.remove("cache_type"),
                     (!arm.ends_with("lrucache")).then_some("auto_hyper_clock_cache")
                 );
+                // A read option, in no options file.
+                assert_eq!(flags.remove("auto_readahead_size"), Some("1"));
                 // The header's default, which no arm sets.
                 assert_eq!(flags.remove("cache_high_pri_pool_ratio"), Some("0.5"));
                 // What db_bench would open with that RocksDB does not.
@@ -13458,7 +13539,20 @@ mod tests {
                 }
             }
         }
+        // A store of the arm's own is of its options, and one of another's
+        // is told apart by the option that differs, but for those db_bench
+        // may differ in.
+        let apart = |arm: &str| {
+            db_bench_apart("rocksdb-tuned", 10_000, &root.join(format!("{arm}-10000"))).unwrap()
+        };
+        assert_eq!(apart("rocksdb-tuned"), [""; 0]);
+        assert_eq!(apart("rocksdb-tuned-norecyclelog"), [""; 0]);
+        assert_eq!(
+            apart("rocksdb-tuned-block4k"),
+            ["block_size: rocksdb-tuned 16384, db_bench 4096"]
+        );
         let script = include_str!("../scripts/comparators.sh");
+        assert!(script.contains("db-bench-apart"));
         for name in [
             "cache_size",
             "write_buffer",
