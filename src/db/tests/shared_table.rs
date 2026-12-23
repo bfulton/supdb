@@ -1,6 +1,7 @@
 use super::{
     slot_of, BlockShape, LeanRead, LeanWrite, MemTable, Readers, SharedRmw, SharedWrite,
-    TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, SLOT_TENTATIVE,
+    TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, RECYCLE_KEEP, RECYCLE_LENGTHS,
+    SLOT_TENTATIVE,
 };
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
@@ -108,6 +109,22 @@ thread_local! {
 /// A test's seam in `stripe_unmark`; see `CLEAR_LATE`.
 pub(super) fn clear_late() -> bool {
     CLEAR_LATE.with(|c| c.get())
+}
+
+thread_local! {
+    /// A test's: run once by this thread's next shared insert between
+    /// claiming its slot and making room for what it lays down
+    /// (`MemTable::insert_shared`), for another writer's writes past a
+    /// slot whose insert is then refused.
+    static SLOT_CLAIMED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam in `insert_shared`; see `SLOT_CLAIMED`.
+pub(super) fn slot_claimed() {
+    if let Some(f) = SLOT_CLAIMED.with(|h| h.borrow_mut().take()) {
+        f();
+    }
 }
 
 /// A test's seam in `insert_shared`; see `HOLD_AFTER_CLAIM`.
@@ -1376,9 +1393,9 @@ fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it() {
         None,
         "the refused key is absent"
     );
-    // Refused again, and promptly: the slot the refused insert claimed
-    // went back, where a word left tentative would hold a writer of the
-    // key for ever.
+    // Refused again, and promptly: the refused insert left its word in the
+    // slot it claimed, and a writer of the key waits for it only while the
+    // table has room.
     assert!(!m
         .write_shared(
             &mut l,
@@ -1400,6 +1417,88 @@ fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it() {
     let st = m.shared.as_deref().unwrap();
     assert_eq!(st.claimed.load(Acquire), made as usize);
     assert_eq!(m.len(), made as usize);
+}
+
+/// An insert refused after it claimed its slot breaks no other key's
+/// probe: a writer steps past the claimed slot and makes its key at a later
+/// one, the insert that claimed the slot then finds the table full, and the
+/// other key reads. A write of the refused key is then answered as a full
+/// table's, promptly, whether or not on a condition; and a writer that read
+/// the slot vacant before the claim takes it for lost, where a slot vacant
+/// again would let it make a second entry for a key that stands past it.
+#[test]
+fn an_insert_refused_past_its_slot_cuts_no_other_keys_probe() {
+    const CAP: usize = 1 << 20;
+    let m = std::sync::Arc::new(table(CAP));
+    let mask = m.index().unwrap().mask;
+    let home = |i: u64| slot_of(m.hash(&key(i)), mask);
+    let ka = 0u64;
+    let kb = (1..)
+        .find(|&i| home(i) == home(ka) && m.hash(&key(i)) >> 32 != m.hash(&key(ka)) >> 32)
+        .unwrap();
+    let far = (1..)
+        .find(|&i| home(i).abs_diff(home(ka)) > 64 && home(i) + 64 < mask)
+        .unwrap();
+    let put = |m: &MemTable, l: &mut TableLocal, k: u64, v: &[u8]| {
+        m.write_shared(l, None, m.hash(&key(k)), &key(k), SharedWrite::Put(v))
+            .unwrap()
+    };
+    // The other writer holds a stride with room in it, and the arena is
+    // at its cap: the first writer, which holds none, finds no room.
+    let mut lb = TableLocal::default();
+    assert!(put(&m, &mut lb, far, b"far"));
+    m.vals.shared_tail.fetch_max(CAP, Relaxed);
+    m.keys.shared_tail.fetch_max(CAP, Relaxed);
+    assert!(!m.full(), "nothing has found the table full");
+    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    {
+        let (m, ran) = (m.clone(), ran.clone());
+        SLOT_CLAIMED.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                assert!(put(&m, &mut lb, kb, b"b"), "the other writer has room");
+                ran.set(true);
+            }))
+        });
+    }
+    let mut la = TableLocal::default();
+    assert!(!put(&m, &mut la, ka, b"a"), "the insert is refused");
+    assert!(ran.get(), "the other writer wrote inside the claim");
+    assert!(m.full());
+    assert_eq!(
+        head_value(&m, &key(kb)),
+        Some(Some(b"b".to_vec())),
+        "the key past the refused slot"
+    );
+    assert_eq!(head_value(&m, &key(ka)), None, "the refused key");
+    // Asked again, on a thread of its own so that a wait for the word ends
+    // the test.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let again = m.clone();
+    std::thread::spawn(move || {
+        let mut l = TableLocal::default();
+        let full = !put(&again, &mut l, ka, b"a");
+        let h = again.hash(&key(ka));
+        let cond = again.write_shared_if(&mut l, None, h, &key(ka), SharedWrite::Put(b"a"), None);
+        let cond = matches!(cond, super::SharedIf::Done(crate::CondWrite::Full));
+        let _ = tx.send((full, cond));
+    });
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(20)),
+        Ok((true, true)),
+        "a write of the refused key, and one on a condition"
+    );
+    // The slot read vacant before the claim, by a writer slower than all of
+    // that, which asked whether the table was full before it was.
+    m.full.store(false, Relaxed);
+    let h = m.hash(&key(kb));
+    let slot = home(ka);
+    assert!(
+        matches!(
+            m.insert_shared_if(&mut la, None, slot, h, &key(kb), SharedWrite::Put(b"2")),
+            super::SharedInsert::Lost
+        ),
+        "a slot once claimed is never vacant again"
+    );
 }
 
 /// A writer's own state of a table -- its reservation in the value
@@ -1449,6 +1548,126 @@ fn a_writers_state_of_a_freed_table_is_not_taken_for_one_at_its_address() {
         // SAFETY: written above, and nothing borrows it past here.
         unsafe { room.assume_init_drop() };
     });
+}
+
+/// What a writer keeps for reuse follows the lengths it writes: past the
+/// ranges it keeps the older go, so a length it comes to later is reused
+/// however full of others the queues were, and a length with nothing left
+/// is one no put looks past.
+#[test]
+fn a_writers_ranges_for_reuse_follow_the_lengths_it_writes() {
+    let rd = Readers::new(false);
+    let mut l = TableLocal::default();
+    let mut off = 0;
+    let mut retire = |l: &mut TableLocal, len: usize, n: usize| {
+        for _ in 0..n {
+            l.retire(off, len, &rd);
+            off += len;
+        }
+    };
+    retire(&mut l, 124, RECYCLE_KEEP + 3 * RECYCLE_BATCH);
+    assert!(l.kept <= RECYCLE_KEEP);
+    retire(&mut l, 224, RECYCLE_BATCH);
+    retire(&mut l, 224, RECYCLE_BATCH);
+    assert!(l.reuse(224).is_some(), "the length the writer writes now");
+    // The oldest went, and the newest stand.
+    assert!(l.kept >= RECYCLE_KEEP / 2 - RECYCLE_BATCH);
+    let first = l.reuse(124).unwrap() / 124;
+    assert!(
+        first >= RECYCLE_KEEP / 2,
+        "range {first} is of the old half"
+    );
+    let mut l = TableLocal::default();
+    for len in 1..=5000 {
+        retire(&mut l, len, RECYCLE_BATCH);
+        let mut n = 0;
+        while l.reuse(len).is_some() {
+            n += 1;
+        }
+        assert_eq!(n, RECYCLE_BATCH, "length {len}");
+        assert!(
+            l.kept == 0 && l.more.is_empty() && l.ready.len() <= RECYCLE_LENGTHS,
+            "a queue of nothing stands"
+        );
+    }
+    // A length that came past the first ones keeps to one queue once one of
+    // theirs is spent, and a new length takes the spent one's place.
+    let mut l = TableLocal::default();
+    let late = RECYCLE_LENGTHS + 1;
+    for len in 1..=late {
+        retire(&mut l, len, RECYCLE_BATCH);
+    }
+    assert_eq!(l.more.len(), 1, "the premise");
+    while l.reuse(1).is_some() {}
+    retire(&mut l, late, RECYCLE_BATCH);
+    retire(&mut l, late + 1, RECYCLE_BATCH);
+    assert_eq!(l.more.len(), 1);
+    for (len, n) in [(late, 2 * RECYCLE_BATCH), (late + 1, RECYCLE_BATCH)] {
+        assert_eq!(
+            std::iter::from_fn(|| l.reuse(len)).count(),
+            n,
+            "length {len}"
+        );
+    }
+    let mut l = TableLocal::default();
+    // Lengths of few ranges each, past the bound: the queues stay of those
+    // the last batches gave.
+    for len in 1..=5 * RECYCLE_KEEP {
+        retire(&mut l, len, 1);
+        assert!(l.kept <= RECYCLE_KEEP && l.more.len() <= l.kept);
+        assert!(l.ready.len() <= RECYCLE_LENGTHS);
+    }
+    let held = |l: &TableLocal| -> usize {
+        let first: usize = l.ready.iter().map(|(_, q)| q.len()).sum();
+        first + l.more.values().map(|q| q.len()).sum::<usize>()
+    };
+    assert_eq!(held(&l), l.kept);
+    // Every length past the first gives back what it holds.
+    retire(&mut l, 1, 2 * RECYCLE_BATCH);
+    let lens: Vec<(usize, usize)> = l.more.iter().map(|(&n, q)| (n, q.len())).collect();
+    assert!(lens.len() > RECYCLE_LENGTHS, "the premise");
+    for (len, n) in lens {
+        for _ in 0..n {
+            assert!(l.reuse(len).is_some(), "length {len}");
+        }
+        assert!(l.reuse(len).is_none(), "length {len}, spent");
+    }
+    assert!(l.more.is_empty());
+    assert_eq!(held(&l), l.kept);
+}
+
+/// A table whose writer's values change length goes on reusing: it stops
+/// growing at the new length as it had at the old.
+#[test]
+fn a_table_whose_values_change_length_stops_growing_again() {
+    let m = rewriting(64 << 20);
+    let rd = Readers::new(false);
+    let mut l = TableLocal::default();
+    let mut round = |keys: u32, len: usize| {
+        for i in 0..keys {
+            let (k, v) = (i.to_be_bytes(), vec![b'v'; len]);
+            assert!(m
+                .write_shared(&mut l, Some(&rd), m.hash(&k), &k, SharedWrite::Put(&v))
+                .unwrap());
+        }
+        m.vals.shared_used()
+    };
+    // More keys than the writer keeps ranges, each value's length unlike
+    // the one it replaces, so that no put rewrites in place.
+    for _ in 0..2 {
+        round(RECYCLE_KEEP as u32 + 1000, 100);
+        round(RECYCLE_KEEP as u32 + 1000, 101);
+    }
+    for _ in 0..4 {
+        round(500, 200);
+        round(500, 201);
+    }
+    let used = round(500, 200);
+    for _ in 0..8 {
+        round(500, 201);
+        round(500, 200);
+    }
+    assert_eq!(m.vals.shared_used(), used, "the new lengths reuse nothing");
 }
 
 /// A writer's puts over one key reuse the bytes of the puts they
@@ -2321,6 +2540,14 @@ fn a_full_shared_table_refuses_a_put_and_writes_nothing_of_it_as_records() {
     as_records(a_full_shared_table_refuses_a_put_and_writes_nothing_of_it);
 }
 #[test]
+fn an_insert_refused_past_its_slot_cuts_no_other_keys_probe_as_records() {
+    as_records(an_insert_refused_past_its_slot_cuts_no_other_keys_probe);
+}
+#[test]
+fn an_insert_refused_past_its_slot_cuts_no_other_keys_probe_lazy() {
+    as_lazy(an_insert_refused_past_its_slot_cuts_no_other_keys_probe);
+}
+#[test]
 fn a_put_reuses_what_it_replaced_once_no_reader_can_hold_it_as_records() {
     as_records(a_put_reuses_what_it_replaced_once_no_reader_can_hold_it);
 }
@@ -2507,7 +2734,7 @@ fn a_range_over_a_block_is_laid_past_the_blocks_made_ahead() {
     let m = whole(cap, false, true);
     let block = m.vals.block_len();
     let n = cap.div_ceil(block);
-    let at = m.vals.reserve_shared_large(block + 1).unwrap();
+    let at = m.vals.reserve_shared_large(block + 1).unwrap().unwrap();
     assert_eq!(at, n * block, "past the blocks made ahead");
     assert_eq!(
         m.vals.caps[n].load(Acquire),
@@ -2525,7 +2752,7 @@ fn a_range_over_a_block_is_laid_past_the_blocks_made_ahead() {
     // With room past the range, so that the strides after it show.
     let roomy = 4 * block;
     let bare = whole(roomy, false, false);
-    assert_eq!(bare.vals.reserve_shared_large(block + 1).unwrap(), 0);
+    assert_eq!(bare.vals.reserve_shared_large(block + 1).unwrap(), Some(0));
     assert_eq!(bare.vals.caps[0].load(Acquire), 2 * block);
     let mut stride = (0, 0);
     assert_eq!(

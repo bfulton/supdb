@@ -9066,7 +9066,7 @@ fn stretch_until(
 /// E2's footprint: a handle's distinct compact pages are counted while the
 /// form serves and the raw bound is drawn from them, a hot set of a few
 /// keys reading as a few pages and the whole store as all of them; the
-/// count goes when the form stops serving.
+/// count goes when the form stops serving, and with the handle.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_footprint_counts_the_compact_pages_a_handle_touched() {
@@ -9100,7 +9100,17 @@ fn the_footprint_counts_the_compact_pages_a_handle_touched() {
     hot_reads(&db, &r, &hot, &inject, 1, 0);
     let c = db.zpage_counts();
     assert!((1..=10).contains(&c.footprint_pages), "begun again: {c:?}");
+    // A handle that is gone touches no page: beside one that read the
+    // whole store and dropped, the count is the other's.
+    let last = db.reader().unwrap();
+    hot_reads(&db, &r, &spread, &inject, 4, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages >= c.pages / 2, "the premise: {c:?}");
     drop(r);
+    hot_reads(&db, &last, &hot, &inject, 1, 0);
+    let c = db.zpage_counts();
+    assert!((1..=10).contains(&c.footprint_pages), "one dropped: {c:?}");
+    drop(last);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -651,6 +651,33 @@ fn a_handle_set_back_from_dirty_reads_no_staged_write() {
     }
 }
 
+/// On a `Db`, whose reads are the writer's own, a snapshot, an isolation and
+/// a release do nothing: it goes on reading all it wrote.
+#[test]
+fn a_dbs_own_reads_take_no_isolation() {
+    let d = common::scratch("db-isolation");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    let read = |db: &Db| {
+        let mut got = Vec::new();
+        db.read_all(b"k", common::vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        got
+    };
+    db.put(b"k", b"1");
+    db.commit().unwrap();
+    db.snapshot();
+    db.put(b"k", b"2");
+    assert_eq!(read(&db), [b"2"], "staged, under a snapshot");
+    db.commit().unwrap();
+    db.set_isolation(Isolation::Latest);
+    db.put(b"k", b"3");
+    assert_eq!(read(&db), [b"3"], "staged, under Latest");
+    db.release();
+    assert_eq!(read(&db), [b"3"]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A scan begun under `Dirty` over a staged write, and from its callback
 /// the handle set back to `Latest` and the store scanned again: the scan
 /// inside reads the log short of where the one it is in read it, and

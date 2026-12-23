@@ -2693,11 +2693,28 @@ impl Db {
     /// their headers: what the log held is in segments. A store dropped
     /// without its close is not closed: under `SyncPolicy::Explicit` what
     /// its log held goes to the file as it drops, unsynced.
+    ///
+    /// A handle's read goes on past the close, over the store as it ended.
+    /// Its write (`Reader::put`) is refused once the store has closed or
+    /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
         self.close_inner().map_err(crate::Error::from)
     }
 
     pub(super) fn close_inner(&mut self) -> Result<()> {
+        {
+            // What is staged first: the tables made past it take no write,
+            // the writer's own included.
+            let _op = self.op();
+            self.commit_staged()?;
+            if self.mem().shared.is_some() {
+                self.mem().freeze_goes()?;
+            }
+            self.end_writes();
+            // The handles' writes in flight are waited out of the live
+            // table, so that what one answered is in what the flush seals.
+            self.close_shared(self.mem());
+        }
         self.flush()?;
         // A flush is answered before the slot's fdatasync and the WAL's
         // retirement, which follow on the segment work's thread and are

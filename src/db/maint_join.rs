@@ -722,6 +722,7 @@ impl Maint {
 impl Drop for Db {
     fn drop(&mut self) {
         let _op = self.op();
+        self.end_writes();
         // A test's holds on the seal thread, on the form's builder, on the
         // upkeep thread, on a landing's swap or a look, and on the merges
         // are lifted: the close joins the threads they hold, and a test
