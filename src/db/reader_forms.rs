@@ -3267,8 +3267,6 @@ impl Reader {
             if share == budget
                 || share >= SHARE_BLOCKS * block && self.fs().cache_bytes.get() + block <= share
             {
-                // Room, and the next block asks as well.
-                turns.set(SHARE_TURNS - 1);
                 return false;
             }
             turns.set(turn % SHARE_TURNS);
@@ -3816,10 +3814,6 @@ impl Reader {
         let carried = std::mem::take(&mut *self.fs().pending_frozen.borrow_mut());
         let mut rest: PendingFrozen = Vec::new();
         for (table, mut writes) in carried {
-            if budget == 0 {
-                rest.push((table, writes));
-                continue;
-            }
             let later = writes.split_off(writes.len().min(budget));
             budget -= writes.len();
             if let Err(e) = self.settle_each(&writes, &table) {
@@ -3836,7 +3830,6 @@ impl Reader {
         if !rest.is_empty() {
             debug_assert!(self.fs().pending.borrow().is_empty());
             *self.fs().pending_frozen.borrow_mut() = rest;
-            return Ok(());
         }
         let mut pending = std::mem::take(&mut *self.fs().pending.borrow_mut());
         if pending.is_empty() {

@@ -20822,6 +20822,46 @@ fn a_handle_beside_idle_ones_has_an_even_part_of_the_cache() {
     assert!(held <= 2 * BUDGET, "{held} bytes held of {BUDGET}");
 }
 
+/// A budget with no other handle in it is the caller's own choice, and no
+/// budget is no bound: a handle alone builds a form of every block it comes
+/// to, into a budget of a block or two and into none. The writer keeps
+/// no forms, which the handle would read in place of its own.
+#[test]
+fn a_handle_alone_builds_into_any_budget_and_into_none() {
+    for (what, budget) in [("two blocks", 1 << 14), ("none", 0)] {
+        let mut db = Db::create(
+            &scratch(&format!("pool-alone-{budget}")),
+            Options {
+                scan_cache_bytes: budget,
+                scan_cache_auto: false,
+                scan_cache_ahead: false,
+                commit_forms: false,
+                upkeep: supdb::Upkeep::Inline,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let key = |i: u32| format!("key-{i:06}").into_bytes();
+        for i in 0..2000 {
+            db.append(&key(i), &[b'v'; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        for i in (0..2000).step_by(10) {
+            db.append(&key(i), &[b'w'; 100]);
+        }
+        db.commit().unwrap();
+        let h = db.reader().unwrap();
+        for _ in 0..4 {
+            h.scan(b"", 640, kv(&mut |_, _| {})).unwrap();
+        }
+        assert_eq!(db.tables_held().1, 0, "the handle keeps tables");
+        let built = copied(&h).0;
+        assert!(built >= 10, "a budget of {what}: {:?}", h.build_kinds());
+    }
+}
+
 /// Handles that scan more blocks than their parts of the budget hold build
 /// one in eight of those they come to once they hold their parts, and walk
 /// the rest in their sources: built at every visit, each was shed before a

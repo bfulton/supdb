@@ -134,16 +134,18 @@ fn a_dirty_scan_a_put_lands_inside_hands_over_one_version() {
 
 /// What a pass of the upkeep thread that was cut leaves of a frozen table's
 /// writes (`FormsState::owe_frozen`) is filed by the next scan where the
-/// live table holds nothing: the read of the log finds none of it read past
-/// its position, and what is owed all the same.
+/// live log holds nothing past where it was read: the read of the log finds
+/// what is owed all the same. A write read and not filed stands in for the
+/// frozen table's, kept with its table as a freeze's carry keeps one.
 #[test]
-fn what_a_cut_pass_owes_is_filed_with_nothing_in_the_live_table() {
+fn what_a_cut_pass_owes_is_filed_with_nothing_new_in_the_log() {
     let d = std::env::temp_dir().join(format!("supdb-next-owed-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
         scan_cache_ahead: false,
         // The commits file nothing themselves.
+        commit_forms: false,
         forms_settle_every: false,
         forms_settle_backlog_pct: 0,
         ..Options::default()
@@ -164,24 +166,24 @@ fn what_a_cut_pass_owes_is_filed_with_nothing_in_the_live_table() {
         out
     };
     assert_eq!(scan(&db), [b"p".to_vec(), b"a".to_vec()], "a form of it");
-    db.hold_seal_landing(true);
     db.append(b"k0100", b"b");
     db.commit().unwrap();
-    db.seal().unwrap();
     {
         let _in = db.r.entered();
-        assert!(db.r.sync_log(), "the freeze carried");
-        assert!(
-            !db.r.fs().pending_frozen.borrow().is_empty() && db.r.mem().log_len() == 0,
-            "the premise: the frozen table's write unfiled, and no live one"
-        );
-        db.r.fs().owe_frozen();
+        assert!(db.r.sync_log(), "the write read");
+        let fs = db.r.fs();
+        let read = std::mem::take(&mut *fs.pending.borrow_mut());
+        assert_eq!(read.len(), 1, "the premise: read, and filed nowhere");
+        fs.pending_frozen
+            .borrow_mut()
+            .push((db.r.state().mem.clone(), read));
+        assert!(!db.r.sync_log(), "nothing new in the log");
+        fs.owe_frozen();
         // Owed once, however often it is said.
-        db.r.fs().owe_frozen();
+        fs.owe_frozen();
     }
     assert_eq!(scan(&db), [b"p".to_vec(), b"a".to_vec(), b"b".to_vec()]);
     assert!(db.r.fs().pending_frozen.borrow().is_empty());
-    db.hold_seal_landing(false);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
