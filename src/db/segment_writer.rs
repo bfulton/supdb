@@ -2447,6 +2447,20 @@ impl SegmentWriter {
         })
     }
 
+    /// The helper joined, ahead of the writer's own end, and the failure of
+    /// an fdatasync it made answered and kept as `helper_failed` keeps it:
+    /// for a caller that goes on over the file through another open of it
+    /// (`Db::unwrite_run_batch`), which Linux tells of no writeback error
+    /// already reported to the helper's.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn retire_helper(&mut self) -> Result<()> {
+        match self.out.join_helper() {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.out.lose(e)),
+        }
+    }
+
     /// The keys and values a direct segment's stream holds up to its last
     /// commit marker, in order: what a crash left acknowledged
     /// (`walk_run`), each copied out.

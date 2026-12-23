@@ -2138,8 +2138,9 @@ impl Db {
     /// refuses is that commit's failure, so the cut finds its records.
     ///
     /// A step of this that fails is kept by the caller (`Db::lost`): a
-    /// file that lacks a record a commit made, which no path leaves; the
-    /// cut and its sync; the writer over the file; a frozen list with no
+    /// file that lacks a record a commit made, which no path leaves; a sync
+    /// of the old writer's helper that had failed; the cut and its sync; the
+    /// writer over the file; a frozen list with no
     /// room behind a seal queue that stopped; and the close.
     #[cold]
     #[inline(never)]
@@ -2194,9 +2195,14 @@ impl Db {
             let run_start = d.w.0.run_start;
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
-            // Refused, the run is left as it stood, its table read on.
-            let made = SegmentWriter::cut_run(&d.tmp, n)
-                .and_then(|run| PieceWriter::resume_run(&d.tmp, &opts, &run, run_start));
+            // Refused, the run is left as it stood, its table read on. The
+            // old writer's helper is heard first: what a sync of its lost of
+            // the commits before this one no later open of the file says.
+            let made =
+                d.w.0
+                    .retire_helper()
+                    .and_then(|()| SegmentWriter::cut_run(&d.tmp, n))
+                    .and_then(|run| PieceWriter::resume_run(&d.tmp, &opts, &run, run_start));
             let w = match made {
                 Ok(w) => w,
                 Err(e) => {

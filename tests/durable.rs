@@ -2817,6 +2817,63 @@ fn a_run_write_that_failed_part_way_leaves_nothing_of_its_batch() {
     }
 }
 
+/// A batch taken back out of a run whose helper thread's fdatasync had
+/// failed: the run's file is opened again to cut it, and Linux tells that
+/// open of no error it already told the helper's, so the helper is heard
+/// before the cut and the failure kept. With no failure of the helper's the
+/// batch alone is dropped and the store goes on.
+#[test]
+fn a_batch_taken_back_from_a_run_whose_helper_lost_a_sync_is_kept_as_lost() {
+    for lost in [true, false] {
+        let d = scratch(&format!("dur-unwrite-helper-{lost}"));
+        let fault = helper_seam(lost, false);
+        let opts = Options {
+            sync: SyncPolicy::Explicit,
+            segment: SegmentOptions {
+                write_piece: 4096,
+                sync_ahead: 16384,
+                helper_fault: Some(fault.clone()),
+                ..Default::default()
+            },
+            ..base()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for k in 0..3000u32 {
+            db.append(&hkey(k), &hval(k));
+        }
+        db.commit().unwrap();
+        assert!(db.run_synced_bytes().is_some(), "premise: a run is open");
+        if lost {
+            wait_count_fault(&fault, "the helper's error stored");
+        }
+        // No later file's helper is to fail: the stored error is the test's.
+        fault.arm(false);
+        let dropped = db.seal_waits().batches_dropped;
+        db.fail_next_run_write();
+        db.append(&hkey(3000), &hval(3000));
+        db.commit().expect_err("the run's write");
+        let taken_back = db.seal_waits().batches_dropped - dropped;
+        assert!(read_vec(&db, &hkey(3000)).is_empty());
+        if lost {
+            db.flush().expect_err("commits the device lost");
+            kept(db.commit(), "a commit after");
+            kept(db.sync(), "a sync after");
+            kept(db.flush(), "a flush after");
+            assert_eq!(taken_back, 0, "the run left as it stood");
+        } else {
+            assert_eq!(taken_back, 1);
+            db.flush().unwrap();
+            drop(db);
+            db = Db::open(&d, opts).unwrap();
+            for k in 0..3000u32 {
+                assert_eq!(read_vec(&db, &hkey(k)).len(), 1, "{k}");
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A `sync` and a `flush` that find a batch staged for a run commit it as
 /// a commit does, and a write of the run's file the device refuses then
 /// is theirs to answer the same way: the batch dropped, the device's
