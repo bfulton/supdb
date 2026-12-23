@@ -157,6 +157,11 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             # The CPU of a load that only makes the test's store is another test's.
             timed = {q.split()[0] for q in of if RATE.search(q)}
             got.append({q: v for q, v in of.items() if not CPU.search(q) or q.split()[0] in timed})
+        # What one side's suite does not record is judged on neither, and
+        # `perf` says so.
+        for q in got[0].keys() ^ got[1].keys():
+            if CPU.search(q):
+                got[0].pop(q, None), got[1].pop(q, None)
         if got[0].keys() != got[1].keys() or not got[0]:
             raise DidNotRun(f"{test}: the two builds measured {sorted(got[0])} and {sorted(got[1])}")
         out = {}
@@ -396,6 +401,7 @@ def perf(a, sample=run, pause=time.sleep):
         return percent(m + own) + (f" of {percent(own)} declared" if own else "")
 
     done, slower, once, unsettled, cut = 0, [], [], [], None
+    bare = []
     owed = []
 
     def sit_again():
@@ -425,6 +431,9 @@ def perf(a, sample=run, pause=time.sleep):
             cut = test
             break
         done += 1
+        spun = {q.split()[0] for q in said if CPU.search(q)}
+        if any(RATE.search(q) and q.split()[0] not in spun for q in said):
+            bare.append(test)
         unsettled += [(test, q, v) for q, v in said.items() if v[0] is None]
         word = "slower?" if slow else "ok" if all(v[0] for v in said.values()) else "not settled"
         cells = ", ".join(f"{q} {shown(test, q, m)}" for q, (_, m, _) in said.items())
@@ -437,6 +446,11 @@ def perf(a, sample=run, pause=time.sleep):
     while owed and not (slower and over()):
         sit_again()
     print(f"\nperf: {done} of {len(tests)} tests in {(time.time() - began) / 60:.1f} min, {len(slower)} rates slower")
+    if bare:
+        print(
+            f"perf: cpu_us_per_op not judged beside the rates of {len(bare)} tests, {bare[0]} the first: "
+            "the suite of a side does not record it"
+        )
     if cut:
         print(f"perf: the clock cut {cut}, which has no verdict")
     for test, q, (_, m, n) in unsettled:
@@ -555,7 +569,7 @@ def self_test():
         return 0
     # The whole of it over stand-in builds: a row a run, at a rate of theirs.
     with tempfile.TemporaryDirectory() as d:
-        def stand_in(name, rate, code=0, cpu=None):
+        def stand_in(name, rate, code=0, cpu=None, more=False):
             path = os.path.join(d, name)
             with open(path, "w") as f:
                 f.write(
@@ -566,6 +580,7 @@ def self_test():
                     f"m = [dict(arm='supdb', workload='scan', quantity='entries_per_s', samples=[{rate}, {rate}])]\n"
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
                     f"if {cpu}: m += [dict(m[1], workload='load')]\n"
+                    f"if {more}: m += [dict(m[0], workload='load')]\n"
                     "json.dump({'measurements': m}, open(a[a.index('--out') + 1] + '/r.json', 'w'))\n"
                 )
             os.chmod(path, 0o755)
@@ -594,7 +609,18 @@ def self_test():
         code, said = go(lean, busy, "supdb:scan:10000")
         assert code == 1 and "SLOWER supdb:scan:10000 scan cpu_us_per_op -9.1%" in said, said
         assert "load cpu_us_per_op" not in said, said
+        assert "not judged" not in said, said
         assert go(busy, lean, "supdb:scan:10000")[0] == 0
+        # And where a side does not record it, that is said once, and the
+        # rate is judged still.
+        two = ("supdb:scan:10000", "supdb:lag:10000")
+        for base, head, end in ((lean, a, 0), (a, busy, 0), (a, b, 0), (lean, slow, 1)):
+            code, said = go(base, head, *two)
+            assert code == end and "scan cpu" not in said, said
+            assert said.count("not judged beside the rates of 2 tests, supdb:scan:10000 the first") == 1, said
+        # A rate one side alone measured is a run that did not compare them.
+        code, said = go(a, stand_in("more", 100, more=True), "supdb:scan:10000")
+        assert code == 2 and "the two builds measured" in said, said
         code, said = go(a, broke, "supdb:scan:10000")
         assert code == 2 and "head ended" in said, said
         assert go(a, b, "supdb:scan:10000", seconds=0)[0] == 2

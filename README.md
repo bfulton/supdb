@@ -42,6 +42,8 @@ The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and ma
 | [LMDB](https://github.com/LMDB/lmdb) | 619 | 61 | 94 | 30 | 128 |
 | [FASTER](https://github.com/microsoft/FASTER) | 145 | 55 | 82 | 40 | 124 |
 
+A cell is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. The stores hold up to 3M keys in memory and 10M under a limit of 1 or 1.25 GiB, on machines of 4 CPUs, and a commit holds 1,000 puts in the loads and 100 updates in the mixes. [Benchmarks](bench/README.md#what-the-readme-counts) says how they are run, and every engine is [one build](bench/ARMS.md) with link-time optimization, which a program [sets for itself](docs/rust.md#building).
+
 Supdb loses 398 of 2,614 cells: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. It loses more than half of these kinds:
 
 - To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); in the ordered load, stored bytes (14 of 20); under a held snapshot, bytes kept (12 of 12); while one thread reads and another updates, p99 commit latency (10 of 16).
@@ -49,6 +51,19 @@ Supdb loses 398 of 2,614 cells: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 
 - To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99 read latency (9 of 10), p99.9 read latency (9 of 10), read rate (8 of 10), median read latency (7 of 10), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8) and bytes read (3 of 4); in YCSB F, rate (6 of 10); in the mix with adjacent hot keys, F, rate (6 of 10).
 
 The other 169 lost cells are of kinds it loses half of or fewer.
+
+Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. These are its rates and latencies lost there, how many more on mixed rounds, and the farthest behind any of them is:
+
+| Under a memory limit | RocksDB | LMDB | FASTER |
+|---|---|---|---|
+| While one thread reads and another updates | 16 of 56 and 8 mixed, 0.033x at 3M | 6 of 28 and 5 mixed, 0.002x at 3M | 22 of 28 and 2 mixed, 0.016x at 3M |
+| In the shuffled load | none of 16 | none of 8 | 8 of 8, 0.16x at 3M |
+| In point reads | none of 32 | none of 16 | 3 of 16, 0.32x at 3M |
+| With eight values a key | 0 of 24 and 1 mixed, 0.67x at 10M | 4 of 12, 0.46x at 10M | not run |
+| In the mixes with adjacent hot keys | none of 48 | none of 24 | 6 of 20 and 1 mixed, 0.49x at 3M |
+| In the ordered load | none of 16 | 2 of 8, 0.58x at 10M | none of 8 |
+| In scans after a burst of updates | 1 of 56 and 1 mixed, 0.76x at 10M | 2 of 28, 0.58x at 10M | 2 of 12 and 3 mixed, 0.58x at 10M |
+| In YCSB's mixes | none of 48 | 0 of 24 and 2 mixed, 0.86x at 3M | 9 of 20 and 1 mixed, 0.62x at 3M |
 
 The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opens it in 248 ms, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
 
@@ -59,10 +74,6 @@ The largest store reopened after a crash holds 3M keys. With a cold cache Supdb 
 | Kept for a held snapshot, any size | 5.2x | 1.8x | 1.0x | not run | not run |
 
 <!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
-
-The benchmark suite runs loads, point reads, scans, the six [YCSB](https://github.com/brianfrankcooper/YCSB) mixes, held snapshots, and crash recovery, with durability matched. Every engine is [one build](bench/ARMS.md), with link-time optimization, which a program [sets for itself](docs/rust.md#building). The rows are of virtual machines with 4 CPUs (Intel Xeon @ 2.10GHz, Intel Xeon @ 2.30GHz and Intel Xeon @ 2.80GHz) and 16 GB of memory. In memory stores hold 10K to 3M keys, over 7 rounds with every engine in one process, interleaved. Under a memory limit of 1 or 1.25 GiB stores hold 3M to 10M keys, over 3 rounds with each engine's round in a process of its own. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A commit holds 1,000 puts in the loads and 100 updates in YCSB's mixes.
-
-A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,614 cells are 1,164 different ones. Another 5 have no verdict, a round of theirs being missing. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
 
 ## How it selects
 

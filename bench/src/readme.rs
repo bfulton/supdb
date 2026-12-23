@@ -10,7 +10,10 @@
 //! readme --print` prints them, and `bench readme` fails, naming each,
 //! where the README does not hold one word for word.
 //!
-//! Between them, in the results' two sections (`HELD`), the README may say
+//! How the rows were run and how a cell is read are passages too, of the
+//! suite's own README (`METHOD`), held there the same way.
+//!
+//! Between them, in the results' two sections and the method's (`HELD`), the README may say
 //! nothing else about a figure or a comparator: a digit or a comparator's
 //! name that is in no written passage fails too. A claim the rows cannot
 //! make is so refused rather than overlooked.
@@ -43,9 +46,33 @@ const ENGINES: [(&str, &str); 3] = [
     ("FASTER", "https://github.com/microsoft/FASTER"),
 ];
 
+/// The page that says how the rows were run and how a cell is read, from
+/// the README's directory.
+pub const METHOD: &str = "bench/README.md";
+
 /// The sections in which every digit and every comparator's name is a
-/// written passage's.
-const HELD: [&str; 2] = ["## Results", "## How it climbs"];
+/// written passage's, the README's and then the method's.
+const HELD: [(Page, &str); 3] = [
+    (Page::Readme, "## Results"),
+    (Page::Readme, "## How it climbs"),
+    (Page::Method, "## What the README counts"),
+];
+
+/// A page that holds passages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Readme,
+    Method,
+}
+
+impl Page {
+    pub fn words(self) -> &'static str {
+        match self {
+            Page::Readme => "the README",
+            Page::Method => METHOD,
+        }
+    }
+}
 
 /// The name the README gives a comparator arm's engine.
 fn engine_of(comparator: &str) -> Option<&'static str> {
@@ -60,9 +87,11 @@ fn engine_of(comparator: &str) -> Option<&'static str> {
     }
 }
 
-/// A passage of the README the rows give, by the name a failure gives it.
+/// A passage the rows give, by the page it is of and the name a failure
+/// gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Said {
+    pub page: Page,
     pub what: &'static str,
     pub text: String,
 }
@@ -316,6 +345,204 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
     Ok(s)
 }
 
+/// A factor as the README writes it: two decimals, three under a tenth.
+fn behind(x: f64) -> String {
+    if x < 0.1 {
+        format!("{x:.3}x")
+    } else {
+        format!("{x:.2}x")
+    }
+}
+
+/// The memory limits of the rows run under one, as a sentence lists them.
+fn limits(rows: &[&Row]) -> String {
+    let of: BTreeSet<u64> = rows
+        .iter()
+        .filter_map(|r| r.machine.mem_limit_bytes)
+        .collect();
+    let of: Vec<String> = of.iter().map(|b| gib(*b)).collect();
+    format!("{} GiB", of.join(" or "))
+}
+
+/// The least and the most keys a store of the rows holds.
+fn rungs(rows: &[&Row]) -> Result<(u64, u64), String> {
+    let of = || {
+        rows.iter()
+            .flat_map(|r| r.measurements.iter().filter_map(|m| m.size))
+    };
+    Ok((
+        of().min().ok_or("a row holds no rung")?,
+        of().max().ok_or("a row holds no rung")?,
+    ))
+}
+
+/// The rates and latencies of one kind to one engine: how many are lost, how
+/// many on mixed rounds, how many there are, and the farthest behind one of
+/// those lost either way is, with its rung.
+#[derive(Clone, Copy)]
+struct Behind {
+    lost: usize,
+    mixed: usize,
+    of: usize,
+    far: f64,
+    at: u64,
+}
+
+impl Behind {
+    const NONE: Behind = Behind {
+        lost: 0,
+        mixed: 0,
+        of: 0,
+        far: f64::INFINITY,
+        at: 0,
+    };
+
+    fn with(self, b: Behind) -> Behind {
+        let far = if b.far < self.far { b } else { self };
+        Behind {
+            lost: self.lost + b.lost,
+            mixed: self.mixed + b.mixed,
+            of: self.of + b.of,
+            far: far.far,
+            at: far.at,
+        }
+    }
+}
+
+/// A sentence's place at the head of a line: `In scans`.
+fn capital(s: &str) -> String {
+    format!("{}{}", s[..1].to_uppercase(), &s[1..])
+}
+
+/// A workload's place in the table by workload: a family of mixes is one.
+fn place_of(workload: &str) -> Result<String, String> {
+    Ok(if workload.starts_with("ycsbs-") {
+        "in YCSB's mixes".into()
+    } else if workload.starts_with("ycsb-") {
+        "in the mixes with adjacent hot keys".into()
+    } else {
+        kind_of(workload, "ops_per_s")?.0
+    })
+}
+
+/// Where the default stands under a memory limit: the cells lost there of
+/// all there, and every rate or latency lost, outright or on mixed rounds,
+/// with the farthest behind it is. Two passages of one count: the README's
+/// by workload, and the method's by workload and quantity, neither of which
+/// leaves a loss out, so a store under a limit is read by what it loses as
+/// well as by the totals.
+fn limited(rows: &[Row]) -> Result<(String, String), String> {
+    let bounded: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.machine.mem_limit_bytes.is_some())
+        .collect();
+    if bounded.is_empty() {
+        return Err("no row is run under a memory limit".into());
+    }
+    let cells: Vec<Cell> = bounded
+        .iter()
+        .flat_map(|r| cells::of_row(&r.class(), r, &[]).0)
+        .collect();
+    let mut kinds: BTreeMap<(Kind, &str), Behind> = BTreeMap::new();
+    let mut places: BTreeMap<String, BTreeMap<&str, Behind>> = BTreeMap::new();
+    for (e, c) in counted(&cells).filter(|(_, c)| cells::is_time(&c.quantity)) {
+        let (lost, mixed) = match c.standing.verdict {
+            Verdict::Lost => (1, 0),
+            Verdict::MixedLoss => (0, 1),
+            _ => (0, 0),
+        };
+        let far = c.standing.mean.unwrap_or(c.standing.factor);
+        let one = Behind {
+            lost,
+            mixed,
+            of: 1,
+            far: if lost + mixed > 0 { far } else { f64::INFINITY },
+            at: c.size,
+        };
+        let kind = kinds
+            .entry((kind_of(&c.workload, &c.quantity)?, e))
+            .or_insert(Behind::NONE);
+        *kind = kind.with(one);
+        let place = places
+            .entry(place_of(&c.workload)?)
+            .or_default()
+            .entry(e)
+            .or_insert(Behind::NONE);
+        *place = place.with(one);
+    }
+    let far = |b: &Behind| format!("{} at {}", behind(b.far), keys(b.at));
+    let held: Vec<&str> = ENGINES
+        .iter()
+        .map(|(e, _)| *e)
+        .filter(|e| places.values().any(|p| p.contains_key(e)))
+        .collect();
+    let (lo, hi) = rungs(&bounded)?;
+    let record = agreed(rows, "a record's length", |r| {
+        (r.keys.key_len() + r.value_size) as u64
+    })?;
+    let (lost, all) = counted(&cells).fold((0, 0), |(l, n), (_, c)| {
+        (l + usize::from(c.standing.verdict == Verdict::Lost), n + 1)
+    });
+    let mut short = format!(
+        "Under a memory limit of {}, with {} keys, {} GiB of records, Supdb loses {} of {} cells. \
+         These are its rates and latencies lost there, how many \
+         more on mixed rounds, and the farthest behind any of them is:\n\n| Under a memory limit | {} |\n|---|{}",
+        limits(&bounded),
+        span(keys(lo), keys(hi)),
+        span(figure(gibs(lo * record)), figure(gibs(hi * record))),
+        count(lost),
+        count(all),
+        held.join(" | "),
+        "---|".repeat(held.len())
+    );
+    let least =
+        |p: &BTreeMap<&str, Behind>| p.values().map(|b| b.far).fold(f64::INFINITY, f64::min);
+    let mut places: Vec<_> = places
+        .into_iter()
+        .filter(|(_, p)| least(p).is_finite())
+        .collect();
+    places.sort_by(|a, b| least(&a.1).total_cmp(&least(&b.1)));
+    for (place, p) in &places {
+        let _ = write!(short, "\n| {} |", capital(place));
+        for e in &held {
+            match p.get(e) {
+                None => short.push_str(" not run |"),
+                Some(b) if b.lost + b.mixed == 0 => {
+                    let _ = write!(short, " none of {} |", b.of);
+                }
+                Some(b) => {
+                    let mixed = match b.mixed {
+                        0 => String::new(),
+                        n => format!(" and {n} mixed"),
+                    };
+                    let _ = write!(short, " {} of {}{mixed}, {} |", b.lost, b.of, far(b));
+                }
+            }
+        }
+    }
+    let mut kinds: Vec<_> = kinds
+        .into_iter()
+        .filter(|(_, b)| b.lost + b.mixed > 0)
+        .collect();
+    kinds.sort_by(|a, b| a.1.far.total_cmp(&b.1.far));
+    let mut whole = String::from(
+        "| Under a memory limit | To | Lost | Mixed loss | Of | Farthest behind |\n\
+         |---|---|---|---|---|---|",
+    );
+    for (((place, what), e), b) in &kinds {
+        let _ = write!(
+            whole,
+            "\n| {}, {what} | {e} | {} | {} | {} | {} |",
+            capital(place),
+            b.lost,
+            b.mixed,
+            b.of,
+            far(b)
+        );
+    }
+    Ok((short, whole))
+}
+
 /// The arms of a row that hold a quantity of a workload at a rung, with the
 /// median of each.
 fn medians<'a>(
@@ -448,9 +675,13 @@ fn agreed<T: PartialEq>(rows: &[Row], what: &str, of: impl Fn(&Row) -> T) -> Res
     }
 }
 
+fn gibs(b: u64) -> f64 {
+    b as f64 / (1u64 << 30) as f64
+}
+
 /// A count of bytes in GiB as the README writes it: 1, 1.25, 1.5.
 fn gib(b: u64) -> String {
-    let s = format!("{:.2}", b as f64 / (1u64 << 30) as f64);
+    let s = format!("{:.2}", gibs(b));
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
@@ -487,14 +718,7 @@ fn setup(rows: &[Row]) -> Result<String, String> {
         if group.is_empty() {
             continue;
         }
-        let rungs: BTreeSet<u64> = group
-            .iter()
-            .flat_map(|r| r.measurements.iter().filter_map(|m| m.size))
-            .collect();
-        let (lo, hi) = (
-            rungs.first().ok_or("a row holds no rung")?,
-            rungs.last().ok_or("a row holds no rung")?,
-        );
+        let (lo, hi) = rungs(&group)?;
         let reps: BTreeSet<usize> = group.iter().map(|r| rounds(r)).collect();
         let reps = span(
             reps.first().ok_or("no round")?.to_string(),
@@ -508,19 +732,12 @@ fn setup(rows: &[Row]) -> Result<String, String> {
         };
         let place = match at {
             None => "In memory".to_string(),
-            Some(()) => {
-                let limits: BTreeSet<u64> = group
-                    .iter()
-                    .filter_map(|r| r.machine.mem_limit_bytes)
-                    .collect();
-                let limits: Vec<String> = limits.iter().map(|b| gib(*b)).collect();
-                format!("Under a memory limit of {} GiB", limits.join(" or "))
-            }
+            Some(()) => format!("Under a memory limit of {}", limits(&group)),
         };
         let _ = write!(
             s,
             " {place} stores hold {} keys, over {reps} rounds with {process}.",
-            span(keys(*lo), keys(*hi))
+            span(keys(lo), keys(hi))
         );
     }
     let shape = agreed(rows, "their keys", |r| r.keys)?;
@@ -554,20 +771,35 @@ fn rounds(r: &Row) -> usize {
         .unwrap_or(0)
 }
 
+/// How far ahead the mean of a won cell's rounds is, in a hundred.
+fn over() -> f64 {
+    ((AHEAD - 1.0) * 100.0).round()
+}
+
+/// How far behind no round of a won cell is, in a hundred.
+fn under() -> f64 {
+    ((1.0 - NO_ROUND_UNDER) * 100.0).round()
+}
+
+/// The cells counted, each once however many durabilities, configurations
+/// and limits it was run under.
+fn distinct(cells: &[Cell]) -> usize {
+    counted(cells)
+        .map(|(e, c)| (c.workload.as_str(), c.quantity.as_str(), c.size, e))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
 /// What a cell is and when it is won, with how many of those counted are
 /// one another's repeats: a workload's quantity at a size against an
 /// engine is counted again for each durability, configuration of the
 /// engine and memory limit it was run under.
 fn rule(cells: &[Cell]) -> String {
-    let distinct: BTreeSet<(&str, &str, u64, &str)> = counted(cells)
-        .map(|(e, c)| (c.workload.as_str(), c.quantity.as_str(), c.size, e))
-        .collect();
     let unpaired = cells
         .iter()
         .filter(|c| c.standing.verdict == Verdict::Unpaired && engine_of(&c.comparator).is_some())
         .count();
-    let over = ((AHEAD - 1.0) * 100.0).round();
-    let under = ((1.0 - NO_ROUND_UNDER) * 100.0).round();
+    let (over, under) = (over(), under());
     format!(
         "A cell is one measure of one workload at one size against one competitor. It is counted \
          once for each durability, each configuration of the competitor and each memory limit it \
@@ -576,9 +808,45 @@ fn rule(cells: &[Cell]) -> String {
          and more than {under}% behind in no round, and a mixed win is ahead on average with a \
          round more than {under}% behind. Losses mirror these, and the rest are level.",
         count(counted(cells).count()),
-        count(distinct.len()),
+        count(distinct(cells)),
         count(unpaired)
     )
+}
+
+/// What a reader of the counts is misled without, beside them: what is won,
+/// how many cells are one another's repeats, how large the stores and the
+/// machine were, and what a commit held. The whole of it is the method's
+/// (`setup`, `rule`).
+fn brief(rows: &[Row], cells: &[Cell]) -> Result<String, String> {
+    let (bounded, free): (Vec<&Row>, Vec<&Row>) = rows
+        .iter()
+        .partition(|r| r.machine.mem_limit_bytes.is_some());
+    let commits = agreed(rows, "what a commit holds", |r| r.commits)?;
+    let cpus = agreed(rows, "their CPUs", |r| r.machine.cpus)?;
+    let mut stores = Vec::new();
+    if !free.is_empty() {
+        stores.push(format!("{} keys in memory", keys(rungs(&free)?.1)));
+    }
+    if !bounded.is_empty() {
+        stores.push(format!(
+            "{} under a limit of {}",
+            keys(rungs(&bounded)?.1),
+            limits(&bounded)
+        ));
+    }
+    Ok(format!(
+        "A cell is won when Supdb is more than {}% ahead on average and more than {}% behind in no \
+         round. The {} cells are {} different measurements, counted again for each durability, \
+         configuration of the competitor and memory limit. The stores hold up to {}, on machines \
+         of {cpus} CPUs, and a commit holds {} in the loads and {} in the mixes.",
+        over(),
+        under(),
+        count(counted(cells).count()),
+        count(distinct(cells)),
+        listed(&stores),
+        of_a_commit(commits.load, "put"),
+        of_a_commit(commits.ycsb, "update")
+    ))
 }
 
 /// What Supdb wins, in the words the README opens with: the engines most of
@@ -626,9 +894,8 @@ fn selection(rows: &[Row]) -> Result<String, String> {
         let n = |v: Verdict| of.iter().filter(|c| c.standing.verdict == v).count();
         let (won, lost) = (n(Verdict::Won), n(Verdict::Lost));
         each.push(format!(
-            "\n| {}{} | {} | {} | {} |",
-            fixes[..1].to_uppercase(),
-            &fixes[1..],
+            "\n| {} | {} | {} | {} |",
+            capital(fixes),
             count(won),
             count(of.len() - won - lost),
             count(lost)
@@ -674,21 +941,34 @@ fn first_sentence(row: &Row) -> Result<String, String> {
     ))
 }
 
-/// Every passage the rows give, in the README's order.
+/// Every passage the rows give, in each page's order.
 pub fn said(rows: &[Row], first: &Row) -> Result<Vec<Said>, String> {
     let cells = cells_of(rows);
     let by = counts(&cells);
-    let one = |what, text| Said { what, text };
+    let (short, whole) = limited(rows)?;
+    let one = |what, text| Said {
+        page: Page::Readme,
+        what,
+        text,
+    };
+    let method = |what, text| Said {
+        page: Page::Method,
+        what,
+        text,
+    };
     Ok(vec![
         one("what it wins", opening(&by)?),
         one("the table of cells", table(&by)),
+        one("what the counts are of", brief(rows, &cells)?),
         one("the cells lost", losses(&cells)?),
+        one("the cells lost under a memory limit", short),
         one("the open after a crash", reopen(rows)?),
         one("the table of bytes", bytes(rows)?),
-        one("what was measured on", setup(rows)?),
-        one("what a cell is", rule(&cells)),
         one("the default against its fixed choices", selection(rows)?),
         one("the first version's share", first_sentence(first)?),
+        method("what was measured on", setup(rows)?),
+        method("what a cell is", rule(&cells)),
+        method("every kind lost under a memory limit", whole),
     ])
 }
 
@@ -728,23 +1008,33 @@ fn without(text: &str, open: &str, close: &str) -> String {
     out + rest
 }
 
-/// What the README says that its rows do not give, and what they give that
-/// it does not say, each named; empty where the two agree.
-pub fn check(text: &str, dir: &Path) -> Result<Vec<String>, String> {
+/// What the README and the method's page say that the README's rows do not
+/// give, and what they give that the pages do not say, each named; empty
+/// where they agree.
+pub fn check(text: &str, method: &str, dir: &Path) -> Result<Vec<String>, String> {
     let said = said_of(text, dir)?;
+    let of = |p: Page| match p {
+        Page::Readme => text,
+        Page::Method => method,
+    };
     let mut wrong = Vec::new();
     for s in &said {
-        if !text.contains(&s.text) {
-            wrong.push(format!("{}: the README does not say:\n{}", s.what, s.text));
+        if !of(s.page).contains(&s.text) {
+            wrong.push(format!(
+                "{}: {} does not say:\n{}",
+                s.what,
+                s.page.words(),
+                s.text
+            ));
         }
     }
-    for heading in HELD {
-        let Some(body) = section(text, heading) else {
-            wrong.push(format!("the README has no section `{heading}`"));
+    for (page, heading) in HELD {
+        let Some(body) = section(of(page), heading) else {
+            wrong.push(format!("{} has no section `{heading}`", page.words()));
             continue;
         };
         let mut rest = body.to_string();
-        for s in &said {
+        for s in said.iter().filter(|s| s.page == page) {
             rest = rest.replacen(&s.text, "", 1);
         }
         // A comment, a picture and a link's address are no claim.
@@ -813,15 +1103,38 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
     }
 
-    /// A README of the passages its rows give and the words between them.
-    fn readme_for() -> String {
-        let named = format!(
+    /// A page of the method's passages.
+    fn method_for() -> String {
+        let said = said_of(&named_rows(), here()).unwrap();
+        let of: Vec<String> = said
+            .into_iter()
+            .filter(|s| s.page == Page::Method)
+            .map(|s| s.text)
+            .collect();
+        format!(
+            "# The suite\n\nIt takes 1 row.\n\n## What the README counts\n\n{}\n\n## Checks\n\nOf 3 groups.\n",
+            of.join("\n\n")
+        )
+    }
+
+    fn named_rows() -> String {
+        format!(
             "<!-- rows: {} -->\n\n<!-- first-version: {FIRST} -->\n",
             ROWS.join(" ")
-        );
+        )
+    }
+
+    fn wrong(text: &str) -> Vec<String> {
+        check(text, &method_for(), here()).unwrap()
+    }
+
+    /// A README of the passages its rows give and the words between them.
+    fn readme_for() -> String {
+        let named = named_rows();
         let said: Vec<String> = said_of(&named, here())
             .unwrap()
             .into_iter()
+            .filter(|s| s.page == Page::Readme)
             .map(|s| s.text)
             .collect();
         let [opening, results @ .., selects, first] = &said[..] else {
@@ -861,16 +1174,23 @@ mod tests {
 
     #[test]
     fn a_readme_written_from_its_rows_passes() {
-        assert_eq!(check(&readme_for(), here()).unwrap(), Vec::<String>::new());
+        assert_eq!(wrong(&readme_for()), Vec::<String>::new());
     }
 
-    /// Every number of every passage is held: one moved is a passage the
-    /// README does not say, by name, and the table damaged by `--red` is
-    /// the table.
+    /// Every number of every passage of either page is held: one moved is a
+    /// passage the page does not say, by name, and the table damaged by
+    /// `--red` is the table.
     #[test]
     fn every_figure_moved_is_named() {
-        let text = readme_for();
+        let (text, method) = (readme_for(), method_for());
         for s in said_of(&text, here()).unwrap() {
+            let with = |t: &str| {
+                let (r, m) = match s.page {
+                    Page::Readme => (text.replacen(&s.text, t, 1), method.clone()),
+                    Page::Method => (text.clone(), method.replacen(&s.text, t, 1)),
+                };
+                check(&r, &m, here()).unwrap()
+            };
             let digits: Vec<usize> = s
                 .text
                 .char_indices()
@@ -884,19 +1204,20 @@ mod tests {
                 let mut t = s.text.clone();
                 let d = if t[*at..].starts_with('9') { "8" } else { "9" };
                 t.replace_range(*at..at + 1, d);
-                let w = check(&text.replacen(&s.text, &t, 1), here()).unwrap();
+                let w = with(&t);
+                let says = format!("{}: {} does not say", s.what, s.page.words());
                 assert!(
-                    w.iter().any(|w| w.starts_with(&format!("{}: ", s.what))),
+                    w.iter().any(|w| w.starts_with(&says)),
                     "{} at {at}: {w:?}",
                     s.what
                 );
             }
             // And the passage left out.
-            let w = check(&text.replacen(&s.text, "", 1), here()).unwrap();
+            let w = with("");
             assert_eq!(w.len(), 1, "{w:?}");
             assert!(w[0].starts_with(s.what), "{w:?}");
         }
-        let w = check(&damaged(&text).unwrap(), here()).unwrap();
+        let w = wrong(&damaged(&text).unwrap());
         assert!(w[0].starts_with("the table of cells: "), "{w:?}");
     }
 
@@ -912,7 +1233,7 @@ mod tests {
             ("## How it climbs", "LMDB was ahead at first."),
         ] {
             let t = text.replacen(heading, &format!("{heading}\n\n{claim}"), 1);
-            let w = check(&t, here()).unwrap();
+            let w = wrong(&t);
             assert_eq!(
                 w,
                 [format!(
@@ -921,9 +1242,14 @@ mod tests {
             );
         }
         let t = text.replace("## How it climbs", "## Climbing");
-        assert!(check(&t, here())
-            .unwrap()
-            .contains(&"the README has no section `## How it climbs`".to_string()));
+        assert!(wrong(&t).contains(&"the README has no section `## How it climbs`".to_string()));
+        let m = method_for().replacen("counts\n", "counts\n\nLMDB is behind.\n", 1);
+        let w = check(&text, &m, here()).unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].ends_with("no row was counted for: LMDB is behind."),
+            "{w:?}"
+        );
     }
 
     /// A maximum of the bytes is over every rung and every guarantee's arm,
@@ -1046,6 +1372,73 @@ mod tests {
             "{said}"
         );
         assert!(selection(&[row(&ms[6..])]).is_err());
+    }
+
+    /// Every rate and latency lost under a limit is on both pages, a mixed
+    /// loss too, with the farthest behind either and where; what is won or
+    /// level there is in the count beside it alone, stored bytes in the
+    /// cells lost, and what is lost with no limit in neither.
+    #[test]
+    fn a_store_under_a_limit_is_said_by_what_it_loses() {
+        let ms = |rate: f64| {
+            vec![
+                ("supdb", Durable, "beside", "reads_per_s", 3_000_000, 2.0),
+                ("lmdb", Durable, "beside", "reads_per_s", 3_000_000, 100.0),
+                ("supdb", Durable, "beside", "p50_us", 3_000_000, 1.0),
+                ("lmdb", Durable, "beside", "p50_us", 3_000_000, 5.0),
+                ("rocksdb-tuned", Durable, "beside", "p50_us", 3_000_000, 5.0),
+                ("supdb", Durable, "ycsbs-A", "ops_per_s", 10_000_000, rate),
+                ("lmdb", Durable, "ycsbs-A", "ops_per_s", 10_000_000, 100.0),
+                ("supdb", Durable, "ycsbs-B", "ops_per_s", 10_000_000, 80.0),
+                ("lmdb", Durable, "ycsbs-B", "ops_per_s", 10_000_000, 100.0),
+                ("supdb", Durable, "scan", "entries_per_s", 10_000_000, 9.0),
+                ("lmdb", Durable, "scan", "entries_per_s", 10_000_000, 1.0),
+                (
+                    "supdb",
+                    Durable,
+                    "load",
+                    "bytes_on_disk_per_byte",
+                    3_000_000,
+                    2.0,
+                ),
+                (
+                    "lmdb",
+                    Durable,
+                    "load",
+                    "bytes_on_disk_per_byte",
+                    3_000_000,
+                    1.0,
+                ),
+            ]
+        };
+        let free = row(&ms(1.0));
+        assert!(limited(std::slice::from_ref(&free)).is_err());
+        let mut bounded = row(&ms(50.0));
+        bounded.machine.mem_limit_bytes = Some(1 << 30);
+        // Ahead in one round of three, and behind on the whole.
+        let mixed = bounded
+            .measurements
+            .iter_mut()
+            .find(|m| m.arm == "supdb" && m.workload == "ycsbs-B");
+        mixed.unwrap().samples[1] = 110.0;
+        let (short, whole) = limited(&[free, bounded]).unwrap();
+        assert_eq!(
+            short,
+            "Under a memory limit of 1 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb \
+             loses 3 of 7 cells. These are its rates and latencies lost there, how many \
+             more on mixed rounds, and the farthest behind any of them is:\n\n\
+             | Under a memory limit | RocksDB | LMDB |\n|---|---|---|\n\
+             | While one thread reads and another updates | none of 1 | 1 of 2, 0.020x at 3M |\n\
+             | In YCSB's mixes | not run | 1 of 2 and 1 mixed, 0.50x at 10M |"
+        );
+        assert_eq!(
+            whole,
+            "| Under a memory limit | To | Lost | Mixed loss | Of | Farthest behind |\n\
+             |---|---|---|---|---|---|\n\
+             | While one thread reads and another updates, read rate | LMDB | 1 | 0 | 1 | 0.020x at 3M |\n\
+             | In YCSB A, rate | LMDB | 1 | 0 | 1 | 0.50x at 10M |\n\
+             | In YCSB B, rate | LMDB | 0 | 1 | 1 | 0.89x at 10M |"
+        );
     }
 
     /// One cell under two memory limits is two of the count and one of the
@@ -1172,10 +1565,14 @@ mod tests {
     #[test]
     fn a_readme_with_no_rows_is_refused() {
         let text = readme_for().replace("<!-- rows:", "<!-- no rows:");
-        assert!(check(&text, here()).is_err());
+        assert!(check(&text, "", here()).is_err());
         let text = readme_for().replace("<!-- first-version:", "<!-- no first-version:");
-        assert!(check(&text, here()).unwrap_err().contains("first-version"));
+        assert!(check(&text, "", here())
+            .unwrap_err()
+            .contains("first-version"));
         let text = readme_for().replace(ROWS[1], "runs/full/no-such-row.json");
-        assert!(check(&text, here()).unwrap_err().contains("no-such-row"));
+        assert!(check(&text, "", here())
+            .unwrap_err()
+            .contains("no-such-row"));
     }
 }

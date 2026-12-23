@@ -147,7 +147,8 @@ cells  where the engine stands against each comparator, from the rows the figure
        --encrypted of the rows named, which `run --arms enc` wrote: each store under a cipher
                against the encrypted comparators and its own plain twin, by the same rule
 readme holds README.md (default ../README.md) to the rows it names: every passage they give is
-       there word for word, and its results name no figure and no comparator besides. --print
+       there word for word, or in bench/README.md beside it where the passage is of the method,
+       and the results of either name no figure and no comparator besides. --print
        writes the passages, for the README to take; --red damages one figure first and passes
        where that is refused
 machine prints the machine fields as a row records them, and its derived class";
@@ -489,7 +490,7 @@ fn cmd_readme(a: Args) -> i32 {
         return match readme::said_of(&text, dir) {
             Ok(said) => {
                 for s in said {
-                    println!("[{}]\n{}\n", s.what, s.text);
+                    println!("[{}: {}]\n{}\n", s.page.words(), s.what, s.text);
                 }
                 0
             }
@@ -511,7 +512,15 @@ fn cmd_readme(a: Args) -> i32 {
     } else {
         text
     };
-    match readme::check(&text, dir) {
+    let method = dir.join(readme::METHOD);
+    let method = match std::fs::read_to_string(&method) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("readme: {}: {e}", method.display());
+            return 1;
+        }
+    };
+    match readme::check(&text, &method, dir) {
         Ok(wrong) if red && wrong.is_empty() => {
             eprintln!("readme --red: a damaged table passed");
             1
@@ -521,7 +530,7 @@ fn cmd_readme(a: Args) -> i32 {
             0
         }
         Ok(wrong) if wrong.is_empty() => {
-            println!("readme: every figure and every comparator is a passage the rows give");
+            println!("readme: every figure and every comparator, here and in {}, is a passage the rows give", readme::METHOD);
             0
         }
         Ok(wrong) => {

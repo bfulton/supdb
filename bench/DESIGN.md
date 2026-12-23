@@ -857,9 +857,11 @@ Benchmarking* (2020), with one CPU for their two.
   signs, clear where no run or no more than half of them grew by a hundredth,
   and otherwise not settled, as a rate is.
 - **The CPU** each operation took, over every thread of its process, is judged
-  as a rate is, of the workloads whose rate the test judges. The sides share a CPU, so a thread one of them runs beside its
-  pass slows both alike, and the ratio of their rates does not see it. A
-  burst's, and that of readers and writers together, is not judged.
+  as a rate is, of the workloads whose rate the test judges. The sides share a
+  CPU, so a thread one of them runs beside its pass slows both alike, and the
+  ratio of their rates does not see it. A burst's, and that of readers and
+  writers together, is not judged. Where a side's suite does not record it, it
+  is judged for neither, and the run says of how many tests.
 - **The order** is the tests that failed on GitHub most recently (each failed
   run leaves their names as its annotations), then those that failed most
   before there was that record (`scripts/duet-seed.txt`), then the rest, the
@@ -953,7 +955,9 @@ size: a bar hides the knee, and the knee is the finding.
 - The README's results are written by `bench readme --print` from the rows
   the README names, and `bench readme`, in the `figures` group, refuses a
   passage that is not what those rows count, and a figure or a comparator's
-  name in those sections that no passage holds.
+  name in those sections that no passage holds. How the rows were run, how a
+  cell is read and every kind of time lost under a memory limit are passages
+  of `bench/README.md`, *What the README counts*, held the same way.
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a
