@@ -3447,8 +3447,12 @@ mod tests {
             ("supdb-nozpages", Durable, w, "p99_us", 10_000, 9.0),
             ("supdb", Durable, w, "ops", 10_000, 100.0),
             ("supdb-nozpages", Durable, w, "ops", 10_000, 100.0),
+            // Ahead on average and behind in a round: mixed, not decided.
+            ("supdb-nozpages", Durable, w, "p50_us", 10_000, 1.0),
+            ("supdb", Durable, w, "p50_us", 10_000, 1.0),
         ]);
         r.measurements[0].samples = vec![1.0, 1.0, 0.25];
+        r.measurements.last_mut().unwrap().samples = vec![0.5, 0.5, 2.0];
         assert_eq!(
             rounds_beside(&r, "supdb", "supdb-nozpages"),
             [2.0, 2.0, 1.0]
@@ -3460,7 +3464,7 @@ mod tests {
         bounded.machine.mem_limit_bytes = Some(1 << 30);
         let said = chance(&[r, bounded.clone()]).unwrap();
         assert!(
-            said.contains(" Of 3 rates and latencies between them the rule calls 2 won or lost."),
+            said.contains(" Of 4 rates and latencies between them the rule calls 2 won or lost."),
             "{said}"
         );
         assert!(said.contains(" at 1.00x to 2.00x of the second."), "{said}");
@@ -3738,6 +3742,13 @@ mod tests {
             ),
             "{short}"
         );
+        // The two counts are of the same cells, or of none.
+        let mut fewer = large.clone();
+        fewer
+            .measurements
+            .retain(|m| m.arm != "supdb-cache256" || m.size == Some(10_000));
+        let e = settings(&[fewer]).unwrap_err();
+        assert_eq!(e, "1 cells of a bounded cache's and 2 of the default's");
         // A store larger than the cache starts is not less than it.
         large.measurements.push(stored(20.0));
         let (short, _) = settings(&[large.clone()]).unwrap();
@@ -4091,6 +4102,9 @@ mod tests {
             ("supdb-nocache", Durable, w, q, 3_000_000, 999.0),
             ("lmdb", Durable, w, q, 3_000_000, 1.57),
             ("rocksdb-tuned", Durable, w, q, 3_000_000, 9.26),
+            // An engine's slowest configuration is the engine's.
+            ("rocksdb-tuned-lz4", Durable, w, q, 3_000_000, 5.0),
+            ("lmdb-nordahead", Durable, w, q, 3_000_000, 1.2),
         ]);
         assert_eq!(
             reopen(std::slice::from_ref(&r)).unwrap(),
@@ -4315,6 +4329,110 @@ mod tests {
         bounded.bounded = true;
         let (_, _, limited) = expected("what it loses", &bounded).unwrap();
         assert!(limited.ends_with(" points"), "{limited}");
+    }
+
+    /// The most a share or a regret moved is the most over the engines and
+    /// the pairs of Linux machines, wherever in them it is.
+    #[test]
+    fn the_most_that_moved_is_of_every_engine_and_every_pair() {
+        let pairs = |lmdb: usize, rocksdb: usize| -> Vec<Pair> {
+            let row = |arm: &str, own: f64| {
+                let ms: Vec<_> = (0..10)
+                    .flat_map(|i| {
+                        let size = 10_000 * (i + 1);
+                        [
+                            ("supdb", Durable, "read", "reads_per_s", size, own),
+                            (arm, Durable, "read", "reads_per_s", size, 1.0),
+                        ]
+                    })
+                    .collect();
+                row(&ms)
+            };
+            // Won in all ten here, and lost in the first of them there.
+            let of = |arm: &str, lost: usize| {
+                let (here, there) = (row(arm, 2.0), row(arm, 2.0));
+                let mut pairs = band::beside(&here, &there);
+                assert_eq!(pairs.len(), 10, "the premise");
+                for p in &mut pairs[..lost] {
+                    p.there.standing.verdict = Verdict::Lost;
+                }
+                pairs
+            };
+            [of("lmdb", lmdb), of("rocksdb-tuned", rocksdb)].concat()
+        };
+        let regret = |median, p90| cells::Regret {
+            cells: 1,
+            median,
+            p90,
+        };
+        let linux = "Linux on ARM and Linux on x86-64";
+        let of = |mut pairs: Vec<(String, Vec<Pair>, [cells::Regret; 2])>| {
+            let band = |pairs| Band {
+                pairs,
+                commits: 1,
+                rungs: (10_000, 100_000),
+                bounded: false,
+            };
+            let forth = band(pairs.clone());
+            pairs.reverse();
+            let back = band(pairs);
+            assert_eq!(forth.points(), back.points());
+            assert_eq!(forth.regret().unwrap(), back.regret().unwrap());
+            (forth.points(), forth.regret().unwrap())
+        };
+        let mac = "Linux on ARM and macOS on ARM";
+        let all = vec![
+            (
+                linux.to_string(),
+                pairs(1, 3),
+                [regret(1.0, 2.0), regret(1.0, 3.0)],
+            ),
+            (
+                linux.to_string(),
+                pairs(2, 0),
+                [regret(1.0, 2.0), regret(1.25, 2.0)],
+            ),
+            (
+                mac.to_string(),
+                pairs(9, 9),
+                [regret(1.0, 1.0), regret(9.0, 9.0)],
+            ),
+        ];
+        assert_eq!(of(all), (30, (1.25, 1.5)));
+    }
+
+    /// The hours are of every round's every timed pass, and none where the
+    /// row did not record them.
+    #[test]
+    fn the_hours_are_of_every_round() {
+        let mut r = row(&[
+            ("supdb", Durable, "read", "secs", 10_000, 3600.0),
+            ("lmdb", Durable, "read", "secs_2t", 10_000, 1800.0),
+            ("lmdb", Durable, "read", "reads_per_s", 10_000, 1e9),
+        ]);
+        assert_eq!(timed_hours(&r), Some(4.5));
+        r.measurements.remove(0);
+        r.measurements.remove(0);
+        assert_eq!(timed_hours(&r), None);
+    }
+
+    /// A row's rounds are its fullest arm's, and a measurement is one at
+    /// each size, however many arms and guarantees repeat it.
+    #[test]
+    fn rounds_and_different_measurements_are_counted() {
+        let (w, q) = ("read", "reads_per_s");
+        let mut r = row(&[
+            ("supdb", Durable, w, q, 10_000, 2.0),
+            ("supdb", Durable, w, q, 30_000, 2.0),
+            ("lmdb", Durable, w, q, 10_000, 1.0),
+            ("lmdb", Durable, w, q, 30_000, 1.0),
+            ("supdb-ingest", Guarantee::Buffered, w, q, 10_000, 2.0),
+            ("lmdb-nosync", Guarantee::Buffered, w, q, 10_000, 1.0),
+        ]);
+        let cells = cells_of(std::slice::from_ref(&r));
+        assert_eq!((counted(&cells).count(), distinct(&cells)), (3, 2));
+        r.measurements[1].samples.pop();
+        assert_eq!(rounds(&r), 3);
     }
 
     /// A figure a run would give is refused anywhere in the README, and a

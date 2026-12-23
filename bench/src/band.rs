@@ -279,6 +279,19 @@ mod tests {
         assert!(!render(&pairs, false).contains("crossed: "));
     }
 
+    /// The first read behind an open is of the open's kind, and nine cells of
+    /// ten move by no more than the 90th percentile, not the middle one.
+    #[test]
+    fn a_first_read_is_an_open_and_nine_in_ten_are_under_the_p90() {
+        assert_eq!(Kind::of("first_read_us"), Kind::Open);
+        let one = (Verdict::Won, 1.0);
+        let pairs: Vec<Pair> = (1..=11)
+            .map(|n| pair("reads_per_s", (Verdict::Won, f64::from(n)), one))
+            .collect();
+        let m = moved(&pairs, None).unwrap();
+        assert_eq!((m.median, m.p90, m.most), (6.0, 10.0, 11.0));
+    }
+
     /// A row beside itself moves nothing and shares every cell that has a
     /// verdict, and two rows share the cells both hold.
     #[test]
