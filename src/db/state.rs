@@ -619,6 +619,9 @@ pub(super) struct Shared {
     pub(super) fill_passes: AtomicU64,
     /// Fills that stopped at a block for the writer (`Reader::fill_wanted`).
     pub(super) fill_cuts: AtomicU64,
+    /// The forms, or the passes of them, that could not be made
+    /// (`Reader::form_not_made`).
+    pub(super) forms_not_made: AtomicU64,
     /// Fills the upkeep thread left for a later pass because the writer
     /// had posted a newer commit (`Reader::fill_deferred`).
     pub(super) fill_deferred: AtomicU64,

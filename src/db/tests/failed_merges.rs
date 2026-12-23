@@ -320,6 +320,126 @@ fn a_flush_that_schedules_its_merges_answers_a_refused_input() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A form a commit's upkeep cannot build, over a damaged block, is no
+/// commit's failure: every commit is taken, on the upkeep's thread and on
+/// the writer's own, the block is read for a form once, and the scan that
+/// walks it answers the damage.
+#[test]
+fn a_form_over_a_damaged_block_fails_the_scan_that_walks_it_and_no_commit() {
+    for upkeep in [Upkeep::Inline, Upkeep::Background(1)] {
+        let d = scratch(&format!("form-{upkeep:?}").replace(['(', ')'], "-"));
+        let mut model = Model::new();
+        let o = || Options {
+            l0_trigger: 100,
+            upkeep,
+            ..opts()
+        };
+        let mut db = Db::create(&d, o()).unwrap();
+        write(&mut db, &mut model, 0..2000, 0);
+        db.flush().unwrap();
+        let last = live(&db).pop().unwrap();
+        drop(db);
+        damage(&d, &last);
+        let mut db = Db::open(&d, o()).unwrap();
+        let h = db.reader().unwrap();
+        let first = |r: &Reader| {
+            let mut got = Model::new();
+            r.scan(b"", 500, |k, v| {
+                got.entry(k.to_vec()).or_default().push(v.to_vec())
+            })
+            .unwrap();
+            got
+        };
+        let sh = db.shared.clone();
+        let unmade = || sh.forms_not_made.load(AtomicOrdering::Relaxed);
+        for i in 0..60u32 {
+            for k in (i..2000).step_by(97) {
+                db.append(&key(k), format!("late-{i}").as_bytes());
+                model
+                    .get_mut(&key(k))
+                    .unwrap()
+                    .push(format!("late-{i}").into_bytes());
+            }
+            db.commit()
+                .unwrap_or_else(|e| panic!("{upkeep:?}, commit {i}: {e}"));
+            let want: Model = model
+                .iter()
+                .take(500)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert!(first(&h) == want, "{upkeep:?}: a handle's scan, {i}");
+            assert!(first(&db) == want, "{upkeep:?}: the writer's scan, {i}");
+        }
+        db.settle().unwrap();
+        db.commit().unwrap();
+        let n = unmade();
+        assert!(n > 0, "premise, {upkeep:?}: a form over the damage");
+        assert!(n <= 4, "{upkeep:?}: {n} builds over one damaged block");
+        for r in [&h, &*db] {
+            let e = r
+                .scan(b"", usize::MAX, |_, _| ())
+                .expect_err("the scan that walks it");
+            assert!(e.to_string().contains("checksum"), "{e}");
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// And over a damaged block of a piece, whose partition is sound: the
+/// forms are not called whole over the block that has none, which would
+/// have a handle read it as one no piece writes to.
+#[test]
+fn a_block_whose_piece_is_damaged_is_never_read_as_clean() {
+    for upkeep in [Upkeep::Inline, Upkeep::Background(1)] {
+        let d = scratch(&format!("piece-{upkeep:?}").replace(['(', ')'], "-"));
+        let mut model = Model::new();
+        let o = || Options {
+            l0_trigger: 100,
+            upkeep,
+            ..opts()
+        };
+        let mut db = Db::create(&d, o()).unwrap();
+        write(&mut db, &mut model, 0..2000, 0);
+        db.flush().unwrap();
+        let parts = live(&db);
+        write(&mut db, &mut model, 1700..2000, 1);
+        landed(&mut db);
+        let piece = live(&db)
+            .into_iter()
+            .rfind(|n| !parts.contains(n))
+            .expect("premise: a piece");
+        drop(db);
+        damage(&d, &piece);
+        let mut db = Db::open(&d, o()).unwrap();
+        let h = db.reader().unwrap();
+        for i in 0..40u32 {
+            for r in [&h, &*db] {
+                r.scan(b"", 200, |_, _| ()).unwrap();
+            }
+            db.append(&key(i), b"late");
+            db.commit().unwrap();
+            // After each fill, whatever it left the forms called.
+            h.scan(b"", usize::MAX, |_, _| ())
+                .expect_err("a handle's scan of the damage");
+        }
+        db.settle().unwrap();
+        db.commit().unwrap();
+        let n = db.shared.forms_not_made.load(AtomicOrdering::Relaxed);
+        assert!(n > 0, "premise, {upkeep:?}: a form over the damage");
+        for r in [&h, &*db] {
+            let e = r
+                .scan(b"", usize::MAX, |_, _| ())
+                .expect_err("the scan that walks it");
+            assert!(e.to_string().contains("checksum"), "{e}");
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Two pieces over one partition, their merge held before its landing,
 /// and an output taken from its name: what the landing opens is not
 /// there.
