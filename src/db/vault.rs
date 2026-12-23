@@ -2905,7 +2905,12 @@ impl Vault {
         self.bound.load(Ordering::Relaxed)
     }
 
-    /// What the store has done with its cipher, and what it holds.
+    /// A test's: the marker's bound as v0.1.0's marker leaves it.
+    #[cfg(all(test, feature = "cipher"))]
+    pub(crate) fn unbounded(&self) {
+        self.bound.store(u64::MAX, Ordering::Relaxed);
+    }
+
     /// A record an open's walk of a sealed log took past one that failed
     /// its check, counted (`CipherCounts::looked_past`).
     pub(crate) fn looked_past(&self) {
@@ -2941,6 +2946,7 @@ impl Vault {
         let c = (self.data)(self.store_key.bytes())?;
         Ok(&**self.store_v2.get_or_init(|| c))
     }
+    /// What the store has done with its cipher, and what it holds.
 
     /// `plain` sealed under the store's key: `salt | nonce | ciphertext |
     /// tag`, under a key of the seal's own, salt and nonce drawn for it.
@@ -4380,6 +4386,18 @@ impl Counts {
             files,
             persisted: get(&self.persisted),
             persisted_bytes: get(&self.persisted_bytes),
+    /// `log_begin` as v0.1.0 began a file, for a test of what this release
+    /// makes of one: no link, and the wrap under the store's key itself.
+    #[cfg(test)]
+    pub(crate) fn log_begin_v2(&self, id: u64, kind: u8) -> Result<(LogCipher, Wrapped)> {
+        let key = Key::draw()?;
+        let wrapped = self.wrap_v2(&log_aad(id, kind), &key)?;
+        let enc = self
+            .log_resume(id, kind, kind, None, wrapped.bytes())?
+            .ok_or_else(|| refused("a wrap just made does not open"))?;
+        Ok((enc, wrapped))
+    }
+
             adopted: get(&self.adopted),
             left: get(&self.left),
             swept: get(&self.swept),

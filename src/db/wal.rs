@@ -397,6 +397,15 @@ pub(super) fn wal_header(kind: u8) -> [u8; 8] {
     h
 }
 
+/// What a walk of the log holds the next file to, under a cipher: the link
+/// its header must hold (`vault::Link`), and whether it must hold one, which
+/// a file of v0.1.0's form after others of that form does not.
+#[derive(Clone, Copy)]
+pub(super) struct After {
+    pub(super) link: vault::Link,
+    pub(super) linked: bool,
+}
+
 /// The kind byte's bit for a file laid in pages (`WAL_PAGE`): every page
 /// begins with a header that says how far the log was durable when the
 /// page was begun (`wal_page_header`), and the frames, or under a cipher
@@ -2547,7 +2556,7 @@ impl Wal {
         floor: u64,
         first: bool,
         named: Option<&mut u64>,
-        link: &mut Option<vault::Link>,
+        link: &mut Option<After>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -2597,7 +2606,7 @@ impl Wal {
         from: u64,
         floor: u64,
         first: bool,
-        link: &mut Option<vault::Link>,
+        link: &mut Option<After>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -2763,7 +2772,16 @@ impl Wal {
             // frames left. Such a file says nothing of the state, and an open
             // that goes on in it begins it again after the history it follows
             // (`Wal::open_append`).
-            let mismatched = matches!((follows, enc.link()), (Some(w), Some(h)) if w != h);
+            //
+            // A file with no link, of v0.1.0's form, is held to the same where
+            // the file it stands for has one: the slot names a link for the
+            // file it hands on to only where that file's header holds it, and
+            // every file begun after such a one is of this layout.
+            let mismatched = match (follows, enc.link()) {
+                (Some(w), Some(h)) => w.link != h,
+                (Some(w), None) => w.linked,
+                (None, _) => false,
+            };
             if mismatched && next != from && !ended {
                 return Err(err(&format!(
                     "refused: wal-{id:08} was not written after the history the log holds \
@@ -2780,9 +2798,15 @@ impl Wal {
                 .rev()
                 .find(|&&(plain_end, _)| plain_end as u64 <= valid)
                 .map(|&(_, end)| end);
-            *link = kept
-                .map(|end| buf.tag_before(end as usize))
-                .or(if mismatched { follows } else { enc.link() });
+            let linked = enc.link().is_some();
+            *link = match kept {
+                Some(end) => Some(After {
+                    link: buf.tag_before(end as usize),
+                    linked,
+                }),
+                None if mismatched => follows,
+                None => enc.link().map(|link| After { link, linked }),
+            };
             let valid = kept.unwrap_or(head as u64);
             Ok((next, file_end(valid), ended))
         };
@@ -2797,17 +2821,20 @@ impl Wal {
     /// none is not held to its link (`replay_view`). Past the file the slot
     /// hands on to, a gap in the ids is a file of the history gone, and the
     /// open is refused, naming it.
-    pub(super) fn link_from_slot<L>(
-        slot: Option<(u64, L)>,
+    pub(super) fn link_from_slot(
+        slot: Option<(u64, vault::Link)>,
         prev: Option<u64>,
         id: u64,
-        link: &mut Option<L>,
+        link: &mut Option<After>,
     ) -> std::io::Result<()> {
         let Some((l, p)) = slot else {
             return Ok(());
         };
         if id == l {
-            *link = Some(p);
+            *link = Some(After {
+                link: p,
+                linked: true,
+            });
         } else if id > l {
             let after = prev.filter(|&b| b >= l).map_or(l, |b| b + 1);
             if after != id {
