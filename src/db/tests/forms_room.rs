@@ -203,6 +203,57 @@ fn a_store_that_owes_a_refill_does_not_sleep() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Forms given up owe a trim until one is asked with no copy of them
+/// standing: a look made while the state that holds one is being replaced,
+/// or while another's bytes come, takes nothing that it did not look at.
+#[test]
+fn a_trim_owed_is_asked_once_the_state_that_holds_a_copy_is_freed() {
+    let (d, mut db) = store("trim-owed");
+    db.scan(b"", usize::MAX, |_, _| ()).unwrap();
+    let r = db.reader().unwrap();
+    r.scan(b"", 1, |_, _| ()).unwrap();
+    db.put(&7u32.to_be_bytes(), b"w");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    assert!(db.forms_in_states().0 > 0, "premise: published");
+    r.snapshot();
+    // The forms given up, a landing's copies in the state still.
+    let scans = db.shared.scans_all();
+    db.shared.outran_at.store(scans, AtomicOrdering::Release);
+    let looks = std::rc::Rc::new(std::cell::Cell::new(0));
+    AT_TRIM_OWED.set(Some(Box::new({
+        let looks = looks.clone();
+        move |sh: &Shared| {
+            looks.set(looks.get() + 1);
+            sh.trim_swept();
+        }
+    })));
+    // The table of the write above frozen under a new state, with no commit
+    // whose pass would find the forms given up.
+    db.seal().unwrap();
+    AT_TRIM_OWED.set(None);
+    let asked = |db: &Db| db.shared.trim_wanted.load(AtomicOrdering::Acquire);
+    assert!(looks.get() > 0, "premise: a state with copies replaced");
+    assert!(db.forms_in_states().1, "premise: held by the snapshot");
+    assert!(!asked(&db) && db.forms_waiting_trim() > 0);
+    r.release();
+    db.shared.trim_swept();
+    assert!(!db.forms_in_states().1, "premise: freed");
+    assert!(asked(&db) && db.forms_waiting_trim() == 0);
+    // Bytes that come between a look and its ask are the next look's.
+    db.shared.owe_trim(3);
+    AT_TRIM_LOOKED.set(Some(Box::new(|sh: &Shared| sh.owe_trim(3))));
+    db.shared.trim_swept();
+    AT_TRIM_LOOKED.set(None);
+    assert_eq!(db.forms_waiting_trim(), 3);
+    db.shared.trim_swept();
+    assert_eq!(db.forms_waiting_trim(), 0);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The room of forms given up forgives the compact form's rent only where
 /// the misfit was their bytes.
 #[test]

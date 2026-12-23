@@ -1807,17 +1807,20 @@ impl std::ops::Deref for Maint {
 /// state is freed (`Shared::trim_swept`): the look that drops what a landing
 /// carried (`Reader::give_up_carried`) reads the state that stands.
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
-    if shared.outran() {
-        // SAFETY: the caller's until it is retired below.
-        let bytes = unsafe { &*old }.forms_bytes.load(AtomicOrdering::Relaxed);
-        shared
-            .trim_waiting
-            .fetch_add(bytes, AtomicOrdering::Relaxed);
-    }
+    // SAFETY: the caller's until it is retired below.
+    let bytes = unsafe { &*old }.forms_bytes.load(AtomicOrdering::Relaxed);
     // SAFETY: the caller swapped it out of the state pointer and owns it.
     retire_in(&shared.readers, &shared.retired, unsafe {
         Box::from_raw(old)
     });
+    // Owed once the state is on the list, where a look finds it, and looked
+    // at then: its reader may have left before the bytes were owed.
+    if bytes > 0 && shared.outran() {
+        shared.owe_trim(bytes);
+        #[cfg(test)]
+        AT_TRIM_OWED.with_borrow(|f| f.iter().for_each(|f| f(shared)));
+        shared.trim_swept();
+    }
     shared.owe();
 }
 

@@ -1429,11 +1429,12 @@ pub(super) struct Shared {
     /// trim; and the trims made. Only the trim thread reads the floor and
     /// writes the counts.
     pub(super) trim_wanted: std::sync::atomic::AtomicBool,
-    /// The bytes of forms the writer gave up (`Reader::give_up_blocks`) whose
-    /// look is not asked yet: the retire list holds their published copies
+    /// The bytes of forms the writer gave up (`Reader::give_up_blocks`) over
+    /// the store's life, and those of them a look was asked for: the retire list holds their published copies
     /// until every read that could be walking one has ended, so it is asked
     /// once the list has emptied (`Shared::trim_swept`).
-    pub(super) trim_waiting: AtomicUsize,
+    pub(super) trim_owed: AtomicU64,
+    pub(super) trim_asked: AtomicU64,
     /// The bytes of forms given up since the controller's last step
     /// (`Maint::z_refilling`); whether the trim asked is one of theirs, and
     /// whether it has been made and the records are to be asked back into
@@ -2298,6 +2299,20 @@ thread_local! {
     pub(super) static REFUSE_AT_MAKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+/// A test's look at the trim owed (`AT_TRIM_OWED`, `AT_TRIM_LOOKED`).
+#[cfg(test)]
+pub(super) type AtTrim = Option<Box<dyn Fn(&Shared)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread as a replaced state's bytes are owed, and
+    /// between a look that found no copy and its ask.
+    pub(super) static AT_TRIM_OWED: std::cell::RefCell<AtTrim> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static AT_TRIM_LOOKED: std::cell::RefCell<AtTrim> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Where a test has a thread of the store's panic (`Shared::panics`): the
 /// upkeep's pass as it starts, and at the settle of the live table's
 /// writes it has read, and the builder ahead as it starts.
@@ -2413,21 +2428,36 @@ impl Shared {
         }
     }
 
+    /// `bytes` of forms given up, or held by a state replaced since: a trim
+    /// is owed for them once no copy stands (`trim_swept`).
+    pub(super) fn owe_trim(&self, bytes: usize) {
+        self.trim_owed
+            .fetch_add(bytes as u64, AtomicOrdering::Release);
+    }
+
     /// The look for forms given up (`Reader::give_up_blocks`), asked where
     /// nothing waits in the list that held their published copies and no
     /// replaced state holds a copy a landing carried
     /// (`State::carry_published`).
+    ///
+    /// Of the bytes owed before the look alone: those that come beside it
+    /// are of copies it may not have seen, and stay owed. Both counts only
+    /// grow, so that of two looks at once one asks.
     pub(super) fn trim_swept(&self) {
-        if self.trim_waiting.load(AtomicOrdering::Relaxed) > 0
+        let owed = self.trim_owed.load(AtomicOrdering::Acquire);
+        if owed > self.trim_asked.load(AtomicOrdering::Relaxed)
             && self.retired_forms.len() == 0
             && !self.retired.sweep_holding(
                 |low| self.readers.oldest_for(low),
                 |st| st.forms_bytes.load(AtomicOrdering::Relaxed) > 0,
             )
-            && self.trim_waiting.swap(0, AtomicOrdering::Relaxed) > 0
         {
-            self.trim_refills.store(true, AtomicOrdering::Release);
-            self.ask_trim();
+            #[cfg(test)]
+            AT_TRIM_LOOKED.with_borrow(|f| f.iter().for_each(|f| f(self)));
+            if self.trim_asked.fetch_max(owed, AtomicOrdering::Relaxed) < owed {
+                self.trim_refills.store(true, AtomicOrdering::Release);
+                self.ask_trim();
+            }
         }
     }
 

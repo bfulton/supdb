@@ -2700,11 +2700,12 @@ impl Db {
     }
 
     /// The bytes of forms given up and not yet free, a read's pin holding
-    /// copies of them (`Shared::trim_waiting`): for a test.
+    /// copies of them (`Shared::trim_owed`): for a test.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_waiting_trim(&self) -> usize {
-        self.shared.trim_waiting.load(AtomicOrdering::Relaxed)
+        let owed = self.shared.trim_owed.load(AtomicOrdering::Acquire);
+        (owed - self.shared.trim_asked.load(AtomicOrdering::Relaxed)) as usize
     }
 
     /// A test's: the writer has waited `ns` nanoseconds more for the
