@@ -10647,8 +10647,16 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
             // output the merges land, their files to come; with two slots
             // an output waits for one, and its merge with it.
             wait_steps(&db, 20);
-            let c = db.zpage_counts();
+            // The clock is the test's and a merge takes its own time: the
+            // landings are waited for.
             let waits = builders == 2;
+            common::wait_for("the merges with a slot for each output to land", || {
+                db.seal_waits().merges > landed
+                    && (waits
+                        || db.zpage_counts().finish_live >= partitions
+                            && db.stats().merges_in_flight == 0)
+            });
+            let c = db.zpage_counts();
             assert_eq!(
                 (
                     db.seal_waits().merges > landed,
