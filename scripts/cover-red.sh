@@ -19,6 +19,8 @@
 #                      counts of a binary the run does not name
 #   a binary idle      the run's log has a binary in which no test passed
 #   counts dropped     llvm-cov's report reads each function as never entered
+# of a function that one binary of two calls and has compiled into it, its count
+# is in the report, where one export of both binaries loses it;
 # and of the profile's functions against the report's, by hand, each exit 1:
 #   counts dropped     a function counted reads as never entered, or is gone
 #   counts of nothing  no function is counted
@@ -208,6 +210,56 @@ path=$PATH
 PATH="$work/bin:$PATH"
 red "counts dropped" "functions it counts read as never entered"
 PATH=$path
+
+# A function of a library compiled where it is called, by the second binary of
+# two: its count is in the report. One export of both loses it or not by the
+# name of the directory they are built in, so names are tried until one does:
+# half of them do.
+host=$(rustc -vV | sed -n 's/^host: //p')
+tools="$(rustc --print sysroot)/lib/rustlib/$host/bin"
+two_binaries() { # directory
+  mkdir "$1"
+  # From here, where rustc is the tree's toolchain, whose tools read the counts.
+  echo 'pub fn small(x: u64) -> u64 { x + 1 } pub fn other() -> u64 { std::process::id().into() }' >"$1/small.rs"
+  echo 'fn main() { println!("{}", small::other()); }' >"$1/first.rs"
+  echo 'fn main() { println!("{}", small::small(small::other())); }' >"$1/second.rs"
+  rustc -O -C instrument-coverage --crate-type rlib --out-dir "$1" "$1/small.rs" || return 1
+  for b in first second; do
+    rustc -O -C instrument-coverage --extern "small=$1/libsmall.rlib" --out-dir "$1" "$1/$b.rs" &&
+      LLVM_PROFILE_FILE="$1/$b.profraw" "$1/$b" || return 1
+    echo "$1/$b" >>"$1/objects.txt"
+  done
+  "$tools/llvm-profdata" merge -sparse -o "$1/two.profdata" "$1/first.profraw" "$1/second.profraw" &&
+    "$tools/llvm-cov" export -format=lcov -instr-profile "$1/two.profdata" \
+      "$1/first" -object "$1/second" >"$1/together.lcov"
+}
+reached='^FNDA:1,.*5small5small$'
+lost=
+for i in $(seq 40); do
+  two_binaries "$work/two-$i" >"$work/two.log" 2>&1 || {
+    cat "$work/two.log"
+    echo "cover-red: an inlined function: the two binaries did not build and run" >&2
+    exit 1
+  }
+  grep -q "$reached" "$work/two-$i/together.lcov" || {
+    lost=$work/two-$i
+    break
+  }
+done
+[ -n "$lost" ] || {
+  echo "cover-red: an inlined function: one export of both binaries never loses its count, so this shows nothing" >&2
+  exit 1
+}
+sh scripts/cover.sh exported "$lost/two.profdata" "$lost/objects.txt" "$lost/each.lcov" || exit 1
+grep -q "$reached" "$lost/each.lcov" || {
+  echo "cover-red: an inlined function: its count is not in the report" >&2
+  exit 1
+}
+grep -q '^FNDA:1,.*5first4main$' "$lost/each.lcov" || {
+  echo "cover-red: an inlined function: the first binary's counts are not in the report" >&2
+  exit 1
+}
+echo "cover-red: an inlined function: counted"
 
 # scripts/cover.py alone, over lcov files made by hand.
 py() {
