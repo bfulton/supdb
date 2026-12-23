@@ -7859,6 +7859,18 @@ mod tests {
                 .find(|&s| pressed(&mut sel, s, false, false).event == Some(Event::BuildStart))
                 .expect("the pressure buys")
         };
+        // Over a refill of two dwells the rent does not age.
+        let mut sel = ZSelect::new();
+        for step in 1..=20 {
+            pressed(&mut sel, step, false, false);
+        }
+        let paid = sel.excess();
+        assert!(paid > 0.0, "premise");
+        let dwells = (sel.dwell().as_nanos() / DT.as_nanos()) as u64 * 2;
+        for step in 21..=21 + dwells {
+            pressed(&mut sel, step, true, false);
+        }
+        assert_eq!(sel.excess(), paid);
         let paused = bought(false).expect("so do the reads between the pauses");
         assert!(paused <= 3 * alone, "{alone} {paused}");
     }
