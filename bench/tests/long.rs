@@ -74,15 +74,12 @@ fn every_workload_is_a_line_by_the_second() {
         assert!(r.end.bytes_on_disk < 20_000 * 116 * 40, "{of}");
     }
     let at = path.to_str().unwrap();
-    let more = [
-        "--workloads",
-        "updates-uniform",
-        "--arms",
-        "supdb",
-        "--row",
-        at,
-    ];
-    let (code, _, err) = bench(&[&base[..], &more[..]].concat(), &dir.0);
+    assert_eq!(row.idle_bytes.len(), 1);
+    // Taken up, a row runs what it lacks and nothing it has.
+    let again = ["--size", "20000", "--secs", "2", "--row", at];
+    let more = ["--workloads", "updates-uniform", "--arms", "supdb"];
+    let args = [&again[..], &more[..], &["--runs", "2"]].concat();
+    let (code, _, err) = bench(&args, &dir.0);
     assert_eq!(code, Some(0), "{err}");
     let row = long::read(&path).unwrap();
     assert_eq!((row.runs.len(), row.runs[8].run), (9, 2), "a second run");
