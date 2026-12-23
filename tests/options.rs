@@ -357,6 +357,55 @@ fn a_store_lives_under_every_option_at_its_ends() {
     live_all("ends", &lives);
 }
 
+/// A store of `n` keys of a hundred bytes of value, out of order, flushed
+/// under `opts`: its partitions.
+fn partitions(name: &str, n: u64, opts: Options) -> usize {
+    let dir = scratch(name);
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..n {
+        let key = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        db.put(format!("{key:016x}").as_bytes(), &[i as u8; 100]);
+        if i % 1000 == 0 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let mut keys = 0;
+    let r = db.reader().unwrap();
+    r.scan(b"", usize::MAX, kv(&mut |_, _| keys += 1)).unwrap();
+    assert_eq!(keys, n);
+    let (parts, pieces) = db.levels();
+    assert_eq!(pieces, 0, "the premise: flushed into partitions");
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&dir);
+    parts
+}
+
+/// The most a number may be, or the least.
+fn end(of: &str, most: bool) -> u64 {
+    let (_, least, greatest) = Options::numbers().find(|n| n.0 == of).expect(of);
+    if most {
+        greatest
+    } else {
+        least
+    }
+}
+
+/// The largest run inline a store may ask for leaves its partitions the
+/// size they are asked to be.
+#[test]
+fn the_largest_run_inline_leaves_the_partitions_their_size() {
+    let mut o = Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(1 << 20),
+        ..common::options()
+    };
+    o.set_number("inline_bytes", end("inline_bytes", true));
+    let parts = partitions("options-inline", 40_000, o);
+    assert!((2..20).contains(&parts), "{parts}");
+}
+
 /// Lives under several options at once, and others at the open after:
 /// a set a seed.
 #[test]

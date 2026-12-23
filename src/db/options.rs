@@ -1165,9 +1165,10 @@ pub struct Options {
     /// Runs of values up to this many bytes, 256 by default, are stored
     /// inline in the index record rather than in a block, so a point read of
     /// such a key touches the hash slot and the record and nothing else. Zero
-    /// stores every value in a block. No more than 4,294,901,695, which with
-    /// the longest key is a record of all a segment's records may take; an
-    /// open refuses a larger one.
+    /// stores every value in a block. No more than 1,073,741,823, a quarter
+    /// of what a segment's records may take, since a merge ends a partition
+    /// where one more run of this size could take it past that; an open
+    /// refuses a larger one.
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
     /// cuts, and how many keys one holds before a merge splits it. 64 MiB by

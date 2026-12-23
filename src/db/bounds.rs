@@ -68,10 +68,12 @@ const MEMORY_LEAST: u64 = 16 * MIB;
 pub(super) const PARTITION_LEAST: u64 = KIB;
 
 /// The most a run inline in its record may take (`Options::inline_bytes`):
-/// what a segment's records may take, less the rest of a record of the
-/// longest key (`record_most`), whose bound a test's lowered limit moves
-/// (`check_options`).
-const INLINE_MOST: u64 = flatindex::MAX_RECS as u64 - 65_600;
+/// a quarter of what a segment's records may take. A merge cuts its output
+/// ahead of a key whose record could take it past that, whatever the record
+/// does take (`recs_cut_of`), so what is left under the cut is what a
+/// partition may hold: at a run as large as a segment's records together,
+/// one key or a few.
+const INLINE_MOST: u64 = flatindex::MAX_RECS as u64 / 4;
 
 /// The bounds of every number in `Options` and in its `SegmentOptions`, in
 /// the structs' order.
@@ -422,9 +424,8 @@ mod tests {
                 );
             }
         }
-        // The largest run inline is the largest a record holds, to the
-        // record's own few bytes.
-        let most = record_most(INLINE_MOST as usize).unwrap();
-        assert!((flatindex::MAX_RECS - 64..=flatindex::MAX_RECS).contains(&most));
+        // The largest run inline leaves a segment room for a partition.
+        let cut = recs_cut_of(flatindex::MAX_RECS, INLINE_MOST as usize);
+        assert!(cut >= flatindex::MAX_RECS / 4 * 3 - 64, "{cut}");
     }
 }
