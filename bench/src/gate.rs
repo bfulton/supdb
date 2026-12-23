@@ -228,7 +228,7 @@ pub fn is_comparator(arm: &str) -> bool {
             | "rocksdb-tuned-nosync"
             | "rocksdb-tuned-nosync-enc"
             | "faster"
-    )
+    ) || crate::engines::prices_rocksdb(arm)
 }
 
 /// A cell of a row: its workload, arm, rung and quantity.

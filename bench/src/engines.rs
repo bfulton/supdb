@@ -7503,6 +7503,9 @@ pub struct Rocks {
     enc: bool,
     /// Whether the store's tables are RocksDB's PlainTable (`rocksdb-plain`).
     plain: bool,
+    /// The setting this arm moves of the tuned one's, for an arm kept to
+    /// price it (`ROCKS_PRICED`).
+    moved: Option<Moved>,
     read: rocksdb::ReadOptions,
     /// The bytes of the fixed prefix the store was opened to seek by
     /// (`Sizing::prefix`), zero for none.
@@ -7672,6 +7675,80 @@ fn rocks_block_cache(bound: u64) -> u64 {
     }
 }
 
+/// One setting of `rocksdb-tuned` moved, each an arm of its own in no roster
+/// (`ROCKS_PRICED`): what the tuned arm's settings were chosen by, and what
+/// anyone who doubts one can pair again (`bench/ARMS.md`, *RocksDB's
+/// settings*).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moved {
+    /// The write side as RocksDB ships it: two buffers of 64 MiB, level 0
+    /// compacted at four files, slowed at 20 and stopped at 36.
+    StockWrite,
+    /// The write buffers as RocksDB ships them, level 0 the tuned arm's.
+    StockBuffers,
+    /// Level 0 as RocksDB ships it, the write buffers the tuned arm's.
+    StockL0,
+    /// Blocks of 16 KiB where RocksDB's default is 4 KiB ("Setup Options
+    /// and Basic Tuning": `table_options.block_size = 16 * 1024`).
+    Block16k,
+    /// Table files handed to the device a mebibyte at a time as they are
+    /// written (the same list: `options.bytes_per_sync = 1048576`).
+    BytesPerSync,
+    /// RocksDB's lock-free block cache in the LRU cache's place.
+    HyperClock,
+    /// A block cache of a third of the machine's memory in core, the
+    /// page's "about 1/3 of your total memory budget".
+    ThirdCache,
+    /// A hash index in each data block beside its binary search ("Data
+    /// Block Hash Index").
+    DataHash,
+    /// Log files written over in place of new ones
+    /// (`recycle_log_file_num`), whose syncs then move no file's size.
+    RecycleLog,
+}
+
+/// The arms that price one setting of the tuned RocksDB: the arm, whether
+/// its commits reach the device, and the setting it moves.
+const ROCKS_PRICED: [(&str, bool, Moved); 18] = [
+    ("rocksdb-tuned-stockwrite", true, Moved::StockWrite),
+    ("rocksdb-tuned-nosync-stockwrite", false, Moved::StockWrite),
+    ("rocksdb-tuned-stockbuffers", true, Moved::StockBuffers),
+    (
+        "rocksdb-tuned-nosync-stockbuffers",
+        false,
+        Moved::StockBuffers,
+    ),
+    ("rocksdb-tuned-stockl0", true, Moved::StockL0),
+    ("rocksdb-tuned-nosync-stockl0", false, Moved::StockL0),
+    ("rocksdb-tuned-block16k", true, Moved::Block16k),
+    ("rocksdb-tuned-nosync-block16k", false, Moved::Block16k),
+    ("rocksdb-tuned-bytespersync", true, Moved::BytesPerSync),
+    (
+        "rocksdb-tuned-nosync-bytespersync",
+        false,
+        Moved::BytesPerSync,
+    ),
+    ("rocksdb-tuned-hyperclock", true, Moved::HyperClock),
+    ("rocksdb-tuned-nosync-hyperclock", false, Moved::HyperClock),
+    ("rocksdb-tuned-thirdcache", true, Moved::ThirdCache),
+    ("rocksdb-tuned-nosync-thirdcache", false, Moved::ThirdCache),
+    ("rocksdb-tuned-datahash", true, Moved::DataHash),
+    ("rocksdb-tuned-nosync-datahash", false, Moved::DataHash),
+    ("rocksdb-tuned-recyclelog", true, Moved::RecycleLog),
+    ("rocksdb-tuned-nosync-recyclelog", false, Moved::RecycleLog),
+];
+
+/// `arm`'s row of `ROCKS_PRICED`.
+fn rocks_priced(arm: &str) -> Option<(&'static str, bool, Moved)> {
+    ROCKS_PRICED.into_iter().find(|(name, ..)| *name == arm)
+}
+
+/// Whether `arm` prices one setting of the tuned RocksDB (`ROCKS_PRICED`):
+/// a comparator's code, whatever it moves.
+pub fn prices_rocksdb(arm: &str) -> bool {
+    rocks_priced(arm).is_some()
+}
+
 /// What a RocksDB arm is opened as.
 #[cfg(feature = "rocksdb")]
 #[derive(Clone, Copy, Default)]
@@ -7682,6 +7759,7 @@ struct RocksShape {
     lz4: bool,
     enc: bool,
     plain: bool,
+    moved: Option<Moved>,
 }
 
 #[cfg(feature = "rocksdb")]
@@ -7694,6 +7772,7 @@ impl RocksShape {
         lz4: false,
         enc: false,
         plain: false,
+        moved: None,
     };
 }
 
@@ -7802,6 +7881,18 @@ impl Rocks {
         )
     }
 
+    /// The tuned configuration with one setting moved (`ROCKS_PRICED`).
+    fn create_moved(path: &Path, sync: bool, moved: Moved) -> Res<Rocks> {
+        Rocks::with(
+            path,
+            RocksShape {
+                sync,
+                moved: Some(moved),
+                ..RocksShape::TUNED
+            },
+        )
+    }
+
     fn with(path: &Path, shape: RocksShape) -> Res<Rocks> {
         let RocksShape {
             sync,
@@ -7810,6 +7901,7 @@ impl Rocks {
             lz4,
             enc,
             plain,
+            moved,
         } = shape;
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         let mut o = rocksdb::Options::default();
@@ -7840,7 +7932,15 @@ impl Rocks {
         if tuned {
             let mut bbo = rocksdb::BlockBasedOptions::default();
             let bound = sizing().bound.unwrap_or(0);
-            let cache = rocksdb::Cache::new_lru_cache(rocks_block_cache(bound) as usize);
+            let capacity = match moved {
+                Some(Moved::ThirdCache) if bound == 0 => crate::env::memory_bytes()? / 3,
+                _ => rocks_block_cache(bound),
+            } as usize;
+            let cache = match moved {
+                // The charge zero: RocksDB sizes its table as it runs.
+                Some(Moved::HyperClock) => rocksdb::Cache::new_hyper_clock_cache(capacity, 0),
+                _ => rocksdb::Cache::new_lru_cache(capacity),
+            };
             bbo.set_block_cache(&cache);
             bbo.set_bloom_filter(10.0, false);
             if prefix > 0 {
@@ -7850,6 +7950,15 @@ impl Rocks {
             // "Setup Options and Basic Tuning", Other General Options:
             // `table_options.pin_l0_filter_and_index_blocks_in_cache = true;`.
             bbo.set_pin_l0_filter_and_index_blocks_in_cache(true);
+            match moved {
+                Some(Moved::Block16k) => bbo.set_block_size(16 << 10),
+                Some(Moved::DataHash) => {
+                    bbo.set_data_block_index_type(rocksdb::DataBlockIndexType::BinaryAndHash)
+                }
+                Some(Moved::BytesPerSync) => o.set_bytes_per_sync(1 << 20),
+                Some(Moved::RecycleLog) => o.set_recycle_log_file_num(4),
+                _ => {}
+            }
             o.set_block_based_table_factory(&bbo);
             // "Setup Options and Basic Tuning", Other General Options:
             // `opts.max_background_jobs = 6;`. RocksDB widens its thread
@@ -7870,11 +7979,17 @@ impl Rocks {
             let record = key + s.value;
             let (wb, n) = rocks_write_side(s.keys * record, bound, s.batch * record)
                 .unwrap_or((128 << 20, 4));
-            o.set_write_buffer_size(wb as usize);
-            o.set_max_write_buffer_number(n as i32);
-            o.set_level_zero_file_num_compaction_trigger(ROCKS_L0_TRIGGER);
-            o.set_level_zero_slowdown_writes_trigger(ROCKS_L0_TRIGGER + ROCKS_L0_SLOWDOWN_AFTER);
-            o.set_level_zero_stop_writes_trigger(ROCKS_L0_TRIGGER + ROCKS_L0_STOP_AFTER);
+            if !matches!(moved, Some(Moved::StockWrite | Moved::StockBuffers)) {
+                o.set_write_buffer_size(wb as usize);
+                o.set_max_write_buffer_number(n as i32);
+            }
+            if !matches!(moved, Some(Moved::StockWrite | Moved::StockL0)) {
+                o.set_level_zero_file_num_compaction_trigger(ROCKS_L0_TRIGGER);
+                o.set_level_zero_slowdown_writes_trigger(
+                    ROCKS_L0_TRIGGER + ROCKS_L0_SLOWDOWN_AFTER,
+                );
+                o.set_level_zero_stop_writes_trigger(ROCKS_L0_TRIGGER + ROCKS_L0_STOP_AFTER);
+            }
             // A test's seam: the flushes and compactions written slowly, so
             // that they run past the writes and the sync is what ends them.
             #[cfg(test)]
@@ -7922,6 +8037,7 @@ impl Rocks {
             drain,
             enc,
             plain,
+            moved,
             read,
         })
     }
@@ -8018,6 +8134,13 @@ impl ThreadWriter for RocksWriter {
 #[cfg(feature = "rocksdb")]
 impl Engine for Rocks {
     fn name(&self) -> &'static str {
+        if let Some(moved) = self.moved {
+            return ROCKS_PRICED
+                .into_iter()
+                .find(|(_, sync, m)| (*sync, *m) == (self.sync, moved))
+                .map(|(name, ..)| name)
+                .expect("a moved setting is an arm in both groups");
+        }
         if self.lz4 {
             return "rocksdb-tuned-lz4";
         }
@@ -9630,6 +9753,12 @@ pub fn write_once(arm: &str) -> bool {
 }
 
 pub fn guarantee(arm: &str) -> Option<Guarantee> {
+    if let Some((_, sync, _)) = rocks_priced(arm) {
+        return Some(match sync {
+            true => Guarantee::Durable,
+            false => Guarantee::Buffered,
+        });
+    }
     Some(match arm {
         // The first engine, checkpointed at every batch (`v0`).
         "supdb-v0" => Guarantee::Durable,
@@ -11042,6 +11171,11 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "rocksdb-nosync" => Box::new(Rocks::create(dir, false)?),
         #[cfg(feature = "rocksdb")]
         "rocksdb-tuned-nosync" => Box::new(Rocks::create_tuned_nosync(dir)?),
+        #[cfg(feature = "rocksdb")]
+        priced if prices_rocksdb(priced) => {
+            let (_, sync, moved) = rocks_priced(priced).expect("just found");
+            Box::new(Rocks::create_moved(dir, sync, moved)?)
+        }
         #[cfg(not(feature = "rocksdb"))]
         "rocksdb-tuned"
         | "rocksdb-tuned-lz4"
@@ -12512,6 +12646,109 @@ mod tests {
         let flags = Lmdb::create_writemap(&root.join("flags"), 1).unwrap();
         assert!(flags.env_flags().contains(heed::EnvFlags::WRITE_MAP));
         drop(flags);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The newest options file of the RocksDB store at `dir`, as its lines
+    /// of `name=value`.
+    fn rocks_options(dir: &Path) -> std::collections::BTreeMap<String, String> {
+        let opts = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|d| d.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("/OPTIONS-"))
+            .max()
+            .expect("RocksDB names its options in a file");
+        std::fs::read_to_string(opts)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim().split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// An arm that prices a setting of the tuned RocksDB opens it with that
+    /// setting moved, to the value written here, and no other: every line
+    /// RocksDB writes of the two stores' options is compared.
+    #[test]
+    fn a_priced_rocksdb_arm_moves_the_one_setting_it_names() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-priced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sizing = Sizing {
+            keys: 300_000,
+            value: 100,
+            batch: 1000,
+            ..Sizing::map(1)
+        };
+        let moves: &[(Moved, &[(&str, &str)])] = &[
+            (
+                Moved::StockWrite,
+                &[
+                    ("level0_file_num_compaction_trigger", "4"),
+                    ("level0_slowdown_writes_trigger", "20"),
+                    ("level0_stop_writes_trigger", "36"),
+                    ("max_write_buffer_number", "2"),
+                    ("write_buffer_size", "67108864"),
+                ],
+            ),
+            (
+                Moved::StockBuffers,
+                &[
+                    ("max_write_buffer_number", "2"),
+                    ("write_buffer_size", "67108864"),
+                ],
+            ),
+            (
+                Moved::StockL0,
+                &[
+                    ("level0_file_num_compaction_trigger", "4"),
+                    ("level0_slowdown_writes_trigger", "20"),
+                    ("level0_stop_writes_trigger", "36"),
+                ],
+            ),
+            (Moved::Block16k, &[("block_size", "16384")]),
+            (Moved::BytesPerSync, &[("bytes_per_sync", "1048576")]),
+            // RocksDB writes neither the cache nor its capacity in the file.
+            (Moved::HyperClock, &[]),
+            (Moved::ThirdCache, &[]),
+            (
+                Moved::DataHash,
+                &[("data_block_index_type", "kDataBlockBinaryAndHash")],
+            ),
+            (Moved::RecycleLog, &[("recycle_log_file_num", "4")]),
+        ];
+        assert_eq!(moves.len() * 2, ROCKS_PRICED.len());
+        let base = root.join("base");
+        let cache = |e: &dyn Engine| e.block_cache_bytes().unwrap();
+        drop(open_sized("rocksdb-tuned", &base, &sizing).unwrap());
+        let base = rocks_options(&base);
+        for (arm, sync, moved) in ROCKS_PRICED {
+            let dir = root.join(arm);
+            let e = open_sized(arm, &dir, &sizing).unwrap();
+            assert_eq!(e.name(), arm);
+            assert_eq!(e.features().durable_commit, sync, "{arm}");
+            assert_eq!(arm.contains("-nosync-"), !sync, "{arm}");
+            assert!(crate::gate::is_comparator(arm), "{arm}");
+            assert!(!every_arm().contains(&arm), "{arm} is in a roster");
+            let third = crate::env::memory_bytes().unwrap() / 3;
+            let want = if moved == Moved::ThirdCache {
+                third
+            } else {
+                256 << 20
+            };
+            assert_eq!(cache(&*e), want, "{arm}");
+            drop(e);
+            // RocksDB sizes the memtable's arena blocks from its buffer.
+            let got: Vec<(String, String)> = rocks_options(&dir)
+                .into_iter()
+                .filter(|(k, v)| base.get(k) != Some(v) && k != "arena_block_size")
+                .collect();
+            let want = moves.iter().find(|(m, _)| *m == moved).unwrap().1;
+            let want: Vec<(String, String)> = want
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(got, want, "{arm}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
