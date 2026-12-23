@@ -155,10 +155,12 @@ A store does not cross a `fork`. In the child, every call of an inherited
 `Db` that promises durability (`commit`, `sync`, `flush`, `seal`, `settle`,
 `close`) answers an error, whatever its parent is doing, and dropping it
 writes nothing and waits for nothing. Nothing else of it, a read included,
-is to be called there: it may wait for a thread the child does not have. The
-child ends with `exec` or `_exit`. To open a store in the child, close every
-store the parent has open before the fork: a store's own threads may
-otherwise hold a lock as the process forks, and the child waits for it. A
+is to be called there: it may wait for a thread the child does not have, and
+under a cipher every read through an inherited handle is refused
+(`ErrorKind::Refused`), since the memory the plaintext is in is the parent's
+too. The child ends with `exec` or `_exit`. To open a store in the child,
+close every store the parent has open before the fork: a store's own threads
+may otherwise hold a lock as the process forks, and the child waits for it. A
 child made by the `clone` system call directly, past the C library, is not
 seen, and is not to touch the store at all.
 
@@ -200,7 +202,7 @@ matches on and whose text names the step that failed:
 | `Locked` | the store is open elsewhere |
 | `Refused` | the call was wrong: a key too long, a write out of place |
 | `Unsupported` | a format or a combination of options this release does not take |
-| `WrongKey` | the cipher does not fit the store |
+| `WrongKey` | the key or the cipher does not fit the store |
 | `Kept` | an earlier failed sync or seal, answered until the store is reopened |
 | `Internal` | a fault of the library's own |
 
@@ -254,6 +256,7 @@ use supdb::{Blob, MmapBytes, SegmentOptions, SegmentWriter};
 
 let path = std::path::Path::new("./day.sup");
 let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
+w.set_inline_max(256);                // values up to this long lie in the index; 0, none
 for (key, values) in sorted_input {   // keys in byte order
     w.begin(key)?;
     for v in values { w.value(v); }

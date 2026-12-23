@@ -986,7 +986,6 @@ impl Reader {
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
-            rests_broken: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
@@ -2052,7 +2051,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_names(&self) -> Vec<String> {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter(|s| s.level == 0)
@@ -2064,7 +2063,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn live_ordered(&self) -> bool {
-        let _op = self.op();
+        let _op = self.look();
         self.mem().ordered
     }
 

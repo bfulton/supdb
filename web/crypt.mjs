@@ -168,7 +168,8 @@ async function openChunk(s, key, i, stored) {
 
 /// A fetcher of an object's plaintext, over a fetcher of its stored bytes.
 ///
-/// Both are `(offset, length) -> { bytes, total }`. `key` is a CryptoKey for
+/// Both are `(offset, length) -> { bytes, total, version }`, as the cache
+/// takes one (`httpRangeFetcher`). `key` is a CryptoKey for
 /// AES-GCM, or a function from the parsed header to one (or to a promise of
 /// one), for a caller that keeps several keys or derives one per object from
 /// the header's `id`. `context`, a string or bytes, is the name the writer
@@ -181,7 +182,10 @@ async function openChunk(s, key, i, stored) {
 /// fetcher under it must clamp a request past the object's end, as a ranged
 /// GET does and as the cache's own first fetch already relies on. A request
 /// to this fetcher is clamped to the plaintext the same way, and answers
-/// with the plaintext's length as `total`.
+/// with the plaintext's length as `total` and the version `fetcher` gave the
+/// object, if any. An object replaced since its header was read, by one of
+/// another length or version, is `SupdbCacheStale`, which a cache over this
+/// fetcher drops itself for.
 export function decryptingFetcher(fetcher, key, { context } = {}) {
   let opened = null;
   const open = async (len) => {
@@ -201,7 +205,7 @@ export function decryptingFetcher(fetcher, key, { context } = {}) {
       throw refused("an encrypted object with something other than zeroes after its header");
     }
     const s = await sealing(h, context);
-    return { h, s, k: typeof key === "function" ? await key(h) : key, head: r.bytes };
+    return { h, s, k: typeof key === "function" ? await key(h) : key, head: r.bytes, version: r.version };
   };
   return async (off, len) => {
     // A failed open is not remembered: the next call asks again.
@@ -222,6 +226,21 @@ export function decryptingFetcher(fetcher, key, { context } = {}) {
       stored = o.head.subarray(at, at + want);
     } else {
       const r = await fetcher(at, want);
+      // Another object's answer. Its header is another too, so the next call
+      // asks for one.
+      const other = r.version != null && o.version != null && r.version !== o.version;
+      if (r.total !== h.storedLen || other) {
+        opened = null;
+        const now = other
+          ? `version ${r.version}, not ${o.version} (servers that give one object several ETags ` +
+            `need a fetcher with versions: false)`
+          : `one of ${r.total}`;
+        const e = new Error(
+          `supdb: an encrypted object of ${h.storedLen} stored bytes now answers as ${now}`,
+        );
+        e.name = "SupdbCacheStale";
+        throw e;
+      }
       // A short answer would fail its last chunk's tag anyway; said here,
       // it is the fetcher's fault by name and not the key's.
       if (r.bytes.length < want) {
@@ -238,7 +257,7 @@ export function decryptingFetcher(fetcher, key, { context } = {}) {
         return openChunk(s, k, i, stored.subarray(lo, lo + chunkPlainLen(h, i) + TAG));
       }),
     );
-    if (end <= off) return { bytes: new Uint8Array(0), total: h.plainLen };
+    if (end <= off) return { bytes: new Uint8Array(0), total: h.plainLen, version: o.version };
     const out = new Uint8Array(end - off);
     let done = 0;
     for (let n = 0; n < parts.length; n++) {
@@ -248,7 +267,7 @@ export function decryptingFetcher(fetcher, key, { context } = {}) {
       out.set(parts[n].subarray(lo, hi), done);
       done += hi - lo;
     }
-    return { bytes: out, total: h.plainLen };
+    return { bytes: out, total: h.plainLen, version: o.version };
   };
 }
 

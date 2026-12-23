@@ -180,6 +180,12 @@ pub trait Bytes {
     /// whole at every lookup, which for a source that decrypts what it is
     /// asked for is the section decrypted. `Blob` holds such a source's
     /// sections by offset and reads them through `flatindex::Pieces`.
+    ///
+    /// Each range is lent where its address and its offset agree modulo
+    /// eight, as they do in a mapping: a record's extents are read where
+    /// they lie, and a record lent anywhere else does not read. A source
+    /// that lends whole is held to that by the open, which copies a section
+    /// lent otherwise.
     fn piecewise(&self) -> bool {
         false
     }
@@ -189,7 +195,7 @@ pub trait Bytes {
     /// lies in -- before it is lent. `Blob::open` reads this: over a source
     /// that lends by the piece it skips the key section's checksum row
     /// where the answer is yes, and verifies the row a piece at a time
-    /// where it is no. The ordered index (`OrdIndex::open`) skips its
+    /// where it is no. The ordered index (`OrdIndex::over`) skips its
     /// checksum over any source that lends by the piece without asking
     /// this, since its one such source is a paged mapping (`vault::map`),
     /// which answers yes. `false` is always a correct answer.
@@ -346,6 +352,18 @@ pub fn take<'a, B: Bytes + ?Sized>(
         // checker cannot see that the `Some` arm does not also need `scratch`.
         return Ok(src.slice_at(off, len).unwrap());
     }
+    copy_out(src, off, len, scratch)?;
+    Ok(&scratch[..])
+}
+
+/// Read `len` bytes at `off` into `scratch`, which holds them and nothing
+/// else after.
+pub(crate) fn copy_out<B: Bytes + ?Sized>(
+    src: &B,
+    off: u64,
+    len: usize,
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
     // Checked before the scratch is sized: `len` is a length out of the
     // file, and a source that would refuse the read must not be asked to
     // back it first. Off the borrowing path, which `slice_at` has checked.
@@ -353,12 +371,45 @@ pub fn take<'a, B: Bytes + ?Sized>(
         .checked_add(len as u64)
         .is_none_or(|end| end > src.len())
     {
-        return Err(crate::Error::from(short(off, len, src.len())));
+        return Err(short(off, len, src.len()));
     }
     scratch.clear();
-    scratch.resize(len, 0);
-    src.read_at(off, scratch)?;
-    Ok(&scratch[..])
+    fill(scratch, len)?;
+    src.read_at(off, scratch)
+}
+
+/// `v` grown to `n` of its elements, zeroed, or an error that names the
+/// length where the process has no room for them: a length out of a file
+/// may be more than an address space holds, as in a browser's module.
+pub(crate) fn fill<T: Default + Clone>(v: &mut Vec<T>, n: usize) -> Result<()> {
+    if v.try_reserve(n.saturating_sub(v.len())).is_err() {
+        return Err(no_room(n.saturating_mul(std::mem::size_of::<T>())));
+    }
+    v.resize(n, T::default());
+    Ok(())
+}
+
+/// `n` zeroes, by `fill` in a browser's module, whose memory ends at 4 GiB
+/// and which ends itself where it cannot grow. A process's own allocator
+/// has the pages zeroed already.
+#[inline]
+pub(crate) fn zeroes<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
+    if cfg!(target_family = "wasm") {
+        let mut v = Vec::new();
+        fill(&mut v, n)?;
+        return Ok(v);
+    }
+    Ok(vec![T::default(); n])
+}
+
+/// The error of a length there is no memory for.
+#[cold]
+#[inline(never)]
+pub(crate) fn no_room(bytes: usize) -> Error {
+    Error::new(
+        ErrorKind::OutOfMemory,
+        format!("no memory for {bytes} bytes at once"),
+    )
 }
 
 pub(crate) fn short(off: u64, want: usize, have: u64) -> Error {
@@ -972,15 +1023,16 @@ impl MmapBytes {
         if end <= off {
             return Some((0, 0));
         }
-        let start = off / page * page;
-        let span = end - start;
-        let mut vec = vec![0u8; span.div_ceil(page)];
-        // SAFETY: the range lies inside this mapping, which lives for the
-        // call, and `vec` has a byte for every page of it.
+        let base = self.ptr as usize;
+        let (start, pages) = pages_over(base + off, base + end, page);
+        let mut vec = vec![0u8; pages];
+        // SAFETY: whole pages this mapping lies on, which it holds from
+        // their starts and which live for the call, and `vec` has a byte
+        // for each. The kernel reads no byte of them.
         let rc = unsafe {
             libc::mincore(
-                self.ptr.add(start).cast_mut().cast(),
-                span,
+                start as *mut libc::c_void,
+                pages * page,
                 vec.as_mut_ptr().cast(),
             )
         };
@@ -997,6 +1049,26 @@ pub fn os_page_size() -> usize {
     // SAFETY: a query with no side effect.
     let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     usize::try_from(n).unwrap_or(4096).max(1)
+}
+
+/// The whole pages of `page` bytes between the addresses `start` and `end`,
+/// by address: the kernel refuses an advice that starts anywhere else, and
+/// a mapping of a part of a larger file (`db::onefile`) begins at a
+/// multiple of 4096 of it, which is inside a page where pages are longer.
+/// `None` where there is none.
+#[cfg(target_os = "linux")]
+fn pages_inside(start: usize, end: usize, page: usize) -> Option<(usize, usize)> {
+    let (a, b) = (start.checked_next_multiple_of(page)?, end / page * page);
+    (a < b).then_some((a, b))
+}
+
+/// The pages of `page` bytes that hold the addresses `start..end`: the
+/// address the first begins at, which `pages_inside` says is not always
+/// where a mapping's bytes do, and how many there are.
+#[cfg(not(target_family = "wasm"))]
+fn pages_over(start: usize, end: usize, page: usize) -> (usize, usize) {
+    let a = start / page * page;
+    (a, (end - a).div_ceil(page))
 }
 
 /// Whether this process's page tables map each page from the one holding
@@ -1120,21 +1192,15 @@ impl Bytes for MmapBytes {
             return;
         };
         let end = off.saturating_add(len).min(self.lend as usize);
-        // SAFETY: the page size is a constant of the process; the range is
-        // whole pages of this read-only shared mapping, aligned in, and the
-        // advice drops the page-table entries for them and nothing else.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let Some(page) = usize::try_from(page).ok().filter(|p| p.is_power_of_two()) else {
+        let base = self.ptr as usize;
+        let Some((a, b)) = pages_inside(base + off.min(end), base + end, os_page_size()) else {
             return;
         };
-        let a = off.next_multiple_of(page);
-        let b = end & !(page - 1);
-        if a >= b {
-            return;
-        }
-        let base = self.ptr as usize;
+        // SAFETY: `a..b` are whole pages of this read-only shared mapping,
+        // and the advice drops the page-table entries for them and nothing
+        // else.
         unsafe {
-            libc::madvise((base + a) as *mut libc::c_void, b - a, libc::MADV_DONTNEED);
+            libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_DONTNEED);
         }
     }
     #[cfg(target_os = "linux")]
@@ -1178,16 +1244,10 @@ impl Bytes for MmapBytes {
                 return false;
             };
             let end = off.saturating_add(len).min(self.lend as usize);
-            if end <= off {
-                return false;
-            }
-            let page = os_page_size();
             let base = self.ptr as usize;
-            let a = (base + off).next_multiple_of(page);
-            let b = (base + end) / page * page;
-            if a >= b {
+            let Some((a, b)) = pages_inside(base + off.min(end), base + end, os_page_size()) else {
                 return false;
-            }
+            };
             // SAFETY: `a..b` are whole pages inside this read-only shared
             // file mapping, which lives for the call; the advice maps them
             // and changes no byte.
@@ -1216,12 +1276,15 @@ impl Bytes for MmapBytes {
             // mapping this value owns: it drops this process's page-table
             // entries for the range and changes no byte, and a later touch
             // faults the page back from the file, so a borrow into the
-            // mapping reads the same bytes after it as before. A paged
-            // mapping lends nothing here and is not advised.
+            // mapping reads the same bytes after it as before. From the
+            // start of the page the bytes begin in, which the mapping holds
+            // (`pages_inside`). A paged mapping lends nothing here and is
+            // not advised.
             unsafe {
+                let into = self.ptr as usize % os_page_size();
                 libc::madvise(
-                    self.ptr as *mut libc::c_void,
-                    self.lend as usize,
+                    self.ptr.sub(into) as *mut libc::c_void,
+                    self.lend as usize + into,
                     libc::MADV_DONTNEED,
                 );
             }
@@ -1321,6 +1384,47 @@ pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pages an advice covers begin and end at pages of the address
+    /// space, whatever the mapping's bytes begin at: with pages of 64 KiB,
+    /// a part of a file that begins 4096 bytes into one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pages_an_advice_covers_are_the_addresses_own() {
+        const P: usize = 64 << 10;
+        let base = 0x7f00_0000_0000 + 4096;
+        for (off, len, want) in [
+            (0, 3 * P, Some((1, 3))),
+            (P - 4096, P, Some((1, 2))),
+            (P - 4095, P, None),
+            (0, P, None),
+            (P, 0, None),
+        ] {
+            let want = want.map(|(a, b)| (base - 4096 + a * P, base - 4096 + b * P));
+            let got = pages_inside(base + off, base + off + len, P);
+            assert_eq!(got, want, "{len} bytes at {off}");
+        }
+        assert_eq!(pages_inside(usize::MAX - 5, usize::MAX, P), None);
+    }
+
+    /// The pages a range lies on begin where the address's page does,
+    /// wherever in a page the mapping's bytes begin: `mincore` refuses an
+    /// address inside one.
+    #[cfg(unix)]
+    #[test]
+    fn the_pages_a_range_lies_on_begin_at_a_pages_address() {
+        const P: usize = 16 << 10;
+        let at = 7 * P;
+        for (start, end, want) in [
+            (at, at + 1, (at, 1)),
+            (at + 4096, at + P, (at, 1)),
+            (at + 4096, at + P + 1, (at, 2)),
+            (at + P - 1, at + 3 * P, (at, 3)),
+            (at + P, at + 3 * P, (at + P, 2)),
+        ] {
+            assert_eq!(pages_over(start, end, P), want, "{start}..{end}");
+        }
+    }
 
     /// Every page a byte of the range lies in counts, from the first one's
     /// start, and nothing past the mapping does: a file of three pages and a

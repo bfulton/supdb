@@ -64,7 +64,15 @@
 //! whose last name has gone, whose bytes are kept as they were then; a
 //! sector's bytes between two of its rewrites past the last `KEPT_OVER`;
 //! a journal's failed commit, which takes ext4 or
-//! xfs read only, and the block layer's own retries. `tests/kernel.rs`
+//! xfs read only, and the block layer's own retries. Nor a file's length
+//! between two appends since its sync, only the synced one and the present
+//! one; nor zeros inside the synced length, which a file cut short and
+//! written again can read after a crash. A page a failed sync lost is told
+//! from one written again by its bytes, so one written again with the same
+//! bytes reads as lost. The name of a watched directory in its parent is
+//! outside the session and stands through every cut, and a watch is begun
+//! over a tree at rest: a name made or removed as it begins is not the
+//! layer's to have seen. `tests/kernel.rs`
 //! holds the layer's answer beside a kernel's, on a device that fails
 //! writes for one call's length (`scripts/kernel.sh`, by hand).
 #![allow(dead_code)]
@@ -167,6 +175,10 @@ pub type Fault = Box<dyn FnMut(&str, &Path) -> Option<i32> + Send>;
 ///    inode and its error with it.
 pub type WbFault = Box<dyn FnMut(&str, &Path) -> bool + Send>;
 
+/// The calls a session counts as steps, by name and path
+/// (`Session::count_only`).
+pub type Counted = Box<dyn FnMut(&str, &Path) -> bool + Send>;
+
 /// A writeback error recorded on a file: the descriptors open when it was
 /// recorded, and whether any description has been told.
 struct WbRecord {
@@ -210,6 +222,7 @@ struct Sess {
     cut: Option<Cut>,
     taken: Arc<AtomicBool>,
     trail: Vec<String>,
+    counted: Option<Counted>,
     skip: Option<Skip>,
     skipped: u64,
     fault: Option<Fault>,
@@ -276,9 +289,6 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// sessions: what `close` asks before anything else.
 static WB_LIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether a descriptor of any session was ever owed an error: asked by
-/// `close` as `WB_LIVE` is.
-static OWING: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State {
     sessions: Vec::new(),
 });
@@ -470,14 +480,19 @@ fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
     let (cut, fault) = {
         let mut st = state();
         let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
-        s.steps += 1;
+        let counted = s.counted.as_mut().is_none_or(|f| f(what, p));
+        s.steps += u64::from(counted);
         if s.trail.len() >= TRAIL {
             s.trail.drain(..TRAIL / 2);
         }
         // SAFETY: gettid reads this thread's id.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        s.trail
-            .push(format!("s{} t{tid} {what} {}", s.steps, p.display()));
+        let n = if counted {
+            format!("s{}", s.steps)
+        } else {
+            "-".into()
+        };
+        s.trail.push(format!("{n} t{tid} {what} {}", p.display()));
         let fault = match s.fault.as_mut() {
             Some(f) => f(what, p),
             None => None,
@@ -487,7 +502,7 @@ fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
             s.trail
                 .push(format!("   (the layer fails this {what} with errno {e})"));
         }
-        let cut = if s.cut_at == Some(s.steps) && s.cut.is_none() {
+        let cut = if counted && s.cut_at == Some(s.steps) && s.cut.is_none() {
             s.cut_at = None;
             Some((s.steps, format!("{what} {}", p.display())))
         } else {
@@ -792,7 +807,6 @@ fn dir_writeback_failed(s: &mut Sess, name: &Path, what: &str) {
         .collect();
     for &o in &open_at {
         s.owed.push((o, id, libc::EIO));
-        OWING.store(true, Ordering::Release);
     }
     s.trail.push(format!(
         "   (the layer fails the writeback of {} at this {what}: told to the descriptors {open_at:?})",
@@ -886,7 +900,6 @@ fn writeback_lost(s: &mut Sess, fd: c_int, id: Id, what: &str, e: i32) {
     s.lossy.entry(id).or_insert((t, synced, now));
     for &o in &open_at {
         s.owed.push((o, id, e));
-        OWING.store(true, Ordering::Release);
     }
     s.trail.push(format!(
         "   (the layer fails the writeback of this {what}: told to the descriptors {open_at:?})"
@@ -936,7 +949,6 @@ fn lose(sid: usize, fd: c_int, e: i32) {
             s.lossy.entry(id).or_insert((t, synced, now));
             for o in others {
                 s.owed.push((o, id, e));
-                OWING.store(true, Ordering::Release);
             }
         }
     });
@@ -1476,11 +1488,11 @@ fn move_dir(s: &mut Sess, from: &Path, to: &Path) {
 /// # Safety
 /// libc's `close`. Where a writeback error is recorded on the file and this
 /// is its last description, the record goes with it (`WbFault`, line 4). What
-/// the descriptor is owed goes with it always: the next open given its number
-/// is another description.
+/// the descriptor was owed goes with it wherever anything is watched: the
+/// next file opened is given its number, and is owed nothing.
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
-    if OWING.load(Ordering::Acquire) {
+    if ACTIVE.load(Ordering::Acquire) != 0 {
         enter(|| {
             for s in state().sessions.iter_mut().flatten() {
                 s.owed.retain(|&(o, _, _)| o != fd);
@@ -2050,6 +2062,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             cut: None,
             taken: taken.clone(),
             trail: Vec::new(),
+            counted: None,
             skip: None,
             skipped: 0,
             fault: None,
@@ -2210,6 +2223,14 @@ impl Session {
         self.with(|s| s.cut.as_ref().map(|c| c.trail.clone()))
     }
 
+    /// Only the calls the rule names are steps from here on: a cut is taken
+    /// before one of them, whatever calls of other threads of the store fall
+    /// between, which stand in the trail behind a `-` and take effect as
+    /// every call does. For a test that cuts one operation's own steps.
+    pub fn count_only(&self, f: Counted) {
+        self.with(|s| s.counted = Some(f));
+    }
+
     /// A rule naming syncs to take as not made, for a control.
     pub fn skip(&self, f: Skip) {
         self.with(|s| s.skip = Some(f));
@@ -2307,6 +2328,81 @@ impl Session {
             )
         })
         .expect("not inside the layer");
+    }
+
+    /// Write what stood at the cut into the watched directory, a flat one
+    /// whose store is gone, as the death of the process alone leaves it:
+    /// every write made is there, and what no sync covered is covered by
+    /// none still, so a cut after it loses that as the first would have.
+    /// The descriptors died with the process, and the session goes on from
+    /// there with no cut.
+    pub fn kill(&self) {
+        self.cut_now();
+        self.check_names();
+        enter(|| {
+            let mut st = state();
+            let s = st.sessions[self.sid].as_mut().expect("the session is open");
+            assert_eq!(s.roots.len(), 1, "one root to lay");
+            assert!(s.lossy.is_empty() && s.wb.is_empty(), "no failure to carry");
+            let root = s.roots[0].clone();
+            let cut = s.cut.take().expect("a cut was taken");
+            let states = cut.dirs.get(&root).expect("the root was read").clone();
+            assert!(
+                states.iter().all(|l| l.values().all(|e| !e.dir)),
+                "a flat directory"
+            );
+            clear(&root);
+            let mut done: HashMap<Id, PathBuf> = HashMap::new();
+            let mut ids: HashMap<Id, Id> = HashMap::new();
+            for (name, e) in states.last().expect("a state stands") {
+                let p = root.join(name);
+                if let Some(first) = done.get(&e.id) {
+                    std::fs::hard_link(first, &p).expect("a link made");
+                    continue;
+                }
+                let present = cut.data[&e.id].1.as_ref().expect("a named file was read");
+                std::fs::write(&p, present).expect("a file written");
+                ids.insert(e.id, id_of(&p).expect("a file just written"));
+                done.insert(e.id, p);
+            }
+            baseline(s);
+            // The files as the cut knew them, each under the identity it was
+            // laid with; one no name reached at the cut keeps its own.
+            for (id, (synced, present)) in cut.data {
+                match ids.get(&id) {
+                    Some(&new) => {
+                        s.images.insert(new, synced);
+                        if let Some(over) = cut.over.get(&id) {
+                            s.over.insert(new, over.clone());
+                        }
+                    }
+                    None => {
+                        s.images.insert(id, synced);
+                        s.gone.extend(present.map(|b| (id, b)));
+                        if let Some(over) = cut.over.get(&id) {
+                            s.over.insert(id, over.clone());
+                        }
+                    }
+                }
+            }
+            let mut states: Vec<Listing> = states;
+            for e in states.iter_mut().flat_map(|l| l.values_mut()) {
+                e.id = ids.get(&e.id).copied().unwrap_or(e.id);
+            }
+            let tick = s.tick;
+            let d = s.dirs.get_mut(&root).expect("the root was read");
+            d.durable = states.remove(0);
+            d.since = states.into_iter().map(|l| (tick, l)).collect();
+            s.torn.clear();
+            s.inflight.clear();
+            s.owed.clear();
+            s.fault = None;
+            s.steps = 0;
+            s.cut_at = None;
+            s.trail.clear();
+            self.taken.store(false, Ordering::SeqCst);
+        })
+        .expect("not inside the layer")
     }
 
     /// Write the cut's state under `mode` into the watched trees, which

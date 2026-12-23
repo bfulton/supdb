@@ -91,6 +91,7 @@ fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
         0,
         0,
         true,
+        &Default::default(),
         |k, q, key, v| got.push((k, q, key.to_vec(), v.to_vec())),
         |a, _| Ok(a),
     );
@@ -302,6 +303,43 @@ fn a_log_header_the_device_refuses_is_an_error_and_a_short_one_is_not() {
     }
 }
 
+/// The first sync over a log file begun loose writes its header again as
+/// chained, and the header of its first page keeps the commits it named:
+/// those synced before the file began, which it alone says where no run
+/// closed before it.
+#[test]
+fn a_loose_file_chained_names_the_commits_it_named() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-chain-named-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            direct_ingest: false,
+            one_file: false,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for (k, sync) in [(b"a", true), (b"b", false)] {
+        db.put(k, b"v");
+        db.commit().unwrap();
+        if sync {
+            db.sync().unwrap();
+        }
+    }
+    db.rotate_wal().unwrap();
+    let (path, id) = (db.wal_durable().0, db.wal_id);
+    let kind = || std::fs::read(&path).unwrap()[WAL_MAGIC.len() - 1];
+    let named = Wal::durable_named(&path, id).unwrap();
+    assert_eq!((kind(), named > 0), (WAL_LOOSE | WAL_PAGED, true));
+    db.sync().unwrap();
+    assert_eq!(kind(), WAL_CHAINED | WAL_PAGED, "the premise: chained");
+    assert_eq!(Wal::durable_named(&path, id).unwrap(), named);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A spare taken as the next log file has its new header before it has the
 /// log's name: where the rename fails, or a process dies before it, the
 /// last life's header stands under no log file's name.
@@ -327,9 +365,9 @@ fn a_recycled_file_is_headed_before_it_is_named() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// An open under a cipher cuts the frames it holds back to their last
-/// whole batch (`wal_whole_end`), a pass of checksums over every one of
-/// them, only where a record may stand past where the log's records
+/// An open of v0.1.0's sealed log cuts the frames it holds back to their
+/// last whole batch (`wal_whole_end`), a pass of checksums over every one
+/// of them, only where a record may stand past where the log's records
 /// stopped: none over a log that ends where its records do, as a
 /// killed store's does, and one over a log with a record changed
 /// behind others.
@@ -358,6 +396,7 @@ fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
         to
     };
     let _ = std::fs::remove_dir_all(&dir);
+    vault::OLD_FORM.with(|o| o.set(true));
     let mut db = Db::create(&dir, opts()).unwrap();
     for i in 0..60u32 {
         db.put(format!("key-{i:04}").as_bytes(), &[i as u8; 300]);
@@ -435,6 +474,7 @@ fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
         opened.as_ref().map(|_| ()).map_err(|e| e.to_string())
     );
     drop(opened);
+    vault::OLD_FORM.with(|o| o.set(false));
     for d in [&dir, &whole, &changed] {
         let _ = std::fs::remove_dir_all(d);
     }
@@ -493,7 +533,9 @@ fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
         from,
         true,
         None,
+        None,
         &mut None,
+        &Default::default(),
         |kind, _, k, v| {
             got.push(match kind {
                 WAL_PUT => format!("{}={}", s(k), s(v)),
@@ -541,6 +583,21 @@ fn a_log_of_a_kind_this_release_does_not_read_is_refused_as_maybe_a_newer_releas
         256 - 6,
         "every kind but the three and their paged three"
     );
+    // Nor one of a kind it does read without the bit that says the file is
+    // laid in pages, which every log file has: read as a plain stream, it
+    // held nothing and was cut to its header.
+    let whole = log_of(&path, &[&[(WAL_PUT, b"a", b"v")]]);
+    assert_eq!(replayed(&path, 0).unwrap(), ["a=v"], "the premise");
+    for kind in [WAL_CHAINED, WAL_LOOSE, WAL_LOOSE_RUN] {
+        let mut bytes = whole.clone();
+        bytes[WAL_HEAD.len()] = kind;
+        std::fs::write(&path, &bytes).unwrap();
+        let e = replayed(&path, 0).expect_err("a log said to be in no pages");
+        assert!(
+            e.to_string().contains(&format!("header is of kind {kind}")),
+            "kind {kind}: in words: {e}"
+        );
+    }
     std::fs::write(&path, b"NOTALOG!and more bytes behind it").unwrap();
     let e = replayed(&path, 0).expect_err("bytes that are no log's");
     assert!(e.to_string().contains("not a supdb WAL"), "in words: {e}");
@@ -551,10 +608,12 @@ fn a_log_of_a_kind_this_release_does_not_read_is_refused_as_maybe_a_newer_releas
 type Frame<'a> = (u8, &'a [u8], &'a [u8]);
 
 /// A log file of id 7 at `path` holding `batches`, each its frames as
-/// `(kind, key, value)` and its commit frame, numbered from zero.
+/// `(kind, key, value)` and its commit frame, numbered from zero, in the
+/// file's first page.
 fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
     let seed = wal_seed(7);
-    let mut buf = WAL_MAGIC.to_vec();
+    let mut buf = wal_header(WAL_CHAINED | WAL_PAGED).to_vec();
+    buf.extend_from_slice(&wal_page_header(7, 0, 0));
     let mut seq = 0;
     for b in batches {
         let at = buf.len();
@@ -615,7 +674,7 @@ fn a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch() {
     // put's frame of twenty bytes and its commit frame) and the put
     // before it in its own batch, past its length, CRC word, sequence,
     // kind and key length.
-    let key = WAL_MAGIC.len() + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
+    let key = WAL_MAGIC.len() + WAL_PAGE_HEAD + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
     assert_eq!(buf[key], b'n', "premise: the newer frame's key");
     buf[key] ^= 1;
     std::fs::write(&path, &buf).unwrap();
@@ -830,7 +889,7 @@ fn a_holding_log_spills_at_its_cap_and_at_its_drop() {
         3,
         "the drop wrote what was held"
     );
-    let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false, 0, None).unwrap();
+    let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false, 0, None, 0).unwrap();
     w.set_hold(16 << 20, true);
     w.append(b"d", b"4");
     w.mark_commit();

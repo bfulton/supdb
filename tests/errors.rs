@@ -538,3 +538,47 @@ fn the_error_is_an_io_error_both_ways() {
     assert_eq!(back.to_string(), words);
     assert_eq!(back.raw_os_error(), Some(libc::ENOENT));
 }
+
+/// A copy of a running store's directory, and the places of its files,
+/// leave out a temporary name that went after it was listed, as its writer
+/// renames it, and fail on any other name that did.
+#[test]
+fn a_copy_passes_over_a_temporary_name_that_went_and_no_other() {
+    let from = common::scratch_name("copy-from");
+    let to = common::scratch_name("copy-to");
+    std::fs::create_dir_all(&from).unwrap();
+    let copied = |gone: &str| {
+        for n in ["a.sup", "b.z.tmp", "c.sup"] {
+            std::fs::write(from.join(n), n).unwrap();
+        }
+        let mut listed = common::store_paths(&from);
+        assert_eq!(listed.len(), 3);
+        common::copy_dir_with(&from, &to, |_| {
+            let _ = std::fs::remove_file(from.join(gone));
+            true
+        });
+        let places = common::store_places(&listed);
+        listed.retain(|p| !p.ends_with(gone));
+        assert_eq!(places.len(), 2, "the premise: one went");
+        assert!(places.iter().map(|(p, _)| p).eq(&listed));
+        common::store_names(&to)
+    };
+    assert_eq!(copied("b.z.tmp"), ["a.sup", "c.sup"]);
+    for (what, r) in [
+        (
+            "the copy",
+            std::panic::catch_unwind(|| copied("c.sup")).err(),
+        ),
+        (
+            "the places",
+            std::panic::catch_unwind(|| common::store_places(&[from.join("d.sup")])).err(),
+        ),
+    ] {
+        assert!(
+            r.is_some(),
+            "{what} passed over a file with a name of its own"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&from);
+    let _ = std::fs::remove_dir_all(&to);
+}

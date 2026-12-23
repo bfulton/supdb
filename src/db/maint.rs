@@ -1170,7 +1170,7 @@ impl Maint {
         retiring_wals: Vec<RetiringWal>,
         manifest_seq: u64,
         slot: SlotChoice,
-        needs_log: u64,
+        (needs_log, has_log): (u64, bool),
     ) -> Result<Maint> {
         let dir_held = vault::hold_dir(dir)?;
         let helper_dir = if r.opts.manifest_pending {
@@ -1213,8 +1213,10 @@ impl Maint {
             sync_helper: None,
             slot_sync_due: None,
             slot_unsynced: false,
+            slot_covers: covered_seq,
             retiring_wals,
             needs_log,
+            has_log,
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             compacting: Vec::new(),
@@ -1556,6 +1558,10 @@ impl Maint {
         } = job;
         let t = std::time::Instant::now();
         let blocked = !handle.is_finished();
+        #[cfg(feature = "testing")]
+        self.shared
+            .seal_joins_begun
+            .fetch_add(1, AtomicOrdering::AcqRel);
         let joined = self
             .r
             .unlent(|| handle.join())
@@ -1941,7 +1947,7 @@ impl Maint {
             }
             let ask = out_of_core(&self.opts, self.shared.zgate.load()).then_some(&*self.shared);
             let by_heads = (self.opts.bounds_by_heads, &self.shared.asks);
-            bound_pieces_of(segs, ask, by_heads, &self.shared.asks.land_bounds)?;
+            bound_pieces_of(segs, ask, by_heads, &self.shared.asks.land_bounds, &self.r)?;
         }
         Ok(())
     }
@@ -2027,7 +2033,7 @@ impl Maint {
             }));
         self.retiring_tmps.extend(tmp);
         if (!self.pending_on() || self.pending.is_empty()) && self.slot_sync_due.is_none() {
-            self.retire_covered(self.covered_seq);
+            self.retire_covered(self.slot_covers);
         }
         SealCounts::add(
             &self.shared.seal_counts.seal_ns,
@@ -2036,12 +2042,14 @@ impl Maint {
         Ok(())
     }
 
-    /// The WAL files and temp names a durable manifest covers, retired:
-    /// one WAL kept as the spare where the writer recycles one. `upto` is
-    /// the sequence that manifest covers whichever slot an open takes: a
-    /// file whose records end past it (`RetiringWal::end`) stays for the
-    /// publish that covers it.
-    pub(super) fn retire_covered(&mut self, upto: u64) {
+    /// The WAL files and temp names a durable manifest covers, `covered`
+    /// being the sequence that manifest covers up to whichever slot an open
+    /// takes, retired: one WAL kept as the spare where the writer recycles
+    /// one. A file the open found whose records end past it
+    /// (`RetiringWal::end`) waits for the publish that covers them: an open
+    /// that replayed into several tables (`Db::seal_replayed`) seals them
+    /// one after another.
+    pub(super) fn retire_covered(&mut self, covered: u64) {
         let _io = self.r.unlend();
         for RetiringWal {
             path: old,
@@ -2049,7 +2057,7 @@ impl Maint {
             found,
         } in std::mem::take(&mut self.retiring_wals)
         {
-            if end > upto {
+            if end > covered {
                 self.retiring_wals.push(RetiringWal {
                     path: old,
                     end,
@@ -2057,12 +2065,6 @@ impl Maint {
                 });
                 continue;
             }
-            debug_assert!(
-                end <= self.covered_seq,
-                "a log file retires ahead of the seal that covers it: {} ends at {end}, the live set covers {}",
-                old.display(),
-                self.covered_seq
-            );
             self.shared.note_retired(&old);
             // A file the open found before the live one is no spare
             // (`RetiringWal::found`).
@@ -2081,12 +2083,7 @@ impl Maint {
                     .load(AtomicOrdering::Acquire)
                     .is_null()
             {
-                let id = old
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_prefix("wal-"))
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .unwrap_or(0);
+                let id = Db::wal_id_of(&old).unwrap_or(0);
                 let spare = Db::spare_path(&self.dir, id);
                 if vault::rename(&old, &spare).is_ok() {
                     self.shared.offer_spare(spare);
@@ -3533,7 +3530,7 @@ impl Maint {
             self.slot.landed(slot);
             self.slot_unsynced = false;
             self.slot_synced(slot, self.manifest_seq);
-            self.retire_covered(self.covered_seq);
+            self.retire_covered(self.slot_covers);
         }
         Ok(())
     }
@@ -3581,14 +3578,23 @@ impl Maint {
                 |n| n.checked_sub(1),
             );
         }
+        self.slot_covers = covered;
         let needs_log = self.slot_needs_log(&[], covered);
+        // The slot says a log stands (`MANIFEST_HAS_LOG`). Where the slot
+        // this life took did not, the live file's name may be behind no
+        // barrier yet, so one comes first, once.
+        if !self.has_log {
+            vault::sync_dir(&self.dir).map_err(|e| self.slot_failed(e))?;
+            self.has_log = true;
+        }
+        let says = self.parts_say() | MANIFEST_HAS_LOG;
         let f = manifest_write_slot_unsynced(
             &self.dir,
             to,
             self.manifest_seq,
             covered,
             needs_log,
-            self.parts_clean(),
+            says,
             names,
             pending,
             tear,
@@ -3779,7 +3785,7 @@ impl Maint {
             1,
             self.covered_seq,
             0,
-            self.parts_clean(),
+            self.parts_say(),
             &names,
             &[],
             false,
@@ -3835,7 +3841,7 @@ impl Maint {
             // Every name durable now, on the device: what waited for
             // it retires.
             self.pending.clear();
-            self.retire_covered(self.covered_seq);
+            self.retire_covered(self.slot_covers);
         }
         Ok(())
     }

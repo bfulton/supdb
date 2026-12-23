@@ -7,6 +7,31 @@ use super::*;
 /// key behind it and the key following.
 const COV_MAGIC: &[u8; 8] = b"SUPDBCOV";
 
+/// A run the writer is taking from the live place (`MemTable::leaving`),
+/// until the table in its place is published. Between are the cut, which
+/// stores the lengths, and the state's copy and swap, where memory refused
+/// ends the process: nothing answers an error or waits for a reader. But a
+/// panic there, an assertion's, would leave the word on a table that stays
+/// live, and every read under `Isolation::Dirty` waiting for a publish that
+/// never comes: unwinding takes the word back, and those reads read the run
+/// as it was cut.
+struct Leaving(Option<std::sync::Arc<MemTable>>);
+
+impl Leaving {
+    fn of(run: std::sync::Arc<MemTable>) -> Leaving {
+        run.leaving.store(true, AtomicOrdering::Release);
+        Leaving(Some(run))
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if let Some(run) = &self.0 {
+            run.leaving.store(false, AtomicOrdering::Release);
+        }
+    }
+}
+
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
     /// which is the read-your-writes contract `Store::read_all` set.
@@ -261,25 +286,15 @@ impl Db {
         Ok(())
     }
 
-    /// The ids of the log files among a directory's names.
-    pub(super) fn log_ids(listed: &[String]) -> impl Iterator<Item = u64> + '_ {
-        listed
-            .iter()
-            .filter_map(|n| n.strip_prefix("wal-")?.parse().ok())
-    }
-
     /// The names of a store held to the numbers one counts to
     /// (`NUMBER_END`), those the slot taken gives (`names`) and those of the
     /// log files and runs in the directory (`listed`): the next of each
     /// takes the number after the greatest there is.
     pub(super) fn number_refusal(names: &[String], listed: &[String]) -> Result<()> {
         let past = |n: &&String| {
-            let id = Db::name_id(n).or_else(|| {
-                let run = n
-                    .strip_prefix("direct-")
-                    .and_then(|r| r.strip_suffix(".tmp"));
-                run.or_else(|| n.strip_prefix("wal-"))?.parse().ok()
-            });
+            let id = Db::name_id(n)
+                .or_else(|| Db::run_id(n))
+                .or_else(|| Db::log_id(n));
             let ends = [id, Db::name_end_seq(n), Db::cov_range(n).map(|r| r.1)];
             ends.into_iter().flatten().any(|i| i >= NUMBER_END)
         };
@@ -304,15 +319,44 @@ impl Db {
     /// store's first log file once there is a second: the first is named
     /// durably before a second is made, by the creation or by the
     /// rotation (`Db::rotate_wal_as`), so a later one listed (`listed`)
-    /// with the first gone says a newer slot retired the first.
+    /// with the first gone says a newer slot retired the first. And where
+    /// the slot needs no file by its id but says a log stands (`has_log`,
+    /// `MANIFEST_HAS_LOG`), a directory with no log file at all.
+    ///
+    /// Under a cipher, where the slot says a `place`, the same of the file
+    /// that is in and every file after it: with none of them there the log
+    /// from the place on is gone. And where that file is the last, with
+    /// its header lost, and the slot says a sync had covered it, no power
+    /// cut took the header, and with it went the key of whatever the file
+    /// holds past the place, which nothing else can say.
     pub(super) fn log_refusal(
         dir: &Path,
         slot: &str,
-        told: bool,
+        (told, has_log): (bool, bool),
         needs_log: u64,
+        place: Option<vault::Place>,
         listed: &[String],
     ) -> Result<()> {
-        if needs_log == 0 && !(told && Db::log_ids(listed).any(|i| i > 0)) {
+        let last = Db::log_ids(listed).last().copied();
+        let needs_log = match place {
+            Some(p) if last < Some(p.id) => p.id,
+            _ => needs_log,
+        };
+        if let Some(p) = place.filter(|p| p.synced && last == Some(p.id)) {
+            if Wal::head_lost_at(&Db::wal_path(dir, p.id))? {
+                return Err(Wal::header_gone(slot, p.id));
+            }
+        }
+        let first_gone = told && last > Some(0);
+        if needs_log == 0 && place.is_none() && !first_gone {
+            if has_log && last.is_none() {
+                return Err(err(&format!(
+                    "refused: the manifest slot {slot} says the store keeps a log, and the \
+                     directory holds no log file: the commits it held past what the slot \
+                     covers are lost with it, and the file is to be restored from a copy; \
+                     nothing was removed"
+                )));
+            }
             return Ok(());
         }
         let name = format!("wal-{needs_log:08}");
@@ -475,14 +519,8 @@ impl Db {
             .map(|i| i + 1)
             .max()
             .unwrap_or(0);
-        let runs: std::collections::HashSet<u64> = listed
-            .iter()
-            .filter_map(|n| {
-                n.strip_prefix("direct-")
-                    .and_then(|r| r.strip_suffix(".tmp"))
-                    .and_then(|r| r.parse::<u64>().ok())
-            })
-            .collect();
+        let runs: std::collections::HashSet<u64> =
+            listed.iter().filter_map(|n| Db::run_id(n)).collect();
         let whole =
             |n: &str| -> Option<Blob<MmapBytes>> { Blob::open(vault::map(dir.join(n)).ok()?).ok() };
         let refused = |what: String| {
@@ -717,7 +755,7 @@ impl Db {
     pub(super) fn cov_range(name: &str) -> Option<(u64, u64)> {
         let (a, b) = name.strip_prefix("cov-")?.split_once('-')?;
         let (a, b) = (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?);
-        (a < b).then_some((a, b))
+        (a < b && name == Db::cov_name(a, b)).then_some((a, b))
     }
 
     /// The range `[a, b)` a run this open took holds noted (`cov_name`),
@@ -899,7 +937,7 @@ impl Db {
             dir,
             *mseq,
             sealed,
-            (slots.needs_log, slots.clean),
+            (slots.needs_log, slots.says),
             live,
             std::mem::take(&mut slots.tear),
         )?;
@@ -976,13 +1014,10 @@ impl Db {
         // Each numbered run's start and its records, and the damaged runs
         // by their starts, for the history's reach below.
         let mut starts: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut names: std::collections::BTreeMap<u64, &String> = std::collections::BTreeMap::new();
         let mut damaged: Vec<(u64, std::io::Error)> = Vec::new();
         for name in listed {
-            let Some(id) = name
-                .strip_prefix("direct-")
-                .and_then(|r| r.strip_suffix(".tmp"))
-                .and_then(|r| r.parse::<u64>().ok())
-            else {
+            let Some(id) = Db::run_id(name) else {
                 continue;
             };
             let tmp = dir.join(name);
@@ -1011,6 +1046,13 @@ impl Db {
             }
             if let Some((start, _)) = SegmentWriter::run_start_of(&tmp)? {
                 starts.insert(start, run.len() as u64);
+                if let Some(other) = names.insert(start, name) {
+                    return Err(err(&format!(
+                        "refused: {other} and {name} are runs of ordered ingest that start at \
+                         one sequence, {start}, and a store writes one: take the copy away; \
+                         nothing was removed"
+                    )));
+                }
             }
             // In a store whose runs take numbers, a run with no note to
             // read had none written to the device: the note is the file's
@@ -1062,13 +1104,7 @@ impl Db {
             }
             Ok(next)
         };
-        let mut chain: Vec<u64> = Vec::new();
-        for name in listed {
-            if let Some(id) = name.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")) {
-                chain.push(id.parse().map_err(|_| err("wal file name is malformed"))?);
-            }
-        }
-        chain.sort_unstable();
+        let chain = Db::log_ids(listed);
         let mut at = sealed;
         for (i, &id) in chain.iter().enumerate() {
             let (next, _, ended) = Wal::replay(
@@ -1078,7 +1114,9 @@ impl Db {
                 at,
                 i == 0,
                 None,
+                None,
                 &mut None,
+                &Default::default(),
                 |_, _, _, _| {},
                 &mut fill,
             )?;
@@ -1149,24 +1187,19 @@ impl Db {
         walks: &RunWalks,
         sealed_floor: bool,
         acts: bool,
-        slot_link: Option<(u64, vault::Link)>,
+        place: Option<vault::Place>,
         mark: Option<u64>,
         mut replays: Option<&mut Vec<u64>>,
     ) -> Result<bool> {
         let acted = acts
             || listed.iter().any(|n| {
                 Db::cov_range(n).is_some()
-                    || (n.starts_with("direct-") && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
+                    || (Db::run_id(n).is_some() && !vault::len(dir.join(n)).is_ok_and(|l| l == 0))
             });
         if !acted {
             return Ok(false);
         }
-        let mut chain: Vec<u64> = listed
-            .iter()
-            .filter_map(|n| n.strip_prefix("wal-").filter(|r| !r.ends_with(".aside")))
-            .filter_map(|r| r.parse().ok())
-            .collect();
-        chain.sort_unstable();
+        let chain = Db::log_ids(listed);
         let mut named = 0u64;
         for &id in &chain {
             named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
@@ -1185,11 +1218,7 @@ impl Db {
         let mut covs: Vec<(u64, u64)> = covs.iter().map(|&(a, b, _)| (a, b)).collect();
         let mut runs: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         for name in listed {
-            let Some(id) = name
-                .strip_prefix("direct-")
-                .and_then(|r| r.strip_suffix(".tmp"))
-                .and_then(|r| r.parse::<u64>().ok())
-            else {
+            let Some(id) = Db::run_id(name) else {
                 continue;
             };
             let tmp = dir.join(name);
@@ -1229,16 +1258,23 @@ impl Db {
         // replay holds it: a file of another history is refused here,
         // before anything is removed.
         let mut link = None;
+        let mut walked = false;
         for (i, &id) in chain.iter().enumerate() {
-            Wal::link_from_slot(slot_link, i.checked_sub(1).map(|b| chain[b]), id, &mut link)?;
+            let walk = Wal::walk_of(place, i.checked_sub(1).map(|b| chain[b]), id, &mut link)?;
+            if matches!(walk, LogWalk::Covered) {
+                continue;
+            }
+            let first = !std::mem::replace(&mut walked, true);
             let (next, _, e) = Wal::replay(
                 &Db::wal_path(dir, id),
                 id,
                 at,
                 if sealed_floor { sealed } else { at },
-                i == 0,
+                first,
+                walk.place(),
                 None,
                 &mut link,
+                &Default::default(),
                 |_, _, _, _| {},
                 &mut fill,
             )?;
@@ -1476,39 +1512,43 @@ impl Db {
                 )
             })
             .collect();
-        self.r
-            .mem()
-            .truncate_entries(self.wkey.writing(), committed);
+        // The batch goes into the fresh table before that table is the live
+        // one, so that a handle under `Isolation::Dirty` meets it there
+        // from the publish on. Its frames follow the close, whose segment
+        // is named by the log's position. A block refused refuses the
+        // batch, which the commit drops whole, the run open as above.
+        let mut moved = 0;
+        for (k, v) in &tail {
+            if let Err(e) = fresh.room(
+                self.wkey.writing(),
+                k.len(),
+                MemTable::append_bytes(v),
+                &self.r.shared.readers,
+            ) {
+                self.refuse_write(e);
+                return false;
+            }
+            fresh.append(
+                self.wkey.writing(),
+                fresh.hash(k),
+                k,
+                v,
+                &self.r.shared.readers,
+            );
+            moved += k.len() + v.len();
+        }
         // The run is handed whatever the close answers, so a failure of it
         // is the store's lost durability, which every commit, sync and
         // flush answers from here (`Db::lost`).
         if let Err(e) = self.close_direct_under(fresh) {
             let _ = self.keep_lost(e);
         }
-        for (k, v) in tail {
-            // Room before the log's append, as every write's: a block
-            // refused refuses the batch, which the commit drops whole.
-            let mem = self.r.mem();
-            if let Err(e) = mem.room(
-                self.wkey.writing(),
-                k.len(),
-                MemTable::append_bytes(&v),
-                &self.r.shared.readers,
-            ) {
-                self.refuse_write(e);
-                return false;
-            }
-            self.wal.append(&k, &v);
-            let mem = self.r.mem();
-            mem.append(
-                self.wkey.writing(),
-                mem.hash(&k),
-                &k,
-                &v,
-                &self.r.shared.readers,
-            );
-            self.mem_bytes += k.len() + v.len();
+        #[cfg(test)]
+        super::dirty::look(super::dirty::At::LeftRun);
+        for (k, v) in &tail {
+            self.wal.append(k, v);
         }
+        self.mem_bytes += moved;
         true
     }
 
@@ -1593,6 +1633,28 @@ impl Db {
         key > self.max_key.as_slice()
     }
 
+    /// A put above the store's greatest key: there is nothing to replace,
+    /// so it is an append, with no tombstone to log, and goes into a run of
+    /// ordered ingest where one is open or may open. Where the store takes
+    /// no such puts, the greatest is raised to it and the put is made as any
+    /// other. Behind a call `put_pinned` does not come back from: what it
+    /// held across this one and read again after it was two to three
+    /// instructions of every put that is not above.
+    #[inline(never)]
+    fn put_above(&mut self, key: &[u8], value: &[u8]) {
+        // The caller's compare stands where the greatest it read was current.
+        if !self.max_key_stale || self.nothing_at(key) {
+            if self.opts.direct_puts {
+                return self.append_pinned(key, value);
+            }
+            // Ahead of the write, which may yet be refused: the greatest
+            // bounds the store's keys from above and need not be one.
+            self.max_key.clear();
+            self.max_key.extend_from_slice(key);
+        }
+        self.put_pinned(key, value)
+    }
+
     pub(super) fn put_pinned(&mut self, key: &[u8], value: &[u8]) {
         if !self.writes_go() {
             return;
@@ -1600,13 +1662,8 @@ impl Db {
         if self.mem().shared.is_some() {
             return self.write_shared_own(key, SharedWrite::Put(value));
         }
-        // Above every key the store holds there is nothing to replace, and
-        // a put is an append: with no tombstone to log, and into a run of
-        // ordered ingest where one is open or may open. A put that is not
-        // above is compared once: `max_key` only rises until this returns.
-        let above = key > self.max_key.as_slice();
-        if above && self.opts.direct_puts && self.nothing_at(key) {
-            return self.append_pinned(key, value);
+        if key > self.max_key.as_slice() {
+            return self.put_above(key, value);
         }
         if self.mem().ordered && !self.leave_direct() {
             return;
@@ -1622,13 +1679,9 @@ impl Db {
             return self.refuse_write(e);
         }
         debug_assert!(
-            above || key <= self.max_key.as_slice(),
+            key <= self.max_key.as_slice(),
             "the greatest key fell inside a put"
         );
-        if above && key > self.max_key.as_slice() {
-            self.max_key.clear();
-            self.max_key.extend_from_slice(key);
-        }
         self.wal.delete(key);
         self.wal.append(key, value);
         // A put overwrites only while no handle the caller made is live
@@ -2638,14 +2691,8 @@ impl Db {
     #[inline(never)]
     pub(super) fn remake_live(&mut self, fresh: &MemTable) -> Result<usize> {
         let from = fresh.from.load(AtomicOrdering::Relaxed);
-        let mut ids: Vec<u64> = vault::names(&self.dir)?
-            .iter()
-            .filter_map(|n| n.strip_prefix("wal-"))
-            .filter(|r| !r.ends_with(".aside"))
-            .filter_map(|r| r.parse().ok())
-            .filter(|&id| id <= self.wal_id)
-            .collect();
-        ids.sort_unstable();
+        let mut ids = Db::log_ids(&vault::names(&self.dir)?);
+        ids.retain(|&id| id <= self.wal_id);
         let held = &self.wal.pending[self.wal.held_from..self.wal.batch_at];
         let rd = &self.r.shared.readers;
         let mut w = self.wkey.writing();
@@ -2677,7 +2724,13 @@ impl Db {
                     bytes += k.len() + v.len();
                 }
             };
+            // Under a cipher from the log's place at `from`, as an open's
+            // walk is: a store may hold covered holes before it.
+            let place = vault::under(&self.dir).and_then(|v| v.place_for(from));
             for &id in &ids {
+                if place.is_some_and(|p| id < p.id) {
+                    continue;
+                }
                 let path = Db::wal_path(&self.dir, id);
                 next = Wal::replay(
                     &path,
@@ -2685,8 +2738,10 @@ impl Db {
                     next,
                     from,
                     true,
+                    place.filter(|p| p.id == id),
                     None,
                     &mut None,
+                    &Default::default(),
                     &mut apply,
                     |n, _| Ok(n),
                 )?
@@ -2702,6 +2757,7 @@ impl Db {
                     next,
                     from,
                     true,
+                    &Default::default(),
                     &mut apply,
                     |n, _| Ok(n),
                 )?
@@ -3274,8 +3330,11 @@ impl Db {
             if let Err(e) = d.w.sync() {
                 return Err(self.run_failed(e));
             }
-            if let Some(d) = self.direct.as_mut() {
-                d.unsynced = false;
+            d.unsynced = false;
+            if !d.w.0.said_synced {
+                if let Err(e) = d.w.0.say_synced() {
+                    return Err(self.run_failed(e));
+                }
             }
         }
         let Some(d) = self.direct.as_ref() else {
@@ -3337,7 +3396,8 @@ impl Db {
     /// `close_direct_with_room` under `fresh`, the live table the writer
     /// made for it. A run forming with nothing committed has no file and
     /// nothing to close: its table is replaced by the fresh one; a closed
-    /// run's table is frozen under it.
+    /// run's table is frozen under it, what the run has not committed cut
+    /// from it at the freeze: the caller has it in `fresh`, or has none.
     pub(super) fn close_direct_under(&mut self, fresh: std::sync::Arc<MemTable>) -> Result<()> {
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
@@ -3347,7 +3407,14 @@ impl Db {
             self.set_mem(fresh);
             return Ok(());
         };
+        let mut left = Leaving::of(self.r.mem().clone());
+        self.r
+            .mem()
+            .truncate_entries(self.wkey.writing(), d.committed);
+        #[cfg(test)]
+        super::dirty::look(super::dirty::At::RunCut);
         let table = self.freeze_under(fresh);
+        left.0 = None;
         self.close_run(d, table)
     }
 
@@ -3435,6 +3502,7 @@ impl Db {
             owed
         };
         let end_seq = self.wal.seq;
+        self.wal.note_place();
         // First, since it moves the held state to the latest, and the name
         // below is cut against the same state.
         let first_partition = self.seals_first_partition();

@@ -74,7 +74,8 @@ plaintext; `open` refuses a directory that is not under the key it was
 given. It needs a filesystem with the feature (ext4 or f2fs with `encrypt`
 on) and protects the device: file contents and names, not sizes, and not
 against whoever can read the files while the kernel holds the key
-(`supdb::dirkey::lock` gives it up): on a machine others use, close the
+(`supdb::dirkey::lock` gives it up, and nothing else does: not the store's
+close, nor a refused `create` or `open`): on a machine others use, close the
 directory to them as well
 ([who can read a store's files](rust.md#who-can-read-a-stores-files)). The
 `supdb::dirkey` module docs have the rest.
@@ -106,9 +107,11 @@ let mut db = Db::create(std::path::Path::new("./store"), opts)?;
 
 Everything the store writes to its directory is sealed and authenticated:
 the segments, the log and the manifest. What that hides is the store's
-contents, not its files' names or their sizes; a segment's file goes under
-a name of the store's own making, where a plain store's carries the first
-bytes of keys. Your cipher wraps one key, the
+contents. It does not hide how many files there are and how large each is,
+the size of each commit, how many records the store has taken, how many
+times a manifest was published, the store's id, or your name for your key.
+A segment's file goes under a name of the store's own making, where a plain
+store's carries the first bytes of keys. Your cipher wraps one key, the
 store's own, at `create` and unwraps it at each `open`, so your key can be
 slow to reach or kept elsewhere: it is a `supdb::crypt::KeyWrap`, which
 any `Aead` is, and which a key service implements with a wrap of its own
@@ -145,7 +148,11 @@ process grows. Where the store's memory is stated (`Options::memory_budget`),
 the cache is that less a margin, whatever the process holds. A size you set is held whatever the process does beside it,
 except while one read holds more than it: what a read is lent stays until
 the read ends or rests, and a key's values are read in one piece, so a key
-whose values outrun the cache holds it past its size for that read.
+whose values outrun the cache holds it past its size for that read. A scan,
+a range, a prefix or a cursor made outside any other read rests by the bytes
+of the records it passes, deleted ones among them: four mebibytes between
+two rests, or eight where its keys are so few that no key section is read to
+tell, and at the least one key.
 A file being written is in memory whole until it is sealed into the
 directory, so beside the cache the store holds what it has in flight, a
 seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`). The
@@ -191,27 +198,30 @@ directory made without the key does, each held by the test named
   (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
   in the byte that says the slot's version it may read as a newer
   release's store, and the `open` is refused for that;
-- a byte changed in a log record: the `open` is refused where a page's
-  header names the commit, and otherwise -- the last commit synced -- the
-  log ends before that record, as at a torn write, and the store opens as
-  a state it acknowledged, or, under a mark past it, is refused
+- a byte changed in a log record past what the newest slot covers: the
+  `open` is refused where a page's header names the commit, and otherwise
+  -- the last commit synced -- the log ends before that record, as at a
+  torn write, and the store opens as a state it acknowledged, or, under a
+  mark past it, is refused
   (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
-  `a_changed_byte_is_refused_or_is_where_the_log_ends`);
+  `a_changed_byte_is_refused_or_is_where_the_log_ends`). The slot says the
+  place in the log where what it covers ends, and an `open` reads nothing
+  before it: a byte changed there changes no answer
+  (`a_sealed_log_with_a_covered_record_changed_opens_whole`);
 - a byte changed in a log file's header: the `open` is refused, the
   directory as found; a header the store wrote for another file, which a
   crash at a rotation leaves, reads as a log with nothing in it
   (`a_changed_byte_in_a_logs_header_is_refused`,
   `a_loose_log_chained_in_place_opens_either_side_of_the_write`);
 - a log file put back from a history the store left behind after a cut of
-  it, where a later log file holds records at the sequences it holds past
-  the manifest: the `open` is refused, the directory as found
-  (`a_retired_log_put_back_from_another_history_is_refused`);
-- a log file put back from such a history where nothing after it holds
-  its sequences: each log file's header holds the tag of the last record
-  sealed before it, bound to its key, and a slot names that of the log
-  file it hands on to, so the `open` is refused
+  it: the slot's place holds the tag of the last record it covers, every
+  record's tag covers the one before it, and each log file's header holds
+  the tag of the last record sealed before the file, so the `open` is
+  refused, the directory as found
   (`a_log_file_from_another_history_after_a_cut_is_refused`,
-  `a_log_file_from_another_history_behind_its_own_is_refused`);
+  `a_log_file_from_another_history_behind_its_own_is_refused`); one from
+  before the slot's place is not read
+  (`a_retired_log_put_back_from_another_history_is_not_read`);
 - with a mark you hold (below), another store under the same key put in
   this one's place, and the store taken back to a copy from before the
   mark, or its log cut at a record's end past it: the `open` is refused,
@@ -224,7 +234,8 @@ A store remembers nothing that says a newer copy of it existed, so you
 hold that outside it. `Db::cipher_mark` gives the store's id and the
 sequence below which every commit was durable when the last `sync`,
 `flush` or commit the policy synced returned; it never names a commit a
-crash can take. `CipherMark::to_bytes` keeps it, and
+crash can take. A mark says nothing of a sync after it, so take one after
+every sync you rely on and keep the newest. `CipherMark::to_bytes` keeps it, and
 `StoreCipher::expect` gives it back to `open`. `supdb::cipher_store_id`
 reads the id without the key.
 
@@ -236,9 +247,13 @@ What is not detected:
   directory put back from an older copy, or the log cut at a record's end.
   A log page's header names what was durable under a checksum anyone can
   compute, so rewriting one gains nothing such a cut does not;
-- with a mark, a store run on from an earlier copy of itself while it was
-  opened without the mark: two histories of one store, either of which
-  can stand past the mark;
+- with a mark, another history of the same store: a mark names a store and
+  a sequence, not which history reached it. Where the store went on from an
+  earlier state of itself -- an older copy, or a crash or a cut that took
+  commits no sync had covered -- any copy of the history it left that stands
+  past the mark opens under it, whichever marks the opens between were
+  given. A mark taken after every sync, the newest kept, narrows that to the
+  copies past the newest sync, and does not close it;
 - a copy of a running process resumed twice from one snapshot of a
   virtual machine: on Linux 6.11 and later, whose vDSO gives each log
   record's nonce eight bytes of the kernel's generator, two copies repeat
@@ -283,4 +298,5 @@ wherever Linux does, authenticates, leaves files that are ciphertext
 wherever they are copied, and reads through a cache you size. It is one or
 the other: a store under both would encrypt every byte twice for nothing,
 so the option takes one, and a store kept one way is refused when it is
-opened the other.
+opened the other. An encrypted directory opens with `Encryption::None` too
+for as long as the kernel holds its key.

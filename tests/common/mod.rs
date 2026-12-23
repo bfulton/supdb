@@ -200,6 +200,134 @@ pub fn files(o: supdb::Options) -> supdb::Options {
     }
 }
 
+/// What the log does in the middle life of `lives_in_a_log`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MidLife {
+    Commits,
+    /// Rotated, the seal held where it was at the kill: two files whose
+    /// commits no slot covers.
+    Rotates,
+    /// Sealed twice and settled, so that the file it goes on in was
+    /// recycled from the one before.
+    Recycles,
+}
+
+/// `lives` lives of a store under `SyncPolicy::Always`, each opened,
+/// committed to `each` times and left without a close: dropped, or killed
+/// (`kill`), its directory put back as it stood at the last commit. Then
+/// one bit is flipped in the middle of each commit's record in turn, the
+/// last commit's aside: each open is refused, since a page header names
+/// the commit.
+pub fn lives_in_a_log(
+    name: &str,
+    opts: &dyn Fn() -> supdb::Options,
+    (lives, each): (u32, u32),
+    kill: bool,
+    mid: MidLife,
+) {
+    use supdb::Db;
+    assert!(matches!(opts().sync, supdb::SyncPolicy::Always));
+    assert!(kill || mid != MidLife::Rotates, "a drop lands the seal");
+    let d = scratch(name);
+    let copy = |d: &std::path::Path| -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect()
+    };
+    let back = |files: &[(std::path::PathBuf, Vec<u8>)]| {
+        for e in std::fs::read_dir(&d).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+        for (p, b) in files {
+            std::fs::write(p, b).unwrap();
+        }
+    };
+    // The commits no slot covers: each one's log file and the middle of
+    // what it wrote there.
+    let mut at: Vec<(std::path::PathBuf, u64)> = Vec::new();
+    let mut n = 0u32;
+    for life in 0..lives {
+        let mut db = if life == 0 {
+            Db::create(&d, opts()).unwrap()
+        } else {
+            Db::open(&d, opts()).unwrap()
+        };
+        let mut commit = |db: &mut Db, at: &mut Vec<_>| {
+            let (_, _, from) = db.wal_durable();
+            db.put(format!("k{n:04}").as_bytes(), b"value");
+            db.commit().unwrap();
+            let (path, synced, to) = db.wal_durable();
+            assert_eq!(synced, to, "premise: synced at its commit");
+            at.push((path, (from + to) / 2));
+            n += 1;
+        };
+        for _ in 0..each {
+            commit(&mut db, &mut at);
+        }
+        if life == lives / 2 {
+            match mid {
+                MidLife::Commits => {}
+                MidLife::Rotates => {
+                    db.hold_seal_landing(true);
+                    db.seal().unwrap();
+                    commit(&mut db, &mut at);
+                    assert_ne!(at[at.len() - 2].0, at[at.len() - 1].0, "premise: rotated");
+                }
+                MidLife::Recycles => {
+                    let inode = |db: &Db| {
+                        use std::os::unix::fs::MetadataExt;
+                        std::fs::metadata(db.wal_durable().0).unwrap().ino()
+                    };
+                    let first = inode(&db);
+                    for _ in 0..2 {
+                        db.seal().unwrap();
+                        db.settle().unwrap();
+                        at.clear();
+                        commit(&mut db, &mut at);
+                    }
+                    assert_eq!(inode(&db), first, "premise: a file recycled");
+                }
+            }
+        }
+        if kill {
+            let files = copy(&d);
+            db.hold_seal_landing(false);
+            db.crash();
+            back(&files);
+        } else {
+            drop(db);
+        }
+    }
+    let good = copy(&d);
+    let mut lost = Vec::new();
+    for (i, (path, at)) in at.iter().enumerate().take(at.len() - 1) {
+        back(&good);
+        let mut log = std::fs::read(path).unwrap();
+        log[*at as usize] ^= 1;
+        std::fs::write(path, &log).unwrap();
+        if let Ok(db) = Db::open(&d, opts()) {
+            let held = (0..n)
+                .filter(|k| db.count(format!("k{k:04}").as_bytes()).unwrap() == 1)
+                .count();
+            lost.push((i, held));
+            db.crash();
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "{name}: of {n} commits, opened with a flip in the i-th's record holding: {lost:?}"
+    );
+    back(&good);
+    let db = Db::open(&d, opts()).unwrap();
+    for k in 0..n {
+        assert_eq!(db.count(format!("k{k:04}").as_bytes()).unwrap(), 1, "{k}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A segment file without the part of it that is a function of when it was
 /// written.
 ///
@@ -306,14 +434,76 @@ pub fn store_paths(d: impl AsRef<std::path::Path>) -> Vec<std::path::PathBuf> {
 #[allow(dead_code)]
 pub fn store_place(p: impl AsRef<std::path::Path>) -> (std::path::PathBuf, u64, u64) {
     let p = p.as_ref();
+    place_of(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn place_of(p: &std::path::Path) -> std::io::Result<(std::path::PathBuf, u64, u64)> {
     match std::fs::metadata(p) {
-        Ok(m) => (p.to_path_buf(), 0, m.len()),
+        Ok(m) => Ok((p.to_path_buf(), 0, m.len())),
         Err(e) => {
             let dir = p.parent().unwrap();
             let name = p.file_name().unwrap().to_string_lossy();
-            let (at, len) =
-                supdb::Db::one_place(dir, &name).unwrap_or_else(|| panic!("{}: {e}", p.display()));
-            (dir.join("store.one"), at, len)
+            let (at, len) = supdb::Db::one_place(dir, &name).ok_or(e)?;
+            Ok((dir.join("store.one"), at, len))
+        }
+    }
+}
+
+/// Whether `p` is a name a file is written under before it has its own
+/// (`.tmp`). A store that runs renames or removes such a file whenever its
+/// writer is done, so one listed and then not there is no fault; a file
+/// under a name of its own is looked for by a test that knows why it stays.
+fn temp_name(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|x| x == "tmp")
+}
+
+/// `store_place` of each of `paths`, listed from a store that may be
+/// running, the temporary names gone since left out.
+#[allow(dead_code)]
+pub fn store_places(
+    paths: &[std::path::PathBuf],
+) -> Vec<(std::path::PathBuf, (std::path::PathBuf, u64, u64))> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            place_of(p)
+                .map_err(|e| assert!(temp_name(p), "{}: {e}", p.display()))
+                .ok()
+                .map(|at| (p.clone(), at))
+        })
+        .collect()
+}
+
+/// The files of the directory `from` copied into `to`, made anew: of a
+/// store that may be running, with the temporary names gone since they were
+/// listed left out.
+#[allow(dead_code)]
+pub fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    copy_dir_with(from, to, |_| true)
+}
+
+/// `copy_dir` of the names `take` says, each asked once the directory has
+/// been listed and before its file is opened.
+#[allow(dead_code)]
+pub fn copy_dir_with(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    mut take: impl FnMut(&std::path::Path) -> bool,
+) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    let listed: Vec<_> = std::fs::read_dir(from)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    for e in listed {
+        let p = e.path();
+        if !e.file_type().unwrap().is_file() || !take(&p) {
+            continue;
+        }
+        if let Err(err) = std::fs::copy(&p, to.join(e.file_name())) {
+            let gone = err.kind() == std::io::ErrorKind::NotFound && temp_name(&p);
+            assert!(gone, "copying {}: {err}", p.display());
         }
     }
 }

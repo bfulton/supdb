@@ -131,3 +131,64 @@ fn a_walk_under_random_advice_is_counted() {
     drop(blob);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A long scan walked with rests, as one under a cipher is, answers an
+/// error at a page of counted keys that hands over nothing, as the other
+/// walks taken a page at a time do (`tests/db.rs`,
+/// `a_page_of_counted_keys_with_no_value_is_an_error_and_not_a_loop`):
+/// it began the same page again until its count was the limit.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_rested_scan_ends_at_a_page_that_hands_nothing() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-rested-bare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let key = |k: usize| format!("key-{k:05}").into_bytes();
+    let keys = 2 * SCAN_REST + 100;
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    for k in 0..keys {
+        db.append(&key(k), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "premise: one partition");
+    let mut handed = 0;
+    {
+        let e = db.enter();
+        assert_eq!(
+            e.r.scan_rested(b"", keys, |_, _| handed += 1).unwrap(),
+            keys,
+            "a partition as this engine writes it, page after page"
+        );
+    }
+    assert_eq!(handed, keys);
+    db.close().unwrap();
+    for f in std::fs::read_dir(&dir).unwrap().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.starts_with("par-") && name.ends_with(".sup") {
+            let mut w = SegmentWriter::create(&f.path(), &SegmentOptions::default()).unwrap();
+            for k in 0..keys {
+                w.begin(&key(k)).unwrap();
+                w.end().unwrap();
+            }
+            w.finish(1).unwrap();
+        } else if name.starts_with("ord-") {
+            std::fs::remove_file(f.path()).unwrap();
+        }
+    }
+    let db = Db::open(&dir, opts).unwrap();
+    assert_eq!(db.bare_walks(), (0, 0), "the slot says it holds none");
+    let e = db.enter();
+    let mut handed = 0;
+    let said =
+        e.r.scan_rested(b"", keys, |_, _| handed += 1)
+            .expect_err("a page that hands nothing");
+    assert!(said.to_string().contains("keys with no value"), "{said}");
+    assert_eq!(handed, 0);
+    drop(e);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
