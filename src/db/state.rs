@@ -1598,13 +1598,6 @@ pub(super) mod heap {
         })
     }
 
-    /// The bytes the allocator holds free, or none where it cannot say.
-    pub fn free_bytes() -> Option<usize> {
-        let f = mallinfo2()?;
-        // SAFETY: reads the allocator's own totals under its own locks.
-        Some(unsafe { f() }.fordblks)
-    }
-
     /// The anonymous bytes this process has resident: its resident pages
     /// less those of files and shared memory, `/proc/self/statm`'s second
     /// number less its third. No lock of the allocator's and no walk.
@@ -1666,10 +1659,6 @@ pub(super) mod heap {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(super) mod heap {
-    pub fn free_bytes() -> Option<usize> {
-        None
-    }
-
     pub fn resident_anon() -> Option<usize> {
         None
     }

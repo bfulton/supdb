@@ -2477,7 +2477,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trim_supported() -> bool {
-        heap::free_bytes().is_some()
+        heap::resident().is_some()
     }
 
     /// This process's anonymous bytes resident beyond the allocator's use,
