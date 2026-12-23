@@ -5130,13 +5130,19 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     // crash, under every policy: what a cut loses is what no
                     // returned call promised.
                     // A seed that owes a drop over commits held has one now,
-                    // a commit made for it where none is held.
+                    // a commit made for it where none is held, and another
+                    // where that one filled a table, whose seal leaves none.
                     if power && power_owes_drop() {
                         st.held_due = 1;
-                        if z.wal_held().held == 0 || r.wal_held().held == 0 {
+                        let mut made = 0;
+                        while z.wal_held().held == 0 || r.wal_held().held == 0 {
+                            if made == 8 {
+                                return Err("premise: no commit of eight was held".into());
+                            }
                             let op = Op::Append(pool[0].clone(), b"held".to_vec());
                             write(op, &mut staged, &mut z, &mut r);
                             commit_both(&mut z, &mut r, &mut model, &mut staged)?;
+                            made += 1;
                         }
                     }
                     // In a seed that holds its log, a drawn drop waits for a
@@ -5165,6 +5171,10 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     assert!(
                         !dropped || !power_taken(),
                         "premise: a segment drawn to drop took no cut"
+                    );
+                    assert!(
+                        !(power && power_owes_drop()) || (dropped && held_now),
+                        "premise: a seed that owes a drop over commits held makes it here"
                     );
                     if power && !clean && !dropped {
                         note(Rec::Lost { step: STEP.get() });
