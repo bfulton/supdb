@@ -1137,7 +1137,7 @@ values at the newest row's commit, a point at every rung of each row's
 bound (`figures::render_ratios`). A row's bound is its class, so the
 rungs of one row reach a ratio or two and the bounds of a set of rows
 reach the rest. The one below is drawn from the two rows of numbered keys
-at `5488cd3`, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
+at the commit its caption names, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
 its bound; no row of values that do not compress is banked, so no `-c0`
 figure is drawn beside it.
 

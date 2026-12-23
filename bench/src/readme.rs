@@ -1503,7 +1503,8 @@ fn opening(rows: &[Row]) -> Result<String, String> {
          scans at {}x LMDB's and {}x RocksDB's. FASTER, which has no scans, is ahead of it in \
          {ahead} of the {} workloads [compared](#results). Once a store is about as large as its memory limit, \
          the layout it picks reads at {}x the rate of the one it started with, and scans at {}x. It \
-         pays in stored bytes, in reopen time and in code.",
+         pays in stored bytes, in [bytes written](docs/design.md#amplification) under random \
+         writes, in reopen time and in code.",
         times(need(0, lmdb)?.mean),
         times(need(0, rocks)?.mean),
         times(need(0, faster)?.mean),
@@ -1532,6 +1533,7 @@ fn shapes(rows: &[Row], ids: &[Row], numbered: &[Row]) -> Result<(String, String
     if measured != commits(numbered) {
         return Err("the rows of ids and of numbered keys are of different commits".into());
     }
+    let then: Vec<&Row> = ids.iter().chain(numbered).collect();
     let at = |rows: &[Row]| -> BTreeMap<_, Cell> {
         rows.iter()
             .flat_map(|r| {
@@ -1591,12 +1593,131 @@ fn shapes(rows: &[Row], ids: &[Row], numbered: &[Row]) -> Result<(String, String
             let _ = write!(table, " {}% |", percent(won, by[e].values().sum()));
         }
     }
+    if ids.contains_key("RocksDB") {
+        if let Some(how) = opened_then(rows, &then)? {
+            let _ = write!(table, "\n\n{how}");
+        }
+    }
     Ok((short, table))
+}
+
+/// How the RocksDB of the rows the keys' shapes were measured by, `then`, was
+/// opened, where that is not how the counted rows' was: by what they record,
+/// and for the two commits whose rows record nothing by those commits' code.
+/// An error for a row of another commit that says nothing.
+fn opened_then(rows: &[Row], then: &[&Row]) -> Result<Option<String>, String> {
+    let alike =
+        "RocksDB was opened alike for both kinds of row, and not as in the rows above: with ";
+    let silent = |r: &&&Row| {
+        audited(r, "rocksdb-tuned", "write_buffer_bytes")
+            .next()
+            .is_none()
+    };
+    let Some(r) = then.iter().find(silent) else {
+        let of: Vec<Row> = then.iter().map(|r| (*r).clone()).collect();
+        let theirs = write_buffers(&of)?;
+        return Ok((theirs != write_buffers(rows)?).then(|| format!("{alike}{theirs}.")));
+    };
+    if !then
+        .iter()
+        .all(|r| ["5488cd3", "acf1c2a"].iter().any(|c| r.sha.starts_with(c)))
+    {
+        return Err(format!(
+            "{} does not say how RocksDB was opened, nor does this",
+            r.file_name()
+        ));
+    }
+    Ok(Some(format!(
+        "{alike}four write buffers of 128 MiB, which nothing flushed after a load, so in a small \
+         store its reads were of memory and its open after a crash replayed the whole load."
+    )))
+}
+
+/// What `supdb-cache256` holds its block cache to, which is also what a
+/// RocksDB in memory had in every row from before a row recorded it.
+const BOUND: &str = "256 MB";
+
+/// What an arm's settings were, by the audit its row records.
+fn audited<'a>(r: &'a Row, arm: &'a str, quantity: &'a str) -> impl Iterator<Item = f64> + 'a {
+    r.measurements
+        .iter()
+        .filter(move |m| m.arm == arm && m.quantity == quantity)
+        .flat_map(|m| m.samples.iter().copied())
+}
+
+/// The size of the tuned RocksDB's block cache in memory, in words. An error
+/// where the rows have two, which one sentence cannot say.
+fn cache_in_memory(rows: &[Row]) -> Result<String, String> {
+    let words: BTreeSet<String> = rows
+        .iter()
+        .filter(|r| r.machine.mem_limit_bytes.is_none())
+        .flat_map(|r| {
+            let mut of: Vec<f64> = audited(r, "rocksdb-tuned", "block_cache_bytes").collect();
+            if of.is_empty() {
+                of.push(f64::from(256 << 20));
+            }
+            let third = r.machine.mem_total_kb as f64 * 1024.0 / 3.0;
+            of.into_iter().map(move |b| {
+                if (b / third - 1.0).abs() < 0.05 {
+                    "a third of the machine's memory".to_string()
+                } else {
+                    format!("{:.0} MB", b / f64::from(1 << 20))
+                }
+            })
+        })
+        .collect();
+    let mut words = words.into_iter();
+    match (words.next(), words.next()) {
+        (Some(one), None) => Ok(one),
+        _ => Err("the rows' RocksDB has two sizes of block cache in memory".into()),
+    }
+}
+
+/// The write buffers the counted RocksDB was opened with, in words: by what
+/// the rows record and not by the arm's name, which has stood for more than
+/// one configuration. An error where a row records none, and where the rows
+/// hold two configurations, which would be counted as one RocksDB.
+fn write_buffers(rows: &[Row]) -> Result<String, String> {
+    let shipped = f64::from(64 << 20);
+    let mut all = Vec::new();
+    for r in rows {
+        let arms: BTreeSet<&str> = r
+            .measurements
+            .iter()
+            .map(|m| m.arm.as_str())
+            .filter(|a| a.starts_with("rocksdb-tuned"))
+            .collect();
+        for arm in arms {
+            let before = all.len();
+            all.extend(audited(r, arm, "write_buffer_bytes"));
+            if all.len() == before {
+                return Err(format!(
+                    "{} does not say what write buffers {arm} had",
+                    r.file_name()
+                ));
+            }
+        }
+    }
+    let own = all.iter().filter(|b| **b == shipped).count();
+    if all.is_empty() {
+        Err("no row holds a tuned RocksDB".into())
+    } else if own == all.len() {
+        Ok("the write buffers it ships with, 64 MiB".into())
+    } else if own == 0 {
+        let of = |pick: fn(f64, f64) -> f64| all.iter().copied().reduce(pick).unwrap_or(0.0) / 1e6;
+        Ok(format!(
+            "write buffers of {} to {} MB, sized to the store",
+            figure(of(f64::min)),
+            figure(of(f64::max))
+        ))
+    } else {
+        Err("the rows' RocksDB has two kinds of write buffers".into())
+    }
 }
 
 /// What the comparators' memory and compression change: Supdb's rates and
 /// latencies against RocksDB in memory with and without a bound on its own
-/// block cache, and its cells under a limit against RocksDB as it opens and
+/// block cache, and its cells under a limit against RocksDB uncompressed and
 /// compressed.
 fn settings(rows: &[Row]) -> Result<(String, String), String> {
     let tuned = "rocksdb-tuned";
@@ -1632,7 +1753,8 @@ fn settings(rows: &[Row]) -> Result<(String, String), String> {
             count(of.len())
         )
     };
-    let mb = crate::engines::ROCKS_CACHE_IN_CORE >> 20;
+    let cache = cache_in_memory(rows)?;
+    let buffers = write_buffers(rows)?;
     let free = rows.iter().filter(|r| r.machine.mem_limit_bytes.is_none());
     let eighth = free.map(|r| r.machine.mem_total_kb * 1024 / 8).min();
     let eighth = eighth.ok_or("no row is in memory")? as f64 / 1e9;
@@ -1641,8 +1763,8 @@ fn settings(rows: &[Row]) -> Result<(String, String), String> {
         "Supdb reads through the kernel's page cache, as LMDB does. Its \
          [block cache](docs/glossary.md) holds merged results of scans and no disk blocks, starts at \
          an eighth of the machine's memory, about {eighth:.0} GB here{}, and grows into what the \
-         store's files leave free. RocksDB reads through its block cache, {mb} MB in the rows in \
-         memory.",
+         store's files leave free. RocksDB reads through its block cache, {cache} in the rows in \
+         memory, and has {buffers}.",
         if largest / 1e9 < eighth {
             " and more than any of the stores in memory"
         } else {
@@ -1650,10 +1772,15 @@ fn settings(rows: &[Row]) -> Result<(String, String), String> {
         }
     );
     let whole = format!(
-        "With Supdb's block cache held to {mb} MB, as RocksDB's is, it wins {held} of its {n} durable \
-         rates and latencies against RocksDB in memory, and {free_won} as it opens. Under a memory \
-         limit it wins {} cells against RocksDB uncompressed, as it opens, and {} against RocksDB \
-         with LZ4, as its guide recommends.",
+        "With Supdb's block cache held to {BOUND}, {}it wins {held} of its {n} durable rates and \
+         latencies against RocksDB in memory, and {free_won} as it opens. Under a memory limit it \
+         wins {} cells against RocksDB uncompressed (its default, Snappy, is not linked here), and \
+         {} against RocksDB with LZ4 at every level.",
+        if cache == BOUND {
+            "as RocksDB's is, "
+        } else {
+            ""
+        },
         limited(tuned),
         limited("rocksdb-tuned-lz4")
     );
@@ -2874,7 +3001,8 @@ mod tests {
              and scans at 1.5x LMDB's and 15x RocksDB's. FASTER, which has no scans, is ahead of it \
              in 1 of the 3 workloads [compared](#results). Once a store is about as large as its \
              memory limit, the layout it picks reads at 9.0x the rate of the one it started with, \
-             and scans at 12x. It pays in stored bytes, in reopen time and in code."
+             and scans at 12x. It pays in stored bytes, in [bytes \
+             written](docs/design.md#amplification) under random writes, in reopen time and in code."
         );
         for (stored, open) in [(1.0, 5.0), (2.0, 0.5)] {
             let e = opening(&[row(&ms(stored, open)), near(1.0)]).unwrap_err();
@@ -3232,6 +3360,8 @@ mod tests {
     #[test]
     fn a_cache_as_large_and_compression_are_counted_apart() {
         let (w, q) = ("read", "reads_per_s");
+        let audit = |arm, q, v| (arm, Durable, crate::run::AUDIT_WORKLOAD, q, 10_000, v);
+        let buffer = |v| audit("rocksdb-tuned", "write_buffer_bytes", v);
         let free = row(&[
             ("supdb", Durable, w, q, 10_000, 3.0),
             ("supdb", Durable, w, q, 30_000, 3.0),
@@ -3239,17 +3369,21 @@ mod tests {
             ("supdb-cache256", Durable, w, q, 30_000, 1.0),
             ("rocksdb-tuned", Durable, w, q, 10_000, 2.0),
             ("rocksdb-tuned", Durable, w, q, 30_000, 2.0),
+            buffer(464e3),
         ]);
         let mut bounded = row(&[
             ("supdb", Durable, w, q, 10_000, 3.0),
             ("supdb-cache256", Durable, w, q, 10_000, 3.0),
             ("rocksdb-tuned", Durable, w, q, 10_000, 9.0),
             ("rocksdb-tuned-lz4", Durable, w, q, 10_000, 1.0),
+            buffer(32e6),
+            audit("rocksdb-tuned-lz4", "write_buffer_bytes", 1e6),
         ]);
         bounded.machine.mem_limit_bytes = Some(1 << 30);
         let other = row(&[
             ("supdb", Durable, w, q, 10_000, 1.0),
             ("rocksdb-tuned", Durable, w, q, 10_000, 9.0),
+            buffer(1e6),
         ]);
         let mut large = free.clone();
         large.machine.mem_total_kb = 16_473_128;
@@ -3268,19 +3402,84 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("it wins 0 of 1 cells against RocksDB uncompressed, as it opens, and 1 of 1 against RocksDB with LZ4"),
+            text.contains("it wins 0 of 1 cells against RocksDB uncompressed (its default, Snappy, is not linked here), and 1 of 1 against RocksDB with LZ4 at every level."),
             "{text}"
         );
         assert!(short.contains(", about 2 GB here and more than any of the stores in memory, and"));
         assert!(
-            short.ends_with(" its block cache, 256 MB in the rows in memory."),
+            short.ends_with(
+                " its block cache, 256 MB in the rows in memory, and has write buffers of 0.5 to \
+                 32 MB, sized to the store."
+            ),
             "{short}"
         );
         // A store larger than the cache starts is not less than it.
         large.measurements.push(stored(20.0));
-        let (short, _) = settings(&[large]).unwrap();
+        let (short, _) = settings(&[large.clone()]).unwrap();
         assert!(short.contains(", about 2 GB here, and grows"), "{short}");
         assert!(settings(&[bounded]).is_err());
+        // A cache a third of the memory is one, and Supdb's is then not held
+        // to the same; two sizes in memory are no sentence, a row from before
+        // the size was recorded being one of 256 MB.
+        let third = 16_473_128.0 * 1024.0 / 3.0;
+        let mut theirs = large.clone();
+        let add = row(&[audit("rocksdb-tuned", "block_cache_bytes", third)]);
+        theirs.measurements.extend(add.measurements);
+        let (short, text) = settings(&[theirs.clone()]).unwrap();
+        assert!(short.contains("cache, a third of the machine's memory in the rows"));
+        assert!(text.contains(" held to 256 MB, it wins"), "{text}");
+        theirs.measurements.last_mut().unwrap().samples = vec![f64::from(1 << 30)];
+        let (short, _) = settings(&[theirs.clone()]).unwrap();
+        assert!(short.contains("cache, 1024 MB in the rows"), "{short}");
+        let e = settings(&[theirs, large]).unwrap_err();
+        assert!(e.contains("two sizes of block cache"), "{e}");
+    }
+
+    /// Which RocksDB is counted is read from the rows: the buffers it ships
+    /// with, or ones sized to the store, never both under one name, and never
+    /// from a row that does not say.
+    #[test]
+    fn the_write_buffers_counted_are_the_rows() {
+        let of = |arm: &str, mib: f64| {
+            let audit = crate::run::AUDIT_WORKLOAD;
+            let q = "write_buffer_bytes";
+            row(&[(arm, Durable, audit, q, 10_000, mib * f64::from(1 << 20))])
+        };
+        let (shipped, sized) = (of("rocksdb-tuned", 64.0), of("rocksdb-tuned", 1.0));
+        let lz4 = of("rocksdb-tuned-lz4", 64.0);
+        assert_eq!(
+            write_buffers(&[shipped.clone(), lz4.clone()]).unwrap(),
+            "the write buffers it ships with, 64 MiB"
+        );
+        assert_eq!(
+            write_buffers(std::slice::from_ref(&sized)).unwrap(),
+            "write buffers of 1.0 to 1.0 MB, sized to the store"
+        );
+        let e = write_buffers(&[sized.clone(), lz4]).unwrap_err();
+        assert!(e.contains("two kinds"), "{e}");
+        let silent = row(&[("rocksdb-tuned", Durable, "read", "reads_per_s", 10_000, 1.0)]);
+        let e = write_buffers(&[shipped.clone(), silent.clone()]).unwrap_err();
+        assert!(e.contains("does not say"), "{e}");
+
+        // Nor does another arm of the row say it for one that is silent.
+        let mut half = silent.clone();
+        half.measurements
+            .extend(of("rocksdb-tuned-lz4", 64.0).measurements);
+        let e = write_buffers(&[half]).unwrap_err();
+        assert!(e.contains("does not say"), "{e}");
+
+        // The rows the keys' shapes are read from say how theirs was opened
+        // where it was not alike, and two commits' rows are said for them.
+        let above = std::slice::from_ref(&sized);
+        assert_eq!(opened_then(above, &[&sized]).unwrap(), None);
+        let how = opened_then(above, &[&shipped]).unwrap().unwrap();
+        assert!(how.ends_with(": with the write buffers it ships with, 64 MiB."));
+        let mut old = silent;
+        old.sha = "of another commit".into();
+        assert!(opened_then(above, &[&old]).is_err());
+        old.sha = "5488cd3c".into();
+        let how = opened_then(above, &[&old]).unwrap().unwrap();
+        assert!(how.contains("four write buffers of 128 MiB"), "{how}");
     }
 
     /// A comparator of the roster that no row holds is said to be missing,

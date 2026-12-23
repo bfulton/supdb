@@ -116,11 +116,13 @@ What the keys' shape changes is counted over the 1,934 cells that rows of both k
 | Numbered | 78% | 74% | 33% |
 | Random ids | 76% | 67% | 35% |
 
+RocksDB was opened alike for both kinds of row, and not as in the rows above: with four write buffers of 128 MiB, which nothing flushed after a load, so in a small store its reads were of memory and its open after a crash replayed the whole load.
+
 <!-- /printed -->
 
 <!-- printed: what cache and compression change -->
 
-With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 238 of its 295 durable rates and latencies against RocksDB in memory, and 238 as it opens. Under a memory limit it wins 198 of 304 cells against RocksDB uncompressed, as it opens, and 182 of 304 against RocksDB with LZ4, as its guide recommends.
+With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 238 of its 295 durable rates and latencies against RocksDB in memory, and 238 as it opens. Under a memory limit it wins 198 of 304 cells against RocksDB uncompressed (its default, Snappy, is not linked here), and 182 of 304 against RocksDB with LZ4 at every level.
 
 <!-- /printed -->
 

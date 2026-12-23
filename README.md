@@ -6,7 +6,7 @@ Supdb is an embedded key-value storage engine for Rust: a log-structured merge-t
 
 <!-- printed: what it is worth -->
 
-In memory it answers point reads at 2.2x LMDB's rate, 8.7x RocksDB's and 1.2x FASTER's, and scans at 1.7x LMDB's and 16x RocksDB's. FASTER, which has no scans, is ahead of it in 3 of the 7 workloads [compared](#results). Once a store is about as large as its memory limit, the layout it picks reads at 15x the rate of the one it started with, and scans at 17x. It pays in stored bytes, in reopen time and in code.
+In memory it answers point reads at 2.2x LMDB's rate, 8.7x RocksDB's and 1.2x FASTER's, and scans at 1.7x LMDB's and 16x RocksDB's. FASTER, which has no scans, is ahead of it in 3 of the 7 workloads [compared](#results). Once a store is about as large as its memory limit, the layout it picks reads at 15x the rate of the one it started with, and scans at 17x. It pays in stored bytes, in [bytes written](docs/design.md#amplification) under random writes, in reopen time and in code.
 
 <!-- /printed -->
 
@@ -123,7 +123,7 @@ Numbered keys favour Supdb, which can then place their values by arithmetic: ove
 
 <!-- printed: the caches beside each other -->
 
-Supdb reads through the kernel's page cache, as LMDB does. Its [block cache](docs/glossary.md) holds merged results of scans and no disk blocks, starts at an eighth of the machine's memory, about 2 GB here and more than any of the stores in memory, and grows into what the store's files leave free. RocksDB reads through its block cache, 256 MB in the rows in memory.
+Supdb reads through the kernel's page cache, as LMDB does. Its [block cache](docs/glossary.md) holds merged results of scans and no disk blocks, starts at an eighth of the machine's memory, about 2 GB here and more than any of the stores in memory, and grows into what the store's files leave free. RocksDB reads through its block cache, 256 MB in the rows in memory, and has write buffers of 0.5 to 32 MB, sized to the store.
 
 <!-- /printed -->
 
