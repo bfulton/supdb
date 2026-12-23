@@ -4517,16 +4517,33 @@ impl Maint {
     /// since the look before, with no commit and no cache grown or shrunk,
     /// has nothing about to take the memory again (`TrimFor::Quiet`), and
     /// the loop does not sleep for good before one look has found it so
-    /// (`clock_due`).
+    /// (`clock_due`). At most once a period, but for handles that went
+    /// (`handles_freed_due`): a loop that looks again at the floor calls it
+    /// each turn. And only for a store that held a stride since its last
+    /// trim (`Shared::own_bytes`): the walk and the trim take the lock of
+    /// every arena, for as long as what the whole program has free in it
+    /// takes, and a smaller store has left it nothing to give back.
     pub(super) fn trim_ask(&mut self, now: std::time::Instant) {
         let stride = self.opts.forms_trim_bytes;
         if stride == 0 {
             return;
         }
+        if !self.shared.handles_freed_due(stride)
+            && self
+                .trim_last
+                .is_some_and(|t| now.saturating_duration_since(t) < SHORT_LOOK_PERIOD)
+        {
+            return;
+        }
+        self.trim_last = Some(now);
         // Taken before the look, so that a handle that goes meanwhile is
         // counted toward the next.
         let left = self.shared.handles_freed.swap(0, AtomicOrdering::SeqCst);
-        self.shared.own_bytes(left);
+        IdleCounts::add(&self.shared.idle.trim_asks);
+        if self.shared.own_bytes() < stride {
+            self.trim_clock = false;
+            return;
+        }
         let Some(anon) = heap::resident_anon() else {
             return;
         };

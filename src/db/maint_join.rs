@@ -948,8 +948,11 @@ impl Drop for Db {
         // work writing the directory of a store whose lock was given up.
         let upkeeps = self.stop_upkeep();
         self.stop_trimmer();
-        let left = self.shared.handles_freed.load(AtomicOrdering::Relaxed);
-        self.trim_at_close.own = self.shared.own_bytes(left + self.fs().cache_bytes.get());
+        // The writer's cache as it stands, and not as its last pass saw it.
+        self.shared
+            .cache_seen
+            .store(self.fs().cache_bytes.get(), AtomicOrdering::Relaxed);
+        self.trim_at_close.own = self.shared.own_bytes();
         let ahead = self.fs().ahead.borrow_mut().take();
         let builders = ahead.and_then(|a| self.end_builder(a));
         // The segment work's stop joins every seal and merge in flight,

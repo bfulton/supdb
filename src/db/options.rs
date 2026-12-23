@@ -2598,8 +2598,7 @@ pub struct Options {
     /// compact form's controller is decided by. The segment work looks
     /// once a second and publishes what it finds; inline, it never looks
     /// and the forms are not fitted. A store that fits is never short, so
-    /// in core the option changes nothing; the trim thread starts at the
-    /// look that first finds the store short. Under 1.25 GiB at ten
+    /// in core the option changes nothing. Under 1.25 GiB at ten
     /// million keys it read E 1.11x and 1.31x in two sittings, the
     /// point-read mixes 0.78-1.11x, unresolved, and the lag sweep's
     /// weighted sum 0.89x of the time with no compact form in either arm

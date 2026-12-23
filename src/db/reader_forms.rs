@@ -506,6 +506,8 @@ impl Reader {
         if bytes == 0 {
             return;
         }
+        // While they are counted among the store's.
+        self.shared.own_bytes();
         drop(std::mem::take(&mut *self.fs().tables.borrow_mut()));
         self.set_cache_bytes(0);
         self.shared

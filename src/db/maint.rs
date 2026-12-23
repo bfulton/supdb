@@ -1267,6 +1267,7 @@ impl Maint {
             quiet_looks: 0,
             trim_stands: None,
             trim_clock: false,
+            trim_last: None,
             floor_look: false,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
