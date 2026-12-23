@@ -805,6 +805,19 @@ pub(super) struct ZJobEnd {
     pub(super) wake: Option<std::thread::Thread>,
 }
 
+#[cfg(test)]
+impl ZJobEnd {
+    /// A test's: a job of `kind` panics here where one is asked to
+    /// (`Shared::panic_zjob`).
+    pub(super) fn panics(&self, kind: u8) {
+        let (acq, rel) = (AtomicOrdering::Relaxed, AtomicOrdering::AcqRel);
+        let asked = &self.shared.panic_zjob;
+        if asked.compare_exchange(kind, 0, rel, acq).is_ok() {
+            panic!("a form file's job made to panic");
+        }
+    }
+}
+
 impl Drop for ZJobEnd {
     fn drop(&mut self) {
         zfile::ZEvents::add(&self.shared.z.job_ends, 1);

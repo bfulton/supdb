@@ -1837,7 +1837,8 @@ impl Coming {
 }
 
 /// The room a store's cache follows where its cipher names no size: the
-/// platform's, or the one a test handed it (`StoreCipher::cache_room`),
+/// platform's, or in its place the one a caller's statement leaves
+/// (`StoreCipher::within`) or a test handed it (`StoreCipher::cache_room`),
 /// less what the store's writers have said is coming (`Coming`).
 #[cfg(feature = "cipher")]
 struct PlatformRoom(Option<Arc<RoomFn>>, Arc<Coming>);
@@ -1861,9 +1862,9 @@ impl super::pager::Room for PlatformRoom {
     }
     /// What the cache gives way to at once: this store's announcements,
     /// and beside the platform's room the buffers the process has mapped
-    /// -- none of those with a room a test gives, since they are every
+    /// -- none of those with a room stated or a test's, since they are every
     /// store's in the process, and beside a room that is one store's alone
-    /// they took its budget to nothing whenever another test mapped a
+    /// they took its budget to nothing whenever another store mapped a
     /// table.
     fn claimed(&self) -> u64 {
         let said = self.1.said.load(Ordering::Relaxed);

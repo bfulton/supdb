@@ -4131,12 +4131,18 @@ impl Options {
         }
     }
 
+    /// The most a pool of given-back blocks keeps under a memory limit
+    /// (`block_pool`).
+    pub(super) fn pool_cap(limit: u64) -> usize {
+        (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize
+    }
+
     /// The store's pool of given-back blocks, where it keeps one: on
     /// from the start unless the compact form is forced, which is a store
     /// read out of core (`blocks::BlockPool`).
     ///
     /// Its cap is `BLOCK_POOL_BYTES`, held to a sixty-fourth of the memory limit
-    /// the store opens under (`zfile::read_budget`): sixteen megabytes
+    /// the store runs under (`zfile::read_budget`, `Db::limit_moved`): sixteen megabytes
     /// under a gibibyte, its sixty-four from four gibibytes up. A
     /// store under a bound runs at the raw form until the controller's
     /// census, and a shuffled load's tables there are a hundred megabytes
@@ -4148,9 +4154,8 @@ impl Options {
         platform: Platform<'_>,
     ) -> Option<std::sync::Arc<blocks::BlockPool>> {
         let limit = platform.budget(self).map_or(u64::MAX, |b| b.limit);
-        let cap = (BLOCK_POOL_BYTES as u64).min(limit / 64) as usize;
         Some(blocks::BlockPool::joined(
-            cap,
+            Options::pool_cap(limit),
             self.zpages != ZPages::Always,
         ))
     }
@@ -4160,7 +4165,7 @@ impl Options {
     /// The store's kept mappings for its pieces' own buffers, where it
     /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
     /// (`Options::block_pool`), a sixty-fourth of the limit the store
-    /// opens under and `BLOCK_POOL_BYTES` at most, which the tables' pool
+    /// runs under and `BLOCK_POOL_BYTES` at most, which the tables' pool
     /// has read; and on from the start, a store being out of reach of its
     /// room until a reading says so.
     pub(super) fn piece_pool(

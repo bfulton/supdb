@@ -755,9 +755,10 @@ pub(super) struct Shared {
     /// end: the second form's settle (`MaintAsk::ZSettle`), woken at each
     /// job's end.
     pub(super) z_job_wakers: Wakers<2>,
-    /// A test's: the builder's next build panics as it starts.
+    /// A test's: the builder's next build (1) or warm (2) panics as it
+    /// starts (`ZJobEnd::panics`).
     #[cfg(test)]
-    pub(super) panic_zbuild: std::sync::atomic::AtomicBool,
+    pub(super) panic_zjob: std::sync::atomic::AtomicU8,
     /// A test's: the next build at a merge's finish panics as it starts.
     #[cfg(test)]
     pub(super) panic_finish: std::sync::atomic::AtomicBool,

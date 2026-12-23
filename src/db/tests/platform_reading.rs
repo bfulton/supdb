@@ -39,3 +39,33 @@ fn an_open_reads_the_platform_once() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// Every quantity a store takes from the memory limit is taken again from
+/// one that has moved (`Db::limit_moved`): the kept tables' bytes, the
+/// frozen tables', the block cache's own budget, the two pools' caps, and
+/// the room's reach, which the next reading sets.
+#[test]
+fn a_moved_limit_moves_all_that_was_sized_by_it() {
+    let d = fresh("limit-moved-all");
+    let opts = Options::default();
+    let db = Db::create(&d, opts.clone()).unwrap();
+    let s = &db.shared;
+    let sized = || {
+        let pool = |p: &Option<std::sync::Arc<blocks::BlockPool>>| p.as_ref().unwrap().cap() as u64;
+        [
+            s.keep_bytes.load(AtomicOrdering::Relaxed),
+            s.frozen_bytes.load(AtomicOrdering::Relaxed),
+            s.auto_cache_bytes.load(AtomicOrdering::Relaxed) as u64,
+            pool(&s.block_pool),
+            pool(&s.piece_pool),
+        ]
+    };
+    for limit in [1u64 << 30, 1 << 40, 256 << 20] {
+        Db::limit_moved(&opts, s, limit);
+        let pool = (limit / 64).min(BLOCK_POOL_BYTES as u64);
+        assert_eq!(sized(), [limit / 8, limit / 8, limit / 8, pool, pool]);
+        assert_eq!(s.mem_limit.load(AtomicOrdering::Relaxed), limit);
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

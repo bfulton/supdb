@@ -5144,9 +5144,7 @@ impl Maint {
                         wake,
                     };
                     #[cfg(test)]
-                    if io_ev.panic_zbuild.swap(false, AtomicOrdering::AcqRel) {
-                        panic!("a form file's build made to panic");
-                    }
+                    _end.panics(1);
                     // Derived data, built when the store is short of memory
                     // and the readers are faulting: the device's queue after
                     // the store's other threads, at the lowest best-effort
@@ -5588,6 +5586,8 @@ impl Maint {
                     shared: shared.clone(),
                     wake,
                 };
+                #[cfg(test)]
+                _end.panics(2);
                 // As the builder's: the lowest best-effort level, in the
                 // store's own scheduling class (`Maint::z_start`).
                 low_background(low_io, &shared.z.warm_io_class, &shared.z.warm_io_level);

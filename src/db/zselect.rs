@@ -2661,6 +2661,10 @@ pub struct Budget {
     /// does not say: the kernel's own memory, which a bound kills on as it
     /// does on the process's (`Reader::room_top`).
     pub kernel: Option<u64>,
+    /// What the budget leaves of the limit for the kernel's own and the page
+    /// cache's slack: `margin`'s, or of a stated memory its twentieth
+    /// (`Budget::stated`).
+    pub margin: u64,
 }
 
 /// A twentieth of the limit, and sixty-four mebibytes at least: what the
@@ -2693,6 +2697,7 @@ impl Budget {
             cache: None,
             shmem: None,
             kernel: None,
+            margin: margin(limit),
         }
     }
 
@@ -2706,6 +2711,7 @@ impl Budget {
         let limit = limit.min(i64::MAX as u64);
         Budget {
             budget: limit - limit / 20,
+            margin: limit / 20,
             ..Budget::of(limit, 0, None)
         }
     }
@@ -2741,7 +2747,7 @@ impl Budget {
             self.limit
                 .saturating_sub(self.anon)
                 .saturating_sub(c)
-                .saturating_sub(margin(self.limit))
+                .saturating_sub(self.margin)
         })
     }
 
@@ -2759,7 +2765,7 @@ impl Budget {
             return self;
         };
         Budget {
-            budget: self.budget.min(avail.saturating_sub(margin(self.limit))),
+            budget: self.budget.min(avail.saturating_sub(self.margin)),
             ..self
         }
     }
@@ -2777,7 +2783,7 @@ impl Budget {
         self.budget.min(
             self.limit
                 .saturating_sub(anon.max(self.anon))
-                .saturating_sub(margin(self.limit)),
+                .saturating_sub(self.margin),
         )
     }
 }
@@ -3206,6 +3212,12 @@ mod tests {
         assert_eq!(
             parse_mount("9 1 0:5 / /x rw - tmpfs none rw\n", "cgroup", "/a"),
             None
+        );
+        // The two paths of a mount as the kernel escapes them.
+        let named = "45 41 0:33 /a\\134x2d /mnt/of\\040groups rw - cgroup2 cgroup2 rw\n";
+        assert_eq!(
+            parse_mount(named, "cgroup2", "/a\\x2d/b"),
+            at("/mnt/of groups", "/mnt/of groups/b")
         );
         assert_eq!(
             unescaped("/a\\040b\\134x2d\\12"),
@@ -4497,6 +4509,10 @@ mod tests {
         assert_eq!(tight.budget, (500 << 20) - (64 << 20));
         assert_eq!(tight.held_at(100 << 20), tight.budget);
         assert_eq!(tight.held_at(900 << 20), gib - (900 << 20) - (64 << 20));
+        // A stated memory leaves its twentieth there too, and no least.
+        let small = Budget::stated(40 << 20);
+        assert_eq!(small.held_at(0), 38 << 20);
+        assert_eq!(small.held_at(10 << 20), 28 << 20);
     }
 
     /// The model over any populations: one population is the compact form's

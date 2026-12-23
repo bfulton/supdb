@@ -2085,6 +2085,12 @@ impl Db {
             Db::resolve_auto_cache(opts, platform),
             AtomicOrdering::Relaxed,
         );
+        for pool in [&shared.block_pool, &shared.piece_pool]
+            .into_iter()
+            .flatten()
+        {
+            pool.set_cap(Options::pool_cap(limit));
+        }
         if let Some(room) = &shared.table_pool.2 {
             room.reach.store(0, AtomicOrdering::Relaxed);
         }

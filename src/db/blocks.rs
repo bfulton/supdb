@@ -766,7 +766,7 @@ impl Source {
 pub(crate) struct BlockPool {
     held: Mutex<Held>,
     bytes: AtomicUsize,
-    cap: usize,
+    cap: AtomicUsize,
     on: std::sync::atomic::AtomicBool,
     /// Blocks given out of the pool, and given to it, over its life.
     takes: AtomicUsize,
@@ -798,7 +798,7 @@ impl BlockPool {
         BlockPool {
             held: Mutex::new(Held::default()),
             bytes: AtomicUsize::new(0),
-            cap,
+            cap: AtomicUsize::new(cap),
             on: std::sync::atomic::AtomicBool::new(on),
             takes: AtomicUsize::new(0),
             gives: AtomicUsize::new(0),
@@ -854,7 +854,7 @@ impl BlockPool {
             return false;
         }
         let mut held = self.held();
-        if self.bytes.load(Ordering::Relaxed) + len > self.cap {
+        if self.bytes.load(Ordering::Relaxed) + len > self.cap() {
             return false;
         }
         held.give(p as usize, len);
@@ -874,7 +874,19 @@ impl BlockPool {
 
     /// The most bytes the pool keeps.
     pub(crate) fn cap(&self) -> usize {
-        self.cap
+        self.cap.load(Ordering::Relaxed)
+    }
+
+    /// The most bytes the pool keeps from here on, and what it holds given
+    /// back to the kernel where it is more.
+    pub(crate) fn set_cap(&self, cap: usize) {
+        let held = self.held();
+        self.cap.store(cap, Ordering::Relaxed);
+        let over = self.bytes.load(Ordering::Relaxed) > cap;
+        drop(held);
+        if over {
+            self.release();
+        }
     }
 
     /// Whether the pool keeps blocks now.
@@ -2746,6 +2758,16 @@ mod tests {
             unmapped.free(i, LEN);
         }
         assert_eq!(pool.counts(), held, "neither reaches the pool");
+        // A cap that comes down gives back what is past it, and holds the
+        // blocks after it to itself; at what is held it gives none back.
+        pool.set_cap(held.0);
+        assert_eq!(pool.counts().0, held.0, "none past the cap");
+        pool.set_cap(held.0 - 1);
+        assert_eq!(pool.counts().0, 0, "past the new cap, gone back");
+        assert!(held.0 > MAP_FROM, "a block fits the new cap");
+        // SAFETY: a block just allocated, read by nobody.
+        unsafe { src.free(alloc(MAP_FROM, false, true).unwrap(), MAP_FROM) };
+        assert_eq!(pool.counts().0, MAP_FROM, "and one under it is kept");
         // Off: nothing kept, and what it held gone back.
         pool.set_on(false);
         assert!(!pool.is_on());
