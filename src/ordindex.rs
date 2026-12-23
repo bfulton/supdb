@@ -750,7 +750,9 @@ impl OrdIndex {
         Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
     }
 
-    /// `open` over a mapping already made.
+    /// `open` over a mapping already made: out of line, so that the counts
+    /// name it whatever opens an index (`scripts/cost-hot.txt`).
+    #[inline(never)]
     fn over(map: MmapBytes, keys: usize, row_crc: Option<u32>) -> Result<OrdIndex> {
         // A mapping that lends by the piece (`Bytes::piecewise`: a store
         // under a cipher's, whose bytes are decrypted as they are asked

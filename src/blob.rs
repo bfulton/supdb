@@ -2164,8 +2164,17 @@ impl<B: Bytes> Blob<B> {
             }
             Ok(n)
         });
-        read.unwrap_or_else(|| self.no_record(rank))
-            .map_err(crate::Error::from)
+        match read {
+            Some(read) => read.map_err(crate::Error::from),
+            None => self.no_values(rank),
+        }
+    }
+
+    /// `no_record` for a read, in its own error.
+    #[cold]
+    #[inline(never)]
+    fn no_values(&self, rank: usize) -> crate::Result<u64> {
+        self.no_record(rank).map_err(crate::Error::from)
     }
 
     /// What a read of `rank` answers where no record was read there: no
@@ -2178,6 +2187,14 @@ impl<B: Bytes> Blob<B> {
             return Err(corrupt("a key's record does not read"));
         }
         Ok(0)
+    }
+
+    /// What a walk that handed over `seen` keys answers at `rank`, where no
+    /// record was read (`no_record`).
+    #[cold]
+    #[inline(never)]
+    fn walk_ends(&self, rank: usize, seen: usize) -> Result<usize> {
+        self.no_record(rank).map(|_| seen)
     }
 
     /// `values_at` for a reader that does not hold its key section whole.
@@ -3277,8 +3294,7 @@ impl<B: Bytes> Blob<B> {
     ) -> Result<usize> {
         while seen < limit {
             let Some((k, exts, tail)) = self.exts_at_full(rank) else {
-                self.no_record(rank)?;
-                break;
+                return self.walk_ends(rank, seen);
             };
             let counts = !KEYS || holds_value(&exts);
             emit_record!(self, f, cached, k, exts, tail);
@@ -3479,8 +3495,7 @@ impl<B: Bytes> Blob<B> {
                 Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank),
                 None => self.exts_at_full(rank),
             }) else {
-                self.no_record(rank)?;
-                break;
+                return self.walk_ends(rank, seen);
             };
             let counts = !KEYS || holds_value(&exts);
             emit_record!(self, f, cached, k, exts, tail);
