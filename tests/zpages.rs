@@ -10474,7 +10474,8 @@ fn the_crossing_asks_for_the_raw_pages_of_a_cold_partition_with_no_form_file() {
 
 /// A memory limit that comes down while the store runs is followed by what
 /// the store sizes by it: the block cache's own budget, with what a handle
-/// had grown past it, the frozen tables' bound and a table's top. The
+/// had grown past it, the frozen tables' bound and a table's top, and back
+/// where the memory returns, the cache of a handle that has bound too. The
 /// controller's look reads it, and in a store with no controller a landing.
 #[test]
 #[cfg(target_os = "linux")]
@@ -10547,26 +10548,48 @@ fn a_memory_limit_that_comes_down_is_followed() {
         assert_eq!((cache, frozen), (32 * MB, 32 * MB), "{what}: a neighbour's");
 
         // A handle whose cache passes the budget grows into the room there
-        // is, and is back at the budget once that has come down.
-        inject.set_budget(1 << 40);
-        inject.set_room(8 << 10, 0, 0);
-        step(&mut db, &mut model, 8 << 10);
-        assert_eq!(sized(&db).0, 1 << 10, "{what}");
+        // is.
+        inject.set_room(64 << 10, 0, 0);
+        step(&mut db, &mut model, 64 << 10);
+        assert_eq!(sized(&db).0, 8 << 10, "{what}");
         let keys: Vec<Vec<u8>> = model.keys().step_by(97).cloned().collect();
         for k in &keys {
             db.append(k, b"over");
             model.get_mut(k).unwrap().push(b"over".to_vec());
         }
         db.commit().unwrap();
+        let need = u64::try_from(-db.cache_place(0).2).unwrap();
+        inject.set_budget(need + (32 << 10));
         check_scan(&db, &model, &what);
+        let handles = |db: &Db| db.cache_place(0).3 as u64;
+        let grown = handles(&db);
         assert!(
-            db.cache_place(1 << 40).3 > 1 << 10,
-            "{what}: the handle grew: {:?}",
-            db.cache_place(1 << 40)
+            grown > 32 << 10 && grown < 63 << 10,
+            "{what}: the handle grew: {grown}"
         );
-        inject.set_room(4 << 10, 0, 0);
-        step(&mut db, &mut model, 4 << 10);
-        assert_eq!(db.cache_place(1 << 40).3, 512, "{what}: the handle's");
+        // Bound where it stands, for want of any more room.
+        inject.set_budget(1);
+        for k in &keys {
+            db.append(k, &[b'o'; 200]);
+            model.get_mut(k).unwrap().push(vec![b'o'; 200]);
+        }
+        db.commit().unwrap();
+        check_scan(&db, &model, &what);
+        assert!(db.block_cache_binds(), "{what}: the cache binds");
+        assert_eq!(handles(&db), grown, "{what}: the growth, bound");
+
+        // What a neighbour takes is off the growth, and back with it; a room
+        // that lost more than the growth leaves the store's own budget.
+        for (room, holds) in [
+            (56 << 10, grown - (8 << 10)),
+            (64 << 10, grown),
+            (512, 64),
+            (64 << 10, grown),
+        ] {
+            inject.set_room(room, 0, 0);
+            step(&mut db, &mut model, room);
+            assert_eq!(handles(&db), holds, "{what}: under a room of {room}");
+        }
         check(&db, &model, &keys, &what);
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

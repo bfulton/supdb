@@ -180,6 +180,37 @@ fn a_store_goes_on_past_a_caught_panic_of_its_upkeep() {
     })
 }
 
+/// The forms a pass that panicked left are out of what the store counts its
+/// writer's cache to hold, which is what the cache holds after.
+#[test]
+fn a_caught_panic_of_a_pass_leaves_the_caches_count_true() {
+    ends("the store", || {
+        let d = scratch("counted");
+        let mut db = store(&d);
+        let sh = db.shared.clone();
+        let counted = || sh.own().writers.load(AtomicOrdering::Relaxed);
+        let write = |db: &mut Db, by: &[u8]| {
+            for i in (0..KEYS).step_by(7) {
+                db.put(&key(i), by);
+            }
+            db.commit().unwrap();
+            assert_eq!(db.scan(b"", usize::MAX, |_, _| ()).unwrap(), KEYS as usize);
+        };
+        write(&mut db, b"over");
+        let was = counted();
+        assert!(was > 0, "a cache for the pass to leave");
+        pass_panics(&mut db);
+        let r = catch_unwind(AssertUnwindSafe(|| write(&mut db, b"beside")));
+        assert!(said(r).contains("a test's panic"));
+        write(&mut db, b"after");
+        let held = db.block_cache_bytes();
+        assert!(held > 0, "a cache built again");
+        assert_eq!(counted(), held);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    })
+}
+
 /// What a pass left half done is read by nobody: the writes it had taken
 /// off the log and filed into no form are in every scan made after its
 /// panic was caught, the writer's and a handle's, whose forms are the
