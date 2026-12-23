@@ -496,3 +496,24 @@ fn the_error_is_an_io_error_both_ways() {
     assert_eq!(back.to_string(), words);
     assert_eq!(back.raw_os_error(), Some(libc::ENOENT));
 }
+
+/// The two limits a store of many partitions meets are named behind the
+/// system's words, which name neither; and no other code's error says a
+/// word more than the system's.
+#[test]
+fn an_error_at_a_limit_of_the_process_names_the_limit() {
+    let words = |code: i32| {
+        let e = supdb::Error::from(std::io::Error::from_raw_os_error(code));
+        (e.to_string(), e.as_io().to_string())
+    };
+    let names = |code: i32, limit: &str| {
+        let (said, system) = words(code);
+        assert!(!system.contains(limit), "premise: {system}");
+        assert!(said.starts_with(&system) && said.contains(limit), "{said}");
+    };
+    names(libc::EMFILE, "ulimit -n");
+    #[cfg(target_os = "linux")]
+    names(libc::ENOMEM, "vm.max_map_count");
+    let (said, system) = words(libc::EIO);
+    assert_eq!(said, system);
+}

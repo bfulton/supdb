@@ -79,6 +79,12 @@ fn sealed_across_every_partition(tag: &str, opts: impl Fn() -> Options) {
         assert_eq!(got, [want], "{tag}: key {i}");
     }
     drop(db);
+    // Where no bound helps, the refusal names the limit.
+    limit(Some(3));
+    let refused = Db::open(&dir, opts(1000));
+    limit(Some(was));
+    let e = refused.err().expect("an open with no descriptor");
+    assert!(e.to_string().contains("ulimit -n"), "{tag}: {e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
