@@ -6936,6 +6936,12 @@ pub(crate) fn exists(path: impl AsRef<Path>) -> bool {
     }
 }
 
+/// Whether something is at `path`, a path of no store of this process's; an
+/// error where the system does not say, which `exists` reads as nothing there.
+pub(crate) fn try_exists(path: &Path) -> Result<bool> {
+    path.try_exists()
+}
+
 /// Whether `path`'s bytes are in the directory: the file, or under a
 /// cipher the envelope a slot read named for it.
 pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {

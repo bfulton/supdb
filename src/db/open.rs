@@ -224,13 +224,17 @@ impl Db {
         let starts_random = opts.read_advice.starts_random();
         // Whether the creation makes the directory itself, which a refusal
         // then takes back (`put_back`).
-        let made_dir = !vault::exists(dir);
+        let made_dir = !vault::try_exists(dir)?;
         // The directories whose names the creation makes durable below:
         // the store's, whoever made it, since a creation killed before its
         // barrier leaves one the next finds standing, and each missing one
-        // above it, which this makes.
+        // above it, which this makes: at most the path's own, however the
+        // system answers of them.
         let mut fresh: Vec<&Path> = vec![dir];
-        while let Some(p) = Some(parent_of(fresh[fresh.len() - 1])).filter(|p| !vault::exists(p)) {
+        for p in dir.ancestors().skip(1) {
+            if vault::try_exists(p)? {
+                break;
+            }
             fresh.push(p);
         }
         // The door (tests/data/door.txt): the store's real directory, which holds the marker before
