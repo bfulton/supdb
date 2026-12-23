@@ -557,17 +557,7 @@ impl Reader {
             && self.mem().is_empty()
             && self.frozen().is_empty()
         {
-            let (_tx, rx) = std::sync::mpsc::channel();
-            *self.fs().ahead.borrow_mut() = Some(Ahead {
-                gen,
-                handle: None,
-                rx,
-                stop: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(AHEAD_STOP)),
-                from: self.commit_at().0,
-                since: std::cell::RefCell::new(Since::default()),
-                done: std::cell::Cell::new(true),
-                posted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            });
+            self.spend_ahead();
             return;
         }
         let Ok(r) = self.new_reader(false) else {
@@ -631,10 +621,13 @@ impl Reader {
         let live = self.shared.life.job();
         // Named, so that the door knows the thread for the store's
         // (`vault::counted`).
-        let handle = std::thread::Builder::new()
-            .name("supdb-ahead".into())
+        let spawned = self
+            .shared
+            .store_thread("supdb-ahead", REFUSE_AHEAD)
             .spawn(move || {
                 let _live = live.on_thread();
+                #[cfg(test)]
+                r.shared.panics_here(PANIC_AHEAD);
                 let at = AtCommit {
                     gen,
                     wm,
@@ -644,8 +637,14 @@ impl Reader {
                 let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
                 drop(tx);
                 post.store(true, std::sync::atomic::Ordering::Release);
-            })
-            .expect("a thread of the store's");
+            });
+        // A thread the system refuses is this state's builder spent: the
+        // scans build what they meet, as over a store too small for one,
+        // and do not ask for a thread again at each.
+        let Ok(handle) = spawned else {
+            self.spend_ahead();
+            return;
+        };
         self.shared.forms_events[1].fetch_add(1, AtomicOrdering::Relaxed);
         *self.fs().ahead.borrow_mut() = Some(Ahead {
             gen,
@@ -656,6 +655,23 @@ impl Reader {
             since: std::cell::RefCell::new(since),
             done: std::cell::Cell::new(false),
             posted,
+        });
+    }
+
+    /// The state's one builder marked as had, with none run.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn spend_ahead(&self) {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        *self.fs().ahead.borrow_mut() = Some(Ahead {
+            gen: self.state().gen,
+            handle: None,
+            rx,
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(AHEAD_STOP)),
+            from: self.commit_at().0,
+            since: std::cell::RefCell::new(Since::default()),
+            done: std::cell::Cell::new(true),
+            posted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
     }
 
@@ -672,18 +688,36 @@ impl Reader {
                 .build_rest_unless(|| stop.load(std::sync::atomic::Ordering::Relaxed) == AHEAD_STOP)
     }
 
+    /// The builder's wait under a test's hold (`Db::hold_ahead`).
+    #[cfg(feature = "testing")]
+    pub(super) fn ahead_held(&self, stop: &std::sync::atomic::AtomicU8) {
+        hold_wait(|| {
+            self.shared.ahead_hold.load(AtomicOrdering::Acquire)
+                && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP
+                && !self.shared.life.dead()
+        });
+    }
+
     /// PROTOTYPE: the builder told to stop and joined, its forms dropped.
     pub(super) fn stop_ahead(&self) {
-        if let Some(mut a) = self.fs().ahead.borrow_mut().take() {
-            a.stop
-                .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
-            if let Some(h) = a.handle.take() {
-                if !h.is_finished() {
-                    self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
-                }
-                join_builder(h);
+        let ahead = self.fs().ahead.borrow_mut().take();
+        if let Some(a) = ahead {
+            if let Some(p) = self.end_builder(a) {
+                raise_builders(p);
             }
         }
+    }
+
+    /// The builder `a` told to stop and joined, its forms dropped, and its
+    /// panic answered.
+    pub(super) fn end_builder(&self, mut a: Ahead) -> Option<ThreadPanic> {
+        a.stop
+            .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
+        let h = a.handle.take()?;
+        if !h.is_finished() {
+            self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        h.join().err()
     }
 
     /// PROTOTYPE: the builder waited for, its forms kept for the next
@@ -706,9 +740,16 @@ impl Reader {
 /// second panic aborts.
 pub(super) fn join_builder(h: std::thread::JoinHandle<()>) {
     if let Err(p) = h.join() {
-        if !std::thread::panicking() {
-            std::panic::resume_unwind(p);
-        }
+        raise_builders(p);
+    }
+}
+
+/// A builder's panic raised on the thread that joined it (`join_builder`).
+#[cold]
+#[inline(never)]
+fn raise_builders(p: ThreadPanic) {
+    if !std::thread::panicking() {
+        std::panic::resume_unwind(p);
     }
 }
 
@@ -738,7 +779,7 @@ impl Db {
                 handle: None,
             }),
         );
-        let MaintHome::Here(m) = home else {
+        let MaintHome::Here(mut m) = home else {
             unreachable!("checked above")
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -753,8 +794,8 @@ impl Db {
                 // queue stopped: the writer's waits for room and for a
                 // landing answer that (`Shared::kept_err`), where they
                 // would otherwise wait for a landing nobody makes.
-                if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(rx)))
-                {
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(&rx)));
+                if let Err(p) = &ran {
                     let why = p
                         .downcast_ref::<&str>()
                         .map(|s| s.to_string())
@@ -766,6 +807,22 @@ impl Db {
                             "the segment work's thread panicked: {why}"
                         )),
                     );
+                }
+                // And the threads it had in flight are joined here, with
+                // the work kept past its unwind for them: dropped with it,
+                // a seal's and a merge's went on writing the directory
+                // past the store's close and its lock.
+                let crashed = match &ran {
+                    Ok(crashed) => *crashed,
+                    Err(_) => m.end_unwound(&rx),
+                };
+                if crashed {
+                    // SAFETY: the work is forgotten and never dropped, and
+                    // nothing of it runs.
+                    unsafe { m.give_up_dead() };
+                    std::mem::forget(m);
+                }
+                if let Err(p) = ran {
                     std::panic::resume_unwind(p);
                 }
             })?;
@@ -975,8 +1032,8 @@ impl Db {
     }
 
     /// A seal's thread, named, so that the door knows the thread for the
-    /// store's (`vault::counted`); a thread the system will not make is the
-    /// panic `thread::spawn` made of it.
+    /// store's (`vault::counted`). A thread the system refuses is the
+    /// error, the job dropped with it.
     ///
     /// Never inlined: the name is made and handed to the thread once a
     /// spawn, and inlined through `hand_seal` into `seal_table` the named
@@ -986,11 +1043,11 @@ impl Db {
     /// where it is built: taken by value, a spawn out of line copied its
     /// captures at every seal.
     #[inline(never)]
-    pub(super) fn spawn_seal(job: SealThread) -> SealHandle {
-        std::thread::Builder::new()
-            .name("supdb-seal".into())
+    pub(super) fn spawn_seal(shared: &Shared, job: SealThread) -> Result<SealHandle> {
+        shared
+            .store_thread("supdb-seal", REFUSE_SEAL)
             .spawn(job)
-            .expect("a seal's thread")
+            .map_err(|e| vault::context(e, "a seal's thread"))
     }
 
     /// A merge's thread, named as a seal's is (`Db::spawn_seal`), and out
@@ -998,11 +1055,11 @@ impl Db {
     /// the named spawn took that function's registers around the job's
     /// captures. The job comes boxed, where it is built.
     #[inline(never)]
-    pub(super) fn spawn_merge(job: MergeThread) -> MergeHandle {
-        std::thread::Builder::new()
-            .name("supdb-merge".into())
+    pub(super) fn spawn_merge(shared: &Shared, job: MergeThread) -> Result<MergeHandle> {
+        shared
+            .store_thread("supdb-merge", REFUSE_MERGE)
             .spawn(job)
-            .expect("a merge's thread")
+            .map_err(|e| vault::context(e, "a merge's thread"))
     }
 
     /// A seal's work started on a thread of its own and handed to the
@@ -1013,6 +1070,13 @@ impl Db {
     /// them then; the job's return is its fsyncs done, and the manifest
     /// waits for that. The seal joins the queue behind whatever is in
     /// flight, and is landed in its turn.
+    ///
+    /// A seal whose thread the system refuses is a step of the seal that
+    /// failed: nothing is handed or counted, the seal queue stops, and the
+    /// failure is kept (`seal_unstarted`). The table stays where the
+    /// caller left it, frozen or live, for the reads, and the log or the
+    /// run's file holds its writes for the reopen: a seal after it would
+    /// land out of its order and a manifest cover writes no segment holds.
     pub(super) fn hand_seal(
         &mut self,
         job: impl FnOnce(&SealReadable) -> Result<Vec<String>> + Send + 'static,
@@ -1020,7 +1084,7 @@ impl Db {
         wal: Vec<PathBuf>,
         tmp: Option<PathBuf>,
         awaits_writer: bool,
-    ) -> std::sync::Arc<SealReadable> {
+    ) -> Result<std::sync::Arc<SealReadable>> {
         let draining = self.draining;
         // The writer's ask that lands such a job durable is a drain's
         // (`MaintAsk::Drain`), which only a draining writer sends after it.
@@ -1045,12 +1109,16 @@ impl Db {
             readable: readable.clone(),
             shared: self.shared.clone(),
         };
-        let handle = Db::spawn_seal(Box::new(move || {
+        let thread: SealThread = Box::new(move || {
             let _live = live.on_thread();
             // Dropped after the job's return or through its unwind.
             let _end = end;
             job(&signal)
-        }));
+        });
+        let handle = match Db::spawn_seal(&self.shared, thread) {
+            Ok(h) => h,
+            Err(e) => return Err(self.seal_unstarted(&e)),
+        };
         let job = SealJob {
             handle,
             readable,
@@ -1079,7 +1147,16 @@ impl Db {
                 }
             }
         }
-        theirs
+        Ok(theirs)
+    }
+
+    /// The seal queue stopped at a seal that could not be started
+    /// (`hand_seal`), and the kept failure answered.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn seal_unstarted(&mut self, e: &std::io::Error) -> std::io::Error {
+        self.shared.wedge(KEPT_SEAL, e);
+        self.keep_wedged()
     }
 
     /// `ask` answered by the segment work, inline or on its thread, and
@@ -2114,6 +2191,16 @@ impl Db {
         self.shared
             .forms_position_hold
             .store(on, AtomicOrdering::Release);
+    }
+
+    /// A test's: while `on`, a builder ahead waits with the first forms it
+    /// has built in hand and none sent, so that the scan that started it
+    /// returns with none of them installed, whichever thread runs first. A
+    /// builder that is stopped or whose store is crashed waits no longer.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_ahead(&self, on: bool) {
+        self.shared.ahead_hold.store(on, AtomicOrdering::Release);
     }
 
     /// A test's: the store's segment work stopped where it stands until

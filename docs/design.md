@@ -373,7 +373,7 @@ tables and on disk for what was in files. The writer never waits for it.
 
 These are derived from the code. What the suite measures of them is
 `device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
-`bytes_on_disk_per_byte` and `held_disk_bytes_per_byte`
+`bytes_on_disk_per_byte` and `kept_disk_bytes_per_byte`
 ([`bench/DESIGN.md`](../bench/DESIGN.md)).
 
 ## Forms
@@ -496,7 +496,7 @@ The threads of a store:
 - the **upkeep thread**, which keeps the block cache current. That work is
   the writer's, lent: one atomic word says who holds it, and the writer
   never takes a lock the upkeep thread holds. The forms are
-  given up until the next scan where the writer and point reads have waited
+  given up until the next scan where writer and point reads have waited
   for them longer, less what scans used, than a rebuild takes,
   and for an eighth of the time or on faults alone;
 - the **manifest thread**, which syncs the slots;

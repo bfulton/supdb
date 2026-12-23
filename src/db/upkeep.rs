@@ -64,8 +64,6 @@ pub(super) struct Lend {
     /// Whoever waits for the end of a pass, woken by the thread when it
     /// puts the upkeep back.
     pub(super) waiter: AtomicPtr<std::thread::Thread>,
-    /// A pass's failure, for the writer's next commit to return.
-    pub(super) err: AtomicPtr<std::io::Error>,
     /// A pass that panicked -- a debug assertion in the maintenance, in
     /// the checked profile -- for the writer to raise when it takes the
     /// upkeep back, rather than wait on a thread that has none to give.
@@ -141,7 +139,6 @@ unsafe impl Sync for Lend {}
 impl Drop for Lend {
     fn drop(&mut self) {
         drop(self.take_waiter());
-        drop(self.take_err());
         drop(self.take_panic());
     }
 }
@@ -742,6 +739,10 @@ mod pace_runs_tests {
 pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
 pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
 
+/// What a thread of the store's that panicked unwound with, kept by
+/// whoever joins it until everything else is joined.
+pub(super) type ThreadPanic = Box<dyn std::any::Any + Send>;
+
 impl Lend {
     /// `fs` handed over, to be brought to `to`.
     pub(super) fn lend(&self, fs: FormsState, to: UpkeepTo) {
@@ -808,7 +809,7 @@ impl Lend {
         (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
     }
 
-    pub(super) fn take_panic(&self) -> Option<Box<dyn std::any::Any + Send>> {
+    pub(super) fn take_panic(&self) -> Option<ThreadPanic> {
         let p = self
             .panic
             .swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
@@ -817,8 +818,10 @@ impl Lend {
     }
 
     /// The upkeep back from the thread, after the pass in flight if one
-    /// is. Called only while it is lent.
-    pub(super) fn take_back(&self) -> FormsState {
+    /// is, with the panic of a pass that unwound, whose upkeep is as the
+    /// pass left it (`Reader::upkeep_unwound`). Called only while it is
+    /// lent.
+    pub(super) fn take_back(&self) -> (FormsState, Option<ThreadPanic>) {
         self.takes.fetch_add(1, AtomicOrdering::Relaxed);
         let mut waited: Option<std::time::Instant> = None;
         loop {
@@ -844,9 +847,6 @@ impl Lend {
                 {
                     continue;
                 }
-                if let Some(p) = self.take_panic() {
-                    std::panic::resume_unwind(p);
-                }
                 drop(self.take_waiter());
                 // SAFETY: the word is clear, so the cell is the writer's.
                 let fs = unsafe { (*self.cell.get()).take() }.expect("the writer's upkeep is lent");
@@ -855,7 +855,7 @@ impl Lend {
                     self.wait_ns
                         .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
                 }
-                return fs;
+                return (fs, self.take_panic());
             }
             // A pass in flight: the thread begins nothing after it, and
             // wakes whoever waits when it puts the upkeep back. The waiter
@@ -902,29 +902,11 @@ impl Lend {
     pub(super) fn put_back(
         &self,
         fs: Option<FormsState>,
-        err: Option<std::io::Error>,
         panic: Option<Box<dyn std::any::Any + Send>>,
     ) {
         // SAFETY: the word names the thread as the holder until the
         // release below hands the cell on.
         unsafe { *self.cell.get() = fs };
-        if let Some(e) = err {
-            let p = Box::into_raw(Box::new(e));
-            if self
-                .err
-                .compare_exchange(
-                    std::ptr::null_mut(),
-                    p,
-                    AtomicOrdering::AcqRel,
-                    AtomicOrdering::Acquire,
-                )
-                .is_err()
-            {
-                // SAFETY: never published; the first failure is the one
-                // kept.
-                drop(unsafe { Box::from_raw(p) });
-            }
-        }
         if let Some(p) = panic {
             let old = self
                 .panic
@@ -957,12 +939,6 @@ impl Lend {
         self.set_waiter(waiter);
         // A pass that ended before the waiter was named woke nobody.
         done(self.state.load(AtomicOrdering::Acquire))
-    }
-
-    pub(super) fn take_err(&self) -> Option<std::io::Error> {
-        let p = self.err.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
-        // SAFETY: made by `Box::into_raw` in `put_back`, swapped out once.
-        (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
     }
 }
 
@@ -1053,7 +1029,7 @@ impl Reader {
                     break;
                 }
                 // A test's failed pass: the upkeep taken as a pass takes
-                // it and put back with the failure, nothing of it done.
+                // it and put back, the failure counted and nothing of it done.
                 // Nothing lent yet, the loop parks below as it does.
                 let taken = lend.take_out();
                 if let Some((fs, _)) = taken {
@@ -1064,11 +1040,8 @@ impl Reader {
                         AtomicOrdering::SeqCst,
                     );
                     lend.passes.fetch_add(1, AtomicOrdering::Relaxed);
-                    lend.put_back(
-                        Some(fs),
-                        Some(err("injected: a pass of the upkeep failed")),
-                        None,
-                    );
+                    self.form_not_made(&err("injected: a pass of the upkeep failed"));
+                    lend.put_back(Some(fs), None);
                     continue;
                 }
             }
@@ -1159,7 +1132,7 @@ impl Reader {
             );
             lend.passes.fetch_add(1, AtomicOrdering::Relaxed);
             match pass {
-                Ok((fs, ran, whole, done)) => {
+                Ok((fs, ran, whole)) => {
                     // Filed only by a pass that ran, and ran to the commit:
                     // a commit holding for the thread
                     // was let go by passes that
@@ -1181,11 +1154,17 @@ impl Reader {
                         lend.partial.fetch_add(1, AtomicOrdering::Relaxed);
                         lend.state.fetch_or(LEND_POSTED, AtomicOrdering::Release);
                     }
-                    lend.put_back(Some(fs), done.err(), None)
+                    lend.put_back(Some(fs), None)
                 }
-                // The upkeep is whatever the pass left in the cell; the
-                // writer raises the panic before it could use it.
-                Err(p) => lend.put_back(self.lend_fs(), None, Some(p)),
+                // The upkeep is whatever the pass left in the cell, which
+                // the writer drops before it raises the panic
+                // (`Reader::upkeep_unwound`), and the thread's last: a pass
+                // after it would file into what this one left half done. The
+                // commits after file their own (`hand_over_upkeep`).
+                Err(p) => {
+                    lend.put_back(self.lend_fs(), Some(p));
+                    return;
+                }
             }
             idle = UPKEEP_POLL_MIN;
         }
@@ -1194,17 +1173,15 @@ impl Reader {
     /// One pass: the writer's upkeep brought to `to` by the commit's own
     /// maintenance, bounded to what `to` names, and the forms and
     /// snapshots it replaced freed where no reader holds them.
-    pub(super) fn upkeep_pass(
-        &mut self,
-        fs: FormsState,
-        to: UpkeepTo,
-    ) -> (FormsState, bool, bool, Result<()>) {
+    pub(super) fn upkeep_pass(&mut self, fs: FormsState, to: UpkeepTo) -> (FormsState, bool, bool) {
         *self.fs.0.get_mut() = Some(fs);
         // Pinned, and the state held, for the pass: what it walks is not
         // freed under it, and one state answers for all of it. A table a
         // landing retires from here on is this pass's to hold.
         std::mem::forget(self.entered());
         let op = Op(self);
+        #[cfg(test)]
+        self.shared.panics_here(PANIC_PASS);
         self.fs()
             .pass_landed
             .set(self.shared.tables_landed.load(AtomicOrdering::Acquire));
@@ -1231,7 +1208,7 @@ impl Reader {
         // zero, and re-posted a pass that read nothing seventy thousand
         // times in one burst.
         let mut whole = true;
-        let done = if ran {
+        if ran {
             self.log_bound.set(to.log);
             self.len_bound.set(to.len);
             self.wm.set(to.wm);
@@ -1243,7 +1220,7 @@ impl Reader {
             if self.abandon_asked() {
                 self.abandon_forms();
             }
-            let done = self.maintain_forms();
+            self.maintain_forms();
             // A step that found the ask and returned leaves the forms to
             // give up here, before the upkeep goes back to the writer.
             self.abandon_forms();
@@ -1251,13 +1228,10 @@ impl Reader {
             self.fs().pass_batch.set(0);
             self.give_up_carried();
             self.sweep_retired_forms();
-            done
-        } else {
-            Ok(())
-        };
+        }
         drop(op);
         let fs = self.lend_fs().expect("the pass holds the upkeep");
-        (fs, ran, whole, done)
+        (fs, ran, whole)
     }
 }
 
@@ -1297,8 +1271,11 @@ pub(super) struct Unscanned {
     /// What is owed of each wait.
     owed_held: u64,
     owed_faulted: u64,
-    /// When something was first owed, and the point reads made by then.
-    since: Option<std::time::Instant>,
+    /// The first look that found something owed, the last, and the waits
+    /// and the time of the looks lately; the point reads made by the last
+    /// look that found nothing owed.
+    since: Option<(std::time::Instant, std::time::Duration)>,
+    lately: Lately,
     points: u64,
     /// The store's scans (`Shared::scans_all`) when the forms were asked
     /// for, until they are given up or a scan makes the ask stale.
@@ -1310,12 +1287,17 @@ pub(super) struct Unscanned {
 
 impl Unscanned {
     /// The counts read, and what they moved by owed or paid back.
-    pub(super) fn tally(&mut self, held: u64, faulted: u64, walked: u64) {
+    /// What was waited since the last look.
+    pub(super) fn tally(&mut self, held: u64, faulted: u64, walked: u64) -> u64 {
         if !std::mem::replace(&mut self.begun, true) {
             (self.held, self.faulted, self.walked) = (held, faulted, walked);
         }
-        self.owed_held += held.saturating_sub(self.held);
-        self.owed_faulted += faulted.saturating_sub(self.faulted);
+        let (by_writer, by_reads) = (
+            held.saturating_sub(self.held),
+            faulted.saturating_sub(self.faulted),
+        );
+        self.owed_held += by_writer;
+        self.owed_faulted += by_reads;
         let paid = walked
             .saturating_sub(self.walked)
             .saturating_mul(FORM_BUILD_NS);
@@ -1323,45 +1305,59 @@ impl Unscanned {
         self.owed_held = self.owed_held.saturating_sub(paid);
         self.owed_faulted = self.owed_faulted.saturating_sub(rest);
         (self.held, self.faulted, self.walked) = (held, faulted, walked);
+        by_writer + by_reads
     }
 }
 
-/// Whether what point reads wait on the block cache's faults outgrows what
-/// the scans pay back, so that the forms do stand down for it
-/// (`Maint::z_faults_are_the_caches`): over the second in progress and the
-/// one before, at least twice it, which leaves half of every wait owed.
+/// Two counts over the second in progress and the one before. Where a
+/// second or more went by since the last of them, only what came with it:
+/// a rest is no part of the time around it.
 #[derive(Default)]
-pub(super) struct Outgrown {
-    /// Nanoseconds waited and paid back, this second's and the last's.
+pub(super) struct Lately {
     secs: [(u64, u64); 2],
-    at: std::time::Duration,
+    /// When the second in progress began, and the last call.
+    began: std::time::Duration,
+    last: std::time::Duration,
 }
 
-impl Outgrown {
-    pub(super) fn step(&mut self, now: std::time::Duration, waited: u64, paid: u64) -> bool {
-        if now.saturating_sub(self.at) >= zselect::S1_PERIOD {
-            self.at = now;
-            self.secs = [(0, 0), self.secs[0]];
+impl Lately {
+    pub(super) fn step(&mut self, now: std::time::Duration, a: u64, b: u64) -> (u64, u64) {
+        let gap = now.saturating_sub(std::mem::replace(&mut self.last, now));
+        if gap >= zselect::S1_PERIOD {
+            (self.secs, self.began) = ([(0, 0); 2], now);
+            return (a, b);
         }
-        self.secs[0].0 += waited;
-        self.secs[0].1 += paid;
-        let [(w0, p0), (w1, p1)] = self.secs;
-        w0 + w1 > 0 && (p0 + p1).saturating_mul(2) <= w0 + w1
+        if now.saturating_sub(self.began) >= zselect::S1_PERIOD {
+            (self.secs, self.began) = ([(0, 0), self.secs[0]], now);
+        }
+        self.secs[0].0 += a;
+        self.secs[0].1 += b;
+        let [(a0, b0), (a1, b1)] = self.secs;
+        (a0 + a1, b0 + b1)
     }
+}
+
+/// Whether what point reads `waited` lately on the block cache's faults
+/// outgrows what the scans `paid` back, so that the forms do stand down for
+/// it (`Maint::z_faults_are_the_caches`): at least twice it, which leaves
+/// half of every wait owed.
+pub(super) fn outgrown((waited, paid): (u64, u64)) -> bool {
+    waited > 0 && paid.saturating_mul(2) <= waited
 }
 
 /// Whether keeping the forms of `blocks` blocks current has cost more than
 /// it can save. The writer is owed `held` nanoseconds of waiting for the
 /// filing and the reads `faulted` on records the forms' memory keeps out,
-/// past what scans paid back (`Unscanned`), together what building every form again would take;
-/// and the wait is one somebody notices: a share of the `wall` nanoseconds
-/// gone by (`UNSCANNED_SHARE`), or the faults alone past the building. Up
-/// to there the forms are a bet on the next scan; past it, the scan that
-/// comes builds what it walks for less than the wait has cost already.
-pub(super) fn unscanned_costs(held: u64, faulted: u64, blocks: u64, wall: u64) -> bool {
+/// past what scans paid back (`Unscanned`), together what building every
+/// form again would take; and the wait is one somebody notices: a share
+/// (`UNSCANNED_SHARE`) of the time gone by `lately`, given as the wait and
+/// the time, or the faults alone past the building. Up to there the forms
+/// are a bet on the next scan; past it, the scan that comes builds what it
+/// walks for less than the wait has cost already.
+pub(super) fn unscanned_costs(held: u64, faulted: u64, blocks: u64, lately: (u64, u64)) -> bool {
     let building = blocks.saturating_mul(FORM_BUILD_NS);
-    let waited = held.saturating_add(faulted);
-    waited >= building && (waited >= wall / UNSCANNED_SHARE || faulted >= building)
+    held.saturating_add(faulted) >= building
+        && (lately.0 >= lately.1 / UNSCANNED_SHARE || faulted >= building)
 }
 
 /// Whether reads are around: a scan over the store in its life, and no
@@ -1558,7 +1554,7 @@ impl Db {
         if r.walked.get() > 0 {
             r.say_walked();
         }
-        u.tally(
+        let waited = u.tally(
             sh.upkeep.hold_ns.load(AtomicOrdering::Relaxed),
             sh.fault_ns.load(AtomicOrdering::Relaxed),
             sh.blocks_walked.load(AtomicOrdering::Relaxed),
@@ -1566,15 +1562,17 @@ impl Db {
         let points = sh.mode_points.load(AtomicOrdering::Relaxed) + r.mode_note.points.get();
         let (held, faulted) = (u.owed_held, u.owed_faulted);
         if held + faulted == 0 {
-            (u.since, u.points) = (None, points);
+            (u.since, u.lately, u.points) = (None, Lately::default(), points);
             return false;
         }
-        let since = *u.since.get_or_insert_with(std::time::Instant::now);
+        let (first, last) = u
+            .since
+            .get_or_insert_with(|| (std::time::Instant::now(), Default::default()));
+        let now = first.elapsed();
+        let gone = now.saturating_sub(std::mem::replace(last, now));
+        let lately = u.lately.step(now, waited, gone.as_nanos() as u64);
         let blocks = keys.div_ceil(CACHE_BLOCK) as u64;
-        if points == u.points
-            || !unscanned_costs(held, faulted, blocks, 0)
-            || !unscanned_costs(held, faulted, blocks, since.elapsed().as_nanos() as u64)
-        {
+        if points == u.points || !unscanned_costs(held, faulted, blocks, lately) {
             return false;
         }
         u.asked = Some(scans);
@@ -1823,13 +1821,16 @@ impl Db {
     /// the barrier, then what the hand-over decided -- filed here, or
     /// held for until the thread has filed it. Whether it was left lent
     /// with no pass waited for.
-    pub(super) fn finish_hand(&mut self) -> Result<bool> {
+    pub(super) fn finish_hand(&mut self) -> bool {
         if self.fs_home() && !matches!(self.upkeep_hand, Hand::Inline | Hand::File | Hand::Settle) {
             self.hand_over_upkeep(false);
         }
         match std::mem::take(&mut self.upkeep_hand) {
-            Hand::Lend => Ok(true),
-            Hand::Inline => self.maintain_forms().map(|()| false),
+            Hand::Lend => true,
+            Hand::Inline => {
+                self.maintain_forms();
+                false
+            }
             Hand::File => {
                 self.r.force_due.set(true);
                 self.r
@@ -1838,22 +1839,24 @@ impl Db {
                 // The writer's own filing is a wait for it as the thread's
                 // is (`Unscanned`).
                 let t = std::time::Instant::now();
-                let filed = self.maintain_forms();
+                self.maintain_forms();
                 self.shared
                     .upkeep
                     .hold_ns
                     .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
                 self.r.filing.set(false);
                 self.r.force_due.set(false);
-                filed.map(|()| false)
+                false
             }
             // What the first scan after the batch would have done first,
             // and nothing it would have left to its walk.
             Hand::Settle => {
                 if self.r.sync_log() {
-                    self.r.settle_pending()?;
+                    if let Err(e) = self.r.settle_pending() {
+                        self.r.form_not_made(&e);
+                    }
                 }
-                Ok(false)
+                false
             }
             // A burst's batch lent: the thread brought within a share of
             // the store of the writer before the next batch is committed,
@@ -1861,11 +1864,11 @@ impl Db {
             // grows past the share (`Options::upkeep_pace_syncs_bp`).
             Hand::Pace(within) => {
                 self.hold_within(within);
-                Ok(true)
+                true
             }
             Hand::Hold => {
                 self.hold_for_upkeep();
-                Ok(false)
+                false
             }
         }
     }
@@ -1968,9 +1971,9 @@ impl Db {
     }
 
     /// A test's: the upkeep thread's next pass fails before its first
-    /// step, as a pass whose read of a segment failed would, and the
-    /// writer's next commit takes its failure (`Upkeep::take_err`). False
-    /// where no thread keeps the upkeep.
+    /// step, as a pass whose read of a segment failed would, which no
+    /// commit answers (`Reader::form_not_made`). False where no thread
+    /// keeps the upkeep.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_upkeep_pass(&self) -> bool {
@@ -1984,8 +1987,23 @@ impl Db {
         }
     }
 
-    pub(super) fn stop_upkeep(&mut self) {
-        self.take_back_upkeep();
+    /// The forms, or the passes of them, that could not be made
+    /// (`Reader::form_not_made`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn forms_not_made(&self) -> u64 {
+        self.shared.forms_not_made.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The upkeep home and its thread stopped and joined, for the store's
+    /// drop: a pass's panic is answered and not raised, since what the
+    /// drop has yet to join would run on past it.
+    pub(super) fn stop_upkeep(&mut self) -> Option<ThreadPanic> {
+        let unwound = if self.fs_home() {
+            None
+        } else {
+            self.bring_fs_home()
+        };
         if let Some(mut u) = self.upkeeper.take() {
             u.stop.store(UPKEEP_STOP, AtomicOrdering::SeqCst);
             self.shared.upkeep.wake();
@@ -1993,6 +2011,7 @@ impl Db {
                 let _ = h.join();
             }
         }
+        unwound
     }
 
     /// What the store has counted of its own work, the writer's handle's
@@ -2407,6 +2426,14 @@ impl Db {
         Db::set_hold_bit(&self.shared.upkeep_hold_at, 4, on);
     }
 
+    /// The blocks the store has been told its scans walked
+    /// (`Shared::blocks_walked`): for a test.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn blocks_walked(&self) -> u64 {
+        self.shared.blocks_walked.load(AtomicOrdering::Relaxed)
+    }
+
     /// Whether the upkeep thread is waiting at a hold: for a test.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -2797,6 +2824,22 @@ mod unscanned_tests {
     /// Both terms at their edges: the wait against the building of every
     /// block's form, and against the writer's own time.
     #[test]
+    fn a_rest_is_no_part_of_the_time_around_it() {
+        let ms = std::time::Duration::from_millis;
+        let mut l = Lately::default();
+        assert_eq!(l.step(ms(0), 1, 10), (1, 10));
+        assert_eq!(l.step(ms(500), 2, 20), (3, 30));
+        // The second before is kept beside the one in progress, no older.
+        assert_eq!(l.step(ms(1_000), 4, 40), (7, 70));
+        assert_eq!(l.step(ms(1_900), 8, 80), (15, 150));
+        assert_eq!(l.step(ms(2_000), 16, 160), (28, 280));
+        // A rest is told with what came with it, and to nothing after.
+        assert_eq!(l.step(ms(6_000), 5, 4_000), (5, 4_000));
+        assert_eq!(l.step(ms(6_010), 5, 10), (5, 10));
+        assert_eq!(l.step(ms(6_020), 5, 10), (10, 20));
+    }
+
+    #[test]
     fn a_scan_pays_back_the_blocks_it_walked_and_no_more() {
         let mut u = Unscanned::default();
         u.tally(1_000_000, 1_000_000, 1_000);
@@ -2831,7 +2874,8 @@ mod unscanned_tests {
             let c_build = keys as f64 * 0.7e-6;
             let run = |every: u64, walks: u64, called: bool| {
                 let mut sel = zselect::ZSelect::new();
-                let (mut owed, mut outgrown) = (Unscanned::default(), Outgrown::default());
+                let mut owed = Unscanned::default();
+                let (mut faults, mut looks) = (Lately::default(), Lately::default());
                 let (mut waited, mut walked) = (0u64, 0u64);
                 owed.tally(0, 0, 0);
                 for step in 1..=100_000u64 {
@@ -2843,7 +2887,7 @@ mod unscanned_tests {
                     };
                     walked += paid;
                     waited += STEP_NS;
-                    let displaced = outgrown.step(now, STEP_NS, paid * FORM_BUILD_NS);
+                    let displaced = outgrown(faults.step(now, STEP_NS, paid * FORM_BUILD_NS));
                     let d = sel.step(&zselect::Input {
                         now,
                         model: step.is_multiple_of(10).then_some(zselect::Model {
@@ -2874,9 +2918,11 @@ mod unscanned_tests {
                     if d.event == Some(zselect::Event::BuildStart) {
                         return End::Bought(step);
                     }
-                    owed.tally(0, waited, walked);
-                    let wall = now.as_nanos() as u64;
-                    if called && unscanned_costs(owed.owed_held, owed.owed_faulted, blocks, wall) {
+                    let since = owed.tally(0, waited, walked);
+                    let step_ns = zselect::CENSUS_INTERVAL.as_nanos() as u64;
+                    let lately = looks.step(now, since, step_ns);
+                    if called && unscanned_costs(owed.owed_held, owed.owed_faulted, blocks, lately)
+                    {
                         return End::GivenUp(step);
                     }
                 }
@@ -2924,19 +2970,19 @@ mod unscanned_tests {
             (0, building - 1, 0, false),
         ] {
             assert_eq!(
-                unscanned_costs(held, faulted, 1_000, wall),
+                unscanned_costs(held, faulted, 1_000, (held + faulted, wall)),
                 want,
                 "{held} {faulted} {wall}"
             );
         }
-        assert!(unscanned_costs(u64::MAX, u64::MAX, 1_000, u64::MAX));
-        assert!(!unscanned_costs(1, 1, u64::MAX, 0));
+        assert!(unscanned_costs(u64::MAX, u64::MAX, 1_000, (0, u64::MAX)));
+        assert!(!unscanned_costs(1, 1, u64::MAX, (2, 0)));
         // The suite's two shapes at a hundred thousand keys, a mix of
         // hundred-write commits and a rewrite beside a reader, by the wait
         // and the time each took.
         let blocks = 100_000u64.div_ceil(CACHE_BLOCK as u64);
         let ms = 1_000_000;
-        assert!(!unscanned_costs(9 * ms, 0, blocks, 200 * ms));
-        assert!(unscanned_costs(42 * ms, 0, blocks, 181 * ms));
+        assert!(!unscanned_costs(9 * ms, 0, blocks, (9 * ms, 200 * ms)));
+        assert!(unscanned_costs(42 * ms, 0, blocks, (42 * ms, 181 * ms)));
     }
 }

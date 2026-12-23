@@ -447,6 +447,7 @@ impl Reader {
                 added: (0..nblocks).map(|_| Vec::new()).collect(),
                 filed: 0,
                 dirty: vec![false; nblocks],
+                unbuildable: Vec::new(),
                 layout: 0,
                 blob: seg.blob.id(),
                 keyseq: seg.keyseq,
@@ -461,6 +462,8 @@ impl Reader {
             for b in 0..=nblocks {
                 let full = forms.len() == AHEAD_BATCH || (b == nblocks && !forms.is_empty());
                 if full {
+                    #[cfg(feature = "testing")]
+                    self.ahead_held(stop);
                     let built = Built {
                         gen: at.gen,
                         name: seg.name.clone(),

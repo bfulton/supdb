@@ -83,9 +83,10 @@
 # libc's and the allocator's to a share of their own count; in a probe with
 # none, every function of the engine, the suite and the probe, held to a
 # hundredth of an instruction an operation; in both, every line of
-# scripts/cost-hot.txt; and a function a `~` line of that list names, to
-# the bound the line gives it. A function an `@` line names is held in the
-# probes with a toggle alone.
+# scripts/cost-hot.txt; a function a `~` line of that list names, to the
+# bound the line gives it; and one a `+` line the base's list has not names,
+# past the gain it declares. A function an `@` line names is held in the
+# probes with a toggle alone, and in none of the probes the line names.
 #
 # The environment, all of it that the script reads:
 #   COST_DIR     the working directory (default $TMPDIR/supdb-cost-PID),
@@ -511,6 +512,12 @@ if grep -q '^cipher = \[\]' "$HEAD_TREE/Cargo.toml"; then
 fi
 status=0
 : >"$W/out/seen"
+# The list as the base has it, whose declared gains are in its count
+# (scripts/cost-diff.py); empty where it had none.
+: >"$W/out/base.hot"
+if git -C "$ROOT" cat-file -e "$BASE:scripts/cost-hot.txt" 2>/dev/null; then
+    git -C "$ROOT" show "$BASE:scripts/cost-hot.txt" >"$W/out/base.hot" || exit 2
+fi
 for p in $PROBES; do
     spec=$(probe "$p")
     ops=$(echo "$spec" | cut -d'|' -f1)
@@ -521,7 +528,7 @@ for p in $PROBES; do
     [ -z "$(echo "$spec" | cut -d'|' -f2)" ] || mode=toggle
     own="supdb::,supdb_bench::,$(echo "$spec" | cut -d'|' -f3)::"
     SEEN="$W/out/seen" python3 "$ROOT/scripts/cost-diff.py" "$W/out/base.$p.self" "$W/out/head.$p.self" \
-        "$ops" "$ROOT/scripts/cost-hot.txt" "$p" "$mode" "$own" || status=1
+        "$ops" "$ROOT/scripts/cost-hot.txt" "$W/out/base.hot" "$p" "$mode" "$own" || status=1
     if [ -f "$W/out/$p.nosyms" ]; then
         echo "  NO SYMBOLS: valgrind read none from the probe's binary, side $(tr '\n' ' ' <"$W/out/$p.nosyms")"
         status=1
@@ -573,7 +580,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1].rsplit("/", 1)[0])
 canon = __import__("importlib").import_module("cost-diff").canon
-lines = [l.strip() for l in open(sys.argv[1]) if l.strip() and l[0] not in "#!~@"]
+lines = [l.strip() for l in open(sys.argv[1]) if l.strip() and l[0] not in "#!~@+"]
 seen = {l.strip() for l in open(sys.argv[2])}
 for l in lines:
     if (l if l.endswith("::") else canon(l)) not in seen:

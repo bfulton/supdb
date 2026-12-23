@@ -1,7 +1,7 @@
 #!/bin/sh
 # The differential fuzz (tests/fuzz.rs) past the gate's ranges, under one set
 # of its switches, for a length of time: scripts/check.sh's `fuzz` group, and
-# what .github/workflows/fuzz.yml runs on a schedule, a job a set.
+# what .github/workflows/fuzz.yml runs after a merge and by hand, a job a set.
 #
 #   FUZZ_SET=cipher FUZZ_FROM=1000 FUZZ_MINUTES=10 sh scripts/check.sh fuzz
 #   sh scripts/fuzz.sh sets                  # the sets, one a line
@@ -14,8 +14,8 @@
 #
 #   FUZZ_SET      the set (below). Unset, every set in turn.
 #   FUZZ_FROM     the first seed. Or FUZZ_RUN=n, which starts at n million:
-#                 the workflow passes its run's number, so successive runs
-#                 cover new seeds and a run's seeds are named by its number.
+#                 the workflow passes its run's id, so successive runs cover
+#                 new seeds and a run's seeds are named by its id.
 #                 A start under 24 is refused: those seeds are the gate's.
 #   FUZZ_MINUTES  no range starts after this long (default 10). A range in
 #                 flight runs to its end, or to FUZZ_RANGE_MINUTES (default

@@ -8,7 +8,8 @@
 #   to      its number in the tree
 #   reason
 # A line passes only where it matches what the check observed, all four
-# columns. A line the base already has is spent: printed, never matched,
+# columns, or where the lines of its key new since the base run from one to
+# the next over what it observed. A line the base already has is spent: printed, never matched,
 # and removed by any later change at will. A line for a list the base does
 # not have yet holds nothing, as its list holds nothing: printed as not
 # held yet, and spent with the first base that has it.
@@ -523,5 +524,15 @@ tests/data/cost-entries.txt	Db::drop_forms	0	1	a test seam of the writer's forms
 tests/data/cost-entries.txt	Db::forget_forms_unretracted	0	1	a test seam of the writer's forms, which was `Reader`'s while a Db lent its Reader mutably, at no key, entry, block or step of an operation
 tests/data/couplings.txt	src/db.rs vault::plain_name code	0	1	the manifest parse holds each name to the door's plain-name test before it is joined to the store's directory, so a slot cannot name a file outside the store
 tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-file store's table of extents holds each name the same way before it is joined to the store's directory
+tests/data/cost-entries.txt	Db::hold_ahead	0	1	a test seam (testing) that keeps a builder ahead waiting with the forms it has built in hand (tests/settle.rs, src/db/tests/race_held.rs), at no key, entry, block or step of an operation
+tests/data/couplings.txt	src/db.rs cipher test	55	63	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs crypt test	26	30	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs vault::tests test	20	22	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs unlent/unlend code	27	29	a failed merge's outputs and a failed promotion's names are removed on the segment work's thread, each a file's work done holding nothing of the cache
+tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	200	216	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+tests/data/couplings.txt	src/db/vault.rs kind of form file test	10	12	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	62	72	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+tests/data/cost-entries.txt	Db::forms_not_made	0	1	a test seam (testing) that counts the forms the upkeep could not make, read by tests/durable.rs, at no key, entry, block or step of an operation
+tests/data/door.txt	thread src/db.rs *	110	112	the threads of the store that panicked or were refused: the drop, a builder's join and the upkeep's return each ask whether this thread is unwinding already, the segment work past its own panic parks until the writer closes the channel, and one builder names each of the store's threads and lets a test have it refused
 tests/data/cost-entries.txt	Db::add_upkeep_wait	0	1	a test seam that adds to the count of the writer's waits for the upkeep thread, which decides when forms nobody scans stand down, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::forms_waiting_trim	0	1	a test seam that reads the bytes of forms given up and not free yet, at no key, entry, block or step of an operation

@@ -45,6 +45,7 @@ impl Reader {
             let walked = self.scan_blocks(&from, limit - seen, unsealed, f);
             let again = match &walked {
                 Ok(n) => {
+                    self.note_walked(*n);
                     seen += n & !WALK_CUT;
                     n & WALK_CUT != 0
                 }

@@ -4,8 +4,11 @@
     python3 scripts/links.py          the tree's links
     python3 scripts/links.py --red    the check shown red on known-red inputs
 
-A link is `[text](target)` or `![text](target)` outside a code block or a
-code span, in any tracked `.md` file outside the generated ones. A target
+A link is any of these outside a code block or a code span, in any tracked
+`.md` file outside the generated ones, its text on one line or several:
+`[text](target)`, an image's or one with an image for its text included;
+`[name]: target`, and a `[text][name]` is held to such a line; and an HTML
+tag's `href`, `src` or `srcset`. A target
 with a scheme (`https:`, `mailto:`) is not followed. Any other is a path
 relative to the file, which must be in the tree, and where it carries a
 fragment and names a Markdown file, the fragment must be a heading of that
@@ -20,9 +23,17 @@ import subprocess
 import sys
 
 GENERATED = ("bench/runs/", "docs/figures/")
-LINK = re.compile(r"!?\[[^\]\n]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
-FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.M | re.S)
-SPAN = re.compile(r"`[^`\n]*`")
+# A target holds a pair of parentheses, one deep.
+LINK = re.compile(r"\]\(\s*(?:<([^>\n]*)>|((?:[^()\s]|\([^()\s]*\))+))")
+DEFINED = re.compile(r"^ {0,3}\[([^\]^][^\]]*)\]:\s*<?([^\s>]+)", re.M)
+# `a[0][1]` in prose is no link: a link's text follows no word.
+NAMED = re.compile(r"(?<![\w\]])\[(?:[^\[\]]|\[[^\[\]]*\](?:\([^()]*\))?)*\]\[([^\]]+)\]")
+HTML = re.compile(r"<[a-zA-Z][^<>]*>")
+ATTR = re.compile(r"\b(href|src|srcset)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+))", re.I)
+# Closed by a run of the same mark as long or longer.
+FENCE = re.compile(r"^[ \t]*((`|~)\2{2,})(?!\2)[^\n]*\n(?:.*?\n)??[ \t]*\1\2*[ \t]*$", re.M | re.S)
+# A span runs over a line's end and not over a blank line.
+SPAN = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)", re.S)
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$", re.M)
 
 
@@ -43,10 +54,26 @@ def anchors(text):
     return out
 
 
+def targets(text):
+    """What the links of `text` lead to, and the names its `[text][name]`
+    links take that no line defines."""
+    text = prose(text)
+    defined = DEFINED.findall(text)
+    out = [a or b for a, b in LINK.findall(text)] + [t for _, t in defined]
+    for tag in HTML.findall(text):
+        for attr, *value in ATTR.findall(tag):
+            v = "".join(value)
+            out += [p.split()[0] for p in v.split(",") if p.strip()] if attr.lower() == "srcset" else [v]
+    fold = lambda n: " ".join(n.lower().split())  # noqa: E731
+    known = {fold(n) for n, _ in defined}
+    return out, [n for n in NAMED.findall(text) if fold(n) not in known]
+
+
 def broken(name, text, read, exists):
     """A line for each link of `text`, a file at `name`, that does not resolve."""
-    out = []
-    for target in LINK.findall(prose(text)):
+    found, undefined = targets(text)
+    out = [f"links: {name}: [{n}] is defined by no line of the file" for n in undefined]
+    for target in found:
         if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", target):
             continue
         path, _, frag = target.partition("#")
@@ -64,6 +91,8 @@ def red():
     files = {
         "a/x.md": "# One two\n\n## A `b` c, d!\n\n## Twice\n\n## Twice\n",
         "a/dir/": "",
+        "a/two words.md": "",
+        "a/a_(b).md": "",
     }
     read = files.__getitem__
     exists = lambda p: p in files or p + "/" in files  # noqa: E731
@@ -79,6 +108,27 @@ def red():
         ("a heading that is not there", "[t](x.md#three)", 1),
         ("a heading of this file that is not there", "[t](#three)", 1),
         ("a path out of the tree", "[t](../../x.md)", 1),
+        ("a text over two lines", "see [the\nguide](gone.md) and [the\nother](x.md)", 1),
+        ("a target on a line of its own", "[t](\ngone.md)", 1),
+        ("a target in angle brackets", "[t](<two words.md>) [t](<gone away.md>)", 1),
+        ("an image that is a link's text", "[![t](https://example.invalid/x)](gone.md)", 1),
+        ("a title after the target", '[t](gone.md "a title") [u](x.md "one")', 1),
+        ("a link between two spans over a line's end", "`a\nb` [t](gone.md) `c\nd`", 1),
+        ("a link in a span over a line's end", "`a\n[t](gone.md)` ``b ` [t](gone.md)``", 0),
+        ("a link past a fence in a list", "- a\n  ```\n  [t](gone.md)\n\n  [t](gone.md)\n  ```\n  [t](gone.md)", 1),
+        ("a link between two ticks of two paragraphs", "a ` b\n\n[t](gone.md) ` c", 1),
+        ("a fence of four ticks round one of three", "````\n```\n[t](gone.md)\n```\n[t](gone.md)\n````\n[t](gone.md)", 1),
+        ("two fences side by side", "```\na\n```\n[t](gone.md)\n```\n[t](gone.md)\n```", 1),
+        ("an empty fence", "```\n```\n[t](gone.md)\n```\n```", 1),
+        ("a target with parentheses", "[t](a_(b).md) [t](gone_(b).md)", 1),
+        ("two indexes in prose", "a[0][1] and [g][y]", 1),
+        ("an image that is a named link's text", "[![t](x.md)][y]", 1),
+        ("a defined name", "[g][x] [h][ X ]\n\n[x]: x.md", 0),
+        ("a defined name whose file is not there", "[g][x]\n\n[x]: gone.md", 1),
+        ("a name no line defines", "[g][y]\n\n[x]: x.md", 1),
+        ("tags", '<img alt="a" src="x.md"><a href=\'dir/\'>', 0),
+        ("tags that lead nowhere", '<img\nsrc="gone.svg"> <a href=gone.md>', 2),
+        ("a set of sources", '<source srcset="x.md 1x, dir/ 2x"><img srcset="gone.svg 2x">', 1),
     ]
     for what, text, want in cases:
         files["a/y.md"] = "# One two\n\n" + text

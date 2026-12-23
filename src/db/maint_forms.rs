@@ -250,6 +250,12 @@ impl Maint {
                 Ok(mut seg) => {
                     seg.bare = old.bare;
                     seg.ord_rebuilt = old.ord_rebuilt;
+                    // The fences the open gave it and not its name's again:
+                    // a piece laid below its name's low fence was widened
+                    // to where its keys lie (`Db::widen_below_fence`), and
+                    // by the name's a read never asks it for the keys below.
+                    seg.lo = old.lo.clone();
+                    seg.hi = old.hi.clone();
                     // The form file the old reader served is the same
                     // file's, and is attached to the new one before it is
                     // published: a cell left empty sends the partition's
@@ -1907,7 +1913,7 @@ impl Maint {
     /// to give them up at. What point reads that faulted waited is then
     /// owed beside the writer's waits (`Db::unscanned_look`). And the forms
     /// do stand down for it only where that outgrows what the scans pay
-    /// back (`Outgrown`). With scans that use what they cost, nothing would
+    /// back (`outgrown`). With scans that use what they cost, nothing would
     /// end the faults but the form.
     pub(super) fn z_faults_are_the_caches(
         &mut self,
@@ -1938,7 +1944,7 @@ impl Maint {
             0
         };
         sh.fault_ns.fetch_add(owed, AtomicOrdering::Relaxed);
-        self.z_outgrown.step(now, owed, paid) && caches
+        outgrown(self.z_lately.step(now, owed, paid)) && caches
     }
 
     /// The raw form's files asked for whole once the memory of forms given
@@ -3660,7 +3666,10 @@ impl Maint {
     /// taken into the record the builds ahead keep (`z_ahead_coding`), and
     /// the record held to the live partitions' names once it outgrows them
     /// by a factor, since a file whose partition a merge retired never
-    /// reaches the attach that takes its entry out.
+    /// reaches the attach that takes its entry out. A file no segment has
+    /// by now, live or of a merge in flight, is removed: its output was
+    /// retired, or its merge failed, while the file was being built, and
+    /// the removal of either found no file yet.
     pub(super) fn z_take_finish_codings(&mut self) {
         let coded = std::mem::take(
             &mut *self
@@ -3670,6 +3679,10 @@ impl Maint {
                 .unwrap_or_else(|e| e.into_inner()),
         );
         for (name, coded, stride) in coded {
+            if !self.z_claimed(&name) {
+                self.z_file_removed(&name);
+                continue;
+            }
             match stride {
                 Some(code) => self.z_finish_stride.insert(name.clone(), code),
                 None => self.z_finish_stride.remove(&name),
@@ -3707,6 +3720,21 @@ impl Maint {
             self.z_finish_stride.retain(|n, _| names.contains(n));
             seals.retain(|n, _| names.contains(n));
         }
+    }
+
+    /// Whether the form file named `name` is a live segment's or one a
+    /// merge in flight may hand over: its id is the live segment's, or one
+    /// a merge took.
+    pub(super) fn z_claimed(&self, name: &str) -> bool {
+        let _op = self.op();
+        let live = self
+            .segs()
+            .iter()
+            .any(|s| zfile::zpg_name_for(&s.name).as_deref() == Some(name));
+        live || self.compacting.iter().any(|m| {
+            let taken = m.taken.lock().unwrap_or_else(|e| e.into_inner());
+            zfile::zpg_id(name).is_some_and(|id| taken.contains(&id))
+        })
     }
 
     /// Whether the form file named `name` is on record in the coding the

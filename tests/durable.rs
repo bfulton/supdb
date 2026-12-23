@@ -2817,6 +2817,63 @@ fn a_run_write_that_failed_part_way_leaves_nothing_of_its_batch() {
     }
 }
 
+/// A batch taken back out of a run whose helper thread's fdatasync had
+/// failed: the run's file is opened again to cut it, and Linux tells that
+/// open of no error it already told the helper's, so the helper is heard
+/// before the cut and the failure kept. With no failure of the helper's the
+/// batch alone is dropped and the store goes on.
+#[test]
+fn a_batch_taken_back_from_a_run_whose_helper_lost_a_sync_is_kept_as_lost() {
+    for lost in [true, false] {
+        let d = scratch(&format!("dur-unwrite-helper-{lost}"));
+        let fault = helper_seam(lost, false);
+        let opts = Options {
+            sync: SyncPolicy::Explicit,
+            segment: SegmentOptions {
+                write_piece: 4096,
+                sync_ahead: 16384,
+                helper_fault: Some(fault.clone()),
+                ..Default::default()
+            },
+            ..base()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for k in 0..3000u32 {
+            db.append(&hkey(k), &hval(k));
+        }
+        db.commit().unwrap();
+        assert!(db.run_synced_bytes().is_some(), "premise: a run is open");
+        if lost {
+            wait_count_fault(&fault, "the helper's error stored");
+        }
+        // No later file's helper is to fail: the stored error is the test's.
+        fault.arm(false);
+        let dropped = db.seal_waits().batches_dropped;
+        db.fail_next_run_write();
+        db.append(&hkey(3000), &hval(3000));
+        db.commit().expect_err("the run's write");
+        assert_eq!(db.seal_waits().batches_dropped, dropped + 1);
+        assert!(read_vec(&db, &hkey(3000)).is_empty());
+        let open = db.run_synced_bytes().is_some();
+        assert_eq!(open, lost, "left as it stood where a sync was lost");
+        if lost {
+            db.flush().expect_err("commits the device lost");
+            kept(db.commit(), "a commit after");
+            kept(db.sync(), "a sync after");
+            kept(db.flush(), "a flush after");
+        } else {
+            db.flush().unwrap();
+            drop(db);
+            db = Db::open(&d, opts).unwrap();
+            for k in 0..3000u32 {
+                assert_eq!(read_vec(&db, &hkey(k)).len(), 1, "{k}");
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A `sync` and a `flush` that find a batch staged for a run commit it as
 /// a commit does, and a write of the run's file the device refuses then
 /// is theirs to answer the same way: the batch dropped, the device's
@@ -4080,6 +4137,81 @@ fn a_commit_of_nothing_in_a_run_that_owes_nothing_syncs_nothing() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A `flush` that fails with an error answered once has made nothing
+/// durable, and leaves `SyncPolicy::EveryN`'s count of the commits no sync
+/// covered as it stood: the policy's next sync is at its nth commit since
+/// the last, and a `flush` that answers `Ok` starts the count again.
+#[test]
+fn a_flush_that_failed_leaves_the_count_of_unsynced_commits() {
+    let d = scratch("dur-flush-count");
+    let opts = Options {
+        sync: SyncPolicy::EveryN(4),
+        direct_ingest: false,
+        ..base()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    // The store's first drain syncs the log beside its seal, which starts
+    // the count too (`Options::drain_syncs_beside`).
+    put_commit(&mut db, &key(20), "v").unwrap();
+    db.flush().unwrap();
+    for i in 0..3 {
+        put_commit(&mut db, &key(i), "v").unwrap();
+    }
+    assert!(db.wal_unsynced(), "premise: three of four, no sync");
+    db.put_segment_work_err("a merge's, answered once");
+    db.flush().expect_err("the merge's failure");
+    assert!(db.wal_unsynced(), "premise: the flush synced nothing");
+    put_commit(&mut db, &key(3), "v").unwrap();
+    assert!(!db.wal_unsynced(), "the fourth commit since the last sync");
+    for i in 4..6 {
+        put_commit(&mut db, &key(i), "v").unwrap();
+    }
+    db.flush().unwrap();
+    for i in 6..9 {
+        put_commit(&mut db, &key(i), "v").unwrap();
+        assert!(db.wal_unsynced(), "counted from the flush, commit {i}");
+    }
+    put_commit(&mut db, &key(9), "v").unwrap();
+    assert!(!db.wal_unsynced());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The commit `SyncPolicy::EveryN` is due at, of a run of ordered ingest,
+/// syncs the frames older than the run and then fails to write its own
+/// batch: the commits of the run before it are still unsynced, so the next
+/// commit is due.
+#[test]
+fn a_runs_refused_batch_leaves_its_commits_counted_as_unsynced() {
+    let d = scratch("dur-run-count");
+    let opts = Options {
+        sync: SyncPolicy::EveryN(4),
+        ..base()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    // Greatest first, so that neither opens a run, and then their seal, so
+    // that the next key above them finds the table empty.
+    for i in [2, 1] {
+        put_commit(&mut db, &key(i), "v").unwrap();
+    }
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    db.append(key(3).as_bytes(), b"v");
+    db.commit().unwrap();
+    assert!(db.run_attends().is_some(), "premise: a run is open");
+    assert!(db.wal_unsynced(), "premise: frames older than it");
+    db.append(key(4).as_bytes(), b"v");
+    db.fail_next_run_write();
+    db.commit().expect_err("the fourth, whose write is refused");
+    assert!(db.wal_unsynced(), "premise: the run is behind no sync");
+    db.append(key(5).as_bytes(), b"v");
+    db.commit().unwrap();
+    assert!(!db.wal_unsynced(), "the next commit is due");
+    db.hold_seal_landing(false);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The same through the store: under `EveryN(2)` the second commit is the
@@ -5443,6 +5575,95 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
     );
     drop(db);
     assert!(!d.join("wal-00000000.aside").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A commit frame the pages' layout splits -- its bytes on both sides of a
+/// later page's header -- is a commit behind the lost sector as any is: a
+/// file whose one commit lies so is set aside before it is cut.
+#[test]
+fn a_lost_first_sector_over_a_commit_split_by_a_page_is_set_aside() {
+    let opts = Options {
+        direct_ingest: false,
+        ..common::files(base())
+    };
+    // One synced batch of one value `len` long, and its log's length.
+    let store = |tag: &str, len: usize| {
+        let d = scratch(&format!("dur-split-commit-{tag}"));
+        let mut db = Db::create(&made(&d), opts.clone()).unwrap();
+        put_commit(&mut db, "k", &"v".repeat(len)).unwrap();
+        killed(db, &d);
+        let log = d.join("wal-00000000");
+        let n = std::fs::metadata(&log).unwrap().len() as usize;
+        (d, log, n)
+    };
+    const COMMIT: usize = 21;
+    let (d, _, n) = store("probe", 100);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(n < 4096, "premise: one page: {n}");
+    // Where the commit's frame begins: whole at a page's end, split by it
+    // at its first, a middle and its last byte, and whole behind it.
+    for at in [4096 - COMMIT, 4096 - COMMIT + 1, 4080, 4095, 4096] {
+        let (d, log, len) = store(&format!("{at}"), 100 + at - (n - COMMIT));
+        assert_eq!(
+            len,
+            at + COMMIT + if at + COMMIT > 4096 { 16 } else { 0 },
+            "premise: the commit's frame begins at {at}"
+        );
+        zero_prefix(&log, 512);
+        let db = Db::open(&d, opts.clone()).unwrap();
+        assert_eq!(db.seal_waits().wal_set_aside, 1, "at {at}: set aside");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A log file left under the header of its last life, which a crash at the
+/// rotation that recycled it leaves (`Options::recycle_wal`): it holds
+/// nothing of its own, and says of the file before it what that life's
+/// said. The open begins it again saying what it found, that nothing synced
+/// the file before it, so a power cut that keeps the commits after and
+/// loses that file's tail reads as the log ending there.
+#[test]
+fn a_log_file_under_its_last_lifes_header_is_begun_again() {
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        direct_ingest: false,
+        ..common::files(base())
+    };
+    // The last life: a log of another store's first file, which says that
+    // everything before it was synced.
+    let other = scratch("dur-stale-header-other");
+    let mut db = Db::create(&other, opts.clone()).unwrap();
+    put_commit(&mut db, "old", "old").unwrap();
+    db.crash();
+    let old = std::fs::read(other.join("wal-00000000")).unwrap();
+    let _ = std::fs::remove_dir_all(&other);
+
+    let d = scratch("dur-stale-header");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    put_commit(&mut db, "k0", "v0").unwrap();
+    assert!(db.wal_unsynced(), "premise: nothing synced");
+    db.crash();
+    std::fs::write(d.join("wal-00000001"), &old).unwrap();
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    assert!(read_vec(&db, b"old").is_empty(), "another life's frames");
+    reads(&db, "k0", "v0", "replayed");
+    put_commit(&mut db, "k1", "v1").unwrap();
+    assert!(
+        db.wal_durable().0.ends_with("wal-00000001"),
+        "premise: the commit went to the recycled file"
+    );
+    db.crash();
+    // The power cut: the first file's frames gone, the second's kept.
+    let first = std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.join("wal-00000000"))
+        .unwrap();
+    first.set_len(24).unwrap();
+    let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("only unsynced commits were lost: {e}"));
+    assert!(whole(&db).is_empty(), "the log ends where the loss begins");
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -8439,6 +8660,173 @@ fn a_sync_after_a_loose_runs_presync_failed_answers_it() {
 #[test]
 fn a_sync_after_a_loose_runs_landing_failed_answers_it() {
     sy_run(SyRun::Landing);
+}
+
+/// A run of ordered ingest that closes with a commit no sync reached is
+/// said in the log before its next frame: in the header of a file that
+/// holds none, and in the next file's otherwise. Where the step is refused
+/// it is owed, whoever closed the run: the next call that commits anything
+/// answers the failure and drops its batch, and the step is made again
+/// behind it, a second refusal the call's after that. No frame goes past
+/// the run before the log says so: with the run's file lost, as a power cut
+/// may lose it, the open ends the history before the run.
+#[test]
+fn a_loose_run_the_log_cannot_say_yet_is_answered_once_and_said() {
+    type Answer = fn(&mut Db) -> supdb::Result<()>;
+    let answers: [(&str, Answer); 4] = [
+        ("commit", |db| db.commit()),
+        ("sync", |db| db.sync()),
+        ("flush", |db| db.flush()),
+        ("rollback", |db| db.rollback()),
+    ];
+    for (n, (name, answer)) in answers.into_iter().enumerate() {
+        for (frames, by_commit) in [(true, false), (true, true), (false, false)] {
+            let what = format!("{name}, frames {frames}, by_commit {by_commit}");
+            let d = scratch(&format!("dur-loose-unsaid-{n}-{frames}-{by_commit}"));
+            let opts = Options {
+                sync: SyncPolicy::EveryN(1000),
+                seal_bytes: 64 << 10,
+                recycle_wal: false,
+                ..common::files(base())
+            };
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            // Falling keys go to the log; the table sealed, an append above
+            // them begins a run.
+            if frames {
+                for k in ["b", "a"] {
+                    db.append(k.as_bytes(), b"logged");
+                }
+                db.commit().unwrap();
+                db.sync().unwrap();
+                db.seal().unwrap();
+                // Landed, so that what is held below is the run alone.
+                db.settle().unwrap();
+            }
+            db.append(b"m", b"run");
+            db.commit().unwrap();
+            assert_eq!(db.runs_unsynced(), (Some(true), 0), "{what}: premise");
+            let run = std::fs::read_dir(&d)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().contains("direct"))
+                .expect("premise: the run's file");
+            db.hold_seal_landing(true);
+            // Refused: a directory under the next file's name, or the live
+            // file away from its own.
+            let (log, _, _) = db.wal_durable();
+            let id: u64 = log
+                .to_string_lossy()
+                .rsplit('-')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let next = d.join(format!("wal-{:08}", id + 1));
+            let aside = d.with_extension("aside");
+            if frames {
+                std::fs::create_dir(&next).unwrap();
+            } else {
+                std::fs::rename(&log, &aside).unwrap();
+            }
+            if by_commit {
+                // Past the table's bytes, in values a run holds.
+                for i in 0..1000 {
+                    db.append(format!("n{i:04}").as_bytes(), &[b'x'; 128]);
+                }
+                db.commit().expect("the batch is committed");
+            } else {
+                db.seal().expect("the table is sealed");
+            }
+            assert_eq!(db.runs_unsynced(), (None, 1), "{what}: premise: closed");
+            let refused = |r: supdb::Result<()>, at: &str| {
+                let e = r.expect_err(&format!("{what}: {at}"));
+                assert!(!e.to_string().contains(KEPT), "{what}: {at}: {e}");
+            };
+            // The seal's refusal, and that of the step made behind it.
+            db.append(b"c", b"dropped-1");
+            refused(answer(&mut db), "the first");
+            if frames {
+                std::fs::remove_dir(&next).unwrap();
+            } else {
+                std::fs::rename(&aside, &log).unwrap();
+            }
+            db.append(b"c", b"dropped-2");
+            refused(answer(&mut db), "the second");
+            // Below the run's keys, so that they go to the log.
+            for i in 0..2 {
+                db.append(b"c", format!("after-{i}").as_bytes());
+                db.commit().unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            let after = vec![b"after-0".to_vec(), b"after-1".to_vec()];
+            assert_eq!(read_vec(&db, b"c"), after, "{what}");
+            // The run's file lost and the log's kept.
+            db.crash();
+            std::fs::remove_file(&run).unwrap();
+            let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let logged = usize::from(frames);
+            assert_eq!(read_vec(&db, b"a").len(), logged, "{what}");
+            assert!(read_vec(&db, b"m").is_empty(), "{what}");
+            assert!(read_vec(&db, b"c").is_empty(), "{what}: past the run");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// The same where what is refused is the write of the batches the log
+/// holds (`SyncPolicy::Explicit`): put back, they stay held and are written
+/// by the step made again; a write that could not be cut back off the file
+/// is kept.
+#[test]
+fn a_loose_run_behind_a_refused_spill_is_owed_and_behind_a_stray_one_kept() {
+    for stray in [false, true] {
+        let what = format!("stray {stray}");
+        let d = scratch(&format!("dur-loose-spill-{stray}"));
+        let opts = Options {
+            sync: SyncPolicy::Explicit,
+            ..common::files(base())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.hold_seal_landing(true);
+        for k in ["b", "a"] {
+            db.append(k.as_bytes(), b"held");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.append(b"m", b"run");
+        db.commit().unwrap();
+        assert_eq!(db.runs_unsynced(), (Some(true), 0), "{what}: premise");
+        let held = db.wal_held().held;
+        assert!(held > 0, "{what}: premise: batches in the process");
+        db.fail_next_wal_write(if stray { 10 } else { 0 });
+        if stray {
+            db.fail_next_wal_cut();
+        }
+        db.seal().expect("the table is sealed");
+        assert!(!db.fail_no_wal_write(), "{what}: premise: the write failed");
+        db.append(b"c", b"dropped");
+        let e = db.commit().expect_err(&what);
+        assert_eq!(e.to_string().contains(KEPT), stray, "{what}: {e}");
+        db.append(b"c", b"after");
+        if stray {
+            kept(db.commit(), &what);
+            kept(db.sync(), &what);
+        } else {
+            assert_eq!(db.wal_held().held, 0, "{what}: written by the step");
+            db.commit().unwrap();
+            db.sync().unwrap();
+        }
+        db.crash();
+        let db = Db::open(&d, opts).unwrap();
+        let after: &[&[u8]] = if stray { &[] } else { &[b"after"] };
+        assert_eq!(read_vec(&db, b"c"), after, "{what}");
+        if !stray {
+            assert_eq!(read_vec(&db, b"a"), [b"held"], "{what}");
+            assert_eq!(read_vec(&db, b"m"), [b"run"], "{what}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A synced run's drain answered at its seal's readable landing, with the
@@ -19797,12 +20185,11 @@ fn a_rollback_forgets_the_refusal_of_a_write_it_drops() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A pass of the upkeep thread that fails leaves its failure for the
-/// writer (`Upkeep::take_err`): the commit that finds it has committed
-/// its batch and answers `Ok`, and the commit after it answers the
-/// failure once and commits nothing (`Db::commit`). The store goes on.
+/// A pass of the upkeep thread that fails fails no commit: what it files
+/// are copies of what the store holds, so every commit beside it is taken,
+/// and every batch stands when the store is opened again.
 #[test]
-fn a_failed_pass_of_the_upkeep_thread_is_answered_by_a_commit_once() {
+fn a_failed_pass_of_the_upkeep_thread_fails_no_commit() {
     let d = scratch("dur-contract-upkeep-pass");
     let opts = Options {
         upkeep: supdb::Upkeep::Background(1),
@@ -19816,39 +20203,28 @@ fn a_failed_pass_of_the_upkeep_thread_is_answered_by_a_commit_once() {
         db.fail_next_upkeep_pass(),
         "premise: a thread keeps the upkeep"
     );
-    // Commits, each lending a pass, until one answers the failed pass.
-    let (mut i, mut answered) = (0u32, None);
-    wait_for("a commit to answer the pass that failed", || {
+    // Commits, each lending a pass, until one has failed, and some after.
+    let mut i = 0u32;
+    let mut one_more = |db: &mut Db| {
         i += 1;
         db.put(&key(i), b"v");
-        answered = db.commit().err().map(|e| (i, e));
-        answered.is_some()
+        db.commit().expect("a commit beside the pass that failed");
+        i
+    };
+    wait_for("the pass that fails", || {
+        one_more(&mut db);
+        db.forms_not_made() > 0
     });
-    let (at, e) = answered.expect("the commit that answered the pass that failed");
-    assert!(
-        e.to_string()
-            .contains("injected: a pass of the upkeep failed"),
-        "the commit answers the pass's own failure: {e}"
-    );
-    assert!(
-        read_vec(&db, &key(at)).is_empty(),
-        "the commit that answered it committed nothing"
-    );
-    for i in 0..at {
-        assert_eq!(
-            read_vec(&db, &key(i)),
-            vec![b"v".to_vec()],
-            "every commit before it stands: {i}"
-        );
+    let mut last = 0;
+    for _ in 0..20 {
+        last = one_more(&mut db);
     }
-    db.put(&key(at), b"again");
-    db.commit()
-        .expect("answered once: the commit after commits");
     db.sync().expect("and a sync");
     drop(db);
     let db = Db::open(&d, opts).unwrap();
-    assert_eq!(read_vec(&db, &key(at)), vec![b"again".to_vec()]);
-    assert_eq!(read_vec(&db, &key(at - 1)), vec![b"v".to_vec()]);
+    for i in 0..=last {
+        assert_eq!(read_vec(&db, &key(i)), vec![b"v".to_vec()], "{i}");
+    }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -20261,6 +20637,108 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A batch dropped in a store opened over a run of ordered ingest between
+/// frames of the log, whose numbers the log does not hold: the open's
+/// table, which holds both sides of the run, is sealed at the open, and the
+/// table made again begins behind it. The store goes on.
+#[test]
+fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run() {
+    let d = scratch("dur-in-place-run");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        wal_hold_bytes: 0,
+        ..common::files(base())
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    for k in ["b", "a"] {
+        db.append(k.as_bytes(), b"logged-1");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.append(b"m", b"of-a-run");
+    db.commit().unwrap();
+    assert!(db.runs_unsynced().0.is_some(), "premise: a run");
+    // Under the greatest key: the log again, behind the run.
+    db.put(b"c", b"logged-2");
+    db.commit().unwrap();
+    assert!(db.runs_unsynced().0.is_none(), "premise: the run closed");
+    db.sync().unwrap();
+    db.crash();
+    assert!(
+        open_run(&d),
+        "premise: the run's file is the open's to take"
+    );
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let before = whole(&db);
+    assert_eq!(before.len(), 4, "premise: both sides of the run");
+    db.put(b"d", b"in-place");
+    db.commit().unwrap();
+    let before = {
+        assert_eq!(whole(&db).len(), before.len() + 1);
+        whole(&db)
+    };
+    // Values the open replayed, and one written since, which lies in the
+    // table and is overwritten there.
+    for k in ["a", "c", "m", "d"] {
+        db.put(k.as_bytes(), b"XXXXXXXX");
+    }
+    assert!(db.puts_in_place() > 0, "premise: overwritten in place");
+    db.rollback().unwrap();
+    assert_eq!(whole(&db), before, "the rollback");
+    db.put(b"a", b"after---");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let after = whole(&db);
+    drop(db);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(whole(&db), after, "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The same over a run with no frame of the log beside it: the open's table
+/// is empty, and begins behind the run.
+#[test]
+fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run_alone() {
+    let d = scratch("dur-in-place-run-alone");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        wal_hold_bytes: 0,
+        ..common::files(base())
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.append(b"m", b"of-a-run");
+    db.commit().unwrap();
+    assert!(db.runs_unsynced().0.is_some(), "premise: a run");
+    db.sync().unwrap();
+    db.crash();
+    assert!(
+        open_run(&d),
+        "premise: the run's file is the open's to take"
+    );
+    let mut db = Db::open(&d, opts).unwrap();
+    db.put(b"d", b"in-place");
+    db.commit().unwrap();
+    let before = whole(&db);
+    assert_eq!(before.len(), 2, "premise: the run and the log");
+    db.put(b"d", b"XXXXXXXX");
+    assert!(db.puts_in_place() > 0, "premise: overwritten in place");
+    db.rollback().unwrap();
+    assert_eq!(whole(&db), before, "the rollback");
+    db.put(b"d", b"after---");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A table made again from a log that does not reach the last commit --

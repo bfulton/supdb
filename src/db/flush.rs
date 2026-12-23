@@ -267,6 +267,7 @@ impl Db {
         // (`fresh_table`). A seal that makes none leaves it for the next
         // of these, which sets it again.
         self.share_flip.set(true);
+        self.look_dropped = false;
         self.seal()?;
         if self.share_next && self.mem().shared.is_none() {
             self.set_mem(std::sync::Arc::new(self.fresh_table()?));
@@ -314,7 +315,7 @@ impl Db {
             forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
-            forms_at: AtomicUsize::new(usize::MAX),
+            forms_at: AtomicUsize::new(FORMS_AT_NONE),
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
@@ -1106,7 +1107,7 @@ impl Db {
             // at the readable landing, before the WAL retires.
             Ok(names)
         };
-        self.hand_seal(job, table, retiring, None, false);
+        self.hand_seal(job, table, retiring, None, false)?;
         Ok(())
     }
 
@@ -1203,6 +1204,9 @@ impl Db {
         }
         self.sync_run()?;
         self.unsynced = 0;
+        // Every commit so far, those the open replayed among them, is on
+        // the device: what a mark may say (`cipher_mark`).
+        self.flushed = self.flushed.max(self.wal.seq);
         // The tail goes to a seal too, without waiting for it and without
         // a freeze (`hand_tail`): the segment work partitions what lands
         // as soon as anything reads it, and promotes by link what it can
@@ -1248,7 +1252,12 @@ impl Db {
                 );
                 return Ok(());
             };
-            self.close_run(d, table.clone())?;
+            // Handed whatever the close answers: the run is closed, and a
+            // write after it into its table would be in no file.
+            self.mem_handed = Some(table.clone());
+            self.close_run(d, table)?;
+            self.mem_bytes = 0;
+            return Ok(());
         } else {
             // Marked handed only once the seal is in flight: marked before,
             // a seal that failed to start -- the WAL rotation's create or
@@ -1392,7 +1401,6 @@ impl Db {
         let _op = self.op();
         self.shared.drain_steps.stamp(0);
         self.commit_staged()?;
-        self.unsynced = 0;
         self.draining = true;
         self.drain_first = false;
         // Reads come after a drain: its landings, and whatever lands
@@ -1402,11 +1410,12 @@ impl Db {
         self.shared.reads_near.store(true, AtomicOrdering::Release);
         // A run's close that awaits the writer's word for its durable
         // landing (`SealJob::awaits_writer`) is the last step of the
-        // seal's ordered branch and cannot fail (`close_direct` waits for
-        // room before it takes the run, and `close_run` answers nothing),
-        // so the ask below follows every such hand-over: a seal that
-        // fails has handed none, and one whose job fails is answered by
-        // the ask, which lands it or stops the queue.
+        // seal's ordered branch that can fail (`close_direct` waits for
+        // room before it takes the run, and a run noted loose after its
+        // hand-over is never a drain's), so the ask below follows every
+        // such hand-over: a seal that fails has handed none, and one whose
+        // job fails is answered by the ask, which lands it or stops the
+        // queue.
         let sealed = self.seal().and_then(|_| {
             self.shared.drain_steps.stamp(1);
             // The tests' hold between the hand-over and the ask, which the
@@ -1480,6 +1489,10 @@ impl Db {
             // handle kept on one would keep its file's blocks past the
             // merge that retires it.
             self.loose_runs.clear();
+            // And every commit is durable. A drain that failed leaves the
+            // count of those no sync covered as it stood, for the commit
+            // `SyncPolicy::EveryN` syncs at.
+            self.unsynced = 0;
         }
         sealed
     }
@@ -1913,7 +1926,7 @@ impl Db {
             forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
-            forms_at: AtomicUsize::new(usize::MAX),
+            forms_at: AtomicUsize::new(FORMS_AT_NONE),
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
@@ -2213,7 +2226,7 @@ impl Db {
                 forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
-                forms_at: AtomicUsize::new(usize::MAX),
+                forms_at: AtomicUsize::new(FORMS_AT_NONE),
                 forms_complete: std::sync::atomic::AtomicBool::new(false),
                 scans: AtomicU64::new(0),
                 forms_bytes: AtomicUsize::new(0),
@@ -2579,7 +2592,10 @@ impl Db {
     /// did not leaves it where it was.
     pub fn forms_position(&self) -> usize {
         let _op = self.op();
-        self.state().forms_at.load(AtomicOrdering::Acquire)
+        match self.state().forms_at.load(AtomicOrdering::Acquire) {
+            FORMS_AT_NONE => usize::MAX,
+            at => at,
+        }
     }
 
     /// A test's: the slots the reader table has made, its first array's

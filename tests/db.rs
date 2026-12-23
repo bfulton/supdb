@@ -297,6 +297,59 @@ fn a_transaction_is_all_or_nothing_and_sees_its_own_writes() {
     assert!(read_vec(&db, b"y").is_empty());
 }
 
+/// A transaction's put stands in place of every value its key had, the
+/// store's and those staged before it alike, to its own reads, after the
+/// commit and after a reopen; an abort leaves the key as it was. The commit
+/// applies it as the one put it is: above the greatest key, where a put
+/// replaces nothing, it goes to the run of ordered ingest in progress,
+/// which a delete would have closed.
+#[test]
+fn a_transaction_s_put_replaces_every_value_of_its_key() {
+    let d = scratch("txn-put");
+    let all = |db: &Db| read_vec(db, b"k");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    db.append(b"k", b"a");
+    db.append(b"k", b"b");
+    db.commit().unwrap();
+    for commit in [false, true] {
+        let mut tx = db.begin();
+        tx.append(b"k", b"staged");
+        tx.put(b"k", b"c");
+        let mut got = Vec::new();
+        tx.read_all(b"k", vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        assert_eq!(got, vec![b"c".to_vec()], "its own read");
+        assert_eq!(tx.count(b"k").unwrap(), 1);
+        tx.append(b"k", b"d");
+        if commit {
+            tx.commit().unwrap();
+        } else {
+            tx.abort();
+            assert_eq!(all(&db), vec![b"a".to_vec(), b"b".to_vec()], "aborted");
+        }
+    }
+    assert_eq!(all(&db), vec![b"c".to_vec(), b"d".to_vec()], "committed");
+    drop(db);
+    let db = Db::open(&d, common::options()).unwrap();
+    assert_eq!(all(&db), vec![b"c".to_vec(), b"d".to_vec()], "reopened");
+    drop(db);
+
+    let d = scratch("txn-put-run");
+    let opts = Options {
+        direct_puts: true,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    db.append(b"k1", b"v1");
+    db.commit().unwrap();
+    assert!(db.runs_unsynced().0.is_some(), "premise: a run open");
+    let mut tx = db.begin();
+    tx.put(b"k2", b"v2");
+    tx.commit().unwrap();
+    assert!(db.runs_unsynced().0.is_some(), "the put went to the run");
+    assert_eq!(read_vec(&db, b"k2"), vec![b"v2".to_vec()]);
+}
+
 /// A transaction's reads of its own writes against a model, with reads
 /// drawn among the stagings: the first read indexes what is staged and
 /// every staging after it keeps the index, so a read before any staging,
@@ -5825,7 +5878,7 @@ fn a_wal_header_torn_by_power_loss_opens_and_is_rewritten() {
     // written and not synced -- nothing in it has, until the first commit
     // into it. A power loss there leaves a prefix of the header, and the
     // store must open on its segments alone, then write a whole header
-    // before appending. The crash experiment tears exactly this in a third
+    // before appending, page 0's behind the file's own. The crash experiment tears exactly this in a third
     // of its trials; this is the one-shot version.
     let d = scratch("torn-header");
     let opts = Options {
@@ -5856,7 +5909,8 @@ fn a_wal_header_torn_by_power_loss_opens_and_is_rewritten() {
     }
     db.flush().unwrap();
     drop(db);
-    for (round, cut) in [0u64, 1, 3, 7].into_iter().enumerate() {
+    // Inside the file's own header, at its end, and inside page 0's.
+    for (round, cut) in [0u64, 1, 3, 7, 8, 9, 23].into_iter().enumerate() {
         let live = newest_wal(&d);
         assert_eq!(
             std::fs::metadata(&live).unwrap().len(),
@@ -12126,7 +12180,13 @@ fn a_resumed_scan_takes_back_what_its_walk_counted_and_no_more() {
         hit.wrapping_sub(hit0),
         tried - tried0
     );
+    // Each walk, the ones resumed among them, went over a block, said to
+    // the store 32 at a time, and the rest when the handle goes.
+    let walks = scans + (r.window_resumes() - resumes0) as u64;
+    assert!(walks % 32 > 0, "premise: some not said yet: {walks}");
+    assert_eq!(db.blocks_walked(), walks - walks % 32);
     drop(r);
+    assert_eq!(db.blocks_walked(), walks, "a block a walk");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }

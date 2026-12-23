@@ -280,12 +280,13 @@ fn a_run_behind_frames_that_are_gone_is_not_served() {
     let (wal, _, written) = db.wal_durable();
     assert!(written > 8, "the log holds the three frames");
     db.crash();
-    // The log's unsynced tail, lost: everything behind its header.
+    // The log's unsynced tail, lost: everything behind its own header, page
+    // 0's with it.
     let f = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
     f.set_len(8).unwrap();
     drop(f);
 
-    let db = Db::open(&d, buffered()).unwrap();
+    let mut db = Db::open(&d, buffered()).unwrap();
     for b in 11..14 {
         assert!(
             !holds(&db, b),
@@ -296,6 +297,11 @@ fn a_run_behind_frames_that_are_gone_is_not_served() {
         assert!(values(&db, &key(10 * BATCH + i)).is_empty());
     }
     assert!(begun_runs(&d).is_empty(), "the run is still there");
+    // And the log goes on from a header written whole.
+    logged_batch(&mut db, 20);
+    drop(db);
+    let db = Db::open(&d, buffered()).unwrap();
+    assert!(!values(&db, &key(980 * BATCH)).is_empty());
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1944,14 +1950,14 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
     db.commit().unwrap();
     assert_eq!(db.runs_unsynced().0, Some(true), "the batch opened no run");
     db.crash();
-    // The crash a machine makes of it: the log's frames gone, the run's
-    // file whole.
+    // The crash a machine makes of it: the log's frames gone, both of its
+    // file's headers kept, the run's file whole.
     for w in names(&d, "wal-") {
         std::fs::OpenOptions::new()
             .write(true)
             .open(d.join(w))
             .unwrap()
-            .set_len(8)
+            .set_len(8 + 16)
             .unwrap();
     }
     let db = match Db::open(&d, inline(buffered())) {

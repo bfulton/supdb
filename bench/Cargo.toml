@@ -94,7 +94,7 @@ snap = { version = "1", optional = true }
 # every example and test binary -- not the codec the engine ships, and the
 # decode is the largest fixed cost of a read from the z form. The cross-check
 # is the feature below.
-lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 
 [build-dependencies]
 # For FASTER's C++ store and its shim (`vendor/faster`), for LZAV under
@@ -171,8 +171,11 @@ required-features = ["codecs"]
 # Cargo takes profiles from the root of the workspace being built, which is
 # this manifest, so the engine's own [profile.release] is ignored here and
 # cargo says so on every build. Every setting that decides code generation
-# is repeated -- opt-level 3, fat LTO, one codegen unit -- so what is
-# measured is what a user gets. Debug info is the one that differs on
+# is repeated -- opt-level 3, fat LTO, one codegen unit. What is measured is
+# the engine as a program with this profile and `.cargo/config.toml`'s
+# machine level builds it. A program that takes the engine as a dependency
+# builds it under its own profile, which cargo's defaults make sixteen
+# codegen units, no LTO and the baseline machine (docs/rust.md, *Building*). Debug info is the one that differs on
 # purpose: the engine asks for all of it, this asks for line tables, which
 # is what a profiler needs to name a frame. Neither changes a byte of Rust;
 # in the C and C++ the comparators are built from, `cc` takes debug info as

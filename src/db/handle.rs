@@ -1165,6 +1165,10 @@ pub struct Db {
     /// seal in the same commit chooses the next table by (`seal_live`).
     pub(super) share_seen: u64,
     pub(super) share_wrote: bool,
+    /// Whether the seal the look at the handles made has dropped the batch
+    /// staged behind it (`Db::share`, `Db::note_dropped`): the commit that
+    /// looked answers that failure itself (`share_look_failed`).
+    pub(super) look_dropped: bool,
     /// A shared table has been frozen since `max_key` was last brought up
     /// to the store (`refresh_max_key`): a handle's write, and the
     /// writer's own into a shared table, moves no `max_key`, so the keys
@@ -1191,6 +1195,11 @@ pub struct Db {
     /// which goes with the batch it was part of where that batch is
     /// dropped (`rollback`); any other error kept there is answered.
     pub(super) pending_refusal: bool,
+    /// The log is still to say that a run of ordered ingest closed
+    /// unsynced before its next frame (`Db::say_loose_run`): the step was
+    /// refused, its failure or one before it is in `pending_err`, and the
+    /// call that answers that makes the step again.
+    pub(super) run_unsaid: bool,
     /// The store's kept failure, as its answer (`kept_answer`): the first
     /// error after which the device may not hold what the store told it
     /// to. The writer's own -- a failed fdatasync or fsync of the log (the
@@ -1247,9 +1256,12 @@ pub struct Db {
     /// and before the first the commits the open replayed from files of
     /// the log it did not sync (`Db::open`): read back is not synced.
     pub(super) unsynced: u32,
-    /// The sequence below which every commit was durable when a `flush`
-    /// last returned: its segments named by a slot on the device. Beside
-    /// the log's own (`Wal::durable`), what a mark says (`cipher_mark`).
+    /// The sequence below which every commit was durable when a `flush` or
+    /// a `sync` last returned, and before the first the caller's own word
+    /// for it, the mark the open was held to (`StoreCipher::expect`).
+    /// Beside the log's own (`Wal::durable`), which an open starts at what
+    /// the files name and not at where its replay ended, what a mark says
+    /// (`cipher_mark`).
     pub(super) flushed: u64,
     /// The sequence the last commit with no frames ended at
     /// (`Options::held_frames` off): that commit and every one before it
@@ -1991,6 +2003,10 @@ impl Drop for Reader {
         // segment work, gone quiet with only snapshots' pins holding what
         // waits, sleeps with no deadline on that sweep.
         self.release();
+        // The blocks its scans walked and it had not said yet.
+        if self.walked.get() > 0 {
+            self.say_walked();
+        }
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
         }
@@ -2723,12 +2739,52 @@ impl Reader {
 
     #[cold]
     pub(super) fn take_back_fs(&self) -> &FormsState {
-        let fs = self.shared.upkeep.take_back();
-        // SAFETY: as in `fs`: the cell is empty, so nothing borrows it.
-        unsafe {
-            *self.fs.0.get() = Some(fs);
-            (*self.fs.0.get()).as_ref().expect("just put back")
+        if let Some(p) = self.bring_fs_home() {
+            // Not beside a panic this thread is unwinding with, where a
+            // second one aborts.
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(p);
+            }
         }
+        // SAFETY: as in `fs`: filled above.
+        unsafe { (*self.fs.0.get()).as_ref().expect("just put back") }
+    }
+
+    /// This handle's upkeep taken back from the upkeep thread, which has
+    /// it, and the panic of a pass that unwound.
+    pub(super) fn bring_fs_home(&self) -> Option<ThreadPanic> {
+        let (fs, unwound) = self.shared.upkeep.take_back();
+        if unwound.is_some() {
+            self.upkeep_unwound(fs);
+            return unwound;
+        }
+        // SAFETY: as in `fs`: the cell is empty, so nothing borrows it.
+        unsafe { *self.fs.0.get() = Some(fs) };
+        None
+    }
+
+    /// The upkeep a pass that panicked left, `half` done, given up for
+    /// one with no forms and no keys, as an open's is: a write the pass
+    /// had taken off the log and not filed is in none of what it holds.
+    /// The forms it published are marked as every reader's own to build
+    /// (`forms_drop_all`), and its builder ahead, whose list of the writes
+    /// since it began may lack the same ones, is ended. Whether the forms
+    /// are given up on the scans' reading stays as it was, since the state
+    /// and the writer's own flag say it too.
+    #[cold]
+    #[inline(never)]
+    fn upkeep_unwound(&self, half: FormsState) {
+        let fs = FormsState::new();
+        fs.forms_off.set(half.forms_off.get());
+        // SAFETY: as in `fs`: the cell is empty, so nothing borrows it.
+        unsafe { *self.fs.0.get() = Some(fs) };
+        if let Some(a) = half.ahead.borrow_mut().take() {
+            // Its own panic, if it had one, gives way to the pass's.
+            let _ = self.end_builder(a);
+        }
+        drop(half);
+        let _e = self.entered();
+        self.forms_drop_all(false);
     }
 
     /// Whether this handle holds its upkeep: false only for the writer's
@@ -2766,6 +2822,7 @@ impl Reader {
     /// read it: all of it for the writer, to the named commit on the
     /// upkeep thread, and of a shared table every write that returned
     /// before the call.
+    #[inline(always)]
     pub(super) fn log_end(&self) -> usize {
         self.mem().log_end(self.log_bound.get())
     }

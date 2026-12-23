@@ -66,7 +66,7 @@
 //!   reruns as the same configuration and the same operations with the
 //!   cache off. Unset, no seed has the cache and the draw is not made, so a
 //!   seed's other choices are not those it makes under the three.
-//! - `ZFUZZ_OPTVARY`: set, a seed turns compaction, promotion or the
+//! - `ZFUZZ_OPTVARY=1`: a seed turns compaction, promotion or the
 //!   compact form's block cursor off, each with a chance of 15%; and holds its log in
 //!   the process in a quarter of the seeds (`SyncPolicy::Explicit`,
 //!   `Cfg::hold_small`), dropped at half its reopens and closed at the
@@ -236,7 +236,7 @@
 //!   batch. The summary counts the cuts, those laid torn and those that
 //!   lost a commit, and a range of the gate's length with none of one of
 //!   them fails. No draw of the seed's own moves.
-//! - `ZFUZZ_NOPUT`, `ZFUZZ_NOBURST`: set, no puts, or no ordered bursts.
+//! - `ZFUZZ_NOPUT=1`, `ZFUZZ_NOBURST=1`: no puts, or no ordered bursts.
 //! - `ZFUZZ_SEEDKEY=1`: the store's first write is a key of its own, and
 //!   one goes ahead of every write of the empty key, so that no write of
 //!   the empty key is the first of its memtable.
@@ -266,12 +266,184 @@ mod cutfs;
 /// The seeds a run with no range takes: few, because the test lives in the gate.
 const DEFAULT_SEEDS: u64 = 4;
 
+/// What a switch takes.
+enum Takes {
+    /// `1`, or `0` or nothing for off.
+    Flag,
+    Number,
+    /// Numbers up to this one, a comma between two, one at least.
+    Numbers(u64),
+    Word(&'static [&'static str]),
+    /// A key in hex, the empty one included.
+    Hex,
+}
+
+/// Every switch of this file.
+const SWITCHES: &[(&str, Takes)] = &[
+    ("ZFUZZ_AUTOCACHE", Takes::Flag),
+    ("ZFUZZ_CACHE", Takes::Word(&["1", "all", "off"])),
+    ("ZFUZZ_CENSUS", Takes::Flag),
+    ("ZFUZZ_CIPHER", Takes::Flag),
+    ("ZFUZZ_CIPHERCACHE", Takes::Number),
+    ("ZFUZZ_CONVERT", Takes::Flag),
+    ("ZFUZZ_FORMSOFF", Takes::Flag),
+    ("ZFUZZ_FROM", Takes::Number),
+    ("ZFUZZ_HEADSFLIP", Takes::Flag),
+    ("ZFUZZ_HISTORY", Takes::Hex),
+    ("ZFUZZ_KEEPONE", Takes::Flag),
+    ("ZFUZZ_KEYCHECK", Takes::Flag),
+    ("ZFUZZ_MERGEPAR", Takes::Number),
+    ("ZFUZZ_NOBURST", Takes::Flag),
+    ("ZFUZZ_NOPUT", Takes::Flag),
+    ("ZFUZZ_ONEFILE", Takes::Flag),
+    ("ZFUZZ_OPS", Takes::Number),
+    ("ZFUZZ_OPTVARY", Takes::Flag),
+    ("ZFUZZ_PIN_CFG", Takes::Number),
+    ("ZFUZZ_POWER", Takes::Word(&["0", "1"])),
+    ("ZFUZZ_RECYCLE", Takes::Flag),
+    ("ZFUZZ_ROLLBACK", Takes::Flag),
+    ("ZFUZZ_SCANEVERY", Takes::Flag),
+    ("ZFUZZ_SEEDKEY", Takes::Flag),
+    ("ZFUZZ_SEEDS", Takes::Numbers(u64::MAX)),
+    ("ZFUZZ_SETTLEBUILDS", Takes::Flag),
+    ("ZFUZZ_SETTLELATE", Takes::Flag),
+    ("ZFUZZ_SHAPES", Takes::Numbers(KEY_SHAPES as u64 - 1)),
+    ("ZFUZZ_SHARE", Takes::Word(&["1", "all"])),
+    ("ZFUZZ_SNAPS", Takes::Flag),
+    ("ZFUZZ_SPARSE", Takes::Flag),
+    ("ZFUZZ_STRIDE", Takes::Flag),
+    ("ZFUZZ_SYNCVARY", Takes::Flag),
+    ("ZFUZZ_TO", Takes::Number),
+    ("ZFUZZ_TRACE", Takes::Flag),
+    ("ZFUZZ_VERBOSE", Takes::Flag),
+    ("ZFUZZ_ZPAGES", Takes::Flag),
+];
+
+/// The numbers of a list, or none where a part of it is not one.
+fn numbers(v: &str) -> Option<Vec<u64>> {
+    v.split(',').map(|x| x.trim().parse().ok()).collect()
+}
+
+/// Why a switch set so is refused: a range that ran without what it was
+/// asked for would be green and say nothing.
+fn refused(name: &str, v: &str) -> Option<String> {
+    let Some((_, takes)) = SWITCHES.iter().find(|(n, _)| *n == name) else {
+        return Some(format!("{name}: no switch of the fuzz"));
+    };
+    let (ok, want) = match takes {
+        Takes::Flag => (matches!(v, "" | "0" | "1"), "1 or 0".into()),
+        Takes::Number => (v.parse::<u64>().is_ok(), "a number".into()),
+        Takes::Numbers(most) => (
+            numbers(v).is_some_and(|l| l.iter().all(|n| n <= most)),
+            format!("numbers up to {most}, a comma between two"),
+        ),
+        Takes::Word(of) => (of.contains(&v), of.join(" or ")),
+        Takes::Hex => (unhex(v).is_some(), "a key in hex".into()),
+    };
+    (!ok).then(|| format!("{name}={v}: it takes {want}"))
+}
+
+/// A switch's value where it is set, one its row takes: every range asks
+/// `known_switches` first.
+fn switch(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name).ok().and_then(|v| v.parse().ok())
+    switch(name).map(|v| v.parse().expect("a number"))
 }
 
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v == "1")
+    switch(name).as_deref() == Some("1")
+}
+
+/// Refuses a range whose environment names a switch this file has not, or
+/// gives one a value it does not take.
+fn known_switches() {
+    let why: Vec<String> = std::env::vars_os()
+        .filter_map(|(n, v)| Some((n.into_string().ok()?, v)))
+        .filter(|(n, _)| n.starts_with("ZFUZZ_"))
+        .filter_map(|(n, v)| refused(&n, &v.to_string_lossy()))
+        .collect();
+    assert!(why.is_empty(), "{}", why.join("\n"));
+}
+
+#[test]
+fn a_switch_takes_what_its_row_says_and_nothing_else() {
+    let takes = [
+        ("CIPHER", "1"),
+        ("CIPHER", "0"),
+        ("OPTVARY", ""),
+        ("FROM", "7"),
+        ("SEEDS", "3, 4"),
+        ("SHAPES", "0,9"),
+        ("CACHE", "off"),
+        ("SHARE", "all"),
+        ("POWER", "0"),
+        ("HISTORY", ""),
+        ("HISTORY", "00ff"),
+    ];
+    for (n, v) in takes {
+        assert_eq!(refused(&format!("ZFUZZ_{n}"), v), None);
+    }
+    let not = [
+        ("CIPHERS", "1"),
+        ("CIPHER", "true"),
+        ("OPTVARY", "2"),
+        ("FROM", "x"),
+        ("FROM", ""),
+        ("SEEDS", "abc"),
+        ("SEEDS", ""),
+        ("SEEDS", "3,x"),
+        ("SHAPES", "10"),
+        ("CACHE", "al"),
+        ("SHARE", "al"),
+        ("POWER", "off"),
+        ("HISTORY", "0g"),
+    ];
+    for (n, v) in not {
+        let why = refused(&format!("ZFUZZ_{n}"), v).unwrap_or_else(|| panic!("{n}={v} is taken"));
+        assert!(why.contains(n), "{why}");
+    }
+}
+
+/// A row nobody reads would be a switch taken and not followed, and a read
+/// past `switch` one no row holds.
+#[test]
+fn every_switch_is_read_and_read_through_its_row() {
+    let text = include_str!("fuzz.rs");
+    for (n, takes) in SWITCHES {
+        let by = |f: &str| text.contains(&format!("{f}(\"{n}\")"));
+        let read = match takes {
+            Takes::Flag => by("env_flag"),
+            Takes::Number => by("env_u64"),
+            _ => by("switch") && !by("env_flag") && !by("env_u64"),
+        };
+        assert!(read, "{n} is not read as its row has it");
+    }
+    assert_eq!(text.matches(concat!("env::", "var(\"")).count(), 0);
+}
+
+/// The ranges themselves refuse, each as a run of its own.
+#[test]
+fn a_range_with_a_switch_it_does_not_take_is_red() {
+    for range in ["fuzz_range", "concurrent_range"] {
+        for (n, v, why) in [
+            ("ZFUZZ_CIPHERS", "1", "no switch of the fuzz"),
+            ("ZFUZZ_CACHE", "al", "it takes 1 or all or off"),
+            ("ZFUZZ_TO", "0", "no seed"),
+        ] {
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            for (set, _) in SWITCHES {
+                run.env_remove(set);
+            }
+            let out = run.args([range, "--exact"]).env(n, v).output().unwrap();
+            let said = [out.stdout, out.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            assert!(!out.status.success(), "{range} with {n}={v} is green");
+            assert!(said.contains(why), "{range}, {n}={v}: {said}");
+        }
+    }
 }
 
 /// Whether the `z` store is kept in one file (`ZFUZZ_ONEFILE`).
@@ -289,9 +461,9 @@ fn keycheck_on() -> bool {
 /// `ZFUZZ_SHARE`: 0 unset, 1 where the seed's own draws hold its log with
 /// no frames, 2 with every seed made to.
 fn share_mode() -> u8 {
-    match std::env::var("ZFUZZ_SHARE").as_deref() {
-        Ok("1") => 1,
-        Ok("all") => 2,
+    match switch("ZFUZZ_SHARE").as_deref() {
+        Some("1") => 1,
+        Some("all") => 2,
         _ => 0,
     }
 }
@@ -736,8 +908,7 @@ impl StrideSteer {
             (0..2 + rng.below(3))
                 .map(|_| Op::Append(k.clone(), self.value(rng)))
                 .collect()
-        } else if r < self.delete + self.multi + self.append || std::env::var("ZFUZZ_NOPUT").is_ok()
-        {
+        } else if r < self.delete + self.multi + self.append || env_flag("ZFUZZ_NOPUT") {
             vec![Op::Append(k, self.value(rng))]
         } else {
             vec![Op::Put(k, self.value(rng))]
@@ -774,15 +945,15 @@ fn cache_asked(rng: &mut Rng, want_cache: bool) -> bool {
         return false;
     }
     let drawn = rng.chance(20);
-    match std::env::var("ZFUZZ_CACHE").as_deref() {
-        Ok("all") => true,
-        Ok("off") => false,
+    match switch("ZFUZZ_CACHE").as_deref() {
+        Some("all") => true,
+        Some("off") => false,
         _ => drawn,
     }
 }
 
 fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
-    let vary = std::env::var("ZFUZZ_OPTVARY").is_ok();
+    let vary = env_flag("ZFUZZ_OPTVARY");
     let mut side = Rng::new(rng.0 ^ 0x9017_7A27_0000_0001);
     // The third is the draw `zpages_scan_admit` took, kept so that the
     // draws after it stand.
@@ -874,29 +1045,29 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         ops: 600 + rng.below(1800),
         keys: 40 + rng.below(500),
         big: rng.chance(25),
-        compact: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
-        promote: !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15)),
+        compact: !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15)),
+        promote: !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15)),
         raw_tails: {
             // The draws the checked views, the memo asked first and the
             // block's one cursor took (`Options::zpages_trusted_views`,
             // `Options::zpages_memo_first`, `Options::zpages_block_cursor`,
             // gone), kept so that no seed's draws after them move.
-            let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15);
-            let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
+            let _ = !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15));
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(15);
+            let _ = !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15));
             // The draws the compressed record coding, the fence's tree and
             // the memo's victim hint took (`Options::zpages_record_coding`,
             // `Options::zpages_fence_tree`, `Options::zpages_memo_ahead`,
             // gone), kept so that no seed's draws after them move.
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
-            let _ = !(std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(15));
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(25);
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(25);
+            let _ = !(env_flag("ZFUZZ_OPTVARY") && rng.chance(15));
             // The draws the start cache and the stored-whole form took
             // (`Options::scan_start_cache`, `Options::zpages_store_all`,
             // gone), kept so that no seed's draws after them move.
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
-            let _ = std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25);
-            std::env::var("ZFUZZ_OPTVARY").is_ok() && rng.chance(25)
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(25);
+            let _ = env_flag("ZFUZZ_OPTVARY") && rng.chance(25);
+            env_flag("ZFUZZ_OPTVARY") && rng.chance(25)
         },
         point_part: !(vary && part_off),
         point_keys: !(vary && keys_off),
@@ -1125,13 +1296,16 @@ fn count_tailed(st: &mut Stats, db: &Db, dir: &std::path::Path) {
         .unwrap_or(0);
 }
 
+/// The shapes a key of a pool is drawn in.
+const KEY_SHAPES: usize = 10;
+
 fn key_pool(rng: &mut Rng, n: usize) -> Vec<Vec<u8>> {
     let mut set: BTreeSet<Vec<u8>> = BTreeSet::new();
     let shapes = 1 + rng.below(3);
-    let allowed: Vec<usize> = std::env::var("ZFUZZ_SHAPES")
-        .ok()
-        .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
-        .unwrap_or_else(|| (0..10).collect());
+    let allowed: Vec<usize> = switch("ZFUZZ_SHAPES")
+        .and_then(|v| numbers(&v))
+        .map(|l| l.into_iter().map(|n| n as usize).collect())
+        .unwrap_or_else(|| (0..KEY_SHAPES).collect());
     let chosen: Vec<usize> = (0..shapes)
         .map(|_| allowed[rng.below(allowed.len())])
         .collect();
@@ -1336,7 +1510,7 @@ fn counts_of(d: &Db) -> [u64; 10] {
 /// Whether a seed's crashes are power cuts through the tests' file layer
 /// (`tests/cutfs`): on Linux, unless `ZFUZZ_POWER=0`.
 fn power_on() -> bool {
-    cfg!(target_os = "linux") && std::env::var("ZFUZZ_POWER").as_deref() != Ok("0")
+    cfg!(target_os = "linux") && switch("ZFUZZ_POWER").as_deref() != Some("0")
 }
 
 /// The steps of the file layer past an arming at which a cut may come,
@@ -2119,14 +2293,25 @@ fn drop_batch(
         }
         _ => {
             let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
-            let which = rng.below(3);
+            let which = rng.below(4);
             for d in [&mut *z, &mut *r] {
-                match which {
-                    0 => d.append(&long, b"x"),
-                    1 => d.put(&long, b"x"),
-                    _ => d.delete(&long),
-                }
-                match d.commit() {
+                let answer = match which {
+                    3 => {
+                        let mut tx = d.begin();
+                        tx.append(b"", b"x");
+                        tx.put(&long, b"x");
+                        tx.commit()
+                    }
+                    _ => {
+                        match which {
+                            0 => d.append(&long, b"x"),
+                            1 => d.put(&long, b"x"),
+                            _ => d.delete(&long),
+                        }
+                        d.commit()
+                    }
+                };
+                match answer {
                     Err(e) if e.kind() == supdb::ErrorKind::Refused => {}
                     other => {
                         return Err(format!(
@@ -3684,11 +3869,8 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
         let (n, h) = log_hash();
         eprintln!("seed {seed}: record {n} entries, draws hash {h:016x}");
     }
-    if let Ok(hex) = std::env::var("ZFUZZ_HISTORY") {
-        match unhex(&hex) {
-            Some(k) => eprintln!("HISTORY seed {seed} {}", history(&k)),
-            None => eprintln!("ZFUZZ_HISTORY={hex} is not a key in hex"),
-        }
+    if let Some(k) = switch("ZFUZZ_HISTORY").and_then(|h| unhex(&h)) {
+        eprintln!("HISTORY seed {seed} {}", history(&k));
     }
     match run {
         Ok(Ok(st)) => Ok(st),
@@ -3911,7 +4093,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                     }
                 }
                 53..=60 => write(Op::Delete(k.clone()), &mut staged, &mut z, &mut r),
-                61..=65 if std::env::var("ZFUZZ_NOPUT").is_err() => {
+                61..=65 if !env_flag("ZFUZZ_NOPUT") => {
                     let v = value(&mut rng, step, cfg.big);
                     write(Op::Put(k.clone(), v), &mut staged, &mut z, &mut r);
                 }
@@ -4202,7 +4384,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                         note_event("zpages settle z", &z, &r);
                     }
                 }
-                95..=104 if std::env::var("ZFUZZ_NOBURST").is_err() => {
+                95..=104 if !env_flag("ZFUZZ_NOBURST") => {
                     // An ordered burst: keys above the store's greatest, a
                     // direct run with markers in its record region.
                     let n = 5 + rng.below(80);
@@ -4726,15 +4908,14 @@ fn fuzz_range_under_a_cipher_with_the_compact_form() {
 }
 
 fn run_range() {
+    known_switches();
     let from = env_u64("ZFUZZ_FROM").unwrap_or(0);
     let to = env_u64("ZFUZZ_TO").unwrap_or(from + DEFAULT_SEEDS);
-    let want_cache =
-        std::env::var("ZFUZZ_CACHE").is_ok_and(|v| matches!(v.as_str(), "1" | "all" | "off"));
+    let want_cache = switch("ZFUZZ_CACHE").is_some();
     let verbose = env_flag("ZFUZZ_VERBOSE");
-    let list: Option<Vec<u64>> = std::env::var("ZFUZZ_SEEDS")
-        .ok()
-        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+    let list = switch("ZFUZZ_SEEDS").and_then(|v| numbers(&v));
     let seeds: Vec<u64> = list.unwrap_or_else(|| (from..to).collect());
+    assert!(!seeds.is_empty(), "no seed from {from} to {to}");
     if env_flag("ZFUZZ_STRIDE") {
         assert!(
             env_flag("ZFUZZ_ZPAGES"),
@@ -4977,7 +5158,7 @@ fn run_range() {
     // and none long enough for such a name.
     if bad.is_empty()
         && ran >= 100
-        && std::env::var("ZFUZZ_SHAPES").is_err()
+        && switch("ZFUZZ_SHAPES").is_none()
         && (tailed[0] == 0 || (tailed[1] == 0 && !stride_on()))
     {
         bad.push(format!(
@@ -5509,8 +5690,10 @@ const STRIDE_PAD: usize = 8;
 
 #[test]
 fn concurrent_range() {
+    known_switches();
     let from = env_u64("ZFUZZ_FROM").unwrap_or(0);
     let to = env_u64("ZFUZZ_TO").unwrap_or(from + 3);
+    assert!(from < to, "no seed from {from} to {to}");
     let ops = env_u64("ZFUZZ_OPS").unwrap_or(4000) as usize;
     let snaps = env_flag("ZFUZZ_SNAPS");
     if env_flag("ZFUZZ_STRIDE") {

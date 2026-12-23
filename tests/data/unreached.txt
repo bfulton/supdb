@@ -214,7 +214,6 @@ src/db.rs	impl<'a>PartReader<'a>::fn cursor_at	6	untested
 src/db.rs	fn thread_runq	5	untested
 src/db.rs	impl CachedBlock::fn emits_as::fn live	5	untested
 src/db.rs	impl Db::fn history_reach	5	untested
-src/db.rs	impl Db::fn share_look_failed	5	untested
 src/db.rs	impl Db::fn wal_owed	5	untested
 src/db.rs	impl Maint::fn publish_segs_with	5	untested
 src/db.rs	impl Maint::fn z_drive	5	untested
@@ -478,7 +477,6 @@ src/db.rs	impl Db::fn zpage_left_seals_held	1	untested
 src/db.rs	impl Drop for Reader::fn drop	1	untested
 src/db.rs	impl Drop for State::fn drop	1	untested
 src/db.rs	impl HelperSeams::fn sync	1	untested
-src/db.rs	impl Lend::fn take_back	1	failure	the lent upkeep's panic resumed on the writer: no test panics the upkeep inside a lend
 src/db.rs	impl Maint::fn apply_promotion	1	untested
 src/db.rs	impl Maint::fn drain_round	1	untested
 src/db.rs	impl Maint::fn fall_asleep	1	untested
