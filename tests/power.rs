@@ -2817,6 +2817,180 @@ fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
     }
 }
 
+/// An open that refuses leaves every file as it found it where the kernel
+/// keeps the files' pages, which a sound store's open copies: a slot of a
+/// newer release, a segment the slot names that is not there, a log file the
+/// slot needs that is not there. Every name, each file's inode and its bytes.
+#[test]
+fn a_refused_open_leaves_files_whose_pages_are_held_as_it_found_them() {
+    use std::os::unix::fs::MetadataExt;
+    for (form, o) in forms() {
+        for harm in ["none", "newer", "segment", "log"] {
+            let tag = format!("refused-held-{form}-{harm}");
+            let d = scratch(&tag);
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, o.clone()).unwrap();
+            for b in 0..40u32 {
+                for j in 0..20u32 {
+                    let k = format!("k{:06}", (j * 7919 + b * 31) % 100_000);
+                    db.put(k.as_bytes(), &[b as u8; 60]);
+                }
+                db.commit().unwrap();
+            }
+            db.flush().and_then(|()| db.settle()).unwrap();
+            db.put(b"in the log", b"v");
+            db.commit().unwrap();
+            db.crash();
+            let starts = |p: &[&str]| -> Vec<PathBuf> {
+                let of = |n: &String| p.iter().any(|p| n.starts_with(p)) && !n.contains(".tmp");
+                names(&d)
+                    .into_iter()
+                    .filter(of)
+                    .map(|n| d.join(n))
+                    .collect()
+            };
+            match harm {
+                "newer" => {
+                    for p in starts(&["manifest"]) {
+                        let mut b = std::fs::read(&p).unwrap();
+                        b[7] += 1;
+                        std::fs::write(&p, b).unwrap();
+                    }
+                }
+                "segment" if form.contains("one") => {
+                    std::fs::remove_file(d.join("store.one")).unwrap()
+                }
+                "segment" => {
+                    for p in starts(&["par-", "seg-", "pcs-", "x-"]) {
+                        std::fs::remove_file(p).unwrap();
+                    }
+                }
+                "log" => {
+                    for p in starts(&["wal-"]) {
+                        std::fs::remove_file(p).unwrap();
+                    }
+                }
+                _ => {}
+            }
+            let found = || -> Vec<(String, u64, Vec<u8>)> {
+                names(&d)
+                    .into_iter()
+                    .map(|n| {
+                        let p = d.join(&n);
+                        let ino = std::fs::metadata(&p).unwrap().ino();
+                        (n, ino, std::fs::read(&p).unwrap())
+                    })
+                    .collect()
+            };
+            let before = found();
+            s.keep_pages();
+            match Db::open(&d, o.clone()) {
+                Ok(db) => {
+                    assert_eq!(harm, "none", "{tag}: opened");
+                    assert_eq!(read_vec(&db, b"in the log"), [b"v".to_vec()], "{tag}");
+                    drop(db);
+                    let made = |n: &str| {
+                        let ino = |l: &[(String, u64, Vec<u8>)]| {
+                            l.iter().find(|f| f.0.starts_with(n)).map(|f| f.1)
+                        };
+                        ino(&found()) != ino(&before)
+                    };
+                    assert!(made("manifest"), "{tag}: premise: a held file is copied");
+                }
+                Err(e) => {
+                    assert_ne!(harm, "none", "{tag}: {e}");
+                    let after = found();
+                    let what = |l: &[(String, u64, Vec<u8>)]| -> Vec<(String, u64)> {
+                        l.iter().map(|f| (f.0.clone(), f.1)).collect()
+                    };
+                    assert_eq!(what(&after), what(&before), "{tag}: {e}");
+                    assert!(after == before, "{tag}: a file's bytes moved: {e}");
+                }
+            }
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A slot that reads otherwise once its held file is copied is not the slot
+/// the open decided by: the open refuses, and the files it decided on stand
+/// for the next. A device that took less of the copy than was written stands
+/// for a kernel that let a page go between the read and the copy.
+#[test]
+fn a_held_slot_that_reads_otherwise_once_copied_is_refused() {
+    for (form, o) in forms() {
+        let d = scratch(&format!("held-otherwise-{form}"));
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for i in 0..50 {
+            db.put(&key(i), &val(i));
+            db.commit().unwrap();
+        }
+        db.flush().unwrap();
+        db.crash();
+        s.keep_pages();
+        let hit = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let seen = hit.clone();
+        s.before_sync(std::sync::Arc::new(move |_: &str, p: &Path| {
+            if !p.to_string_lossy().ends_with("-held.tmp") {
+                return;
+            }
+            let slot = std::fs::read(p).is_ok_and(|b| b.starts_with(b"SUPDBMA"));
+            let mut hit = seen.lock().unwrap();
+            if slot && !std::mem::replace(&mut *hit, true) {
+                let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+                f.set_len(9).unwrap();
+            }
+        }));
+        let e = Db::open(&d, o.clone()).err().expect("the open refuses");
+        assert!(*hit.lock().unwrap(), "{form}: premise: a slot's copy cut");
+        assert!(e.to_string().contains("read otherwise"), "{form}: {e}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A held log file is copied to a new one, and its guard is a name of the
+/// file it was, without what is committed from here: the guard goes, and a
+/// file that lost its name is not given back an older one's bytes.
+#[test]
+fn a_held_log_files_guard_goes_with_the_file_it_was_made_for() {
+    use std::os::unix::fs::MetadataExt;
+    for (form, o) in forms() {
+        let d = scratch(&format!("held-guard-{form}"));
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        db.put(b"a", b"1");
+        db.commit().unwrap();
+        db.crash();
+        let logs: Vec<String> = names(&d)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-"))
+            .collect();
+        for n in &logs {
+            std::fs::hard_link(d.join(n), d.join(format!("{n}.guard"))).unwrap();
+        }
+        sync_dir(&d);
+        let s = cutfs::watch(&[&d]);
+        s.keep_pages();
+        let ino = |n: &str| std::fs::metadata(d.join(n)).map(|m| m.ino()).ok();
+        let was = ino(&logs[0]);
+        let mut db = Db::open(&d, o.clone()).unwrap();
+        assert_ne!(ino(&logs[0]), was, "{form}: premise: the file copied");
+        for n in &logs {
+            let guard = ino(&format!("{n}.guard"));
+            assert!(guard.is_none() || guard == ino(n), "{form}: {n}");
+        }
+        db.put(b"b", b"2");
+        db.commit().unwrap();
+        db.crash();
+        let db = Db::open(&d, o.clone()).unwrap();
+        assert_eq!(read_vec(&db, b"b"), [b"2".to_vec()], "{form}");
+        drop((db, s));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The same of every slot a seal, a merge, a promotion or a run's close
 /// writes, and of every sync of a run's file, each failed in turn under the
 /// policies whose commits no sync covers: what the open after the failure

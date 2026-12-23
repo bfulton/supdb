@@ -1246,8 +1246,15 @@ impl Db {
         // version 2 or 1, gets both slots rewritten in this version below,
         // since a reader of those versions skips a slot it cannot parse for
         // one it can, and would take the older state for the store.
-        Db::from_device(dir)?;
+        //
+        // The files whose pages the kernel keeps are read as they are, and
+        // copied once the open has decided (`kept`, below).
+        let mut kept = Db::drop_pages(dir)?;
         let (mut slots, mut slot_files) = manifest_read_all(dir)?;
+        let read = |slots: &[Manifest]| -> Vec<(usize, u64)> {
+            slots.iter().map(|m| (m.slot, m.seq)).collect()
+        };
+        let slots_read = read(&slots);
         // Every slot's version, the older one's too: a slot a newer release
         // wrote is refused whichever slot is the newest, before anything
         // below changes the directory.
@@ -1268,10 +1275,17 @@ impl Db {
         // by that read, which the open's own check does not do again
         // (`pending_read`).
         let (skipped, pending_read) = match slots.first() {
-            Some(m) if !m.pending.is_empty() => match Db::pending_whole(dir, &opts, &m.pending)? {
-                true => (false, m.pending.clone()),
-                false => (true, Vec::new()),
-            },
+            Some(m) if !m.pending.is_empty() => {
+                let decided = kept.len();
+                match Db::pending_whole(dir, &opts, &m.pending, &mut kept)? {
+                    true => (false, m.pending.clone()),
+                    false => {
+                        // Swept below, not copied.
+                        kept.truncate(decided);
+                        (true, Vec::new())
+                    }
+                }
+            }
             _ => (false, Vec::new()),
         };
         let passed_over = if skipped {
@@ -1532,11 +1546,6 @@ impl Db {
         if held.is_none() {
             Db::unnamed_refusals(dir, taken, sealed, &live, &on_disk, &listed)?;
         }
-        // And every run of ordered ingest the open will take, walked here
-        // once for all that follows: one whose markers name a commit the
-        // walk does not reach is refused with the others.
-        let ranges = Db::ranges_held(dir, &listed, sealed, &live)?;
-        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live, &ranges)?;
         // What the replay below would refuse, decided here, before the
         // open removes or writes anything: the log walked dry wherever
         // something stands to go or to be written before the replay --
@@ -1546,6 +1555,7 @@ impl Db {
         // and the ranges' are none of theirs.
         let acts = had_pending
             || upgrade
+            || !kept.is_empty()
             || MANIFEST_SLOTS
                 .iter()
                 .any(|n| listed.binary_search_by(|l| l.as_str().cmp(n)).is_err())
@@ -1566,21 +1576,47 @@ impl Db {
         // close, and so is what an open replayed after a process's death,
         // which stays unsynced until then (`loose_wals`).
         let sync_replays = matches!(opts.sync, SyncPolicy::Always);
-        // The log files the walk below finds frames to apply in.
-        let mut replays: Vec<u64> = Vec::new();
-        let dry_walked = Db::log_named_past_runs(
-            dir,
-            &listed,
-            sealed,
-            &live,
-            &ranges,
-            &run_walks,
-            held.is_some(),
-            acts,
-            place,
-            expect_seq,
-            sync_replays.then_some(&mut replays),
-        )?;
+        let walk = |acts: bool| -> Result<_> {
+            // Every run of ordered ingest the open will take, walked here
+            // once for all that follows: one whose markers name a commit the
+            // walk does not reach is refused with the others.
+            let ranges = Db::ranges_held(dir, &listed, sealed, &live)?;
+            let runs = Db::run_refusals(dir, &listed, sealed, &live, &ranges)?;
+            // The log files the walk finds frames to apply in.
+            let mut replays: Vec<u64> = Vec::new();
+            let dry_walked = Db::log_named_past_runs(
+                dir,
+                &listed,
+                sealed,
+                &live,
+                &ranges,
+                &runs,
+                held.is_some(),
+                acts,
+                place,
+                expect_seq,
+                sync_replays.then_some(&mut replays),
+            )?;
+            Ok((ranges, runs, replays, dry_walked))
+        };
+        let mut walked = walk(acts)?;
+        // The files whose pages the kernel keeps, copied now that nothing is
+        // left to refuse. What the open decided on is read again from the
+        // copies: the kernel may have let a page go since, and the copy then
+        // holds what the device does, which a failed writeback made another.
+        if !kept.is_empty() {
+            Db::copy_held(dir, &kept)?;
+            if read(&manifest_read_all(dir)?.0) != slots_read
+                || !Db::pending_whole(dir, &opts, &pending, &mut Vec::new())?
+            {
+                return Err(crate::Error::from(err(
+                    "refused: what the manifest's slots name read otherwise once the files the \
+                     kernel keeps in memory were read from the device; nothing was removed",
+                )));
+            }
+            walked = walk(acts)?;
+        }
+        let (ranges, mut run_walks, replays, dry_walked) = walked;
         // What the walk found the replay will apply is made durable here,
         // before the open removes or writes anything: a sync that fails
         // leaves the directory as found.

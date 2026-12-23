@@ -613,42 +613,64 @@ impl Db {
     }
 
     /// Every file of `dir` whose bytes an open trusts because it reads them,
-    /// and syncs or builds on, taken from the device (`vault::from_device`):
-    /// the manifest's slots, the log's files, the runs of ordered ingest, the
-    /// ranges an open noted and, in the clear, the segments' ordered indexes,
-    /// which are written unsynced (`Options::ord_durable`) and held to their
-    /// checksum once, where the open maps them. A sync or a writeback of any
-    /// may have failed in a life before this one. A segment a slot names is
-    /// none of them: it was named once its fsync had returned, and one named
-    /// before (`Options::manifest_pending`) is asked where it is read back
-    /// (`Db::pending_whole`). Nor is a form file, synced before it has its
-    /// name, or any file of a store in one data file, which a slot lists once
-    /// a sync has covered it. Under a cipher an index is its envelope, and
-    /// each chunk read of it is held to its tag. An index made anew is not
-    /// synced, as it need not be where it is first written: torn, it is
-    /// composed again from its segment (`Seg::open_ord`).
-    pub(super) fn from_device(dir: &Path) -> Result<()> {
+    /// and syncs or builds on, read from the device from here
+    /// (`vault::drop_pages`): the manifest's slots, the log's files, the runs
+    /// of ordered ingest, the ranges an open noted and, in the clear, the
+    /// segments' ordered indexes, which are written unsynced
+    /// (`Options::ord_durable`) and held to their checksum once, where the
+    /// open maps them. A sync or a writeback of any may have failed in a life
+    /// before this one. The names of those whose pages the kernel keeps, for
+    /// the open to copy once it has decided (`Db::copy_held`): a guard whose
+    /// file is not there by the name it gives back.
+    ///
+    /// A segment a slot names is none of them: it was named once its fsync
+    /// had returned, and one named before (`Options::manifest_pending`) is
+    /// asked where it is read back (`Db::pending_whole`). Nor is a form file,
+    /// synced before it has its name, or any file of a store in one data
+    /// file, which a slot lists once a sync has covered it. Under a cipher an
+    /// index is its envelope, and each chunk read of it is held to its tag.
+    pub(super) fn drop_pages(dir: &Path) -> Result<Vec<String>> {
         let clear = vault::under(dir).is_none();
-        for name in vault::names(dir)? {
-            let log = name.starts_with("wal-") && !name.ends_with(".aside");
-            let run = name.starts_with("direct-") && name.ends_with(".tmp");
-            let slot = MANIFEST_SLOTS.contains(&name.as_str());
-            let range = Db::cov_range(&name).is_some();
-            let index = clear && name.ends_with(".oidx");
-            if log || run || slot || range || index {
-                let p = dir.join(&name);
-                let taken = vault::from_device(&p, !index).and_then(|written| match written {
-                    // Which no step after this syncs, written where it lies.
-                    true if range => vault::open(&p)?.sync_data(),
-                    _ => Ok(()),
-                });
-                taken.map_err(|e| {
-                    vault::reworded(
-                        &e,
-                        format!("the open could not take {name} from the device: {e}"),
-                    )
-                })?;
+        let names = vault::names(dir)?;
+        let mut kept = Vec::new();
+        for on_disk in &names {
+            let name = on_disk.strip_suffix(vault::GUARD_SUFFIX);
+            if name.is_some_and(|n| names.iter().any(|m| m == n)) {
+                continue;
             }
+            let name = name.unwrap_or(on_disk);
+            let ours = name.starts_with("wal-") && !name.ends_with(".aside")
+                || name.starts_with("direct-") && name.ends_with(".tmp")
+                || MANIFEST_SLOTS.contains(&name)
+                || Db::cov_range(name).is_some()
+                || clear && name.ends_with(".oidx");
+            if ours && vault::drop_pages(dir.join(on_disk)).map_err(|e| not_taken(on_disk, &e))? {
+                kept.push(name.to_string());
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The files `names`, whose pages the kernel keeps, made anew from what
+    /// the open read of them (`vault::copy_held`), the manifest's slots before
+    /// the files they are held to, each durable but an
+    /// ordered index, which need not be where it is first written either:
+    /// torn, it is composed again from its segment (`Seg::open_ord`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn copy_held(dir: &Path, names: &[String]) -> Result<()> {
+        let (slots, others): (Vec<&String>, Vec<&String>) = names
+            .iter()
+            .partition(|n| MANIFEST_SLOTS.contains(&n.as_str()));
+        for name in slots.into_iter().chain(others) {
+            let p = dir.join(name);
+            vault::copy_held(&p, !name.ends_with(".oidx"))
+                .and_then(|written| match written {
+                    // Which no step after this syncs, written where it lies.
+                    true if Db::cov_range(name).is_some() => vault::open(&p)?.sync_data(),
+                    _ => Ok(()),
+                })
+                .map_err(|e| not_taken(name, &e))?;
         }
         Ok(())
     }
@@ -662,12 +684,22 @@ impl Db {
     /// (`ErrorKind::Unsupported`); an unnamed one of such flags is swept as
     /// any unnamed segment is (`unnamed_refusals`), its records in the log
     /// or in the segments a slot names.
-    pub(super) fn pending_whole(dir: &Path, opts: &Options, names: &[String]) -> Result<bool> {
+    ///
+    /// Those whose pages the kernel keeps are added to `kept`
+    /// (`Db::drop_pages`).
+    pub(super) fn pending_whole(
+        dir: &Path,
+        opts: &Options,
+        names: &[String],
+        kept: &mut Vec<String>,
+    ) -> Result<bool> {
         let mut whole = true;
         // Not their ordered indexes, which an open makes again from the
         // segments' keys where they do not check out.
         for name in names {
-            vault::from_device(dir.join(name), true)?;
+            if vault::drop_pages(dir.join(name)).map_err(|e| not_taken(name, &e))? {
+                kept.push(name.clone());
+            }
         }
         for name in names {
             let seg = match Seg::open(
@@ -3809,4 +3841,12 @@ impl Db {
             self.rotate_wal_as(true)
         }
     }
+}
+
+/// `e`, the failure of a step that takes `name` from the device for an open.
+fn not_taken(name: &str, e: &std::io::Error) -> std::io::Error {
+    vault::reworded(
+        e,
+        format!("the open could not take {name} from the device: {e}"),
+    )
 }

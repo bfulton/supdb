@@ -6767,8 +6767,10 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
     f.map(File::os)
 }
 
-/// The file at `path` as the device holds it, for an open that is about to
-/// trust what it reads there; none for a file that is not there.
+/// The page cache's pages of the file at `path` given back, for an open that
+/// is about to trust what it reads there, which is then what the device
+/// holds; whether any stayed, whose file `copy_held` then copies. It changes
+/// nothing in the directory. `false` for a file that is not there.
 ///
 /// A writeback that failed left its pages in the page cache clean: a read
 /// finds them, and an fsync finds nothing to write and answers `Ok`, over
@@ -6782,17 +6784,8 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// A filesystem that is memory holds every page and has no writeback to fail:
 /// a file there is taken as it is.
 ///
-/// Pages still held, mapped by another process, are copied (`copied_anew`),
-/// never written again where they lie: ext4 leaves a block whose first write
-/// failed marked unwritten while its page counts as mapped, and the same
-/// bytes written there and fsynced with an `Ok` read as zeroes once the cache
-/// is dropped. Where `synced` the copy is synced whatever the policy: a file
-/// made anew is no file of the store's until its bytes are on the device. A
-/// file that can be made again from others, and is held to a checksum of its
-/// own at each open, needs none. Off Linux, where there is neither the
-/// advice nor the count, every page is written again where it lies, for the
-/// store's next sync of the file to cover, and the answer says so: `true`
-/// where the file was written and not synced.
+/// Off Linux, where there is neither the advice nor the count, every page is
+/// held.
 ///
 /// A page the device took may still be in the device's own cache, so the
 /// policy's sync is owed as before.
@@ -6804,17 +6797,75 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
 /// does not find is out of the cache or not filled, and is read again.
 ///
 /// Under a cipher a segment is its envelope, the file on the device.
-pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
+pub(crate) fn drop_pages(path: impl AsRef<Path>) -> Result<bool> {
+    let Some((path, _)) = kept_as(path.as_ref()) else {
+        return Ok(false);
+    };
+    let f = match open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        f => f?,
+    };
+    if cfg!(not(target_os = "linux")) {
+        return Ok(f.len()? > 0);
+    }
+    for ask in 0..=DROP_ASKS {
+        if ask > 0 {
+            let _ = f.written_back(0, 0);
+        }
+        f.drop_all();
+        if f.cached_pages(0, 0) == Some(0) || f.in_memory() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The file at `path`, whose pages the page cache keeps (`drop_pages`), made
+/// the device's: copied to a new file (`copied_anew`), never written again
+/// where it lies, since ext4 leaves a block whose first write failed marked
+/// unwritten while its page counts as mapped, and the same bytes written
+/// there and fsynced with an `Ok` read as zeroes once the cache is dropped.
+/// Where `synced` the copy is synced whatever the policy: a file made anew is
+/// no file of the store's until its bytes are on the device. A file that can
+/// be made again from others, and is held to a checksum of its own at each
+/// open, needs none. The file's guard, a name of the file it was, goes once
+/// its own is durable.
+///
+/// Off Linux every page is written again where it lies, for the store's next
+/// sync of the file to cover, and the answer says so: `true` where the file
+/// was written and not synced.
+#[cold]
+#[inline(never)]
+pub(crate) fn copy_held(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
     let path = path.as_ref();
+    let Some((at, tmp)) = kept_as(path) else {
+        return Ok(false);
+    };
+    let f = open(&at)?;
+    if cfg!(not(target_os = "linux")) {
+        copy_bytes(&f, &open_write(&at)?)?;
+        return Ok(true);
+    }
+    let tmp = at.with_file_name(tmp);
+    copied_anew(&f, &at, &tmp, synced).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    unguard(path)?;
+    Ok(false)
+}
+
+/// The file the device holds for `path`, its envelope under a cipher, and the
+/// temp name it is copied under; none where a name has no envelope.
+fn kept_as(path: &Path) -> Option<(PathBuf, &'static str)> {
     #[cfg(feature = "cipher")]
     if let Behind::Vault(v, name) = behind(path) {
         let at = match passes(&name) {
             true => Some(v.real().join(&name)),
             false => v.envelope(&name),
         };
-        return at.map_or(Ok(false), |p| taken(&p, HELD_ENVELOPE, synced));
+        return at.map(|p| (p, HELD_ENVELOPE));
     }
-    taken(path, HELD, synced)
+    Some((own(path).into_owned(), HELD))
 }
 
 /// The temp names a held file is copied under (`copied_anew`): of a seal's
@@ -6823,48 +6874,22 @@ const HELD: &str = "seal-held.tmp";
 #[cfg(feature = "cipher")]
 const HELD_ENVELOPE: &str = "x-held.tmp";
 
-/// `from_device` of a file of the directory's own, a copy of it made under
-/// the name `tmp` beside it.
-fn taken(path: &Path, tmp: &str, synced: bool) -> Result<bool> {
-    let f = match open(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        f => f?,
-    };
-    if cfg!(target_os = "linux") {
-        for ask in 0..=DROP_ASKS {
-            if ask > 0 {
-                let _ = f.written_back(0, 0);
-            }
-            f.drop_all();
-            if f.cached_pages(0, 0) == Some(0) || f.in_memory() {
-                return Ok(false);
-            }
-        }
-        let tmp = path.with_file_name(tmp);
-        return copied_anew(&f, path, &tmp, synced)
-            .map(|()| false)
-            .inspect_err(|_| {
-                let _ = remove_file(&tmp);
-            });
-    }
-    copy_bytes(&f, &open_write(path)?)?;
-    Ok(f.len()? > 0)
-}
-
 /// `f`, the file at `path`, made anew: its bytes copied to `tmp`, that file
 /// synced and renamed over `path`, and the directory synced, so that a crash
 /// at any step leaves `path` naming one of the two whole. Not `synced`, it is
-/// renamed alone, and a crash may leave `path` torn.
+/// renamed alone, and a crash may leave `path` torn. By the system's own
+/// calls: the copy is the directory's, as the file is, where a store kept in
+/// one file would take the temp name into its table.
 #[cold]
 #[inline(never)]
 fn copied_anew(f: &File, path: &Path, tmp: &Path, synced: bool) -> Result<()> {
-    let to = create(tmp)?;
+    let to = create_plain(tmp).map(File::os)?;
     copy_bytes(f, &to)?;
     if !synced {
-        return rename(tmp, path);
+        return std::fs::rename(tmp, path);
     }
     to.sync_all().map_err(sync_failed)?;
-    rename(tmp, path)?;
+    std::fs::rename(tmp, path)?;
     sync_dir(path.parent().unwrap_or(path))
 }
 
@@ -8617,7 +8642,11 @@ pub(crate) mod tests {
             // it is mapped.
             let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
             assert_eq!(m[..], bytes[..], "premise: every page mapped");
-            assert!(!from_device(&p, true).unwrap());
+            assert_eq!(drop_pages(&p).unwrap(), device, "{}", d.display());
+            assert_eq!(std::fs::metadata(&p).unwrap().ino(), before);
+            if device {
+                assert!(!copy_held(&p, true).unwrap());
+            }
             let made = std::fs::metadata(&p).unwrap().ino() != before;
             assert_eq!(made, device, "{}", d.display());
             assert_eq!(std::fs::read(&p).unwrap(), bytes);
