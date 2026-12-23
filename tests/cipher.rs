@@ -2124,8 +2124,8 @@ fn a_sealed_log_cut_inside_its_headers_opens_and_is_begun_again() {
 
 /// The same of a log file of v0.1.0's form, whose header holds no link: cut
 /// inside page 0's header behind a file with records, it is begun again after
-/// the last of those, and the commit made there opens at the next open. The
-/// store is the one v0.1.0 made (`tests/data/v0.1.0/files-cipher`), with the
+/// the last of those, and the commit made there opens at the next open.
+/// Whole, it is not. The store is the one v0.1.0 made (`tests/data/v0.1.0/files-cipher`), with the
 /// file its next rotation would begin beside its own.
 #[test]
 fn a_sealed_log_of_the_old_form_cut_inside_its_headers_is_begun_again() {
@@ -2139,6 +2139,8 @@ fn a_sealed_log_of_the_old_form_cut_inside_its_headers_is_begun_again() {
     }
     let opts = || Options {
         encryption: Encryption::Cipher(StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7)),
+        seal_rotates_wal: true,
+        recycle_wal: false,
         direct_ingest: false,
         ..Options::default()
     };
@@ -2170,6 +2172,29 @@ fn a_sealed_log_of_the_old_form_cut_inside_its_headers_is_begun_again() {
         let log = std::fs::read(dir.join("wal-00000003")).unwrap();
         assert!(log.starts_with(b"SUPDBWF"), "cut {cut}: begun again there");
     }
+    // Whole, it is gone on in as it stands, and says nothing of what came
+    // before it: the file a rotation begins after it links to zeroes, which
+    // an open that walks all three takes.
+    restore(&dir, &found);
+    std::fs::write(dir.join("wal-00000003"), &whole).unwrap();
+    let mut db = Db::open(&dir, opts()).unwrap();
+    let walked = snapshot(&dir);
+    db.flush().unwrap();
+    db.append(b"after", b"x");
+    db.commit().unwrap();
+    drop(db);
+    let next = std::fs::read(dir.join("wal-00000004")).unwrap();
+    assert_eq!(next[16..32], [0; 16], "premise: a link of zeroes");
+    restore(&dir, &walked);
+    assert_eq!(
+        std::fs::read(dir.join("wal-00000003")).unwrap(),
+        whole,
+        "premise: gone on in as it stood"
+    );
+    std::fs::write(dir.join("wal-00000004"), &next).unwrap();
+    let db = Db::open(&dir, opts()).unwrap();
+    assert_eq!(db.count(b"after").unwrap(), 1);
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2958,6 +2983,38 @@ fn a_form_build_holds_its_cache_and_not_its_partition() {
 #[test]
 fn a_stride_build_holds_its_cache_and_not_its_partition() {
     form_build_rests("striderests", true);
+}
+
+/// A store whose cipher names no size for its cache, and whose memory is
+/// stated (`Options::memory_budget`), holds its plaintext to that less the
+/// margin, a twentieth of it and sixty-four mebibytes at least, where it is
+/// made and where it is opened; and no store is given more than it was
+/// told it may take, the least a cache has included.
+#[test]
+fn a_stated_memory_budget_sizes_the_plaintext_cache() {
+    for (mib, budget) in [(32u64, 32u64), (1024, 960), (10240, 9728)] {
+        let dir = common::scratch_name(&format!("stated-{mib}"));
+        let opts = || Options {
+            memory_budget: Some(mib << 20),
+            ..under(1)
+        };
+        let sized = |db: &Db, at: &str| {
+            common::wait_for_with(
+                || db.cipher_counts().unwrap().cache.budget == budget << 20,
+                || {
+                    format!(
+                        "{mib} MiB stated, {at}: a cache of {budget} MiB, and it has {}",
+                        db.cipher_counts().unwrap().cache.budget
+                    )
+                },
+            );
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        sized(&db, "created");
+        fill(&mut db, 200);
+        db.close().unwrap();
+        sized(&Db::open(&dir, opts()).unwrap(), "reopened");
+    }
 }
 
 /// A store whose cipher names no size for its cache follows its room as

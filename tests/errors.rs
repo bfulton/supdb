@@ -9,7 +9,7 @@
 
 use std::error::Error as _;
 use std::path::PathBuf;
-use supdb::{Db, ErrorKind, Options};
+use supdb::{Db, ErrorKind, Options, SyncPolicy};
 
 mod common;
 use common::{kv, scratch, vf};
@@ -369,7 +369,14 @@ fn a_misuse_is_not_damage() {
     drop(db);
 
     // Each refusal of `check_options`, by the options its words name.
-    let bad: [(&str, Options); 5] = [
+    let bad: [(&str, Options); 6] = [
+        (
+            "EveryN(0)",
+            Options {
+                sync: SyncPolicy::EveryN(0),
+                ..plain()
+            },
+        ),
         (
             "inline_bytes",
             Options {

@@ -69,6 +69,37 @@ red() {
   echo "cover-red: $name: red"
 }
 
+# A log of two binaries, the first with the failure: its test, its binary
+# and its words are said, and nothing of a test that passed.
+cat >"$work/log" <<'EOF'
+     Running tests/one.rs (one-1)
+test good ... ok
+test bad ... FAILED
+
+failures:
+
+---- bad stdout ----
+thread 'bad' panicked at tests/one.rs:1:1:
+the words
+
+failures:
+    bad
+
+test result: FAILED. 1 passed; 1 failed
+     Running tests/two.rs (two-2)
+test fine ... ok
+test result: ok. 1 passed; 0 failed
+EOF
+want="     Running tests/one.rs (one-1)
+---- bad stdout ----
+thread 'bad' panicked at tests/one.rs:1:1:
+the words"
+[ "$(sh scripts/cover.sh failed "$work/log")" = "$want" ] || {
+  echo "cover-red: a failed test is not said: $(sh scripts/cover.sh failed "$work/log")" >&2
+  exit 1
+}
+echo "cover-red: a failed test: said"
+
 fresh
 rm -f "$work/case/raw/"*.profraw
 red "no counts" "could not read the profile: no process left its counts"
@@ -94,7 +125,7 @@ rm -f "$work/case/raw/$sig"-*.profraw
 red "a binary's gone" "left no counts"
 
 fresh
-readlink -f /bin/sh >"$work/case/objects.txt"
+command -v sh >"$work/case/objects.txt"
 red "another build's" "left no counts"
 
 fresh

@@ -216,6 +216,13 @@ impl Default for SnapArena {
     }
 }
 
+/// The refusal of an arena at the end of what its offsets name.
+#[cold]
+#[inline(never)]
+fn past_an_arena() -> std::io::Error {
+    std::io::Error::other("a snapshot of the unsealed keys holds more than four gigabytes")
+}
+
 impl SnapArena {
     /// An arena whose first block holds `bytes`, so a build of that many
     /// allocates once.
@@ -267,18 +274,18 @@ impl SnapArena {
     /// take no block, as `reserve_bytes` answers them: the offset is the
     /// tail, which the next reservation shares, and a read or a write of
     /// no bytes there touches no block. A block neither the kernel nor the
-    /// allocator will give is the error (`make`): the build that asked
-    /// answers it, and no snapshot is made of it.
+    /// allocator will give is the error (`make`), and so is a byte past
+    /// what an offset names: the build that asked answers it, and no
+    /// snapshot is made of it.
     pub(super) fn reserve(&self, n: usize) -> std::io::Result<u32> {
         if n == 0 {
             return Ok(self.tail.load(AtomicOrdering::Relaxed) as u32);
         }
         loop {
             let off = self.tail.fetch_add(n, AtomicOrdering::Relaxed);
-            assert!(
-                off + n <= u32::MAX as usize,
-                "snapshot arena: more bytes than it addresses"
-            );
+            if off + n > u32::MAX as usize {
+                return Err(past_an_arena());
+            }
             let (b, w) = self.locate(off);
             let cap = self.cap(b);
             if w + n > cap {
@@ -286,7 +293,7 @@ impl SnapArena {
                 // left, and the next try lands in the one after.
                 continue;
             }
-            assert!(b < SNAP_BLOCKS, "snapshot arena: more blocks than it has");
+            debug_assert!(b < SNAP_BLOCKS, "blocks for every offset it names");
             if self.blocks[b].load(AtomicOrdering::Acquire).is_null() {
                 // Not zeroed: a byte is read only past a write that
                 // covered it. Freed by `Drop`, or below when another

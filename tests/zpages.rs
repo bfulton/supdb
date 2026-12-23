@@ -171,7 +171,7 @@ fn the_images_of_partitions_the_engine_wrote_are_the_streamed_records() {
                 order.swap(i, rng.below(i + 1));
             }
         }
-        let mut db = Db::create(&dir, common::defaults()).unwrap();
+        let mut db = Db::create(&dir, Options::default()).unwrap();
         for chunk in order.chunks(500) {
             for &i in chunk {
                 let v: Vec<u8> = (0..100).map(|_| (rng.next() >> 24) as u8).collect();
@@ -241,13 +241,10 @@ type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 /// A store forced onto the second form, with the floor lowered so that the
 /// partitions a test can afford to write are given form files.
 ///
-/// On the nocache policy, which is the arm's (`supdb-nocachezpages`) and the
-/// form's: a point read and a count do not go through the block cache, and
-/// the cache's forms upkeep has a debug assertion of its own that tiny
-/// partitions and merges trip once in some dozens of runs under load
-/// (`BuildCtx::cut_known`, "an overlay key's cut is behind the walk"),
-/// with the second form off as well and at the commit this work began from.
-/// A test that wants the cache says so.
+/// On the nocache policy, which is the arm's (`supdb-nocachezpages`): a
+/// point read, a count and a scan are the form file's own, with no block of
+/// the cache's before them. A test that wants the cache says so, as the
+/// oracle does (`oracle_opts`).
 ///
 /// Under the stride switch (`common::stride_switch`) every build asks for
 /// the stride form as well, before `extra`, so a test about the block form
@@ -258,7 +255,7 @@ fn forced(extra: impl FnOnce(&mut Options)) -> Options {
         zpages_min_bytes: 0,
         scan_block_cache: false,
         one_file: common::one_file_switch(),
-        ..common::defaults()
+        ..Options::default()
     });
     extra(&mut o);
     o
@@ -398,15 +395,14 @@ fn forced_files(extra: impl FnOnce(&mut Options)) -> Options {
     })
 }
 
-/// The oracle's stores, on the nocache policy as `forced` has them: partitions
-/// of four kilobytes and a seal every eight are where the cache's forms
-/// upkeep trips its assertion (see `forced`), and the stores it is compared
-/// with are opened the same way.
+/// The oracle's stores, with the block cache on, as the engine's default has
+/// it: over partitions of four kilobytes and a seal every eight, the cache's
+/// forms are carried from one merge's partitions to the next's all along.
 fn oracle_opts(z: bool, inline: bool, raw_tails: bool) -> Options {
     let o = Options {
         zpages: if z { ZPages::Always } else { ZPages::Off },
         zpages_raw_tails: raw_tails,
-        scan_block_cache: false,
+        scan_block_cache: true,
         zpages_min_bytes: 0,
         seal_bytes: 8 << 10,
         partition_bytes: Some(4 << 10),
@@ -416,7 +412,7 @@ fn oracle_opts(z: bool, inline: bool, raw_tails: bool) -> Options {
             Options::default().inline_bytes
         },
         l0_trigger: 2,
-        ..common::defaults()
+        ..Options::default()
     };
     // The `z` store asks for the stride form under the stride switch, as
     // `forced` does; the store it is compared with is the raw form's.
@@ -659,13 +655,15 @@ fn oracle(inline: bool, raw_tails: bool) {
         assert!(c.form_files > 0 && c.form_files < c.partitions, "{c:?}");
         assert!(c.reads > before.reads && c.counts > before.counts, "{c:?}");
     }
-    // The partitions are counted whichever form the store is in; nothing
-    // else is, under `Off`.
+    // The partitions are counted whichever form the store is in, and so are
+    // the bounds a landing leaves the block cache; nothing else is, under
+    // `Off`.
     let off = raw.zpage_counts();
     assert!(off.partitions > 0);
     assert_eq!(
         supdb::db::ZCounts {
             partitions: 0,
+            land_bounds_left: 0,
             ..off
         },
         Default::default()
@@ -1539,7 +1537,7 @@ fn the_default_floor_declines_a_small_partition_and_says_how_much() {
         &dir,
         Options {
             zpages: ZPages::Always,
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -1607,7 +1605,7 @@ fn a_partition_with_a_run_in_a_block_is_declined_and_read_raw() {
 fn off() -> Options {
     Options {
         zpages: ZPages::Off,
-        ..common::defaults()
+        ..Options::default()
     }
 }
 
@@ -3152,7 +3150,7 @@ fn a_scan_asks_for_the_raw_records_it_is_about_to_walk_only_out_of_core() {
             partition_bytes: Some(160 << 10),
             scan_block_cache: true,
             commit_forms: false,
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -3230,7 +3228,7 @@ fn a_settle_asks_for_the_heads_its_resolves_will_seek_only_out_of_core() {
             scan_block_cache: true,
             upkeep: supdb::Upkeep::Inline,
             publish_in_background: false,
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -3327,7 +3325,7 @@ fn a_raw_partitions_heads_are_held_in_memory_out_of_core() {
                 partition_bytes: Some(160 << 10),
                 scan_block_cache: true,
                 heads_owned: owned,
-                ..common::defaults()
+                ..Options::default()
             },
         )
         .unwrap();
@@ -3649,7 +3647,7 @@ fn under_the_forms_gate_a_declined_partitions_heads_are_copied_and_a_waiting_one
             zpages: ZPages::Always,
             partition_bytes: Some(160 << 10),
             scan_block_cache: true,
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -5132,7 +5130,7 @@ fn a_refused_file_of_a_partition_the_build_declines_does_not_stay_to_be_met_agai
         zpages: ZPages::Always,
         zpages_eager: false,
         scan_block_cache: false,
-        ..common::defaults()
+        ..Options::default()
     };
     let mut db = Db::open(&copy, floor).unwrap();
     let c = db.zpage_counts();
@@ -6996,7 +6994,7 @@ fn an_eager_auto_store_buys_the_form_before_any_read() {
                 zpages_inject: Some(inject.clone()),
                 // The eager entry's build, not an attach of builds ahead.
                 zpages_land_pct: 0,
-                ..common::defaults()
+                ..Options::default()
             },
         )
         .unwrap();
@@ -7094,7 +7092,7 @@ fn the_selector_builds_the_raw_tails_where_that_form_fits_the_fill_share_and_the
                 zpages_min_bytes: 0,
                 zpages_build_eager: true,
                 zpages_inject: Some(inject.clone()),
-                ..common::defaults()
+                ..Options::default()
             },
         )
         .unwrap();
@@ -7209,7 +7207,7 @@ fn an_eager_auto_store_waits_for_the_segment_work_in_flight() {
             zpages_min_bytes: 0,
             zpages_build_eager: true,
             zpages_inject: Some(inject.clone()),
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -7304,7 +7302,7 @@ fn the_models_populations_are_the_hash_region_and_the_record_region() {
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -7349,7 +7347,7 @@ fn the_land_look_reads_the_budget_once_a_period_at_rest_and_at_once_after_a_land
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -7448,7 +7446,7 @@ fn a_store_whose_hash_and_records_fit_the_budget_is_fits() {
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -7501,7 +7499,7 @@ fn an_auto_store_that_fits_builds_nothing() {
                 zpages: mode,
                 zpages_min_bytes: 0,
                 zpages_inject: Some(inject.clone()),
-                ..common::defaults()
+                ..Options::default()
             },
         )
         .unwrap();
@@ -7567,7 +7565,7 @@ fn auto_degrades_where_it_cannot_run() {
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             publish_in_background: false,
-            ..common::defaults()
+            ..Options::default()
         };
         let mut db = Db::create(&dir, o).unwrap();
         let model = ordered_load(&mut db, 3000, 0x1B);
@@ -7606,7 +7604,7 @@ fn the_model_moves_the_rung_between_fits_and_suspect_on_the_injected_budget() {
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -7782,7 +7780,7 @@ fn auto_store_loaded(
         // (`common::one_file_switch`): the controller's looks, builds,
         // attaches and drops over files that are extents of it.
         one_file: common::one_file_switch(),
-        ..common::defaults()
+        ..Options::default()
     };
     extra(&mut opts);
     let mut db = Db::create(&dir, opts).unwrap();
@@ -9070,7 +9068,7 @@ fn stretch_until(
 /// E2's footprint: a handle's distinct compact pages are counted while the
 /// form serves and the raw bound is drawn from them, a hot set of a few
 /// keys reading as a few pages and the whole store as all of them; the
-/// count goes when the form stops serving.
+/// count goes when the form stops serving, and with the handle.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_footprint_counts_the_compact_pages_a_handle_touched() {
@@ -9104,7 +9102,17 @@ fn the_footprint_counts_the_compact_pages_a_handle_touched() {
     hot_reads(&db, &r, &hot, &inject, 1, 0);
     let c = db.zpage_counts();
     assert!((1..=10).contains(&c.footprint_pages), "begun again: {c:?}");
+    // A handle that is gone touches no page: beside one that read the
+    // whole store and dropped, the count is the other's.
+    let last = db.reader().unwrap();
+    hot_reads(&db, &r, &spread, &inject, 4, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages >= c.pages / 2, "the premise: {c:?}");
     drop(r);
+    hot_reads(&db, &last, &hot, &inject, 1, 0);
+    let c = db.zpage_counts();
+    assert!((1..=10).contains(&c.footprint_pages), "one dropped: {c:?}");
+    drop(last);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -9357,7 +9365,7 @@ fn form_files_on_disk_are_dormant_under_auto_and_attached_when_the_form_is_wante
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -9422,7 +9430,7 @@ fn the_controller_leaves_a_store_under_a_cipher_raw_where_it_is_told_to() {
                 common::Gcm::new(&[0x5a; 32]),
                 common::Gcm::new,
             )),
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -9481,7 +9489,7 @@ fn a_form_build_under_a_cipher_says_what_its_file_is_to_hold() {
                 Options {
                     encryption: cipher(),
                     partition_bytes: Some(400 << 10),
-                    ..common::defaults()
+                    ..Options::default()
                 },
             )
             .unwrap();
@@ -9682,7 +9690,7 @@ fn form_files_an_earlier_open_left_under_a_cipher_are_dormant_and_then_attached(
             zpages_inject: Some(inject.clone()),
             encryption: cipher(),
             zpages_under_cipher: true,
-            ..common::defaults()
+            ..Options::default()
         },
     )
     .unwrap();
@@ -15202,7 +15210,7 @@ fn a_settles_raw_rewarm_under_a_cipher_asks_for_the_envelopes_and_decrypts_nothi
                 common::Gcm::new(&[0x5c; 32]),
                 common::Gcm::new,
             )),
-            ..common::defaults()
+            ..Options::default()
         };
         let mut db = Db::create(&dir, opts()).unwrap();
         let model = ordered_load(&mut db, 20_000, 0x4A9);
@@ -17551,7 +17559,7 @@ fn stride_oracle(name: &str, cache: bool, cipher: Option<u64>) {
         seal_bytes: 8 << 10,
         partition_bytes: Some(4 << 10),
         l0_trigger: 2,
-        ..common::defaults()
+        ..Options::default()
     };
     let (dz, dr) = (
         scratch(&format!("{name}-z")),
@@ -18105,13 +18113,14 @@ fn a_kept_stride_files_check_is_of_the_copy_a_pages_first_touch_reads() {
 /// A promotion while stride files stand: a run appended above the store's
 /// greatest key and flushed is a piece the flush promotes by link -- the
 /// last partition closed at the piece's first key and opened again under
-/// its new name, the piece made a partition of its own. A promotion keeps
-/// the two fields a form file is named by, so the closed partition's stride
-/// file is the one under its name: the same inode, and the same form file
-/// in memory (`Seg::take_over`), its pages, verified by the reads before the
-/// promotion, checked nowhere again, as every other partition's are not. The
-/// one build is the new partition's, a build that kept its pages and so
-/// checked at their first touch; every other file stands as it stood. Every
+/// its new name with an empty cell, the piece made a partition of its own.
+/// A promotion keeps the two fields a form file is named by, so the closed
+/// partition's stride file is the one under its name, attached as a file
+/// found on disk: the same inode, and its pages checked again at their
+/// first touch, where the files that stand installed, their pages verified
+/// by the reads before the promotion, are checked nowhere again. The one
+/// build is the new partition's, a build that kept its pages and so checked
+/// at their first touch as well; every other file stands as it stood. Every
 /// partition a stride file, none refused, and the reads through the
 /// writer, a handle and a reopen the model's. The oracle's store writes
 /// inside its range and never promotes after its load
@@ -18154,6 +18163,18 @@ fn a_promotion_keeps_the_stride_file_of_the_partition_it_closes() {
         pages_of(&mut before.keys()),
         "the load's files are builds that kept their pages: each page checked at its first touch"
     );
+    // The last partition's file, the one the promotion will close: the
+    // file whose run starts at the greatest key, and its value pages.
+    let closed_pages = before
+        .keys()
+        .map(|f| {
+            let (t, v) = stride_of(f);
+            let mut buf = [0u8; supdb::db::zpages::STRIDE_KEY_MAX];
+            (t.codec.render(t.codec.base(), &mut buf).to_vec(), v as u64)
+        })
+        .max()
+        .map(|(_, v)| v)
+        .unwrap();
     let (promoted, builds) = (db.promotions().0, loaded.stride_builds);
     // The run above the greatest key, one width: a run the form holds.
     let mut rng = Rng(0x9A0F);
@@ -18199,16 +18220,17 @@ fn a_promotion_keeps_the_stride_file_of_the_partition_it_closes() {
         );
     }
     assert_eq!(after.len(), before.len() + pieces as usize, "{after:?}");
-    // The reads after the promotion: the new partition's file is a build
-    // that kept its pages, each checked at its first touch; the rest, the
-    // closed partition's among them, were verified by the reads before.
+    // The reads after the promotion: the closed partition's file attached
+    // as found, so every page its keys' reads touch is checked, once; the
+    // new partition's a build that kept its pages, checked so too; the rest
+    // verified by the reads before and checked nowhere again.
     let new_pages = pages_of(&mut after.keys().filter(|f| !before.contains_key(*f)));
     check(&db, &model, &keys, "promoted, writer");
     let c = db.zpage_counts();
     assert_eq!(
         c.stride_page_checks - loaded_checks,
-        new_pages,
-        "the new partition's pages checked, and nobody else's: {c:?}"
+        closed_pages + new_pages,
+        "the closed partition's pages and the new partition's checked, and nobody else's: {c:?}"
     );
     assert_eq!((c.fallbacks, c.damaged, c.bad_pages), (0, 0, 0), "{c:?}");
     let r = db.reader().unwrap();
@@ -21679,12 +21701,11 @@ fn a_conversion_asked_that_cannot_be_made_is_counted_by_why() {
 }
 
 /// Readers on threads of their own read through a store's partitions while
-/// two of them move between the two forms under them: point reads, counts
-/// and scans across the partitions' fences, each held to the model, while
-/// the main thread asks for each partition's move in and then out
-/// (`Db::zpages_convert_ask`, the controller's own priced out), twice, and
-/// waits after the moves in until the readers have read through the stride
-/// files and after the moves out until they have read past them. A swap
+/// the conversion moves them between the two forms under them
+/// (`Options::zpages_stride_convert`): point reads, counts and scans across
+/// the partitions' fences, each held to the model, while the main thread
+/// gives the store room until partitions have moved into the stride form,
+/// takes it away until they have moved out, and gives it back. A swap
 /// replaces the form file in the partition's cell, and a reader that began
 /// in the old one finishes in it under its pin; a read that took the cell
 /// between two forms' files, or a file freed under it, answers wrong or
@@ -21697,8 +21718,10 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
     let what = "readers across conversions";
     let (dir, db, model, inject, keys) =
         convert_store("auto-convert-readers", ZStride::Chosen, true);
-    // No rent comes to a build's price, so every move is one asked for.
-    inject.set_convert_price(std::time::Duration::from_secs(1 << 30));
+    // A price the reads below pay in a few looks: the store's own is past
+    // what they pay before the selector's dwell ends (`until`).
+    inject.set_convert_price(std::time::Duration::from_millis(20));
+    let total = db.zpage_counts().file_bytes;
     let model = Arc::new(model);
     let keys = Arc::new(keys);
     let stop = Arc::new(AtomicBool::new(false));
@@ -21712,7 +21735,7 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
             let mut n = 0u64;
             // The last key holds two values, so the scans stop short of it.
             let span = keys.len() - 16;
-            while !stop.load(Ordering::SeqCst) {
+            while !stop.load(Ordering::SeqCst) || n < 200 {
                 let i = rng.below(span);
                 let k = &keys[i];
                 match n % 3 {
@@ -21737,44 +21760,49 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
             }
         }));
     }
-    // Partition `nth`'s move asked for and waited for by its own count: the
-    // build is collected by a turn, which comes with a step of the clock.
-    let moved = |nth: usize, way: &str, count: &dyn Fn(&supdb::db::ZCounts) -> u64| {
-        let was = count(&db.zpage_counts());
-        db.zpages_convert_ask(nth);
-        common::wait_past(&format!("{what}: partition {nth} moved {way}"), was, || {
-            let n = count(&db.zpage_counts());
-            if n <= was {
-                wait_steps(&db, 1);
+    // Looks, a period of the injected clock apart, until `cond` holds or
+    // fifty were made: the four waits' looks stay inside the minute the
+    // selector dwells in the form (`zselect::DWELL_FLOOR`), past which it
+    // tries the other and no conversion starts. A move's rent is paid by
+    // the reads a look finds, so each look waits for its share of them,
+    // however little of the processor the readers get.
+    let until = |cond: &dyn Fn(&supdb::db::ZCounts) -> bool| {
+        for _ in 0..50 {
+            if cond(&db.zpage_counts()) {
+                return true;
             }
-            n
-        });
+            let was = done.load(Ordering::Relaxed);
+            common::wait_past("the readers' reads before a look", was + 511, || {
+                done.load(Ordering::Relaxed)
+            });
+            advance_tick(&db, std::time::Duration::from_millis(250));
+        }
+        cond(&db.zpage_counts())
     };
-    let read_on = |of: &str, count: &dyn Fn() -> u64| {
-        common::wait_past(&format!("{what}: {of}"), count(), count);
-    };
-    for round in 0..2 {
-        moved(0, "in", &|c| c.stride_converts);
-        moved(1, "in", &|c| c.stride_converts);
-        assert_eq!(db.zpage_counts().stride_files, 2, "{what}: round {round}");
-        read_on("reads through the stride files", &|| {
-            db.zpage_counts().stride_reads
-        });
-        moved(0, "out", &|c| c.stride_converts_back);
-        moved(1, "out", &|c| c.stride_converts_back);
-        assert_eq!(db.zpage_counts().stride_files, 0, "{what}: round {round}");
-        read_on("reads after the moves out", &|| {
-            done.load(Ordering::Relaxed)
-        });
+    let mut held = Vec::new();
+    for round in 1..=2u64 {
+        inject.set_budget(total * 100);
+        let moved_in = until(&|c| c.stride_converts >= 2 * round);
+        held.push((round, "in", moved_in, db.zpage_counts()));
+        inject.set_budget(total);
+        let moved_out = until(&|c| c.stride_converts_back >= 2 * round);
+        held.push((round, "out", moved_out, db.zpage_counts()));
     }
     stop.store(true, Ordering::SeqCst);
     for t in threads {
         t.join().expect("a reader thread");
     }
+    for (round, way, ok, c) in &held {
+        assert!(
+            ok,
+            "{what}: round {round}, two partitions moved {way}: {c:?}"
+        );
+    }
     let c = db.zpage_counts();
     assert!(
-        c.fallbacks == 0 && c.convert_ask_unserved == 0 && c.convert_ask_unmoved == 0,
-        "{what}: every move asked for made, and no read past a form: {c:?}"
+        done.load(Ordering::Relaxed) >= 400 && c.stride_reads > 0 && c.fallbacks == 0,
+        "{what}: the readers read through both forms: {} {c:?}",
+        done.load(Ordering::Relaxed)
     );
     assert_eq!(c.recode_failed, 0, "{what}: {c:?}");
     let r = db.reader().unwrap();
@@ -23355,7 +23383,7 @@ fn a_big_endian_keyed_partition_is_a_stride_file_and_agrees_with_the_raw_form_ev
             scan_block_cache: cache,
             partition_bytes: Some(160 << 10),
             inline_bytes: 1 << 16,
-            ..common::defaults()
+            ..Options::default()
         };
         let mut z = Db::create(&dz, opts(true)).unwrap();
         let mut raw = Db::create(&dr, opts(false)).unwrap();

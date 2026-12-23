@@ -64,7 +64,8 @@
 #            and bounded seed ranges of the differential fuzz and of its
 #            readers on threads with the form forced on the store
 #            (ZFUZZ_STRIDE), each failing a range no stride read reached,
-#            and the same two with the store's partitions asked to change
+#            the first again with the block cache on and the options
+#            varied, and the first two with the store's partitions asked to change
 #            form as they run (ZFUZZ_CONVERT), each failing a range in
 #            which none left the stride form.
 #            The test group's binaries, so it builds nothing of its own. Its
@@ -237,18 +238,23 @@
 #            bench/scripts/check.sh. Not in the default set: it is a second
 #            build of the comparators, ten minutes of C++ the first time,
 #            and needs OpenSSL's headers (`sh scripts/deps.sh openssl`)
-#   tsan     the shared table's concurrency tests under ThreadSanitizer
-#            (scripts/tsan.sh): the lib's db::shared_table, tests/share.rs
-#            and tests/shared.rs, with the standard library rebuilt under
-#            the sanitizer, failing every report but a thread left running,
-#            a failed test and a target that ran none, its two red inputs
-#            (in a copy of the tree, the lean read's copy made plain again
-#            and a read of a freed box) first. The sequence lock's copies
+#   tsan     the engine's tests under ThreadSanitizer (scripts/tsan.sh):
+#            every test binary but the ones it names with their reasons,
+#            with the standard library rebuilt under the sanitizer, failing
+#            every report but a thread left running, a failed test and a
+#            binary that ran none, its two red inputs (in a copy of the
+#            tree, the lean read's copy made plain again and a read of a
+#            freed box) first. The sequence lock's copies
 #            are a race no other check sees: a torn copy is thrown away and
 #            every test passes. Not in the default set: it needs a nightly
 #            toolchain with rust-src, where alone the sanitizer is, and
-#            builds the standard library twice over (5 min 38 s from cold
-#            on the four-core host that first ran it)
+#            builds the standard library twice over
+#   asan     the same tests under AddressSanitizer (scripts/asan.sh): every
+#            test binary but the ones it names with their reasons, failing a
+#            report (a read of freed memory, or past an allocation's end), a
+#            failed test and a binary that ran none, its red input (a read
+#            of a freed box) first. Not in the default set: it needs the
+#            tsan group's nightly
 #   loom     the lock-free protocols under the model checker
 #            (scripts/loom.sh): the lib built with `--cfg loom`, under which
 #            the atomics of the reader table's pins, the retire lists, the
@@ -330,7 +336,7 @@ DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
 CI="unit lint wasm ships lists test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs perf=20m"
-MAIN="build test stride onefile firstread cipher lint wasm ships bench lists loom tsan msrv cost perf"
+MAIN="build test stride onefile firstread cipher lint wasm ships bench lists loom tsan asan msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -573,6 +579,10 @@ for g in $groups; do
         ZFUZZ_TO=24
       fuzz_seeds concurrent_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=4
+      # A copy's block forms beside the stride files, and the point read's
+      # and the cursor's steps through the form's options drawn either way.
+      fuzz_seeds fuzz_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CACHE=all \
+        ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
       fuzz_seeds fuzz_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 ZFUZZ_CONVERT=1 \
         ZFUZZ_FROM=0 ZFUZZ_TO=24
       fuzz_seeds concurrent_range cipher ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
@@ -964,6 +974,10 @@ for g in $groups; do
       say "tsan"
       sh scripts/tsan.sh || exit 1
       ;;
+    asan)
+      say "asan"
+      sh scripts/asan.sh || exit 1
+      ;;
     loom)
       say "loom"
       sh scripts/loom.sh || exit 1
@@ -1049,7 +1063,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-durable test-rest test-fuzz modes bench-lint bench-test-lib bench-test-runs cache-suite perf cost fscrypt cross-arm tsan asan loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac
