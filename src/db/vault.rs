@@ -6661,22 +6661,6 @@ pub(crate) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<
     }
 }
 
-/// Whether a link's refusal says the filesystem, or the file, takes none
-/// at all, so that the same link asked again is refused again.
-#[cold]
-#[inline(never)]
-pub(crate) fn takes_no_link(e: &Error) -> bool {
-    let never = [
-        libc::EPERM,
-        libc::EOPNOTSUPP,
-        libc::ENOTSUP,
-        libc::ENOSYS,
-        libc::EMLINK,
-        libc::EXDEV,
-    ];
-    e.raw_os_error().is_some_and(|c| never.contains(&c))
-}
-
 /// `std::fs::remove_file`.
 pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     door("removes a file");

@@ -3216,7 +3216,7 @@ impl Maint {
     /// a promotion that fails before its publish leaves the store as it
     /// stood, its links taken back (`unlink_promoted`), and is not made
     /// again at once (`promotion_failed`). A link refused for good
-    /// (`vault::takes_no_link`) is no failure: the merge does without one.
+    /// (`takes_no_link`) is no failure: the merge does without one.
     pub(super) fn apply_promotion(
         &mut self,
         inputs: Vec<String>,
@@ -3290,7 +3290,7 @@ impl Maint {
         for (si, old, new) in named {
             let si = *si;
             self.link_name(old, new)
-                .inspect_err(|e| *no_links = vault::takes_no_link(e))?;
+                .inspect_err(|e| *no_links = takes_no_link(e))?;
             *linked += 1;
             // A segment is immutable once open, so the promoted one is
             // opened again under its new name: the partition's fences and
