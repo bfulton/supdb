@@ -52,11 +52,10 @@ cache holds plaintext.
 
 The envelope hides the file's bytes and refuses any change to them: a byte
 altered, a part moved or taken from another file, a file cut short. Written
-with `crypt::encrypt_for` and a name of yours for the object (its path, its
-URL), it opens only where the reader names the same one
-(`Encrypted::open_for`, and `{ context }` in the browser), so another
-object's envelope under the same key is refused in its place; written with
-none, any envelope under the key reads as the object. It does not hide the
+with `crypt::encrypt_for` and a name of yours for the object, its path or its
+URL, it opens only where the reader gives the same name (`Encrypted::open_for`,
+or `{ context }` in the browser). Written without one, any envelope under the
+key opens in the object's place. It does not hide the
 file's length, and an older envelope of the same name served whole in place
 of a newer one is still a valid envelope. It covers a finished file; a live
 store takes a key in one of two other ways, below. The `supdb::crypt` module
@@ -140,7 +139,9 @@ elsewhere: it is a `supdb::crypt::KeyWrap`, which any `Aead` is, and which a
 key service implements with a wrap of its own form. A wrap or unwrap your
 service fails is the `create`'s, `open`'s or `cipher_rewrap`'s error, naming
 the step, with the directory as found. The store draws a key for each file
-and makes their ciphers with your constructor.
+and makes their ciphers with your constructor. It derives the key of each wrap
+and of each manifest slot by HKDF-SHA-256, from code of the crate's own: the
+library links no cryptographic crate.
 
 `open` refuses a store that is not under the cipher it was given, and a
 store under a cipher is refused where none is given. `supdb::cipher_key_id`
@@ -152,29 +153,30 @@ the store's own key does not change, so whoever holds the old key and an
 earlier copy of the marker (a backup, a snapshot) can still read the store,
 what it writes later included.
 
-**The cache.** The cipher is in your process, so the kernel's page cache
-cannot hold the store's plaintext, and the store keeps a cache of its own: a
-chunk of a file is decrypted where it is first read, borrowed from in place
-as a plain store borrows from the page cache, and given back once the cache
-is past `cache_bytes` and the chunk has not been read lately. A store runs
-in the cache it is given whatever its size, at the rate of its misses, and
-an `open` decrypts what an open reads of each file, not the store. Unset,
-the cache follows the room: the memory the process may use, less what the
-process itself holds and a margin, read again as the store runs. What the
-store holds in plaintext is memory the kernel cannot take back, as it can
-take back a plain store's page cache, so the store gives way itself as the
-process grows. Where the store's memory is stated (`Options::memory_budget`),
-the cache is that less a margin, whatever the process holds. A size you set is held whatever the process does beside it,
-except while one read holds more than it: what a read is lent stays until
-the read ends or rests, and a key's values are read in one piece, so a key
-whose values outrun the cache holds it past its size for that read. A file
-being written is in memory whole until it is sealed into the directory, so
-beside the cache the store holds what it has in flight, a seal's or a
-merge's output (`Options::seal_bytes`, `partition_bytes`). The store's own
-work waits for a cache that has run past its budget, and a read of yours
-waits only for one further past it. What the cache does not count is what
-any store holds in the process: its unsealed writes and the block cache,
-which has a bound of its own (`Options::scan_cache_bytes`).
+**The cache.** The cipher is in your process, so the kernel's page cache cannot
+hold the store's plaintext, and the store keeps a cache of its own: a chunk of a
+file is decrypted where it is first read, borrowed from in place as a plain
+store borrows from the page cache, and given back once the cache is past
+`cache_bytes` and the chunk has not been read lately. A store runs in the cache
+it is given whatever its size, at the rate of its misses, and an `open` decrypts
+what an open reads of each file, not the store. Unset, the cache follows the
+room: the memory the process may use, less what the process itself holds and a
+margin, read again as the store runs. What the store holds in plaintext is
+memory the kernel cannot take back, as it can take back a plain store's page
+cache, so the store gives way itself as the process grows. Where the store's
+memory is stated (`Options::memory_budget`), the cache is that less a margin,
+whatever the process holds. A size you set is held whatever the process does
+beside it, except while one read holds more than it: what a read is lent stays
+until the read ends or rests, and a key's values are read in one piece, so a key
+whose values outrun the cache holds it past its size for that read. A file being
+written is in memory whole until it is sealed into the directory, so beside the
+cache the store holds what it has in flight, a seal's or a merge's output
+(`Options::seal_bytes`, `partition_bytes`). The store's own work waits for a
+cache that has run past its budget, and a read of yours waits only for one
+further past it. What the cache does not count is what any store holds in the
+process: its unsealed writes and the [block
+cache](glossary.md#the-standard-terms), merged results of scans, which has a
+budget of its own (`Options::scan_cache_bytes`).
 
 The store's keys, and the ciphers made of them, yours included, are held
 in memory left out of a core file and locked out of swap, and zeroed where
@@ -233,16 +235,16 @@ reads the id without the key.
 - with a mark, a store run on from an earlier copy of itself while it was
   opened without the mark: two histories of one store, either of which
   can stand past the mark;
-- a copy of a running process resumed twice from one snapshot of a
-  virtual machine: on Linux 6.11 and later, whose vDSO gives each log
-  record's nonce eight bytes of the kernel's generator, two copies repeat
-  a nonce only where those bytes agree too, and in the moment before the
-  kernel handles the hypervisor's word of the copy (vmgenid), which a
-  hypervisor that maps its clock page (`/dev/vmclock0`) closes. On an
-  older kernel with no clock page, the two copies can seal under each
-  other's nonces under the key of the log file live at the snapshot and
-  under no other key; and where the hypervisor gives no word of the copy
-  at all, the salts and keys the two copies draw next can repeat too.
+- a virtual machine's snapshot resumed twice while the store runs: the two
+  copies may then encrypt different records under one nonce.
+  - On Linux 6.11 or later each log record's nonce takes eight bytes from the
+    kernel's generator, so two copies repeat one only if those bytes agree, or
+    in the moment before the kernel hears of the copy (vmgenid). A hypervisor
+    that maps its clock page (`/dev/vmclock0`) closes that moment.
+  - On an older kernel with no clock page the copies can repeat nonces under the
+    key of the log file live at the snapshot, and under no other.
+  - Where the hypervisor gives no word of the copy, the salts and keys drawn
+    next can repeat too.
 
 #### Versions
 
@@ -255,9 +257,9 @@ An envelope names its version the same way, and is refused the same way.
 #### What it costs
 
 Beside the cipher's own time, an ordered load is written to the log as well as
-to its segment, and the copy of the ordered index's heads is not made. Every
-option means what it means in the clear but `Options::key_check`: each chunk is
-authenticated as it is decrypted, so no key index is checked apart.
+to its segment, and the copy of the ordered index's heads is not made.
+`Options::key_check` does nothing: each chunk is authenticated as it is
+decrypted, so no key index is checked apart.
 `Db::checkpoint` is refused, as it is under `Encryption::Kernel`, before it
 touches the store or the destination. `Db::cipher_counts` says what
 the cache holds, has decrypted and has given back.

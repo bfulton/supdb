@@ -54,7 +54,7 @@ It departs from a textbook LSM-tree in five ways, each known from elsewhere.
 | here | known from |
 |---|---|
 | **Segments are hash-indexed, and read where they lie.** A segment (an SSTable) carries a hash table over its keys, and small values inside its records, which are in key order for scans. A lookup is arithmetic on mapped bytes, and nothing is decoded at open. | RocksDB's [PlainTable](https://github.com/facebook/rocksdb/wiki/PlainTable-Format) |
-| **Two levels, the second read without a filter.** The memtable grows with the store in place of more levels. | the first [LSM-tree](https://doi.org/10.1007/s002360050048) (O'Neil et al., 1996) has a component in memory over those on disk |
+| **Two levels, the second read without a filter.** The memtable grows with the store in place of more levels. | the two-component [LSM-tree](https://doi.org/10.1007/s002360050048) (O'Neil et al., 1996); RocksDB's [optimize_filters_for_hits](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/advanced_options.h) keeps no filter for the last level |
 | **Ascending keys are not rewritten.** A commit of small values above every key in the store is appended to a segment, which becomes a partition by rename. | RocksDB's trivial move and file ingestion, LMDB's `MDB_APPEND` |
 | **A partition can have a second layout.** The engine builds a compressed layout, or a plain array of values, beside a partition's own file, and switches back when it does not pay ([Forms](#forms)). | [fractured mirrors](https://www.vldb.org/conf/2002/S12P03.pdf), which keep a table in two layouts |
 | **The page cache is the buffer pool, and readers use epochs.** Files are read through `mmap` ([the objections](#reading-through-a-mapping)). A read pins an epoch and follows one pointer to an immutable version, with no lock and no reference count. | LMDB; [epoch-based reclamation](https://www.cl.cam.ac.uk/techreports/UCAM-CL-TR-579.html) (Fraser, 2004) |
@@ -69,19 +69,7 @@ willing to lose is in
 [`bench/DESIGN.md`](../bench/DESIGN.md#acceptable-losses), with what the loss
 buys.
 
-**When not to use it:**
-
-- for random writes into a store well past 10 GiB
-  ([Amplification](#amplification));
-- for many writing threads, or several processes on one store ([the data
-  model](#the-data-model-and-the-api));
-- where a restart must be quick: an open reads every key section ([The
-  segment](#the-segment));
-- where disk space matters more than reads ([Amplification](#amplification));
-- where a media error may not end the process with `SIGBUS` ([Reading through a
-  mapping](#reading-through-a-mapping));
-- where the p99 of a read matters on a store four times memory
-  ([measured](measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound)).
+The README says [when not to use it](../README.md#when-not-to-use-it).
 
 ## The data model and the API
 
@@ -89,7 +77,8 @@ Keys and values are byte strings. `append` adds a value to a key's run, `put`
 replaces the run with one value, and `delete` removes it. Writes are staged
 until `commit`, which commits them as one batch: after a crash the batch is
 there whole or not at all. `sync`, `flush`, `close` and `checkpoint` commit what
-is staged first; `rollback`, and a `Db` dropped without `close`, drop it. A
+is staged first; `rollback`, a `commit` that fails, and a `Db` dropped without
+`close` drop it. A
 `Txn` builds a batch apart and commits it the same way. `put_if` is a
 compare-and-set on a key's newest value.
 
@@ -104,7 +93,7 @@ isolation is one of three:
 
 | `Isolation` | what a read sees | in standard terms |
 |---|---|---|
-| `Latest`, the default | every commit that returned before the read began, nothing staged; one read or scan sees one version throughout, as does a read inside its callback or beside its cursor | linearizable beside one writer: a commit, or a read not so nested, takes effect at one moment of its call |
+| `Latest`, the default | every commit that returned before the read began, nothing staged; one read or scan sees one version, reads nested in its callback or made beside its cursor included | linearizable beside one writer: a commit, or a read not so nested, takes effect at one moment of its call |
 | `Snapshot` | the store as of `Reader::snapshot`, until `Reader::release` | snapshot isolation; a prefix of the commit order, so a read-only transaction over it is serializable, and may be stale |
 | `Dirty` | the writer's staged batch as well, which may yet be rolled back | read uncommitted |
 
@@ -131,9 +120,8 @@ run of ordered ingest; a larger one is refused. The browser's reader refuses an
 object of 4 GiB or more. One process has a store open at a time. A process's
 memory mappings [bound a store's size](rust.md#a-stores-files).
 
-**Platforms.** The engine runs on little-endian Unix. The checks run it on
-Linux on x86-64 and arm64, and on macOS on arm64. Choosing a layout at run
-time, and both ways of encrypting a live store, need Linux.
+**Platforms.** The engine runs on [64-bit little-endian
+Unix](rust.md#using-supdb-from-rust).
 
 ## A store on disk
 
@@ -406,17 +394,17 @@ built from the segment, and can be dropped and built again. Two are built:
 - The **compact form** packs records, in groups of about two kilobytes, into
   4,096-byte pages. A group is compressed with
   [LZ4](https://github.com/lz4/lz4), or, where the form still fits the memory
-  that way, only its keys are packed.
-  The first key of each page and a Bloom filter over every key are held in
-  memory, so a point read touches at most one page of the file and decodes one
+  that way, only its keys are packed. The first key of each page and a Bloom
+  filter over every key are held in memory, so a point read touches at most one page of the file and decodes one
   group. It spends CPU on each read to save page faults. It needs a partition
-  whose values are all inline, and a record too large for a page is read from
+  whose values are all inline (a key's together at most `Options::inline_bytes`,
+  256 by default), and a record too large for a page is read from
   the raw form. Each handle keeps a small cache of decoded groups.
 - The **stride form** is a plain array of values: value `r` is at `r * width`,
   and a read is arithmetic with no search. It needs a partition whose keys are
   a fixed prefix and consecutive numbers of one width, and whose every key has
-  one value, all of one width of at most a page. A variant for numbers with
-  gaps is off by default (`Options::zpages_stride_sparse`).
+  one value, all of one width, inline and of at most a page. A variant for
+  numbers with gaps is off by default (`Options::zpages_stride_sparse`).
 
 Two layouts that are both read need the memory of both. The layout is therefore
 chosen for the workload and not for the operation: one store-level word, the
@@ -541,10 +529,10 @@ that fails, and a write that cannot be put back are all kept (`Db::lost`): no
 manifest is written after them, and every later commit, `sync`, `flush` and
 `settle` answers the first failure until the store is reopened. Reads go on.
 
-Two syncs are made after a failure, and neither trusts the one that failed: of
-the directory, once a file whose name it may have lost has a second name (a
-[guard](glossary.md#tables-and-seals)); and of a manifest slot written before
-the failure, of segments then durable.
+Two things are still synced after a failure, and neither relies on the sync that
+failed: the directory, once a file whose name that sync may have lost has a
+second name (a [guard](glossary.md#tables-and-seals)); and a manifest slot
+written before the failure, which names only segments that were durable by then.
 
 The tests hold this: `tests/power.rs` cuts a store at every step under each
 sync policy, over a file layer that keeps only what a sync covered and tears
@@ -558,11 +546,13 @@ before a crash reads as a torn tail, since nothing durable names them yet
 
 Segments are read through mappings, so their bytes are the kernel's page
 cache, shared between processes and taken back under pressure. The process
-holds the tables, a sorted view of them for scans, the block cache, the
-filters, and what seals and merges have in flight. Frozen tables have a budget
+holds the tables, a sorted view of them for scans, the block cache (merged
+results of scans, no [disk blocks](glossary.md#the-standard-terms)), the filters,
+and what seals and merges have in flight. Frozen tables have a budget
 (`Options::frozen_bytes`), the writer's block cache another, and the callers'
-handles twice that at most (`Options::scan_cache_bytes`): by default an eighth
-of memory.
+handles twice that at most (`Options::scan_cache_bytes`). Each starts from an
+eighth of memory, and the block cache grows into what the store's files leave
+free.
 
 ### Reading through a mapping
 
@@ -577,8 +567,8 @@ this store stands:
 - **I/O stalls.** A read of a page that is not in memory is a page fault, and
   it blocks the calling thread. There is no asynchronous read: a caller that
   wants several in flight uses several threads. Mappings are advised as random
-  while the store answers point reads and as the kernel's default while it
-  scans (`ReadAdvice::Adaptive`), out of core a scan asks for its pages ahead
+  for point reads and short scans, and as the kernel's default for long ones
+  (`ReadAdvice::Adaptive`), out of core a scan asks for its pages ahead
   with `MADV_WILLNEED`, and the compact form takes a point read to one page.
 - **Error handling.** Checksums are verified as [The segment](#the-segment)
   says, once for each open and not each time the kernel reads a page in, so a

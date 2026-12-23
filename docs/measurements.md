@@ -26,7 +26,11 @@ commit's `bench`. In the commands:
   under `SUPDB_MIX_KINDS=1 SUPDB_MIX_COUNTERS=1`, and the controller's steps
   under `SUPDB_ZPAGES_TRACE=1`.
 - A mix, A to F, is in the proportions of YCSB's workload of that letter and
-  commits a hundred writes at a time.
+  commits a hundred writes at a time. The bare letter A, or the plain A, is
+  `mix100-A`, whose hot keys are the lowest ones, and that family's D draws
+  uniformly. The scrambled A is `mix100s-A`, whose keys are drawn as YCSB draws
+  them. The README and the tables here call the second *mix A* and the first
+  *mix A with adjacent hot keys*.
 - The *full rewrite* of the lag sweep is as many updates as the store has keys,
   drawn with repeats at the commits cited here, which wrote 63% of them.
 - "Swapped" is the same command with its two arms the other way round.
@@ -700,9 +704,10 @@ commit near reads files its own (`Options::upkeep_inline_bursts`).
 
 ### The pass after a lent burst
 
-The upkeep is lent and never shared, so nothing files beside the scan that holds
-it. That scan settles only what it walks, 1-1/e of the keys, and so the same
-share of what was left: 0.630 at three hundred thousand keys.
+The upkeep work has one holder at a time, so nothing else files writes while a
+scan holds it, and the scan files only the keys it walks. A pass of random scans
+walks 1-1/e of the keys (0.632), and it filed that share of what the burst had
+left: 0.630 at three hundred thousand keys.
 `LAG_TRAIL=1 LAG_PCTS=0,100 bench/target/release/examples/lag_only
 supdb-heldnoframes SIZE 4`, at `c57cda5`. Given a tenth of a second first, the
 pass is level with a filed store's, 6.0-9.3 ms against 7.2-9.6 (`LAG_WAIT_MS=W`
@@ -734,12 +739,12 @@ load,lag --ops-div 10 --reps 2`, swapped, at `8fa06a4`.
 
 ## Crashes
 
-### An open reads its segments on every core
+### An open checks its segments on up to eight threads
 
 An open under `KeyCheck::AtOpen` checks each segment's key section, most of the
-store, on a thread a core, eight at most, and a store under 16 MiB on one. At three million shuffled keys a cold open reads its
-462 MB in 163-199 ms against 253-268 on one core. The rest of a cold open is the
-device's.
+store, on a thread a core, eight at most, and a store under 16 MiB on one. At
+three million shuffled keys a cold open reads its 462 MB in 163-199 ms against
+253-268 on one core. The rest of a cold open is the device's.
 `RESTART_SHUFFLED=1 cargo run --release --example restart -- DIR 3000000 2
 supdb:open`, and under `taskset -c 0`, at `650e6be1`.
 
@@ -839,7 +844,8 @@ load,mixes --ops-div 1 --reps 2`, at `6658da4`.
 
 ### The block cache's budget grows into the room
 
-The block cache takes an eighth of the memory available (`Options::scan_cache_auto`),
+The block cache, which holds merged results of scans, takes an eighth of the
+memory available (`Options::scan_cache_auto`),
 grows into the room the partitions leave (`Options::scan_cache_auto_room`), and
 takes the raw records' place where a copy of every block fits and no point read
 is near (`Options::scan_cache_copies_fit`).
@@ -915,12 +921,6 @@ append and no merge, and trails on the ordered load.
 --ops-div 10 --reps 2 --passes load,read,read-threaded,mixes,mixes-scrambled,lag`,
 at `49db8b5`.
 
-### Beside LMDB out of core, numbered keys
-
-LMDB runs with its readahead off (`lmdb-nordahead`), as its documentation advises
-for a store larger than memory. The bounded rows hold these cells, and those they
-read behind are targets in [`ROADMAP.md`](../ROADMAP.md).
-
 ### Beside LMDB and RocksDB at four times the bound
 
 Ten million keys of 116 bytes are 1.16 GB, 4.3 times a bound of 256 MiB. The
@@ -939,18 +939,18 @@ is the comparator's latency over ours.
 | Scans of 100, 1 thread | 1.46 | 1.60 | 1.52 | 1.21 | 1.34 | 1.37 |
 | Scans of 100, 2 threads | 1.80 | 1.85 | 1.82 | 2.54 | 2.59 | 2.74 |
 | Scans of 100, 3 threads | 1.79 | 1.82 | 1.79 | 2.35 | 2.49 | 2.46 |
-| Mix A | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
-| Mix B | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
-| Mix C | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
-| Mix D | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
-| Mix E | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
-| Mix F | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
-| Mix A, scrambled | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
-| Mix B, scrambled | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
-| Mix C, scrambled | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
-| Mix D, scrambled | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
-| Mix E, scrambled | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
-| Mix F, scrambled | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
+| Mix A, hot keys adjacent | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
+| Mix B, hot keys adjacent | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
+| Mix C, hot keys adjacent | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
+| Mix D, uniform | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
+| Mix E, hot keys adjacent | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
+| Mix F, hot keys adjacent | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
+| Mix A | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
+| Mix B | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
+| Mix C | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
+| Mix D | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
+| Mix E | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
+| Mix F | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
 
 The first pass of reads runs beside the form builds the load left: at the
 suite's values supdb reads 260 to 320 MB in the background during its
@@ -1000,12 +1000,12 @@ thousand keys the two sittings are given apart:
 | Shuffled load | 0.81 | 0.84 | |
 | Point reads | 0.99 | 0.98 | 0.98 |
 | Scans | 0.91 | 0.91 | 0.89 |
-| Mix A, scrambled | 0.93 | 0.92 | 0.96 |
-| Mix B, scrambled | 0.92 | 0.90 | 0.95 |
-| Mix C, scrambled | 0.92 | 0.91 | 0.96 |
-| Mix D, scrambled | 0.90 | 0.89 | 0.90 |
-| Mix E, scrambled | 0.86 | 0.91 | 0.89 |
-| Mix F, scrambled | 0.87 | 0.83 | 0.85 |
+| Mix A | 0.93 | 0.92 | 0.96 |
+| Mix B | 0.92 | 0.90 | 0.95 |
+| Mix C | 0.92 | 0.91 | 0.96 |
+| Mix D | 0.90 | 0.89 | 0.90 |
+| Mix E | 0.86 | 0.91 | 0.89 |
+| Mix F | 0.87 | 0.83 | 0.85 |
 
 A hundred thousand keys' loads and mix E spread by a tenth between runs. Both
 builds are for the suite's machine level, so what the baseline level costs

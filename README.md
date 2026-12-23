@@ -32,7 +32,13 @@ db.close()?;
 
 The [usage guide](docs/rust.md) covers transactions, reader threads, snapshots, checkpoints, errors, and what each sync policy promises. A store can be [encrypted](docs/encryption.md).
 
-The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and macOS. Choosing a layout at run time and encrypting a live store need Linux. The reader alone also runs in a browser. C, Python, and JavaScript bindings are on the [roadmap](ROADMAP.md).
+## Status
+
+Supdb is before 1.0, and is taken as a git dependency: it is not on crates.io. Coding agents write the code, under the orders in [`CLAUDE.md`](CLAUDE.md).
+
+- **Interface:** it may change before 1.0, and the [changelog](CHANGELOG.md) lists each change a caller meets.
+- **Stores:** a release opens every store from `STORE_FORMAT_OLDEST` to its own format, today those 0.1.0 wrote among them. It brings an older one to its own format at the open, and an older release then refuses it.
+- **Targets:** 64-bit little-endian Unix; CI covers Linux on x86-64 and ARM, and macOS. Choosing a layout at run time and encrypting a live store need Linux. The reader alone also runs in a browser. C, Python, and JavaScript bindings are on the [roadmap](ROADMAP.md).
 
 ## When not to use it
 
@@ -41,8 +47,9 @@ Look elsewhere, or read [the design](docs/design.md) first:
 - For random writes into a store well past 10 GiB: every new byte is [written again](docs/design.md#amplification) as the store grows, more often the larger it is.
 - For many threads or several processes writing: a store has [one writer and one process](docs/design.md#the-data-model-and-the-api).
 - Where a restart must be quick: an open reads [every key section](docs/design.md#the-segment).
-- Where disk space matters more than reads.
-- Where the tail of reads must hold on a store several times the size of memory.
+- Where [disk space](docs/design.md#amplification) matters more than reads.
+- Where the tail of reads must hold on a store [several times the size of memory](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound).
+- Where a media error must not end the process: files are [read through mappings](docs/design.md#reading-through-a-mapping), and one arrives as `SIGBUS`.
 
 ## Results
 
@@ -101,10 +108,10 @@ The largest store reopened after a crash holds 3M keys. With a cold cache Supdb 
 
 ## How it chooses a layout
 
-Each layout and path below ships in some engine, where the application picks it. Supdb picks among them itself, at run time, from what it measures:
+Each layout and path below ships in some engine, where the application picks it. Supdb picks among them itself, at run time, from what it measures, for keys whose values take at most 256 bytes together. A partition that holds one key with more keeps the first layout, and a longer value goes through the log. `Options::inline_bytes` raises that limit, and no row measures it raised.
 
-- **Read layout:** a hash index over uncompressed records, which is how every store starts. Once the store does not fit in memory, a second copy of the same records may stand in for them: records compressed into pages, or a plain array of values where the keys are consecutive numbers and the values one length. RocksDB ships the first two as its PlainTable and block-based formats, and [Berkeley DB](https://docs.oracle.com/database/bdb181/html/gsg/JAVA/accessmethods.html) the third as Queue, its method for records of a fixed length.
-- **Write path:** through the write-ahead log, or appended straight to a data file. The second is taken when keys arrive above the greatest key, and begins only while the live table is empty and nothing is staged. In RocksDB an application gets it by writing sorted files with `SstFileWriter` and [ingesting them](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/sst_file_writer.h).
+- **Read layout:** a hash index over uncompressed records, which is how every store starts. Once the store does not fit in memory, a second copy of the same records may stand in for them: records compressed into pages, or a plain array of values where the keys are consecutive numbers and the values one length. It switches to the second once the page faults that would have saved have cost more time than building it takes, and goes back when it stops paying ([the rule](docs/design.md#how-a-form-is-chosen)). RocksDB ships the first two as its PlainTable and block-based formats, and [Berkeley DB](https://docs.oracle.com/database/bdb181/html/gsg/JAVA/accessmethods.html) the third as Queue, its method for records of a fixed length.
+- **Write path:** through the write-ahead log, or appended straight to a data file. The second is taken in a store in the clear for keys that arrive above the greatest key, and begins only while the live table is empty and nothing is staged. In RocksDB an application gets it by writing sorted files with `SstFileWriter` and [ingesting them](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/sst_file_writer.h).
 
 The suite also runs Supdb with one layout choice held fixed. These are the rates and latencies the default wins, holds level or on mixed rounds, and loses against each:
 
@@ -123,7 +130,7 @@ On today's suite at 10K to 300K keys, the first version can run 492 of the 1,002
 
 <!-- first-version: bench/runs/first-version/quick/20261219T145815Z-f0e2f38.json -->
 
-Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which runs the engine against the engine before it. A change has to improve the cells it is for, and a cell it makes slower is declared or the change is refused. What a change may spend is stored bytes and recovery time. Coding agents write the engine, under the rules in [`CLAUDE.md`](CLAUDE.md).
+Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which runs the engine against the engine before it. A change has to improve the cells it is for, and a cell it makes slower is declared or the change is refused. The losses chosen so far, and what each buys, are [listed](bench/DESIGN.md#acceptable-losses).
 
 ## How it is tested
 
@@ -131,7 +138,8 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
 - **Damage:** files [altered with their checksums recomputed](tests/forged.rs) must make no reader panic or hang, and are refused where a check covers what was altered.
 - **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish, the retire lists, a shared table's stripes and a close, and the whole suite on ARM, whose memory order is weaker.
-- **Format:** a [second reader](scripts/layout.py) in Python, written from the [layout document](docs/layout.md) alone, must find in every checked-in store in the clear the keys and values that were written.
+- **Unsafe code:** reading through `mmap` and sharing memory between threads without locks take a lot of it. The address sanitizer checks what the tests reach, and [Miri](ROADMAP.md) is in no gate yet.
+- **Format:** a [second reader](scripts/layout.py) in Python, written from the [layout document](docs/layout.md) alone, reads every checked-in store in the clear, those 0.1.0 wrote among them, and must find in each the keys and values that were written.
 
 ## Prior work
 
@@ -143,24 +151,19 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 
 ## Documentation
 
-- [Usage](docs/rust.md) and [encryption](docs/encryption.md): the API and what it promises.
-- [Design](docs/design.md): how the engine works, and why.
-- [Measurements](docs/measurements.md): what each design decision stands on, each as a command at a commit.
-- [Benchmarks](bench/DESIGN.md): how each number is measured.
-- [File format](docs/layout.md): the byte layout of a store's files.
-- [Glossary](docs/glossary.md): the terms the code and the documents share.
-- [Browser reader](web/README.md): reading a published file from a browser, over HTTP or [S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html).
-- [Roadmap](ROADMAP.md): open work.
+- **To use it:** [usage](docs/rust.md), [encryption](docs/encryption.md), [security](SECURITY.md), [changes by release](CHANGELOG.md), and the [browser reader](web/README.md), which reads a published file over HTTP or [S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html).
+- **To judge it:** the [design](docs/design.md) and the [measurements](docs/measurements.md) behind it, [how the suite measures](bench/DESIGN.md), [each engine's settings](bench/ARMS.md), [what the method rests on](bench/EVIDENCE.md), and the [file format](docs/layout.md).
+- **To work on it:** [contributing](CONTRIBUTING.md), [running the suite](bench/README.md), the [roadmap](ROADMAP.md), and the [glossary](docs/glossary.md).
 
 ## Developing
 
 ```sh
-cargo supdev setup     # install what the checks need
-cargo supdev check     # run the checks; CI runs the same groups
+cargo supdev setup         # install what the checks need
+cargo supdev check dev     # the unit tests, then the engine timed against main
 ```
 
-[`CONTRIBUTING.md`](CONTRIBUTING.md) says how a change lands. The rules for working on the code are in [`CLAUDE.md`](CLAUDE.md), and the benchmark suite's are in [`bench/CLAUDE.md`](bench/CLAUDE.md).
+[`CONTRIBUTING.md`](CONTRIBUTING.md) says how a change lands. Two sections of [`CLAUDE.md`](CLAUDE.md) say what one must not break: *Invariants a change must not break* and *Rules the bugs left*.
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+MIT. See [`LICENSE`](LICENSE), and [`THIRD-PARTY.md`](THIRD-PARTY.md) for what it links and carries.

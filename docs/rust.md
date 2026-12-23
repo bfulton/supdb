@@ -5,9 +5,10 @@
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-It needs Rust 1.95 or later. The engine runs on little-endian Unix. Choosing a layout at run time and
-encrypting a live store need Linux, and `wasm32-unknown-unknown` gets the
-reader alone.
+It needs Rust 1.95 or later. The engine runs on 64-bit little-endian Unix; the
+checks run it on Linux on x86-64 and arm64, and on macOS on arm64. Choosing a
+layout at run time and encrypting a live store need Linux, and
+`wasm32-unknown-unknown` gets the reader alone.
 
 ## Building
 
@@ -64,8 +65,9 @@ order they were appended in.
 
 A write is staged until the next commit. `sync`, `flush`, `close` and
 `checkpoint` each commit what is staged before they do anything else.
-`rollback` drops it, and so do a `commit` that answers `Err`, a `Db` dropped
-without `close`, and a crash.
+`rollback` drops it, and so do a `commit` that answers `Err`, a transaction
+refused for a size, a `Db` dropped without `close`, and a crash. `settle` leaves
+it staged.
 
 ## Reads
 
@@ -96,17 +98,21 @@ may see part of a transaction that is still running.
 
 ### Commits
 
-- A durable commit is one log append and one `fdatasync`: the WAL's, or, for
-  keys that arrive above the store's greatest while the live table is empty,
-  by `append` or by `put`, the segment they are written into. Batches are
-  atomic, and `Txn` builds one.
+- A durable commit is one log append and one `fdatasync`: the WAL's, or the
+  segment's that the batch is written into. The second is for keys that arrive
+  above the store's greatest, by `append` or by `put`, with values of at most
+  `Options::inline_bytes` (256 by default), while the live table is empty and
+  the store is in the clear. Batches are atomic, and `Txn` builds one.
+- Beside scans, a commit may also wait for the store's own thread to file recent
+  writes for them (`Options::upkeep`).
 - A commit that returns `Err` has committed none of its batch and left none
   of it staged, so no later commit carries it: a write refused for its size
   fails the commit that would have carried it. `rollback` drops what is
-  staged. The one exception is a failed sync: the batch is read by nothing
-  from then on, but by a scan of a handle under `Isolation::Dirty` that had
-  scanned it while it was staged on an ordered run (`ROADMAP.md`), and
-  whether a reopened store holds it is not known until it is reopened.
+  staged. A failed sync is the exception: no read returns that batch again
+  until the store is reopened, and only then is it known whether the device
+  holds it. One case is open (`ROADMAP.md`): a handle under `Isolation::Dirty`
+  that scanned the batch while it was staged in an ordered load may return it
+  again.
 - A failed sync of any of the store's files, a seal that fails, and a
   write that cannot be put back are kept: from then on the store refuses
   every commit, `sync`, `flush` and `settle`, in the failure's own words,
@@ -142,9 +148,10 @@ may see part of a transaction that is still running.
 
 A store records its format version in its manifest, 4 in this release
 (`supdb::STORE_FORMAT`). [`docs/layout.md`](layout.md) gives every file, in the
-clear, to the byte. This release also opens a store of version 2, which v0.1.0
-wrote, and rewrites both of its manifest slots in version 4 at the open, so
-v0.1.0 then refuses the store: keep a copy if you may go back. A store of any
+clear, to the byte. A store kept in one file, which no documented option makes,
+is of version 5. This release also opens a store of version 2 or 3, which v0.1.0
+wrote, and rewrites both of its manifest slots in its own version at the open,
+so v0.1.0 then refuses the store: keep a copy if you may go back. A store of any
 other version, older or newer, is refused at the open with an error that names
 its version and the versions this release reads, before anything in its
 directory is swept, replayed or written.
@@ -173,11 +180,14 @@ handler of the process's signals, which are the host's and not a
 library's to take.
 
 A store grows by adding partitions of `Options::partition_bytes`, 64 MiB by
-default. Each takes two of the process's memory mappings, and a third while it
-has a second layout, so Linux's default of 65,530 a process
-(`vm.max_map_count`) is reached between one and two TiB. Past it a `flush` or
-a `close` answers an error, and nothing committed is lost. Raise the setting,
-or the partitions' size, before that.
+default. At rest each takes two of the process's memory mappings, four under a
+cipher, and one more while it has a second layout. A flush whose keys fall in
+every partition holds about eight a partition at its peak, or twelve under a
+cipher. So by arithmetic Linux's default of 65,530 a process
+(`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher,
+and a store at rest between one and two TiB. Past it a `flush` or a `close`
+answers an error, and nothing committed is lost. Raise the setting, or the
+partitions' size, before that.
 
 The files take more room than the live data: values written over stay until
 their range is merged, and a merge's outputs stand beside its inputs until it
@@ -193,6 +203,29 @@ Of the filesystem it is on, a store asks:
 - `fdatasync` of a file and `fsync` of a directory that return once the device
   holds what they cover. Every promise under *Commits* rests on these two, and
   a network filesystem's often do not mean it.
+
+### What a store takes from the program
+
+- **Memory.** A table of unsealed writes, of `Options::seal_bytes` (32 MiB) at
+  first and [growing with the store](design.md#amplification), and up to three
+  more being sealed. A cache of merged scan results, the writer's, and as much
+  again for the handles that scan, or twice that while some sit idle
+  (`Options::scan_cache_bytes`). The tables being sealed and the cache each
+  start from an eighth of the memory, and the cache grows into what the store's
+  files leave free. The memory is the limit of the process's control group, or
+  the machine's where it has none. State `Options::memory_budget` where the
+  process has other uses for its memory or opens several stores. The files are
+  read through mappings and are the kernel's page cache.
+- **Threads.** Two while it is open, `supdb-maint` and `supdb-upkeep`, and a
+  third under a cipher, `supdb-pager`; `supdb-trim` from the first time memory is
+  found short; others while a seal, a merge or a layout is made. Every name
+  starts with `supdb-`, and at rest all sleep.
+- **Signals.** It installs no handler and blocks no signal. Its threads take the
+  signal mask of the thread that opens the store, so a program that handles
+  signals on one thread blocks them before the open.
+- **The heap.** With glibc 2.33 or later, a store that finds memory short calls
+  `malloc_trim`, which gives back the free pages of the whole process's heap.
+- **The environment.** It reads no variable.
 
 ## Errors
 
@@ -227,8 +260,9 @@ newer one. A snapshot is taken as a read is made, and stays there.
 
 One read is older. A read made inside another read's callback, or through a
 handle while one of its cursors stands, is part of that read or cursor and sees
-the state it began with, and no commit made since. A thread that keeps a cursor
-and wants the latest state reads through a second handle (`Db::reader`).
+the state it began with, unless the callback has moved the handle's isolation
+since. A thread that keeps a cursor and wants the latest state reads through a
+second handle (`Db::reader`).
 
 ```rust,no_run
 use supdb::{Db, Isolation, Options};

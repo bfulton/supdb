@@ -366,7 +366,7 @@ losses](DESIGN.md#acceptable-losses), which say what each buys.
   One of eight at three million read 583 ms and 0.95 s at first read. An open
   now checks its segments on several threads, which took the one checked at
   the open to two thirds at three million keys
-  ([measured](../docs/measurements.md#an-open-reads-its-segments-on-every-core)).
+  ([measured](../docs/measurements.md#an-open-checks-its-segments-on-up-to-eight-threads)).
 - **The replay's length.** The threshold in step with the store holds the
   bytes written a byte stored to a bound while the table can grow. A table is
   full at 1 GiB of records (`recs_bound`) or at the room its process has left

@@ -255,11 +255,9 @@ The symbols of the [cost tables](design.md#amplification):
   (`Maint::retire_covered`, `Maint::retire_seg`, `RetireList`).
 - **owed.** Left for a later step and recorded where it was left: a sync not
   yet made, a fill not yet done (`Db::owes_sync`).
-- **kept, lost.** A failed sync, a seal that fails, or a log write that
-  cannot be cut back is *kept*: every later commit, `sync`, `flush` and
-  `settle` answers it until the store is reopened. Nothing is retried, and
-  reads go on. The segment work's own kept failure is a *wedge*
-  (`Db::lost`, `Db::keep_lost`, `Shared::wedge`).
+- **kept, lost.** A failure [answered until the store is
+  reopened](rust.md#commits) (`Db::lost`, `Db::keep_lost`). The segment work's
+  own is a *wedge* (`Shared::wedge`).
 - **guard, dir-lost.** Where the directory's sync for a new log file's or
   run's name fails, the name is given a second entry, the *guard*
   `<name>.guard`, and the directory is synced again; an open gives a guarded
@@ -432,8 +430,8 @@ The symbols of the [cost tables](design.md#amplification):
 - **gate.** The checks a change must pass (`scripts/check.sh`).
 - **group.** One named part of the gate, such as `build`, `test` or `lint`.
 - **base.** The commit a change is made on (`scripts/base.sh`).
-- **lists.** The lists under `tests/data` that may only shrink. A *raise* is
-  a growth declared in `scripts/raises.txt` (`scripts/ratchet.py`).
+- **lists.** The lists under `tests/data`, which grow only by a *raise*, a line
+  of `scripts/raises.txt` (`scripts/ratchet.py`).
 - **cost.** The group that counts, by function, the instructions a store in
   the clear pays an operation, against the base (`scripts/cost.sh`).
 - **switch.** An environment variable that reruns the tests in another
@@ -469,7 +467,7 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
 - **bounded row.** A row of the `ooc` scale: each pass runs in a memory cgroup
   of a given size.
 - **duet.** The engine with a change timed beside the engine without it, two
-  builds run by turns. It gates a merge (`scripts/check.sh perf`).
+  builds run at once on one CPU. It gates a merge (`scripts/check.sh perf`).
 - **burst.** A run of updates that the scan passes of the lag sweep follow: one
   percent of the keys, ten, or all of them.
 - **lag sweep.** The `scan-lag` workload: each burst, timed beside the scans
@@ -478,7 +476,8 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
   run's close, the seals and their landings (`Db::flush_drain`).
 - **refault.** A page the kernel reclaimed under memory pressure and had to
   read back.
-- **rep.** One repetition of the arms at a rung.
+- **rep.** One run of every workload by one arm at one rung.
+- **round.** The reps taken together, one of each arm.
 - **row.** One run's file of raw samples, under `bench/runs/`
   (`bench/src/row.rs`). To *bank* one is to commit it.
 - **cell.** One quantity of one arm in one workload at one rung.
@@ -496,8 +495,10 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
 - **ordered load, shuffled load.** The same keys loaded in key order and in
   shuffled order. Quoted together.
 - **mix.** A workload of [YCSB](https://github.com/brianfrankcooper/YCSB)'s
-  proportions that commits a hundred writes at a time, `mix100` over the key
-  space and `mix100s` under YCSB's own distributions. YCSB's workloads, a
-  commit an operation, are `ycsb1`.
+  proportions that commits a hundred writes at a time. *Mix A*, also *the
+  scrambled A*, draws its keys as YCSB does (`mix100s-A`). *Mix A with adjacent
+  hot keys*, also *the plain A*, favours the lowest keys (`mix100-A`), and that
+  family's D draws uniformly. YCSB's workloads, a commit an operation, are
+  `ycsb1`.
 - **acceptable loss.** A quantity the design is willing to lose, stated with
   what it buys.

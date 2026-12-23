@@ -20,14 +20,18 @@ and what they get from it. A store or an input that shows it is best.
   the checksums may be answered with other data, but never with undefined
   behaviour. A store under a cipher never takes altered bytes as its own.
 - A store under a cipher that leaves plaintext on the device, reuses a
-  nonce, or takes altered ciphertext as its own.
+  nonce, makes a key that can be guessed, or takes altered ciphertext as its
+  own. The store draws its keys from the system's generator, one for itself and
+  one for each file, and derives others by HKDF-SHA-256. That code is the
+  crate's own (`src/crypt.rs`), held to the vectors of FIPS 180-4, RFC 4231 and
+  RFC 5869, and is in scope.
   [docs/encryption.md](docs/encryption.md) says what the envelope protects,
   from whom, and what it does not.
 
 ## What is not
 
-- The cipher itself. The crate defines the envelope and takes the cipher
-  and the keys from its caller; it ships neither.
+- The cipher itself and your own key, which you supply. The crate ships no
+  cipher.
 - Access control between users of one store. A process that can open the
   directory can read and change what is in it.
 
@@ -48,9 +52,9 @@ and what they get from it. A store or an input that shows it is best.
   over each data block, at the first read that reaches it after an open and not
   each time the kernel reads its page in again; over each page of a form file;
   and over the log and the manifest. `KeyCheck::Never` leaves out the first and
-  `SegmentOptions::checksums` off the second. Damage among the commits of the last sync reads as the log's
-  end ([Damage](docs/rust.md#damage)), and a media error under a mapped read
-  ends the process with `SIGBUS`.
+  `SegmentOptions::checksums` off the second. Damage among the commits of the
+  last sync reads as the log's end ([Damage](docs/rust.md#damage)), and a media
+  error under a mapped read ends the process with `SIGBUS`.
 - **Under a cipher:** a tag over every chunk of every file, checked where the
   chunk is decrypted, before anything reads it.
 - **In the browser:** the same checksums, and the tags of an encrypted object at

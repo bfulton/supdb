@@ -599,13 +599,13 @@ Every record starts:
 | Position | Size | Type | Field |
 |---|---|---|---|
 | 0 | 2 | u16 | `klen` (≤ 65535) |
-| 2 | 2 | u16 | `n`: the extent count (0..0x7FFF), or `0x8000` (`COMPACT`) for the compact form |
+| 2 | 2 | u16 | `n`: the extent count (0..0x7FFF), or `0x8000` (`COMPACT`) for the short encoding |
 | 4 | `klen` | bytes | key |
 | 4 + `klen` | | zero | Pad to `E = align4(4 + klen)` |
 
 If bit 15 of `n` is set and `n` is not exactly `0x8000`, the record is malformed.
 
-**Compact form** (`n == 0x8000`). One run, inline, shorter than 16384 bytes. A record whose one run is inline and under 16384 bytes takes this form, unless `SegmentOptions::compact_records` is off.
+**Short encoding** (`n == 0x8000`). One run, inline, shorter than 16384 bytes. A record whose one run is inline and under 16384 bytes takes this form, unless `SegmentOptions::compact_records` is off.
 
 | Position | Size | Type | Field |
 |---|---|---|---|
@@ -1035,7 +1035,7 @@ Every byte of the page not named above is zero. A group's decoded bytes are its 
 |---|---|---|
 | stored | `stored` bit set | The images; `clen` equals the decoded length. |
 | LZ4 | bit clear, `D_CODED` clear | One LZ4 block of `clen` bytes (section 1.2). |
-| record-coded | `D_CODED` set | Below. A store writes it where the form fits the memory for file pages with its values left raw. |
+| record-coded | `D_CODED` set | Below. A store writes it where the form with its values left raw fits the memory for file pages, and always under `Options::zpages_raw_tails`. |
 
 A record-coded group is `u16 off[count]` (each record's offset in the payload), then per record: `plen` uvarint, `slen` uvarint, `suffix[slen]`, `ulen_i` uvarint, `clen_i` uvarint, `tail[clen_i]`. The record's head (its 4 header bytes and key) is `head₀[0:plen] + suffix`, where `head₀` is record 0's head. It is zero-padded to `align4(len(head))`. The rest of the image is `ulen_i − align4(len(head))` bytes. If `clen_i` equals that, the tail is raw. Otherwise it is an LZ4 block decoded with record 0's raw tail as an external dictionary placed before the output. Record 0 has `plen` 0 and a raw tail. These uvarints accept at most 5 bytes.
 

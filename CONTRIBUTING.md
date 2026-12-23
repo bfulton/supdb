@@ -5,7 +5,9 @@
     git clone https://github.com/bfulton/supdb
     cd supdb
     cargo supdev setup             # what the checks need, installed where missing
-    cargo supdev check dev         # the edit loop: unit tests, and five minutes of perf
+    git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'   # what `lists` reads
+    cargo supdev check dev         # the edit loop: unit tests, and on Linux on
+                                   # x86-64 five minutes of perf
     cargo supdev check ci          # what gates a merge; CI runs its parts side by side
     cargo supdev check lint        # or one group; `cargo supdev check --list` names them
 
@@ -20,38 +22,25 @@ and needs the machine to itself. `cells` reads the rows under `bench/runs/`
 and says where the engine stands against each comparator, cell by cell. On a
 host with no cargo, `sh scripts/deps.sh` comes first.
 
-The Rust that `rust-toolchain.toml` pins, with `rustfmt` and `clippy`, which
-rustup installs by that file; the browser reader also wants the
-`wasm32-unknown-unknown` target (`web/build.sh`). The `bench` group builds
-the comparators, which is a ten-minute C++ build the first time and needs
-libclang; `bench/scripts/libclang.sh` checks the host has one and installs
-it where it has not.
-`cargo supdev setup` checks for all three and installs what is missing, and
-`cargo supdev setup profile` adds perf and valgrind. CI calls the same
-check script with the same group names, so what passes here passes there.
+You need three things, and `cargo supdev setup` installs what is missing: the
+Rust that `rust-toolchain.toml` pins, with `rustfmt` and `clippy`; the
+`wasm32-unknown-unknown` target, for the browser reader (`web/build.sh`); and
+libclang, for the comparators, whose C++ build takes ten minutes the first time.
+`cargo supdev setup profile` adds perf and valgrind. CI calls the same check
+script with the same group names, so what passes here on Linux on x86-64 passes
+there. `cargo supdev check` with no name runs every group, takes over an hour,
+and is left to CI.
 
 A crate added to a manifest is named, with its licence, in
 [`THIRD-PARTY.md`](THIRD-PARTY.md), which the `lists` group holds.
 
 ## The suite
 
-`bench/` is the benchmark suite and its own cargo workspace. It measures
-every arm over a ladder of store sizes and writes one row of raw samples
-under `bench/runs/<scale>/`; `bench/DESIGN.md` is the specification and
-`bench/CLAUDE.md` the rules. The rows and the figures drawn from them
-(`docs/figures/`) are marked generated: GitHub folds their diffs
-(`.gitattributes`), and `rg` passes over them unless the directory is named
-(`.ignore`). Two scales:
-
-- `quick` is the small ladder. On `main`, after each merge, the `main`
-  workflow takes one row of it on each of the three hosted platforms
-  (`perf-record`).
-- `full` sizes its ladder past the machine's memory and takes hours. Run it
-  on a machine doing nothing else (`bench run --scale full`), and commit its
-  row under `bench/runs/`.
-
-A row is kept or left out by whether the machine was disturbed, never by
-what it reads.
+`bench/` is the benchmark suite, a cargo workspace of its own: [how to run
+it](bench/README.md), [how it measures](bench/DESIGN.md) and [its
+rules](bench/CLAUDE.md). GitHub folds the diffs of its rows and of the figures
+drawn from them, and `rg` passes over both unless the directory is named
+(`.gitattributes`, `.ignore`).
 
 A row names the commit it was taken at. Main is merged by squash, so a clone
 has that commit once it fetches the pull requests:
@@ -63,7 +52,9 @@ has that commit once it fetches the pull requests:
 One pull request, every commit in it signed (GitHub shows each as
 *Verified*; the `lists` group refuses one that is not). `git config
 commit.gpgsign true` signs each as it is made, and GitHub's documentation
-covers setting up a key.
+covers setting up a key. A merge's message is its request's title and
+description, so write the description as the log is to read it: what changed and
+why, in twenty lines at most.
 
 A change to the engine is timed before it lands:
 
@@ -96,27 +87,29 @@ request labelled `fixes-main`.
 A check that fails without a cause in the change is fixed or deleted, not
 run again.
 
-A `main` run's rows are its artifacts, and they are committed with the next
-change, in its first commit: `python3 bench/scripts/hosted_rows.py` takes
-the rows of the requests merged since, and `sh bench/scripts/figures.sh`
-redraws the figures. A row from a machine that was disturbed is left out, by
-a line in `bench/runs/left-out.txt`.
+The rows `main` measures are taken into `bench/runs/` by the project's own next
+request (`python3 bench/scripts/hosted_rows.py`). A contributor's request leaves
+that directory and the figures alone.
 
 ## What goes where
 
 Code, tests and the design notes (`docs/design.md`, `docs/measurements.md`)
 here; the suite, its rows and its figures under `bench/`. `examples/basic.rs`,
 `cipher_store.rs` and `crypt.rs` show the crate in use; `crypt_cost.rs`,
-`second_sync.rs` and `verify_rate.rs` beside them are probes that a
-measurement cites by command. `ships/` tests the library as a dependant
-builds it, and `experiments/` holds trials that nothing ships or checks.
+`second_sync.rs` and `verify_rate.rs` beside them, and `bench/examples/`, are
+the probes a measurement cites by command. `ships/` tests the library as a
+dependant builds it, and `experiments/` holds trials that nothing ships or
+checks.
 
-Keep `README.md`
-and the crate docs to what is true now and likely to stay so. No figure
-stands in the README but those `bench readme` holds to named rows, and none
-in the crate docs; a figure attached to a change goes in the pull request
-that made it, rounded. The rules go in `CLAUDE.md` on each side; the measurement or
-incident behind a new rule goes in the pull request that adds it.
+Keep `README.md` and the crate docs to what is true now and likely to stay so.
+No figure stands in the README but those `bench readme` holds to named rows, and
+none in the crate docs; a figure attached to a change goes in the pull request
+that made it, rounded.
+
+A change must not break what two sections of [`CLAUDE.md`](CLAUDE.md) hold:
+*Invariants a change must not break* and *Rules the bugs left*. The rest of that
+file is orders to the coding agents that work here. A new rule goes there, and
+the measurement or incident behind it in the pull request that adds it.
 
 What a caller of the crate meets goes in `CHANGELOG.md`, under
 *Unreleased*. A security problem goes by `SECURITY.md`, not by an issue.

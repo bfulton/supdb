@@ -14,8 +14,7 @@ bounded rows" the two at `31ad7f1` under `bench/runs/ooc/`: the rows behind
 the README's table.
 
 A note cited under `release/findings/` or `scratch/` is in the tree of the
-commit named with it, which `git fetch origin
-'+refs/pull/*/head:refs/remotes/pull/*'` brings to a clone.
+commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ## High priority
 
@@ -41,7 +40,7 @@ commit named with it, which `git fetch origin
   a closed store trails LMDB's at every size and RocksDB's from 30,000,
   because it checks every key section (`Options::key_check`). The check at first
   read opens three to eleven times faster at ten million keys under 256 MiB and
-  then reads at 0.88 to 0.91 of the rate, and at 0.70 to 0.73 on the scrambled
+  then reads at 0.88 to 0.91 of the rate, and at 0.70 to 0.73 on mixes
   A, B and C (`sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000
   --reps 3 --arms supdb,supdb-keyatopen --passes
   read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled,recover` at
@@ -54,8 +53,8 @@ commit named with it, which `git fetch origin
   file, and both opens read level with RocksDB's, growing with what the log
   holds and not with the store.
 - **The forms stood down through point operations.** On one thread FASTER
-  leads F, the plain A and the scrambled D at every size in memory, and the
-  smaller sizes of most others, because the scans' forms are kept current
+  leads mixes A and F with adjacent hot keys and mix D at every size in memory,
+  and the smaller sizes of most others, because the scans' forms are kept current
   beside every commit. Done when the mixes read level with `supdb-heldinplace`
   in both orders at 100,000 and 300,000 keys, with E and the scans no slower.
   Design:
@@ -79,7 +78,7 @@ commit named with it, which `git fetch origin
 - **The buffered arm against LMDB without sync.** LMDB leads the ordered load
   below a million keys, by up to a quarter, and the tail of its commits at
   every size; Supdb leads the shuffled load and its tail at every size. Over
-  random ids LMDB leads the scrambled E mix. Done when each is won in both
+  random ids LMDB leads mix E. Done when each is won in both
   orders.
 - **The durable ordered load.** LMDB leads it on average at 10,000 to 30,000
   keys and at 300,000, by up to a fifth, and leads the p99 of its commits at
@@ -96,7 +95,7 @@ commit named with it, which `git fetch origin
   and builds finished as the load writes. Done when the pass's rate and p99
   are level or ahead of every comparator, with the load and the passes after
   it no slower.
-- **The scrambled E mix under a bound.** At ten million keys under 1.25 GiB
+- **Mix E under a bound.** At ten million keys under 1.25 GiB
   LMDB leads it by a fifth; under 1 GiB Supdb leads it by three times. Done
   when it reads ahead under both.
 - **The pass after a full rewrite under a bound.** LMDB leads it at ten
@@ -109,9 +108,19 @@ commit named with it, which `git fetch origin
 - **Keys of several values, and keys with gaps.** LMDB reads keys of eight
   values (`multi`) at about twice the rate at ten million keys under both
   bounds, and with a shorter tail. The stride form holds one value of one
-  width a key, so everything else reads raw or compact. A form for these is
+  width a key, so everything else reads raw, or compact where every key of a
+  partition holds at most 256 bytes of values, which `multi`'s eight of 100 do
+  not. A form for these is
   designed in `docs/runs-form-design.md` at `6889cc8`. Done when it is built,
   and `multi` and random ids read level with LMDB under both bounds.
+- **A second layout for larger values.** Supdb chooses a layout, and a write
+  path, only for keys whose values take at most `Options::inline_bytes`
+  together, 256 by default. Both forms decline a partition that holds one key
+  with more, and a longer value goes through the log, so at the 1 KB records of
+  YCSB every read is of the first layout. No row has values of another length.
+  Done when a partition with value blocks takes a form, a run of ordered ingest
+  takes larger values, and rows at `--value-size 1024`, in memory and under both
+  bounds, read level with the comparators or ahead.
 - **A snapshot's hold against the comparators.** A snapshot held across a
   rewrite of a hundred thousand keys kept 5.4 bytes on disk and 5.0 anonymous
   bytes a byte stored, where LMDB kept 1.8 and none and RocksDB 1.0 and none
@@ -127,15 +136,23 @@ commit named with it, which `git fetch origin
 - **The layouts the store picks against the best it could have.** Against the
   best fixed layout of each cell the default takes 1.09 times the time at the
   median and 1.48 at the 90th percentile (`bench cells --fixed` over the rows
-  README names). Done when the median is 1.00 and no cell is lost to a fixed
-  layout by more than a tenth in two sittings.
+  README names). Those rows hold the default beside the uncompressed records
+  alone, never beside the compressed copy or the plain array kept from the
+  start, no workload makes the store switch back, and compressed blocks behind
+  the block cache as the only form are unpriced. Done when both rosters hold the
+  default with `ZPages::Always` in each coding and nothing else moved; the second
+  copy is kept or stated as a price; one figure draws operations a second through
+  a store that outgrows its limit, turns from point reads to scans and back, and
+  shrinks again, with a line for each forced layout and a mark at each switch;
+  and the median is 1.00, with no cell lost to a fixed layout by more than a
+  tenth in two sittings.
 - **Rows the defaults were not chosen on.** The rows behind the README's table
-  are of consecutive numbers, which Supdb has a layout for, and of one
-  100-byte value a key, which it keeps inside the record. Done when a full row and both bounded rows of random
-  ids, a row of 1 KB values and a release's held-out row are committed at the
-  engine the README quotes, its results say what they read, and the rows of
-  ids carry the counts that show RocksDB is a tree of levels (`sst_levels`,
-  `appended_per_record`).
+  are of consecutive numbers, which Supdb has a layout for, and of one 100-byte
+  value a key, which it keeps inside the record. Done when a full row and both
+  bounded rows of random ids, a row of 1 KB values and a release's held-out row
+  are committed at the engine the README quotes, its results say what they read,
+  and the rows of ids carry the counts that show RocksDB is a tree of levels
+  (`sst_levels`, `appended_per_record`).
 - **The README's rows are older than the suite.** None holds `lmdb-writemap` or
   `rocksdb-plain`, each comparator's form for a store all in memory. Its rows
   of random ids are of older commits than its table's, and its row of the first
@@ -143,10 +160,32 @@ commit named with it, which `git fetch origin
   does not take. Done when rows of one commit hold the whole roster over
   numbers and over ids, in memory and under a limit, and the first version's
   row runs each mix in full.
-- **What the suite does not run.** No workload deletes a key or replays a trace
-  of a real application, and no row has several threads commit durably at once
-  (`--passes mixes-threaded` runs them and is kept out of the rows). Done when
-  each is a workload with a row, beside every comparator that can run it.
+- **What the suite does not run.** No workload reads a key the store does not
+  hold, which costs the raw layout a page where a filter would cost none,
+  deletes a key or replays a trace of a real application, and no row has several
+  threads commit durably at once (`--passes mixes-threaded` runs them and is
+  kept out of the rows). Done when each is a workload with a row, beside every
+  comparator that can run it.
+- **Passes as long as the store's own work.** A pass ends at its count of
+  operations or at a tenth of a second. The loads and the full rewrites hold
+  flushes and merges; the mixes do not, and two switches of layout are at least a
+  minute apart. Done when a row holds mix A, mix E and uniform updates of a
+  loaded store for ten minutes each, beside every comparator, in memory and past
+  the limit, as operations a second for every second, with the flushes, merges,
+  stalls and switches marked and the bytes still owed to a merge at the end.
+- **What each engine holds in memory.** No row says how much memory an engine
+  uses, and stores that map their files stand beside one with a cache of 256 MB.
+  Done when every engine, in a process of its own, has the peak of its anonymous
+  bytes (`RssAnon`) and the page cache of its control group (`memory.stat`) in a
+  row, and the README's table of bytes has a line of it.
+- **Where the factor over RocksDB comes from.** At a million keys in memory
+  Supdb's point reads on one thread run at 5.8 times RocksDB's rate, its scans at
+  8.7 and mix E with adjacent hot keys at about a hundred times
+  (`bench/runs/full/20261219T134122Z-4c44eb6.json`), and nothing accounts for it.
+  Done when `docs/measurements.md` gives a point read, a scan of a hundred and a
+  scan inside mix E, for Supdb, LMDB and RocksDB, in instructions, simulated
+  misses, sorted runs visited, keys stepped over and bytes copied, and says
+  whether the parts give the measured ratio.
 - **A row from one dedicated machine.** The rows come from virtual machines of
   three CPU models, with no hardware counters and no more than three reader
   threads. Most of their stores in memory are smaller than the host's shared
@@ -217,6 +256,9 @@ commit named with it, which `git fetch origin
   under `Isolation::Dirty` that scanned a batch staged on an ordered run scans
   it still after its commit failed, where every other read has lost it. Done
   when it loses it too.
+- **Miri in a gate.** It found the memtable's index freed under a live borrow
+  and runs in no gate. Done when a group outside the default set runs the
+  library's tests under it and is green.
 
 ### Encryption
 
@@ -626,13 +668,13 @@ commit named with it, which `git fetch origin
   costs](docs/measurements.md#what-filing-a-write-costs).
 - **A light form's conversion with a trigger of its own.** A form under the
   dense count is converted only on a walk something else started. Done when
-  scans that read it start the conversion, priced on the scrambled E.
+  scans that read it start the conversion, priced on mix E.
 - **The index layouts the study found.** A study of the ordered index left
   layouts that were never built in the engine
   (`docs/index-theory.md` at `3887311f4^`). Done when one is priced behind
   an option in the suite's shape, or refuted there.
 - **Keys that are no run of numbers.** Over random ids the block form's threaded
-  scans trail LMDB, and LMDB without sync leads the scrambled E at 10,000 to
+  scans trail LMDB, and LMDB without sync leads mix E at 10,000 to
   30,000 keys. Done when each lead a comparator holds in the rows of ids has a
   pairing, and E leads over ids under both policies. Design: [Beside LMDB over
   random ids](docs/measurements.md#beside-lmdb-over-random-ids).
@@ -642,10 +684,6 @@ commit named with it, which `git fetch origin
   when writing them first is priced.
 - **A plain merge that asks nothing where its inputs are resident.** Done when a
   test counts no ask over resident inputs.
-- **One form of a partition.** The compact form is kept beside the raw one,
-  under a controller that chooses which serves a read. Compressed blocks behind
-  the block cache as the only form are unpriced. Done when they are paired, in
-  memory and under a bound, and the second copy goes or is stated as a price.
 - **An ordered live table, priced.** The live table is a hash table, so a scan
   sorts a view of it and the writer keeps merged blocks current. Done when a
   table kept in key order is an arm the suite has paired, and the default is
@@ -817,11 +855,11 @@ commit named with it, which `git fetch origin
 - **An S3 key outside the plain characters.** `web/s3.mjs` signs the path encoded
   and fetches it raw, so a key with `?`, `#` or `%` does not reach its object.
   Done when the path fetched is the path signed, held by a test.
-- **A library's manners in a host process.** An idle store's thread wakes every
-  10 ms, the store trims the host's heap, and a file cut short under a running
-  store ends the process ([`docs/rust.md`](docs/rust.md)). Done when the thread
-  sleeps until it is woken, the trim is the caller's choice or the store's own
-  memory, and the cut file is an error or stays the contract with the reason.
+- **A library's manners in a host process.** The store trims the host's heap, and
+  a file cut short under a running store ends the process
+  ([what a store takes](docs/rust.md#what-a-store-takes-from-the-program)). Done
+  when the trim is the caller's choice or the store's own memory, and the cut
+  file is an error or stays the contract with the reason.
 - **A stopped store that cannot sleep.** After the seal queue stops, a merge held
   at its landing, or a read's wake to shape under `Options::adaptive_shape`,
   keeps the segment work polling. Done when a count says so for each and both
@@ -940,9 +978,6 @@ Work on what holds the engine, not on the engine itself.
   block table, a block's chunks, the superblock's slots, a form file, and all
   of it through the wasm ABI. Done when each is, with a known-red run, and the
   long ranges run under AddressSanitizer.
-- **Miri in a gate.** It found the memtable's index freed under a live borrow
-  and runs in no gate. Done when a group outside the default set runs the
-  library's tests under it and is green.
 - **Formal checks beyond the loom models.** Done when a loom model holds the
   upkeep word's hand-over; Kani harnesses hold that no decode panics or reads
   out of range and no flipped byte is an answer; and a model of the commit,

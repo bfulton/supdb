@@ -37,8 +37,8 @@ the open, and refuses a newer one by its version.
   a refused log write, or of a commit that answered an earlier failure, for the
   next `commit`. A caller that retried by calling `commit` again stages the
   batch again first, or it commits an empty batch and is answered `Ok`.
-- A transaction refused for a size drops what was staged before `begin` as
-  well, as any commit that fails does.
+- A transaction refused because a key or a value is too long also drops what was
+  staged before `begin`, as any commit that fails does.
 - Every fallible call answers `supdb::Error`, whose `ErrorKind` tells damage
   from misuse, a refused store and a failure of the system's. A mistake in a
   call to a `SegmentWriter` is `ErrorKind::Refused`.
@@ -53,7 +53,8 @@ the open, and refuses a newer one by its version.
 - `Db::create` and `Db::open` remove nothing they did not make: a directory
   that is not a store is refused and left as found.
 - A `put` of a key above every key in the store is written as an append is,
-  once, to the file it stays in.
+  once, to the file it stays in, where its value is at most
+  `Options::inline_bytes` and the store is in the clear.
 - An `open` of a large store checks its segments on several cores.
 - A `Db` lends its `Reader` to read through and not to change: it no longer
   implements `DerefMut`.
