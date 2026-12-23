@@ -176,7 +176,7 @@ lists where each lies, and the log, the slots and the runs stay files.
 ## The segment
 
 A segment is this store's SSTable: an immutable sorted file with its own
-index. A store writes its regions in one order:
+index. Its regions, each found by its place in the superblock:
 
 - the **superblock**, the first 4,096 bytes, which says where every other
   region lies;
@@ -187,6 +187,11 @@ index. A store writes its regions in one order:
 - the **blocks**, which hold the values too large for a record. A block
   packs the runs of many keys and is checksummed by the chunk;
 - the **block table**, which says where each block lies.
+
+The key section follows the superblock and the blocks follow it, until the
+blocks outweigh the records as the file is written: the blocks, or the first
+of them, are then ahead of the key section, since the writer holds the
+smaller of the two in memory and streams the other.
 
 The hash table has 8-byte slots, each a tag and the offset of the key's
 record, and is at most three-quarters full. A point read hashes the key,

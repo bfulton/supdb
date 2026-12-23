@@ -2120,8 +2120,8 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// inputs share are counted twice: the most, never less. Read with the
 /// room, once a table (`Options::room_top`).
 ///
-/// And what the merges' writers hold of their outputs, `MERGE_PARALLEL` of
-/// them at once: the smaller of an output's blocks and its records
+/// And what the merges' writers hold of their outputs, `merges` of them at
+/// once (`Options::merges_most`): the smaller of an output's blocks and its records
 /// (`SegmentWriter::hold_records`), so of a range's the smaller of what its
 /// inputs have, and half an output, `limit` bytes, at the most.
 ///
@@ -2137,7 +2137,7 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// what it grew by between two readings in the step (`Room::stepped`).
 #[cold]
 #[inline(never)]
-pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize) -> u64 {
+pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize, merges: usize) -> u64 {
     let np = segs.partition_point(|s| s.level > 0);
     let (parts, pieces) = segs.split_at(np);
     let of = |q: &std::sync::Arc<Seg>| {
@@ -2172,7 +2172,7 @@ pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize) -> u64 {
             .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)))
     };
     keys.saturating_mul((FENCE_MAX + std::mem::size_of::<usize>()) as u64)
-        .saturating_add(held * MERGE_PARALLEL as u64)
+        .saturating_add(held * merges as u64)
 }
 
 /// The writer's tables that stand whatever the bounds on them

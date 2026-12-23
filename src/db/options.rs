@@ -3490,7 +3490,7 @@ impl Options {
         let Some(room) = pool.2.as_ref() else {
             return;
         };
-        let reserve = merge_reserve(segs, self.partition_limit());
+        let reserve = merge_reserve(segs, self.partition_limit(), self.merges_most());
         let read = room.ordered(&mut || {
             let top = self.room_top(
                 pool,
@@ -4243,6 +4243,12 @@ impl Options {
 }
 
 impl Options {
+    /// The most partition merges that run at once, whoever reads
+    /// (`Maint::merges_room`).
+    pub(super) fn merges_most(&self) -> usize {
+        self.merge_parallel().max(self.merge_parallel_quiet).max(1)
+    }
+
     /// The most bytes a partition's file is to hold: what the caller says
     /// (`partition_bytes`), and where it says nothing the seal's, no less
     /// than the least a caller may say.

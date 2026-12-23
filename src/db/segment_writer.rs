@@ -744,6 +744,11 @@ impl AlignedWriter {
                 // for a section the helper is not yet running over.
                 self.own_on = false;
             }
+        } else {
+            // None runs: one was joined at a turn, or refused while no
+            // section stood to hash. The writer hashes this one, up to
+            // where a helper started later takes the row over (`landed`).
+            self.own_on = true;
         }
     }
 
@@ -2123,9 +2128,11 @@ pub struct SegmentWriter {
 const LOST_PIECE: &str = "segment writer: the file no longer holds the records written to it";
 
 /// What a writer that bounds what it holds (`Holds::Smaller`) lets
-/// stand before it asks which of the two to hold, in blocks of its block
-/// size: a megabyte at the default.
+/// stand before it asks which of the two to hold: these many blocks of its
+/// block size, a megabyte at the default, and never more than `HELD_CAP`
+/// bytes, since a block may be as large as an output.
 pub(super) const HELD_BLOCKS: usize = 16;
+pub(super) const HELD_CAP: usize = 1 << 20;
 
 /// The layouts the writer produces. Same format, same readers, one
 /// difference: what streams during the pass.
@@ -3545,9 +3552,21 @@ impl SegmentWriter {
         Ok(())
     }
 
+    /// The two copies a run is made in on its way to its block, given back
+    /// once a run larger than a block and `HELD_CAP` is in one: kept, they
+    /// would stand at the largest run's length to the output's end. The run
+    /// is a block by itself, and nothing of it is read from them again.
+    #[cold]
+    #[inline(never)]
+    fn free_run(&mut self) {
+        debug_assert!(self.raw.is_empty(), "the run was encoded");
+        self.raw = Vec::new();
+        self.run = Vec::new();
+    }
+
     /// The bytes that stand held before the writer asks which to hold.
     fn held_least(&self) -> usize {
-        self.block_size.saturating_mul(HELD_BLOCKS)
+        self.block_size.saturating_mul(HELD_BLOCKS).min(HELD_CAP)
     }
 
     /// What is held now counted into the most held at once, `more` bytes
@@ -4180,6 +4199,9 @@ impl SegmentWriter {
         // directory; a verbatim one gets a row beside it in the block table,
         // which is what lets a reader fetch the chunks an extent spans
         // instead of the block.
+        if payload.len() > HELD_CAP.max(self.block_size) {
+            self.free_run();
+        }
         let uncompressed = payload.len() as u32;
         let chunked = self.compress && payload.len() > self.chunk;
         let stored: Option<Vec<u8>> = if chunked {

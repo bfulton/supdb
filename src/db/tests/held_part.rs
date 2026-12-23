@@ -415,6 +415,63 @@ fn a_turn_hears_the_helper_and_starts_another() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What stands held is bounded in bytes whatever the block's size, and a
+/// run larger than that leaves no copy of itself in the writer.
+#[test]
+fn a_large_block_or_run_does_not_stand_to_the_output_end() {
+    let dir = fresh("held-part-large");
+    let path = dir.join("seg.sup");
+    let o = SegmentOptions {
+        block_size: 4 << 20,
+        ..small()
+    };
+    let large = rows(60, |_| vec![1 << 20]);
+    let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
+    write(&mut w, &large).unwrap();
+    assert_eq!(w.0.turns, 1, "to the records, once");
+    assert!(w.0.held_most < 8 << 20, "held {}", w.0.held_most);
+    w.finish().unwrap();
+    read_by_all(&path, &large, "blocks of 4 MiB");
+    let one = rows(3, |i| vec![if i == 1 { 8 << 20 } else { 100 }]);
+    let mut w = PieceWriter::create(&path, &small(), 0, 256).unwrap();
+    write(&mut w, &one).unwrap();
+    let kept = w.0.raw.capacity() + w.0.run.capacity();
+    assert!(kept < 1 << 20, "{kept} bytes of a run written");
+    w.finish().unwrap();
+    read_by_all(&path, &one, "a run of 8 MiB");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A writer whose helper is refused while it holds its records hashes the
+/// section itself once the records stream.
+#[test]
+fn a_section_started_with_no_helper_is_hashed_by_the_writer() {
+    let dir = fresh("held-part-own");
+    let path = dir.join("seg.sup");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.refuse_thread(true);
+    let o = SegmentOptions {
+        helper_fault: Some(fault.clone()),
+        ..small()
+    };
+    let rows = rows(6000, |i| vec![if i < 100 { 1000 } else { 200 }]);
+    let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
+    write(&mut w, &rows[..100].to_vec()).unwrap();
+    assert_eq!(fault.refused(), 1, "premise: refused");
+    assert!(
+        w.0.mode == Some(Layout::RecordsHeld) && w.0.out.section.is_none(),
+        "premise: while no section stood"
+    );
+    write(&mut w, &rows[100..].to_vec()).unwrap();
+    assert!(w.0.turns == 2 && w.0.out.helper.is_none(), "premise");
+    let whole = (w.0.out.own_at - w.0.out.own_from) >> flatindex::PIECE_SHIFT;
+    assert!(whole >= 8, "pieces of the section: {whole}");
+    assert_eq!(w.0.out.own_row.len() as u64, whole, "the writer's own row");
+    w.finish().unwrap();
+    read_by_all(&path, &rows, "a helper refused");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The page at 96 KiB of the file `w` is writing zeroed where `lost`, once
 /// its piece is hashed: what a writeback that failed leaves when the page
 /// is dropped.
@@ -559,7 +616,7 @@ fn a_store_whose_values_lie_in_blocks_merges_without_holding_them() {
                     recs += r;
                     most = most.max(b.min(r));
                 }
-                Ok(merge_reserve(m.segs(), 4 << 20))
+                Ok(merge_reserve(m.segs(), 4 << 20, 3))
             })
             .unwrap();
         assert!(
@@ -579,7 +636,7 @@ fn a_store_whose_values_lie_in_blocks_merges_without_holding_them() {
             "{name}: held {held}, of {blocks} in blocks and {recs} in records"
         );
         assert!(
-            reserve >= (most * MERGE_PARALLEL) as u64,
+            reserve >= (most * 3) as u64,
             "{name}: a reserve of {reserve} for merges that hold {most} each"
         );
         for i in (0..keys).step_by(37) {
