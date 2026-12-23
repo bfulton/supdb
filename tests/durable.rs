@@ -1587,6 +1587,28 @@ fn a_write_on_a_condition_answers_the_failure_the_store_keeps() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What a test's failed sync loses (`Db::fail_next_wal_sync`) is what no
+/// sync covered: after a reopen, the commits of this life past the open's
+/// own sync, and none of those the open read back and made durable.
+#[test]
+fn a_failed_sync_after_a_reopen_loses_nothing_the_open_made_durable() {
+    let d = scratch("dur-walsync-reopened");
+    let opts = common::files(base());
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    put_commit(&mut db, "a", "A").unwrap();
+    db.crash();
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    reads(&db, "a", "A", "the premise, replayed");
+    db.fail_next_wal_sync();
+    assert!(put_commit(&mut db, "b", "B").is_err(), "the premise");
+    db.crash();
+    let db = Db::open(&d, opts).unwrap();
+    reads(&db, "a", "A", "what the open made durable");
+    assert!(read_vec(&db, b"b").is_empty(), "what no sync covered");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A failed fdatasync of the log is kept: every commit, sync, flush and
 /// transaction after it answers with it while reads go on; the close
 /// answers it too and seals nothing; and the store reopens at a prefix of

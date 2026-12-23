@@ -352,7 +352,8 @@ impl Db {
         // The store's first log file is named durably before there is a
         // second: a slot that names none needed reads the second with the
         // first gone as the first retired (`Db::log_refusal`). A creation
-        // has named it, and an open leaves a name it found or made owed.
+        // has named it, and an open has where it replayed a frame of the
+        // file; the name of one with a header alone it leaves owed.
         if self.wal_id == 0 {
             self.wal_dir_barrier()?;
         }

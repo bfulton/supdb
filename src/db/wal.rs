@@ -1716,9 +1716,8 @@ impl Wal {
             id,
             paged,
             durable,
-            // What the walk ended at: this process has synced none of it, and
-            // its first sync of the log covers all of it, this file's
-            // commits and those of a file before it.
+            // What the walk ended at, which the open that walked it made
+            // durable: this file's commits and those of a file before it.
             handed: seq.max(durable),
             #[cfg(feature = "cipher")]
             laid: Vec::new(),
@@ -2349,8 +2348,12 @@ impl Wal {
             };
             self.laid.clear();
             let end = if self.paged {
-                let (end, laid) =
-                    wal_lay(&mut self.laid, written, &self.sealed, self.id, self.durable);
+                let names = self.durable;
+                debug_assert!(
+                    names >= self.named.1,
+                    "a sealed log's headers never name less than they did"
+                );
+                let (end, laid) = wal_lay(&mut self.laid, written, &self.sealed, self.id, names);
                 pages += laid;
                 end
             } else {
@@ -2654,7 +2657,8 @@ impl Wal {
     }
 
     /// The header of page `page` of this file, naming `names`. Every header
-    /// laid in a file after its first is made here, and none names less
+    /// laid in a file after its first is made here, but those of the pages a
+    /// sealed record begins (`Wal::write_sealed`), and none names less
     /// than one before it did: page 0's is written again while the file
     /// ends in it, and one that named less would take back the only word
     /// that what was named had been on the device.
