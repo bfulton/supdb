@@ -19,10 +19,12 @@
 // fetches the whole chunks they lie in. Nothing in the wasm module knows the
 // object was encrypted, and the module carries no cipher.
 //
-// It costs no round trip. The header rides in the first request, which asks
-// for the object from its first byte through what the caller wanted (sized
-// for the chunk the writer makes by default), and every request after is one
-// request, as it was. A chunk is decrypted once,
+// It costs an open no round trip. The header rides in the first request where
+// that asks for the object from its first byte, as an open's does, through
+// what the caller wanted (sized for the chunk the writer makes by default),
+// and every request after is one request, as it was. A session that resumes a
+// cache asks for no first byte: its first missing page costs a request for
+// the header ahead of its own. A chunk is decrypted once,
 // where it is fetched, and what the cache holds after is plaintext it reads
 // at its own speed.
 //
