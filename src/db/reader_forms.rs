@@ -3,6 +3,13 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the blocks this thread's publishes of the forms asked for
+    /// their mark.
+    pub(super) static DIRTY_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Reader {
     /// The memtables of `st` noted as the ones this handle's upkeep is
     /// now current over; see `FormsState::over`.
@@ -280,7 +287,7 @@ impl Reader {
         let was_complete = self.fs().tables_complete.get();
         let mut complete =
             was_complete && !froze && tables.iter().take(np).all(|c| c.borrow().is_some());
-        let mut dirty_any = false;
+        let mut dirty = Vec::new();
         let mut cache_bytes = 0usize;
         let mut dense_bytes = 0u64;
         let mut built = Vec::new();
@@ -368,7 +375,9 @@ impl Reader {
                     }
                     (None, _) => {}
                 }
-                dirty_any |= t.dirty[b];
+                if t.dirty[b] {
+                    dirty.push((p as u32, b as u32));
+                }
             }
             t.pieces = pieces;
             t.piece_ranks = piece_ranks;
@@ -460,7 +469,8 @@ impl Reader {
         *self.fs().tables.borrow_mut() = tables;
         *self.fs().built.borrow_mut() = built;
         self.set_cache_bytes(cache_bytes);
-        self.fs().dirty_any.set(dirty_any || any);
+        self.fs().dirty_any.set(!dirty.is_empty() || any);
+        *self.fs().dirty_blocks.borrow_mut() = dirty;
         self.fs().tables_complete.set(complete);
         self.fs().choices.sub_sat(4, dense_bytes);
         // The log position stands: the live table is the one it is of.
@@ -851,6 +861,7 @@ impl Reader {
             self.retract_published();
         }
         self.fs().dirty_any.set(false);
+        self.fs().dirty_blocks.borrow_mut().clear();
         self.fs().tables_complete.set(false);
         self.fs().cache_used.set(false);
         self.set_cache_bytes(0);
@@ -1736,20 +1747,31 @@ impl Reader {
             return true;
         }
         let tables = self.fs().tables.borrow();
-        for (p, cell) in tables.iter().enumerate() {
-            let mut held = cell.borrow_mut();
+        for (p, b) in self.fs().dirty_blocks.borrow_mut().drain(..) {
+            #[cfg(test)]
+            DIRTY_ASKED.with(|n| n.set(n.get() + 1));
+            let (p, b) = (p as usize, b as usize);
+            // A table dropped since, or made again, has no such mark.
+            let mut held = match tables.get(p) {
+                Some(cell) => cell.borrow_mut(),
+                None => continue,
+            };
             let Some(t) = held.as_mut() else { continue };
-            for b in 0..t.dirty.len() {
-                if !t.dirty[b] {
-                    continue;
+            if !t.dirty.get(b).is_some_and(|d| *d) {
+                continue;
+            }
+            t.dirty[b] = false;
+            match t.slots[b].as_ref() {
+                Some(form) if !matches!(**form, Cached::Wide(_)) => {
+                    self.publish_form(p, b, form, at)
                 }
-                t.dirty[b] = false;
-                match t.slots[b].as_ref() {
-                    Some(form) if !matches!(**form, Cached::Wide(_)) => {
-                        self.publish_form(p, b, form, at)
-                    }
-                    _ => self.publish_marker(p, b),
-                }
+                _ => self.publish_marker(p, b),
+            }
+        }
+        #[cfg(debug_assertions)]
+        for cell in tables.iter() {
+            if let Some(t) = cell.borrow().as_ref() {
+                debug_assert!(!t.dirty.contains(&true), "a dirty block in no list");
             }
         }
         self.fs().dirty_any.set(false);
@@ -3678,6 +3700,18 @@ impl Reader {
         }
     }
 
+    /// Block `b` of partition `p` built or patched since the last publish,
+    /// which goes over the blocks marked and no others.
+    pub(super) fn mark_dirty(&self, p: usize, b: usize, table: &mut BlockTable) {
+        if !std::mem::replace(&mut table.dirty[b], true) {
+            self.fs()
+                .dirty_blocks
+                .borrow_mut()
+                .push((p as u32, b as u32));
+        }
+        self.fs().dirty_any.set(true);
+    }
+
     pub(super) fn list_built(&self, p: usize, b: usize, table: &mut BlockTable) {
         let bytes = table.slots[b].as_ref().map_or(0, |c| self.fbytes(c));
         self.list_built_bytes(p, b, table, bytes);
@@ -3692,8 +3726,7 @@ impl Reader {
         bytes: usize,
     ) {
         if self.opts.commit_forms() && self.slot.is_none() {
-            table.dirty[b] = true;
-            self.fs().dirty_any.set(true);
+            self.mark_dirty(p, b, table);
         }
         self.set_cache_bytes(self.fs().cache_bytes.get() + bytes);
         if bytes > 0 {
@@ -4722,8 +4755,7 @@ impl Reader {
             return Ok(());
         }
         if self.opts.commit_forms() && self.slot.is_none() {
-            table.dirty[b] = true;
-            self.fs().dirty_any.set(true);
+            self.mark_dirty(at, b, table);
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         let seg = &self.segs()[at];

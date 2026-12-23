@@ -1,5 +1,6 @@
 use super::*;
 use crate::blob::KEYS_ASKED;
+use reader_forms::DIRTY_ASKED;
 
 /// The blobs `f` asked for their keys on this thread.
 fn keys_asked(f: impl FnOnce()) -> u64 {
@@ -308,4 +309,49 @@ fn an_idle_plan_is_made_again_past_a_refused_thread_and_a_failed_merge() {
     assert!(planned(&mut db), "its ranges are in no merge");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `n` read on this thread over `f`.
+fn over(n: &'static std::thread::LocalKey<std::cell::Cell<u64>>, f: impl FnOnce()) -> u64 {
+    let before = n.with(|n| n.get());
+    f();
+    n.with(|n| n.get()) - before
+}
+
+/// A commit of one write publishes the form it changed by the blocks that
+/// were marked, and asks no other block of the store for its mark.
+#[test]
+fn a_publish_of_the_forms_goes_over_the_blocks_marked() {
+    let asked = |parts: usize| {
+        let opts = Options {
+            upkeep: Upkeep::Inline,
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        let (mut db, d, keys) = partitioned(&format!("marks-{parts}"), parts, opts);
+        let h = db.reader().unwrap();
+        for r in [&h, &*db] {
+            let mut n = 0;
+            r.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
+            assert_eq!(n, keys);
+        }
+        let mut most = 0;
+        for i in 0..16 {
+            most = most.max(over(&DIRTY_ASKED, || {
+                db.put(&key(3 + i), b"again");
+                db.commit().unwrap();
+            }));
+        }
+        let mut n = 0;
+        h.scan(&key(0), 30, |_, v| n += (v == b"again") as u32)
+            .unwrap();
+        assert_eq!(n, 16, "the handle reads what was published");
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        most
+    };
+    let (few, many) = (asked(4), asked(64));
+    assert!(few > 0, "premise: a commit publishes a form");
+    assert!(many <= few + 4, "{many} blocks asked, {few} of few");
 }

@@ -716,6 +716,10 @@ pub(super) struct FormsState {
     /// Whether any table holds a block built or patched
     /// since the last publish; the writer's own handle alone sets it.
     pub(super) dirty_any: std::cell::Cell<bool>,
+    /// The blocks marked so (`BlockTable::dirty`), by partition and block,
+    /// each once while its mark stands: what a publish goes over. One whose
+    /// table has gone since is passed over there.
+    pub(super) dirty_blocks: std::cell::RefCell<Vec<(u32, u32)>>,
     /// Whether every block an unsealed key overlays has a
     /// form in this handle's tables, which the state's `forms_complete`
     /// takes at each publish.
@@ -965,6 +969,7 @@ impl FormsState {
             clean: std::sync::Arc::new(Cached::Clean),
             emit_offs: std::cell::RefCell::new(Vec::new()),
             dirty_any: std::cell::Cell::new(false),
+            dirty_blocks: std::cell::RefCell::new(Vec::new()),
             tables_complete: std::cell::Cell::new(false),
             abandoned: std::cell::Cell::new(u64::MAX),
             reuse_ghost: std::cell::RefCell::new(Vec::new()),

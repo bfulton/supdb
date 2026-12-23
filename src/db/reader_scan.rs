@@ -958,6 +958,7 @@ impl Reader {
         self.set_cache_bytes(0);
         self.fs().built.borrow_mut().clear();
         self.fs().dirty_any.set(false);
+        self.fs().dirty_blocks.borrow_mut().clear();
         self.fs().tables_complete.set(false);
         drop(op);
     }
@@ -1238,7 +1239,8 @@ impl Reader {
             FormTally::default(),
             FormTally::default(),
         );
-        let (mut tables, mut blocks, mut aux) = (0u64, 0u64, 0u64);
+        let (mut tables, mut blocks) = (0u64, 0u64);
+        let mut aux = fs.dirty_blocks.borrow().capacity() as u64 * 8;
         for cell in fs.tables.borrow().iter() {
             // A table a scan's walk holds, where the census is taken from
             // its callback (`scan_body`), is not counted: tried, where a
