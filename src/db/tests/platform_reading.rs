@@ -95,6 +95,7 @@ fn every_owner_is_out_of_the_memory_stated() {
     own.handles.store(4 * MB, at);
     own.block_tables.store(8 << 20, at);
     own.plaintext.store(16 << 20, at);
+    own.memos.store(128 << 20, at);
     for (place, bytes) in [(0, 32 * MB), (1, 64 * MB)] {
         let pool = blocks::BlockPool::joined(bytes, true);
         own.keeps(place, Some(pool.clone()));
@@ -104,18 +105,19 @@ fn every_owner_is_out_of_the_memory_stated() {
         unsafe { src.free(block, bytes) };
     }
     let held: Vec<u64> = own.by_owner().iter().map(|(_, n)| n >> 20).collect();
-    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64]);
-    assert_eq!(budget(&own).budget, LEAVES - (127 << 20));
+    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128]);
+    assert_eq!(budget(&own).budget, LEAVES - (255 << 20));
 
-    // The caches' floors, ten megabytes each, of which they hold two and four.
-    assert_eq!(own.cache_lack(), 0, "no block cache, no floor");
+    // The caches' floors, ten megabytes each, of which they hold two and
+    // four, and the memos' sixteenth, 250 megabytes, of which they hold 128.
+    assert_eq!(own.lack(), 0, "no block cache, no floor, and no memo");
     let _ = own.floored(&opts, 10 * MB);
-    assert_eq!(own.cache_lack(), 14 << 20);
-    assert_eq!(own.promised(5 * MB), (14 + 3 * 5 - 1) << 20);
+    assert_eq!(own.lack(), (14 + 122) << 20);
+    assert_eq!(own.promised(5 * MB), (14 + 122 + 3 * 5 - 1) << 20);
     own.writers.store(11 * MB, at);
     assert_eq!(
-        own.cache_lack(),
-        6 << 20,
+        own.lack(),
+        (6 + 122) << 20,
         "a cache past its floor lacks none"
     );
     own.writers.store(2 * MB, at);
@@ -124,14 +126,14 @@ fn every_owner_is_out_of_the_memory_stated() {
         ..opts.clone()
     };
     let _ = own.floored(&given, 0);
-    assert_eq!(own.cache_lack(), 34 << 20, "a budget given is the floor");
+    assert_eq!(own.lack(), (34 + 122) << 20, "a budget given is the floor");
     let _ = own.floored(&opts, 10 * MB);
 
     // The tables' room: a third of what the others and the floors leave,
     // less the step, which a first reading takes for what the others hold.
     let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
     let top = |own: &StoreBytes| opts.room_top(&pool, 0, 0, 0, Platform::Unread(own));
-    let others = STATED / 20 + ((126 + 14) << 20);
+    let others = STATED / 20 + ((254 + 14 + 122) << 20);
     assert_eq!(top(&own) as u64, (STATED - 2 * others) / 3);
 
     // The plaintext past its eighth, five hundred megabytes, is no part of
@@ -148,8 +150,8 @@ fn every_owner_is_out_of_the_memory_stated() {
 
     #[cfg(feature = "cipher")]
     {
-        // The others hold 111 megabytes and may take 14 more unasked.
-        let room = LEAVES - ((111 + 14) << 20);
+        // The others hold 239 megabytes and may take 136 more unasked.
+        let room = LEAVES - ((239 + 136) << 20);
         assert_eq!(own.plaintext_room(STATED, 700 << 20), room);
         assert_eq!(own.plaintext.load(at), 700 << 20, "what it said it holds");
         assert_eq!(own.plaintext_room(STATED, 3 << 20), room);

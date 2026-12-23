@@ -756,6 +756,7 @@ impl Db {
             let merge_asks = shared.merge_asks;
             let undo_on = opts.put_in_place && !opts.held_frames;
             let line = SlotLine::of(&shared.readers, None, pin_slot);
+            let zmemo = opts.handle_memo(&shared.table_pool.3);
             let r = Reader {
                 shared,
                 counted: false,
@@ -776,7 +777,7 @@ impl Db {
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
                 ord_declined: std::cell::Cell::new(0),
-                zmemo: opts.handle_memo(),
+                zmemo,
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(0),
                 attn: std::cell::Cell::new(u8::from(
@@ -2751,6 +2752,7 @@ impl Db {
         let merge_asks = shared.merge_asks;
         let line = SlotLine::of(&shared.readers, None, pin_slot);
         let undo_on = opts.put_in_place && !opts.held_frames;
+        let zmemo = opts.handle_memo(&shared.table_pool.3);
         let r = Reader {
             shared,
             counted: false,
@@ -2771,7 +2773,7 @@ impl Db {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: opts.handle_memo(),
+            zmemo,
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             attn: std::cell::Cell::new(u8::from(

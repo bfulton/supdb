@@ -291,13 +291,21 @@ pub struct Options {
     ///
     /// What the store counts of its own is held within it together: the
     /// memtables, the block caches of the writer and of the callers'
-    /// handles with their tables, the freed blocks it keeps, and under a
-    /// cipher the files' plaintext; what those leave is for the file pages.
+    /// handles with their tables, the groups of the compact form every
+    /// handle keeps decoded, a sixteenth for them all, the freed blocks it
+    /// keeps, and under a cipher the files' plaintext; what those leave is
+    /// for the file pages. A handle opened once the sixteenth is taken
+    /// keeps no group, and decodes one at each read.
+    ///
     /// Three things may pass it. What no owner counts, which a twentieth is
-    /// left for: a merge's and a build's own buffers while they run, the
-    /// segments' own structures, the kernel's part. The least a store runs
+    /// left for: the segments' own structures, the kernel's part, and the
+    /// arrays of a merge and of a build while they run, which go with the
+    /// keys of the partition they write whatever is stated, and pass a
+    /// small statement's twentieth. The least a store runs
     /// with, for as long as a smaller memory is stated: three fresh
-    /// memtables, an eighth for the writer's block cache and one for the
+    /// memtables, and one more for each that lands while a pass of the
+    /// upkeep thread or a read is still in the state before it, for as
+    /// long as it is; an eighth for the writer's block cache and one for the
     /// handles' together, and under a cipher an eighth for the plaintext.
     /// And under a cipher the plaintext, which gives way to the others at
     /// its cache's next look, a fraction of a second behind them.
@@ -3334,9 +3342,11 @@ impl Options {
     /// writer's, a reader's and each of the store's own threads' is made
     /// here and nowhere else, so an option of the memo's is every
     /// handle's or none's.
-    pub(super) fn handle_memo(&self) -> zfile::ZMemo {
+    /// Of a memory stated it has the part `own` gives it.
+    pub(super) fn handle_memo(&self, own: &std::sync::Arc<StoreBytes>) -> zfile::ZMemo {
         zfile::ZMemo::sized(zfile::ZMEMO_BYTES)
             .slab(self.memo_cell())
+            .within(self.memory_budget.map(|_| own.clone()))
             .point(self.zpages_point_part(), self.zpages_point_keys)
             .point_filter(self.zpages_point_filter)
             .filter_ahead(self.zpages_filter_ahead)
@@ -3555,7 +3565,7 @@ impl Options {
                     b.anon
                         .saturating_sub(b.gives)
                         .saturating_add(match self.memory_budget {
-                            Some(_) => pool.3.cache_lack(),
+                            Some(_) => pool.3.lack(),
                             None => b.shmem.unwrap_or(0),
                         }),
                     b.kernel.unwrap_or(0),

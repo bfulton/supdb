@@ -1854,14 +1854,20 @@ impl SlabInner {
 }
 
 impl Slab {
+    /// The bytes of a slab of `cells` cells of `cell` bytes.
+    pub(crate) fn bytes(cell: usize, cells: usize) -> usize {
+        let cell = cell.max(1).next_multiple_of(ALIGN);
+        cell.checked_mul(cells.max(1)).expect("slab: size overflow")
+    }
+
     /// `cells` cells of `cell` bytes, the size rounded up to a cache line
     /// so that every cell is aligned to one; zeroed, nothing touched.
     /// A block the kernel or the allocator will not give is `alloc`'s
     /// error.
     pub(crate) fn new(cell: usize, cells: usize) -> std::io::Result<Slab> {
+        let bytes = Slab::bytes(cell, cells);
         let cell = cell.max(1).next_multiple_of(ALIGN);
         let cells = cells.max(1);
-        let bytes = cell.checked_mul(cells).expect("slab: size overflow");
         Ok(Slab {
             inner: std::sync::Arc::new(SlabInner {
                 p: alloc(bytes, true, true)?,

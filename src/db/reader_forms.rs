@@ -487,6 +487,27 @@ impl Reader {
         }
     }
 
+    /// A caller's handle's memo let go with it, and what the allocator has
+    /// of it counted over every handle's toward a look at what it holds
+    /// free, as `note_freed` counts a handle's forms: the pages of a handle
+    /// dropped are free in the arenas of threads that may read no more.
+    pub(super) fn memo_freed(&self) {
+        let (freed, stride) = (self.zmemo.let_go(), self.opts.forms_trim_bytes);
+        if freed == 0 || stride == 0 {
+            return;
+        }
+        let since = &self.shared.own().memos_freed;
+        if since.fetch_add(freed, AtomicOrdering::Relaxed) + freed < stride {
+            return;
+        }
+        since.store(0, AtomicOrdering::Relaxed);
+        start_trimmer(&self.shared, &self.opts);
+        self.shared.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = self.shared.trim_thread.get() {
+            t.unpark();
+        }
+    }
+
     /// The requests for a look the trim thread has taken up, a test's
     /// to wait on (`Db::hold_trim`).
     #[cfg(feature = "testing")]

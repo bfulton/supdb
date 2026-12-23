@@ -66,11 +66,11 @@ pub(super) struct StoreBytes {
     /// The writer's block cache (`Reader::set_cache_bytes`), which the
     /// controller's tick gives back to the model's budget to ask whose the
     /// misfit is (`Maint::z_misfit_is_the_caches`).
-    pub(super) writers: AtomicUsize,
+    pub(super) writers: OwnLine,
     /// The bytes every caller's handle holds in built blocks
     /// (`Reader::set_cache_bytes`), which each one's budget is less the
     /// others' part of (`Reader::cache_budget`).
-    pub(super) handles: AtomicUsize,
+    pub(super) handles: OwnLine,
     /// The bytes of every block table standing, the engine's and the
     /// callers' handles' (`TableCharge`), which a caller's handle claimed
     /// past the cache's budget does not add to (`Reader::tables_refused`).
@@ -83,13 +83,86 @@ pub(super) struct StoreBytes {
     /// The budget a block cache has whatever else is held
     /// (`Shared::auto_cache_bytes`, or the one given), the writer's and the
     /// handles' together each: what the owners that grow leave them
-    /// (`StoreBytes::cache_lack`).
+    /// (`StoreBytes::lack`).
     pub(super) cache_floor: AtomicUsize,
+    /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
+    /// and the store's own threads' among them, each at the most it may
+    /// come to from its first group to its handle's drop (`grant_memo`);
+    /// and what they have between them, zero where no memory is stated and
+    /// a memo is what it is.
+    pub(super) memos: AtomicU64,
+    pub(super) memos_most: AtomicU64,
+    /// Of memos given back to the allocator at their handles' drops, the
+    /// bytes since the trim thread was last asked (`Reader::memo_freed`).
+    pub(super) memos_freed: AtomicUsize,
     /// The pools of given-back blocks: the tables' and the pieces'.
     pub(super) pools: [std::sync::OnceLock<std::sync::Arc<blocks::BlockPool>>; 2],
 }
 
+/// A count on a line of its own: the writer's thread and the handles' each
+/// add to theirs at every block they build or shed.
+#[derive(Default)]
+#[repr(align(128))]
+pub(super) struct OwnLine(AtomicUsize);
+
+impl std::ops::Deref for OwnLine {
+    type Target = AtomicUsize;
+    fn deref(&self) -> &AtomicUsize {
+        &self.0
+    }
+}
+
+/// What a memo has of a stated memory (`StoreBytes::grant_memo`), given
+/// back when it drops.
+pub(super) struct MemoGrant {
+    own: std::sync::Arc<StoreBytes>,
+    bytes: u64,
+}
+
+impl Drop for MemoGrant {
+    fn drop(&mut self) {
+        self.own
+            .memos
+            .fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+    }
+}
+
 impl StoreBytes {
+    /// Of what the memos may still take, a half for one more, so that each
+    /// handle opened finds some: `sized` says of so many bytes the memo it
+    /// makes of them and what that comes to, or none where they are too few
+    /// for any.
+    pub(super) fn grant_memo<T>(
+        self: &std::sync::Arc<Self>,
+        sized: impl Fn(u64) -> Option<(T, u64)>,
+    ) -> Option<(T, MemoGrant)> {
+        let mut held = self.memos.load(AtomicOrdering::Relaxed);
+        loop {
+            let left = self.memo_lack(held);
+            let (memo, bytes) = sized(left / 2)?;
+            debug_assert!(bytes <= left / 2, "a memo past its grant");
+            match self.memos.compare_exchange_weak(
+                held,
+                held + bytes,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let own = self.clone();
+                    return Some((memo, MemoGrant { own, bytes }));
+                }
+                Err(now) => held = now,
+            }
+        }
+    }
+
+    /// What the memos, which hold `held`, may still take.
+    fn memo_lack(&self, held: u64) -> u64 {
+        self.memos_most
+            .load(AtomicOrdering::Relaxed)
+            .saturating_sub(held)
+    }
+
     /// `pool` counted among the store's, in its place, as the open makes it.
     pub(super) fn keeps(
         &self,
@@ -103,15 +176,18 @@ impl StoreBytes {
     }
 
     /// The block cache's own budget `auto` (`Shared::auto_cache_bytes`),
-    /// said as the caches' floor where none is given.
+    /// said as the caches' floor where none is given; and with it the
+    /// memos' part of a memory stated.
     pub(super) fn floored(&self, opts: &Options, auto: usize) -> AtomicUsize {
         let floor = auto.max(opts.scan_cache_bytes);
         self.cache_floor.store(floor, AtomicOrdering::Relaxed);
+        let memos = opts.memory_budget.map_or(0, zselect::stated_memos);
+        self.memos_most.store(memos, AtomicOrdering::Relaxed);
         AtomicUsize::new(auto)
     }
 
     /// What each owner holds, bytes.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 7] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 8] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -125,6 +201,7 @@ impl StoreBytes {
             ("plaintext", self.plaintext.load(AtomicOrdering::Relaxed)),
             ("tables' pool", kept(0)),
             ("pieces' pool", kept(1)),
+            ("handles' memos", self.memos.load(AtomicOrdering::Relaxed)),
         ]
     }
 
@@ -153,21 +230,23 @@ impl StoreBytes {
     pub(super) fn plaintext_room(&self, memory: u64, held: u64) -> u64 {
         let held = held.max(zselect::stated_least(memory));
         self.plaintext.store(held, AtomicOrdering::Relaxed);
-        let others = self.total().saturating_sub(held) + self.cache_lack();
+        let others = self.total().saturating_sub(held) + self.lack();
         zselect::stated_room(memory, others)
     }
 
-    /// What the two block caches may still take without asking.
-    pub(super) fn cache_lack(&self) -> u64 {
+    /// What the two block caches and the memos may still take without
+    /// asking.
+    pub(super) fn lack(&self) -> u64 {
         let floor = self.cache_floor.load(AtomicOrdering::Relaxed);
-        [&self.writers, &self.handles]
+        let caches: u64 = [&self.writers, &self.handles]
             .map(|n| floor.saturating_sub(n.load(AtomicOrdering::Relaxed)) as u64)
             .iter()
-            .sum()
+            .sum();
+        caches + self.memo_lack(self.memos.load(AtomicOrdering::Relaxed))
     }
 
     /// What a block cache that would grow into a stated memory leaves of
-    /// it to the others: the caches' floors, and the tables that may stand
+    /// it to the others: the caches' floors, the memos' part, and the tables that may stand
     /// at the seal's `threshold`. The threshold and not the live table's
     /// top, which falls as the caches take: held to the top they would take
     /// a step more at every table, down to the floor of the tables.
@@ -176,7 +255,7 @@ impl StoreBytes {
     pub(super) fn promised(&self, threshold: usize) -> u64 {
         let tables = (threshold as u64).saturating_mul(TABLES_AT_THE_FLOORS);
         let held = self.tables.load(AtomicOrdering::Relaxed) as u64;
-        tables.saturating_sub(held) + self.cache_lack()
+        tables.saturating_sub(held) + self.lack()
     }
 }
 

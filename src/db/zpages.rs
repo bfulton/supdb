@@ -900,7 +900,6 @@ impl GroupBuf {
     }
 
     /// Whether a slab's cell holds the bytes (`in_cell`).
-    #[cfg(test)]
     pub(crate) fn is_cell(&self) -> bool {
         self.cell.is_some()
     }

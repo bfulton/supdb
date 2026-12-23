@@ -2649,6 +2649,10 @@ pub(super) fn memo_cell_bytes(group_bytes: usize) -> Option<usize> {
     (group_bytes > 0 && group_bytes < ZPAGE).then(|| group_bytes + super::zlz4::FLAT_SLACK)
 }
 
+/// The fewest slots a memo of a stated memory is made with
+/// (`Memo::within`): under them the handle keeps none.
+const ZMEMO_LEAST: usize = 16;
+
 /// The memo of decoded groups (3.7): a reader handle's, direct-mapped over
 /// its slots and capped at `cap` bytes of the groups it holds, keyed by the
 /// form file's attach identity, the page and the group in it. A hit hands
@@ -2691,6 +2695,16 @@ struct Memo {
     /// buffers, as it is without one.
     slab_cell: usize,
     slab: Option<super::blocks::Slab>,
+    /// Of a memory the caller stated (`Options::memory_budget`), who gives
+    /// the memo its part and what it was given (`Memo::within`): the memo
+    /// is sized to that at its first group, keeps groups in its slab's
+    /// cells alone, so that what it may come to is known, and has no key
+    /// table where that would be over an eighth of it.
+    own: Option<Arc<super::memtable::StoreBytes>>,
+    grant: Option<super::memtable::MemoGrant>,
+    no_keys: bool,
+    /// The slots stand and any group may be put.
+    open: bool,
     /// A test's: the slab's mapping refused (`blocks::Refusal`), the memo's
     /// own.
     slab_refusal: super::blocks::Refusal,
@@ -2866,6 +2880,10 @@ impl Memo {
             free: Vec::new(),
             slab_cell: 0,
             slab: None,
+            own: None,
+            grant: None,
+            no_keys: false,
+            open: false,
             slab_refusal: Default::default(),
             hits: 0,
             misses: 0,
@@ -2878,6 +2896,80 @@ impl Memo {
             keys: Vec::new(),
             point: PointCounts::default(),
         }
+    }
+
+    /// What a memo of `n` slots comes to at its most, its groups in cells
+    /// of `cell` bytes and the key table counted where it keeps one.
+    fn most_bytes(n: usize, cell: usize, keys: bool) -> usize {
+        let slot = std::mem::size_of::<Option<MemoEntry>>()
+            // The group's `Arc`: its counts, its buffer's header and the
+            // allocator's own word, in its sixteens.
+            + (std::mem::size_of::<GroupBuf>() + 24).next_multiple_of(16);
+        let table = if keys {
+            ZKEYS_SLOTS * std::mem::size_of::<KeyAt>()
+        } else {
+            0
+        };
+        super::blocks::Slab::bytes(cell, n + ZMEMO_FREE + ZMEMO_HELD)
+            + n * slot
+            + ZADMIT_SLOTS * std::mem::size_of::<u32>()
+            + table
+    }
+
+    /// Whether the memo may keep anything: always where no memory is
+    /// stated, and of one that is, once the memo has been given a part of
+    /// it, asked for here until there is one to have.
+    #[cold]
+    #[inline(never)]
+    fn within(&mut self) -> bool {
+        let Some(own) = &self.own else {
+            return true;
+        };
+        if self.grant.is_some() {
+            return true;
+        }
+        let (most, cell) = (self.n, self.slab_cell);
+        let got = own.grant_memo(|bytes| {
+            let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+            let keys = bytes / 8 >= ZKEYS_SLOTS * std::mem::size_of::<KeyAt>();
+            let none = Memo::most_bytes(0, cell, keys);
+            let each = Memo::most_bytes(1, cell, keys) - none;
+            let n = (bytes.checked_sub(none)? / each).min(most);
+            (n >= ZMEMO_LEAST).then(|| ((n, keys), Memo::most_bytes(n, cell, keys) as u64))
+        });
+        let Some(((n, keys), grant)) = got else {
+            return false;
+        };
+        self.n = n;
+        self.no_keys = !keys;
+        self.grant = Some(grant);
+        true
+    }
+
+    /// Whether `group` may be put: into slots made here at the first, and
+    /// of a stated memory a group in a cell alone.
+    #[cold]
+    #[inline(never)]
+    fn takes(&mut self, group: &GroupBuf) -> bool {
+        if !self.within() || (self.own.is_some() && !group.is_cell()) {
+            return false;
+        }
+        if self.slots.is_empty() {
+            self.slots = (0..self.n).map(|_| None).collect();
+            self.open = self.own.is_none();
+        }
+        true
+    }
+
+    /// The bytes the memo has of the allocator, all of which go when its
+    /// handle does.
+    fn allocated(&self) -> usize {
+        let buf = |g: &GroupBuf| if g.is_cell() { 0 } else { g.capacity_bytes() };
+        let kept: usize = self.slots.iter().flatten().map(|e| buf(&e.group)).sum();
+        kept + self.free.iter().map(buf).sum::<usize>()
+            + self.slots.len() * std::mem::size_of::<Option<MemoEntry>>()
+            + self.keys.len() * std::mem::size_of::<KeyAt>()
+            + self.admit.len() * std::mem::size_of::<u32>()
     }
 
     /// The Fibonacci mix of a group's number and its form file's identity
@@ -2917,6 +3009,9 @@ impl Memo {
     /// overwrote between its two touches is asked a third time.
     fn admit(&mut self, zfile: u64, page: u32, index: u8) -> bool {
         if self.admit.is_empty() {
+            if !self.within() {
+                return false;
+            }
             self.admit = vec![0u32; ZADMIT_SLOTS];
         }
         let h = Memo::group_hash(zfile, page, index);
@@ -2962,6 +3057,9 @@ impl Memo {
             return;
         };
         if self.keys.is_empty() {
+            if self.no_keys || !self.within() {
+                return;
+            }
             self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
         }
         let (i, tag) = Memo::key_slot(h);
@@ -3028,6 +3126,9 @@ impl Memo {
             return GroupBuf::default();
         }
         if self.slab.is_none() {
+            if !self.within() {
+                return GroupBuf::default();
+            }
             let (cell, cells) = (self.slab_cell, self.n + ZMEMO_FREE + ZMEMO_HELD);
             let made = self
                 .slab_refusal
@@ -3122,8 +3223,8 @@ impl Memo {
         count: u16,
     ) {
         self.misses += 1;
-        if self.slots.is_empty() {
-            self.slots = (0..self.n).map(|_| None).collect();
+        if !self.open && !self.takes(&group) {
+            return;
         }
         let i = self.slot(zfile, page, index, hashed);
         if let Some(old) = self.slots[i].take() {
@@ -3273,6 +3374,24 @@ impl ZMemo {
     pub(super) fn slab(self, cell: Option<usize>) -> ZMemo {
         self.memo.borrow_mut().slab_cell = cell.unwrap_or(0);
         self
+    }
+
+    /// The memo of a stated memory, where one is, its part of which `own`
+    /// gives it (`Memo::within`).
+    pub(super) fn within(self, own: Option<Arc<super::memtable::StoreBytes>>) -> ZMemo {
+        if own.is_some() {
+            let mut m = self.memo.borrow_mut();
+            m.own = own;
+            m.slab_cell = memo_cell_bytes(super::zpages::ZGROUP_BYTES).expect("a cut under a page");
+        }
+        self
+    }
+
+    /// The memo dropped with its handle, and the bytes it gave back to the
+    /// allocator.
+    pub(super) fn let_go(&self) -> usize {
+        let old = std::mem::replace(&mut *self.memo.borrow_mut(), Memo::new(1, 0));
+        old.allocated()
     }
 
     /// The memo with a walk's admission and partial decode set,
@@ -14145,6 +14264,106 @@ mod tests {
         assert!(m.get(1, 0, 0, false).is_some(), "the group kept");
         assert!(!m.take_free().is_cell());
         assert_eq!(m.slab_refusal.refused(), 1, "nothing asked again");
+    }
+
+    /// A handle's memo of a memory the caller stated has a half of what the
+    /// memos may still take, asked for at its first group and given back at
+    /// its drop, and what it keeps is inside it: its slots fit it, a group
+    /// that is in no cell of its slab is not kept, and a key table that
+    /// would be most of it is not made. A memo that found nothing left keeps
+    /// nothing, and asks again.
+    #[test]
+    fn a_memo_of_a_stated_memory_keeps_to_its_part() {
+        use super::super::memtable::StoreBytes;
+        const MB: u64 = 1 << 20;
+        let own = Arc::new(StoreBytes::default());
+        let held = || own.memos.load(Ordering::Relaxed);
+        let memo = || ZMemo::sized(ZMEMO_BYTES).within(Some(own.clone()));
+        // `n` groups read twice each and put as a decode puts them, and the
+        // memo's bytes as they came to be.
+        let fill = |z: &ZMemo, n: u32| {
+            for page in 0..n {
+                z.admit(1, page, 0);
+                if z.admit(1, page, 0) {
+                    let mut buf = z.fresh_buf();
+                    buf.stride_key();
+                    z.put(1, page, 0, true, Arc::new(buf), 2048, 0, 1);
+                    z.key_put(1, Memo::group_hash(1, page, 0), page, 0, 0);
+                }
+            }
+            let m = z.memo.borrow();
+            // The slab and the groups' `Arc`s, as they are made.
+            let cells = m.slots.len() + ZMEMO_FREE + ZMEMO_HELD;
+            let slab = super::super::blocks::Slab::bytes(m.slab_cell, cells)
+                + m.slots.len() * (std::mem::size_of::<GroupBuf>() + 16);
+            (
+                m.slots.iter().flatten().count(),
+                m.keys.len(),
+                slab,
+                m.allocated(),
+            )
+        };
+
+        own.memos_most.store(4 * MB, Ordering::Relaxed);
+        let first = memo();
+        assert_eq!(held(), 0, "a memo that has kept nothing");
+        let (kept, keys, slab, heap) = fill(&first, 9000);
+        let a = held();
+        assert!(a > 2 * MB - 4096 && a <= 2 * MB, "a half: {a}");
+        let made = (slab + heap) as u64;
+        assert!(made <= a && made > a - a / 50, "{made} made, {a} charged");
+        assert_eq!(keys, 0, "a megabyte of keys beside two of groups");
+        let slots = first.memo.borrow().slots.len();
+        assert!(
+            (800..1000).contains(&slots),
+            "{slots} slots in two megabytes"
+        );
+        assert!(
+            kept > slots * 9 / 10,
+            "{kept} of {slots} slots kept a group"
+        );
+        assert!((heap as u64) < a / 8, "the groups in cells: {heap}");
+        let mut long = GroupBuf::new();
+        long.stride_key();
+        first.put(1, 1 << 20, 0, true, Arc::new(long), 9000, 0, 1);
+        assert!(!first.holds(1, 1 << 20, 0, true), "a group in no cell");
+
+        let mut rest: Vec<ZMemo> = Vec::new();
+        for i in 1..16 {
+            let was = held();
+            let z = memo();
+            let (kept, ..) = fill(&z, 100);
+            let got = held() - was;
+            assert!(got <= (4 * MB - was) / 2, "memo {i}: {got} beside {was}");
+            assert_eq!(kept > 0, got > 0, "memo {i} keeps groups of a part it has");
+            let n = z.memo.borrow().slots.len();
+            assert!(n == 0 || n >= ZMEMO_LEAST, "memo {i} of {n} slots");
+            rest.push(z);
+        }
+        let last = rest.last().unwrap();
+        assert!(last.memo.borrow().grant.is_none(), "the parts ran out");
+        assert!(last.memo.borrow().admit.is_empty(), "and it made nothing");
+        assert!(!last.fresh_buf().is_cell() && last.memo.borrow().slab.is_none());
+        drop(first);
+        let was = held();
+        assert!(
+            fill(last, 100).0 > 0 && held() > was,
+            "room again, and asked for"
+        );
+        drop(rest);
+        assert_eq!(held(), 0, "given back");
+
+        // Room for the whole: the memo a store told nothing has, in cells.
+        own.memos_most.store(1024 * MB, Ordering::Relaxed);
+        let whole = memo();
+        let (_, keys, ..) = fill(&whole, 100);
+        assert_eq!((whole.memo.borrow().n, keys), (ZMEMO_SLOTS, ZKEYS_SLOTS));
+        let all = Memo::most_bytes(ZMEMO_SLOTS, whole.memo.borrow().slab_cell, true);
+        assert_eq!(held(), all as u64);
+        assert!(
+            all > ZMEMO_BYTES + (1 << 20),
+            "the groups and the keys: {all}"
+        );
     }
 
     /// The memo: a direct-mapped table under a byte cap. An entry put is

@@ -2683,6 +2683,12 @@ pub fn stated_least(memory: u64) -> u64 {
     memory.min(i64::MAX as u64) / 8
 }
 
+/// What the handles' memos of decoded groups have of a stated memory
+/// between them: a sixteenth.
+pub fn stated_memos(memory: u64) -> u64 {
+    memory.min(i64::MAX as u64) / 16
+}
+
 /// What a stated memory (`Options::memory_budget`) leaves of itself to a
 /// store that holds its files' bytes in the process, where its other owners
 /// hold `others` or may take it unasked: the statement less the twentieth

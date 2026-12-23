@@ -2067,6 +2067,7 @@ impl Drop for Reader {
         // (`FormsCell`).
         if self.counted {
             self.set_cache_bytes(0);
+            self.memo_freed();
         }
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
