@@ -21,6 +21,7 @@ compile_error!("the suite's tests need the engine's seams: build them with `--fe
 pub mod absent;
 #[cfg(feature = "alloc-census")]
 pub mod alloc_census;
+pub mod band;
 pub mod bound;
 pub mod cells;
 pub mod cut;
