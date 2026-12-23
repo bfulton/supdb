@@ -20767,6 +20767,48 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
     }
 }
 
+/// Puts that overwrite where the value lay add nothing to the table, and
+/// their log is bounded all the same (`Options::put_in_place`): the table
+/// is sealed once a few files of the log have closed behind it.
+#[test]
+fn a_table_overwritten_in_place_is_sealed_by_its_log() {
+    let d = scratch("dur-in-place-log");
+    let o = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        wal_hold_bytes: 0,
+        seal_bytes: 64 << 10,
+        ..logged()
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    let mut most = 0;
+    for i in 0..4_000u32 {
+        let v = [i as u8; 1_000];
+        db.put(format!("k{:02}", i % 20).as_bytes(), &v);
+        db.commit().unwrap();
+        // The seals handed so far landed, whose files of the log go.
+        if i % 50 == 49 {
+            db.settle().unwrap();
+            most = most.max(wal_names(&d).len());
+        }
+    }
+    assert!(db.puts_in_place() > 2_000, "premise: overwritten in place");
+    let rotated = db.seal_waits().wal_rotations;
+    assert!(rotated > 40, "premise: {rotated} files of the log closed");
+    assert!(most <= 6, "{most} files of the log at once");
+    db.put(b"k01", b"dropped");
+    db.rollback().unwrap();
+    assert_eq!(
+        read_vec(&db, b"k01"),
+        vec![vec![(3_981u32) as u8; 1_000]],
+        "the last committed value"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A segment's last key damaged on its file after the open is still the
 /// greatest the store counts from (`Db::recount_max_key`), at the open and
 /// where a seal published it: past a dropped batch, a put of a key the

@@ -261,7 +261,18 @@ impl Db {
         if let Err(e) = self.rotate_wal() {
             self.pending_err.get_or_insert(e);
         }
+        // A put that overwrites where the value lay adds nothing to the
+        // table, whose bytes ask for a seal, while the log keeps every one:
+        // the log's files ask here, by the flag a full table is sealed by.
+        if self.opts.put_in_place && self.closed_wals.len() >= Db::IN_PLACE_LOGS {
+            self.mem().full.store(true, AtomicOrdering::Relaxed);
+        }
     }
+
+    /// The log files a table written over in place may close behind it
+    /// (`Options::put_in_place`) before it is sealed: what a dropped batch
+    /// replays (`Db::rollback`), as an open does.
+    const IN_PLACE_LOGS: usize = 4;
 
     /// The live WAL swapped for the next file. Every piece of the writer's
     /// state moves before anything that can fail after the swap: the id,

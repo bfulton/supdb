@@ -1903,7 +1903,8 @@ pub struct Options {
     /// FASTER updates a record in its mutable region. The write is still
     /// logged, so whatever keeps a copy of the key's values reads its chain
     /// again, and it is charged to the seal's count as the log's entry, the
-    /// one thing it grows. The writer's own reads are the only ones that
+    /// one thing it grows: once a few of the log's files have closed behind
+    /// the table it is sealed, whatever it counts. The writer's own reads are the only ones that
     /// may see the bytes while it writes them. So a put overwrites only
     /// while no handle the caller made is live (`Db::put_pinned`), and
     /// appends beside one; a handle is claimed only with nothing staged
