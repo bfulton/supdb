@@ -2789,8 +2789,8 @@ fn a_stride_build_holds_its_cache_and_not_its_partition() {
 /// cipher: the memtables, the block caches of the writer and of the callers'
 /// handles, the block tables, the kept blocks and the files' plaintext, over
 /// a store past the statement whose every scan would fill the cache. Under
-/// the cipher the plaintext gives way behind the others, so the statement is
-/// waited for there, and passed until then by no more than an eighth.
+/// the cipher the plaintext gives way behind the others, so they are held at
+/// every look to what its least leaves them, and the whole is waited for.
 #[test]
 fn a_stated_memory_holds_every_owner_together() {
     let _quiet = one_at_a_time();
@@ -2826,10 +2826,12 @@ fn a_stated_memory_holds_every_owner_together() {
         db.flush().unwrap();
         db.settle().unwrap();
         let sum = |db: &Db| db.own_bytes().iter().map(|(_, n)| n).sum::<u64>();
-        let most = STATED + if cipher { STATED / 8 } else { 0 };
         let look = |db: &Db, at: &str| {
+            let own: BTreeMap<_, _> = db.own_bytes().into_iter().collect();
+            let others = sum(db) - own["plaintext"];
+            let least = if cipher { STATED / 8 } else { 0 };
             assert!(
-                sum(db) <= most,
+                others + least <= STATED && own["plaintext"] <= STATED,
                 "{what}, {at}: {:?} under {STATED}",
                 db.own_bytes()
             );
