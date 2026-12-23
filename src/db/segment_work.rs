@@ -524,13 +524,13 @@ impl MaintJob {
 /// the table it writes out -- the frozen one, or the live one a `sync`
 /// handed without a freeze (`Db::hand_tail`) -- which the readable
 /// landing retires from the front of the frozen list or from the live
-/// slot, whichever holds it; and the WAL and the temp name the durable
-/// landing retires. `draining` books the wait as a flush's.
+/// slot, whichever holds it, and lets go of; and the WAL and the temp
+/// name the durable landing retires. `draining` books the wait as a flush's.
 pub(super) struct SealJob {
     pub(super) handle: SealHandle,
     pub(super) readable: std::sync::Arc<SealReadable>,
     pub(super) landed: bool,
-    pub(super) table: std::sync::Arc<MemTable>,
+    pub(super) table: Option<std::sync::Arc<MemTable>>,
     pub(super) wal: Vec<PathBuf>,
     pub(super) tmp: Option<PathBuf>,
     pub(super) draining: bool,

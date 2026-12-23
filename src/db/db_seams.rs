@@ -1117,7 +1117,7 @@ impl Db {
             handle,
             readable,
             landed: false,
-            table,
+            table: Some(table),
             wal,
             tmp,
             draining,

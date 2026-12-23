@@ -858,7 +858,8 @@ impl Db {
             // The table itself, one pointer for the walk to keep, where
             // the walk through the capture reloaded the capture and then
             // the table from it at each of a key's eight uses.
-            let mem: &MemTable = &mem;
+            let table = mem;
+            let mem: &MemTable = &table;
             let key_at = |at: usize| -> &[u8] {
                 match stream {
                     Some(s) => s.key_of(&s.ents[at]),
@@ -1080,6 +1081,11 @@ impl Db {
                 facts.push(fact);
                 files.push((seg, ordf));
             }
+            // The pieces hold every record, and nothing below reads the
+            // table, its order or its copy: let go here, or a table landed
+            // stands beside the ones after it for as long as its pieces
+            // take to be durable, an envelope's writing under a cipher.
+            drop((order, have, snap, copy_charge, table));
             // Phase R: every piece is in place and complete, and the
             // segment work may publish it to readers. Phase D: the
             // fsyncs, which nothing but the manifest waits for.

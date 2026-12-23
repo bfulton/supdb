@@ -765,7 +765,9 @@ impl Maint {
         };
         let names = front.readable.get().cloned().unwrap_or_default();
         let facts = front.readable.facts.get().cloned().unwrap_or_default();
-        let table = front.table.clone();
+        let Some(table) = front.table.clone() else {
+            return Ok(());
+        };
         let t = std::time::Instant::now();
         self.shared.drain_steps.stamp(8);
         match self.land_readable(&names, &facts, &table, defer_dir) {
@@ -773,6 +775,7 @@ impl Maint {
                 self.shared.drain_steps.stamp(9);
                 if let Some(s) = self.sealing.front_mut() {
                     s.landed = true;
+                    s.table = None;
                     s.dir_owed = owed;
                 }
                 SealCounts::add(
@@ -1571,9 +1574,9 @@ impl Maint {
                 return Err(e);
             }
         };
-        if !landed {
+        if let (false, Some(table)) = (landed, &table) {
             let facts = readable.facts.get().cloned().unwrap_or_default();
-            if let Err(e) = self.land_readable(&names, &facts, &table, false) {
+            if let Err(e) = self.land_readable(&names, &facts, table, false) {
                 self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
                 return Err(e);
