@@ -5145,6 +5145,101 @@ fn a_checkpoints_copy_whose_sync_fails_is_answered_and_leaves_nothing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A checkpoint that returned is durable under its name: on the layer's
+/// trail its slot is written and synced under the temp name, that
+/// directory is synced behind it, renamed, and the parent synced behind
+/// the rename, last of everything. And a cut at every step of it, dropped
+/// and torn, finds the name absent or the checkpoint whole, and whole once
+/// the call has returned.
+#[test]
+fn a_checkpoint_cut_at_every_step_is_absent_or_whole_and_whole_once_it_returned() {
+    for (form, opts) in [("files", common::files(base())), ("one", one(base()))] {
+        let root = scratch(&format!("ckpt-cut-{form}"));
+        let store = root.join("store");
+        let dest = root.join("ckpt");
+        let mut db = Db::create(&store, opts.clone()).unwrap();
+        for i in 0..60 {
+            db.append(&key(i), &val(i));
+            db.commit().unwrap();
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let want: Vec<Vec<Vec<u8>>> = (0..37).map(|k| read_vec(&db, &key(k))).collect();
+        assert_eq!(want.iter().flatten().count(), 60, "premise: every value");
+        let real = std::fs::canonicalize(&root).unwrap();
+        let (tmp, named) = (real.join("ckpt.checkpoint-tmp"), real.join("ckpt"));
+
+        let s = cutfs::watch(&[&root]);
+        db.checkpoint(&dest).unwrap();
+        let total = s.steps();
+        let steps: Vec<(String, PathBuf)> = s
+            .trail()
+            .iter()
+            .filter(|l| l.starts_with('s'))
+            .map(|l| {
+                let mut w = l.splitn(4, ' ').skip(2);
+                (w.next().unwrap().into(), w.next().unwrap().into())
+            })
+            .collect();
+        let mut from = 0;
+        for (what, p) in [
+            ("write", tmp.join("manifest")),
+            ("fdatasync", tmp.join("manifest")),
+            ("fsync", tmp.clone()),
+            ("rename", named.clone()),
+            ("fsync", real.clone()),
+        ] {
+            let at = steps[from..]
+                .iter()
+                .position(|(w, q)| w.ends_with(what) && *q == p)
+                .unwrap_or_else(|| panic!("{form}: no {what} of {p:?} past {from}: {steps:?}"));
+            from += at + 1;
+        }
+        assert!(
+            !steps[from..]
+                .iter()
+                .any(|(_, p)| p.starts_with(&tmp) || p.starts_with(&named)),
+            "{form}: the checkpoint did something after its parent's sync: {steps:?}"
+        );
+        drop(s);
+
+        let whole = |ck: &Path| -> bool {
+            let ck = Db::open(ck, opts.clone())
+                .unwrap_or_else(|e| panic!("{form}: the checkpoint does not open: {e}"));
+            (0..37).map(|k| read_vec(&ck, &key(k))).collect::<Vec<_>>() == want
+        };
+        let mut absent = 0;
+        for at in 1..=total + 1 {
+            for mode in [Mode::Drop, Mode::Tear(at * 131), Mode::Tear(at * 131 + 1)] {
+                std::fs::remove_dir_all(&dest).unwrap();
+                sync_dir(&root);
+                // The store stays open beside the state laid, which is
+                // read under a name of its own.
+                let s = cutfs::watch(&[&root]);
+                s.cut_at(at);
+                db.checkpoint(&dest).unwrap();
+                let returned = !s.taken();
+                assert_eq!(returned, at > total, "{form}: {total} steps, cut at {at}");
+                s.cut_now();
+                let laid = scratch(&format!("ckpt-laid-{form}"));
+                s.restore_into(mode, &laid);
+                drop(s);
+                let ck = laid.join("ckpt");
+                if ck.exists() {
+                    assert!(whole(&ck), "{form}: cut before step {at}, {mode:?}");
+                } else {
+                    assert!(!returned, "{form}: {mode:?}: gone after its return");
+                    absent += 1;
+                }
+                let _ = std::fs::remove_dir_all(&laid);
+            }
+        }
+        assert!(absent > 0, "{form}: premise: a cut before the name");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// Two parties sync a run's file -- the writer, for a commit its policy
 /// owes, and the segment work, at the run's close -- and each is told of a
 /// writeback error by its own description: here the close's fsync takes
