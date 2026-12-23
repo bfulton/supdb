@@ -2666,6 +2666,24 @@ mod tests {
             keep_bytes: 16 * 4080,
         };
         let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
+        // A page at a time: a kernel that gives several at once
+        // (`hugepages-16kB`) rounds what is asked for up to its own size,
+        // from wherever the mapping happens to begin.
+        let k = e.kept.as_ref().unwrap();
+        // SAFETY: the whole of a mapping that lives as long as the reader.
+        // The advice changes no byte of it.
+        let rc = unsafe {
+            libc::madvise(
+                k.map.as_mut_ptr().cast(),
+                k.map.len(),
+                libc::MADV_NOHUGEPAGE,
+            )
+        };
+        let no = std::io::Error::last_os_error().raw_os_error();
+        assert!(
+            rc == 0 || no == Some(libc::EINVAL),
+            "EINVAL is of a kernel with no large pages: {no:?}"
+        );
         assert!(
             e.slice_at(0, p.len()).is_none(),
             "the whole object is past the bound"
