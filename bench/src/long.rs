@@ -135,9 +135,10 @@ pub struct LongRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub killed_after: Option<f64>,
     pub line: Line,
-    /// `moves`' phases, each with the second it began in.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub phases: Vec<(String, u64)>,
+    /// The times the store was read through before the pass, outside the
+    /// clock (`run::rewarm`): one before a mix, as the suite's are.
+    #[serde(default)]
+    pub rewarms: u32,
     pub end: End,
 }
 
@@ -314,12 +315,13 @@ fn said(r: &LongRun) -> String {
     let whole = Whole::of(&r.line);
     format!(
         "{head}: {} operations in {:.0} s, median second {}, worst {}, {:.1}% under half the \
-         median, owed {} MB, settled in {:.1} s",
-        r.line.total_ops,
+         mean rate, {} s with nothing done at most, owed {} MB, settled in {:.1} s",
+        r.line.asked.ops(),
         r.line.secs,
         whole.median,
         whole.worst,
         whole.under_half * 100.0,
+        whole.idle,
         r.end.owed().map_or("?".into(), |b| (b >> 20).to_string()),
         r.end.settle_secs
     )
@@ -334,12 +336,19 @@ pub fn death(r: &LongRun) -> String {
 }
 
 /// A line's own summary, derived whenever it is read and never kept.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Whole {
+    /// The operations a second over the pass, its stalls among it.
+    pub mean: f64,
     pub median: u64,
     pub worst: u64,
-    /// The share of seconds under half the median.
+    /// The share of the whole seconds that did under half of the mean rate
+    /// of the phase they are in. The mean and not the median: an engine that
+    /// stalls for more than half its seconds has a median of nothing, and no
+    /// second is under half of that.
     pub under_half: f64,
+    /// The longest run of seconds with nothing done.
+    pub idle: u64,
 }
 
 impl Whole {
@@ -347,18 +356,25 @@ impl Whole {
         let mut s = l.ops.clone();
         s.sort_unstable();
         let Some(&worst) = s.first() else {
-            return Whole {
-                median: 0,
-                worst: 0,
-                under_half: 0.0,
-            };
+            return Whole::default();
         };
-        let median = s[s.len() / 2];
-        let under = s.iter().filter(|&&n| n * 2 < median).count();
+        let (mut seconds, mut under) = (0, 0);
+        for span in l.spans() {
+            // The seconds that are its own from end to end.
+            let own = span.from.ceil() as usize..(span.to.floor() as usize).min(l.ops.len());
+            let own = l.ops.get(own).unwrap_or(&[]);
+            seconds += own.len();
+            under += (own.iter())
+                .filter(|&&n| n as f64 * 2.0 < span.rate())
+                .count();
+        }
+        let idle = l.ops.split(|n| *n > 0).map(<[u64]>::len).max();
         Whole {
-            median,
+            mean: l.asked.ops() as f64 / l.secs.max(1e-9),
+            median: s[s.len() / 2],
             worst,
-            under_half: under as f64 / s.len() as f64,
+            under_half: under as f64 / seconds.max(1) as f64,
+            idle: idle.unwrap_or(0) as u64,
         }
     }
 }
@@ -396,8 +412,8 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
                 utc: crate::row::utc_now(),
                 killed: true,
                 killed_after,
+                rewarms: 0,
                 line: Line::default(),
-                phases: Vec::new(),
                 end: End::default(),
             });
         }
@@ -446,8 +462,8 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         utc: crate::row::utc_now(),
         killed: false,
         killed_after: None,
+        rewarms: 0,
         line: Line::default(),
-        phases: Vec::new(),
         end: End::default(),
     };
     let device = DeviceWrites::of(&spec.dir);
@@ -470,7 +486,7 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
             moves::load(e, size, &spec.plan, &payload)?;
         } else {
             load(e, size, &spec.plan, &payload)?;
-            run::rewarm(e, arm, size, &km, &spec.plan)?;
+            done.rewarms = run::rewarm(e, arm, size, &km, &spec.plan)?;
         }
         env::sync_filesystem(&spec.dir)?;
         done.end.device_start = written();
@@ -481,9 +497,7 @@ fn one(spec: &Spec) -> Result<LongRun, String> {
         begins()?;
         let mut timed = Timed::begin(e, &spec.dir, DISK_FLOOR, whole, spec.every);
         let made = if spec.workload == moves::MOVES {
-            let made = moves::run(&mut timed, size, &km, spec.secs, &payload)?;
-            done.phases = made.1;
-            made.0
+            moves::run(&mut timed, size, &km, spec.secs, &payload)?
         } else {
             mix(&mut timed, spec, &km, &payload)?
         };
@@ -573,25 +587,67 @@ fn end(
     Ok(())
 }
 
+/// What a workload other than `moves` asks an engine for, by its name: gets,
+/// scans and puts in the hundred, and the puts of a commit.
+fn asks(workload: &str) -> Option<([u64; 3], u64)> {
+    Some(match workload {
+        MIX_A => ([50, 0, 50], 100),
+        MIX_E => ([0, 95, 5], 100),
+        UPDATES => ([0, 0, 100], 100),
+        YCSB_A => ([50, 0, 50], 1),
+        _ => return None,
+    })
+}
+
+/// Refuses a pass whose engine was asked for something other than what its
+/// workload's name says: a kind it has none of, a kind further from its
+/// share than five of the standard errors a draw of so many has, or commits
+/// of another size. Written apart from the loops' own tables, so that a loop
+/// that does another thing is seen.
+fn asked_for(l: &Line, workload: &str) -> Result<(), String> {
+    let Some((shares, commit)) = asks(workload) else {
+        return Ok(());
+    };
+    let a = l.asked;
+    let n = a.ops() as f64;
+    let kinds = [("gets", a.gets), ("scans", a.scans), ("puts", a.puts)];
+    for ((kind, made), share) in kinds.into_iter().zip(shares) {
+        let p = share as f64 / 100.0;
+        let off = (made as f64 - p * n).abs();
+        if off > 5.0 * (n * p * (1.0 - p)).sqrt() {
+            return Err(format!(
+                "{made} {kind} of {n} operations, where {share} in the hundred are asked for"
+            ));
+        }
+    }
+    if a.deletes > 0 || a.commits != a.puts.div_ceil(commit) {
+        return Err(format!(
+            "{} records put and {} deleted in {} commits, where a commit is {commit}",
+            a.puts, a.deletes, a.commits
+        ));
+    }
+    Ok(())
+}
+
 /// Holds a run to having been one: every operation the workload's loop
-/// counted is in the line, the line has a second for each the pass lasted,
-/// and where a commit is durable the device wrote at least half of what was
-/// committed (half, since a value here compresses by half).
+/// counted is in the line, of the kinds the workload's name says and, where
+/// it writes by the clock, when it says (`asked_for`, `moves::did`); a store
+/// a mix runs over was read through first; the line has a second for each
+/// the pass lasted; and where a commit is durable the device wrote at least
+/// half of what was committed (half, since a value here compresses by half).
 fn did_its_work(r: &LongRun, made: u64, spec: &Spec) -> Result<(), String> {
     let l = &r.line;
     let wrong = |what: String| Err(format!("{} over {}: {what}", r.arm, r.workload));
-    if l.total_ops != made || made == 0 {
+    let moving = r.workload == moves::MOVES;
+    let mixes = !moving && r.workload != YCSB_A;
+    let ops = l.asked.ops();
+    if ops != made || made == 0 {
         return wrong(format!(
-            "the loop made {made} operations and the line holds {}",
-            l.total_ops
+            "the loop made {made} operations and the line holds {ops}"
         ));
     }
-    let least = spec.secs
-        * if r.phases.is_empty() {
-            1.0
-        } else {
-            r.phases.len() as f64
-        };
+    let phases = if moving { moves::PHASES.len() } else { 1 };
+    let least = spec.secs * phases as f64;
     if l.secs < least || l.ops.len() != l.secs as usize {
         return wrong(format!(
             "{} seconds in the line of a pass of {least:.0} s that lasted {:.1}",
@@ -599,19 +655,37 @@ fn did_its_work(r: &LongRun, made: u64, spec: &Spec) -> Result<(), String> {
             l.secs
         ));
     }
+    // A mix looks at the clock once in so many operations, and ends at the
+    // first look past its time: more of them than a turn is a pass that ended
+    // by its count.
+    let by_then: u64 = l.ops.iter().take(least.ceil() as usize).sum();
+    let turn = 2 * cut::CHECK_EVERY + u64::from(spec.every);
+    if mixes && ops - by_then > turn {
+        return wrong(format!(
+            "it made {} operations past its {least} s",
+            ops - by_then
+        ));
+    }
+    let asked = if moving {
+        moves::did(l, spec.size, spec.secs)
+    } else {
+        asked_for(l, &r.workload)
+    };
+    if let Err(what) = asked {
+        return wrong(what);
+    }
+    if mixes && r.rewarms != 1 {
+        return wrong(format!("its store was read through {} times", r.rewarms));
+    }
     let durable = engines::guarantee(&r.arm) == Some(Guarantee::Durable);
     if let (true, Some(a), Some(b)) = (durable, r.end.device_start, r.end.device_settled) {
         // A delete is a key and no value.
-        let value = if r.phases.is_empty() {
-            spec.plan.value_size
-        } else {
-            0
-        };
-        let least = l.total_written * (value as u64 + 16) / 2;
+        let value = if moving { 0 } else { spec.plan.value_size };
+        let least = l.asked.written() * (value as u64 + 16) / 2;
         if b.saturating_sub(a) < least {
             return wrong(format!(
                 "{} records committed and the device wrote {} bytes, under the {least} they need",
-                l.total_written,
+                l.asked.written(),
                 b.saturating_sub(a)
             ));
         }
@@ -650,10 +724,11 @@ fn read_back(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::line::{Asked, Phase};
 
     /// A run whose seconds made `ops`, every one of them a commit's.
     pub fn run_of(arm: &str, workload: &str, run: u32, ops: &[u64]) -> LongRun {
-        let total = ops.iter().sum();
+        let total: u64 = ops.iter().sum();
         LongRun {
             arm: arm.into(),
             workload: workload.into(),
@@ -664,14 +739,38 @@ pub(crate) mod tests {
             line: Line {
                 ops: ops.to_vec(),
                 slowest_us: vec![1.0; ops.len()],
-                total_ops: total,
-                total_written: total,
+                asked: Asked {
+                    puts: total,
+                    commits: total.div_ceil(100),
+                    ..Asked::default()
+                },
                 secs: ops.len() as f64 + 0.5,
                 ..Line::default()
             },
-            phases: Vec::new(),
+            rewarms: 1,
             end: End::default(),
         }
+    }
+
+    /// `run_of` with phases of these names, beginning at these moments, the
+    /// operations of a second falling evenly over it.
+    pub fn phased(mut r: LongRun, phases: &[(&str, f64)]) -> LongRun {
+        let done = |at: f64| -> f64 {
+            let second = |(i, n): (usize, &u64)| *n as f64 * (at - i as f64).clamp(0.0, 1.0);
+            r.line.ops.iter().enumerate().map(second).sum()
+        };
+        let of = |(name, at): &(&str, f64)| Phase {
+            name: (*name).into(),
+            at: *at,
+            before: Asked {
+                puts: done(*at) as u64,
+                ..Asked::default()
+            },
+            ahead: 0,
+        };
+        r.line.phases = phases.iter().map(of).collect();
+        r.line.secs = r.line.ops.len() as f64;
+        r
     }
 
     pub fn row_of(runs: Vec<LongRun>) -> LongRow {
@@ -708,12 +807,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_line_is_said_by_its_median_its_worst_and_its_slow_seconds() {
-        let r = run_of("supdb", MIX_A, 1, &[100, 90, 49, 0, 110, 120, 105, 100]);
-        let w = Whole::of(&r.line);
-        assert_eq!((w.median, w.worst), (100, 0));
-        assert_eq!(w.under_half, 2.0 / 8.0, "49 and 0, and 50 would not be");
-        assert_eq!(Whole::of(&Line::default()).median, 0);
+    fn a_line_is_said_by_all_of_its_time() {
+        let whole = |ops: &[u64]| Whole::of(&run_of("supdb", MIX_A, 1, ops).line);
+        let w = whole(&[100, 90, 39, 0, 110, 120, 105, 100]);
+        assert_eq!((w.median, w.worst, w.idle), (100, 0, 1));
+        // 664 in eight seconds and a half: half the mean is 39.06.
+        assert_eq!(w.under_half, 2.0 / 8.0);
+        assert!((w.mean - 664.0 / 8.5).abs() < 1e-9);
+        assert_eq!(
+            whole(&[100, 90, 40, 0, 110, 120, 105, 100]).under_half,
+            0.125
+        );
+        // An engine that stalls for more than half its seconds.
+        let w = whole(&[900, 0, 0, 0, 0, 0, 0, 0, 900, 900]);
+        assert_eq!((w.under_half, w.idle, w.median), (0.7, 7, 0));
+        assert_eq!(whole(&[0, 0, 5, 0, 5]).idle, 2);
+        assert_eq!(Whole::of(&Line::default()), Whole::default());
+    }
+
+    /// A second is held to the rate of its own phase, and one two phases
+    /// share to neither.
+    #[test]
+    fn a_second_is_slow_beside_its_own_phase() {
+        let ops = [1_000, 1_000, 505, 10, 10, 10, 2];
+        let r = run_of("supdb", moves::MOVES, 1, &ops);
+        let mut r = phased(r, &[("a", 0.0), ("b", 2.5)]);
+        r.line.phases[1].before.puts = 2_500;
+        // Six of the seconds are one phase's; of those the last is slow.
+        assert_eq!(Whole::of(&r.line).under_half, 1.0 / 6.0);
     }
 
     /// What is owed is what the device wrote after the kernel had written
@@ -763,10 +884,62 @@ pub(crate) mod tests {
         // An engine whose commit reaches no device is not held to one.
         dry.arm = "supdb-ingest".into();
         assert_eq!(held(&dry, 100), Ok(()));
+        // Ended by its count and not by the clock.
+        let mut long = good();
+        long.line.ops.extend([200, 1]);
+        long.line.secs = 6.5;
+        long.line.asked.puts += 201;
+        long.line.asked.commits += 3;
+        long.end.device_settled = Some(1_000_000);
+        assert_eq!(held(&long, 301), Ok(()));
+        long.line.asked.puts += 1;
+        let why = held(&long, 302).unwrap_err();
+        assert!(why.contains("202 operations past its 4 s"), "{why}");
+        // Its store read through once, before the clock.
+        let mut cold = good();
+        cold.rewarms = 0;
+        assert!(held(&cold, 100).unwrap_err().contains("through 0 times"));
         // The phases of a moving run each last the seconds.
         let mut moved = good();
-        moved.phases = vec![("a".into(), 0), ("b".into(), 2)];
-        assert!(held(&moved, 100).unwrap_err().contains("a pass of 8 s"));
+        moved.workload = moves::MOVES.into();
+        assert!(held(&moved, 100).unwrap_err().contains("a pass of 28 s"));
+        // A pass that asked for something else is refused by the kind.
+        let mut other = good();
+        other.workload = MIX_A.into();
+        assert!(held(&other, 100).unwrap_err().contains("0 gets of 100"));
+    }
+
+    /// Each workload is held to its kinds' shares and to the size of its
+    /// commits, as far as a draw of its length can be.
+    #[test]
+    fn a_workload_is_what_its_name_says() {
+        let of = |gets, scans, puts, deletes, commits| Line {
+            asked: Asked {
+                gets,
+                scans,
+                puts,
+                deletes,
+                commits,
+            },
+            ..Line::default()
+        };
+        let ok = |w: &str, l: Line| asked_for(&l, w);
+        assert_eq!(ok(MIX_A, of(5_200, 0, 4_800, 0, 48)), Ok(()));
+        assert_eq!(ok(YCSB_A, of(5_000, 0, 5_000, 0, 5_000)), Ok(()));
+        assert_eq!(ok(MIX_E, of(0, 9_450, 550, 0, 6)), Ok(()));
+        assert_eq!(ok(UPDATES, of(0, 0, 150, 0, 2)), Ok(()));
+        for (w, l, said) in [
+            (MIX_A, of(5_260, 0, 4_740, 0, 48), "5260 gets of 10000"),
+            (MIX_E, of(9_500, 0, 500, 0, 5), "9500 gets of 10000"),
+            (UPDATES, of(1, 0, 9_999, 0, 100), "1 gets of 10000"),
+            (YCSB_A, of(5_000, 0, 5_000, 0, 50), "in 50 commits"),
+            (MIX_A, of(5_000, 0, 5_000, 0, 5_000), "in 5000 commits"),
+            (UPDATES, of(0, 0, 100, 1, 2), "100 puts of 101"),
+        ] {
+            let why = ok(w, l).err();
+            let why = why.unwrap_or_else(|| panic!("{w} is not refused"));
+            assert!(why.contains(said), "{why}");
+        }
     }
 
     #[test]

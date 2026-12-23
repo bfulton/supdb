@@ -2079,6 +2079,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2253,6 +2254,7 @@ mod tests {
                 scale: Scale::Ooc,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2294,6 +2296,18 @@ mod tests {
             b.guarantee = Guarantee::Buffered;
             b.samples = vec![9.0e9; 3];
             r.measurements.push(b);
+            // A memory pass killed there, which is no kill of the arm.
+            r.memory_killed = vec![crate::row::Kill {
+                arm: "supdb".to_string(),
+                size: 10_000_000,
+                rep: 1,
+                after_phase: None,
+                rss_bytes: None,
+                cache_bytes: None,
+                utc: utc.to_string(),
+                retaken: false,
+                memory: true,
+            }];
             std::fs::write(&path, serde_json::to_string(&r).unwrap()).unwrap();
         }
         // Ten times the bound at the same commit, where the bound killed
@@ -2309,6 +2323,7 @@ mod tests {
             cache_bytes: None,
             utc: "20260102T050000Z".to_string(),
             retaken: false,
+            memory: false,
         }];
         killed.write(&runs).unwrap();
         assert!(runs
@@ -2335,6 +2350,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("supdb killed after scan_2t"), "{text}");
+        assert_eq!(text.matches("killed").count(), 2, "{text}");
         assert!(text.contains(">10×<"), "{text}");
         assert!(text.contains(">1×<") && text.contains(">2×<"), "{text}");
         assert!(std::fs::read_to_string(&c0).unwrap().contains("/c0"));
@@ -2409,6 +2425,7 @@ mod tests {
                 scale: Scale::Full,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2521,6 +2538,7 @@ mod tests {
             scale: Scale::Quick,
             machine,
             killed: vec![],
+            memory_killed: vec![],
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,
@@ -2611,6 +2629,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine: crate::env::capture(),
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,
@@ -2689,6 +2708,7 @@ mod tests {
                 scale: Scale::Quick,
                 machine,
                 killed: vec![],
+                memory_killed: vec![],
                 cold_refused: vec![],
                 cut: vec![],
                 pass_limit_secs: None,

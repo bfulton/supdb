@@ -79,6 +79,7 @@ struct Spec {
     arm: String,
     dir: PathBuf,
     size: u64,
+    rep: usize,
     map_gb: usize,
     plan: Plan,
     group: Option<Bound>,
@@ -91,6 +92,7 @@ pub fn in_child(
     arm: &str,
     dir: &Path,
     size: u64,
+    rep: usize,
     map_gb: usize,
     plan: &Plan,
 ) -> Result<Option<Memory>, String> {
@@ -105,12 +107,12 @@ pub fn in_child(
     if plan.bound.is_some() {
         plan.bound = group.as_ref().map(PassGroup::bound);
     }
-    let bounded = plan.bound.is_some();
     let file = PathBuf::from(format!("{}.memory.spec", dir.display()));
     let spec = Spec {
         arm: arm.into(),
         dir: dir.into(),
         size,
+        rep,
         map_gb,
         plan,
         group: group.as_ref().map(PassGroup::bound),
@@ -136,11 +138,10 @@ pub fn in_child(
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt as _;
-            if bounded && status.signal() == Some(9) {
+            if status.signal() == Some(9) {
                 return Ok(None);
             }
         }
-        let _ = bounded;
         return Err(format!(
             "{WORKLOAD} of {arm} at {size} keys failed ({status})"
         ));
@@ -198,6 +199,8 @@ fn pass(spec: &Spec) -> Result<Memory, String> {
     };
     let done = AtomicBool::new(false);
     let out = Mutex::new(Memory::default());
+    let seam = std::env::var(run::KILL_AFTER).ok();
+    let trace = run::PhaseTrace::new(&spec.dir, &spec.arm, spec.rep, seam.as_deref());
     std::thread::scope(|s| {
         let watcher = s.spawn(|| {
             while !done.load(Ordering::Relaxed) {
@@ -217,6 +220,7 @@ fn pass(spec: &Spec) -> Result<Memory, String> {
                 cache: if point == "mix" { cache_peak } else { now },
             };
             out.lock().unwrap_or_else(|e| e.into_inner()).0.push(held);
+            trace.mark(format!("{WORKLOAD}_{point}"), spec.group.as_ref());
         });
         done.store(true, Ordering::Relaxed);
         watcher.thread().unpark();

@@ -697,11 +697,21 @@ fn held_in_memory(rows: &[Row]) -> Option<String> {
                     })
                 })
             };
-            let Some(top) = held().map(|h| h.1).max() else {
+            // A rung every pass was killed at is one with an answer too.
+            let killed = of.iter().flat_map(|r| &r.memory_killed);
+            let sizes = held().map(|h| h.1).chain(killed.map(|k| k.size));
+            let Some(top) = sizes.max() else {
                 continue;
             };
             let _ = write!(lines, "\n| {kind}, {} keys, {words} |", keys(top));
             for e in engines {
+                // Killed in one rep is killed: the reps that lived are of
+                // the least it needed.
+                let mut killed = of.iter().flat_map(|r| &r.memory_killed);
+                if killed.any(|k| k.size == top && in_table(e, &k.arm)) {
+                    lines.push_str(" killed |");
+                    continue;
+                }
                 let most = held()
                     .filter(|(arm, size, _)| *size == top && in_table(e, arm))
                     .map(|h| h.2)
@@ -2125,6 +2135,35 @@ mod tests {
                  not run | not run |",
             ]
         );
+        // An arm the limit killed in a rep of it is said to be killed, though
+        // another rep left a cell.
+        let mut limited = of.clone();
+        limited.machine.mem_limit_bytes = Some(1 << 28);
+        limited.memory_killed = vec![crate::row::Kill {
+            arm: "supdb".into(),
+            size: LARGE,
+            rep: 1,
+            after_phase: None,
+            rss_bytes: None,
+            cache_bytes: None,
+            utc: String::new(),
+            retaken: false,
+            memory: true,
+        }];
+        let said = held_in_memory(&[of, limited.clone()]).unwrap();
+        for line in [
+            "| In memory, 1M keys, across mix A, anonymous | 3.0x | not run |",
+            "| Under a memory limit, 1M keys, across mix A, anonymous | killed | not run |",
+            "| Under a memory limit, 1M keys, across mix A, page cache | killed | 1.0x |",
+        ] {
+            assert!(said.contains(line), "{said}");
+        }
+        // And where the kill is all there is of its rung.
+        limited.memory_killed[0].size = 3 * LARGE;
+        let said = held_in_memory(&[limited]).unwrap();
+        let line =
+            "| Under a memory limit, 3M keys, after the load, anonymous | killed | not run |";
+        assert!(said.contains(line), "{said}");
         let none = row(&[("supdb", Durable, "load", "ops_per_s", LARGE, 2.0)]);
         assert_eq!(held_in_memory(&[none]), None);
     }

@@ -401,6 +401,7 @@ fn cmd_machine() -> i32 {
         scale: Scale::Quick,
         machine: m,
         killed: vec![],
+        memory_killed: vec![],
         cold_refused: vec![],
         cut: vec![],
         pass_limit_secs: None,
@@ -1036,6 +1037,11 @@ fn cmd_ab(a: Args) -> i32 {
     if let Some(ram) = &ram {
         println!("\n{}", ram_backed_line(ram));
     }
+    // A memory pass's kill loses the pairs of what is held and no others.
+    let (of_memory, killed): (Vec<_>, Vec<_>) = killed.iter().partition(|k| k.memory);
+    for k in of_memory {
+        eprintln!("bench ab: killed: {}; its own pass stands", k.describe());
+    }
     if !killed.is_empty() {
         eprintln!(
             "bench ab: {} of {reps} reps killed under the bound: {}; the table is the pairs that ran",
@@ -1059,6 +1065,9 @@ fn finish(row: row::Row, out: &Path) -> i32 {
     match row.write(out) {
         Ok(p) => {
             println!("{}", p.display());
+            for k in &row.memory_killed {
+                eprintln!("killed: {}; its own pass stands", k.describe());
+            }
             if row.killed.is_empty() {
                 return 0;
             }

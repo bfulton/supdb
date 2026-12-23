@@ -2361,7 +2361,6 @@ fn replay_arm(
     cuts: &mut Vec<Cut>,
     left: &mut Vec<(String, String)>,
 ) -> Result<(), String> {
-    let mut held = false;
     if let Some(frag) = l
         .read_pass(size, rep, arm)
         .map_err(|e| format!("the run's ledger, {arm} at rep {rep} of {size}: {e}"))?
@@ -2381,17 +2380,18 @@ fn replay_arm(
         {
             cold_refused.push(r);
         }
-        held = true;
+        // Beside a pass that stands, its memory pass's (`with_memory`).
+        killed.extend(
+            l.read_memory_kill(size, rep, arm)
+                .map_err(|e| format!("the run's ledger, {arm} at rep {rep} of {size}: {e}"))?,
+        );
+        return Ok(());
     }
-    // Beside a pass that stands, its memory pass's (`with_memory`).
     if let Some(k) = l
         .read_kill(size, rep, arm)
         .map_err(|e| format!("the run's ledger, {arm} at rep {rep} of {size}: {e}"))?
     {
         killed.push(k);
-        held = true;
-    }
-    if held {
         return Ok(());
     }
     Err(format!(
@@ -2695,7 +2695,7 @@ pub fn run(
                     PassOutcome::Done(one) => {
                         if let Some(k) = &one.memory_kill {
                             log(&format!(
-                                "{:>7}s  size {size:>9}  rep {rep}  {arm:<15} KILLED under the bound{}",
+                                "{:>7}s  size {size:>9}  rep {rep}  {arm:<15} its memory pass KILLED under the bound{}; its own pass stands",
                                 started.elapsed().as_secs(),
                                 k.after(),
                             ));
@@ -2961,7 +2961,8 @@ fn row_of(
         scale: plan.scale,
         machine: machine.clone(),
         measurements: s.measurements(),
-        killed: killed.to_vec(),
+        killed: killed.iter().filter(|k| !k.memory).cloned().collect(),
+        memory_killed: killed.iter().filter(|k| k.memory).cloned().collect(),
         cold_refused: cold_refused.to_vec(),
         cut: cuts.to_vec(),
         pass_limit_secs: plan.pass_limit_secs,
@@ -3788,7 +3789,7 @@ pub const KILL_AFTER: &str = "SUPDB_BENCH_KILL_AFTER";
 impl PhaseTrace {
     /// The trace for the pass of `arm`, rep `rep`, whose store is `dir`;
     /// `seam` is the kill seam's value, if set.
-    fn new(dir: &Path, arm: &str, rep: usize, seam: Option<&str>) -> PhaseTrace {
+    pub(crate) fn new(dir: &Path, arm: &str, rep: usize, seam: Option<&str>) -> PhaseTrace {
         let kill_after = seam.and_then(|v| {
             let mut it = v.splitn(3, ':');
             let (a, phase, r) = (it.next()?, it.next()?, it.next());
@@ -3804,9 +3805,28 @@ impl PhaseTrace {
         }
     }
 
+    /// The phase just finished, left for the parent, and the seam's kill
+    /// after it.
+    pub(crate) fn mark(&self, phase: String, bound: Option<&Bound>) {
+        let stat = bound.and_then(|b| b.stat().ok());
+        let killed = self.kill_after.as_ref() == Some(&phase);
+        let mark = PhaseMark {
+            phase,
+            rss_bytes: stat.map(|s| s.rss),
+            cache_bytes: stat.map(|s| s.cache),
+        };
+        if let Ok(text) = serde_json::to_string(&mark) {
+            let _ = std::fs::write(&self.file, text);
+        }
+        if killed {
+            // SAFETY: a signal to this process itself.
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        }
+    }
+
     /// The parent's side: the mark the pass left, if any, and the file
     /// gone with it.
-    fn take(dir: &Path) -> Option<PhaseMark> {
+    pub(crate) fn take(dir: &Path) -> Option<PhaseMark> {
         let file = PathBuf::from(format!("{}.phase", dir.display()));
         let text = std::fs::read_to_string(&file).ok();
         let _ = std::fs::remove_file(&file);
@@ -3817,10 +3837,10 @@ impl PhaseTrace {
 /// The phase a pass last finished, with the group's `rss` and `cache` at
 /// its end where the pass was bounded.
 #[derive(Serialize, Deserialize)]
-struct PhaseMark {
-    phase: String,
-    rss_bytes: Option<u64>,
-    cache_bytes: Option<u64>,
+pub(crate) struct PhaseMark {
+    pub phase: String,
+    pub rss_bytes: Option<u64>,
+    pub cache_bytes: Option<u64>,
 }
 
 /// Takes the readings around a bounded pass's phases, and nothing for
@@ -3891,20 +3911,8 @@ impl<'a> Counting<'a> {
     /// The phase just finished, left for the parent (`PhaseTrace`), and
     /// the seam's kill after it.
     fn mark(&self, workload: &str, suffix: &str) {
-        let Some(t) = &self.trace else { return };
-        let phase = format!("{workload}{suffix}");
-        let stat = self.bound.and_then(|b| b.stat().ok());
-        let mark = PhaseMark {
-            phase: phase.clone(),
-            rss_bytes: stat.map(|s| s.rss),
-            cache_bytes: stat.map(|s| s.cache),
-        };
-        if let Ok(text) = serde_json::to_string(&mark) {
-            let _ = std::fs::write(&t.file, text);
-        }
-        if t.kill_after.as_deref() == Some(phase.as_str()) {
-            // SAFETY: a signal to this process itself.
-            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        if let Some(t) = &self.trace {
+            t.mark(format!("{workload}{suffix}"), self.bound);
         }
     }
 
@@ -5055,6 +5063,7 @@ fn pass_in_child(
                         .or(group_stat.map(|s| s.cache)),
                     utc: crate::row::utc_now(),
                     retaken: false,
+                    memory: false,
                 }));
             }
         }
@@ -5088,17 +5097,19 @@ fn with_memory(
     // The warmup's would be a pass of no cell: each has a process of its own
     // and is warmed by none.
     if plan.passes.memory && rep > 0 {
-        one.memory = memory::in_child(arm, dir, size, map_gb, plan)?;
+        one.memory = memory::in_child(arm, dir, size, rep, map_gb, plan)?;
+        let mark = PhaseTrace::take(dir);
         if one.memory.is_none() {
             one.memory_kill = Some(Kill {
                 arm: arm.to_string(),
                 size,
                 rep,
-                after_phase: Some(memory::WORKLOAD.to_string()),
-                rss_bytes: None,
-                cache_bytes: None,
+                after_phase: mark.as_ref().map(|m| m.phase.clone()),
+                rss_bytes: mark.as_ref().and_then(|m| m.rss_bytes),
+                cache_bytes: mark.as_ref().and_then(|m| m.cache_bytes),
                 utc: crate::row::utc_now(),
                 retaken: false,
+                memory: true,
             });
         }
     }
@@ -7797,7 +7808,7 @@ pub fn ab(
             if let Some(k) = &one.memory_kill {
                 let _ = writeln!(
                     log,
-                    "rep {rep}/{reps}  {arm} KILLED under the bound{}",
+                    "rep {rep}/{reps}  {arm} its memory pass KILLED under the bound{}; its own stands",
                     k.after()
                 );
                 killed.push(k.clone());
@@ -13607,6 +13618,7 @@ mod tests {
             scale: Scale::Quick,
             machine: crate::env::capture(),
             killed: vec![],
+            memory_killed: vec![],
             cold_refused: vec![],
             cut: vec![],
             pass_limit_secs: None,

@@ -573,6 +573,96 @@ fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The passes of the memory pass's own tests, and the seam that kills
+/// supdb's in it.
+const MEMORY: &[&str] = &["--passes", "load,read,memory"];
+const IN_MEMORY: (&str, &str) = ("SUPDB_BENCH_KILL_AFTER", "supdb:memory_read:1");
+
+/// What a row says of a kill in supdb's memory pass at rep 1 of `reps`: the
+/// row is the series', every cell the arm's own pass measured is in it with
+/// a sample a rep, and the kill is the memory pass's.
+fn holds_a_memory_kill(row: &serde_json::Value, reps: usize) {
+    assert!(row.get("killed").is_none(), "{:?}", row["killed"]);
+    let k = row["memory_killed"].as_array().expect("the kill is told");
+    assert_eq!(k.len(), 1, "{k:?}");
+    assert_eq!(k[0]["arm"], "supdb");
+    assert_eq!(k[0]["rep"], 1);
+    assert_eq!(k[0]["after_phase"], "memory_read");
+    let c = counts(row);
+    let of = |w: &str, arm: &str, q: &str| c.get(&(w.into(), arm.into(), q.into())).copied();
+    for arm in ["supdb", "lmdb"] {
+        assert_eq!(of("read", arm, "reads_per_s_1t"), Some(reps), "{arm}");
+    }
+    let held = "anon_peak_bytes_load";
+    assert_eq!(of("memory", "lmdb", held), Some(reps));
+    assert_eq!(of("memory", "supdb", held).unwrap_or(0), reps - 1);
+}
+
+/// A kill in the memory pass is no kill of the arm, whose own pass stood:
+/// the row is written beside the series with every cell of it, the command
+/// ends well, and both it and the gate say whose kill it was.
+#[test]
+fn a_kill_in_the_memory_pass_is_the_memory_passes_alone() {
+    let _alone = alone();
+    let base = scratch("memory-killed");
+    let (out, tmp) = (base.join("out"), base.join("tmp"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let o = run(&out, &tmp, "supdb,lmdb", "1", &[IN_MEMORY], MEMORY);
+    let (stdout, err) = text(&o);
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    let said = "supdb in its memory pass at rep 1 of 10000 keys after its reads";
+    assert!(err.contains(said), "{err}");
+    let path = stdout.lines().last().unwrap();
+    assert!(!path.contains("/killed/"), "{stdout}");
+    let row = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    holds_a_memory_kill(&row, 1);
+    let series = base.join("series");
+    std::fs::create_dir_all(&series).unwrap();
+    let g = bench()
+        .arg("gate")
+        .arg(path)
+        .arg("--runs")
+        .arg(&series)
+        .output()
+        .unwrap();
+    let (stdout, err) = text(&g);
+    assert_eq!(g.status.code(), Some(3), "not judged: {stdout}{err}");
+    assert!(stdout.contains(said), "{stdout}");
+    assert!(!stdout.contains("KILLED"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The memory pass's kill outlives a cut: after its rep, whole in the
+/// ledger, and inside it, where the rep is taken again.
+#[test]
+fn a_kill_in_the_memory_pass_is_kept_across_a_cut() {
+    let _alone = alone();
+    for (name, stop, reps, retaken) in [
+        ("whole", "10000-1", 2, false),
+        ("inside", "10000-1-supdb", 1, true),
+    ] {
+        let base = scratch(&format!("memory-{name}"));
+        let (out, tmp) = (base.join("out"), base.join("tmp"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let env = [IN_MEMORY, ("SUPDB_BENCH_STOP_AFTER", stop)];
+        let n = reps.to_string();
+        let cut = run(&out, &tmp, "supdb,lmdb", &n, &env, &[]);
+        assert_eq!(cut.status.code(), Some(1), "{name}: {}", text(&cut).1);
+        let taken = resume(&ledger_in(&out), &tmp, &[]);
+        assert_eq!(taken.status.code(), Some(0), "{name}: {}", text(&taken).1);
+        let row = row_in(&out.join("quick"));
+        let k = &row["memory_killed"][0];
+        assert_eq!(k["retaken"].as_bool().unwrap_or(false), retaken, "{name}");
+        if retaken {
+            let of = |q: &str| ("memory".to_string(), "supdb".to_string(), q.to_string());
+            assert_eq!(counts(&row)[&of("anon_peak_bytes_load")], 1);
+        } else {
+            holds_a_memory_kill(&row, reps);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 /// A pairing under fresh processes loses a killed rep's pair and goes
 /// on, and says so with the kill's status.
 #[test]

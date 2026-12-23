@@ -424,8 +424,16 @@ Supdb's point reads of a store in memory, 13 to 78 in a hundred, and at most
 115 ns to LMDB's; one in sixteen was inside the spread of three runs for both
 (`bench long --workloads moves --arms supdb,lmdb --size 1000000 --secs 2
 --runs 1 --every N` at `088aedda`, N of 1, 16 and 1,024). A run is said
-by its median second, its worst, the share of its seconds under half the
-median, and the device's bytes.
+by its mean rate, its median second and its worst, the share of its seconds
+under half the mean, the longest run of them with nothing done, and the
+device's bytes. The share is of the mean and not of the median, since an
+engine that stalls for more than half its seconds has a median of nothing.
+
+A run is refused where its engine was not asked for what the workload's name
+says: the kinds of operation in their shares, the records of a commit, and an
+end by the clock (`long::did_its_work`). A phase of `moves` is held to its
+kinds, to the whole of its writes, to no commit handed over before its time,
+and to its length (`moves::did`).
 
 What an engine owes at the end is measured one way: the bytes the device took
 from the stop until the engine has nothing left to do by its own rules, and
@@ -464,8 +472,8 @@ Beside each second are the engine's own counts, as marks:
 LMDB and FASTER start no work in the background, so they have no mark.
 
 Each run is a process of its own, in a group of its own where it is under a
-limit. The runs are drawn apart and never averaged, and the figure says how
-many a line stands on. The limited sitting is at a quarter of the store's
+limit. The runs are drawn apart and never averaged, each with its own marks,
+and the figure says how many a line stands on. The limited sitting is at a quarter of the store's
 records. FASTER is in none at ten million keys: with no index at all, its first
 overflow page and its smallest log are the limit less a few megabytes. An arm
 that cannot run a workload is named in the row and has an empty panel in the
@@ -477,7 +485,11 @@ the clock, so that every arm's store holds the same keys at the same second.
 It runs under the default and under each layout held from the start
 ([`ARMS.md`](ARMS.md)). A held layout's sum is the time it would need for the
 operations the default made in each phase, over the time the default took:
-under one it was the better choice in advance, and over one the worse.
+under one it was the better choice in advance, and over one the worse. The
+default is ahead in a run where every held layout's sum is over one or its run
+was killed, and the figure counts such runs. A phase begins where the arm has
+finished its writes, inside a second as a rule, so its rate is of its own
+operations over its own time.
 
 What each phase is expected to favour, written before its first run under a
 limit was read:
@@ -588,6 +600,10 @@ ladder cannot pass.
   alone, and lives under `runs/ooc/`.
 - **A pass the kernel kills is a cell of the row**, named by the phase it fell
   after, and the run goes on. Such a row is written under `runs/killed/`.
+- **A kill in the `memory` pass is that pass's alone.** The arm's own pass has
+  stood by then, so the row is the series' with every cell of it, the kill is
+  named (`Row::memory_killed`), and the table of memory says "killed" for the
+  arm at that size, whatever its other reps held.
 
 The roster is the default, the options whose difference is what a read past
 the page cache costs (`supdb-nocache`, `supdb-cache256tofit`,
@@ -837,7 +853,8 @@ else. A change that takes a cell away names it in `gate::TAKEN_AWAY`.
 A row with a pass killed under its bound fails whatever its cells read,
 and the gate names each kill: its roster did not fit the bound, which is
 the number to move. That holds a kill in a rep the run cut and took
-again, which the row keeps beside the retake's cells.
+again, which the row keeps beside the retake's cells. A kill in the `memory`
+pass is named and fails nothing: what an arm holds is judged by nothing.
 
 ### The machine is judged first
 

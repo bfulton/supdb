@@ -61,9 +61,9 @@ fn every_workload_is_a_line_by_the_second() {
     for r in &row.runs {
         let l = &r.line;
         let of = format!("{} {}", r.arm, r.workload);
-        assert!(l.ops.len() >= 2 && l.total_ops > 0, "{of}");
+        assert!(l.ops.len() >= 2 && l.asked.ops() > 0, "{of}");
         assert_eq!(l.slowest_us.len(), l.ops.len(), "{of}");
-        assert!(l.total_written > 0, "{of} writes");
+        assert!(l.asked.written() > 0, "{of} writes");
         for (name, read) in l.marks.iter().chain(&l.standing) {
             assert_eq!(read.len(), l.ops.len() + 1, "{of} {name}");
         }
@@ -122,14 +122,20 @@ fn the_moving_store_is_the_same_for_every_layout() {
         &dir.0,
     );
     assert_eq!(code, Some(0), "{err}");
-    let (_, row) = row_at(&stdout);
+    let (path, row) = row_at(&stdout);
     let arms: Vec<&str> = row.runs.iter().map(|r| r.arm.as_str()).collect();
     assert_eq!(arms, moves::ARMS);
     // Four fifths of the keys inserted, and four fifths deleted.
     for r in &row.runs {
-        assert_eq!(r.phases.len(), 7, "{}", r.arm);
-        assert_eq!(r.line.total_written, 320_000, "{}", r.arm);
+        assert_eq!(r.line.phases.len(), 7, "{}", r.arm);
+        assert_eq!(r.line.asked.written(), 320_000, "{}", r.arm);
         assert!(moves::rates(r).iter().all(|(_, n)| *n > 0.0), "{}", r.arm);
     }
     assert_eq!(moves::against_default(&row).len(), 4);
+    let figures = dir.0.join("figures");
+    let (path, to) = (path.to_str().unwrap(), figures.to_str().unwrap());
+    let (code, _, err) = bench(&["--show", path, "--figures", to], &dir.0);
+    assert_eq!(code, Some(0), "{err}");
+    let svg = std::fs::read_to_string(figures.join("long-moves.svg")).unwrap();
+    assert!(svg.contains("the stride form") && svg.ends_with("</svg>\n"));
 }

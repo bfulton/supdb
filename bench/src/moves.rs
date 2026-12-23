@@ -19,11 +19,12 @@
 //! the arms' stores hold the same keys at the same second and a second of
 //! one line is a second of the others. An arm that cannot keep to it
 //! finishes its writes late, and its later phases begin where the line says
-//! they did. Reads are uniform over the keys there are, and every one hands
+//! they did. A pass whose engine was asked for other than its phases' names
+//! say, or at another time, is refused (`did`). Reads are uniform over the keys there are, and every one hands
 //! back a value or the run fails.
 
 use crate::engines::{Batch, Engine};
-use crate::line::Timed;
+use crate::line::{Line, Timed};
 use crate::long::{self, LongRow, LongRun};
 use crate::run::Plan;
 use crate::workload::{KeyMap, Payload, Rng};
@@ -89,15 +90,15 @@ pub(crate) fn load(
     long::load(e, small(size), plan, payload)
 }
 
-/// The phases over a store `load` made: the operations made, and the second
-/// each phase began in.
+/// The phases over a store `load` made, each told to `t` as it begins: the
+/// operations made.
 pub(crate) fn run(
     t: &mut Timed<'_>,
     size: u64,
     km: &KeyMap,
     secs: f64,
     payload: &Payload,
-) -> Result<(u64, Vec<(String, u64)>), String> {
+) -> Result<u64, String> {
     let value = payload.value_size() as u64;
     let quota = size - small(size);
     // The keys there are: `from..to`.
@@ -106,14 +107,14 @@ pub(crate) fn run(
     let mut vrng = Rng::new(0xE4);
     let mut kb = [0u8; 16];
     let mut made = 0;
-    let mut phases = Vec::new();
-    let mut end = 0.0f64;
     let mut batch = Batch::with_capacity(COMMIT, payload.value_size());
     for (name, does) in PHASES {
-        let start = end.max(t.elapsed());
-        end = start + secs;
-        phases.push((name.to_string(), start as u64));
+        let start = t.phase(name);
+        let end = start + secs;
         let (mut written, mut bytes, mut want) = (0, 0, 0);
+        if matches!(does, Does::Grows | Does::Shrinks) {
+            t.paced(quota, secs);
+        }
         loop {
             let now = t.elapsed();
             if matches!(does, Does::Grows | Does::Shrinks) {
@@ -170,18 +171,61 @@ pub(crate) fn run(
             ));
         }
     }
-    Ok((made, phases))
+    Ok(made)
 }
 
-/// The operations a second of each phase of a run.
+/// Refuses a pass whose phases were not what they are named: each asks the
+/// engine for the kinds of operation its name says and no other, writes the
+/// whole of its four fifths where it writes and no record before a commit
+/// ahead of its time, and lasts its seconds. Read from what the engine was
+/// handed (`line::Asked`), and from the clock as each commit was.
+pub(crate) fn did(l: &Line, size: u64, secs: f64) -> Result<(), String> {
+    let spans = l.spans();
+    let names = spans.iter().map(|s| s.name);
+    if !names.clone().eq(PHASES.iter().map(|p| p.0)) {
+        return Err(format!("its phases are {:?}", names.collect::<Vec<_>>()));
+    }
+    let quota = size - small(size);
+    for (s, (name, does)) in spans.iter().zip(PHASES) {
+        let a = s.asked;
+        let (reads, scans) = (a.gets > 0, a.scans > 0);
+        let (puts, deletes) = (a.puts, a.deletes);
+        let as_named = match does {
+            Does::Reads => (reads, scans, puts, deletes) == (true, false, 0, 0),
+            Does::Scans => (reads, scans, puts, deletes) == (false, true, 0, 0),
+            Does::Grows => (reads, scans, puts, deletes) == (true, false, quota, 0),
+            Does::Shrinks => (reads, scans, puts, deletes) == (true, false, 0, quota),
+        };
+        if !as_named {
+            return Err(format!("{name} asked for {a:?}"));
+        }
+        if s.ahead > COMMIT as u64 {
+            return Err(format!(
+                "{name} wrote {} records before their time, where a commit is {COMMIT}",
+                s.ahead
+            ));
+        }
+        if s.secs() < secs {
+            return Err(format!("{name} lasted {:.3} s of {secs}", s.secs()));
+        }
+    }
+    Ok(())
+}
+
+/// The operations a second of each phase of a run, its own over its own
+/// time: a late arm's phases begin inside a second.
 pub fn rates(r: &LongRun) -> Vec<(String, f64)> {
-    let ends = (r.phases.iter().skip(1).map(|p| p.1)).chain([r.line.ops.len() as u64]);
-    let of = |(name, from): &(String, u64), to: u64| {
-        let ops = r.line.ops.get(*from as usize..to as usize).unwrap_or(&[]);
-        let rate = ops.iter().sum::<u64>() as f64 / ops.len().max(1) as f64;
-        (name.clone(), rate)
-    };
-    r.phases.iter().zip(ends).map(|(p, to)| of(p, to)).collect()
+    let spans = r.line.spans();
+    spans
+        .iter()
+        .map(|s| (s.name.to_string(), s.rate()))
+        .collect()
+}
+
+/// The seconds a run went on past its phases' lengths, `secs` each: what it
+/// was behind in its writes.
+pub fn late(r: &LongRun, secs: f64) -> f64 {
+    r.line.secs - secs * r.line.phases.len() as f64
 }
 
 /// How a held layout stands to the default over the whole workload: the time
@@ -212,22 +256,100 @@ pub fn against_default(row: &LongRow) -> BTreeMap<(String, u32), f64> {
     out
 }
 
+/// How the default stood to the layouts held, over the runs of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Standing {
+    /// The runs of the default, those of them a limit killed, and those it
+    /// was ahead of every layout in: of each held layout's run of the same
+    /// number, a killed one among them.
+    pub runs: usize,
+    pub killed: usize,
+    pub ahead: usize,
+    /// The held layout nearest it, or furthest ahead: the least median of its
+    /// runs' times over the default's, a killed run's time without end. None
+    /// where the default was killed in every run.
+    pub best: Option<Best>,
+}
+
+/// A held layout's times over the default's: the median of its runs, the
+/// least and the most of those that finished, and the runs that were killed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Best {
+    pub arm: String,
+    pub median: f64,
+    pub least: f64,
+    pub most: f64,
+    pub killed: usize,
+}
+
+/// `Standing` over the row, or none where the default has no run.
+pub fn standing(row: &LongRow) -> Option<Standing> {
+    let runs = || row.runs.iter().filter(|r| r.workload == MOVES);
+    let defaults: Vec<&LongRun> = runs().filter(|r| r.arm == ARMS[0]).collect();
+    if defaults.is_empty() {
+        return None;
+    }
+    let finished = against_default(row);
+    let mut times: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut ahead = 0;
+    for d in defaults.iter().filter(|d| !d.killed) {
+        let mut all = true;
+        for held in runs().filter(|r| r.arm != ARMS[0] && r.run == d.run) {
+            let time = match finished.get(&(held.arm.clone(), held.run)) {
+                Some(t) => *t,
+                None => f64::INFINITY,
+            };
+            all &= time > 1.0;
+            times.entry(&held.arm).or_default().push(time);
+        }
+        ahead += usize::from(all);
+    }
+    let of = |(arm, mut t): (&str, Vec<f64>)| {
+        t.sort_by(f64::total_cmp);
+        let alive = t.iter().filter(|t| t.is_finite()).count();
+        Best {
+            arm: arm.into(),
+            median: (t[(t.len() - 1) / 2] + t[t.len() / 2]) / 2.0,
+            least: t[0],
+            most: t[alive.max(1) - 1],
+            killed: t.len() - alive,
+        }
+    };
+    let best = times.into_iter().map(of);
+    Some(Standing {
+        runs: defaults.len(),
+        killed: defaults.iter().filter(|d| d.killed).count(),
+        ahead,
+        best: best.min_by(|a, b| a.median.total_cmp(&b.median)),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::long::tests::{row_of, run_of};
+    use crate::line::{Asked, Phase};
+    use crate::long::tests::{phased, row_of, run_of};
 
-    fn moving(arm: &str, run: u32, ops: &[u64], at: &[u64]) -> LongRun {
-        let mut r = run_of(arm, MOVES, run, ops);
-        r.phases = at.iter().map(|a| (format!("p{a}"), *a)).collect();
-        r
+    fn moving(arm: &str, run: u32, ops: &[u64], at: &[f64]) -> LongRun {
+        let names = ["a", "b", "c"];
+        let phases: Vec<(&str, f64)> = names.into_iter().zip(at.iter().copied()).collect();
+        phased(run_of(arm, MOVES, run, ops), &phases)
     }
 
+    /// Reads at forty thousand a second until past the third second and a
+    /// half, and scans at five hundred: the scans' rate is of the scans.
     #[test]
-    fn a_phase_is_its_own_seconds() {
-        let r = moving("supdb", 1, &[10, 20, 30, 5, 7], &[0, 2, 3]);
+    fn a_phase_is_its_own_operations_wherever_it_begins() {
+        let r = moving("supdb", 1, &[10, 20, 30, 5, 7], &[0.0, 2.0, 3.0]);
         let got: Vec<f64> = rates(&r).into_iter().map(|p| p.1).collect();
         assert_eq!(got, [15.0, 30.0, 6.0]);
+        assert_eq!(late(&r, 1.5), 0.5);
+        let mut r = moving("supdb", 1, &[1; 7], &[0.0, 3.6]);
+        r.line.secs = 7.0;
+        r.line.phases[1].before.puts = 144_000;
+        r.line.asked.puts = 144_000 + 1_700;
+        let got: Vec<f64> = rates(&r).into_iter().map(|p| p.1.round()).collect();
+        assert_eq!(got, [40_000.0, 500.0]);
     }
 
     /// A layout twice as fast in one phase and half as fast in the other
@@ -235,12 +357,13 @@ mod tests {
     /// phase makes; and a run is held to the default's run of its number.
     #[test]
     fn a_layout_is_read_by_the_time_the_defaults_work_takes_it() {
+        let two = [0.0, 1.0];
         let row = row_of(vec![
-            moving("supdb", 1, &[1_000, 10], &[0, 1]),
-            moving("supdb-nozpages", 1, &[2_000, 5], &[0, 1]),
-            moving("supdb-zpages", 1, &[500, 20], &[0, 1]),
-            moving("supdb-nozpages", 2, &[1, 1], &[0, 1]),
-            moving("supdb-zstrideforced", 1, &[4_000, 10], &[0, 1]),
+            moving("supdb", 1, &[1_000, 10], &two),
+            moving("supdb-nozpages", 1, &[2_000, 5], &two),
+            moving("supdb-zpages", 1, &[500, 20], &two),
+            moving("supdb-nozpages", 2, &[1, 1], &two),
+            moving("supdb-zstrideforced", 1, &[4_000, 10], &two),
         ]);
         let got = against_default(&row);
         assert_eq!(got.len(), 3, "the second run has no default beside it");
@@ -248,6 +371,127 @@ mod tests {
         assert_eq!(got[&("supdb-zpages".to_string(), 1)], 1.25);
         // Four times as fast in one phase and level in the other.
         assert_eq!(got[&("supdb-zstrideforced".to_string(), 1)], 0.625);
+    }
+
+    fn dead(arm: &str, run: u32) -> LongRun {
+        let mut r = run_of(arm, MOVES, run, &[]);
+        r.killed = true;
+        r
+    }
+
+    /// The runs are counted and never averaged: one slow run of a layout does
+    /// not put the default ahead of it, nor does the one run of a layout that
+    /// lived stand for those that were killed.
+    #[test]
+    fn the_default_is_ahead_in_so_many_runs() {
+        let of = |arm: &str, run, rate: u64| moving(arm, run, &[rate], &[0.0]);
+        let mut runs = Vec::new();
+        for run in 1..=3 {
+            runs.push(of("supdb", run, 900));
+            runs.push(of(
+                "supdb-zpages",
+                run,
+                [1_800, 200, 1_800][run as usize - 1],
+            ));
+        }
+        let mut row = row_of(runs);
+        let best = |arm: &str, median, least, most, killed| {
+            Some(Best {
+                arm: arm.into(),
+                median,
+                least,
+                most,
+                killed,
+            })
+        };
+        let of_row = |row: &LongRow| {
+            let s = standing(row).unwrap();
+            ((s.runs, s.killed, s.ahead), s.best)
+        };
+        let zpages = || best("supdb-zpages", 0.5, 0.5, 4.5, 0);
+        assert_eq!(of_row(&row), ((3, 0, 1), zpages()));
+        // Faster than any, and killed in two runs of three.
+        row.runs.extend([
+            dead("supdb-nozpages", 1),
+            of("supdb-nozpages", 2, 9_000),
+            dead("supdb-nozpages", 3),
+        ]);
+        assert_eq!(of_row(&row), ((3, 0, 0), zpages()));
+        row.runs.retain(|r| r.arm != "supdb-zpages");
+        let raw = best("supdb-nozpages", f64::INFINITY, 0.1, 0.1, 2);
+        assert_eq!(of_row(&row), ((3, 0, 2), raw));
+        // The default killed is ahead of nothing.
+        for r in row.runs.iter_mut().filter(|r| r.arm == "supdb") {
+            r.killed = true;
+        }
+        assert_eq!(of_row(&row), ((3, 3, 0), None));
+        row.runs.retain(|r| r.arm != "supdb");
+        assert_eq!(standing(&row), None);
+    }
+
+    /// Each phase is held to the kinds its name says, to its four fifths, to
+    /// their times and to its length.
+    #[test]
+    fn a_phase_that_did_another_thing_is_refused() {
+        // A thousand keys, of which eight hundred come and go.
+        let good = || {
+            let mut l = Line::default();
+            for (i, (name, does)) in PHASES.into_iter().enumerate() {
+                l.phases.push(Phase {
+                    name: name.into(),
+                    at: 2.0 * i as f64,
+                    before: l.asked,
+                    ahead: 0,
+                });
+                let a = &mut l.asked;
+                match does {
+                    Does::Scans => a.scans += 9,
+                    _ => a.gets += 9,
+                }
+                match does {
+                    Does::Grows => a.puts += 800,
+                    Does::Shrinks => a.deletes += 800,
+                    _ => {}
+                }
+            }
+            l.secs = 14.0;
+            l
+        };
+        let held = |l: &Line| did(l, 1_000, 2.0);
+        assert_eq!(held(&good()), Ok(()));
+        let refused = |change: &dyn Fn(&mut Line), said: &str| {
+            let mut l = good();
+            change(&mut l);
+            let why = held(&l).expect_err(said);
+            assert!(why.contains(said), "{why}");
+        };
+        // The kinds, a phase at a time: what it asked moved from its own to
+        // another, seen from the next phase's start.
+        let asks = |i: usize, change: &'static dyn Fn(&mut Asked)| {
+            move |l: &mut Line| {
+                for p in &mut l.phases[i + 1..] {
+                    change(&mut p.before);
+                }
+                change(&mut l.asked);
+            }
+        };
+        refused(
+            &asks(3, &|a| (a.scans, a.gets) = (a.scans - 9, a.gets + 9)),
+            "scans asked for",
+        );
+        refused(&asks(2, &|a| a.scans += 1), "reads asked for");
+        refused(&asks(4, &|a| a.puts += 1), "reads-again asked for");
+        refused(&asks(1, &|a| a.puts -= 1), "grow asked for");
+        refused(&asks(5, &|a| a.deletes += 1), "shrink asked for");
+        refused(&asks(1, &|a| a.gets -= 9), "grow asked for");
+        let ahead = |by| move |l: &mut Line| l.phases[1].ahead = by;
+        refused(&ahead(1_001), "grow wrote 1001 records before their time");
+        let mut level = good();
+        ahead(1_000)(&mut level);
+        assert_eq!(held(&level), Ok(()));
+        refused(&|l| l.phases[4].at = 7.99, "scans lasted 1.990 s of 2");
+        refused(&|l| l.secs = 13.9, "small-again lasted 1.900 s of 2");
+        refused(&|l| l.phases[0].name = "reads".into(), "its phases are");
     }
 
     #[test]
