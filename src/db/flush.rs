@@ -3,6 +3,46 @@
 
 use super::*;
 
+/// `cut_ranges` over a seal's table: `mem` in `order`, or `stream`, the
+/// copy of it the seal writes from. A function of its own, handed what the
+/// seal's walk of the keys reads: a closure over it in the seal's body kept
+/// it in memory for the walk of every table, cut or not (`cost`, `merge`).
+#[cold]
+#[inline(never)]
+fn cut_table(
+    ranges: Vec<Fence>,
+    mem: &MemTable,
+    stream: Option<&Snapshot>,
+    order: &[u32],
+    inline_max: usize,
+    cap: usize,
+    numbered: usize,
+) -> Result<Vec<Fence>> {
+    let key_at = |at: usize| match stream {
+        Some(s) => s.key_of(&s.ents[at]),
+        None => mem.key_of(mem.entry(order[at] as usize)),
+    };
+    // A key's record at the most: its writes', or a run's that goes to a
+    // block.
+    let most = record_past_key(inline_max);
+    let mut offs = Vec::new();
+    let mut record = |at: usize| {
+        let (writes, bytes) = match stream {
+            Some(s) => {
+                let (n, v) = s.arena.run(s.ents[at].frun);
+                (n as usize, v.len())
+            }
+            None => {
+                mem.live_offs_into(mem.entry(order[at] as usize), &mut offs, SEE_ALL);
+                let bytes = offs.iter().map(|&o| mem.value_at(o).len()).sum();
+                (offs.len(), bytes)
+            }
+        };
+        key_at(at).len() + (RECORD_OVERHEAD * writes.max(1) + bytes).min(most)
+    };
+    cut_ranges(ranges, order.len(), cap, numbered, &key_at, &mut record)
+}
+
 /// `ranges` with each cut ahead of a key whose record could take its
 /// piece's key section past `cap`, as a merge cuts its output
 /// (`Emitter::cut`): a batch committed whole is one table, whatever its
@@ -933,31 +973,14 @@ impl Db {
             let ranges = if !cut {
                 ranges
             } else {
-                // A key's record at the most: its writes', or a run's that
-                // goes to a block.
-                let most = record_past_key(inline_max);
-                let mut offs = Vec::new();
-                let mut record = |at: usize| {
-                    let (writes, bytes) = match stream {
-                        Some(s) => {
-                            let (n, v) = s.arena.run(s.ents[at].frun);
-                            (n as usize, v.len())
-                        }
-                        None => {
-                            mem.live_offs_into(mem.entry(order[at] as usize), &mut offs, SEE_ALL);
-                            let bytes = offs.iter().map(|&o| mem.value_at(o).len()).sum();
-                            (offs.len(), bytes)
-                        }
-                    };
-                    key_at(at).len() + (RECORD_OVERHEAD * writes.max(1) + bytes).min(most)
-                };
-                cut_ranges(
+                cut_table(
                     ranges,
-                    order.len(),
+                    mem,
+                    snap.as_deref(),
+                    &order,
+                    inline_max,
                     recs_cap,
                     numbered,
-                    &key_at,
-                    &mut record,
                 )?
             };
             let mut names = Vec::new();
