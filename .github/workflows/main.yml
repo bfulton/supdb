@@ -42,7 +42,9 @@ permissions:
   actions: read
 
 concurrency:
-  group: main-${{ github.ref }}
+  # A look against a base of its own waits for no merge's run and takes no
+  # merge's place in the queue.
+  group: main-${{ github.ref }}${{ inputs.base && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: false
 
 env:
@@ -316,9 +318,9 @@ jobs:
   tsan:
     # The shared table's concurrency tests under ThreadSanitizer: its
     # sequence lock's copies are a race no test sees, since a torn copy is
-    # thrown away, and the sanitizer does. The group's red input, a plain
-    # copy at the lean read in a copy of the tree, runs first and has to
-    # report a race there.
+    # thrown away, and the sanitizer does. The group's red inputs run
+    # first, in a copy of the tree, and each has to be reported: a plain
+    # copy at the lean read, and a read of a freed box.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

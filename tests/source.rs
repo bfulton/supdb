@@ -4964,40 +4964,6 @@ const CI_HELD: &[&str] = &[
     "fuzz.yml",
 ];
 
-/// When ci.yml and main-green.yml run, whole: a branch or a path named under
-/// `pull_request` is a request they do not run on.
-const CI_ON: &[(&str, &str)] = &[
-    (
-        "ci.yml",
-        "on:
-  pull_request:
-    types: [opened, synchronize, reopened, edited]
-  workflow_dispatch:",
-    ),
-    (
-        "main-green.yml",
-        "on:
-  pull_request:
-    types: [opened, reopened, synchronize, labeled, unlabeled]
-  workflow_run:
-    workflows: [main]
-    types: [completed]
-    branches: [main]",
-    ),
-];
-
-/// Lines main.yml's jobs hold: the platforms and architectures its tests run
-/// on.
-const CI_MACHINES: &[(&str, &str)] = &[
-    (
-        "test",
-        "        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]",
-    ),
-    ("test", "    runs-on: ${{ matrix.runner }}"),
-    ("cipher", "        runner: [ubuntu-24.04, ubuntu-24.04-arm]"),
-    ("cipher", "    runs-on: ${{ matrix.runner }}"),
-];
-
 /// The groups no workflow a merge waits for or starts runs, each with why.
 const CI_NOT_RUN: &[(&str, &str)] = &[
     ("pair", "a pairing of named arms, by hand: pair.yml"),
@@ -5007,31 +4973,27 @@ const CI_NOT_RUN: &[(&str, &str)] = &[
     ),
 ];
 
-/// prune.yml, which deletes branches: its lines but comments and blank ones.
-const PRUNE: &str = "name: prune
-on:
-  workflow_dispatch:
-    inputs:
-      delete:
-        description: Delete the branches (false only lists them)
-        type: boolean
-        default: false
-permissions:
-  contents: write
-  pull-requests: read
-jobs:
-  prune:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - run: sh scripts/prune.sh origin \"$GITHUB_REPOSITORY\" \"$PRUNE_DELETE\"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRUNE_DELETE: ${{ inputs.delete }}
-";
+/// The workflows a merge waits for or starts, those main.yml calls and the
+/// one that deletes branches, whole but for comments, blank lines and the
+/// commit an action is pinned at: an environment, a trigger, a matrix or an
+/// exit changed there changes what is checked, and each change is made twice.
+const CI_TEXT: &str = "tests/data/workflows.txt";
+
+/// A workflow's lines as `CI_TEXT` has them.
+fn held_text(yaml: &str) -> Vec<&str> {
+    let pinned = |l: &&str| {
+        l.trim_start()
+            .trim_start_matches("- ")
+            .starts_with("uses: ")
+    };
+    bare(yaml)
+        .into_iter()
+        .map(|l| match l.split_once('@').filter(|_| pinned(&l)) {
+            Some((action, _)) => action,
+            None => l,
+        })
+        .collect()
+}
 
 fn workflow(name: &str) -> String {
     let p = root().join(".github/workflows").join(name);
@@ -5248,6 +5210,10 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
         "tier ci 20 ",
         "\nDEV=\"unit perf=5m\"\n",
         " perf=20m\"\n",
+        // The library's tests, on the build with a cipher too, less these.
+        "\nUNIT_BUT=\"--skip db::quiet_litmus:: --skip db::room_order::\"\n",
+        "\n      cargo test --profile checked --lib -- $UNIT_BUT\n",
+        "\n      cargo test --profile checked --features cipher --lib -- $UNIT_BUT\n",
     ] {
         if !sh.contains(want) {
             errs.push(format!("scripts/check.sh: no `{want}`"));
@@ -5292,25 +5258,30 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
     if steps.unwrap_or_default() != want.lines().collect::<Vec<_>>() {
         errs.push("ci.yml: ci's step is not the one that reads every part's result".into());
     }
-    for (name, on) in CI_ON {
-        let head = bare(text(name));
-        let block = head.iter().skip_while(|l| **l != "on:");
-        let block: Vec<&str> = (block.take_while(|l| **l == "on:" || l.starts_with(' ')))
-            .copied()
-            .collect();
-        if block != on.lines().collect::<Vec<_>>() {
-            errs.push(format!("{name} runs on {block:?}, not on {on:?}"));
+    // Each file's lines stand under one that names it.
+    let held = std::fs::read_to_string(root().join(CI_TEXT)).expect("the held workflows");
+    let mut want: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut at = None;
+    for l in held.lines().filter(|l| !l.starts_with('#')) {
+        match l.strip_prefix("== ") {
+            Some(n) => at = Some(want.entry(n).or_default()),
+            None => at.as_mut().expect("a line under no file").push(l),
         }
     }
-    for (job, line) in CI_MACHINES {
-        if !main_jobs.get(*job).is_some_and(|b| b.contains(line)) {
-            errs.push(format!("main.yml: {job}: no `{}`", line.trim()));
-        }
+    let names: BTreeSet<&str> = CI_HELD.iter().copied().chain(["prune.yml"]).collect();
+    if !want.keys().eq(&names) {
+        errs.push(format!("{CI_TEXT} holds {:?}, not {names:?}", want.keys()));
     }
-    // What scripts/main-green.sh knows a look against another base by.
-    let named = "run-name: ${{ inputs.base && format('against {0}', inputs.base) || '' }}";
-    if !bare(text("main.yml")).contains(&named) {
-        errs.push("main.yml: a run by hand is not named for its base".into());
+    for name in names {
+        let (got, want) = (held_text(text(name)), want.remove(name).unwrap_or_default());
+        if got != want {
+            let same = got.iter().zip(&want).take_while(|(a, b)| a == b).count();
+            errs.push(format!(
+                "{name} is not as {CI_TEXT} holds it, from `{}` where it has `{}`",
+                got.get(same).unwrap_or(&""),
+                want.get(same).unwrap_or(&"")
+            ));
+        }
     }
     // The shares of the duets, first to last.
     let shards = main_jobs.get("perf").and_then(|b| {
@@ -5329,10 +5300,6 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
             "main.yml: perf: shares {shards:?} are not all of them"
         ));
     }
-    // A run's number counts from one in each workflow that calls the fuzz.
-    if !bare(text("fuzz.yml")).contains(&"          FUZZ_RUN: ${{ github.run_id }}") {
-        errs.push("fuzz.yml: its seeds are not named by the run's id".into());
-    }
     // The cache main saves is the one a request looks for.
     let (saved, wanted) = (
         cache_key(text("main.yml"), "caches"),
@@ -5342,12 +5309,6 @@ fn ci_errors(files: &[(String, String)], sh: &str) -> Vec<String> {
         errs.push(format!(
             "main.yml saves the suite's cache under another key than ci.yml's: {saved:?} for {wanted:?}"
         ));
-    }
-    if !text("main.yml").contains("\n  push:\n    branches: [main]\n") {
-        errs.push("main.yml does not run on a merge to main".into());
-    }
-    if bare(text("prune.yml")) != PRUNE.lines().collect::<Vec<_>>() {
-        errs.push("prune.yml, which deletes branches, is not the text held here".into());
     }
     errs
 }
@@ -5418,14 +5379,14 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "  lists:\n    continue-on-error: true\n",
             "ignored",
         ),
-        ("ci.yml", "\n  pull_request:\n", "\n", "ci.yml runs on"),
+        ("ci.yml", "\n  pull_request:\n", "\n", "is not as tests"),
         (
             "ci.yml",
             "@3d3c42e5aac5ba805825da76410c181273ba90b1",
             "@v7",
             "not pinned",
         ),
-        ("main.yml", "    branches: [main]\n", "", "a merge to main"),
+        ("main.yml", "    branches: [main]\n", "", "is not as tests"),
         (
             "ci.yml",
             "        run: sh bench/scripts/v0.sh\n",
@@ -5438,7 +5399,12 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "",
             "another key",
         ),
-        ("prune.yml", "default: false", "default: true", "prune.yml"),
+        (
+            "prune.yml",
+            "default: false",
+            "default: true",
+            "is not as tests",
+        ),
         (
             "ci.yml",
             "          [ \"$RESULTS\" = \"success success success success\" ]",
@@ -5501,12 +5467,12 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "shard: [1/12]",
             "are not all of them",
         ),
-        ("main.yml", ", macos-latest]", "]", "main.yml: test: no"),
+        ("main.yml", ", macos-latest]", "]", "is not as tests"),
         (
             "main.yml",
             "        runner: [ubuntu-24.04, ubuntu-24.04-arm]",
             "        runner: [ubuntu-24.04]",
-            "main.yml: cipher: no",
+            "is not as tests",
         ),
         (
             "main.yml",
@@ -5518,33 +5484,38 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "main-green.yml",
             "  pull_request:\n    types: [opened, reopened, synchronize, labeled, unlabeled]\n",
             "",
-            "main-green.yml runs on",
+            "is not as tests",
         ),
         (
             "main-green.yml",
             "    workflows: [main]\n",
             "    workflows: [ci]\n",
-            "main-green.yml runs on",
+            "is not as tests",
         ),
         (
             "ci.yml",
             "  pull_request:\n",
             "  pull_request:\n    branches: [main]\n",
-            "ci.yml runs on",
+            "is not as tests",
         ),
         (
             "ci.yml",
             "  pull_request:\n",
             "  pull_request:\n    paths-ignore: ['**.md']\n",
-            "ci.yml runs on",
+            "is not as tests",
         ),
-        ("ci.yml", ", edited]", "]", "ci.yml runs on"),
-        ("fuzz.yml", "github.run_id", "github.run_number", "run's id"),
+        ("ci.yml", ", edited]", "]", "is not as tests"),
+        (
+            "fuzz.yml",
+            "github.run_id",
+            "github.run_number",
+            "is not as tests",
+        ),
         (
             "main.yml",
             "format('against {0}'",
             "format('at {0}'",
-            "named for",
+            "is not as tests",
         ),
         (
             "cover.yml",
@@ -5564,6 +5535,90 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "    defaults:\n      run:\n        shell: bash -c true {0}\n    steps:\n",
             "may not run",
         ),
+        (
+            "main-green.yml",
+            "run: sh scripts/main-green.sh post",
+            "run: true",
+            "is not as tests",
+        ),
+        (
+            "main-green.yml",
+            "main-green.sh post",
+            "main-green.sh post || true",
+            "is not as tests",
+        ),
+        (
+            "ci.yml",
+            "${{ github.event.pull_request.base.sha }}\n        run: sh scripts/check.sh ci lists",
+            "${{ github.sha }}\n        run: sh scripts/check.sh ci lists",
+            "is not as tests",
+        ),
+        (
+            "ci.yml",
+            "${{ github.event.pull_request.base.sha }}\n          GH_TOKEN",
+            "${{ github.event.pull_request.head.sha }}\n          GH_TOKEN",
+            "is not as tests",
+        ),
+        (
+            "ci.yml",
+            "          persist-credentials: false\n",
+            "          persist-credentials: false\n          ref: main\n",
+            "is not as tests",
+        ),
+        (
+            "main.yml",
+            "INPUT_BASE: ${{ inputs.base }}",
+            "INPUT_BASE: ${{ github.sha }}",
+            "is not as tests",
+        ),
+        (
+            "cost.yml",
+            "INPUT_BASE: ${{ inputs.base }}",
+            "INPUT_BASE: ${{ github.sha }}",
+            "is not as tests",
+        ),
+        (
+            "main.yml",
+            "PERF_SHARD: ${{ matrix.shard }}",
+            "PERF_SHARD: 1/12",
+            "is not as tests",
+        ),
+        (
+            "main.yml",
+            "    branches: [main]\n",
+            "    branches: [main]\n    paths-ignore: ['**.md']\n",
+            "is not as tests",
+        ),
+        (
+            "main.yml",
+            "cancel-in-progress: false",
+            "cancel-in-progress: true",
+            "is not as tests",
+        ),
+        (
+            "main.yml",
+            "format('-{0}', github.run_id)",
+            "''",
+            "is not as tests",
+        ),
+        (
+            "fuzz.yml",
+            "        set: ${{ fromJSON(needs.sets.outputs.sets) }}",
+            "        set: [plain]",
+            "is not as tests",
+        ),
+        (
+            "main.yml",
+            "minutes: '30'",
+            "minutes: '0'",
+            "is not as tests",
+        ),
+        (
+            "main.yml",
+            "a look and never the series'.\n    strategy:\n      fail-fast: false\n      matrix:\n        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]",
+            "a look and never the series'.\n    strategy:\n      fail-fast: false\n      matrix:\n        runner: [ubuntu-24.04]",
+            "is not as tests",
+        ),
     ] {
         let mut broken = files.clone();
         let t = &mut broken.iter_mut().find(|(f, _)| *f == file).expect(file).1;
@@ -5578,6 +5633,18 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         errs.iter().any(|e| e.contains("all that dev does")),
         "{errs:?}"
     );
+    for (from, to) in [
+        (" --features cipher --lib -- $UNIT_BUT\n", " --version\n"),
+        (
+            "cipher --lib -- $UNIT_BUT\n",
+            "cipher --lib -- $UNIT_BUT || true\n",
+        ),
+        ("--skip db::quiet_litmus::", "--skip db::"),
+    ] {
+        assert!(sh.contains(from), "check.sh has no {from:?}");
+        let errs = ci_errors(&files, &sh.replacen(from, to, 1));
+        assert!(!errs.is_empty(), "{to:?}");
+    }
     let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
     assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
 }

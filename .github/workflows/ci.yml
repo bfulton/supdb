@@ -13,7 +13,8 @@ name: ci
 # `edited` is a request given another base, which the lists and the duets are
 # read against: a verdict earned against the old one says nothing of it, and
 # GitHub moves a request to a merged branch's base by itself. An edit of the
-# title or the description is the same event, and runs the tier again.
+# title or the description is the same event, and runs the tier again. The
+# old verdict stands on the request's head until that run ends.
 
 on:
   pull_request:
