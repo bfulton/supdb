@@ -208,7 +208,7 @@ fn take_backs() {
                 l.state.fetch_or(LEND_ASLEEP, AtomicOrdering::AcqRel);
             }
         },
-        || lend.take_back(),
+        || lend.take_back().0,
     );
     drop(fs);
     assert_eq!(
@@ -237,7 +237,7 @@ fn take_backs() {
                 l.put_back(out.take(), None, None);
             }
         },
-        || lend.take_back(),
+        || lend.take_back().0,
     );
     drop(fs);
     assert_eq!(
@@ -275,7 +275,7 @@ fn take_backs() {
                 });
                 lend.put_back(Some(out.0), None, None);
             });
-            let fs = lend.take_back();
+            let (fs, _) = lend.take_back();
             h.join().unwrap();
             fs
         },

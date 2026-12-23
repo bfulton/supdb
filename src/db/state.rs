@@ -748,6 +748,11 @@ pub(super) struct Shared {
     /// the spawn it refuses (`Shared::store_thread`).
     #[cfg(test)]
     pub(super) refuse_threads: std::sync::atomic::AtomicU8,
+    /// A test's: which of the store's own threads panics next, a bit each
+    /// (`PANIC_PASS`, `PANIC_SETTLE`, `PANIC_AHEAD`), taken by the thread
+    /// as it panics.
+    #[cfg(test)]
+    pub(super) panics: std::sync::atomic::AtomicU8,
     /// A test's: raised by the close as it joins a build at a merge's
     /// finish (`Maint::stop`), so that a test sees the close at its join
     /// and not only not returned yet.
@@ -2155,6 +2160,16 @@ impl Drop for Shared {
 pub(super) const REFUSE_SEAL: u8 = 1;
 pub(super) const REFUSE_MERGE: u8 = 2;
 pub(super) const REFUSE_AHEAD: u8 = 4;
+
+/// Where a test has a thread of the store's panic (`Shared::panics`): the
+/// upkeep's pass as it starts, and at the settle of the live table's
+/// writes it has read, and the builder ahead as it starts.
+#[cfg(test)]
+pub(super) const PANIC_PASS: u8 = 1;
+#[cfg(test)]
+pub(super) const PANIC_SETTLE: u8 = 2;
+#[cfg(test)]
+pub(super) const PANIC_AHEAD: u8 = 4;
 
 impl Shared {
     /// A test's (`twin_next_merge`): the id a merge output is named by,

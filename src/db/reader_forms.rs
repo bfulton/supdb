@@ -3596,6 +3596,11 @@ impl Reader {
         if pending.is_empty() {
             return Ok(());
         }
+        // The writes off the log and in no form yet.
+        #[cfg(test)]
+        if self.understudy {
+            self.shared.panics_here(PANIC_SETTLE);
+        }
         // Grouped by key with the write that created it first: that one
         // files the key into its block's list and the rest are skipped as
         // duplicates, so the order is a correctness order. One integer key,

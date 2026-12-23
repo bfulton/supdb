@@ -24,7 +24,9 @@ impl Maint {
 
     /// The segment work's own thread: every job in the order it came,
     /// then whatever finished meanwhile landed, then asleep until woken.
-    pub(super) fn run(mut self: Box<Self>, rx: std::sync::mpsc::Receiver<MaintJob>) {
+    /// Whether it ended at the tests' crash, with nothing joined and the
+    /// work to be given up as a dead process's (`give_up_dead`).
+    pub(super) fn run(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) -> bool {
         self.wake = Some(std::thread::current());
         let _ = self.shared.maint_thread.set(std::thread::current());
         // A store opened with pieces and no partition is shaped now.
@@ -37,10 +39,7 @@ impl Maint {
                 // The tests' crash (`Db::crash`): nothing more landed,
                 // joined, synced or freed, where the close below does all
                 // four, and the thread ends so that the crash can return.
-                // SAFETY: `self` is forgotten below and never dropped.
-                unsafe { self.give_up_dead() };
-                std::mem::forget(self);
-                return;
+                return true;
             }
             if self.shared.maint_stop.load(AtomicOrdering::Acquire) {
                 break;
@@ -62,7 +61,7 @@ impl Maint {
                 self.key_check_step(KEY_CHECK_STEP);
             }
             self.one_look(false);
-            self.second_look(&rx);
+            self.second_look(rx);
             self.sweep_spares();
             self.run_spare_look();
             std::thread::park_timeout(self.poll_floor());
@@ -955,23 +954,7 @@ impl Maint {
     /// being dropped, and a seal thread left running would go on mutating
     /// the directory under whoever reopens it.
     pub(super) fn stop(&mut self) {
-        // The build cancelled and joined: a test's hold on it is lifted
-        // before the close, as the seal holds are.
-        for b in [self.zbuild.take(), self.zahead.take()]
-            .into_iter()
-            .flatten()
-        {
-            b.cancel.store(true, AtomicOrdering::Release);
-            b.job.join();
-        }
-        if let Some(s) = self.z_sampling.take() {
-            let _ = s.handle.join();
-        }
-        // The rewarm's asks, which map the store's files by name, joined
-        // as every other job is: left, it ran on past the close.
-        if let Some(h) = self.z_rewarm.take() {
-            let _ = h.join();
-        }
+        self.join_forms();
         // A drain answered at its seal's readable landing left the rest of
         // that landing to the loop (`Options::drain_answers_readable`): a
         // store dropped before the loop came to it lands it here, so that
@@ -1011,7 +994,52 @@ impl Maint {
                 }
             }
         }
-        // After the merges: a merge joined above may have started the
+        self.join_finishes();
+        if self.pending_on()
+            && !self.pending.is_empty()
+            && !self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+        {
+            // The seals joined above are durable, where none failed: a slot
+            // with every name so, and the open after a clean close verifies
+            // nothing. A seal that failed -- joined here, landed before, or
+            // stopped by the writer's presync -- stopped the queue, and the
+            // close publishes nothing; that, or any error, leaves the
+            // pending slot, which the open verifies. The state is read
+            // inside an operation, as every read of it is.
+            let op = self.op();
+            let _ = self.publish();
+            drop(op);
+        }
+        let _ = self.sync_owed_slot(true);
+        self.one_look(true);
+        self.sync_helper = None;
+    }
+
+    /// The threads of the form files' work joined, for the close.
+    fn join_forms(&mut self) {
+        // The build cancelled and joined: a test's hold on it is lifted
+        // before the close, as the seal holds are.
+        for b in [self.zbuild.take(), self.zahead.take()]
+            .into_iter()
+            .flatten()
+        {
+            b.cancel.store(true, AtomicOrdering::Release);
+            b.job.join();
+        }
+        if let Some(s) = self.z_sampling.take() {
+            let _ = s.handle.join();
+        }
+        // The rewarm's asks, which map the store's files by name, joined
+        // as every other job is: left, it ran on past the close.
+        if let Some(h) = self.z_rewarm.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// The threads that build the form files of the merges' outputs at
+    /// their finish joined, for the close.
+    fn join_finishes(&mut self) {
+        // After the merges: a merge joined before this may have started the
         // build of its outputs' form files at its finish, and joined before
         // them, that build ran on past the close, writing and renaming in
         // the directory. Every such thread's handle is kept at its spawn,
@@ -1033,24 +1061,6 @@ impl Maint {
                 .store(true, AtomicOrdering::Release);
             let _ = h.join();
         }
-        if self.pending_on()
-            && !self.pending.is_empty()
-            && !self.shared.seal_wedged.load(AtomicOrdering::Acquire)
-        {
-            // The seals joined above are durable, where none failed: a slot
-            // with every name so, and the open after a clean close verifies
-            // nothing. A seal that failed -- joined here, landed before, or
-            // stopped by the writer's presync -- stopped the queue, and the
-            // close publishes nothing; that, or any error, leaves the
-            // pending slot, which the open verifies. The state is read
-            // inside an operation, as every read of it is.
-            let op = self.op();
-            let _ = self.publish();
-            drop(op);
-        }
-        let _ = self.sync_owed_slot(true);
-        self.one_look(true);
-        self.sync_helper = None;
     }
 
     /// In a store kept in one file, the files beside its segments that no

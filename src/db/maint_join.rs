@@ -884,9 +884,13 @@ impl Drop for Db {
         self.shared
             .spare_named_hold
             .store(false, AtomicOrdering::Release);
-        self.stop_upkeep();
+        // A panic either thread unwound with is raised once everything
+        // below is joined and closed: raised here, it left the segment
+        // work writing the directory of a store whose lock was given up.
+        let upkeeps = self.stop_upkeep();
         self.stop_trimmer();
-        self.stop_ahead();
+        let ahead = self.fs().ahead.borrow_mut().take();
+        let builders = ahead.and_then(|a| self.end_builder(a));
         // The segment work's stop joins every seal and merge in flight,
         // which run to their end, and this operation is pinned across it:
         // a wait, with nothing of the store's files lent to this thread
@@ -935,5 +939,11 @@ impl Drop for Db {
         // The guards of this store's names are its files' now: the next
         // open finds them beside their files and keeps them again.
         vault::forget_guards(&self.dir);
+        if let Some(p) = upkeeps.or(builders) {
+            // Not from a drop made by another panic, where a second aborts.
+            if !std::thread::panicking() {
+                std::panic::resume_unwind(p);
+            }
+        }
     }
 }

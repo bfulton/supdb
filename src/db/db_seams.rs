@@ -623,6 +623,8 @@ impl Reader {
             .store_thread("supdb-ahead", REFUSE_AHEAD)
             .spawn(move || {
                 let _live = live.on_thread();
+                #[cfg(test)]
+                r.shared.panics_here(PANIC_AHEAD);
                 let at = AtCommit {
                     gen,
                     wm,
@@ -685,16 +687,24 @@ impl Reader {
 
     /// PROTOTYPE: the builder told to stop and joined, its forms dropped.
     pub(super) fn stop_ahead(&self) {
-        if let Some(mut a) = self.fs().ahead.borrow_mut().take() {
-            a.stop
-                .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
-            if let Some(h) = a.handle.take() {
-                if !h.is_finished() {
-                    self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
-                }
-                join_builder(h);
+        let ahead = self.fs().ahead.borrow_mut().take();
+        if let Some(a) = ahead {
+            if let Some(p) = self.end_builder(a) {
+                raise_builders(p);
             }
         }
+    }
+
+    /// The builder `a` told to stop and joined, its forms dropped, and its
+    /// panic answered.
+    pub(super) fn end_builder(&self, mut a: Ahead) -> Option<ThreadPanic> {
+        a.stop
+            .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
+        let h = a.handle.take()?;
+        if !h.is_finished() {
+            self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        h.join().err()
     }
 
     /// PROTOTYPE: the builder waited for, its forms kept for the next
@@ -717,9 +727,16 @@ impl Reader {
 /// second panic aborts.
 pub(super) fn join_builder(h: std::thread::JoinHandle<()>) {
     if let Err(p) = h.join() {
-        if !std::thread::panicking() {
-            std::panic::resume_unwind(p);
-        }
+        raise_builders(p);
+    }
+}
+
+/// A builder's panic raised on the thread that joined it (`join_builder`).
+#[cold]
+#[inline(never)]
+fn raise_builders(p: ThreadPanic) {
+    if !std::thread::panicking() {
+        std::panic::resume_unwind(p);
     }
 }
 
@@ -749,7 +766,7 @@ impl Db {
                 handle: None,
             }),
         );
-        let MaintHome::Here(m) = home else {
+        let MaintHome::Here(mut m) = home else {
             unreachable!("checked above")
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -764,8 +781,8 @@ impl Db {
                 // queue stopped: the writer's waits for room and for a
                 // landing answer that (`Shared::kept_err`), where they
                 // would otherwise wait for a landing nobody makes.
-                if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(rx)))
-                {
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run(&rx)));
+                if let Err(p) = &ran {
                     let why = p
                         .downcast_ref::<&str>()
                         .map(|s| s.to_string())
@@ -777,6 +794,22 @@ impl Db {
                             "the segment work's thread panicked: {why}"
                         )),
                     );
+                }
+                // And the threads it had in flight are joined here, with
+                // the work kept past its unwind for them: dropped with it,
+                // a seal's and a merge's went on writing the directory
+                // past the store's close and its lock.
+                let crashed = match &ran {
+                    Ok(crashed) => *crashed,
+                    Err(_) => m.end_unwound(&rx),
+                };
+                if crashed {
+                    // SAFETY: the work is forgotten and never dropped, and
+                    // nothing of it runs.
+                    unsafe { m.give_up_dead() };
+                    std::mem::forget(m);
+                }
+                if let Err(p) = ran {
                     std::panic::resume_unwind(p);
                 }
             })?;
