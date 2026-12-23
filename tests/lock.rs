@@ -171,8 +171,9 @@ fn alone(me: &str) -> bool {
 }
 
 /// What a forked child leaves with once it has done all it was to do. No
-/// other end of it gives this: a runtime that ends the child where it
-/// starts a thread left with a success of its own.
+/// other end of it gives this: ThreadSanitizer's runtime ends such a child
+/// at a thread it starts or lets go of, with a success of its own
+/// (scripts/tsan.sh leaves out the tests whose child does either).
 #[cfg(target_os = "linux")]
 const SAID: i32 = 42;
 
