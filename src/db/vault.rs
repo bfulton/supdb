@@ -7884,7 +7884,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("direct-00000007.tmp");
         std::fs::write(&f, b"run").unwrap();
-        guard(&f).unwrap();
+        assert!(matches!(guard(&f), Ok(Linked::Made)));
         let g = guard_path(&f);
         assert!(
             g.exists() && guarded(&f),
@@ -8305,7 +8305,8 @@ pub(crate) mod tests {
         put(&d.join(form), &b"a form file ".repeat(2000));
         // The promotion's rename, between the form's write and its
         // envelope.
-        hard_link(d.join(open), d.join(fenced)).unwrap();
+        let made = hard_link(d.join(open), d.join(fenced));
+        assert!(matches!(made, Ok(Linked::Made)));
         remove_file(d.join(open)).unwrap();
         {
             let files = v.files();
@@ -8703,7 +8704,8 @@ pub(crate) mod tests {
         assert_eq!(on_disk(&real), before);
         // A link shares the envelope, and the envelope goes with the last
         // name over it.
-        hard_link(d.join("par-1-key-00750.sup"), d.join("par-1-wide.sup")).unwrap();
+        let made = hard_link(d.join("par-1-key-00750.sup"), d.join("par-1-wide.sup"));
+        assert!(matches!(made, Ok(Linked::Made)));
         assert!(hard_link(d.join("par-1-key-00750.sup"), d.join("par-1-wide.sup")).is_err());
         remove_file(d.join("par-1-key-00750.sup")).unwrap();
         assert!(real.join(disk_name(&token, Kind::Seg)).exists());
