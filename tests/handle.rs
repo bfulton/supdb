@@ -801,6 +801,58 @@ fn a_dirty_read_a_put_lands_inside_answers_one_version() {
     }
 }
 
+/// What counts a handle's block cache answers from inside a scan's callback,
+/// which holds the table of the partition it walks: over the blocks of the
+/// other partitions, and of them all once the scan is done.
+#[test]
+fn the_block_caches_counts_are_answered_inside_a_scan() {
+    let mut db = Db::create(
+        &common::scratch("counts-inside"),
+        Options {
+            zpages: supdb::ZPages::Off,
+            partition_bytes: Some(64 << 10),
+            seal_bytes: 1 << 30,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let k = |i: usize| format!("k{i:05}").into_bytes();
+    for i in 0..4000 {
+        db.append(&k(i), &[b'p'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().0 > 1 && db.levels().1 == 0, "partitions");
+    for i in 0..4000 {
+        db.append(&k(i), b"q");
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    r.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap();
+    let counts = |r: &supdb::Reader| {
+        let (clean, sparse, copies, wide) = r.block_cache_kinds();
+        let (blocks, bytes) = r.block_cache_size();
+        assert_eq!(blocks, clean + sparse + copies + wide);
+        assert_eq!(r.block_cache_wide(), wide);
+        assert!(r.block_cache_largest() <= bytes);
+        assert!(r.block_cache_packed().1 <= copies && r.block_cache_identity().0 <= copies);
+        let walked = r.forms_by_partition();
+        let walked = walked.iter().filter(|l| l.contains("walked")).count();
+        (blocks, bytes, walked)
+    };
+    let all = counts(&r);
+    assert!(all.0 > 0 && all.1 == r.block_cache_bytes() && all.2 == 0);
+    let mut inside = None;
+    r.scan(b"", 1, kv(&mut |_, _| inside = Some(counts(&r))))
+        .unwrap();
+    let inside = inside.unwrap();
+    assert!(
+        inside.0 > 0 && inside.0 < all.0 && inside.2 == 1,
+        "{inside:?} inside, {all:?} after"
+    );
+}
+
 /// A handle's census of its memory taken from inside a scan's callback,
 /// which holds the handle's snapshot for its walk: it answers, and the
 /// scan goes on as it began.
