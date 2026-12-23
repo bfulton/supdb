@@ -2684,8 +2684,11 @@ impl Maint {
         let (generation, build, footprint) = {
             let _op = self.op();
             let mark = self.mem().log_mark();
+            let read = self.shared.commits_read.load(AtomicOrdering::Relaxed);
             self.z_loading = std::mem::replace(&mut self.z_log_mark, mark) != mark
-                && self.shared.write_quiet.load(AtomicOrdering::Relaxed);
+                && std::mem::replace(&mut self.z_commits_read, read) == read
+                && self.shared.write_quiet.load(AtomicOrdering::Relaxed)
+                && !self.shared.snapshot_held();
             (
                 self.z_generation(),
                 self.z_report_take(self.zsel.reads_coverage()),

@@ -286,11 +286,9 @@ impl Reader {
             }
             // A handle's read ends the write-only stretch too, said once a
             // commit as its count is.
-            if self.opts.merge_parallel_quiet > 0 {
-                self.shared
-                    .write_quiet
-                    .store(false, AtomicOrdering::Release);
-            }
+            self.shared
+                .write_quiet
+                .store(false, AtomicOrdering::Release);
         }
     }
 

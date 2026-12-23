@@ -1286,6 +1286,7 @@ impl Maint {
             fill_faults: 0,
             z_loading: false,
             quiet: Vec::new(),
+            z_commits_read: 0,
             quiet_at: 0,
             z_log_mark: 0,
             z_misfit_caches: false,

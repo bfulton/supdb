@@ -1551,11 +1551,15 @@ pub(super) struct Maint {
     pub(super) fill_bounded: bool,
     pub(super) fill_wait: u32,
     pub(super) fill_faults: u64,
-    /// Whether the writer committed since the step before with no read
-    /// between its last two commits (`Shared::write_quiet`), by the live
-    /// table's log as the last step found it: a load, beside which one
-    /// build ahead runs and not two.
+    /// Whether the writer committed since the step before, by the live
+    /// table's log as that step found it, and nobody read in it: no commit
+    /// of it found a read since the one before (`Shared::commits_read`, as
+    /// that step found it), none came since the last
+    /// (`Shared::write_quiet`), and no handle holds a snapshot, whose reads
+    /// no commit finds. A load, beside which one build ahead runs and not
+    /// two.
     pub(super) z_loading: bool,
+    pub(super) z_commits_read: u64,
     /// The segments left the kernel's advice for a stretch of commits with
     /// no read between, and where the next step of it begins
     /// (`Maint::quiet_look`).

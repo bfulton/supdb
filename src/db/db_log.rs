@@ -897,16 +897,19 @@ impl Db {
         self.read_mode = (scans, points, quiet);
         let note = &self.mode_note;
         note.near_out.set(!far);
-        // Published for the segment work's room (`Shared::write_quiet`),
+        // Published for the segment work (`Shared::write_quiet`),
         // on a change of the flag itself: a handle's read clears it behind
         // the writer's back, and the next quiet commit sets it again.
-        if self.opts.merge_parallel_quiet > 0 {
-            note.quiet_out.set(quiet);
-            if self.shared.write_quiet.load(AtomicOrdering::Relaxed) != quiet {
-                self.shared
-                    .write_quiet
-                    .store(quiet, AtomicOrdering::Release);
-            }
+        note.quiet_out.set(quiet);
+        if self.shared.write_quiet.load(AtomicOrdering::Relaxed) != quiet {
+            self.shared
+                .write_quiet
+                .store(quiet, AtomicOrdering::Release);
+        }
+        if !quiet {
+            self.shared
+                .commits_read
+                .fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
 
