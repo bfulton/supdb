@@ -508,10 +508,12 @@ Beside each second are the engine's own counts, as marks:
 |---|---|---|
 | flush | seals joined (`Db::seal_waits`) | the `Comp(cnt)` of level 0 in `cfstats` |
 | merge | merges joined (`Db::seal_waits`) | the `Comp(cnt)` of the levels below |
-| stall | the writer's waits on a seal and on frozen bytes | the stall micros of `dbstats` |
+| stall | the writer's waits on a seal, those the frozen tables' bytes make among them, and its commits' holds for the upkeep thread (`Db::upkeep_counts`) | the stall micros of `dbstats` |
 | layout switch | the controller's installs and exits (`Db::zpage_counts`) | none |
 
-LMDB and FASTER start no work in the background, so they have no mark.
+LMDB and FASTER start no work in the background, so they have no mark. The
+writer's waits to take its upkeep back from the thread are in no mark: the
+engine counts a commit's with a scan's.
 
 Each run is a process of its own, in a group of its own where it is under a
 limit. The runs are drawn apart and never averaged, each with its own marks,

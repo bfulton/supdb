@@ -544,8 +544,9 @@ pub trait Engine {
     /// What the engine has done on its own since its store opened, by name,
     /// each a count that only grows: what a line of `line` is marked with
     /// where one moved. supdb's seals joined, partition merges landed, the
-    /// nanoseconds its writer waited and its controller's switches of
-    /// layout (`Db::seal_waits`, `Db::zpage_counts`); RocksDB's flushes,
+    /// microseconds its writer waited and its controller's switches of
+    /// layout (`Db::seal_waits`, `Db::upkeep_counts`, `Db::zpage_counts`);
+    /// RocksDB's flushes,
     /// compactions and stalled microseconds (its `cfstats` and `dbstats`).
     /// Read once a second beside a timed pass, so it takes nothing from the
     /// writer. Empty for an engine that starts no work of its own (LMDB,
@@ -7404,6 +7405,12 @@ impl Engine for Supdb {
     /// `formless_reads` and `formless_scans` are what the gate sent to the
     /// form files and a partition had none for. What the gate serves raw the
     /// engine counts nowhere: it is the operations less the forms' own.
+    ///
+    /// The stall is the writer's: its waits on a seal, those the frozen
+    /// tables' bytes made it wait among them (`SealWaits::frozen_byte_wait_ns`
+    /// is a part of `join_wait_ns`), and its commits' holds for the upkeep
+    /// thread. The waits to take the upkeep back are in neither, since a
+    /// scan makes them too and they are counted together.
     fn marks(&self) -> Vec<(&'static str, u64)> {
         let Some(db) = self.db.as_ref() else {
             return Vec::new();
@@ -7413,7 +7420,7 @@ impl Engine for Supdb {
         vec![
             ("flushes", w.joins),
             ("merges", w.merges),
-            ("stall_us", (w.join_wait_ns + w.frozen_byte_wait_ns) / 1000),
+            ("stall_us", w.join_wait_ns / 1000 + db.upkeep_counts()[5]),
             ("to_compact", z.sel_installs),
             ("to_raw", z.sel_exit_e1 + z.sel_exit_e2 + z.sel_exit_e3),
             ("form_reads", z.reads),
@@ -13166,6 +13173,63 @@ mod tests {
         change(&mut o);
         e.db = Some(supdb::Db::create(dir, o).unwrap());
         e
+    }
+
+    /// The stall mark is the writer's waits, each counted once: a wait on a
+    /// seal that the frozen tables' bytes made, which the engine books under
+    /// both names, and a commit's hold for the upkeep thread.
+    #[test]
+    fn the_stall_mark_is_each_wait_of_the_writer_once() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-stall-{}", std::process::id()));
+        let stall = |e: &Supdb| e.marks().iter().find(|m| m.0 == "stall_us").unwrap().1;
+        let val = [7u8; 400];
+        let write = |e: &mut Supdb, from: u64, n: u64| {
+            let keys: Vec<Vec<u8>> = (from..from + n)
+                .map(|i| format!("{:016}", i.wrapping_mul(7919) % 1_000_003).into_bytes())
+                .collect();
+            let items: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (&k[..], &val[..])).collect();
+            e.write_batch(&items).unwrap();
+        };
+        // One table frozen at a time, its seal's landing held for a while.
+        let mut e = supdb_with(&root.join("frozen"), |o| {
+            o.seal_bytes = 1 << 20;
+            o.seal_max_pct = 0;
+            o.frozen_bytes = 1;
+        });
+        let hold = Instant::now() + Duration::from_millis(300);
+        e.db.as_ref().unwrap().hold_seal_landing_until(hold);
+        let waits = |e: &Supdb| e.db.as_ref().unwrap().seal_waits();
+        for i in 0.. {
+            assert!(i < 1_000, "no commit waited on the frozen bytes");
+            write(&mut e, i * 100, 100);
+            if waits(&e).frozen_byte_waits > 0 {
+                break;
+            }
+        }
+        let w = waits(&e);
+        assert!(w.frozen_byte_wait_ns > 1_000_000, "{w:?}");
+        assert_eq!(e.db.as_ref().unwrap().upkeep_counts()[5], 0, "none held");
+        assert_eq!(stall(&e), w.join_wait_ns / 1_000);
+        // Commits beside scans, which hold for the thread that files them.
+        let mut e = supdb_with(&root.join("held"), |_| {});
+        for i in 0..20 {
+            write(&mut e, i * 1_000, 1_000);
+        }
+        e.sync().unwrap();
+        let held = |e: &Supdb| e.db.as_ref().unwrap().upkeep_counts()[5];
+        for i in 0.. {
+            assert!(i < 1_000, "no commit held for the upkeep thread");
+            e.range(b"0", 20_000).unwrap();
+            for j in 0..3 {
+                write(&mut e, (i * 3 + j) * 1_000, 1_000);
+            }
+            if held(&e) > 0 {
+                break;
+            }
+        }
+        assert_eq!(stall(&e), waits(&e).join_wait_ns / 1_000 + held(&e));
+        drop(e);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The end of a long run is after the form files the controller builds
