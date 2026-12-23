@@ -443,6 +443,7 @@ fn a_sealed_log_with_no_record_walked_first_hands_on_its_own_link() {
         true,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| applied += 1,
         |next, _| Ok(next),
     )
