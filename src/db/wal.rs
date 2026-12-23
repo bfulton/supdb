@@ -921,6 +921,8 @@ pub(super) const FAIL_SYNC_LIVE: u8 = 1;
 pub(super) const FAIL_SYNC_LOOSE: u8 = 2;
 pub(super) const FAIL_SYNC_DIR: u8 = 4;
 pub(super) const WATCH_SYNC_LIVE: u8 = 8;
+/// The handle a loose rotation keeps of the file it closes is refused.
+pub(super) const FAIL_KEEP_LOOSE: u8 = 16;
 
 /// The most plaintext one sealed log record holds: its length's word.
 #[cfg(feature = "cipher")]

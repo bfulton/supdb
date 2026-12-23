@@ -5168,6 +5168,57 @@ fn a_checkpoints_copy_whose_sync_fails_is_answered_and_leaves_nothing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A loose log file is synced through the description its frames were
+/// written through, which a writeback error of them is told to: where the
+/// rotation is refused the handle it keeps of the file, it is refused
+/// whole and made again by a later commit, and the sync answers the
+/// failure. Rotated without the handle, the file was opened again for its
+/// sync, which answered `Ok` over every commit the device had lost.
+#[test]
+fn a_rotation_refused_its_files_handle_loses_no_failure_of_the_file() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let d = scratch("loose-handle");
+    let opts = Options {
+        seal_rotates_wal: false,
+        seal_bytes: 64 << 10,
+        seal_max_pct: 0,
+        direct_ingest: false,
+        ..common::files(every(u32::MAX))
+    };
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::create(&d, opts).unwrap();
+    db.hold_seal_landing(true);
+    let first = db.wal_durable().0;
+    let lost = std::sync::Arc::new(AtomicU64::new(0));
+    let (l, of) = (lost.clone(), first.clone());
+    s.fail_writeback(Box::new(move |w, p| {
+        w.contains("write") && p.ends_with(of.file_name().unwrap()) && l.fetch_add(1, SeqCst) > 9
+    }));
+    db.fail_next_loose_wal_handle();
+    let mut refused = 0;
+    let mut i = 0;
+    while db.seal_waits().wal_rotations == 0 {
+        db.append(&key(i), &[7; 200]);
+        if let Err(e) = db.commit() {
+            assert!(e.to_string().contains("was not duplicated"), "{e}");
+            assert_eq!(db.wal_durable().0, first, "the log goes on in its file");
+            refused += 1;
+        }
+        i += 1;
+        assert!(i < 10_000, "the log never rotated");
+    }
+    assert_eq!(refused, 1, "the refused rotation is answered once");
+    assert!(
+        lost.load(SeqCst) > 9 && db.seal_waits().rotated_unsynced > 0,
+        "premise: a loose file with writes the device lost"
+    );
+    let e = db.sync().expect_err("a sync over writes the device lost");
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    db.crash();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Two parties sync a run's file -- the writer, for a commit its policy
 /// owes, and the segment work, at the run's close -- and each is told of a
 /// writeback error by its own description: here the close's fsync takes

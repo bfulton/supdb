@@ -304,7 +304,29 @@ impl Db {
             return Err(self.wal_write_failed(e));
         }
         let unsynced = self.log_unsynced();
+        // Pruned of the files the landings have retired, so a store
+        // whose policy never syncs keeps a name per closed file still
+        // standing and not one per rotation of its life.
+        self.loose_wals.retain(|p| vault::exists(p));
+        self.loose_wal_files.retain(|(p, _)| vault::exists(p));
         let loose = unsynced || after_run;
+        // The description the frames were written through, kept to the
+        // file's sync: a dup of it, the same description, outliving the
+        // `Wal` it belongs to. Asked for before anything moves, so that one
+        // the system refuses refuses the rotation: the file opened again
+        // for its sync can answer `Ok` over a writeback error reported to
+        // nobody.
+        let kept = if unsynced {
+            if self.fail_log_sync & FAIL_KEEP_LOOSE != 0 {
+                self.fail_log_sync &= !FAIL_KEEP_LOOSE;
+                return Err(err(
+                    "injected: a loose log file's handle was not duplicated",
+                ));
+            }
+            Some(self.wal.file.try_clone()?)
+        } else {
+            None
+        };
         let kind = if after_run {
             WAL_LOOSE_RUN
         } else if unsynced {
@@ -338,19 +360,9 @@ impl Db {
         SealCounts::add(&self.shared.seal_counts.wal_rotations, 1);
         self.closed_wals.push(old_wal.path.clone());
         self.prune_retired();
-        if unsynced {
-            // Pruned of the files the landings have retired, so a store
-            // whose policy never syncs keeps a name per closed file still
-            // standing and not one per rotation of its life.
-            self.loose_wals.retain(|p| vault::exists(p));
+        if let Some(f) = kept {
             self.loose_wals.push(old_wal.path.clone());
-            // The description the frames were written through, kept to the
-            // file's sync: a dup of it, the same description, outliving the
-            // `Wal` it belonged to.
-            self.loose_wal_files.retain(|(p, _)| vault::exists(p));
-            if let Ok(f) = old_wal.file.try_clone() {
-                self.loose_wal_files.push((old_wal.path.clone(), f));
-            }
+            self.loose_wal_files.push((old_wal.path.clone(), f));
         }
         // The directory barrier the new name needs before anything is
         // acknowledged into it: now, where the policy has acknowledged
