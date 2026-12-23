@@ -1434,7 +1434,9 @@ fn an_insert_refused_past_its_slot_cuts_no_other_keys_probe() {
     std::thread::spawn(move || {
         let waited = ended.recv_timeout(std::time::Duration::from_secs(20));
         if waited == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            eprintln!("watchdog: a write past a refused slot never ended");
+            // Not by `eprintln`, which the harness keeps.
+            let said = b"watchdog: a write past a refused slot never ended\n";
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), said);
             std::process::exit(101);
         }
     });
