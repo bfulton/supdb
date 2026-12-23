@@ -300,7 +300,7 @@ impl Db {
                     cipher_controller(&mut opts);
                     held = Some(vault::Vault::create(
                         dir,
-                        &cipher.within(zselect::stated_room(opts.memory_budget, &tables)),
+                        &cipher.within(Db::stated_room(&opts, &tables)),
                     )?);
                 }
             }
@@ -1092,7 +1092,7 @@ impl Db {
                 cipher_controller(&mut opts);
                 Some(vault::Vault::open(
                     dir,
-                    &cipher.within(zselect::stated_room(opts.memory_budget, &tables)),
+                    &cipher.within(Db::stated_room(&opts, &tables)),
                 )?)
             }
         };

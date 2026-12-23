@@ -2670,26 +2670,17 @@ pub fn margin(limit: u64) -> u64 {
 }
 
 /// What a stated memory (`Options::memory_budget`) leaves of itself to a
-/// store that holds its files' bytes in the process, read as `tables`, the
-/// count of its tables' bytes, moves: the statement less the twentieth left
-/// for the kernel's own (`Budget::stated`), the block cache's eighth and the
-/// tables, and an eighth at least, under which a store reads at the rate of
-/// its misses.
-pub fn stated_room(
-    memory: Option<u64>,
-    tables: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> Option<impl Fn() -> u64 + Send + Sync + 'static> {
-    let tables = tables.clone();
-    memory.map(|memory| {
-        let b = Budget::stated(memory);
-        let eighth = b.limit / 8;
-        move || {
-            b.budget
-                .saturating_sub(eighth)
-                .saturating_sub(tables.load(std::sync::atomic::Ordering::Relaxed) as u64)
-                .max(eighth)
-        }
-    })
+/// store that holds its files' bytes in the process, where its tables hold
+/// `tables` of it: the statement less the twentieth left for the kernel's
+/// own (`Budget::stated`), the block cache's eighth and the tables, and an
+/// eighth at least, under which a store reads at the rate of its misses.
+pub fn stated_room(memory: u64, tables: u64) -> u64 {
+    let b = Budget::stated(memory);
+    let eighth = b.limit / 8;
+    b.budget
+        .saturating_sub(eighth)
+        .saturating_sub(tables)
+        .max(eighth)
 }
 
 impl Budget {
@@ -2897,7 +2888,11 @@ pub fn parse_mount(text: &str, kind: &str, path: &str) -> Option<(String, String
         let (Some(root), Some(point)) = (mount.next(), mount.next()) else {
             continue;
         };
-        let (root, point) = (unescaped(root), unescaped(point));
+        let plain = |field: &str| match field.contains('\\') {
+            true => unescaped(field),
+            false => field.to_string(),
+        };
+        let (root, point) = (plain(root), plain(point));
         let under = |rest: &str| {
             let rest = rest.trim_matches('/');
             if rest.is_empty() {
@@ -2926,6 +2921,8 @@ pub fn parse_mount(text: &str, kind: &str, path: &str) -> Option<(String, String
 /// escapes put back: a space, a tab, a newline and a backslash stand there
 /// as a backslash and three octal digits, and a systemd unit's group often
 /// has a backslash in its name.
+#[cold]
+#[inline(never)]
 fn unescaped(field: &str) -> String {
     let mut parts = field.split('\\');
     let mut out = parts.next().unwrap_or_default().to_string();

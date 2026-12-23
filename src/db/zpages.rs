@@ -3391,7 +3391,7 @@ impl ZFence {
     }
 
     /// Whether entry `i`'s key is at or below `key`, which is not empty.
-    #[inline]
+    #[inline(always)]
     fn at_or_below(&self, i: usize, key: &[u8]) -> bool {
         #[cfg(test)]
         FENCE_KEYS_READ.with(|n| n.set(n.get() + 1));

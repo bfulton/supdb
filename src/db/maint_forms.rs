@@ -2129,10 +2129,10 @@ impl Maint {
     /// left short it had no page for. Once an ask: a settle after it finds
     /// nothing pending.
     pub(super) fn z_join_asks(&mut self) {
-        let pending = std::mem::take(&mut self.z_asked);
-        if pending.is_empty() {
+        if self.z_asked.is_empty() {
             return;
         }
+        let pending = std::mem::take(&mut self.z_asked);
         struct Asked {
             seg: PathBuf,
             records: Option<(u64, u64)>,

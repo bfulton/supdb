@@ -3103,6 +3103,18 @@ impl Reader {
         }
     }
 
+    /// Whether the cache is within the budget given, or the store's own:
+    /// the common case of every question of the budget, answered without
+    /// what the handle's has grown to.
+    #[inline(always)]
+    fn cache_within_own(&self) -> bool {
+        let own = match self.opts.scan_cache_bytes {
+            0 => self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed),
+            given => given,
+        };
+        self.fs().cache_bytes.get() <= own
+    }
+
     /// The store's own budget is under what this handle's grew from, the
     /// memory limit having come down (`Db::limit_moved`): what it grew into
     /// was room of the old limit, and goes with the grant taken from it.
@@ -3127,6 +3139,9 @@ impl Reader {
     /// converts a form. False under a budget given, which binds from the
     /// start, and under none.
     pub(super) fn cache_over_binds(&self) -> bool {
+        if self.cache_within_own() {
+            return false;
+        }
         let budget = self.cache_budget();
         if budget > 0
             && !self.cache_binds()
@@ -3463,6 +3478,9 @@ impl Reader {
     /// rather than borrowed again, and `keep` the block it is about to
     /// walk, never shed: a budget below one block holds that block.
     pub(super) fn shed(&self, cur: usize, keep: usize, table: &mut BlockTable) {
+        if self.cache_within_own() {
+            return;
+        }
         let mut budget = self.cache_budget();
         if budget == 0 || self.fs().cache_bytes.get() <= budget {
             return;

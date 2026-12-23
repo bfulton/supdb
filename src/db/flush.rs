@@ -2041,6 +2041,17 @@ impl Db {
         Db::frozen_bytes_of(opts.frozen_bytes, platform.budget(opts).map(|b| b.limit))
     }
 
+    /// What a stated memory leaves a store's plaintext as its tables' count
+    /// moves (`zselect::stated_room`); none where none is stated.
+    #[cfg(feature = "cipher")]
+    pub(super) fn stated_room(
+        opts: &Options,
+        tables: &std::sync::Arc<AtomicUsize>,
+    ) -> Option<impl Fn() -> u64 + Send + Sync + 'static> {
+        let (memory, tables) = (opts.memory_budget?, tables.clone());
+        Some(move || zselect::stated_room(memory, tables.load(AtomicOrdering::Relaxed) as u64))
+    }
+
     /// The memory limit of a reading of the platform, the seam's where a
     /// test has set one.
     pub(super) fn limit_of(opts: &Options, platform: Option<&zselect::Budget>) -> Option<u64> {
