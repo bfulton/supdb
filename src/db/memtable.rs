@@ -3520,7 +3520,7 @@ pub(super) struct Slot {
     pub(super) zcmixed: AtomicU64,
     pub(super) zcmoved: AtomicU64,
     pub(super) zcstamped: AtomicU64,
-    /// The keys the scan windows' scans emitted, for the mean scan length
+    /// The keys the scan windows' scans walked, for the mean scan length
     /// the sampler prices a scan through the form by.
     pub(super) zcskeys: AtomicU64,
     /// The distinct compact pages this handle has touched while the form

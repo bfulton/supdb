@@ -13686,6 +13686,111 @@ fn a_window_of_reads_and_scans_counts_each_class_by_its_own() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A window's scans count the keys they walked, which a scan through the
+/// form is priced by: of one key, ten and a thousand, to a bound and by a
+/// prefix, by a cursor read to its end and one dropped after a value. A
+/// scan inside another read's callback, or while a cursor stands, is that
+/// read's and counts for nothing; and in a window long enough to be stamped
+/// one operation in sixteen the stamped scans' keys stand for them all.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_windows_scans_count_the_keys_they_walked() {
+    let (dir, db, model, inject) = suspect_store("census-scan-keys");
+    let window_ops = |n: u64| {
+        inject
+            .window_ops
+            .store(n, std::sync::atomic::Ordering::Release)
+    };
+    window_ops(64);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    assert!(keys.len() > 2_000, "the fixture: {} keys", keys.len());
+    let r = db.reader().unwrap();
+    r.count(&keys[0]).unwrap();
+    close_window(&db, &r, &keys[0]);
+    // The scans and the keys of the windows `ops` fills, `times` over, the
+    // last of them closed.
+    let counted = |times: usize, ops: &dyn Fn(usize)| {
+        let b = db.zpage_counts();
+        for i in 0..times {
+            ops(i);
+        }
+        close_window(&db, &r, &keys[0]);
+        let c = db.zpage_counts();
+        assert_eq!((c.census_moved, c.census_mixed), (0, 0), "{c:?}");
+        (
+            c.census_scans - b.census_scans,
+            c.census_scan_keys - b.census_scan_keys,
+        )
+    };
+    let at = |i: usize| &keys[(i * 13) % 1_000];
+    for len in [1usize, 10, 1_000] {
+        let got = counted(100, &|i| {
+            assert_eq!(r.scan(at(i), len, kv(&mut |_, _| {})).unwrap(), len);
+        });
+        assert_eq!(got, (100, 100 * len as u64), "scans of {len}");
+    }
+    let got = counted(50, &|_| {
+        assert_eq!(
+            r.scan_range(&keys[5], &keys[47], 1_000, kv(&mut |_, _| {}))
+                .unwrap(),
+            42
+        );
+    });
+    assert_eq!(got, (50, 50 * 42), "scans to a bound");
+    let got = counted(50, &|i| {
+        assert_eq!(r.scan_prefix(at(i), 1, kv(&mut |_, _| {})).unwrap(), 1);
+    });
+    assert_eq!(got, (50, 50), "scans of a prefix");
+
+    let got = counted(50, &|i| {
+        let mut c = r.cursor(at(i), 30);
+        while c.next_value().unwrap().is_some() {}
+    });
+    assert_eq!(got, (50, 50 * 30), "cursors read to their end");
+    let got = counted(50, &|i| {
+        let mut c = r.cursor(at(i), 3);
+        assert!(c.next_value().unwrap().is_some());
+    });
+    assert_eq!(got, (50, 50 * 3), "cursors dropped, their page walked");
+
+    let inner = || {
+        assert_eq!(r.scan(&keys[9], 500, kv(&mut |_, _| {})).unwrap(), 500);
+    };
+    let got = counted(50, &|i| {
+        r.read_all(at(i), vf(&mut |_| inner())).unwrap();
+    });
+    assert_eq!(got, (0, 0), "scans in a point read's callback");
+    let got = counted(50, &|i| {
+        r.scan(at(i), 2, kv(&mut |_, _| inner())).unwrap();
+    });
+    assert_eq!(got, (50, 50 * 2), "scans in a scan's callback");
+    let got = counted(50, &|i| {
+        // The outer's, which ends before the one begun inside it.
+        let mut a = r.cursor(at(i), 7);
+        let mut b = r.cursor(at(i), 90);
+        assert!(a.next_value().unwrap().is_some() && b.next_value().unwrap().is_some());
+        inner();
+        drop(a);
+        while b.next_value().unwrap().is_some() {}
+    });
+    assert_eq!(got, (50, 50 * 7), "cursors that overlap");
+
+    // A long window: sixty-four stamped, and one in sixteen of the rest.
+    window_ops(8192);
+    close_window(&db, &r, &keys[0]);
+    close_window(&db, &r, &keys[0]);
+    let stamped = db.zpage_counts().census_stamped;
+    let got = counted(4_000, &|i| {
+        assert_eq!(r.scan(at(i), 10, kv(&mut |_, _| {})).unwrap(), 10);
+    });
+    assert_eq!(got, (4_000, 40_000), "a long window's scans");
+    let stamped = db.zpage_counts().census_stamped - stamped;
+    assert!(stamped < 1_000, "the premise: {stamped} stamps");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window of both classes sums both classes' stamps: its stamps are the
 /// reads' and the scans' together, and so are its CPU and its busy wall,
 /// which price a fault. The first window, of sixty-four operations each

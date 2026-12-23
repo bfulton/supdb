@@ -366,6 +366,9 @@ pub struct ZCounts {
     pub census_read_faults: u64,
     pub census_scans: u64,
     pub census_scan_faults: u64,
+    /// The keys the scans of those windows walked, by which the controller
+    /// prices a scan through the form.
+    pub census_scan_keys: u64,
     /// Over the windows that counted: the operations whose wall and CPU
     /// were stamped, and the busy wall and the CPU of the
     /// windows with no commit inside, nanoseconds, scaled where the draws

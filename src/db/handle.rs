@@ -381,8 +381,9 @@ pub(super) struct ZWindow {
     /// Whether a stamped operation's faults went unread, at either of its
     /// ends: the window counts for nothing.
     pub(super) lost: bool,
-    /// The keys the window's scans emitted, for the mean scan length.
-    pub(super) skeys: u64,
+    /// The keys the window's stamped scans walked, the head's and the
+    /// tail's, for the mean scan length.
+    pub(super) skeys: [u64; 2],
     /// The wall at the open, and the stamped operations' sums, the
     /// head's first and the tail's second (`head`): their busy wall, ns,
     /// and, by class within each, a read's first and a scan's second,
@@ -511,7 +512,7 @@ impl ZWindow {
             commit: (0, 0),
             scan: false,
             lost: false,
-            skeys: 0,
+            skeys: [0; 2],
             opened: now,
             busy: [0; 2],
             opcpu: [[0; 2]; 2],
@@ -1644,6 +1645,9 @@ pub struct Cursor<'a> {
     pub(super) left: usize,
     /// The whole scan's length, by which each page's walk is advised.
     pub(super) span: usize,
+    /// Whether this cursor's read is the one the handle's census stamped
+    /// at its start (`Cursor::walked`).
+    pub(super) stamped: bool,
     /// The most keys the next page takes (`fill`).
     pub(super) page: usize,
     /// The page's copies.
@@ -1841,6 +1845,15 @@ impl Cursor<'_> {
         Ok(())
     }
 
+    /// The keys the cursor walked, said to the census as its read ends
+    /// where the read is the one the census stamped, and which may end
+    /// before another cursor's that began inside it.
+    fn walked(&self) {
+        if self.stamped {
+            self.r.zcensus_walked((self.span - self.left) as u64);
+        }
+    }
+
     /// A test's: the bytes the cursor holds copied, the page its next
     /// value comes from.
     #[cfg(feature = "testing")]
@@ -1858,6 +1871,7 @@ impl Cursor<'_> {
                 // Counted out before its end, which then reads the calls
                 // in progress as they are (`Reader::cursors`).
                 self.r.cursors.set(self.r.cursors.get() - 1);
+                self.walked();
                 e.finish_apart(r).inspect_err(|_| self.bufs.items.clear())
             }
             None => r,
@@ -1872,6 +1886,7 @@ impl Drop for Cursor<'_> {
         if self.entered.is_some() {
             self.rest = None;
             self.r.cursors.set(self.r.cursors.get() - 1);
+            self.walked();
         }
         CursorBufs::give(std::mem::take(&mut self.bufs));
     }
@@ -1880,6 +1895,35 @@ impl Drop for Cursor<'_> {
 /// A read in progress on a handle; dropping it ends the read.
 pub(super) struct Entered<'a> {
     pub(super) r: &'a Reader,
+}
+
+/// What a read answers its caller with, as the census counts it.
+pub(super) trait Answer {
+    /// The keys walked, where the answer is a scan's: their count.
+    fn keys(&self) -> u64;
+}
+
+impl Answer for usize {
+    #[inline]
+    fn keys(&self) -> u64 {
+        *self as u64
+    }
+}
+
+/// A count's, of values, and a cursor's, which says its keys itself
+/// (`Cursor::walked`).
+impl Answer for u64 {
+    #[inline]
+    fn keys(&self) -> u64 {
+        0
+    }
+}
+
+impl Answer for () {
+    #[inline]
+    fn keys(&self) -> u64 {
+        0
+    }
 }
 
 impl<'a> Entered<'a> {
@@ -1897,7 +1941,7 @@ impl<'a> Entered<'a> {
     /// a store in the clear, so a store under a cipher is sent to a read of
     /// its own at the start (`Reader::read_all_paged`).
     #[inline(always)]
-    pub(super) fn finish<T>(self, r: Result<T>) -> Result<T> {
+    pub(super) fn finish<T: Answer>(self, r: Result<T>) -> Result<T> {
         let (rd, r) = self.look(r);
         rd.leave_looked();
         r
@@ -1911,7 +1955,7 @@ impl<'a> Entered<'a> {
     /// and made inline always, its body cost a scan of the work probe's
     /// some three hundred instructions of moves.
     #[inline(always)]
-    pub(super) fn finish_apart<T>(self, r: Result<T>) -> Result<T> {
+    pub(super) fn finish_apart<T: Answer>(self, r: Result<T>) -> Result<T> {
         let (rd, r) = self.look(r);
         rd.leave_by(1, false, true);
         r
@@ -1921,7 +1965,7 @@ impl<'a> Entered<'a> {
     /// guard given up without its leave, and the answer as the look
     /// leaves it.
     #[inline(always)]
-    pub(super) fn look<T>(self, r: Result<T>) -> (&'a Reader, Result<T>) {
+    pub(super) fn look<T: Answer>(self, r: Result<T>) -> (&'a Reader, Result<T>) {
         let rd = self.r;
         std::mem::forget(self);
         let r = if rd.attn.get() != 0

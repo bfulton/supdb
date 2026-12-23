@@ -717,6 +717,7 @@ impl Reader {
             census_read_faults: rd.stat(|s| &s.zcrflt),
             census_scans: rd.stat(|s| &s.zcscans),
             census_scan_faults: rd.stat(|s| &s.zcsflt),
+            census_scan_keys: rd.stat(|s| &s.zcskeys),
             census_stamped: rd.stat(|s| &s.zcstamped),
             census_busy_ns: rd.stat(|s| &s.zcfwall),
             census_cpu_ns: rd.stat(|s| &s.zcfcpu),
@@ -3118,6 +3119,7 @@ impl Reader {
         let entered = self.entered();
         self.note_read(true);
         self.zcensus_begin(true);
+        let stamped = self.depth_plain() == 1 && self.attn_open.get() & ATTN_COUNTING != 0;
         let view = self.view();
         self.cursor_made();
         Cursor {
@@ -3128,6 +3130,7 @@ impl Reader {
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
             span: limit,
+            stamped,
             page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,

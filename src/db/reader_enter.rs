@@ -268,10 +268,11 @@ impl Reader {
     /// alone and left to replace the answer itself, the read's end cost a
     /// plain store's read three instructions for a branch it never takes.
     #[inline(never)]
-    pub(super) fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
+    pub(super) fn end_slow<T: Answer>(&self, r: Result<T>) -> Result<T> {
         if self.depth_plain() == 1
             && (self.page_snap.get() || self.attn_open.get() & ATTN_COUNTING != 0)
         {
+            self.zcensus_walked(r.as_ref().map_or(0, Answer::keys));
             self.leave_slow();
         }
         // A handle of a store whose open left pieces of its key sections to
@@ -634,6 +635,19 @@ impl Reader {
         self.zwin.set(w);
     }
 
+    /// The keys the census's operation in progress walked, as it ends:
+    /// a stamped scan's, onto its window's sums (`ZWindow::skeys`), and no
+    /// other's, so that they are of the operations their faults are.
+    #[inline(never)]
+    pub(super) fn zcensus_walked(&self, keys: u64) {
+        if keys > 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
+            let mut w = self.zwin.get();
+            let h = usize::from(w.tail);
+            w.skeys[h] = w.skeys[h].saturating_add(keys);
+            self.zwin.set(w);
+        }
+    }
+
     /// The slot the census's words go to: a handle's own, or the writer's
     /// engine slot where its reads are counted
     /// (`Options::zpages_writer_census`).
@@ -675,7 +689,7 @@ impl Reader {
         w.tick = self.shared.z.ticks.load(AtomicOrdering::Relaxed);
         w.commit = (self.state().gen, self.mem().committed_log());
         w.lost = false;
-        w.skeys = 0;
+        w.skeys = [0; 2];
         w.opened = now;
         w.busy = [0; 2];
         w.opcpu = [[0; 2]; 2];
@@ -773,6 +787,9 @@ impl Reader {
         };
         let (rops, rflt) = by_class(0);
         let (sops, sflt) = by_class(1);
+        // The keys the counted scans walked, as their faults.
+        let drawn_scans = u64::from(w.sampled[1]);
+        let skeys = w.skeys[0].saturating_add(scale(w.skeys[1], tops[1], drawn_scans));
         let partial = (w.reads > 0 && rops == 0) || (w.scans > 0 && sops == 0);
         // The handle's scans ask ahead from here on where this window's
         // scans, as it counted them, took a fault in `ZSCAN_AHEAD_PER` or
@@ -815,7 +832,7 @@ impl Reader {
         bump(&s.zcrflt, rflt);
         bump(&s.zcscans, sops);
         bump(&s.zcsflt, sflt);
-        bump(&s.zcskeys, w.skeys);
+        bump(&s.zcskeys, skeys);
         bump(&s.zcwindows, 1);
         bump(&s.zcstamped, stamped);
         if gate == zselect::GATE_Z {
