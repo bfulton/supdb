@@ -87,8 +87,15 @@ const want = memory.lookup(LONG).map((v) => Buffer.from(v).toString("hex"));
   assert.throws(() => r.countFixed(LONG, 4), /no open reader/);
 }
 
-for (const opts of [{}, { directory: true }, { probe: 8192 }]) {
-  const cache = lastPlanOnly(segment);
+// The segment, and it with no extension of the superblock, whose sections a
+// plan finds through the superblock alone.
+const bare = segment.slice();
+assert.notDeepEqual(bare.subarray(1024, 1032), new Uint8Array(8), "no extension to take out");
+bare.fill(0, 1024, 1032);
+for (const [bytes, opts] of [segment, bare].flatMap((b) =>
+  [{}, { directory: true }, { probe: 8192 }].map((o) => [b, o]),
+)) {
+  const cache = lastPlanOnly(bytes);
   const r = await openSparse(wasm, cache, opts);
   assert.equal(r.keys, memory.keys);
   await r.ensureDict("", null);
@@ -208,6 +215,7 @@ for (const opts of [{}, { directory: true }, { probe: 8192 }]) {
         getDirectory: async () => ({
           getFileHandle: async (name) => ({
             createSyncAccessHandle: async () => {
+              assert.match(name, /^[^/]+$/, "a name OPFS refuses");
               if (locked.has(name)) throw new Error(`${name} is open`);
               locked.add(name);
               const now = () => files.get(name) ?? new Uint8Array(0);
@@ -268,7 +276,7 @@ for (const opts of [{}, { directory: true }, { probe: 8192 }]) {
     return posted.get(id);
   };
   const open = (indexUrl, source, wasmUrl = "wasm") =>
-    ask("open", { wasmUrl, indexUrl, source, name: "day", budgetBytes: 1 << 20 });
+    ask("open", { wasmUrl, indexUrl, source, name: "https://h/day?v=1", budgetBytes: 1 << 20 });
 
   // A failure crosses with its words, its name and its kind.
   const gone = await open("gone", "memory");

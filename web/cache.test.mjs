@@ -16,7 +16,9 @@
 //   node web/cache.test.mjs
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
+import { decryptingFetcher, importKey } from "./crypt.mjs";
 import { s3RangeFetcher } from "./s3.mjs";
 import { SparseReader, fetchIntoOpfs } from "./supdb.mjs";
 
@@ -1027,6 +1029,42 @@ for (const how of ["short", "offline", "refused", "full"]) {
     await rejects(c.ensure([[6 * ps, ps]]), "SupdbCacheStale");
     assert.equal(st.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
   }
+}
+
+// An encrypted object under an open cache, replaced by one a chunk shorter
+// or longer: the fetcher that decrypts it is the one that can tell, and the
+// cache is dropped for it. The fetcher then reads the new object's header.
+for (const by of [-1, 1]) {
+  const stored = new Uint8Array(readFileSync(new URL("../tests/data/crypt-v2.bin", import.meta.url)));
+  const key = await importKey(Uint8Array.from({ length: 32 }, (_, i) => i));
+  const other = new Uint8Array(stored.length + by * 512);
+  other.set(stored.subarray(0, other.length));
+  let now = stored;
+  let from = [];
+  const fetcher = decryptingFetcher(
+    async (off, len) => {
+      from.push(off);
+      return { bytes: now.subarray(off, off + len), total: now.length };
+    },
+    key,
+    { context: "supdb record v2" },
+  );
+  const st = new Storage();
+  mount(st);
+  const c = await CachedBytes.open({ name: "obj", fetcher, budgetBytes: 1024, pageSize: 256 });
+  assert.equal(c.length, 1200);
+  assert.notEqual(st.file("obj.meta").now.length, 0);
+  now = other;
+  const e = await rejects(c.ensure([[1000, 100]]), "SupdbCacheStale");
+  assert.match(e.message, new RegExp(`"obj".*${stored.length} stored bytes now answers as one of ${other.length}`));
+  assert.equal(await rejects(c.ensure([[0, 1]]), "SupdbCacheStale"), e);
+  assert.equal(c.slotOf.size, 0);
+  assert.equal(st.file("obj.meta").now.length, 0, "the old object's map stands");
+  c.close();
+  now = stored;
+  from = [];
+  assert.equal((await fetcher(1000, 10)).bytes.length, 10);
+  assert.equal(from[0], 0, "the header read before the object was replaced is still held");
 }
 
 // ---- a range of a dictionary ------------------------------------------------------

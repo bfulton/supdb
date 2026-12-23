@@ -297,11 +297,11 @@ export class CachedBytes {
   /// The object under this cache's name is not the one cached: forget
   /// every page, here and in OPFS, and say so. The error is kept, and every
   /// later `ensure` throws it.
-  drop(total) {
+  drop(why, cause) {
     const e = new Error(
-      `supdb cache: "${this.name}" holds an object of ${this.length} bytes and its fetcher ` +
-        `now answers for one of ${total}. The cache is dropped: open it again, and name ` +
-        `a cache after the object's version`,
+      `supdb cache: "${this.name}" holds an object of ${this.length} bytes and ${why}. ` +
+        `The cache is dropped: open it again, and name a cache after the object's version`,
+      cause && { cause },
     );
     e.name = "SupdbCacheStale";
     this.stale = e;
@@ -313,13 +313,22 @@ export class CachedBytes {
 
   async fetch(off, len) {
     if (this.length !== undefined) len = Math.min(len, this.length - off);
-    const r = await this.fetcher(off, len);
+    let r;
+    try {
+      r = await this.fetcher(off, len);
+    } catch (e) {
+      // A fetcher that reads the object's own header can tell first.
+      if (e?.name !== "SupdbCacheStale" || this.length === undefined) throw e;
+      throw this.stale ?? this.drop(`its fetcher says: ${e.message}`, e);
+    }
     this.stats.fetchCalls += 1;
     this.stats.fetchedBytes += r.bytes.length;
     // An answer that arrives after the cache was dropped is the old
     // object's, or the new one's, and is no page of this cache.
     if (this.stale) throw this.stale;
-    if (this.length !== undefined && r.total !== this.length) throw this.drop(r.total);
+    if (this.length !== undefined && r.total !== this.length) {
+      throw this.drop(`its fetcher now answers for one of ${r.total}`);
+    }
     return r;
   }
 

@@ -181,7 +181,9 @@ async function openChunk(s, key, i, stored) {
 /// fetcher under it must clamp a request past the object's end, as a ranged
 /// GET does and as the cache's own first fetch already relies on. A request
 /// to this fetcher is clamped to the plaintext the same way, and answers
-/// with the plaintext's length as `total`.
+/// with the plaintext's length as `total`. An object replaced by one of
+/// another length since its header was read is `SupdbCacheStale`, which a
+/// cache over this fetcher drops itself for.
 export function decryptingFetcher(fetcher, key, { context } = {}) {
   let opened = null;
   const open = async (len) => {
@@ -222,6 +224,16 @@ export function decryptingFetcher(fetcher, key, { context } = {}) {
       stored = o.head.subarray(at, at + want);
     } else {
       const r = await fetcher(at, want);
+      // Another object's answer. Its header is another too, so the next call
+      // asks for one.
+      if (r.total !== h.storedLen) {
+        opened = null;
+        const e = new Error(
+          `supdb: an encrypted object of ${h.storedLen} stored bytes now answers as one of ${r.total}`,
+        );
+        e.name = "SupdbCacheStale";
+        throw e;
+      }
       // A short answer would fail its last chunk's tag anyway; said here,
       // it is the fetcher's fault by name and not the key's.
       if (r.bytes.length < want) {
