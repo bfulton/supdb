@@ -366,6 +366,7 @@ impl Db {
         // write had failed, at a commit that wrote nothing and rotated.
         new_wal.fail_next = self.wal.fail_next;
         let old_wal = std::mem::replace(&mut self.wal, new_wal);
+        self.wal.note_begun();
         self.wal_id += 1;
         self.wal_ahead_done.0 += old_wal.ahead_writes;
         self.wal_ahead_done.1 += old_wal.ahead_wait_ns;

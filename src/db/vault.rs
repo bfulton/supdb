@@ -1672,6 +1672,10 @@ impl Vault {
     pub(crate) fn note_place(&self, _seq: u64, _place: Place) {
         match *self {}
     }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn note_head(&self, _head: Place) {
+        match *self {}
+    }
     pub(crate) fn place_for(&self, _seq: u64) -> Option<Place> {
         match *self {}
     }
@@ -4442,8 +4446,9 @@ impl Vault {
         manifest: &[u8],
         files: &[FileKey],
         covered: u64,
+        needs_log: u64,
     ) -> Result<Vec<u8>> {
-        let place = lock(&self.places).of_slot(covered);
+        let place = lock(&self.places).of_slot(covered, needs_log);
         let mut body = crypt::Wiped(Vec::with_capacity(
             4 + manifest.len() + PLACE_BYTES + files.len() * (17 + WRAPPED),
         ));
@@ -4539,6 +4544,20 @@ impl Vault {
     /// before `place` holds sequences below `seq` alone.
     pub(crate) fn note_place(&self, seq: u64, place: Place) {
         lock(&self.places).at.insert(seq, place);
+    }
+
+    /// The place before the first record of a log file noted: what a slot
+    /// that needs that file and none before it says, where the place it
+    /// covers to is in one it lets go (`Places::of_slot`).
+    pub(crate) fn note_head(&self, head: Place) {
+        lock(&self.places).heads.insert(head.id, head);
+    }
+
+    /// A test's: the place a slot that covers up to `covered` and needs the
+    /// log from the file `needs_log` on would say.
+    #[cfg(test)]
+    pub(crate) fn place_of_slot(&self, covered: u64, needs_log: u64) -> Option<Place> {
+        lock(&self.places).of_slot(covered, needs_log)
     }
 
     /// The nearest place noted at `seq` or below it: where a walk of the
@@ -4840,6 +4859,9 @@ struct Places {
     /// The sequence of the place the last slot said: those below it are
     /// nobody's, since no slot written later covers less.
     said: u64,
+    /// The head of each log file a slot may come to need, by its id
+    /// (`Vault::note_head`).
+    heads: std::collections::BTreeMap<u64, Place>,
 }
 
 #[cfg(feature = "cipher")]
@@ -4851,14 +4873,43 @@ impl Places {
         })
     }
 
-    /// The place a slot that covers up to `covered` says.
-    fn of_slot(&mut self, covered: u64) -> Option<Place> {
+    /// The place a slot that covers up to `covered`, and needs the log file
+    /// `needs_log` and those after it, says. Where the place noted is in a
+    /// file before that one, no file between them holds a record past it,
+    /// and the slot says the head of the file it needs: a place in a file
+    /// that goes would leave the open to tell files of no record, retired,
+    /// from files of the history lost (`Wal::walk_of`).
+    ///
+    /// Said here and not noted where the file is begun, whose name may not
+    /// be on the device yet: a slot that said its head while the file before
+    /// it stands would refuse, after a power cut that took the name, a store
+    /// that lost nothing. A slot that needs the file refuses without it
+    /// whatever place it says.
+    fn of_slot(&mut self, covered: u64, needs_log: u64) -> Option<Place> {
         let said = self.said;
         self.at.retain(|&s, _| s >= said);
         if let Some((&s, _)) = self.at.range(..=covered).next_back() {
             self.said = s;
         }
-        self.of(covered)
+        self.heads.retain(|&id, _| id >= needs_log);
+        let place = self.of(covered)?;
+        if place.id >= needs_log {
+            return Some(place);
+        }
+        let head = self.heads.get(&needs_log);
+        debug_assert!(
+            head.is_some(),
+            "a slot that needs wal-{needs_log:08} on says the log's place at {covered} as {place:?}"
+        );
+        debug_assert!(
+            head.is_none_or(|h| h.tag == place.tag),
+            "wal-{needs_log:08} begins at {head:?}, past a record behind the place at {covered}, \
+             {place:?}"
+        );
+        Some(head.map_or(place, |&head| Place {
+            exact: place.exact,
+            ..head
+        }))
     }
 }
 
@@ -9781,7 +9832,7 @@ pub(crate) mod tests {
             ([5u8; 16], Wrapped::read(&[6u8; WRAPPED_V2]).unwrap()),
         ];
         let slot = v
-            .seal_manifest(9, b"the manifest's own bytes", &files, 3)
+            .seal_manifest(9, b"the manifest's own bytes", &files, 3, 0)
             .unwrap();
         assert!(!holds(&slot, b"manifest's own"));
         let (m, f, _) = v.open_manifest(&slot).unwrap();
@@ -9800,7 +9851,7 @@ pub(crate) mod tests {
         }
         assert!(v.open_manifest(&slot[..slot.len() - 1]).is_err());
         assert!(v.open_manifest(&[]).is_err());
-        let empty = v.seal_manifest(0, b"", &[], 0).unwrap();
+        let empty = v.seal_manifest(0, b"", &[], 0, 0).unwrap();
         assert_eq!(
             v.open_manifest(&empty).unwrap(),
             (Vec::new(), Vec::new(), None)
@@ -9831,7 +9882,7 @@ pub(crate) mod tests {
         assert_eq!(names(held.dir()).unwrap(), vec!["seg-1.sup"]);
         // Two seals of the same bytes are not the same bytes.
         assert_ne!(
-            v.seal_manifest(9, b"the manifest's own bytes", &files, 3)
+            v.seal_manifest(9, b"the manifest's own bytes", &files, 3, 0)
                 .unwrap(),
             slot
         );
@@ -10460,12 +10511,31 @@ pub(crate) mod tests {
         ] {
             assert_eq!(p.of(seq), Some(place(at, exact)), "{seq}");
         }
-        assert_eq!(p.of_slot(9), Some(place(900, false)));
-        assert_eq!(p.of_slot(9), Some(place(900, false)), "the same slot again");
+        assert_eq!(p.of_slot(9, 0), Some(place(900, false)));
+        assert_eq!(
+            p.of_slot(9, 0),
+            Some(place(900, false)),
+            "the same slot again"
+        );
         assert_eq!(p.of(5), None, "below what the last slot covers");
-        assert_eq!(p.of_slot(12), Some(place(1200, true)));
-        assert_eq!(p.of_slot(12).map(|p| p.at), Some(1200));
+        assert_eq!(p.of_slot(12, 0), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12, 0).map(|p| p.at), Some(1200));
         assert_eq!(p.of(9), None);
+        // A slot that needs a later file than the place's says the head of
+        // that one, as exact as the place it stands for.
+        let id = place(0, true).id;
+        let head = |id| Place {
+            id,
+            ..place(48, false)
+        };
+        for later in 1..=3 {
+            p.heads.insert(id + later, head(id + later));
+        }
+        let at = |id, exact| Place { exact, ..head(id) };
+        assert_eq!(p.of_slot(12, id), Some(place(1200, true)));
+        assert_eq!(p.of_slot(12, id + 2), Some(at(id + 2, true)));
+        assert_eq!(p.of_slot(13, id + 2), Some(at(id + 2, false)));
+        assert!(!p.heads.contains_key(&(id + 1)), "a file let go");
     }
 
     /// A record of a log file opens only behind the record it was sealed

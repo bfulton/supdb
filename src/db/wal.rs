@@ -2514,27 +2514,84 @@ impl Wal {
     #[cold]
     #[inline(never)]
     pub(super) fn note_head(dir: &Path, id: u64, seq: u64, synced: bool) -> Result<()> {
-        let Some(v) = vault::under(dir) else {
-            return Ok(());
-        };
+        if let Some(v) = vault::under(dir) {
+            if let Some(head) = Wal::head_of(&v, dir, id, synced)? {
+                v.note_place(seq, head);
+            }
+        }
+        Ok(())
+    }
+
+    /// The place before the first record of the log file `id`, as its
+    /// header says; none for a file of v0.1.0's form.
+    #[cfg(feature = "cipher")]
+    pub(super) fn head_of(
+        v: &vault::Vault,
+        dir: &Path,
+        id: u64,
+        synced: bool,
+    ) -> Result<Option<vault::Place>> {
         let mut head = Vec::new();
         vault::open(Db::wal_path(dir, id))?
             .take(WAL_SEALED_LEN as u64)
             .read_to_end(&mut head)?;
-        if let Sealed::Open(enc, _) = Wal::sealed(&v, id, &head)? {
-            if let Some(link) = enc.link() {
-                let place = vault::Place {
-                    id,
-                    own: Some(link),
-                    at: wal_sealed_len(&enc) as u64,
-                    tag: link,
-                    exact: false,
-                    synced,
-                };
-                v.note_place(seq, place);
+        let Sealed::Open(enc, _) = Wal::sealed(v, id, &head)? else {
+            return Ok(None);
+        };
+        Ok(enc.link().map(|link| vault::Place {
+            id,
+            own: Some(link),
+            at: wal_sealed_len(&enc) as u64,
+            tag: link,
+            exact: false,
+            synced,
+        }))
+    }
+
+    /// Under a cipher, the heads of the log files `ids`, which an open
+    /// found past the one the slot's place is in and before the live one,
+    /// noted for the slots that come to need one of them
+    /// (`vault::Vault::note_head`).
+    #[cfg(feature = "cipher")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_found(dir: &Path, ids: &[u64], synced: &[u64]) -> Result<()> {
+        if let Some(v) = vault::under(dir) {
+            for &id in ids {
+                if let Some(head) = Wal::head_of(&v, dir, id, synced.contains(&id))? {
+                    v.note_head(head);
+                }
             }
         }
         Ok(())
+    }
+
+    /// Under a cipher, this file's own head noted, where the store begins it
+    /// or an open goes on in it.
+    #[inline]
+    pub(super) fn note_begun(&self) {
+        #[cfg(feature = "cipher")]
+        if self.enc.is_some() {
+            self.note_begun_sealed();
+        }
+    }
+
+    #[cfg(feature = "cipher")]
+    #[cold]
+    #[inline(never)]
+    fn note_begun_sealed(&self) {
+        let Some(enc) = self.enc.as_ref() else { return };
+        let Some(link) = enc.link() else { return };
+        if let Some(v) = self.path.parent().and_then(vault::under) {
+            v.note_head(vault::Place {
+                id: self.id,
+                own: Some(link),
+                at: wal_sealed_len(enc) as u64,
+                tag: link,
+                exact: false,
+                synced: self.head_synced,
+            });
+        }
     }
 
     /// The file synced, its held batches written first by the caller

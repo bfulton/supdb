@@ -2585,6 +2585,13 @@ impl Db {
         let mut wal = Wal::open_append(
             &wal_path, wal_id, from, kind, settled, known, after, valid_len,
         )?;
+        #[cfg(feature = "cipher")]
+        if let Some(p) = place {
+            let past = wal_ids.partition_point(|&id| id <= p.id);
+            let found = &wal_ids[past..live_wal.max(past)];
+            Wal::note_found(dir, found, &log_synced)?;
+        }
+        wal.note_begun();
         // So does a live file that holds a header alone: one just made, as
         // in a checkpoint, which holds no log, or one a killed process had
         // made and not yet named durably, which says nothing of it.
