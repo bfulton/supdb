@@ -214,6 +214,7 @@ fn a_scan_of_no_key_answers_none() {
     db.hold_merge_start(true);
     write(&mut db, 7);
     db.seal().unwrap();
+    common::wait_for("the seal's piece", || db.levels().1 > 0);
     write(&mut db, 11);
     assert!(db.levels().1 > 0, "premise: {:?}", db.levels());
     read(&db, "pieces and unsealed keys");
@@ -4106,19 +4107,25 @@ fn a_merge_under_a_cipher_asks_ahead_for_its_cold_inputs() {
 
 /// The envelopes of a store's segments advised as a plain store's mappings
 /// are, by the kernel's own word (`rr` in `VmFlags`): random after a point
-/// read, read around a fault after a scan long enough to read ahead for
-/// (`Options::scan_readahead_bytes`), and so for a segment that lands after
-/// such a scan. An envelope opens advised random (`pager::Back::open`), so a
-/// segment landed in that phase was read a page a fault until the next
-/// switch where the plain store's was read a window a fault; and a long
-/// scan under a cipher is walked a thousand keys at a time
-/// (`Reader::scan_rested`), each walk advised by its own span, which left a
-/// scan of the whole store advised random.
+/// read, and read around a fault once a scan long enough to read ahead for
+/// (`Options::scan_readahead_bytes`) has walked them, a segment that landed
+/// after an earlier such scan among them. A long scan under a cipher is
+/// walked a thousand keys at a time (`Reader::scan_rested`), and each walk
+/// is advised by the whole scan's span.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_segment_landed_after_a_scan_has_its_envelope_advised_as_a_plain_ones() {
     let dir = common::scratch_name("advice-landed");
-    let mut db = Db::create(&dir, under(14)).unwrap();
+    // No limit is read of the platform, under which a stretch of commits
+    // would leave its segments the kernel's advice (`Maint::quiet_look`).
+    let mut db = Db::create(
+        &dir,
+        Options {
+            zpages_inject: Some(std::sync::Arc::new(supdb::ZInject::new())),
+            ..under(14)
+        },
+    )
+    .unwrap();
     fill(&mut db, 20_000);
     // The segments' envelopes mapped now, each with the kernel's advice:
     // `x-` and a token, the ordered indexes' and the form files' carrying
@@ -4189,9 +4196,16 @@ fn a_segment_landed_after_a_scan_has_its_envelope_advised_as_a_plain_ones() {
         landed.iter().any(|(p, _)| !before.contains(p)),
         "no segment's envelope came after the scan: {landed:?}"
     );
+    let came = landed.iter().filter(|(p, _)| !before.contains(p));
     assert!(
-        landed.iter().all(|(_, rr)| !*rr),
-        "a segment landed after the scan is read as the others are: {landed:?}"
+        came.clone().all(|(_, rr)| *rr),
+        "landed, and walked by no scan yet: {landed:?}"
+    );
+    db.scan(b"", usize::MAX, kv(&mut |_k, _v| {})).unwrap();
+    let walked = envelopes();
+    assert!(
+        walked.iter().all(|(_, rr)| !*rr),
+        "a segment landed after the scan is read as the others are: {walked:?}"
     );
     db.read_all(&k(2), vf(&mut |_| {})).unwrap();
     let again = envelopes();
