@@ -1266,6 +1266,47 @@ impl Reader {
 pub(super) const COPY_ENTRY_BYTES: u64 =
     (std::mem::size_of::<[u32; 4]>() + std::mem::size_of::<u32>()) as u64;
 
+/// What building one block's form again is taken to cost, in nanoseconds:
+/// what a fill's builds take each, one and a half to six microseconds over
+/// the suite's stores (`Stats::pass_us` over the blocks built).
+pub(super) const FORM_BUILD_NS: u64 = 4_000;
+/// The writer's wait for the upkeep is worth ending from one part in this
+/// many of its time: under it, giving the forms up gives the writer back
+/// nothing it would notice.
+pub(super) const UNSCANNED_SHARE: u64 = 8;
+
+/// The writer's view of forms kept current for scans that are not coming,
+/// since the store's last scan (`Db::unscanned_look`).
+#[derive(Default)]
+pub(super) struct Unscanned {
+    /// The store's scans (`Shared::scans_all`) at the last look.
+    scans: u64,
+    /// When the look first found the count there, with the time the writer
+    /// had waited for the thread by then (`Upkeep::hold_ns`) and the point
+    /// reads made.
+    since: Option<std::time::Instant>,
+    held: u64,
+    /// `Shared::fault_ns` then.
+    faulted: u64,
+    points: u64,
+    /// The forms asked for since: nothing more to ask until a scan.
+    asked: bool,
+}
+
+/// Whether keeping the forms of `blocks` blocks current has cost more than
+/// it can save. Since the last scan the writer has waited `held`
+/// nanoseconds for the filing and the reads `faulted` on records the forms'
+/// memory keeps out, together what building every form again would take;
+/// and the wait is one somebody notices: a share of the `wall` nanoseconds
+/// gone by (`UNSCANNED_SHARE`), or the faults alone past the building. Up
+/// to there the forms are a bet on the next scan; past it, the scan that
+/// comes builds what it walks for less than the wait has cost already.
+pub(super) fn unscanned_costs(held: u64, faulted: u64, blocks: u64, wall: u64) -> bool {
+    let building = blocks.saturating_mul(FORM_BUILD_NS);
+    let waited = held.saturating_add(faulted);
+    waited >= building && (waited >= wall / UNSCANNED_SHARE || faulted >= building)
+}
+
 /// Whether reads are around: a scan over the store in its life, and no
 /// more than two stores' worth of writes since the last. The upkeep's
 /// hand-over and the idle seals' filing ask it alike.
@@ -1428,6 +1469,59 @@ impl Db {
         }
     }
 
+    /// Whether the forms stand down for want of a scan: point reads have
+    /// come since the last one, so the store is read and not by scans, and
+    /// keeping the forms current has cost the writer and those reads more
+    /// than building them again would (`unscanned_costs`). The thread is asked to give
+    /// them up as a publish that outran it asks (`Db::ask_abandon`), at the
+    /// store's scan count, and files nothing until a scan moves it. A
+    /// stretch with no read at all keeps them: a burst's scans come after
+    /// it. Read at a commit's hand-over, of the waits before it.
+    ///
+    /// A handle the caller holds is what the forms are published for, and a
+    /// published form is copied at the next write into its block; a handle
+    /// that only gets made a rewrite copy a block a write, which held the
+    /// writer for three quarters of its time at three million keys.
+    pub(super) fn unscanned_look(&mut self, keys: usize) -> bool {
+        let scans = self.shared.scans_all();
+        let held = self.shared.upkeep.hold_ns.load(AtomicOrdering::Relaxed);
+        let faulted = self.shared.fault_ns.load(AtomicOrdering::Relaxed);
+        let points =
+            || self.shared.mode_points.load(AtomicOrdering::Relaxed) + self.mode_note.points.get();
+        let u = &self.unscanned;
+        let Some(since) = u.since.filter(|_| u.scans == scans) else {
+            self.unscanned = Unscanned {
+                scans,
+                since: Some(std::time::Instant::now()),
+                held,
+                faulted,
+                points: points(),
+                asked: false,
+            };
+            return false;
+        };
+        if u.asked {
+            return true;
+        }
+        let (held, faulted) = (
+            held.saturating_sub(u.held),
+            faulted.saturating_sub(u.faulted),
+        );
+        let blocks = keys.div_ceil(CACHE_BLOCK) as u64;
+        if !unscanned_costs(held, faulted, blocks, 0)
+            || points() == u.points
+            || !unscanned_costs(held, faulted, blocks, since.elapsed().as_nanos() as u64)
+        {
+            return false;
+        }
+        self.unscanned.asked = true;
+        self.shared.abandon_at.store(scans, AtomicOrdering::Release);
+        self.shared
+            .abandons_unscanned
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        true
+    }
+
     /// The upkeep handed to the thread, or the thread told of a later
     /// commit while it has it, and woken for a batch worth waking it for;
     /// and what the commit does after its barrier decided: see `Hand`.
@@ -1483,8 +1577,9 @@ impl Db {
         } else {
             self.upkeep_since_scan += batch as u64;
         }
-        let reads_around =
-            reads_around(life, self.upkeep_since_scan, keys) && !self.shared.outran();
+        let reads_around = reads_around(life, self.upkeep_since_scan, keys)
+            && !self.shared.outran()
+            && !self.unscanned_look(keys);
         if batch > 0 {
             self.pace_runs.note(scanned, reads_around);
         }
@@ -1884,6 +1979,7 @@ impl Db {
             settle_apply_abandons: ld(&sh.apply_abandons),
             upkeep_abandons: ld(&sh.abandons),
             upkeep_abandons_pinned: ld(&sh.abandons_pinned),
+            upkeep_abandons_unscanned: ld(&sh.abandons_unscanned),
             upkeep_behind_writes: self.upkeep_behind(),
             seal_table_snapshots: sh.snap_on_table.load(AtomicOrdering::Acquire),
             forms_drops: arr(&sh.drop_reasons),
@@ -2367,6 +2463,25 @@ impl Db {
         }
     }
 
+    /// The bytes of forms given up and not yet free, a read's pin holding
+    /// copies of them (`Shared::trim_waiting`): for a test.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn forms_waiting_trim(&self) -> usize {
+        self.shared.trim_waiting.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A test's: the writer has waited `ns` nanoseconds more for the
+    /// upkeep thread, as its holds count (`Db::hold_within`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn add_upkeep_wait(&self, ns: u64) {
+        self.shared
+            .upkeep
+            .hold_ns
+            .fetch_add(ns, AtomicOrdering::Relaxed);
+    }
+
     /// Whether the writes have outrun the upkeep since the last scan:
     /// nothing is filed into forms until a scan comes.
     #[cfg(feature = "testing")]
@@ -2573,5 +2688,47 @@ impl Db {
     #[doc(hidden)]
     pub fn seal_snapshots(&self) -> u64 {
         self.shared.snap_sealed.load(AtomicOrdering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod unscanned_tests {
+    use super::*;
+
+    /// Both terms at their edges: the wait against the building of every
+    /// block's form, and against the writer's own time.
+    #[test]
+    fn the_wait_is_held_to_the_building_and_to_the_writers_time() {
+        let building = 1_000 * FORM_BUILD_NS;
+        let share = building * UNSCANNED_SHARE;
+        let past = share + UNSCANNED_SHARE;
+        // The writer's wait alone, the two together, and the faults alone,
+        // which need no share.
+        for (held, faulted, wall, want) in [
+            (building, 0, building, true),
+            (building - 1, 0, building, false),
+            (building, 0, share, true),
+            (building, 0, past, false),
+            (building - 1, 1, share, true),
+            (building - 1, 1, past, false),
+            (1, building - 1, past, false),
+            (0, building, past, true),
+            (0, building - 1, 0, false),
+        ] {
+            assert_eq!(
+                unscanned_costs(held, faulted, 1_000, wall),
+                want,
+                "{held} {faulted} {wall}"
+            );
+        }
+        assert!(unscanned_costs(u64::MAX, u64::MAX, 1_000, u64::MAX));
+        assert!(!unscanned_costs(1, 1, u64::MAX, 0));
+        // The suite's two shapes at a hundred thousand keys, a mix of
+        // hundred-write commits and a rewrite beside a reader, by the wait
+        // and the time each took.
+        let blocks = 100_000u64.div_ceil(CACHE_BLOCK as u64);
+        let ms = 1_000_000;
+        assert!(!unscanned_costs(9 * ms, 0, blocks, 200 * ms));
+        assert!(unscanned_costs(42 * ms, 0, blocks, 181 * ms));
     }
 }

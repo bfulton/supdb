@@ -781,6 +781,8 @@ impl Reader {
             raw_rewarm_files: get(&ev.raw_rewarm_files),
             raw_rewarm_bytes: get(&ev.raw_rewarm_bytes),
             raw_rewarm_short: get(&ev.raw_rewarm_short),
+            refills: get(&ev.refills),
+            refill_left: get(&ev.refill_left),
             raw_settles: get(&ev.raw_settles),
             raw_settle_ms: get(&ev.raw_settle_ms),
             raw_maps: get(&ev.raw_maps),

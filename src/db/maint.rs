@@ -483,6 +483,7 @@ impl Maint {
             || sh.z_redrop_owe.load(AtomicOrdering::Acquire)
             || sh.z_finish_live.load(AtomicOrdering::Acquire) != 0
             || sh.retired_heads.len() > 0
+            || sh.refill_due.load(AtomicOrdering::Acquire)
         {
             return false;
         }
@@ -1173,6 +1174,11 @@ impl Maint {
             z_census_on: false,
             z_census_last: ZCensusSums::default(),
             z_census_refaults: None,
+            z_refill: 0,
+            z_refill_came: None,
+            z_kept: (0, std::time::Duration::ZERO),
+            z_kept_scans: 0,
+            z_waited: 0,
             z_census_slots: Vec::new(),
             z_want_build: false,
             z_sampling: None,

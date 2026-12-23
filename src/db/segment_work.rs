@@ -1379,6 +1379,18 @@ pub(super) struct Maint {
     pub(super) z_census_on: bool,
     pub(super) z_census_last: ZCensusSums,
     pub(super) z_census_refaults: Option<u64>,
+    /// The pages of forms given up whose room the page cache has yet to
+    /// fill (`Maint::z_refilling`).
+    pub(super) z_refill: u64,
+    /// The step that last had a page of them come, none until the next one.
+    pub(super) z_refill_came: Option<std::time::Duration>,
+    /// The upkeep's passes and the first step that read the count there,
+    /// and the store's scans at the last step
+    /// (`Maint::z_faults_are_the_caches`).
+    pub(super) z_kept: (u64, std::time::Duration),
+    pub(super) z_kept_scans: u64,
+    /// `ZCensusSums::waited` then.
+    pub(super) z_waited: u64,
     pub(super) z_census_slots: Vec<u64>,
     /// Whether the last decision wanted builds (`Decision::build`); the
     /// sample job in flight, with the generation it was started at and
@@ -1637,8 +1649,19 @@ pub(super) struct ZCensusSums {
     pub(super) fwall: u64,
     pub(super) fcpu: u64,
     pub(super) fflt: u64,
+    pub(super) cwait: u64,
     pub(super) mixed: u64,
     pub(super) skeys: u64,
+}
+
+impl ZCensusSums {
+    /// What the reads and scans have waited on their faults, nanoseconds:
+    /// their busy wall less their CPU.
+    pub(super) fn waited(&self) -> u64 {
+        self.fwall
+            .saturating_sub(self.fcpu)
+            .saturating_add(self.cwait)
+    }
 }
 
 impl std::ops::Deref for Maint {
@@ -1708,6 +1731,7 @@ impl Shared {
         if end != QuietEnd::Nothing {
             IdleCounts::add(&self.idle.quiet_sweeps);
         }
+        self.trim_swept();
         end
     }
 }
