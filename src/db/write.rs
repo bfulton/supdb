@@ -1620,8 +1620,8 @@ impl Db {
             // and a cut that lost the removal would bring the run back
             // inside them, as it would a log past the end of history.
             if run.is_empty() {
-                vault::remove_file(&tmp)?;
-                vault::sync_dir(dir)?;
+                vault::remove_emptied(&tmp)?;
+                Db::sync_names(dir)?;
                 break;
             }
             let held = heard.iter().position(|(n, _)| tmp.ends_with(n));

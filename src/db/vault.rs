@@ -5819,6 +5819,16 @@ impl File {
         }
     }
 
+    /// The names the file has in its filesystem; none for a file of a
+    /// store's data file, whose table holds it.
+    pub(crate) fn links(&self) -> Result<Option<u64>> {
+        use std::os::unix::fs::MetadataExt;
+        match self.kept() {
+            Kept::Os(f) => Ok(Some(f.metadata()?.nlink())),
+            Kept::Ext(_) => Ok(None),
+        }
+    }
+
     /// The file's length: `File::metadata`'s.
     #[inline]
     pub(crate) fn len(&self) -> Result<u64> {
@@ -7347,6 +7357,24 @@ fn unguard(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The file at `path`, which holds what the store's history does not,
+/// emptied and synced and then removed: its name may come back at a power
+/// cut that loses the removal, and holds nothing then. One that has another
+/// name than its guard is removed as it stands, since its bytes are that
+/// name's too: a copy of the store made by links.
+#[cold]
+#[inline(never)]
+pub(crate) fn remove_emptied(path: &Path) -> Result<()> {
+    unguard(path)?;
+    let f = open_write(path)?;
+    if f.links()? == Some(1) {
+        f.set_len(0)?;
+        f.sync_data()?;
+    }
+    drop(f);
+    remove_file(path)
+}
+
 /// `std::fs::rename`.
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     door("renames a file");
@@ -8569,6 +8597,26 @@ pub(crate) mod tests {
         let e = e.expect("mapped a file that may not be read");
         assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
         assert!(!e.to_string().contains(MAPS), "{e}");
+    }
+
+    /// `remove_emptied` takes the bytes of a file with one name, which a
+    /// handle still open on it reads as gone, and leaves those of a file
+    /// something else names too: a copy of the store made by links.
+    #[test]
+    fn a_file_removed_emptied_keeps_the_bytes_another_name_holds() {
+        let p = std::env::temp_dir().join(format!("supdb-next-emptied-{}", std::process::id()));
+        let kept = p.with_extension("kept");
+        std::fs::write(&p, b"bytes").unwrap();
+        let held = std::fs::File::open(&p).unwrap();
+        remove_emptied(&p).unwrap();
+        assert!(!p.exists());
+        assert_eq!(held.metadata().unwrap().len(), 0, "one name: emptied");
+        std::fs::write(&p, b"bytes").unwrap();
+        std::fs::hard_link(&p, &kept).unwrap();
+        remove_emptied(&p).unwrap();
+        assert!(!p.exists());
+        assert_eq!(std::fs::read(&kept).unwrap(), b"bytes", "another's");
+        std::fs::remove_file(&kept).unwrap();
     }
 
     /// A name past what a directory takes stands there under its kind,

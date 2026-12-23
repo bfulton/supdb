@@ -189,6 +189,7 @@ const DOOR: &[&str] = &[
     "Linked",
     "takes_no_link",
     "remove_file",
+    "remove_emptied",
     "remove_dir",
     "names",
     "len",

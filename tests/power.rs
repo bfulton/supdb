@@ -7887,6 +7887,196 @@ fn killed_past_a_loose_rotation(
     (c, live)
 }
 
+/// A log file or a run that stands past where the history ends is emptied
+/// and synced before an open removes it, so that a removal no sync of the
+/// directory covered brings back a name with nothing under it: here the
+/// open's sync of the directory behind the removal fails, every later one is
+/// taken as not made, and a cut after the next life's commits brings the
+/// name back. With its bytes, the next open would read them as the store's
+/// past, or refuse them where they begin inside the numbers the new commits
+/// took.
+#[test]
+fn what_an_open_removes_past_the_historys_end_comes_back_empty() {
+    for (name, run) in [("dead-log-back", false), ("dead-run-back", true)] {
+        let opts = Options {
+            recycle_wal: false,
+            run_spare: false,
+            direct_ingest: run,
+            direct_puts: run,
+            seal_bytes: if run { 256 << 10 } else { 64 << 10 },
+            seal_rotates_wal: false,
+            ..common::files(every(u32::MAX))
+        };
+        let of = if run { "direct-" } else { "wal-" };
+        let k = |i: usize| format!("k{i:06}").into_bytes();
+        let batch = |db: &mut Db, c: usize| {
+            for i in c * 20..(c + 1) * 20 {
+                db.append(&k(i), &[7; 100]);
+            }
+            db.commit().unwrap();
+        };
+        let files = |d: &Path| -> Vec<String> {
+            names(d).into_iter().filter(|n| n.starts_with(of)).collect()
+        };
+        // Two runs, or three log files, none synced, and the first cut
+        // short: the log goes on in the file after it, and the one after
+        // that is dead.
+        let want = if run { 2 } else { 3 };
+        let made = scratch(&format!("{name}-made"));
+        let mut db = Db::create(&made, opts.clone()).unwrap();
+        db.hold_seal_landing(true);
+        let mut n = 0;
+        let mut past = 0;
+        while past < 3 {
+            assert!(n < 4000, "{name}: premise: {want} files");
+            batch(&mut db, n);
+            n += 1;
+            past += usize::from(files(&made).len() == want);
+        }
+        db.crash();
+        let mut found = files_of(&made);
+        let all = files(&made);
+        assert_eq!(all.len(), want, "{name}: premise: {all:?}");
+        let dead = all[want - 1].clone();
+        let cut = &mut found.iter_mut().find(|(f, _)| *f == all[0]).unwrap().1;
+        cut.truncate(cut.len() / 2);
+        let _ = std::fs::remove_dir_all(&made);
+
+        let d = scratch(name);
+        let s = cutfs::watch(&[&d]);
+        lay(&d, &found);
+        s.restore(Mode::Drop);
+        let gone_by = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen, of_dead, mut armed) = (gone_by.clone(), dead.clone(), true);
+        s.fault(Box::new(move |w, p| {
+            if w == "unlink" && named(p, &of_dead) {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let hit = armed && a_dir_sync(w, p) && seen.load(std::sync::atomic::Ordering::SeqCst);
+            armed &= !hit;
+            hit.then_some(libc::EIO)
+        }));
+        let after = gone_by.clone();
+        s.skip(Box::new(move |w, p| {
+            a_dir_sync(w, p) && after.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+        assert_eq!(s.faults(), 1, "{name}: premise: {e}");
+        assert!(!d.join(&dead).exists(), "{name}: premise: removed");
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        let holds = |db: &Db, i: usize| read_vec(db, &k(i)) == [[7; 100]];
+        let kept = (0..n * 20).take_while(|&i| holds(&db, i)).count();
+        assert!(kept > 0 && kept < n * 20, "{name}: premise: {kept}");
+        // A key below them all, so that the commit goes to the log.
+        db.append(b"a", b"after");
+        db.commit().unwrap();
+        db.sync().unwrap();
+        s.cut_now();
+        gone(db, &opts);
+        s.restore(Mode::Drop);
+        drop(s);
+        assert_eq!(
+            std::fs::metadata(d.join(&dead)).map(|m| m.len()).ok(),
+            Some(0),
+            "{name}: {dead} came back with nothing under it"
+        );
+        let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(read_vec(&db, b"a"), [b"after"], "{name}: the synced commit");
+        for i in 0..n * 20 {
+            assert_eq!(holds(&db, i), i < kept, "{name}: key {i} of {kept} kept");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The note of a range an open took (`cov-`) is made durable, and its name,
+/// before an open removes the run's temp name on its word: it may be what an
+/// open killed before the note's sync left, and torn at a power cut with the
+/// temp name gone it refuses the store. The kill is an open whose sync of
+/// the directory behind the note fails, the note's own sync taken as not
+/// made; without the mark that open leaves, as a kill leaves none, and with
+/// it, where the failed sync dropped the note's name and only an entry made
+/// anew reaches the device.
+#[test]
+fn a_ranges_note_is_durable_before_the_runs_temp_name_goes() {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let opts = Options {
+        direct_ingest: true,
+        direct_puts: true,
+        run_spare: false,
+        seal_bytes: 1 << 20,
+        ..common::files(base())
+    };
+    for marked in [false, true] {
+        for seed in 0..12 {
+            let tag = &format!("cov-unsynced-{marked}-{seed}");
+            let d = scratch(tag);
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            for i in 0..400 {
+                db.put(&key(i), &[7; 100]);
+            }
+            db.commit().unwrap();
+            db.crash();
+            let noted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (seen, mut armed) = (noted.clone(), true);
+            s.fault(Box::new(move |w, p| {
+                if w == "fdatasync" && named(p, "cov-") {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let hit =
+                    armed && a_dir_sync(w, p) && seen.load(std::sync::atomic::Ordering::SeqCst);
+                armed &= !hit;
+                hit.then_some(libc::EIO)
+            }));
+            let first = noted.clone();
+            s.skip(Box::new(move |w, p| {
+                named(p, "cov-") && w == "fdatasync"
+                    || a_dir_sync(w, p) && first.load(std::sync::atomic::Ordering::SeqCst)
+            }));
+            assert!(Db::open(&d, opts.clone()).is_err(), "{tag}: premise");
+            assert_eq!((s.faults(), s.skipped() > 0), (1, true), "{tag}: premise");
+            let has = |p: &str| names(&d).iter().any(|n| n.starts_with(p));
+            assert!(has("cov-") && has("direct-"), "{tag}: {:?}", names(&d));
+            assert!(d.join("dir-lost").exists(), "{tag}: the mark");
+            if !marked {
+                std::fs::remove_file(d.join("dir-lost")).unwrap();
+            }
+            s.skip(Box::new(|_, _| false));
+            let mut db = Db::open(&d, opts.clone()).expect(tag);
+            let anew = s
+                .trail()
+                .iter()
+                .any(|l| l.contains(" rename ") && l.contains("/cov-"));
+            assert!(!has("direct-"), "{tag}: premise: the temp name is gone");
+            db.put(b"a", b"after");
+            db.commit().unwrap();
+            db.sync().unwrap();
+            s.cut_now();
+            gone(db, &opts);
+            s.restore(if seed == 0 {
+                Mode::Drop
+            } else {
+                Mode::Tear(seed)
+            });
+            drop(s);
+            if marked && !anew {
+                for n in names(&d).iter().filter(|n| n.starts_with("cov-")) {
+                    std::fs::remove_file(d.join(n)).unwrap();
+                }
+            }
+            let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert!(
+                (0..400).all(|i| read_vec(&db, &key(i)) == [[7; 100]]),
+                "{tag}: every commit"
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// An open whose own sync of the directory fails leaves a mark that says so
 /// (`dir-lost`), and the next open makes each log file's name anew before it
 /// rests on a sync of the directory. The kernel answers a sync asked again
