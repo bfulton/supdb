@@ -263,6 +263,9 @@ impl Db {
         // fails (`put_back`): the directory is left as the creation found
         // it, the first slot included. Ok would claim a durable store whose
         // slot's or directory's sync failed.
+        // The count of the tables' bytes, which a cipher's cache gives way to
+        // under a stated budget (`StoreCipher::within`).
+        let tables: std::sync::Arc<AtomicUsize> = Default::default();
         let mut lock = None;
         #[cfg(feature = "cipher")]
         let mut held = None;
@@ -295,6 +298,7 @@ impl Db {
                 Encryption::Cipher(cipher) => {
                     lock = Some(go_ahead(dir)?);
                     cipher_controller(&mut opts);
+                    let cipher = cipher.within(opts.memory_budget, &tables);
                     held = Some(vault::Vault::create(dir, &cipher)?);
                 }
             }
@@ -413,7 +417,7 @@ impl Db {
             let platform = Platform::Read(&reading);
             let block_pool: TablePool = (
                 opts.block_pool(platform),
-                Some(Default::default()),
+                Some(tables),
                 opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
             );
             let mean_key_bytes = 0;
@@ -1058,6 +1062,9 @@ impl Db {
             Encryption::Cipher(c) => c.expected().map(|mark| mark.seq()),
             _ => None,
         };
+        // The count of the tables' bytes, which a cipher's cache gives way to
+        // under a stated budget (`StoreCipher::within`).
+        let tables: std::sync::Arc<AtomicUsize> = Default::default();
         let held = match std::mem::take(&mut opts.encryption) {
             Encryption::None => {
                 dirkey::refuse_locked(dir)?;
@@ -1076,6 +1083,7 @@ impl Db {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
+                let cipher = cipher.within(opts.memory_budget, &tables);
                 Some(vault::Vault::open(dir, &cipher)?)
             }
         };
@@ -1847,7 +1855,7 @@ impl Db {
         let platform = Platform::Read(&reading);
         let block_pool: TablePool = (
             opts.block_pool(platform),
-            Some(Default::default()),
+            Some(tables),
             opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
         );
         // The one writer's table whatever the store shares: the replay

@@ -409,7 +409,9 @@ impl StoreCipher {
     /// group's limit or the machine's) less what the process itself
     /// holds, less a margin, read again as the store runs, shared between
     /// the stores of the process that follow it, and sixty-four mebibytes
-    /// at least. Plaintext the store holds is memory the kernel cannot
+    /// at least; or, where the caller states the memory
+    /// (`Options::memory_budget`), what that leaves beside the store's
+    /// tables and its block cache's share. Plaintext the store holds is memory the kernel cannot
     /// take back, where a store in the clear's page cache gives way to
     /// whatever the process allocates, so the store gives way itself: its
     /// cache shrinks as the process grows and grows as it shrinks. A size
@@ -448,6 +450,21 @@ impl StoreCipher {
         room: impl Fn(u64) -> Option<u64> + Send + Sync + 'static,
     ) -> StoreCipher {
         self.room = Some(Arc::new(room));
+        self
+    }
+
+    /// The cipher of a store whose caller states its memory
+    /// (`Options::memory_budget`), `tables` the count of its tables' bytes:
+    /// where neither a size nor a room is set, the cache's room is the
+    /// statement's (`stated_room`), and the platform is not read for it.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn within(mut self, memory: Option<u64>, tables: &Arc<AtomicUsize>) -> StoreCipher {
+        if let (Some(memory), None, None) = (memory, self.cache, &self.room) {
+            let tables = tables.clone();
+            self.room = Some(Arc::new(move |_| {
+                Some(stated_room(memory, tables.load(Ordering::Relaxed) as u64))
+            }));
+        }
         self
     }
 
@@ -2038,6 +2055,21 @@ fn trace_room(slack: i64) {
         }
     }
     eprintln!("{line}");
+}
+
+/// What the plaintext of a store whose caller states `memory` for it may
+/// hold with `tables` bytes in its tables: the statement less the twentieth
+/// left for the kernel's own (`zselect::Budget::stated`), the block cache's
+/// eighth and the tables, and an eighth at least, under which a store
+/// reads at the rate of its misses.
+#[cfg(feature = "cipher")]
+fn stated_room(memory: u64, tables: u64) -> u64 {
+    let b = super::zselect::Budget::stated(memory);
+    let eighth = b.limit / 8;
+    b.budget
+        .saturating_sub(eighth)
+        .saturating_sub(tables)
+        .max(eighth)
 }
 
 /// The least a cache that follows the platform's room is given: sixty-four

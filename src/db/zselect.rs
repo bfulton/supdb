@@ -2682,6 +2682,20 @@ impl Budget {
         }
     }
 
+    /// The budget of a caller who states the memory
+    /// (`Options::memory_budget`), nothing charged against it: a twentieth
+    /// left for the kernel's own and none of the margin's least, which is
+    /// for a limit the process shares with what the store does not see and
+    /// would leave a small statement no page. No statement is past what a
+    /// signed count holds, which the rooms are taken in.
+    pub fn stated(limit: u64) -> Budget {
+        let limit = limit.min(i64::MAX as u64);
+        Budget {
+            budget: limit - limit / 20,
+            ..Budget::of(limit, 0, None)
+        }
+    }
+
     /// The budget with the group's file pages read beside it.
     pub fn with_cache(self, cache: Option<u64>) -> Budget {
         Budget { cache, ..self }
@@ -3229,6 +3243,23 @@ mod tests {
             Some(4096 * 1024)
         );
         assert_eq!(parse_status_rss_anon("Name:\tx\n"), None);
+    }
+
+    /// A stated budget leaves room at both ends of what can be stated: the
+    /// rooms are signed differences, which a budget past a signed count
+    /// turned negative, and a statement under the margin's least left none.
+    #[test]
+    fn a_stated_budget_leaves_room_however_large_or_small() {
+        for stated in [u64::MAX, i64::MAX as u64, 1 << 40, 64 << 20, 10 << 20, 100] {
+            let b = Budget::stated(stated);
+            assert!(
+                i64::try_from(b.budget).is_ok_and(|n| n > 0),
+                "{stated}: {b:?}"
+            );
+            assert!(b.budget >= b.limit / 20 * 19 && b.budget < b.limit, "{b:?}");
+            assert_eq!((b.anon, b.refaults, b.slack()), (0, None, None));
+        }
+        assert_eq!(Budget::stated(0).budget, 0);
     }
 
     #[test]

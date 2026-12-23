@@ -2013,7 +2013,8 @@ impl Db {
 
     /// `Options::scan_cache_auto` resolved: zero where the store has a
     /// budget of its own or none at all, else as given or an eighth of the
-    /// memory available, and zero where that cannot be read.
+    /// memory available, and zero, which is no budget, where that cannot be
+    /// read and nowhere else.
     pub(super) fn resolve_auto_cache(opts: &Options, platform: Platform<'_>) -> usize {
         if !opts.scan_cache_auto() || opts.scan_cache_bytes > 0 || !opts.scan_block_cache {
             return 0;
@@ -2021,7 +2022,9 @@ impl Db {
         if opts.scan_cache_auto_bytes() > 0 {
             return opts.scan_cache_auto_bytes();
         }
-        platform.budget(opts).map_or(0, |b| (b.limit / 8) as usize)
+        platform
+            .budget(opts)
+            .map_or(0, |b| ((b.limit / 8) as usize).max(1))
     }
 
     /// `Options::upkeep_keep_bytes` resolved: as given, or an eighth of
