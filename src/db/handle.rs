@@ -117,8 +117,9 @@ pub struct Reader {
     /// `depth` carries `MOVED` while one is here.
     pub(super) moved: std::cell::Cell<Option<View>>,
     /// What each operation that began under `moved` put aside to read
-    /// under it: the depth it began at and what the handle read under
-    /// there, taken back at its end.
+    /// under it: the calls in progress where it began (`cursors`) and what
+    /// the handle read under there, taken back at its end, whether that is
+    /// a nested one's or the handle's last (`leave_marked`).
     pub(super) moved_under: std::cell::RefCell<Vec<(u32, View)>>,
     /// The cursors of this handle that stand (`Reader::cursor`), each one
     /// of the operations `depth` counts. A cursor holds its copies and
@@ -2073,15 +2074,17 @@ impl<'a> Entered<'a> {
 
 /// How much deeper than a read one of the writer's own operations stands
 /// in `Reader::depth` (`Reader::enter_writer`): above any depth reads
-/// nested in callbacks and cursors left standing reach (`CURSORS_MOST`).
-pub(super) const WRITER_OP: u32 = 1 << 28;
+/// nested in callbacks and cursors left standing reach (`CURSORS_MOST`),
+/// and as far under the marks (`MARKS`) as thirty-one of them nested, a
+/// carry into a mark being read as one: a commit that seals is two deep.
+pub(super) const WRITER_OP: u32 = 1 << 24;
 
 /// The depth past which a handle is given no further cursor: cursors take
 /// no stack, and one forgotten takes nothing at all, so their number has no
 /// other bound under `WRITER_OP`. Under every mark, so that a cursor's
 /// making asks for a mark and for this in one compare
 /// (`Reader::cursor_made`).
-pub(super) const CURSORS_MOST: u32 = 1 << 27;
+pub(super) const CURSORS_MOST: u32 = 1 << 23;
 
 /// The bit `Reader::depth` carries while the handle's caller has moved
 /// what its reads see from inside one of its operations
