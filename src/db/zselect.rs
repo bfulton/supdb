@@ -639,6 +639,25 @@ pub fn conversion_room(budget: u64, other: u64) -> (u64, u64) {
     )
 }
 
+/// What `pieces` bytes of level-0 pieces lying over partition `at` of
+/// `parts` are taken to hold of the cache: all of them where the partition
+/// is read, a byte, at or over the parts' mean, and that share of them where
+/// it is read less, since nothing brings in the pieces of a partition nobody
+/// reads -- the deletes of a range that is gone from the reads with it,
+/// charged whole, left the forms still read no room. Reads that say nothing
+/// yet charge them whole.
+pub fn beside(pieces: u64, at: usize, parts: &[FormPart]) -> u64 {
+    let bytes = |p: &FormPart| p.bytes(p.stride) as f64;
+    let touches: f64 = parts.iter().map(|p| p.touches).sum();
+    let mean = touches / parts.iter().map(bytes).sum::<f64>().max(1.0);
+    let own = parts[at].touches / bytes(&parts[at]).max(1.0);
+    if own < mean {
+        (pieces as f64 * (own / mean)) as u64
+    } else {
+        pieces
+    }
+}
+
 /// Whether a saving of `gain` on a cost of `cost` is one: more than the
 /// rounding two sums of the same terms in another order differ by.
 fn pays(gain: f64, cost: f64) -> bool {
@@ -4317,6 +4336,29 @@ mod tests {
             ..d
         };
         assert_eq!(quiet.levels(), quiet);
+    }
+
+    /// A partition's pieces are charged as it is read (`beside`): whole at
+    /// the parts' mean and over it, in its share under it, not at all where
+    /// nobody reads it, and whole while no partition is read.
+    #[test]
+    fn a_partitions_pieces_are_charged_as_it_is_read() {
+        let part = |stride_bytes: u64, touches: f64| FormPart {
+            stride: true,
+            can_stride: true,
+            block_bytes: 1,
+            stride_bytes,
+            touches,
+        };
+        let parts = [part(100, 0.0), part(100, 50.0), part(200, 150.0)];
+        assert_eq!(beside(1000, 0, &parts), 0);
+        assert_eq!(beside(1000, 1, &parts), 1000, "at the mean, 200 of 400");
+        assert_eq!(beside(1000, 2, &parts), 1000);
+        let parts = [part(300, 75.0), part(100, 125.0)];
+        assert_eq!(beside(1000, 0, &parts), 500, "at half the mean");
+        let still = [part(100, 0.0), part(0, 0.0)];
+        assert_eq!(beside(1000, 0, &still), 1000);
+        assert_eq!(beside(1000, 1, &still), 1000);
     }
 
     /// Every priced move with what it would save or lose

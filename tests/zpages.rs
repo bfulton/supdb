@@ -22428,6 +22428,62 @@ fn a_conversions_file_is_dropped_as_it_is_written_and_asked_back() {
     }
 }
 
+/// The pieces over a range nobody reads any more take no room from the
+/// partitions that are read. Every key past the first two partitions is
+/// written over and then deleted, all of it standing in pieces no merge has
+/// taken, and the keys left are read under a budget that holds their two
+/// partitions in either form and less than the pieces: those two are moved
+/// into the stride form, and no other.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_pieces_over_a_range_nobody_reads_leave_the_forms_their_room() {
+    let (dir, mut db, model, inject, _) = convert_store_with(
+        "auto-convert-deleted-range",
+        ZStride::Chosen,
+        true,
+        |o| o.l0_trigger = 64,
+    );
+    let mut kept = keys_of_partition(&db, &model, 0);
+    kept.extend(keys_of_partition(&db, &model, 1));
+    let gone: Vec<Vec<u8>> = model
+        .keys()
+        .filter(|k| *k > kept.last().unwrap())
+        .cloned()
+        .collect();
+    let budget = 3 * db.zpage_heat()[0].file_bytes.max(400 << 10);
+    let mut written = 0u64;
+    while written < 2 * budget {
+        for k in &gone {
+            db.put(k, &[7; 100]);
+            written += 100;
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+    for k in &gone {
+        db.delete(k);
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let merges = db.seal_waits().merges;
+    inject.set_budget(budget);
+    let c0 = db.zpage_counts();
+    let moved = convert_alike_until(&db, &kept, 60, |c| {
+        c.stride_converts >= c0.stride_converts + 2
+    });
+    let c = db.zpage_counts();
+    assert!(
+        moved,
+        "the partitions read are moved in: {c:?} {:?}",
+        strides(&db)
+    );
+    let s = strides(&db);
+    assert!(s[0] && s[1] && !s[2..].contains(&true), "{s:?}");
+    assert_eq!(db.seal_waits().merges, merges, "the pieces stood throughout");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A conversion in flight is priced as made
 /// (`Options::zpages_stride_convert`, `Maint::z_convert_look`): the looks
 /// beside its build model its partition in the form it is going to and
