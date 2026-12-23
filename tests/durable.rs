@@ -20851,6 +20851,53 @@ fn a_rollback_counts_the_greatest_key_only_where_its_batch_raised_it() {
     }
     assert_eq!(db.seal_waits().max_key_counts, from);
     assert_eq!(whole(&db).len(), 111);
+
+    // What a run cut leaves is its last commit's key, over which alone the
+    // next one opens: a key below it goes the hashed way.
+    db.append(b"zz-10", b"kept");
+    db.append(b"zz-20", b"kept");
+    db.commit().unwrap();
+    db.append(b"zz-30", b"dropped");
+    db.rollback().unwrap();
+    db.append(b"zz-15", b"kept");
+    db.commit().unwrap();
+    assert!(
+        db.run_attends().is_none(),
+        "a run under a key the store holds"
+    );
+    db.flush().unwrap();
+    // And a batch that raised it from a hashed table, made again, is no bar
+    // to a run of keys it named.
+    db.put(b"a-first", b"dropped");
+    db.append(b"zz-90", b"dropped");
+    let made = db.seal_waits().tables_remade;
+    db.rollback().unwrap();
+    assert_eq!(db.seal_waits().tables_remade, made + 1, "premise");
+    db.append(b"zz-50", b"kept");
+    db.commit().unwrap();
+    assert!(
+        db.run_attends().is_some(),
+        "a run at a key above the store's"
+    );
+    db.close().unwrap();
+
+    // A run dropped whole leaves what stood before it: over one partition,
+    // where a run may open at any key above the greatest.
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, base()).unwrap();
+    db.append(b"b", b"kept");
+    db.append(b"m", b"kept");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.append(b"z", b"dropped");
+    db.rollback().unwrap();
+    db.append(b"f", b"kept");
+    db.commit().unwrap();
+    assert!(
+        db.run_attends().is_none(),
+        "a run under a key the store holds"
+    );
+    assert_eq!(whole(&db).len(), 3);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
