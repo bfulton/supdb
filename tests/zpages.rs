@@ -5113,11 +5113,14 @@ fn check_long_scan(db: &Db) {
 
 /// A phase that changes between a segment's open by the segment work and
 /// its publish reaches the segment: the change walked a state without it,
-/// and the publish holds what it opened to the phase as it then stands,
-/// either way round.
+/// and the publish holds what it opened to the phase as it then stands.
+/// Every open here is followed by a change, so the last segment opened for
+/// any publish stands against the phase it is published in, whichever of
+/// the store's publishes made the segments the test reads.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_segment_opened_as_the_phase_changes_is_advised_by_the_phase_it_is_published_in() {
+    const OPENS: u64 = 1 << 20;
     let dir = scratch("advice-at-open");
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     let mut db = Db::create(
@@ -5130,18 +5133,80 @@ fn a_segment_opened_as_the_phase_changes_is_advised_by_the_phase_it_is_published
     )
     .unwrap();
     for turn in 0..4 {
-        let random = db.advice_random();
-        inject.switch_at_open();
+        inject.switch_at_open(OPENS);
         ordered_load(&mut db, 3000, 0xAD73 + turn);
         db.settle().unwrap();
-        assert_eq!(db.advice_random(), !random, "premise: switched at an open");
+        let left = inject
+            .open_switches
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert!(left < OPENS, "premise: a phase switched at an open");
         let segments = advised(&dir, ".sup");
         assert!(segments.len() >= 2, "{segments:?}");
         assert!(
-            segments.iter().all(|&r| r != random),
-            "turn {turn}: from random {random}: {segments:?}"
+            segments.iter().all(|&r| r == db.advice_random()),
+            "turn {turn}: in a phase of random {}: {segments:?}",
+            db.advice_random()
         );
     }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A phase changed by a reader that holds a snapshot reaches the segments
+/// published since it was taken, which the state it reads does not name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_phase_a_snapshots_reader_changes_reaches_the_segments_published_since() {
+    let dir = scratch("advice-snapshot");
+    let mut db = Db::create(
+        &dir,
+        forced_files(|o| {
+            o.zpages = ZPages::Off;
+            o.partition_bytes = Some(160 << 10);
+        }),
+    )
+    .unwrap();
+    let model = ordered_load(&mut db, 3000, 0xAD74);
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    r.snapshot();
+    // Every key written again: the merge makes segments of its own.
+    let before = common::store_paths(&dir);
+    ordered_load(&mut db, 3000, 0xAD75);
+    db.settle().unwrap();
+    let live: Vec<PathBuf> = common::store_paths(&dir)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "sup") && !before.contains(p))
+        .collect();
+    assert!(!live.is_empty(), "premise: segments the snapshot lacks");
+    let of_live = || -> Vec<bool> {
+        common::mappings_advised_random(&dir.to_string_lossy())
+            .into_iter()
+            .filter(|(p, _)| live.iter().any(|l| l.to_string_lossy() == p.as_str()))
+            .map(|(_, random)| random)
+            .collect()
+    };
+    for random in [true, false, true] {
+        if random {
+            let key = model.keys().next().unwrap();
+            assert!(r.count(key).unwrap() > 0);
+        } else {
+            let seen = r.scan(b"", 3000, |_, _| {}).unwrap();
+            assert!(seen >= 3000, "{seen}");
+        }
+        assert_eq!(
+            r.advice_random(),
+            random,
+            "premise: the phase is the reader's"
+        );
+        let segments = of_live();
+        assert_eq!(segments.len(), live.len(), "{segments:?}");
+        assert!(
+            segments.iter().all(|&a| a == random),
+            "{random}: {segments:?}"
+        );
+    }
+    drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

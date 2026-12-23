@@ -10518,14 +10518,15 @@ impl ZInject {
         self.drop_skips.store(drops, Ordering::Release);
     }
 
-    /// The next open of a segment by the segment work is given the advice
-    /// of the store's phase, and the phase then switched before the segment
-    /// is published, as a read of the other kind between the two does.
-    pub fn switch_at_open(&self) {
-        self.open_switches.store(1, Ordering::Release);
+    /// The next `opens` opens of a segment by the segment work are each
+    /// given the advice of the store's phase, and the phase then switched
+    /// before the segment is published, as a read of the other kind between
+    /// the two does.
+    pub fn switch_at_open(&self, opens: u64) {
+        self.open_switches.store(opens, Ordering::Release);
     }
 
-    /// Whether this open is the one (`switch_at_open`).
+    /// Whether this open is one of them (`switch_at_open`).
     pub(super) fn switches_at_open(&self) -> bool {
         take_one(&self.open_switches)
     }

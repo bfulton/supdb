@@ -2786,7 +2786,7 @@ impl Reader {
         }
         drop(half);
         let _e = self.entered();
-        self.forms_drop_all();
+        self.forms_drop_all(false);
     }
 
     /// Whether this handle holds its upkeep: false only for the writer's
