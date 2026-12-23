@@ -20765,6 +20765,42 @@ fn a_snapshot_held_beside_rollbacks_keeps_no_table() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A table made again without a dropped batch keeps the one it replaced for
+/// no look of the upkeep's, which has no form to carry over it.
+#[test]
+fn a_table_made_again_is_kept_for_no_look() {
+    let d = scratch("dur-contract-remade-look");
+    let mut db = Db::create(&d, base()).unwrap();
+    for i in 0..5_000u32 {
+        db.append(format!("m-{i:05}").as_bytes(), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.append(b"k", b"one");
+    db.commit().unwrap();
+    let want = whole(&db);
+    let made = db.seal_waits().tables_remade;
+    for i in 0..10u32 {
+        db.put(format!("z-{i}").as_bytes(), &[b'x'; 4000]);
+        db.put(b"m-00100", b"dropped");
+        db.rollback().unwrap();
+        assert_eq!(db.stats().replaced_kept, 0, "after {i}");
+    }
+    assert!(db.seal_waits().tables_remade > made + 5, "premise");
+    db.append(b"l", b"two");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    let mut want = want;
+    want.insert(b"l".to_vec(), vec![b"two".to_vec()]);
+    assert_eq!(
+        whole(&db),
+        want,
+        "and the forms made after read no dropped write"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Where what dropped batches left outweighs the table, one table is made
 /// again and no other while a reader keeps the one it replaced.
 #[test]

@@ -2447,6 +2447,11 @@ impl Db {
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
         self.drop_blocks_for(10);
+        // The upkeep's look is forgotten with the forms, so that no publish
+        // keeps the tables this makes again for it (`State::replaced`).
+        self.shared
+            .upkeep_lives
+            .store(u64::MAX, AtomicOrdering::Relaxed);
         self.set_mem(std::sync::Arc::new(fresh));
         self.remade_at = self.shared.readers.bump();
         self.mem_bytes = bytes;

@@ -4744,7 +4744,7 @@ impl Reader {
             // under `Isolation::Dirty`, whose two walks of the chain have a
             // write between them wherever the writer stages one.
             #[cfg(debug_assertions)]
-            if lone && !masked && refused == 0 && (self.slot.is_none() || from_wm != SEE_ALL) {
+            if lone && !masked && refused == 0 && self.isolation.get() != Isolation::Dirty {
                 let mut check: Vec<u8> = Vec::new();
                 let ctx = self.build_ctx();
                 let ov = Overlay {
