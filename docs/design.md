@@ -480,11 +480,10 @@ Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
 pin older than the bump reaches it. Neither side waits for the other: a pin
-holds memory and nothing else, a snapshot's nothing published after it. Where
-replaced forms waiting for a pin pass a quarter of the cache's budget, the
-writer publishes no more until it goes. The one exception is a store under a
-cipher, where the cache waits for readers before it frees plaintext it lent
-them.
+holds memory alone, a snapshot's nothing published after it. Past a quarter
+of the cache's budget in replaced forms a pin holds, the writer publishes
+none. Under a cipher the cache does wait for readers before it frees
+plaintext it lent them.
 
 The pin and the publisher's sweep are each a store and then a load of the
 other side's word, the store-buffering shape, ordered by sequentially
