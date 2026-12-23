@@ -13,6 +13,10 @@ A ratio is the rate of the shape a sentence names over the shape it is set
 against, given for each of the two orders a pairing runs; a time is given as
 a time. "The row's passes" are
 `load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled`.
+"The full rewrite" of a lag sweep is as many updates as the store has keys,
+drawn uniformly at the commits cited here, which wrote 63% of them. A mix, "A"
+to "F", is in the proportions of YCSB's workload of that letter and commits a
+hundred writes at a time.
 "Out of core" is a store larger than the memory bound it runs under
 (`--bound`, in bytes: 671088640 is 640 MiB, 1073741824 is 1 GiB, 1342177280
 is 1.25 GiB).
@@ -58,7 +62,7 @@ Recycling: the commits of A and F and their scrambled forms take 0.26-0.48
 ms against 0.48-0.72 for an appended log at three million keys and
 0.33-0.42 against 0.47-0.69 at ten million, and those mixes read 1.1-2.1x,
 B and D 1.06-1.16x; the lag passes, the reads and the scans sit within
-their sittings' spread, and ycsb-C reads 0.81-1.09x with its gets level.
+their sittings' spread, and mix C reads 0.81-1.09x with its gets level.
 `SUPDB_MIX_KINDS=1 SUPDB_LAG_COUNTERS=1 bench ab --arms supdb,supdb-walappend
 --size 3000000 --bound 1342177280 --passes
 load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag
@@ -582,7 +586,7 @@ writes in small commits with no scan between
 
 At ten million keys under 1.25 GiB the full rewrite's pass reads 2.2-2.6x,
 after ten percent 1.4-2.2x, after one percent 1.3-1.5x, the bursts
-1.05-1.2x, the scan-mixed and threaded passes level, ycsb-E 1.02x and the
+1.05-1.2x, the scan-mixed and threaded passes level, mix E 1.02x and the
 scrambled E 0.89-1.01x over five sittings.
 `SUPDB_LAG_COUNTERS=1 SUPDB_SCAN_OPS=1 bench ab --arms supdb,supdb-formsoff
 --size 10000000 --bound 1342177280 --passes load,lag --ops-div 10 --reps 2`,
@@ -1529,18 +1533,18 @@ is the comparator's latency over ours.
 | Scans of 100, 1 thread | 0.59 | 0.61 | 0.62 | 0.46 | 0.50 | 0.49 |
 | Scans of 100, 2 threads | 1.94 | 2.09 | 1.82 | 1.64 | 1.77 | 1.74 |
 | Scans of 100, 3 threads | 1.92 | 1.97 | 1.63 | 1.78 | 1.93 | 1.90 |
-| YCSB A | 3.77 | 1.85 | 1.64 | 3.34 | 1.65 | 1.74 |
-| YCSB B | 1.34 | 1.77 | 1.56 | 1.20 | 1.45 | 1.62 |
-| YCSB C | 1.19 | 1.60 | 1.43 | 1.05 | 1.44 | 1.52 |
-| YCSB D | 1.31 | 1.62 | 1.58 | 0.94 | 1.30 | 1.38 |
-| YCSB E | 0.99 | 2.51 | 2.27 | 0.74 | 2.14 | 2.21 |
-| YCSB F | 2.10 | 1.83 | 1.63 | 1.69 | 1.57 | 1.71 |
-| YCSB A, scrambled | 3.41 | 1.50 | 1.62 | 2.65 | 1.35 | 1.33 |
-| YCSB B, scrambled | 1.27 | 1.43 | 1.31 | 0.93 | 1.26 | 1.25 |
-| YCSB C, scrambled | 1.15 | 1.63 | 1.36 | 1.01 | 1.41 | 1.40 |
-| YCSB D, scrambled | 1.17 | 1.58 | 1.55 | 0.94 | 1.34 | 1.36 |
-| YCSB E, scrambled | 1.02 | 1.44 | 1.18 | 0.85 | 1.36 | 1.32 |
-| YCSB F, scrambled | 1.64 | 1.48 | 1.48 | 1.43 | 1.43 | 1.33 |
+| Mix A | 3.77 | 1.85 | 1.64 | 3.34 | 1.65 | 1.74 |
+| Mix B | 1.34 | 1.77 | 1.56 | 1.20 | 1.45 | 1.62 |
+| Mix C | 1.19 | 1.60 | 1.43 | 1.05 | 1.44 | 1.52 |
+| Mix D | 1.31 | 1.62 | 1.58 | 0.94 | 1.30 | 1.38 |
+| Mix E | 0.99 | 2.51 | 2.27 | 0.74 | 2.14 | 2.21 |
+| Mix F | 2.10 | 1.83 | 1.63 | 1.69 | 1.57 | 1.71 |
+| Mix A, scrambled | 3.41 | 1.50 | 1.62 | 2.65 | 1.35 | 1.33 |
+| Mix B, scrambled | 1.27 | 1.43 | 1.31 | 0.93 | 1.26 | 1.25 |
+| Mix C, scrambled | 1.15 | 1.63 | 1.36 | 1.01 | 1.41 | 1.40 |
+| Mix D, scrambled | 1.17 | 1.58 | 1.55 | 0.94 | 1.34 | 1.36 |
+| Mix E, scrambled | 1.02 | 1.44 | 1.18 | 0.85 | 1.36 | 1.32 |
+| Mix F, scrambled | 1.64 | 1.48 | 1.48 | 1.43 | 1.43 | 1.33 |
 
 Beside RocksDB every rate but the one-thread scan's is level or ahead, at
 either value. Beside LMDB most of the read lead is of values that compress.
