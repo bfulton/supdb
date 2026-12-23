@@ -81,14 +81,14 @@ clear_of() {
   return 0
 }
 
-# tree_at NAME: where the worktree of a build goes, `base` or `head`, outside
+# tree_at NAME: where the checkout of a build goes, `base` or `head`, outside
 # the head's tree; its path on stdout, or said why not and 2.
 tree_at() {
   top=$(cd "$(git rev-parse --show-toplevel)" && pwd -P) || return 2
   tmp=$(cd "${TMPDIR:-/tmp}" && pwd -P) || { echo "pair-gate: no temp directory at ${TMPDIR:-/tmp}" >&2; return 2; }
   wt="$tmp/supdb-pair-$1-$(id -u)/tree"
   if ! clear_of "$top" "$wt"; then
-    echo "pair-gate: the $1's worktree at $wt would lie under the head's tree ($top), and be built with the head's cargo configuration; name a TMPDIR outside it" >&2
+    echo "pair-gate: the $1's checkout at $wt would lie under the head's tree ($top), and be built with the head's cargo configuration; name a TMPDIR outside it" >&2
     return 2
   fi
   echo "$wt"
@@ -121,12 +121,12 @@ one_suite() {
     return 0
   fi
   wt=$(tree_at base) || return 2
-  worktree "$wt" "$b" HEAD || return 2
+  tree "$wt" "$b" HEAD || return 2
   if said=$(suite_cargo check "$wt" "$here/target-pair-base" 2>&1); then
     which=head
     echo "pair-gate: both builds run the head's suite" >&2
   else
-    worktree "$wt" HEAD "$b" || return 2
+    tree "$wt" HEAD "$b" || return 2
     if suite_cargo check "$wt" "$here/target-pair-base" >/dev/null 2>&1; then
       which=base
       echo "pair-gate: both builds run the base's suite, since the head's does not compile over the base's engine:" >&2
@@ -136,13 +136,13 @@ one_suite() {
     fi
     echo "$said" | grep '^error' | head -5 >&2
   fi
-  unworktree "$wt"
+  untree "$wt"
   echo "$which"
 }
 
 # build_base BASE [SUITE]: BASE's engine under the one suite, `one_suite`'s
 # answer where SUITE is not given, or under its own where there is none. Built
-# in a worktree of its own outside the head's tree (`tree_at`) with a target
+# in a checkout of its own outside the head's tree (`tree_at`) with a target
 # of its own (CLAUDE.md), the head's tree and target untouched; the binary's
 # path on stdout. One definition, the duet's as well (scripts/duet.sh).
 build_base() {
@@ -155,31 +155,37 @@ build_base() {
     *) echo "pair-gate: no suite is called '$of'" >&2; return 2 ;;
   esac
   wt=$(tree_at base) || return 2
-  worktree "$wt" "$b" "$under" && suite_cargo build "$wt" "$here/target-pair-base" >&2 || return 2
-  unworktree "$wt"
+  tree "$wt" "$b" "$under" && suite_cargo build "$wt" "$here/target-pair-base" >&2 || return 2
+  untree "$wt"
   echo "$here/target-pair-base/release/bench"
 }
 
 # build_head BASE TARGET: the head's engine as its tree stands under BASE's
 # suite, for where that is the one suite (`one_suite`); the binary's path on
-# stdout. In a worktree of its own, as the base is.
+# stdout. In a checkout of its own, as the base is.
 build_head() {
   b=$(git rev-parse --verify --quiet "$1^{commit}") || { echo "pair-gate: no commit at $1" >&2; return 2; }
   wt=$(tree_at head) || return 2
   mkdir -p "$2" && into=$(cd "$2" && pwd -P) || return 2
-  worktree "$wt" HEAD "$b" && suite_cargo build "$wt" "$into" >&2 || return 2
-  unworktree "$wt"
+  tree "$wt" HEAD "$b" && suite_cargo build "$wt" "$into" >&2 || return 2
+  untree "$wt"
   echo "$into/release/bench"
 }
 
-# worktree WT AT FROM: a worktree in WT at the commit AT, its `bench/` the
-# commit FROM's. At `HEAD` its engine is the head's as the tree here stands,
-# what is not committed with it. FASTER's sources are fetched, not committed:
-# a build needs them where this tree has them.
-worktree() {
-  unworktree "$1"
+# tree WT AT FROM: a checkout in WT at the commit AT, its `bench/` the commit
+# FROM's. At `HEAD` its engine is the head's as the tree here stands, what is
+# not committed with it. FASTER's sources are fetched, not committed: a build
+# needs them where this tree has them.
+#
+# A clone that borrows this repository's objects, and no worktree of it: the
+# duet's two builds run side by side (scripts/duet.sh), and git removes the
+# directory it keeps a repository's worktrees in with the last of them, so
+# one build's removal could take it from under the other's making.
+tree() {
+  untree "$1"
   of_engine=$(git rev-parse "$2^{commit}") && of_suite=$(git rev-parse "$3^{commit}") && mkdir -p "$(dirname "$1")" || return 2
-  git worktree add --detach -f "$1" "$of_engine" >/dev/null 2>&1 || { echo "pair-gate: no worktree at $2" >&2; return 2; }
+  git clone -q --shared --no-checkout "$(git rev-parse --git-common-dir)" "$1" >&2 && git -C "$1" checkout -q --detach "$of_engine" >&2 \
+    || { echo "pair-gate: no checkout of $2" >&2; return 2; }
   if [ "$of_engine" != "$of_suite" ]; then
     (cd "$1" && git rm -r -q --cached bench && rm -rf bench && git checkout "$of_suite" -- bench) >&2 \
       || { echo "pair-gate: the bench/ of $3 would not take the place of $2's" >&2; return 2; }
@@ -198,11 +204,9 @@ worktree() {
   return 0
 }
 
-# unworktree WT: that worktree gone, whatever a run before left of it.
-unworktree() {
-  git worktree remove --force "${1:?}" >/dev/null 2>&1
-  rm -rf "$(dirname "$1")"
-  git worktree prune >/dev/null 2>&1
+# untree WT: that checkout gone, whatever a run before left of it.
+untree() {
+  rm -rf "$(dirname "${1:?}")"
 }
 
 # suite_cargo build|check WT TARGET: the suite in WT, into TARGET, with
@@ -231,17 +235,17 @@ case "${1:-}" in
 esac
 
 if [ "${1:-}" = "--self-test" ]; then
-  # The base's worktree lies outside the head's tree, and the check that
+  # The base's checkout lies outside the head's tree, and the check that
   # says so fires: a place under the tree is refused, the tree itself is,
   # a sibling whose name the tree's begins is not, and the place the
   # build takes is clear.
   fails=0
   top=$(cd "$(git rev-parse --show-toplevel)" && pwd -P) || exit 2
-  clear_of "$top" "$here/target-pair-base" && { echo "pair-gate self-test: a worktree under the head's bench/ read clear" >&2; fails=1; }
+  clear_of "$top" "$here/target-pair-base" && { echo "pair-gate self-test: a checkout under the head's bench/ read clear" >&2; fails=1; }
   clear_of "$top" "$top" && { echo "pair-gate self-test: the head's tree read clear of itself" >&2; fails=1; }
   clear_of "$top" "$top-base/tree" || { echo "pair-gate self-test: a sibling of the head's tree was refused" >&2; fails=1; }
-  wt=$(tree_at base) || { echo "pair-gate self-test: no place for the base's worktree" >&2; exit 1; }
-  clear_of "$top" "$wt" || { echo "pair-gate self-test: the base's worktree at $wt is under the head's tree" >&2; fails=1; }
+  wt=$(tree_at base) || { echo "pair-gate self-test: no place for the base's checkout" >&2; exit 1; }
+  clear_of "$top" "$wt" || { echo "pair-gate self-test: the base's checkout at $wt is under the head's tree" >&2; fails=1; }
   got=$(TMPDIR="$here" tree_at base 2>&1)
   [ $? -eq 2 ] && echo "$got" | grep -q "would lie under the head's tree" \
     || { echo "pair-gate self-test: a TMPDIR inside the head's tree was taken ($got)" >&2; fails=1; }
@@ -315,6 +319,13 @@ CARGO
   echo "engine edited" > "$R/src/lib.rs"
   built "its head" "$(gate --build-head "$A" "$r/head")" edited base
   echo "engine head" > "$R/src/lib.rs"
+  # Neither build keeps anything in the repository, where the two side by
+  # side would take it from each other: with no place in it for a worktree
+  # both are built the same.
+  : > "$R/.git/worktrees" || exit 2
+  built "a base beside another build" "$(gate --build-base "$A" base)" base base
+  built "a head beside another build" "$(gate --build-head "$A" "$r/head")" head base
+  rm "$R/.git/worktrees"
   # A base whose suite calls what the head's engine no longer has, too.
   rm "$R/bench/needs-head" && : > "$R/bench/needs-base" && echo "engine base" > "$R/src/lib.rs" && echo "suite old" > "$R/bench/src/suite.txt" && ci old || exit 2
   O=$(git -C "$R" rev-parse HEAD)
@@ -335,7 +346,6 @@ CARGO
   done
   git -C "$R" checkout -q -- bench && echo "a note" >> "$R/bench/needs-head"
   said "notes not committed" base "$A"
-  git -C "$R" worktree prune >/dev/null 2>&1
   rm -rf "$r" "$st"
   # A pairing of binaries named says what they carry, or is no verdict.
   # (A binary of its own, since `true` lives in /bin on one platform and
