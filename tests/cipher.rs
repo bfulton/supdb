@@ -1595,7 +1595,7 @@ fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
     // walk reads a key of the partition a block and none of theirs.
     let key = |i: u32| {
         let pad = (i as usize + 1) % 2 * 100;
-        format!("{:08}{:.>pad$}", (i + 1) / 2 * 200, "").into_bytes()
+        format!("{:08}{:.>pad$}", i.div_ceil(2) * 200, "").into_bytes()
     };
     let mut past = Vec::new();
     for over in ["pieces", "unsealed"] {

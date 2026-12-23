@@ -1403,7 +1403,7 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
     let shapes: [(&str, KeyOf); 2] = [
         ("heads", |i| {
             let pad = (i as usize + 1) % 2 * 100;
-            format!("{:08}{:.>pad$}", (i + 1) / 2 * 200, "").into_bytes()
+            format!("{:08}{:.>pad$}", i.div_ceil(2) * 200, "").into_bytes()
         }),
         ("tied", |i| {
             let pad = 90 + i as usize % 2;
