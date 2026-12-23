@@ -4340,8 +4340,15 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
     .into_iter()
     .chain(ciphered([("open-syncs-cipher", every(u32::MAX))]))
     {
-        for always in [false, true] {
-            let name = format!("{name}{}", if always { "-always" } else { "" });
+        // With the kernel having written every page out before the life
+        // ended too: the open then gives them all back and writes none
+        // again, and the device's own cache is still not flushed.
+        for (always, out) in [(false, false), (true, false), (false, true), (true, true)] {
+            let name = format!(
+                "{name}{}{}",
+                if always { "-always" } else { "" },
+                if out { "-out" } else { "" }
+            );
             let reopen = if always {
                 Options {
                     sync: SyncPolicy::Always,
@@ -4385,7 +4392,22 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
             let mut db = Db::open(&d, made.clone()).unwrap();
             commits(&mut db, 5, 40);
             db.crash();
+            if out {
+                for n in names(&d) {
+                    use std::os::fd::AsRawFd;
+                    let f = std::fs::File::open(d.join(n)).unwrap();
+                    // SAFETY: an fsync of an open file, past the layer: a
+                    // sync no process of the store's issued.
+                    assert_eq!(unsafe { libc::syscall(libc::SYS_fsync, f.as_raw_fd()) }, 0);
+                }
+            }
+            let from = s.trail().len();
             let (mut db, logs, dirs, said) = open(&s);
+            let again = |l: &String| l.contains(" pwrite ") && l.contains("/wal-");
+            assert!(
+                !out || !s.trail()[from..].iter().any(again),
+                "{name}: premise: no page of the log was written again"
+            );
             assert!(
                 c_of(&db, 45) > 5,
                 "{name}: premise: the open replayed commits of the killed life"
