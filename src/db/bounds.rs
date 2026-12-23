@@ -345,6 +345,29 @@ mod tests {
         assert_eq!(rows, fields);
     }
 
+    /// Where no caller's number is asked: a partition that takes the
+    /// seal's holds the least one may be asked to, and a segment's writer
+    /// made alone, of whose options no store asks anything, holds its piece
+    /// to the most a store's may be.
+    #[test]
+    fn a_number_nobody_checked_is_held_to_its_bounds() {
+        let o = Options {
+            partition_bytes: None,
+            seal_bytes: 0,
+            ..Options::default()
+        };
+        assert_eq!(o.partition_target(), PARTITION_LEAST);
+        let name = format!("supdb-next-bounds-piece-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let of = SegmentOptions {
+            write_piece: usize::MAX,
+            ..SegmentOptions::default()
+        };
+        let w = SegmentWriter::create(&path, &of).unwrap();
+        drop(w);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// Each number is refused one past each of its bounds, by its name,
     /// and taken at both; the row reads the field it names; and the
     /// defaults are within them.

@@ -709,8 +709,7 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/crypt.rs` | the envelope |
 | `src/wasmapi.rs` | the interface the browser calls |
 | `src/db.rs` | the engine's module, its parts in the files below |
-| `src/db/options.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with, and what it counts |
-| `src/db/bounds.rs` | the least and the most each number a store is opened with may be |
+| `src/db/options.rs`, `src/db/bounds.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with, and what it counts |
 | `src/db/wal.rs`, `src/db/db_log.rs` | the log |
 | `src/db/memtable.rs`, `src/db/snapshot.rs` | the live table and its ordered snapshot |
 | `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
