@@ -25,7 +25,8 @@ use super::{
     asleep_seen, close_to_writes, look_lives, look_stands, publish_over, put_where_empty,
     raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
     seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists, take_waiting,
-    write_reads_closed, QuietEnd, QuietList, Readers, RetireList, REACHED_OPEN,
+    write_begins, write_is_out, write_nests, write_reads_closed, QuietEnd, QuietList, Readers,
+    RetireList, REACHED_OPEN,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -533,7 +534,7 @@ impl Stripe {
     /// in two relaxed stores (`racy_copy_in`'s), the release past the
     /// change.
     fn rewrite(&self, to: u64) {
-        let v = shared_lock(&self.lock).expect("a hold no closure of this thread holds");
+        let v = shared_lock(&self.lock);
         self.held.with_mut(|n| unsafe { *n += 1 });
         seq_write_begin();
         self.lo.store(to, Relaxed);
@@ -650,6 +651,54 @@ fn a_write_beside_a_close_reads_it_closed_or_is_waited_for() {
         assert!(
             !(open && out),
             "a write read the table open while the close found its pin out"
+        );
+    });
+}
+
+/// A write beside a freeze's close of its shared table: the write says it
+/// is in flight, pins and reads the flag (`Reader::write_entered`), while
+/// the freeze writes the flag, bumps the epoch and asks whether the write
+/// is out (`Db::wait_shared_writers_out`). Either the write reads the table
+/// closed, or the freeze finds it in flight. The write is in flight to the
+/// end of the run.
+#[test]
+fn a_write_beside_a_freeze_reads_it_closed_or_is_waited_for() {
+    write_beside_a_freeze(false);
+}
+
+/// The same of a write made inside an operation of its handle's, whose pin
+/// is older than its word and orders nothing of it (`write_nests`).
+#[test]
+fn a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for() {
+    write_beside_a_freeze(true);
+}
+
+#[cfg(test)]
+fn write_beside_a_freeze(inside: bool) {
+    model(3, move || {
+        let rd = Arc::new(Readers::with_slots(false, 1));
+        let closed = Arc::new(AtomicBool::new(false));
+        let word = Arc::new(AtomicBool::new(false));
+        let slot = rd.claim_in(0..1).expect("a slot");
+        if inside {
+            rd.pin(slot);
+        }
+        let (r, c, w) = (rd.clone(), closed.clone(), word.clone());
+        let writer = loom::thread::spawn(move || {
+            std::mem::forget(write_begins(&w));
+            if inside {
+                write_nests();
+            } else {
+                r.pin(slot);
+            }
+            !write_reads_closed(&c)
+        });
+        close_to_writes(&closed, &rd);
+        let out = write_is_out(&rd.slots[slot], &word);
+        let open = writer.join().unwrap();
+        assert!(
+            !(open && out),
+            "a write read the table open while the freeze found it out"
         );
     });
 }

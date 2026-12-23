@@ -87,7 +87,7 @@ Reader::lift_landing_holds_from_handle	-	a test seam or a counter: reads or sets
 Reader::hold_readable_landing_from_handle	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::dir_prefetches	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::options	-	the options a handle was opened with, no key
-Reader::reader	-	makes a handle, once a handle
+Reader::reader	-	makes a handle, once a handle, the writer's refusal under Options::put_in_place before it
 Db::one_names	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::one_place	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::one_read	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -378,7 +378,6 @@ Db::block_pool_on	-	a test seam that reads whether the block pool is on, read by
 Db::put_batch	-	a batch of puts pinned once for all of them (upstream dbc2a2a): each is Db::put's path less its pin, which work and land count through Db::put; no probe writes a batch of puts
 Db::fix_run_seed	-	a test seam that fixes the seed every run of the writer takes, so two stores given the same writes write the same bytes, at no key, entry, block or step of an operation
 Db::puts_in_place	-	a test seam that counts the puts that overwrote in place, read by tests, at no key, entry, block or step of an operation
-Db::reader	-	makes a handle, once a handle, the writer's refusal under Options::put_in_place before it
 Db::wal_held	-	a test seam that reads what a log that holds its commits dropped, spilled and holds, read by tests, at no key, entry, block or step of an operation
 Reader::point_lean_reads	-	a test seam that counts the point reads the lean reads answered, read by tests, at no key, entry, block or step of an operation
 Reader::point_live_ended_reads	-	a test seam that counts the point reads the live table ended, read by tests, at no key, entry, block or step of an operation
@@ -409,11 +408,13 @@ Reader::live_settled	-	main #30-#33: a test seam or a counter: reads or sets the
 Reader::placed_live_probes	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::release_shared_closed	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::release_shared_grace	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::release_shared_writes	-	a test seam: lifts the hold of the handles' writes from a handle's thread, at no key, entry, block or step of an operation
 Reader::release_unshare	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::rewrite_holding	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::rewrites_made	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::shared_closed_holding	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::shared_grace_holding	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Reader::shared_grace_waits	-	a test seam: reads whether a freeze waits for a handle's write in flight, at no key, entry, block or step of an operation
 Reader::shared_len_carried	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::shared_writes_held	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::sharing_read	-	a test seam that reads whether the state a handle holds stands a shared table that may still be written, read by tests/share.rs, at no key, entry, block or step of an operation

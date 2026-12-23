@@ -64,6 +64,13 @@
 #                     (`close_to_writes`): a write that read the table open
 #                     beside a close that read its pin out. The flag
 #                     weakened alone passes: the bump is the close's fence;
+#   in-flight         a write's mark of itself in flight gone
+#                     (`write_begins`): the freeze finds nothing out while
+#                     the write read the table open;
+#   nests             the fence of a write made inside a read gone
+#                     (`write_nests`): the mark is a store that no pin's
+#                     fence follows, so the write reads the table open
+#                     while the freeze reads the mark not yet there;
 #   the look          the upkeep's look's store a release (`look_stands`):
 #                     the look reads the state before a publish's swap
 #                     while the publish reads the position before the look;
@@ -149,6 +156,8 @@ db::loom_models::a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loa
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
+db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
+db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
@@ -401,6 +410,20 @@ red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_i
 =>
     closed.store(true, AtomicOrdering::Relaxed);
     let tag = rd.epoch.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+EOF
+
+red in-flight src/db.rs db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for \
+  "a write read the table open while the freeze found it out" <<'EOF'
+    word.store(true, AtomicOrdering::Release);
+=>
+EOF
+
+red nests src/db.rs db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for \
+  "a write read the table open while the freeze found it out" <<'EOF'
+    crate::sync::fence(AtomicOrdering::SeqCst);
+}
+=>
+}
 EOF
 
 red look src/db.rs db::loom_models::a_look_beside_a_publish_trims_what_it_read \

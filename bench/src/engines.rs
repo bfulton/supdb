@@ -7677,6 +7677,9 @@ thread_local! {
     static ROCKS_TEST_RATE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
+/// RocksDB's block cache in core, in bytes.
+pub const ROCKS_CACHE_IN_CORE: u64 = 256 << 20;
+
 /// RocksDB's block cache under a bound of `bound` bytes: a third of it,
 /// what RocksDB's "Setup Options and Basic Tuning" recommends a block
 /// cache be of the memory budget, where supdb sizes its own from the group
@@ -7685,7 +7688,7 @@ thread_local! {
 #[cfg(feature = "rocksdb")]
 fn rocks_block_cache(bound: u64) -> u64 {
     if bound == 0 {
-        256 << 20
+        ROCKS_CACHE_IN_CORE
     } else {
         bound / 3
     }

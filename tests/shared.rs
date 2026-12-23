@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use supdb::{Db, Options, SyncPolicy, Upkeep};
 
 mod common;
+use common::beside::Beside;
 use common::{kv, scratch, vf, wait_for, Watchdog};
 
 /// A store whose live table every handle writes, with a table small enough
@@ -122,16 +123,14 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
     let seals0 = db.seal_waits().joins;
     let db = Arc::new(Mutex::new(db));
     let stop = std::sync::atomic::AtomicBool::new(false);
-    // The reader has read a value: the writers' end waits for it before it
-    // stops the reader, whose first pass a loaded host may start after the
-    // writes are done -- one run in several hundred, with nothing wrong.
-    let read_one = std::sync::atomic::AtomicBool::new(false);
+    let beside = Beside::new(1);
     std::thread::scope(|s| {
         let mut handles = handles.into_iter();
         let reader = handles.next().unwrap();
         let watcher = {
-            let (stop, read_one) = (&stop, &read_one);
+            let (stop, beside) = (&stop, &beside);
             s.spawn(move || {
+                let _reading = beside.reader(0, stop);
                 let mut seen = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     for i in 0..COMMON {
@@ -142,11 +141,11 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
                                     let s = std::str::from_utf8(v).expect("a value of one write");
                                     assert!(s.starts_with("common-"), "a value torn: {s:?}");
                                     seen += 1;
-                                    read_one.store(true, std::sync::atomic::Ordering::Release);
                                 }),
                             )
                             .unwrap();
                     }
+                    beside.read(0, seen);
                 }
                 seen
             })
@@ -154,7 +153,7 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
         let writers: Vec<_> = handles
             .enumerate()
             .map(|(t, r)| {
-                let db = &db;
+                let (db, beside) = (&db, &beside);
                 s.spawn(move || {
                     for i in 0..OWN {
                         let k = own_key(t, i);
@@ -187,14 +186,14 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
                         }
                         let c = common_key((i * 7 + t) % COMMON);
                         write(db, || r.put(&c, format!("common-{t}-{i}").as_bytes()));
+                        if (i + 1).is_multiple_of(OWN / 10) {
+                            beside.through();
+                        }
                     }
                 })
             })
             .collect();
         let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
-        while !read_one.load(std::sync::atomic::Ordering::Acquire) && !watcher.is_finished() {
-            std::thread::yield_now();
-        }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let seen = watcher.join();
         for d in done {
@@ -310,10 +309,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
     let handles: Vec<supdb::Reader> = (0..THREADS + 1).map(|_| db.reader().unwrap()).collect();
     let db = Arc::new(Mutex::new(db));
     let stop = std::sync::atomic::AtomicBool::new(false);
-    // The reader has read a value: the writers' end waits for it before it
-    // stops the reader, whose first pass a loaded host may start after the
-    // writes are done -- one run in several hundred, with nothing wrong.
-    let read_one = std::sync::atomic::AtomicBool::new(false);
+    let beside = Beside::new(1);
     // The key the first writer is putting, which the reader reads beside
     // each key of its pass: a read of a key a writer is overwriting is
     // otherwise one read in the key count, and a torn copy one run in
@@ -331,8 +327,9 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
         let mut handles = handles.into_iter();
         let reader = handles.next().unwrap();
         let watcher = {
-            let (stop, read_one, on) = (&stop, &read_one, &on);
+            let (stop, beside, on) = (&stop, &beside, &on);
             s.spawn(move || {
+                let _reading = beside.reader(0, stop);
                 let mut seen = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     for i in 0..KEYS {
@@ -346,7 +343,6 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                                             "key {j}: a read met a value torn: {v:?}"
                                         );
                                         seen += 1;
-                                        read_one.store(true, std::sync::atomic::Ordering::Release);
                                     }),
                                 )
                                 .unwrap();
@@ -366,6 +362,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                             }),
                         )
                         .unwrap();
+                    beside.read(0, seen);
                 }
                 seen
             })
@@ -373,7 +370,7 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
         let writers: Vec<_> = handles
             .enumerate()
             .map(|(t, r)| {
-                let (db, on) = (&db, &on);
+                let (db, beside, on) = (&db, &beside, &on);
                 s.spawn(move || {
                     for round in 0..ROUNDS {
                         for i in 0..KEYS {
@@ -389,15 +386,13 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                         if t == 0 {
                             db.lock().unwrap().seal().unwrap();
                         }
+                        beside.through();
                     }
                     r.rewrites_made()
                 })
             })
             .collect();
         let made: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
-        while !read_one.load(std::sync::atomic::Ordering::Acquire) && !watcher.is_finished() {
-            std::thread::yield_now();
-        }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let seen = watcher.join();
         let made: u64 = made
@@ -563,6 +558,45 @@ fn a_freeze_settles_its_table_only_once_an_overwrite_in_flight_is_through() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A hold's microseconds past every test's end: one that is lifted.
+const HELD: u64 = 600_000_000;
+
+/// The writer's flush beside a write that is held: it comes to wait for the
+/// write, has not returned while the write is held, and does once `release`
+/// has let the write go. A flush that waits for nobody returns, which ends
+/// the wait for it to come to one. The grace's hold is what clears the word
+/// of a wait before this one.
+fn flush_waits_for(
+    db: &mut Db,
+    gate: supdb::Reader,
+    what: &str,
+    mut release: impl FnMut(&supdb::Reader) + Send,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    db.hold_shared_grace(true);
+    let back = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let back = &back;
+        s.spawn(move || {
+            let _go = OnDrop(|| {
+                gate.release_shared_grace();
+                release(&gate);
+            });
+            wait_for("the freeze to come to the writers", || {
+                gate.shared_grace_holding()
+            });
+            gate.release_shared_grace();
+            wait_for(
+                "the freeze to wait for the write, or the flush to return",
+                || gate.shared_grace_waits() || back.load(SeqCst),
+            );
+            assert!(!back.load(SeqCst), "the flush did not wait for {what}");
+        });
+        db.flush().unwrap();
+        back.store(true, SeqCst);
+    });
+}
+
 /// A freeze waits out the handle still writing the table it replaces: a
 /// handle's write held between taking the state and writing its table, a
 /// flush that freezes and seals the table meanwhile, and the write is in
@@ -571,13 +605,14 @@ fn a_freeze_settles_its_table_only_once_an_overwrite_in_flight_is_through() {
 /// have left it in a table nothing reads.
 #[test]
 fn a_freeze_waits_out_a_write_holding_the_table_it_replaces() {
-    let _w = Watchdog::arm("the grace test waited a minute: a freeze never let go");
+    let _w = Watchdog::arm_for(20, "the grace test's freeze never let go");
     let d = scratch("grace");
     let mut db = Db::create(&d, options(256 << 10)).unwrap();
     db.put(b"before", b"0");
     db.commit().unwrap();
     let r = db.reader().unwrap();
-    db.hold_shared_writes(200_000);
+    let gate = db.reader().unwrap();
+    db.hold_shared_writes(HELD);
     std::thread::scope(|s| {
         let held = s.spawn(move || {
             assert!(r.put(b"held", b"landed").unwrap());
@@ -589,13 +624,9 @@ fn a_freeze_waits_out_a_write_holding_the_table_it_replaces() {
         while db.shared_writes_held() == 0 {
             std::thread::yield_now();
         }
-        let t = std::time::Instant::now();
-        db.flush().unwrap();
-        assert!(
-            t.elapsed() >= std::time::Duration::from_millis(100),
-            "the flush did not wait for the held write ({:?})",
-            t.elapsed()
-        );
+        flush_waits_for(&mut db, gate, "the held write", |gate| {
+            gate.release_shared_writes()
+        });
         held.join().unwrap();
     });
     db.hold_shared_writes(0);
@@ -1183,14 +1214,13 @@ fn a_read_a_put_lands_inside_answers_one_version() {
     }
 }
 
-/// A closure that panics inside a read-modify-write leaves its key as it
-/// was and free: the panic passes through `rmw`, nothing is put, and the
-/// next read and the next writes of the key, by this handle and by
-/// another, are made. Both holds a closure runs inside: the lean
-/// overwrite's, which a value of the length the key holds takes, and the
-/// layered path's, which a value of another length takes.
+/// A closure that panics in a read-modify-write leaves the put standing
+/// and its key free: the panic passes through `rmw`, and the next read and
+/// the next writes of the key, by this handle and by another, are made. On
+/// the lean path, which a value of the length the key holds takes, and on
+/// the layered, which a value of another length takes.
 #[test]
-fn a_closure_that_panics_inside_an_rmw_leaves_its_key_free() {
+fn a_closure_that_panics_in_an_rmw_leaves_the_put_and_its_key_free() {
     let _w = Watchdog::arm("a key was still held a minute after its rmw's closure panicked");
     let d = scratch("rmw-panic");
     let db = Db::create(&d, options(1 << 20)).unwrap();
@@ -1215,11 +1245,12 @@ fn a_closure_that_panics_inside_an_rmw_leaves_its_key_free() {
         );
         assert_eq!(
             handle_values(&r, key),
-            vec![first.to_vec()],
-            "{what}: nothing was put"
+            vec![second.to_vec()],
+            "{what}: the put stands"
         );
-        // The premise: the same rmw, with a closure that returns, is made
-        // inside the hold this case is for.
+        assert!(r.put(key, first).unwrap());
+        // The premise: the same rmw, with a closure that returns, takes the
+        // path this case is for.
         let ops0 = r.stats().shared_lean_ops;
         let mut got = Vec::new();
         assert!(r.rmw(key, second, |x| got.push(x.to_vec())).unwrap());
@@ -1508,6 +1539,436 @@ fn a_handles_rmw_that_another_write_comes_between_reads_again() {
     assert_eq!(values(&db, b"seen"), vec![b"from a".to_vec()]);
     assert_eq!(values(&db, b"fresh"), vec![b"from a".to_vec()]);
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read of a key over a shared live table takes what the table holds of
+/// it once: a put of the key made after that, here by the read's own
+/// callback at its first value and through another handle, is no value of
+/// the read's beside the older ones it replaced, a state the key never
+/// had. By point reads, scans and pages, where the older values lie in
+/// pieces, in partitions, and with more values in the live table than the
+/// frame keeps, in a store whose every table is shared and in one that
+/// shares as a handle asks to write, its block cache on.
+#[test]
+fn a_put_made_while_its_key_is_read_is_no_value_of_the_read() {
+    type Read = fn(&supdb::Reader, &[u8], &mut dyn FnMut(&[u8]));
+    let reads: [(&str, Read); 4] = [
+        ("read_all", |r, k, f| {
+            r.read_all(k, vf(f)).unwrap();
+        }),
+        ("scan", |r, k, f| {
+            r.scan(k, 1, kv(&mut |_, v| f(v))).unwrap();
+        }),
+        ("scan_prefix", |r, k, f| {
+            r.scan_prefix(k, usize::MAX, kv(&mut |_, v| f(v))).unwrap();
+        }),
+        ("scan_page", |r, k, f| {
+            r.scan_page(k, 1, kv(&mut |_, v| f(v))).unwrap();
+        }),
+    ];
+    // A store a read, so that each put is the first of its store and lays
+    // the only tombstone in it.
+    for (shape, (name, read)) in (0..8).flat_map(|s| reads.iter().map(move |r| (s, r))) {
+        let (flushed, long, cache) = (shape & 1 != 0, shape & 2 != 0, shape & 4 != 0);
+        let d = scratch("readonce");
+        let mut db = Db::create(
+            &d,
+            Options {
+                shared_writers: !cache,
+                share_on_write: cache,
+                scan_block_cache: cache,
+                ..options(64 << 20)
+            },
+        )
+        .unwrap();
+        let key = |i: usize| format!("key-{i:02}").into_bytes();
+        for i in 0..4 {
+            db.append(&key(i), b"below");
+        }
+        db.commit().unwrap();
+        if flushed {
+            db.flush().unwrap();
+        } else {
+            db.seal().unwrap();
+        }
+        let (r, w) = (db.reader().unwrap(), db.writer().unwrap());
+        let live = if long { 12 } else { 1 };
+        for i in 0..4 {
+            for j in 0..live {
+                while !w.append(&key(i), format!("live-{j}").as_bytes()).unwrap() {
+                    db.commit().unwrap();
+                }
+            }
+        }
+        db.commit().unwrap();
+        let mut want = vec![b"below".to_vec()];
+        want.extend((0..live).map(|j| format!("live-{j}").into_bytes()));
+        let what = format!("{name}, flushed {flushed}, long {long}, cache {cache}");
+        let k = key(1);
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        read(&r, &k, &mut |v| {
+            if got.is_empty() {
+                assert!(w.put(&k, b"put since").unwrap());
+            }
+            got.push(v.to_vec());
+        });
+        assert_eq!(got, want, "{what}: the values before the put");
+        assert_eq!(
+            handle_values(&r, &k),
+            [b"put since"],
+            "{what}: and after it"
+        );
+        drop((r, w, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// What a read of one key answers.
+#[derive(Clone, Debug, PartialEq)]
+enum Answer {
+    Values(Vec<Vec<u8>>),
+    Count(u64),
+}
+
+/// The reads of a key a handle has, each answering all it read of the key:
+/// the nested ones the outer read's answer and the inner's.
+type KeyRead = fn(&supdb::Reader, &[u8]) -> Vec<Answer>;
+
+/// A write of a key by a handle.
+type KeyWrite = fn(&supdb::Reader, &[u8]) -> supdb::Result<bool>;
+
+/// The values of `k` in what `scan` hands its callback.
+fn scanned(k: &[u8], scan: impl FnOnce(&mut dyn FnMut(&[u8], &[u8]))) -> Answer {
+    let mut got = Vec::new();
+    scan(&mut |key, v| {
+        if key == k {
+            got.push(v.to_vec());
+        }
+    });
+    Answer::Values(got)
+}
+
+fn scan_one(r: &supdb::Reader, k: &[u8]) -> Answer {
+    scanned(k, |f| {
+        r.scan(k, 1, kv(f)).unwrap();
+    })
+}
+
+/// `outer` with `inner` run inside its callback at each value.
+fn nested(
+    outer: impl FnOnce(&mut dyn FnMut(&[u8])),
+    mut inner: impl FnMut() -> Answer,
+) -> Vec<Answer> {
+    let (mut got, mut within) = (Vec::new(), Vec::new());
+    outer(&mut |v| {
+        got.push(v.to_vec());
+        within.push(inner());
+    });
+    within.push(Answer::Values(got));
+    within
+}
+
+/// The values of `k` in a scan from it on, which begins at the key after
+/// where `k` has none.
+fn scan_key(r: &supdb::Reader, k: &[u8], f: &mut dyn FnMut(&[u8])) {
+    r.scan(
+        k,
+        1,
+        kv(&mut |key, v| {
+            if key == k {
+                f(v)
+            }
+        }),
+    )
+    .unwrap();
+}
+
+const KEY_READS: &[(&str, KeyRead)] = &[
+    ("read_all", |r, k| vec![Answer::Values(handle_values(r, k))]),
+    ("count", |r, k| vec![Answer::Count(r.count(k).unwrap())]),
+    ("cursor", |r, k| {
+        let mut c = r.cursor(k, 1);
+        let mut got = Vec::new();
+        while let Some((key, v)) = c.next_value().unwrap() {
+            if key == k {
+                got.push(v.to_vec());
+            }
+        }
+        vec![Answer::Values(got)]
+    }),
+    ("scan_page", |r, k| {
+        vec![scanned(k, |f| {
+            r.scan_page(k, 1, kv(f)).unwrap();
+        })]
+    }),
+    ("scan", |r, k| vec![scan_one(r, k)]),
+    ("scan of many", |r, k| {
+        vec![scanned(k, |f| {
+            r.scan(b"", usize::MAX, kv(f)).unwrap();
+        })]
+    }),
+    ("scan_range", |r, k| {
+        let to = [k, b"\0"].concat();
+        vec![scanned(k, |f| {
+            r.scan_range(k, &to, usize::MAX, kv(f)).unwrap();
+        })]
+    }),
+    ("scan_prefix", |r, k| {
+        vec![scanned(k, |f| {
+            r.scan_prefix(k, usize::MAX, kv(f)).unwrap();
+        })]
+    }),
+    // A snapshot isolates none of its reads from the writes of a table still
+    // shared (`Options::shared_writers`): each answers one state.
+    ("snapshot", |r, k| {
+        r.snapshot();
+        let got = vec![
+            Answer::Values(handle_values(r, k)),
+            Answer::Count(r.count(k).unwrap()),
+            scan_one(r, k),
+        ];
+        r.release();
+        got
+    }),
+    ("scan in a read_all", |r, k| {
+        nested(
+            |f| {
+                r.read_all(k, vf(f)).unwrap();
+            },
+            || scan_one(r, k),
+        )
+    }),
+    ("read_all in a scan", |r, k| {
+        nested(
+            |f| {
+                scan_key(r, k, f);
+            },
+            || Answer::Values(handle_values(r, k)),
+        )
+    }),
+    ("scan in a scan", |r, k| {
+        nested(
+            |f| {
+                scan_key(r, k, f);
+            },
+            || scan_one(r, k),
+        )
+    }),
+];
+
+/// Every read of a key over a shared live table answers one state the key
+/// had between the read's start and its end, while a handle puts, appends,
+/// deletes and appends to it: never a mix of two. The key has a value below
+/// the live table and one or twelve in it, below in a segment, in a
+/// partition or in one that has form files, and in the last round the
+/// writer's flushes freeze, seal and merge the table under the reads.
+#[test]
+fn every_read_of_a_key_written_meanwhile_answers_one_state_it_had() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    const KEYS: usize = 40;
+    let _w = Watchdog::arm_for(100, "the reads beside a key's writer never ended");
+    let key = |i: usize| format!("key-{i:03}").into_bytes();
+    for (below, live, landing) in [
+        ("segment", 1, false),
+        ("segment", 12, false),
+        ("partition", 1, false),
+        ("partition", 12, false),
+        ("forms", 1, false),
+        ("forms", 12, false),
+        ("segment", 1, true),
+        ("segment", 12, true),
+    ] {
+        for &(name, read) in KEY_READS {
+            let what = format!("{name}, {below}, {live} live, landing {landing}");
+            let d = scratch("onestate");
+            let mut db = Db::create(
+                &d,
+                Options {
+                    zpages: if below == "forms" {
+                        supdb::ZPages::Always
+                    } else {
+                        supdb::ZPages::Off
+                    },
+                    zpages_min_bytes: 0,
+                    ..options(16 << 20)
+                },
+            )
+            .unwrap();
+            for i in 0..KEYS {
+                db.append(&key(i), b"base");
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            if below != "segment" {
+                db.flush().unwrap();
+                db.settle().unwrap();
+            }
+            let w = db.writer().unwrap();
+            for i in 0..KEYS {
+                for j in 0..live {
+                    assert!(w.append(&key(i), &[b'l', j]).unwrap(), "{what}: room");
+                }
+            }
+            db.commit().unwrap();
+            let v = |s: &[u8]| s.to_vec();
+            let mut first = vec![v(b"base")];
+            first.extend((0..live).map(|j| vec![b'l', j]));
+            let states = [
+                first,
+                vec![v(b"p")],
+                vec![v(b"p"), v(b"x")],
+                vec![],
+                vec![v(b"y")],
+            ];
+            // The key all are at, how many have come to it, and the writes
+            // of it begun and made.
+            let (at, come) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let (began, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let over = AtomicBool::new(false);
+            let readers: Vec<_> = (0..2).map(|_| db.reader().unwrap()).collect();
+            let wrong = Mutex::new(Vec::new());
+            std::thread::scope(|s| {
+                let (at, come, began, made) = (&at, &come, &began, &made);
+                let (states, wrong, over, key) = (&states, &wrong, &over, &key);
+                for r in readers {
+                    s.spawn(move || {
+                        for i in 0..KEYS {
+                            let k = key(i);
+                            while at.load(SeqCst) < i {
+                                std::thread::yield_now();
+                            }
+                            come.fetch_add(1, SeqCst);
+                            loop {
+                                let from = made.load(SeqCst);
+                                let got = read(&r, &k);
+                                let to = began.load(SeqCst);
+                                for a in got {
+                                    let had = states[from..=to].iter().any(|s| match &a {
+                                        Answer::Values(v) => v == s,
+                                        Answer::Count(n) => *n == s.len() as u64,
+                                    });
+                                    if !had {
+                                        wrong.lock().unwrap().push((name, i, from, to, a));
+                                    }
+                                }
+                                if from == states.len() - 1 {
+                                    break;
+                                }
+                            }
+                            come.fetch_add(1, SeqCst);
+                        }
+                    });
+                }
+                s.spawn(move || {
+                    let _over = OnDrop(|| over.store(true, SeqCst));
+                    let writes: [KeyWrite; 4] = [
+                        |w, k| w.put(k, b"p"),
+                        |w, k| w.append(k, b"x"),
+                        |w, k| w.delete(k),
+                        |w, k| w.append(k, b"y"),
+                    ];
+                    for i in 0..KEYS {
+                        while come.load(SeqCst) < 4 * i + 2 {
+                            std::thread::yield_now();
+                        }
+                        for (n, write) in writes.iter().enumerate() {
+                            began.store(n + 1, SeqCst);
+                            // A table frozen or full takes none until the
+                            // writer's commit.
+                            while !write(&w, &key(i)).unwrap() {
+                                std::thread::yield_now();
+                            }
+                            made.store(n + 1, SeqCst);
+                        }
+                        while come.load(SeqCst) < 4 * i + 4 {
+                            std::thread::yield_now();
+                        }
+                        began.store(0, SeqCst);
+                        made.store(0, SeqCst);
+                        at.store(i + 1, SeqCst);
+                    }
+                });
+                while !over.load(SeqCst) {
+                    if landing {
+                        db.flush().unwrap();
+                    }
+                    db.commit().unwrap();
+                    // And the reads of the writer's transaction.
+                    let i = at.load(SeqCst);
+                    if i == KEYS {
+                        continue;
+                    }
+                    let (k, from) = (key(i), made.load(SeqCst));
+                    let t = db.begin();
+                    let mut got = Vec::new();
+                    t.read_all(&k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+                    let n = t.count(&k).unwrap();
+                    drop(t);
+                    let to = began.load(SeqCst);
+                    // The key's writes stand while a reader is at it.
+                    if come.load(SeqCst) < 4 * i + 4
+                        && !(states[from..=to].contains(&got)
+                            && states[from..=to].iter().any(|s| s.len() as u64 == n))
+                    {
+                        let a = Answer::Values(got);
+                        wrong
+                            .lock()
+                            .unwrap()
+                            .push(("a transaction", i, from, to, a));
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let wrong = wrong.into_inner().unwrap();
+            assert!(
+                wrong.is_empty(),
+                "{what}: {} answers of no state the key had, the first by, at key, writes made \
+                 and begun {:?}",
+                wrong.len(),
+                wrong[0]
+            );
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A read-modify-write whose key lies in a sealed segment and the live
+/// table is made over all it hands its closure: an append of the very value
+/// that is the key's newest, between its read and its put, leaves the newest
+/// value as it was, and the closure is given the append with the rest.
+#[test]
+fn an_append_of_the_newest_value_between_an_rmws_read_and_its_put_is_given_too() {
+    let _w = Watchdog::arm("the held rmw test waited a minute");
+    let d = scratch("rmwsame");
+    let mut db = Db::create(&d, options(64 << 20)).unwrap();
+    db.put(b"k", b"below");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    assert!(b.append(b"k", b"same").unwrap());
+    b.hold_rmw_reads(true);
+    let got = std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            let mut got = Vec::new();
+            assert!(a
+                .rmw(b"k", b"rmw", vf(&mut |x| got.push(x.to_vec())))
+                .unwrap());
+            got
+        });
+        wait_for("the rmw held past its read", || b.cond_insert_held());
+        assert!(b.append(b"k", b"same").unwrap());
+        b.hold_rmw_reads(false);
+        h.join().unwrap()
+    });
+    assert_eq!(
+        got,
+        [b"below".to_vec(), b"same".to_vec(), b"same".to_vec()],
+        "every value the put replaced"
+    );
+    assert_eq!(handle_values(&b, b"k"), [b"rmw"]);
+    drop((b, db));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1988,8 +2449,8 @@ fn a_conditional_insert_that_loses_its_slot_is_checked_again() {
 }
 
 /// A store opened without the option refuses a handle's write, and one
-/// with it refuses a handle that holds a snapshot, whose pin a freeze would
-/// wait on for as long as the snapshot is held.
+/// with it refuses a handle that holds a snapshot, whose reads would not
+/// see what it wrote.
 #[test]
 fn a_handle_writes_only_where_the_store_shares_its_table() {
     let d = scratch("refused");
@@ -2002,7 +2463,8 @@ fn a_handle_writes_only_where_the_store_shares_its_table() {
     )
     .unwrap();
     let r = db.reader().unwrap();
-    assert!(r.put(b"k", b"v").is_err());
+    let e = r.put(b"k", b"v").unwrap_err().to_string();
+    assert!(e.contains("held_frames off"), "what is missing: {e}");
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -2014,6 +2476,152 @@ fn a_handle_writes_only_where_the_store_shares_its_table() {
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// How the store a handle writes to ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Close,
+    /// With nothing written, so that the close freezes nothing.
+    CloseEmpty,
+    Drop,
+    /// By a drop, a cursor of the writing handle standing.
+    DropUnderCursor,
+    /// By a drop, or a close, inside the handle's own read-modify-write: the
+    /// one waits for nobody, and the other, whose freeze would wait for the
+    /// write it is asked inside, is refused.
+    DropInRmw,
+    CloseInRmw,
+    /// The writes made while the close stands past its last freeze.
+    Closing,
+    /// By a crash's stand-in, which keeps nothing.
+    Crash,
+}
+
+/// Every write through `r`, whose store has ended, is refused by words that
+/// name the end: `true` would answer for a write nothing is left to keep,
+/// and `false` for one a commit to come makes room for.
+fn writes_refused(r: &supdb::Reader, what: &str) {
+    let said = |op: &str, e: Option<supdb::Error>| {
+        let e = e.unwrap_or_else(|| panic!("{what}: {op} was taken or asked for again"));
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {op}: {e}");
+        assert!(e.to_string().contains("closed"), "{what}: {op}: {e}");
+    };
+    said("put", r.put(b"k", b"v").err());
+    said("append", r.append(b"k", b"v").err());
+    said("delete", r.delete(b"a").err());
+    said("put_if", r.put_if(b"a", Some(b"1"), b"2").err());
+    said("put_if of no value", r.put_if(b"k", None, b"2").err());
+    said("delete_if", r.delete_if(b"a", Some(b"1")).err());
+    said("rmw", r.rmw(b"a", b"2", |_| {}).err());
+}
+
+/// A write through a handle that outlives its store is refused, however
+/// the store ended, and the handle's reads go on.
+#[test]
+fn a_write_through_a_handle_whose_store_has_ended_is_refused() {
+    let _w = Watchdog::arm_for(20, "a store's end beside a handle never ended");
+    for end in [
+        End::Close,
+        End::CloseEmpty,
+        End::Drop,
+        End::DropUnderCursor,
+        End::DropInRmw,
+        End::CloseInRmw,
+        End::Closing,
+        End::Crash,
+    ] {
+        let what = format!("{end:?}");
+        let d = scratch(&format!("ended-{what}"));
+        let db = Db::create(&d, options(256 << 10)).unwrap();
+        let r = db.reader().unwrap();
+        if end != End::CloseEmpty {
+            assert!(r.put(b"a", b"1").unwrap());
+        }
+        match end {
+            End::Close | End::CloseEmpty => db.close().unwrap(),
+            End::Drop => drop(db),
+            End::Crash => db.crash(),
+            End::DropUnderCursor => {
+                let c = r.cursor(b"", 10);
+                drop(db);
+                writes_refused(&r, "under the cursor");
+                drop(c);
+            }
+            End::DropInRmw => {
+                let mut db = Some(db);
+                assert!(r.rmw(b"a", b"1", |_| drop(db.take())).unwrap());
+                assert!(db.is_none(), "the closure ran");
+            }
+            End::CloseInRmw => {
+                let mut db = Some(db);
+                let done = r.rmw(b"a", b"1", |_| db.take().unwrap().close().unwrap());
+                assert!(done.unwrap());
+                assert!(db.is_none(), "the closure ran");
+            }
+            End::Closing => {
+                let look = db.reader().unwrap();
+                look.hold_drain_ask(true);
+                std::thread::scope(|s| {
+                    let go = OnDrop(|| {
+                        look.hold_drain_ask(false);
+                        look.release_drain_ask();
+                    });
+                    let closing = s.spawn(move || db.close());
+                    wait_for("the close to stand past its freeze", || {
+                        look.drain_ask_held()
+                    });
+                    writes_refused(&r, &what);
+                    drop(go);
+                    closing.join().unwrap().unwrap();
+                });
+            }
+        }
+        writes_refused(&r, &what);
+        let kept: Vec<Vec<u8>> = match end {
+            End::CloseEmpty => Vec::new(),
+            _ => vec![b"1".to_vec()],
+        };
+        assert_eq!(handle_values(&r, b"a"), kept, "{what}: the handle's read");
+        assert!(handle_values(&r, b"k").is_empty(), "{what}");
+        drop(r);
+        if matches!(end, End::Close | End::Closing | End::CloseInRmw) {
+            let db = Db::open(&d, options(256 << 10)).unwrap();
+            assert_eq!(values(&db, b"a"), kept, "{what}: reopened");
+            assert!(values(&db, b"k").is_empty(), "{what}: reopened");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// And where the live table at the end is the one writer's, which answers a
+/// handle's write by asking for a commit (`Options::share_on_write`).
+#[test]
+fn a_write_past_the_end_of_a_store_that_shares_on_demand_is_refused() {
+    for end in [End::Close, End::Drop, End::Crash] {
+        let d = scratch(&format!("ended-asks-{end:?}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                shared_writers: false,
+                share_on_write: true,
+                ..options(256 << 10)
+            },
+        )
+        .unwrap();
+        db.put(b"a", b"1");
+        db.commit().unwrap();
+        let r = db.reader().unwrap();
+        match end {
+            End::Close => db.close().unwrap(),
+            End::Crash => db.crash(),
+            _ => drop(db),
+        }
+        writes_refused(&r, &format!("{end:?}"));
+        assert_eq!(handle_values(&r, b"a"), [b"1".to_vec()]);
+        drop(r);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A handle that wrote the shared table and then holds a snapshot keeps no
@@ -2042,6 +2650,353 @@ fn a_snapshot_held_by_a_handle_that_wrote_keeps_no_freeze_waiting() {
         );
     });
     drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// How a handle comes to write inside an operation of its own that began
+/// under a snapshot it has let go since.
+#[derive(Clone, Copy, Debug)]
+enum LetGo {
+    CursorPut,
+    CursorRmw,
+    CursorDirty,
+    ScanPut,
+}
+
+/// A freeze waits out a write made inside an operation that began under a
+/// snapshot, once the snapshot has been let go there: the slot's pin is the
+/// snapshot's still, and the write is in flight all the same. The write is
+/// held past its read of whether the table is closed, a flush freezes the
+/// table meanwhile, and the write is in what the flush made durable.
+#[test]
+fn a_freeze_waits_out_a_write_made_past_a_snapshot_let_go_inside_an_operation() {
+    let _w = Watchdog::arm_for(20, "a freeze beside a let-go snapshot's write never ended");
+    for how in [
+        LetGo::CursorPut,
+        LetGo::CursorRmw,
+        LetGo::CursorDirty,
+        LetGo::ScanPut,
+    ] {
+        let d = scratch(&format!("let-go-{how:?}"));
+        let mut db = Db::create(&d, options(256 << 10)).unwrap();
+        db.put(b"before", b"0");
+        db.flush().unwrap();
+        let r = db.reader().unwrap();
+        assert!(r.put(b"a", b"0").unwrap());
+        assert!(r.put(b"held", b"before").unwrap());
+        r.snapshot();
+        // The put is held by the store's seam and the rmw at its overwrite.
+        let rmw = matches!(how, LetGo::CursorRmw);
+        let gate = db.reader().unwrap();
+        gate.hold_rewrites(rmw);
+        db.hold_shared_writes(if rmw { 0 } else { HELD });
+        std::thread::scope(|s| {
+            let held = s.spawn(move || match how {
+                LetGo::ScanPut => {
+                    let mut ran = 0;
+                    r.scan(b"", 1, |_, _| {
+                        ran += 1;
+                        r.release();
+                        assert!(r.put(b"held", b"landed").unwrap());
+                    })
+                    .unwrap();
+                    assert_eq!(ran, 1, "the scan's callback");
+                }
+                _ => {
+                    let c = r.cursor(b"", usize::MAX);
+                    match how {
+                        LetGo::CursorDirty => r.set_isolation(supdb::Isolation::Dirty),
+                        _ => r.release(),
+                    }
+                    let took = match how {
+                        LetGo::CursorRmw => r.rmw(b"held", b"landed", |_| {}),
+                        _ => r.put(b"held", b"landed"),
+                    };
+                    assert!(took.unwrap());
+                    drop(c);
+                }
+            });
+            while db.shared_writes_held() == 0 && !gate.rewrite_holding() {
+                assert!(!held.is_finished(), "{how:?}: the write was not held");
+                std::thread::yield_now();
+            }
+            flush_waits_for(&mut db, gate, &format!("the held write, {how:?}"), |gate| {
+                gate.release_shared_writes();
+                gate.hold_rewrites(false);
+            });
+            held.join().unwrap();
+        });
+        db.hold_shared_writes(0);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert_eq!(values(&db, b"held"), vec![b"landed".to_vec()], "{how:?}");
+        db.close().unwrap();
+        let db = Db::open(&d, options(256 << 10)).unwrap();
+        assert_eq!(
+            values(&db, b"held"),
+            vec![b"landed".to_vec()],
+            "{how:?}: after a reopen"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A read of a handle that has written keeps no freeze waiting: the
+/// writer's flush returns while the handle's cursor stands and from inside
+/// its scan's callback, on the handle's own thread, and the read goes on
+/// over what it began on. What the handle writes meanwhile goes to the
+/// table that is live, not the closed one its read holds, and its reads
+/// begun after see it.
+#[test]
+fn a_standing_read_of_a_handle_that_wrote_keeps_no_freeze_waiting() {
+    let _w = Watchdog::arm_for(20, "a freeze never ended on a read of its own thread");
+    let d = scratch("standing-read");
+    let mut db = Db::create(&d, options(256 << 10)).unwrap();
+    let r = db.reader().unwrap();
+    for k in [b"a", b"b", b"c"] {
+        assert!(r.put(k, b"1").unwrap());
+    }
+    let mut c = r.cursor(b"", usize::MAX);
+    assert_eq!(c.next_value().unwrap(), Some((&b"a"[..], &b"1"[..])));
+    let put = |r: &supdb::Reader, k: &[u8], v: &[u8]| {
+        assert!(r.put(k, v).unwrap(), "a put under a standing read");
+        assert_eq!(handle_values(r, k), vec![v.to_vec()], "its own write");
+    };
+    for i in 0..3u8 {
+        db.put(b"w", &[i]);
+        db.flush().unwrap();
+        // Every kind of write, each into the table that is live now.
+        put(&r, b"d", &[i]);
+        assert!(r.append(b"d", b"+").unwrap());
+        assert_eq!(handle_values(&r, b"d"), vec![vec![i], b"+".to_vec()]);
+        assert_eq!(
+            r.put_if(b"d", Some(b"+"), &[i, i]).unwrap(),
+            supdb::CondWrite::Applied
+        );
+        let mut seen = Vec::new();
+        assert!(r.rmw(b"d", b"r", |v| seen.push(v.to_vec())).unwrap());
+        assert_eq!(seen, vec![vec![i, i]]);
+        assert_eq!(
+            r.delete_if(b"d", Some(b"r")).unwrap(),
+            supdb::CondWrite::Applied
+        );
+        assert!(r.delete(b"b").unwrap());
+        assert!(handle_values(&r, b"d").is_empty());
+    }
+    // The cursor over the store as it began.
+    let mut rest = Vec::new();
+    while let Some((k, v)) = c.next_value().unwrap() {
+        rest.push((k.to_vec(), v.to_vec()));
+    }
+    assert!(
+        rest.ends_with(&[(b"c".to_vec(), b"1".to_vec())]),
+        "the cursor's own walk: {rest:?}"
+    );
+    drop(c);
+    let mut ran = 0;
+    r.scan(b"", usize::MAX, |_, _| {
+        ran += 1;
+        db.put(b"w", b"inside");
+        db.flush().unwrap();
+        put(&r, b"in-scan", &[ran]);
+    })
+    .unwrap();
+    assert!(ran >= 2, "the callback ran {ran} times");
+    db.close().unwrap();
+    let db = Db::open(&d, options(256 << 10)).unwrap();
+    assert_eq!(values(&db, b"in-scan"), vec![vec![ran]]);
+    assert!(values(&db, b"b").is_empty());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// In a store that shares on demand, the remedy a refused put names works
+/// under a standing cursor: the writer commits, which installs the shared
+/// table, and the put made again finds it.
+#[test]
+fn a_put_refused_under_a_cursor_lands_once_the_writer_has_committed() {
+    let _w = Watchdog::arm_for(20, "a put under a cursor never landed");
+    let d = scratch("share-under-cursor");
+    let mut db = Db::create(
+        &d,
+        Options {
+            shared_writers: false,
+            share_on_write: true,
+            ..options(256 << 10)
+        },
+    )
+    .unwrap();
+    db.put(b"a", b"1");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let mut c = r.cursor(b"", usize::MAX);
+    assert!(
+        !r.put(b"k", b"v").unwrap(),
+        "the premise: the live table is the one writer's"
+    );
+    db.commit().unwrap();
+    assert!(r.put(b"k", b"v").unwrap(), "the put made again");
+    assert_eq!(handle_values(&r, b"k"), vec![b"v".to_vec()]);
+    assert_eq!(c.next_value().unwrap(), Some((&b"a"[..], &b"1"[..])));
+    assert_eq!(c.next_value().unwrap(), None, "the cursor's own view");
+    drop(c);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A flush asked from inside a read-modify-write's closure, on the
+/// closure's own thread, is made, and seals the put the closure runs past:
+/// on the lean path, on the layered, and where the read was below the
+/// table.
+#[test]
+fn a_flush_inside_an_rmws_closure_seals_its_put() {
+    let _w = Watchdog::arm_for(
+        20,
+        "a flush inside an rmw's closure waited on its own write",
+    );
+    for (what, second) in [("lean", &b"bbbb"[..]), ("resized", b"longer")] {
+        let d = scratch(&format!("rmw-flush-{what}"));
+        let mut db = Db::create(&d, options(256 << 10)).unwrap();
+        let r = db.reader().unwrap();
+        assert!(r.put(b"k", b"aaaa").unwrap());
+        for put in [second, b"last"] {
+            let mut inside = 0;
+            assert!(r
+                .rmw(b"k", put, |_| {
+                    inside += 1;
+                    db.flush().unwrap();
+                    assert_eq!(db.unsealed_keys(), 0, "{what}");
+                })
+                .unwrap());
+            assert_eq!(inside, 1, "{what}");
+            assert_eq!(handle_values(&r, b"k"), vec![put.to_vec()], "{what}");
+        }
+        db.close().unwrap();
+        let db = Db::open(&d, options(256 << 10)).unwrap();
+        assert_eq!(values(&db, b"k"), vec![b"last".to_vec()]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A closure that panics inside another's, the panic caught there, leaves
+/// both puts made and both keys free to the outer closure.
+#[test]
+fn a_panic_out_of_an_inner_rmw_leaves_both_puts_and_both_keys_free() {
+    let _w = Watchdog::arm_for(20, "a write waited for its own thread's");
+    let d = scratch("rmw-nested-panic");
+    let mut db = Db::create(&d, options(256 << 10)).unwrap();
+    let (a, b, c) = (
+        db.reader().unwrap(),
+        db.reader().unwrap(),
+        db.reader().unwrap(),
+    );
+    assert!(a.put(b"outer", b"aaaa").unwrap());
+    assert!(a.put(b"inner", b"bbbb").unwrap());
+    assert!(a
+        .rmw(b"outer", b"AAAA", |_| {
+            let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                b.rmw(b"inner", b"BBBB", |_| {
+                    std::panic::resume_unwind(Box::new(()))
+                })
+            }));
+            assert!(inner.is_err());
+            assert_eq!(handle_values(&c, b"inner"), vec![b"BBBB".to_vec()]);
+            assert_eq!(handle_values(&c, b"outer"), vec![b"AAAA".to_vec()]);
+            assert!(c.put(b"inner", b"free").unwrap());
+            assert!(c.append(b"outer", b"more").unwrap());
+            db.flush().unwrap();
+        })
+        .unwrap());
+    db.flush().unwrap();
+    assert_eq!(
+        values(&db, b"outer"),
+        vec![b"AAAA".to_vec(), b"more".to_vec()]
+    );
+    assert_eq!(values(&db, b"inner"), vec![b"free".to_vec()]);
+    drop((a, b, c, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A commit asked from inside a read-modify-write's closure, the table
+/// full, freezes it with the put the closure runs behind, and a write the
+/// full table refused lands there and then.
+#[test]
+fn a_commit_inside_an_rmws_closure_makes_room_in_a_full_table() {
+    let d = scratch("rmw-commit");
+    let mut db = Db::create(&d, options(64 << 10)).unwrap();
+    let (r, w) = (db.reader().unwrap(), db.reader().unwrap());
+    assert!(r.put(b"k", b"aaaa").unwrap());
+    let mut n = 0;
+    while w.put(&own_key(0, n), &[7; 100]).unwrap() {
+        n += 1;
+    }
+    let mut ran = 0;
+    assert!(r
+        .rmw(b"k", b"bbbb", |_| {
+            ran += 1;
+            assert!(
+                !w.put(&own_key(0, n), &[7; 100]).unwrap(),
+                "the table is full"
+            );
+            db.commit().unwrap();
+            assert!(
+                w.put(&own_key(0, n), &[7; 100]).unwrap(),
+                "in the table made since"
+            );
+        })
+        .unwrap());
+    assert_eq!(ran, 1);
+    db.close().unwrap();
+    let db = Db::open(&d, options(64 << 10)).unwrap();
+    assert_eq!(values(&db, b"k"), vec![b"bbbb".to_vec()]);
+    for i in 0..=n {
+        assert_eq!(
+            values(&db, &own_key(0, i)),
+            vec![vec![7; 100]],
+            "{i} of {n}"
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A close beside the first write of a table waits for it: the table reads
+/// empty until the write lands, and what the write answered is in the
+/// store that opens after.
+#[test]
+fn a_close_waits_out_the_first_write_of_an_empty_table() {
+    let _w = Watchdog::arm_for(20, "a close beside a held write never ended");
+    let d = scratch("close-first-write");
+    let mut db = Db::create(&d, options(256 << 10)).unwrap();
+    let r = db.reader().unwrap();
+    // A handle on the list of those that write, and its table sealed.
+    assert!(r.put(b"before", b"0").unwrap());
+    db.flush().unwrap();
+    assert_eq!(db.unsealed_keys(), 0, "the live table is empty");
+    let gate = db.reader().unwrap();
+    db.hold_shared_grace(true);
+    db.hold_shared_writes(HELD);
+    std::thread::scope(|s| {
+        let held = s.spawn(move || r.put(b"first", b"landed"));
+        wait_for("the write to be held", || db.shared_writes_held() > 0);
+        s.spawn(move || {
+            let _go = OnDrop(|| {
+                gate.release_shared_grace();
+                gate.release_shared_writes();
+            });
+            wait_for("the close to come to the writers", || {
+                gate.shared_grace_holding()
+            });
+        });
+        db.close().unwrap();
+        assert!(held.join().unwrap().unwrap(), "the write had read it open");
+    });
+    let db = Db::open(&d, options(256 << 10)).unwrap();
+    assert_eq!(values(&db, b"first"), vec![b"landed".to_vec()]);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -2164,134 +3119,282 @@ fn a_log_written_by_one_writer_replays_into_a_store_opened_shared() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A read-modify-write's closure that reads and writes the store. Inside
-/// the hold the closure runs in, on the lean path (a value of the length
-/// the key holds) and on the layered (another length): a read of the key,
-/// through the handle making the rmw and through another, is served the
-/// values the closure is given; a handle's write of the key is refused
-/// with `Deadlock` and the words a test holds; a write through the handle
-/// making the rmw is refused, whatever its key; a write of another key
-/// through another handle is made; and the writer's own put of the key is
-/// refused and answered by its next commit, the key reading the rmw's
-/// value and nothing of the refused put. With the match taken out of the
-/// odd word's branches, the read and the writes wait for good, and the
-/// watchdog ends the test.
+/// The put a read-modify-write of `MODIFY`'s cases makes over `aaaa`, and
+/// how many of its overwrites are lean: of the length the key holds, the
+/// lean path's, and of another, the layered path's.
+const MODIFY: [(&[u8], &[u8], u64); 2] = [
+    (b"the same length", b"bbbb", 1),
+    (b"another length", b"longer", 0),
+];
+
+/// A read-modify-write's closure reads and writes the store as a caller
+/// outside it does, with nothing held: every read sees the put, and every
+/// write, of the key and of another, through the handle and through another
+/// and the writer's own, lands over it. So does a read-modify-write inside
+/// the closure, at any depth, of the outer one's key and of others.
 #[test]
-fn an_rmws_closure_is_served_its_reads_and_refused_its_writes_of_its_key() {
+fn an_rmws_closure_reads_and_writes_the_store_as_any_caller() {
     let _w = Watchdog::arm("a write or a read inside an rmw's closure waited on its own hold");
     let d = scratch("rmw-inside");
     let mut db = Db::create(&d, options(1 << 20)).unwrap();
     let r = db.reader().unwrap();
     let other = db.reader().unwrap();
-    for (key, first, second, lean) in [
-        (&b"the same length"[..], &b"aaaa"[..], &b"bbbb"[..], 1),
-        (b"another length", b"aaaa", b"longer", 0),
-    ] {
+    let get = |r: &supdb::Reader, k: &[u8]| handle_values(r, k).concat();
+    for (key, second, lean) in MODIFY {
         let what = String::from_utf8_lossy(key);
-        assert!(r.put(key, first).unwrap());
         let ops0 = r.stats().shared_lean_ops;
-        let mut inside = 0;
-        let db_put_key = key.to_vec();
-        let db_ref = &mut db;
-        assert!(r
-            .rmw(key, second, |old| {
-                inside += 1;
-                assert_eq!(old, first, "{what}");
-                assert_eq!(handle_values(&other, key), vec![first.to_vec()], "{what}");
-                assert_eq!(handle_values(&r, key), vec![first.to_vec()], "{what}");
-                let e = other.put(key, b"inside").unwrap_err();
-                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
-                assert_eq!(
-                    e.to_string(),
-                    "the closure wrote a key whose stripe it holds",
-                    "{what}"
-                );
-                let e = other.put(key, b"another length inside").unwrap_err();
-                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
-                let e = other.delete(key).unwrap_err();
-                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
-                let e = other.put_if(key, Some(first), b"cond").unwrap_err();
-                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
-                let e = other.rmw(key, b"nested", |_| ()).unwrap_err();
-                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
-                let e = r.put(b"some other key", b"x").unwrap_err();
-                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
-                assert_eq!(
-                    e.to_string(),
-                    "the closure wrote through the handle whose read-modify-write it runs in",
-                    "{what}"
-                );
-                assert!(other.put(b"some other key", b"y").unwrap(), "{what}");
-                db_ref.put(&db_put_key, b"from the writer");
-            })
-            .unwrap());
-        assert_eq!(inside, 1, "{what}");
-        // The rmw's own, and the read through `r` inside it.
+        assert!(r.put(key, b"aaaa").unwrap());
+        assert!(r.rmw(key, second, |_| {}).unwrap());
         assert_eq!(
             r.stats().shared_lean_ops - ops0,
-            lean + 1,
+            lean,
             "{what}: premise, the path this case is for"
         );
-        let e = db.commit().unwrap_err();
-        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}");
-        assert_eq!(
-            e.to_string(),
-            "the closure wrote a key whose stripe it holds",
-            "{what}"
-        );
-        assert_eq!(handle_values(&other, key), vec![second.to_vec()], "{what}");
-        assert_eq!(values(&db, key), vec![second.to_vec()], "{what}");
-        assert_eq!(
-            handle_values(&other, b"some other key"),
-            vec![b"y".to_vec()]
-        );
-        // And free once the rmw is through.
-        assert!(other.put(key, b"last").unwrap(), "{what}");
-        assert_eq!(handle_values(&r, key), vec![b"last".to_vec()], "{what}");
+        assert!(other.put(b"beside", b"0").unwrap());
+        assert!(r.put(key, b"aaaa").unwrap());
+        let mut depth = 0;
+        assert!(r
+            .rmw(key, second, |old| {
+                depth += 1;
+                assert_eq!(old, b"aaaa", "{what}");
+                assert_eq!(
+                    (get(&r, key), get(&other, key)),
+                    (second.into(), second.into())
+                );
+                for h in [&other, &r] {
+                    assert!(h.put(key, b"put").unwrap(), "{what}");
+                    assert_eq!(get(&r, key), b"put", "{what}");
+                    assert!(h.append(key, b"+").unwrap(), "{what}");
+                    assert_eq!(get(&other, key), b"put+", "{what}");
+                    let done = h.put_if(key, Some(b"+"), b"cond").unwrap();
+                    assert_eq!(done, supdb::CondWrite::Applied, "{what}");
+                    let done = h.rmw(key, b"under", |old| {
+                        depth += 1;
+                        assert_eq!(old, b"cond", "{what}");
+                        // A second key's, and this one again inside it.
+                        let done = other.rmw(b"beside", b"1", |_| {
+                            depth += 1;
+                            assert!(h.rmw(key, b"below", |_| depth += 1).unwrap());
+                            assert!(h.put(b"beside", b"0").unwrap());
+                        });
+                        assert!(done.unwrap(), "{what}");
+                        assert_eq!(get(h, key), b"below", "{what}");
+                    });
+                    assert!(done.unwrap(), "{what}");
+                    assert!(h.delete(key).unwrap(), "{what}");
+                    assert_eq!(get(h, key), b"", "{what}");
+                }
+                db.put(key, b"the writer's");
+                db.commit().unwrap();
+            })
+            .unwrap());
+        assert_eq!(depth, 7, "{what}");
+        assert_eq!(get(&other, key), b"the writer's", "{what}");
+        assert_eq!(get(&r, b"beside"), b"0", "{what}");
+        assert_eq!(values(&db, key), vec![b"the writer's".to_vec()], "{what}");
     }
     drop((r, other));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Another thread's read of the key a read-modify-write's closure is
-/// inside the hold of waits for the hold, and reads the rmw's put: the
-/// served read is the holding thread's alone. The closure is held open
-/// until the other thread has asked, and a while past it; a read that did
-/// not wait would read the value the rmw replaces.
+/// A read-modify-write's closure that makes another, of another key and
+/// through another handle, and then asks the writer to end the table both
+/// were made in -- by a flush, a sync, a commit that finds the table full, or
+/// a close of the store -- waits for neither write, inside the second's
+/// closure and past it. What the writer staged before the closure's commit
+/// and what it staged after it are both in the store when it is opened again.
 #[test]
-fn another_threads_read_of_a_held_key_waits_for_the_rmw() {
-    let _w = Watchdog::arm("a read of a key an rmw held waited past the rmw");
-    let d = scratch("rmw-inside-other");
-    let db = Db::create(&d, options(1 << 20)).unwrap();
-    let r = db.reader().unwrap();
-    let key = b"the held key";
-    assert!(r.put(key, b"aaaa").unwrap());
-    for second in [&b"bbbb"[..], b"a longer value"] {
-        let other = db.reader().unwrap();
-        let (go_tx, go) = std::sync::mpsc::channel::<()>();
-        let waits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let seen = waits.clone();
-        let reader = std::thread::spawn(move || {
-            go.recv().unwrap();
-            supdb::db::count_stripe_waits(Some(seen));
-            let got = handle_values(&other, key);
-            supdb::db::count_stripe_waits(None);
-            got
-        });
-        let mut before = Vec::new();
+fn a_nested_rmw_waits_for_no_end_of_the_table_asked_from_its_closure() {
+    let _w = Watchdog::arm("an end of the table waited on a write its caller had made");
+    let asks = ["flush", "sync", "commit", "close"];
+    for (ask, inner) in asks.iter().flat_map(|a| [(*a, false), (*a, true)]) {
+        let what = format!("{ask}, inside the second closure: {inner}");
+        let d = scratch("rmw-nested-ends");
+        let o = options(64 << 10);
+        let mut db = Some(Db::create(&d, o.clone()).unwrap());
+        let (r, other) = {
+            let db = db.as_ref().unwrap();
+            (db.reader().unwrap(), db.reader().unwrap())
+        };
+        assert!(r.put(b"one", b"0000").unwrap());
+        assert!(other.put(b"two", b"0000").unwrap());
+        if ask == "commit" {
+            // Another key at a time, until the table takes no more.
+            let mut n = 0;
+            while other
+                .put(format!("fill-{n:05}").as_bytes(), &[7; 200])
+                .unwrap()
+            {
+                n += 1;
+            }
+            assert!(n > 10, "premise: a table filled, by {n}");
+        }
+        let (mut first, mut second) = (0, 0);
+        let mut end = || {
+            let done = match ask {
+                "flush" => db.as_mut().unwrap().flush(),
+                "sync" => db.as_mut().unwrap().sync(),
+                "commit" => {
+                    let db = db.as_mut().unwrap();
+                    db.put(b"staged", b"inside");
+                    let done = db.commit();
+                    assert!(
+                        other.put(b"room", b"made").unwrap(),
+                        "{what}: premise, the full table frozen"
+                    );
+                    done
+                }
+                _ => db.take().unwrap().close(),
+            };
+            done.unwrap_or_else(|e| panic!("{what}: {e}"));
+        };
         assert!(r
-            .rmw(key, second, |old| {
-                before = old.to_vec();
-                go_tx.send(()).unwrap();
-                // Held until the other thread's read waits at the stripe.
-                wait_for_count(&waits, "the other thread's read waiting at the hold");
+            .rmw(b"one", b"1111", |old| {
+                first += 1;
+                assert_eq!(old, b"0000", "{what}");
+                let made = other.rmw(b"two", b"2222", |old| {
+                    second += 1;
+                    assert_eq!(old, b"0000", "{what}");
+                    if inner {
+                        end();
+                    }
+                });
+                assert!(made.unwrap(), "{what}");
+                if !inner {
+                    end();
+                }
             })
             .unwrap());
-        assert_eq!(reader.join().unwrap(), vec![second.to_vec()]);
-        assert_ne!(before, second, "premise: the rmw changed the value");
+        assert_eq!((first, second), (1, 1), "{what}");
+        if let Some(db) = db.as_mut() {
+            db.put(b"later", b"outside");
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        drop((r, other, db));
+        let db = Db::open(&d, o).unwrap();
+        assert_eq!(values(&db, b"one"), [b"1111"], "{what}");
+        assert_eq!(values(&db, b"two"), [b"2222"], "{what}");
+        if ask != "close" {
+            assert_eq!(values(&db, b"later"), [b"outside"], "{what}");
+        }
+        if ask == "commit" {
+            assert_eq!(values(&db, b"staged"), [b"inside"], "{what}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Two threads inside their closures at once, each of which then reads and
+/// writes the key the other's read-modify-write is of: neither waits for the
+/// other's closure to return.
+#[test]
+fn two_closures_that_write_each_others_keys_wait_for_neither() {
+    let _w = Watchdog::arm("two rmws' closures waited on each other's keys");
+    let d = scratch("rmw-crossed");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let keys = [&b"one"[..], b"two"];
+    for (_, second, _) in MODIFY {
+        let first = db.reader().unwrap();
+        for k in keys {
+            assert!(first.put(k, b"aaaa").unwrap());
+        }
+        let both = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            for (mine, theirs) in [(0, 1), (1, 0)] {
+                let (r, w) = (db.reader().unwrap(), db.reader().unwrap());
+                let both = &both;
+                s.spawn(move || {
+                    let done = r.rmw(keys[mine], second, |old| {
+                        assert_eq!(old, b"aaaa");
+                        both.wait();
+                        assert_eq!(handle_values(&w, keys[theirs]), vec![second.to_vec()]);
+                        // Both have read before either writes.
+                        both.wait();
+                        assert!(w.put(keys[theirs], b"crossed").unwrap());
+                    });
+                    assert!(done.unwrap());
+                });
+            }
+        });
+        for k in keys {
+            assert_eq!(handle_values(&first, k), vec![b"crossed".to_vec()]);
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A closure that joins a thread which reads and writes the closure's key
+/// and flushes the store: the thread waits for nothing the closure's
+/// return would end.
+#[test]
+fn a_closure_that_joins_a_thread_writing_its_key_returns() {
+    let _w = Watchdog::arm("an rmw's closure waited on a thread that waited on the rmw");
+    let d = scratch("rmw-joined");
+    let mut db = Db::create(&d, options(1 << 20)).unwrap();
+    let r = db.reader().unwrap();
+    for (key, second, _) in MODIFY {
+        let mut other = Some(db.reader().unwrap());
+        assert!(r.put(key, b"aaaa").unwrap());
+        let done = r.rmw(key, second, |_| {
+            let (other, db) = (other.take().expect("called once"), &mut db);
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    assert_eq!(handle_values(&other, key), vec![second.to_vec()]);
+                    assert!(other.put(key, b"joined").unwrap());
+                    db.flush().unwrap();
+                    assert_eq!(db.unsealed_keys(), 0);
+                });
+            })
+        });
+        assert!(done.unwrap());
+        assert_eq!(handle_values(&r, key), vec![b"joined".to_vec()]);
     }
     drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read of a key whose value a read-modify-write is writing over waits
+/// for it, and reads its put: the overwrite is parked inside the record's
+/// lock (`Reader::hold_rewrites`) until the read has been seen to wait.
+#[test]
+fn another_threads_read_of_a_key_an_rmw_writes_over_waits_for_it() {
+    let _w = Watchdog::arm("a read of a key an rmw wrote over waited past the rmw");
+    let d = scratch("rmw-inside-other");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let other = db.reader().unwrap();
+    let key = b"the held key";
+    // Up to the longest value a read-modify-write writes over in place.
+    for len in [4, 256] {
+        let (first, second) = (vec![b'a'; len], vec![b'b'; len]);
+        let r = db.reader().unwrap();
+        assert!(r.put(key, &first).unwrap());
+        other.hold_rewrites(true);
+        let waits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        std::thread::scope(|s| {
+            let put = second.clone();
+            let rmw = s.spawn(move || {
+                let mut given = Vec::new();
+                assert!(r.rmw(key, &put, |v| given = v.to_vec()).unwrap());
+                given
+            });
+            wait_for("the overwrite inside the lock", || other.rewrite_holding());
+            let (seen, reads) = (waits.clone(), db.reader().unwrap());
+            let read = s.spawn(move || {
+                supdb::db::count_stripe_waits(Some(seen));
+                handle_values(&reads, key)
+            });
+            wait_for_count(&waits, "the other thread's read waiting at the lock");
+            other.hold_rewrites(false);
+            assert_eq!(read.join().unwrap(), vec![second.clone()], "{len} bytes");
+            assert_eq!(rmw.join().unwrap(), first, "{len} bytes: written over");
+        });
+    }
+    drop(other);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -2316,46 +3419,137 @@ fn a_handle_past_the_tables_first_slots_writes_the_shared_table() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A closure that panics inside a read-modify-write leaves no mark of its
-/// stripe on its thread (`Unwound`): another thread's rmw of the key then
-/// holds the same stripe, and a read of the key on the first thread waits
-/// for it and reads its put, where a mark left standing would serve the
-/// read the value the hold is replacing. On the lean path and the layered.
+/// Every call a callback may make of the store beside the one it runs in,
+/// from the callback of every read and of a read-modify-write on each of its
+/// paths: through its handle, through another, through the `Db`, and on a
+/// thread the callback joins. Each returns, over a table the callback's call
+/// reads or wrote, which a flush made inside it retires; under a cipher too,
+/// with a cache of its files' plaintext smaller than one of them, whose
+/// room waits for the pins the callback holds.
 #[test]
-fn a_closure_that_panics_leaves_no_mark_of_its_hold_on_its_thread() {
-    let _w = Watchdog::arm("a read waited a minute on another thread's rmw");
-    let d = scratch("rmw-panic-mark");
-    let db = Db::create(&d, options(1 << 20)).unwrap();
-    let r = db.reader().unwrap();
-    for (key, second) in [
-        (&b"the same length"[..], &b"bbbb"[..]),
-        (b"another length", b"longer"),
-    ] {
-        assert!(r.put(key, b"aaaa").unwrap());
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            r.rmw(key, b"cccc", |_| std::panic::panic_any("the closure's"))
-        }));
-        assert!(caught.is_err());
-        let holder = db.reader().unwrap();
-        let (held_tx, held) = std::sync::mpsc::channel();
-        let waits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let seen = waits.clone();
-        let t = std::thread::spawn(move || {
-            assert!(holder
-                .rmw(key, second, |_| {
-                    held_tx.send(()).unwrap();
-                    // Held until this thread's read waits at the stripe.
-                    wait_for_count(&seen, "the first thread's read waiting at the hold");
-                })
-                .unwrap());
-        });
-        held.recv().unwrap();
-        supdb::db::count_stripe_waits(Some(waits));
-        assert_eq!(handle_values(&r, key), vec![second.to_vec()]);
-        supdb::db::count_stripe_waits(None);
-        t.join().unwrap();
+fn a_callback_asks_anything_of_the_store_and_waits_for_nothing() {
+    let _w = Watchdog::arm("a call made inside a callback waited on the call it was in");
+    let on_demand = Options {
+        shared_writers: false,
+        ..options(64 << 10)
+    };
+    #[cfg_attr(not(all(feature = "cipher", target_os = "linux")), allow(unused_mut))]
+    let mut stores = vec![
+        ("written by handles", options(64 << 10)),
+        ("shared on demand", on_demand),
+    ];
+    #[cfg(all(feature = "cipher", target_os = "linux"))]
+    for (what, o) in [("handles, cipher", 0), ("on demand, cipher", 1)] {
+        let cipher = supdb::StoreCipher::new(common::Gcm::new(&[31; 32]), common::Gcm::new)
+            .key_id(31)
+            .cache_bytes(64 << 10);
+        let o = Options {
+            encryption: supdb::Encryption::Cipher(cipher),
+            ..stores[o].1.clone()
+        };
+        stores.push((what, o));
     }
-    drop(r);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
+    let calls = [
+        "read_all", "scan", "page", "cursor", "lean", "layered", "spread",
+    ];
+    let key = |i: u32| format!("k-{i:05}").into_bytes();
+    for (what, o) in stores {
+        let d = scratch("callback-asks");
+        let copies = scratch("callback-asks-copies");
+        let mut db = Db::create(&d, o).unwrap();
+        for i in 0..3000 {
+            db.put(&key(i), &[b'b'; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let (r, other) = (db.writer().unwrap(), db.writer().unwrap());
+        let mut made = 0;
+        for (n, call) in calls.into_iter().enumerate() {
+            let what = format!("{what}, inside {call}");
+            // A key the live table holds, but for the read below it.
+            let k = key(7 * n as u32 + 1);
+            if call != "spread" {
+                assert!(r.put(&k, b"aaaa").unwrap(), "{what}");
+            }
+            let mut inside = 0;
+            let mut ask = |r: &supdb::Reader| {
+                inside += 1;
+                if inside > 1 {
+                    return;
+                }
+                let whole = |r: &supdb::Reader| {
+                    let mut n = 0;
+                    r.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+                    assert!(n >= 3000, "{what}: a scan of {n}");
+                };
+                // A write either lands or is refused for a table that is
+                // full or gone, which a commit of the writer's makes good.
+                let put = |h: &supdb::Reader, db: &mut Db, v: &[u8]| {
+                    let mut asks = 0;
+                    while !h.put(&k, v).unwrap() {
+                        db.commit().unwrap();
+                        asks += 1;
+                        assert!(asks < 100, "{what}: no table takes a write");
+                    }
+                    assert_eq!(handle_values(&other, &k), vec![v.to_vec()], "{what}");
+                };
+                put(r, &mut db, b"mine");
+                db.commit().unwrap();
+                whole(r);
+                db.seal().unwrap();
+                put(&other, &mut db, b"another's");
+                db.flush().unwrap();
+                whole(&other);
+                other.snapshot();
+                db.settle().unwrap();
+                db.sync().unwrap();
+                other.release();
+                // Refused in a store under a cipher, and at once.
+                match db.checkpoint(&copies.join(call)) {
+                    Ok(()) => assert!(!what.contains("cipher"), "{what}"),
+                    Err(e) => assert!(
+                        what.contains("cipher") && e.kind() == supdb::ErrorKind::Unsupported,
+                        "{what}: {e}"
+                    ),
+                }
+                std::thread::scope(|s| {
+                    let (other, db) = (db.reader().unwrap(), &mut db);
+                    let (k, what) = (&k, &what);
+                    s.spawn(move || {
+                        db.put(k, b"the thread's");
+                        db.commit().unwrap();
+                        db.flush().unwrap();
+                        assert_eq!(handle_values(&other, k), vec![b"the thread's"], "{what}");
+                    });
+                });
+                whole(r);
+            };
+            match call {
+                "read_all" => drop(r.read_all(&k, vf(&mut |_| ask(&r))).unwrap()),
+                "scan" => drop(r.scan(&k, 40, kv(&mut |_, _| ask(&r))).unwrap()),
+                "page" => drop(r.scan_page(&k, 40, kv(&mut |_, _| ask(&r))).unwrap()),
+                "cursor" => {
+                    let mut c = r.cursor(&k, 40);
+                    assert!(c.next_value().unwrap().is_some(), "{what}");
+                    ask(&r);
+                    while c.next_value().unwrap().is_some() {}
+                }
+                _ => {
+                    let v: &[u8] = if call == "lean" { b"bbbb" } else { b"longer" };
+                    let ops0 = r.stats().shared_lean_ops;
+                    assert!(r.rmw(&k, v, |_| ask(&r)).unwrap(), "{what}");
+                    let lean = r.stats().shared_lean_ops > ops0;
+                    assert!(call != "layered" || !lean, "{what}: premise, the path");
+                }
+            }
+            assert!(inside > 0, "{what}: the callback ran");
+            assert_eq!(handle_values(&r, &k), vec![b"the thread's"], "{what}");
+            made += 1;
+        }
+        assert_eq!(made, calls.len());
+        drop((r, other));
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&copies);
+    }
 }

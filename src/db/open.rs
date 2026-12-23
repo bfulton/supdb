@@ -299,7 +299,10 @@ impl Db {
                 Encryption::Cipher(cipher) => {
                     lock = Some(go_ahead(dir)?);
                     cipher_controller(&mut opts);
-                    held = Some(vault::Vault::create(dir, &cipher)?);
+                    held = Some(vault::Vault::create(
+                        dir,
+                        &cipher.within(opts.stated_room()),
+                    )?);
                 }
             }
             // Under the kernel's key the lock once its policy is set, and
@@ -548,7 +551,7 @@ impl Db {
                 #[cfg(test)]
                 fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
-                refuse_threads: std::sync::atomic::AtomicU8::new(0),
+                refuse_threads: std::sync::atomic::AtomicU8::new(REFUSE_AT_MAKING.get()),
                 #[cfg(test)]
                 panics: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(test)]
@@ -559,6 +562,10 @@ impl Db {
                 refuse_links: Default::default(),
                 #[cfg(test)]
                 finish_end_pause: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                ahead_gate: Default::default(),
+                #[cfg(test)]
+                trim_gate: Default::default(),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
                 z_finish_coded: std::sync::Mutex::new(Vec::new()),
                 z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -617,6 +624,7 @@ impl Db {
                 writer_pin: AtomicUsize::new(usize::MAX),
                 share_idle: Default::default(),
                 shares: opts.shares(),
+                ended: std::sync::atomic::AtomicBool::new(false),
                 index_facts: opts.key_check == KeyCheck::AtFirstRead,
                 merge_asks: merge_asks_of(&opts),
                 share_counts: Default::default(),
@@ -1101,7 +1109,7 @@ impl Db {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
-                Some(vault::Vault::open(dir, &cipher)?)
+                Some(vault::Vault::open(dir, &cipher.within(opts.stated_room()))?)
             }
         };
         // The lock on the directory itself, once the encryption the store
@@ -2553,7 +2561,7 @@ impl Db {
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            refuse_threads: std::sync::atomic::AtomicU8::new(0),
+            refuse_threads: std::sync::atomic::AtomicU8::new(REFUSE_AT_MAKING.get()),
             #[cfg(test)]
             panics: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
@@ -2564,6 +2572,10 @@ impl Db {
             refuse_links: Default::default(),
             #[cfg(test)]
             finish_end_pause: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ahead_gate: Default::default(),
+            #[cfg(test)]
+            trim_gate: Default::default(),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2622,6 +2634,7 @@ impl Db {
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
+            ended: std::sync::atomic::AtomicBool::new(false),
             index_facts: opts.key_check == KeyCheck::AtFirstRead,
             merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),

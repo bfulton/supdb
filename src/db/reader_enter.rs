@@ -863,7 +863,9 @@ impl Reader {
     }
 
     /// What this handle's reads see of the writer's work; `Latest` to
-    /// begin with. Setting it releases a snapshot held.
+    /// begin with. Setting it releases a snapshot held. Called on a `Db`,
+    /// whose reads are the writer's own and see all it wrote, this does
+    /// nothing: take a handle (`Db::reader`).
     ///
     /// Set from inside an operation of this handle's -- a read's callback,
     /// or while a cursor stands -- it is the isolation of every read begun
@@ -1224,7 +1226,9 @@ impl Reader {
     /// the last commit -- for every read until `release`. A snapshot
     /// held keeps what it reads, the writer's replacements of it beside
     /// it, and nothing that was made after it and replaced since; and the
-    /// writer never waits for it.
+    /// writer never waits for it. Called on a `Db`,
+    /// whose reads are the writer's own and see all it wrote, this holds
+    /// nothing: take a handle (`Db::reader`).
     ///
     /// Taken inside an operation of this handle's (a read's callback, a
     /// write's, or while a cursor stands), the snapshot reads as of its
@@ -1332,9 +1336,8 @@ impl Reader {
     }
 
     /// What a snapshot held outside any operation of its handle's says of
-    /// itself: to a freeze of a shared table (`WriteCount`) and to the
-    /// quiet sweep's look (`sweep_quiet_lists`), a pin of no write and no
-    /// read in flight; to the store's cache of plaintext (`Slot::page`),
+    /// itself: to the quiet sweep's look (`sweep_quiet_lists`), a pin of no
+    /// read in flight (`WriteCount`); to the store's cache of plaintext (`Slot::page`),
     /// holding nothing of any file until its next read. At the snapshot,
     /// or at the end of the operation it was taken inside. Out of line:
     /// an operation's end reaches it only where a snapshot is owed.
@@ -1344,7 +1347,7 @@ impl Reader {
         self.snap_owed.set(false);
         self.snapshot_ends();
         self.shared.write_counts[slot]
-            .1
+            .snapshot
             .store(true, AtomicOrdering::SeqCst);
         if attn_paged(self.attn.get()) {
             self.page_snap.set(true);
@@ -1378,7 +1381,8 @@ impl Reader {
         true
     }
 
-    /// Let the snapshot go: reads see the latest commit again.
+    /// Let the snapshot go: reads see the latest commit again. Called on a
+    /// `Db`, which holds none, this does nothing.
     ///
     /// Inside an operation of this handle's, every read begun after the
     /// call sees the last commit before the call, and the operation in
@@ -1424,7 +1428,7 @@ impl Reader {
         self.shared.readers.reopen_at(self.own());
         // Before the unpin: from here the slot's pin is an operation's.
         self.shared.write_counts[slot]
-            .1
+            .snapshot
             .store(false, AtomicOrdering::SeqCst);
         // The unpin and what the snapshot held swept by its end: a
         // handle's operations unpin and sweep nothing, and the segment
@@ -1641,9 +1645,10 @@ impl Reader {
 
     /// Whether any source can end a key's older values. False for a store
     /// nothing was ever deleted from, which lets every read skip the
-    /// newest-first pass tombstones require.
+    /// newest-first pass tombstones require. True over a shared table,
+    /// where a handle's put may lay one while the scan that asks runs.
     pub(super) fn has_tombstones(&self) -> bool {
-        self.state().has_tombstones()
+        self.state().has_tombstones() || self.mem().records
     }
 
     /// Whether a read asks its sources for a tombstone, newest first, before

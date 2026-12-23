@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::sync::Arc;
 
+use super::beside::Beside;
+
 /// An item that records its own drop, so a double free or a leak is a
 /// count that is not one.
 struct Tracked(Arc<Vec<AtomicU8>>, usize);
@@ -26,31 +28,38 @@ impl<F: Fn() -> u64> super::PinTable for Oldest<F> {
 
 /// Four threads push while two sweep with an oldest epoch that moves
 /// forward: nothing is dropped before the epoch passes it, nothing
-/// twice, and everything by the last sweep or the list's own drop.
+/// twice, and everything by the last sweep or the list's own drop. The
+/// pushes and the epoch's moves wait for the sweeps (`Beside`).
 #[test]
 fn a_retire_list_frees_each_item_once_and_never_early() {
     const PER: usize = 20_000;
     let drops: Arc<Vec<AtomicU8>> = Arc::new((0..4 * PER).map(|_| AtomicU8::new(0)).collect());
     let list = Arc::new(super::RetireList::<Tracked>::new());
     let oldest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let beside = Arc::new(Beside::new(2));
     let mut pushers = Vec::new();
     for t in 0..4 {
-        let (list, drops) = (list.clone(), drops.clone());
+        let (list, drops, beside) = (list.clone(), drops.clone(), beside.clone());
         pushers.push(std::thread::spawn(move || {
             for i in 0..PER {
                 let id = t * PER + i;
                 // Epochs from 1 up, so the item for `id` may go once
                 // the oldest pinned epoch reaches `i + 1`.
                 list.push(0, i as u64 + 1, Tracked(drops.clone(), id));
+                if (i + 1) % (PER / 8) == 0 {
+                    beside.through();
+                }
             }
         }));
     }
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut sweepers = Vec::new();
-    for _ in 0..2 {
-        let (list, drops, oldest, stop) =
-            (list.clone(), drops.clone(), oldest.clone(), stop.clone());
+    for s in 0..2 {
+        let (list, drops, oldest) = (list.clone(), drops.clone(), oldest.clone());
+        let (stop, beside) = (stop.clone(), beside.clone());
         sweepers.push(std::thread::spawn(move || {
+            let _reading = beside.reader(s, &stop);
+            let mut sweeps = 0;
             while !stop.load(SeqCst) {
                 let o = oldest.load(SeqCst);
                 list.sweep(&Oldest(|| o));
@@ -64,19 +73,22 @@ fn a_retire_list_frees_each_item_once_and_never_early() {
                         assert_eq!(n, 0, "item {id} dropped before its epoch");
                     }
                 }
+                sweeps += 1;
+                beside.read(s, sweeps);
             }
+            sweeps
         }));
     }
     for e in (0..=PER as u64).step_by(997) {
         oldest.store(e, SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        beside.through();
     }
     for p in pushers {
         p.join().unwrap();
     }
     stop.store(true, SeqCst);
     for s in sweepers {
-        s.join().unwrap();
+        assert!(s.join().unwrap() > 0, "a sweeper swept nothing");
     }
     list.sweep(&Oldest(|| PER as u64 / 2));
     let live = list.len();

@@ -117,12 +117,19 @@ Under `SyncPolicy::Always` a handle reads a batch only once its sync has
 returned. Under the other policies it reads a batch from its commit, before
 the batch is durable.
 
+An experiment, which no documented option opens, lets handles
+write the live table beside the writer (`Reader::put`). There each write is
+read as it lands and is part of no batch: neither the levels above nor
+`rollback` hold.
+
 **Limits.** A key is at most 65,535 bytes (`MAX_KEY_LEN`), and a value is a
 little under 4 GiB (`MAX_VALUE_LEN`); a longer one is refused at the write.
 One segment's index records are bounded at 4 GiB (`flatindex::MAX_RECS`),
-and a merge cuts its output below that. The store as a whole has no fixed
-size limit: it grows by adding partitions. The browser's reader refuses an
-object of 4 GiB or more.
+and seals and merges cut their output below that. A batch is one memtable,
+of at most 4 GiB of keys, 16 GiB of values and 2^28 writes, or a run of
+ordered ingest of at most 4 GiB; a larger one is refused. The store as a
+whole has no fixed size limit: it grows by adding partitions. The browser's
+reader refuses an object of 4 GiB or more.
 
 **Platforms.** The engine runs on little-endian Unix. The checks run it on
 Linux on x86-64 and arm64, and on macOS on arm64. Choosing a layout at run
@@ -142,7 +149,7 @@ names, or is made from one and can be made again.
 | `LOCK` | held under `flock` while the store is open |
 | `manifest`, `manifest.alt` | the two slots the manifest is written to in turn |
 | `wal-<id>` | the log's files; `spare-<id>`, a retired one kept for reuse |
-| `seg-*.sup`, `pcs-*.sup` | level-0 pieces: segments a seal wrote, a `pcs-` one cut at the partitions' boundaries |
+| `seg-*.sup`, `pcs-*.sup` | level-0 pieces, a `pcs-` one cut at a partition's boundary or a segment's limit |
 | `par-*.sup` | partitions, with their key range in the name |
 | `ord-*.oidx` | a segment's ordered index |
 | `zpg-*.zpg` | a partition's form file |
@@ -212,9 +219,7 @@ publishing can carry copies of its small regions near the front
 ## Writing
 
 A commit does the least a durable commit can, an append and one sync.
-Making the data fast to read is done afterwards on other threads. The cost
-is read work on recent data, which is in memory tables and overlapping
-level-0 files until a merge has placed it.
+The rest is done afterwards, on other threads.
 
 A commit appends its batch to the log as frames, ends it with a commit
 frame, and, where the policy syncs, makes one `fdatasync`. Each record takes
@@ -248,8 +253,7 @@ store's greatest key with an inline value. They are already in their final
 order, so a commit appends them to a segment open for append and syncs that
 file, and the log is not written. The keys wait in an ordered table in
 memory for reads and scans. When the run closes, its file joins level 0 as
-it is. The store detects such keys itself. Other engines call this direct or
-bulk ingestion; here each commit of it is durable on its own.
+it is.
 
 Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
@@ -262,7 +266,7 @@ level-0 pieces, and the partitions under them, into new partitions cut to a
 target size (`Options::partition_bytes`, 64 MiB). A partition's boundary is
 a **fence**, a short prefix of the first key above it. The published version
 holds the fences in one array, so finding the one partition a key can be in
-is a search of memory already in cache, and no file is probed in vain.
+is a search of memory.
 
 A partition's range is due for a merge when `Options::l0_trigger` (4) pieces
 lie over it. A merge takes ranges that are due, up to 64 MiB of partitions
@@ -276,10 +280,10 @@ cache line. Partitions carry no filter: any structure that is consulted on
 every lookup and grows with the number of keys pays a miss of its own, and
 the fences have already said which file to read.
 
-Where pieces lie wholly above their partition's last key, as an ascending
-load's do, they become partitions by rename. This is **promotion**, the
-trivial move of other LSM-trees. A piece holding a key whose last write is a
-delete is not promoted, since every record of a partition holds a value.
+Where pieces lie wholly above their partition's last key, they become
+partitions by rename. This is **promotion**. A piece holding a key whose
+last write is a delete is not promoted, since every record of a partition
+holds a value.
 
 A delete writes a tombstone, and so does a `put`, whose value lies above it.
 A read starts at the newest source with a tombstone for its key. A merge
@@ -424,7 +428,7 @@ takes the time and its inputs from its caller, so a test feeds it a trace.
 
 | input | where it comes from |
 |---|---|
-| `B`, the memory for file pages | the cgroup's limit or the machine's memory, or `Options::memory_budget`, less the process's anonymous memory and a margin |
+| `B`, the memory for file pages | the cgroup's limit or the machine's memory, less anonymous memory and a margin; or `Options::memory_budget` less the margin |
 | `raw`, faults a read in the raw form | a model: two sets of pages, the partitions' hash tables and records, each read uniformly under an LRU cache of size `B` (Che's approximation); zero while both fit |
 | `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in `B`, with the form's size taken from a sample of partitions |
 | faults and operations | counted by the handles' threads each 100 ms, only while `raw` says the store may not fit |
@@ -494,9 +498,10 @@ The pin and the publisher's sweep are each a store and then a load of the
 other side's word, the store-buffering shape, ordered by sequentially
 consistent accesses. The engine's own code for the pins, the publish and a
 shared table's stripes is written against `src/sync.rs`, which under
-`cfg(loom)` is the atomics of [loom](https://github.com/tokio-rs/loom), a
-model checker, and the models in `src/db/loom_models.rs` explore every
-interleaving their bounds admit (`sh scripts/check.sh loom`).
+`cfg(loom)` is the atomics of the model checker
+[loom](https://github.com/tokio-rs/loom), and the models in
+`src/db/loom_models.rs` explore every interleaving their bounds admit (`sh
+scripts/check.sh loom`).
 
 The threads of a store:
 
@@ -533,7 +538,7 @@ leaves a state the open understands.
 - **A merge** starts only over inputs that a manifest on the device names,
   and its inputs are retired once a manifest names its outputs.
 
-An open takes the lock, takes the newest valid slot, and checks the format
+An open takes the lock and the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses and leaves every
 file as found. Then it removes what the manifest does not name, and replays
@@ -542,11 +547,11 @@ sequence. Under `SyncPolicy::Always` it makes what it replayed durable
 before it returns.
 
 A commit that returns `Err` has committed none of its batch, unless what
-failed is a sync, after which it is not known what the device holds. A
-failure of that kind is kept, never retried. Linux reports a writeback error
+failed is a sync, after which it is not known what the device holds. Such
+a failure is kept, never retried. Linux reports a writeback error
 once and marks the pages clean, so a second sync would answer `Ok` over
 bytes the device never took. A failed sync, a seal that fails, and a write
-that cannot be put back are all kept (`Db::lost`): no manifest is written
+that cannot be put back are kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
 first failure until the store is reopened. Reads go on.
 

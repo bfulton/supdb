@@ -1796,11 +1796,11 @@ impl Maint {
         // One of the store's threads a crash waits for (`Life`): it maps
         // the store's form files by their paths and asks for their pages,
         // which a test may cut once the crash returns.
-        let live = self.shared.life.job();
-        self.z_rewarm = std::thread::Builder::new()
-            .name("supdb-zrewarm".into())
-            .spawn(move || {
-                let _live = live.on_thread();
+        let builder = thread_named("supdb-zrewarm");
+        self.z_rewarm = self
+            .shared
+            .life
+            .thread(builder, move || {
                 // A test's hold before the rewarm trims or asks; in a
                 // store that was crashed it ends there, nothing asked,
                 // and counted ended as one that asked is: the crash waits
@@ -2543,57 +2543,52 @@ impl Maint {
         zfile::ZEvents::add(&self.shared.z.samples, 1);
         let dir = self.dir.clone();
         let shared = self.shared.clone();
-        let live = self.shared.life.job();
-        let spawned = std::thread::Builder::new()
-            .name("supdb-zsample".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                // A test's hold before the sample reads anything; in a
-                // store that was crashed the sample ends there, unmade,
-                // and its thread says so as one that ran does: a count of
-                // samples still running reads none in a dead store.
-                if zbuild_hold_wait(&shared.zthread_hold, ZTHREAD_SAMPLE, Some(&shared.life)) {
-                    zthread_leave(&shared);
-                    zfile::ZEvents::add(&shared.z.sample_ends, 1);
-                    return Vec::new();
-                }
-                // Under a cipher the records a sample fills its pages from
-                // are read through the store's cache, by a thread with no
-                // slot of the reader table: under a hold, rested between
-                // partitions, where nothing a sample was lent is read
-                // again.
-                let hold = vault::hold(&dir);
-                let out: Vec<_> = segs
-                    .into_iter()
-                    .map(|s| {
-                        if let Some(h) = &hold {
-                            h.rest();
-                        }
-                        let ids = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name));
-                        let take = |shape: zfile::FillShape| match ids {
-                            Some((id, end)) => {
-                                zfile::sample(s.blob.for_zfile(), id, end, floor, shape)
-                            }
-                            None => Err(err("z sample: a partition without an id")),
-                        };
-                        let r = take(zfile::FillShape {
-                            group_bytes,
-                            coding,
-                            raw_tails,
-                            parse: true,
-                            parse_chains: ZPARSE_CHAINS,
-                            own_decode: true,
-                        });
-                        let r2 = second.map(take);
-                        (s, r, r2)
-                    })
-                    .collect();
+        let builder = thread_named("supdb-zsample");
+        let spawned = self.shared.life.thread(builder, move || {
+            // A test's hold before the sample reads anything; in a
+            // store that was crashed the sample ends there, unmade,
+            // and its thread says so as one that ran does: a count of
+            // samples still running reads none in a dead store.
+            if zbuild_hold_wait(&shared.zthread_hold, ZTHREAD_SAMPLE, Some(&shared.life)) {
+                zthread_leave(&shared);
                 zfile::ZEvents::add(&shared.z.sample_ends, 1);
-                if let Some(t) = wake {
-                    t.unpark();
-                }
-                out
-            });
+                return Vec::new();
+            }
+            // Under a cipher the records a sample fills its pages from
+            // are read through the store's cache, by a thread with no
+            // slot of the reader table: under a hold, rested between
+            // partitions, where nothing a sample was lent is read
+            // again.
+            let hold = vault::hold(&dir);
+            let out: Vec<_> = segs
+                .into_iter()
+                .map(|s| {
+                    if let Some(h) = &hold {
+                        h.rest();
+                    }
+                    let ids = Db::name_id(&s.name).zip(Db::name_end_seq(&s.name));
+                    let take = |shape: zfile::FillShape| match ids {
+                        Some((id, end)) => zfile::sample(s.blob.for_zfile(), id, end, floor, shape),
+                        None => Err(err("z sample: a partition without an id")),
+                    };
+                    let r = take(zfile::FillShape {
+                        group_bytes,
+                        coding,
+                        raw_tails,
+                        parse: true,
+                        parse_chains: ZPARSE_CHAINS,
+                        own_decode: true,
+                    });
+                    let r2 = second.map(take);
+                    (s, r, r2)
+                })
+                .collect();
+            zfile::ZEvents::add(&shared.z.sample_ends, 1);
+            if let Some(t) = wake {
+                t.unpark();
+            }
+            out
+        });
         match spawned {
             Ok(handle) => {
                 self.z_sampling = Some(ZSampling {
@@ -5021,48 +5016,39 @@ impl Maint {
         zfile::ZEvents::add(&ev.build_starts, 1);
         let io_ev = shared.clone();
         let low_io = self.opts.zpages_build_low_io();
-        let live = shared.life.job();
-        let spawned = std::thread::Builder::new()
-            .name("supdb-zbuild".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                // The thread's captures dropped under its count, as the
-                // finish's builder drops its own (`ZFinish::build`): the
-                // segment it was to read is one, never handed to a build
-                // that was cancelled or made to fail.
-                spent(move || {
-                    // Derived data, built when the store is short of memory
-                    // and the readers are faulting: the device's queue after
-                    // the store's other threads, at the lowest best-effort
-                    // level and not in the idle class, and the core in the
-                    // store's own class. The builder takes what every thread of
-                    // the store waits on -- the map lock of the process at each
-                    // mapping, a store's table of files in one data file, a
-                    // cache's hold under a cipher -- and a thread of the idle
-                    // class holding one runs only when nothing else wants its
-                    // core: a builder off its core beside four busy threads
-                    // held the cipher's evictor 120 to 400 ms. Under debug
-                    // assertions the locks refuse a thread of that class
-                    // (`onefile::idle_class_refused`). The class and level the
-                    // kernel reports are counted.
-                    low_background(low_io, &io_ev.z.build_io_class, &io_ev.z.build_io_level);
-                    io_ev
-                        .z
-                        .build_cpu_idle
-                        .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
-                    let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
-                        Ok(zfile::Outcome::Cancelled)
-                    } else if fail {
-                        Err(err("the form file's build was made to fail"))
-                    } else {
-                        zfile::build_file(file, &seg_path, &out, id, end, &plan)
-                    };
-                    // Counted before the wake, so that a turn the wake brings
-                    // finds the job ended (`ZCounts::job_ends`).
-                    z_job_end(&io_ev, wake);
-                    r
-                })
-            });
+        let builder = thread_named("supdb-zbuild");
+        let spawned = shared.life.clone().thread(builder, move || {
+            // Derived data, built when the store is short of memory
+            // and the readers are faulting: the device's queue after
+            // the store's other threads, at the lowest best-effort
+            // level and not in the idle class, and the core in the
+            // store's own class. The builder takes what every thread of
+            // the store waits on -- the map lock of the process at each
+            // mapping, a store's table of files in one data file, a
+            // cache's hold under a cipher -- and a thread of the idle
+            // class holding one runs only when nothing else wants its
+            // core: a builder off its core beside four busy threads
+            // held the cipher's evictor 120 to 400 ms. Under debug
+            // assertions the locks refuse a thread of that class
+            // (`onefile::idle_class_refused`). The class and level the
+            // kernel reports are counted.
+            low_background(low_io, &io_ev.z.build_io_class, &io_ev.z.build_io_level);
+            io_ev
+                .z
+                .build_cpu_idle
+                .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
+            let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
+                Ok(zfile::Outcome::Cancelled)
+            } else if fail {
+                Err(err("the form file's build was made to fail"))
+            } else {
+                zfile::build_file(file, &seg_path, &out, id, end, &plan)
+            };
+            // Counted before the wake, so that a turn the wake brings
+            // finds the job ended (`ZCounts::job_ends`).
+            z_job_end(&io_ev, wake);
+            r
+        });
         match spawned {
             Ok(handle) => {
                 self.zbuild = Some(ZBuild {
@@ -5463,25 +5449,22 @@ impl Maint {
         zfile::ZEvents::add(&self.shared.z.warm_starts, 1);
         let shared = self.shared.clone();
         let hold = self.shared.zbuild_hold.clone();
-        let live = self.shared.life.job();
+        let builder = thread_named("supdb-zwarm");
         let low_io = self.opts.zpages_build_low_io();
-        let spawned = std::thread::Builder::new()
-            .name("supdb-zwarm".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                // As the builder's: the lowest best-effort level, in the
-                // store's own scheduling class (`Maint::z_start`).
-                low_background(low_io, &shared.z.warm_io_class, &shared.z.warm_io_level);
-                // A test's hold before the warm reads anything; in a store
-                // that was crashed the warm ends there, its work undone.
-                let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
-                    Err(err("a warm held in a store that was crashed"))
-                } else {
-                    zfile::warm_file(&path, Some(&flag), fits)
-                };
-                z_job_end(&shared, wake);
-                r
-            });
+        let spawned = self.shared.life.thread(builder, move || {
+            // As the builder's: the lowest best-effort level, in the
+            // store's own scheduling class (`Maint::z_start`).
+            low_background(low_io, &shared.z.warm_io_class, &shared.z.warm_io_level);
+            // A test's hold before the warm reads anything; in a store
+            // that was crashed the warm ends there, its work undone.
+            let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
+                Err(err("a warm held in a store that was crashed"))
+            } else {
+                zfile::warm_file(&path, Some(&flag), fits)
+            };
+            z_job_end(&shared, wake);
+            r
+        });
         if spawned.is_err() {
             zfile::ZEvents::add(&self.shared.z.job_ends, 1);
             zfile::ZEvents::add(&self.shared.z.warm_collected, 1);

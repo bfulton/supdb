@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use supdb::{Db, Options, SyncPolicy};
 
 mod common;
+use common::beside::Beside;
 use common::{kv, vf, Watchdog};
 
 /// The held log with no frames, which is where a store shares, and
@@ -934,7 +935,7 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
         let shares0 = db.lock().unwrap().share_counts();
         assert!(!db.lock().unwrap().sharing(), "round {round} began shared");
         let stop = AtomicBool::new(false);
-        let read_one = AtomicBool::new(false);
+        let beside = Beside::new(1);
         std::thread::scope(|s| {
             // The reader stopped however this thread leaves the scope: a
             // failure here would otherwise wait on it for ever.
@@ -942,8 +943,10 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
             let mut handles = handles.into_iter();
             let reader = handles.next().unwrap();
             let watcher = {
-                let (stop, read_one) = (&stop, &read_one);
+                let (stop, beside) = (&stop, &beside);
                 s.spawn(move || {
+                    let _reading = beside.reader(0, stop);
+                    let mut seen = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         for i in 0..COMMON {
                             reader
@@ -951,7 +954,7 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                                     &common_key(i),
                                     vf(&mut |v| {
                                         assert!(v.starts_with(b"common-"), "a value torn: {v:?}");
-                                        read_one.store(true, Ordering::Release);
+                                        seen += 1;
                                     }),
                                 )
                                 .unwrap();
@@ -973,13 +976,15 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                                 }),
                             )
                             .unwrap();
+                        beside.read(0, seen);
                     }
+                    seen
                 })
             };
             let writers: Vec<_> = handles
                 .enumerate()
                 .map(|(t, r)| {
-                    let db = &db;
+                    let (db, beside) = (&db, &beside);
                     s.spawn(move || {
                         for i in 0..OWN {
                             let k = own_key(t, i);
@@ -993,6 +998,9 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                             write_locked(db, || {
                                 r.put(&c, format!("common-{round}-{t}-{i}").as_bytes())
                             });
+                            if (i + 1).is_multiple_of(OWN / 4) {
+                                beside.through();
+                            }
                         }
                     })
                 })
@@ -1013,9 +1021,6 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                 }
             }
             let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
-            while !read_one.load(Ordering::Acquire) && !watcher.is_finished() {
-                std::thread::yield_now();
-            }
             stop.store(true, Ordering::Relaxed);
             let seen = watcher.join();
             for d in done {
@@ -1023,8 +1028,9 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                     std::panic::resume_unwind(p);
                 }
             }
-            if let Err(p) = seen {
-                std::panic::resume_unwind(p);
+            match seen {
+                Ok(n) => assert!(n > 0, "round {round}: the watcher read nothing"),
+                Err(p) => std::panic::resume_unwind(p),
             }
             for (k, v) in own {
                 model.insert(k, v);
@@ -2527,4 +2533,80 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
             "{name}: the laid piece's bytes differ from the record at a time's"
         );
     }
+}
+
+/// The writer's commits inside a read-modify-write's closure do as any do,
+/// however much of the writer's own work they find to leave the shared table
+/// for: they stand, and so do the put the closure runs behind and the first
+/// commit after it.
+#[test]
+fn commits_inside_an_rmws_closure_lose_nothing() {
+    let d = common::scratch("rmw-look");
+    let mut db = Db::create(&d, options()).unwrap();
+    db.put(b"a", b"0");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    while !r.put(b"held", b"before").unwrap() {
+        db.commit().unwrap();
+    }
+    let mut ran = 0;
+    assert!(r
+        .rmw(b"held", b"landed", |_| {
+            ran += 1;
+            for i in 0..50 {
+                // One key over again: work that pays for a leave, in a
+                // table that grows by none of it.
+                db.put(b"writer", &key(i));
+                db.commit().unwrap_or_else(|e| panic!("commit {i}: {e}"));
+            }
+        })
+        .unwrap());
+    assert_eq!(ran, 1);
+    db.commit().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&d, options()).unwrap();
+    assert_eq!(values(&db, b"held"), vec![b"landed".to_vec()]);
+    assert_eq!(values(&db, b"writer"), vec![key(49)]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A table the handles' scans closed inside a read-modify-write's closure
+/// is replaced by the commit asked there, with the put the closure runs
+/// behind in what it freezes.
+#[test]
+fn a_commit_inside_an_rmws_closure_replaces_a_table_a_scan_closed() {
+    let d = common::scratch("rmw-scan-closed");
+    let mut db = Db::create(&d, options()).unwrap();
+    db.put(b"a", b"0");
+    db.commit().unwrap();
+    let (r, w) = (db.reader().unwrap(), db.reader().unwrap());
+    while !r.put(b"held", b"before").unwrap() {
+        db.commit().unwrap();
+    }
+    let mut ran = 0;
+    assert!(r
+        .rmw(b"held", b"landed", |_| {
+            ran += 1;
+            let mut scans = 0;
+            while w.put(b"other", b"x").unwrap() {
+                assert!(scans < 100, "the scans never closed the table");
+                for _ in 0..8 {
+                    w.scan(b"", 50, kv(&mut |_, _| {})).unwrap();
+                }
+                scans += 1;
+            }
+            db.commit().unwrap();
+        })
+        .unwrap());
+    assert_eq!(ran, 1);
+    let mut commits = 0;
+    while !w.put(b"after", b"x").unwrap() {
+        assert!(commits < 3, "no commit made the handle a table");
+        db.commit().unwrap();
+        commits += 1;
+    }
+    assert_eq!(values(&db, b"held"), vec![b"landed".to_vec()]);
+    drop((r, w, db));
+    let _ = std::fs::remove_dir_all(&d);
 }

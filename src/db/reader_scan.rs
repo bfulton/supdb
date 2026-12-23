@@ -2186,6 +2186,8 @@ impl Reader {
         let l0 = st.pieces_over(np, at);
         let part_z = self.opts.zpages != ZPages::Off && self.z_on();
         let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
+        #[cfg(test)]
+        super::shared_table::count_asked();
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -2256,10 +2258,20 @@ impl Reader {
                     .map(|e| mem.look(e)),
             };
             if let Some(l) = got {
-                n += match &l.copy {
-                    Some(c) => c.0.len() as u64,
-                    None => mem.live_chain(l.e, self.wm()).0.len() as u64,
+                let (live, tomb) = match &l.copy {
+                    Some(c) => (c.0.len(), c.1),
+                    None => {
+                        let (live, tomb) = mem.live_chain(l.e, self.wm());
+                        (live.len(), tomb)
+                    }
                 };
+                // A tombstone ends the key here: also one a handle's write
+                // of the key laid in a shared table after the read asked
+                // whether the store had any.
+                if tomb {
+                    n = 0;
+                }
+                n += live as u64;
             }
         }
         Ok(n)
