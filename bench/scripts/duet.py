@@ -776,19 +776,21 @@ def self_test():
             return types.SimpleNamespace(PASSES=passes, ARMS=arms)
 
         level = lambda *_: {"scan entries_per_s": [0.0]}
-        less = suite_of([p for p in PASSES if p != "load-put"])
-        put = losses("supdb:load-put:*\tload-put ops_per_s\t-5.0%\twhy")
-        code, said = go(a, b, suite=less, sample=level, declared=put)
-        assert code == 0 and "supdb:scan:10000" in said and "supdb:load-put:" not in said.split("declared")[0], said
-        assert re.search(r"^perf: no base to compare with: load-put$", said, re.M), said
-        assert f"{2 * len(less.PASSES)} of {2 * len(less.PASSES)} tests" in said, said
-        code, said = go(a, b, "supdb:load-put:10000", "supdb:scan:10000", suite=less, sample=level)
-        assert code == 0 and "1 of 1 tests" in said, said
-        code, said = go(a, b, "supdb:load-put:10000", suite=less, sample=level)
-        assert code == 2 and "no test is in both suites" in said, said
-        code, said = go(a, b, suite=suite_of(["scan", "gone"]), sample=level)
-        assert code == 0 and "in the base's suite alone, and not run: gone" in said and ":gone:" not in said, said
-        assert go(a, b, suite=suite_of(["gone"]), sample=level)[0] == 2
+        # No order asked of GitHub.
+        with unittest.mock.patch.object(sys.modules[__name__], "failed_lately", list):
+            less = suite_of([p for p in PASSES if p != "load-put"])
+            put = losses("supdb:load-put:*\tload-put ops_per_s\t-5.0%\twhy")
+            code, said = go(a, b, suite=less, sample=level, declared=put)
+            assert code == 0 and "supdb:scan:10000" in said and "supdb:load-put:" not in said.split("declared")[0], said
+            assert re.search(r"^perf: no base to compare with: load-put$", said, re.M), said
+            assert f"{2 * len(less.PASSES)} of {2 * len(less.PASSES)} tests" in said, said
+            code, said = go(a, b, "supdb:load-put:10000", "supdb:scan:10000", suite=less, sample=level)
+            assert code == 0 and "1 of 1 tests" in said, said
+            code, said = go(a, b, "supdb:load-put:10000", suite=less, sample=level)
+            assert code == 2 and "no test is in both suites" in said, said
+            code, said = go(a, b, suite=suite_of(["scan", "gone"]), sample=level)
+            assert code == 0 and "in the base's suite alone, and not run: gone" in said and ":gone:" not in said, said
+            assert go(a, b, suite=suite_of(["gone"]), sample=level)[0] == 2
         plan = [f"{x}:scan:10000" for x in ("supdb", "supdb-old")]
         sides = (["scan"], ["supdb", "supdb-new", "supdb-unbuilt"]), (["scan"], ["supdb", "supdb-old", "supdb-unbuilt"])
         with contextlib.redirect_stdout(io.StringIO()) as out:
