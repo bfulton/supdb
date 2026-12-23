@@ -367,10 +367,14 @@ impl Maint {
     /// are advised for reads far apart, and the form files, whose reads are
     /// points whatever the phase, with them. Under `ReadAdvice::Adaptive` alone.
     ///
-    /// Taken at the controller's step, or at the once-a-second look where
-    /// there is no controller, and only where the platform counts the page
-    /// cache against a limit (`fill_bounded`): elsewhere no room is known
-    /// to stand unused, and the advice is as it was.
+    /// None is begun while a merge or a seal is in flight: what they write
+    /// takes the room, and what they read is not the reads'. One begun
+    /// before them stands until the room is gone.
+    ///
+    /// Taken at the controller's step, and only where the platform counts
+    /// the page cache against a limit (`fill_bounded`, read with the
+    /// model): elsewhere no room is known to stand unused, and the store
+    /// makes no call for it.
     #[inline]
     pub(super) fn fill_look(&mut self) {
         if self.fill_bounded {
@@ -396,12 +400,15 @@ impl Maint {
         if std::mem::replace(&mut self.fill_faults, faults) == faults {
             self.fill_still = self.fill_still.saturating_add(1);
             if self.fill_still > FILL_WAIT {
-                self.fill_wait = if self.z_auto { FILL_WAIT } else { 0 };
+                self.fill_wait = FILL_WAIT;
             }
             return;
         }
         self.fill_still = 0;
         let filling = self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL != 0;
+        if !filling && self.z_rewriting() {
+            return;
+        }
         // The room, and the most of the store the cache can be holding.
         let (room, most) = match &inject {
             Some(i) => (i.slack(), u64::MAX),
@@ -453,7 +460,13 @@ impl Maint {
                 return;
             }
         }
-        self.fill_wait = if self.z_auto { FILL_WAIT } else { 0 };
+        self.fill_wait = FILL_WAIT;
+    }
+
+    /// Whether a merge or a seal is in flight, as the selector takes it
+    /// (`zselect::Input::rewriting`).
+    fn z_rewriting(&self) -> bool {
+        !self.compacting.is_empty() || !self.sealing.is_empty()
     }
 
     pub(super) fn z_step(&mut self) {
@@ -2437,7 +2450,6 @@ impl Maint {
             return;
         }
         self.z_last_step = Some(now);
-        self.fill_look();
         self.z_rewarm_look(now);
         self.z_land_look(now);
         self.z_redrop_look();
@@ -2450,6 +2462,7 @@ impl Maint {
         } else {
             None
         };
+        self.fill_look();
         let census = self.z_census(now);
         self.z_ops_life = self
             .z_ops_life
@@ -2507,7 +2520,7 @@ impl Maint {
             census,
             build,
             footprint,
-            rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
+            rewriting: self.z_rewriting(),
         };
         let d = self.zsel.step(&input);
         // The buy before the crossing: the crossing made now, ahead of the
@@ -4678,18 +4691,7 @@ impl Maint {
                     acc.saturating_add(h).saturating_add(r)
                 })
         };
-        let (budget, slack) = match self.opts.inject().filter(|i| i.budget().is_some()) {
-            Some(i) => (i.budget(), i.slack()),
-            None => {
-                let b = self.opts.platform_budget(zfile::Usage::Left);
-                (b.map(|b| b.budget), b.and_then(|b| b.slack()))
-            }
-        };
-        self.fill_bounded = slack.is_some() && self.opts.read_advice == ReadAdvice::Adaptive;
-        if !self.z_auto {
-            self.fill_look();
-        }
-        let short = budget.is_some_and(|budget| raw > budget);
+        let short = self.z_budget().is_some_and(|budget| raw > budget);
         // The thread before the word, so that a handle that reads the
         // store short and asks for a trim finds a thread to ask.
         if short && self.opts.forms_fit_when_short {
@@ -4758,6 +4760,12 @@ impl Maint {
             self.z_anon_note(b.anon);
         }
         self.limit_note(platform.as_ref());
+        self.fill_bounded = self.opts.read_advice == ReadAdvice::Adaptive
+            && match inject.as_ref().filter(|i| i.budget().is_some()) {
+                Some(i) => i.slack(),
+                None => platform.and_then(|b| b.slack()),
+            }
+            .is_some();
         let budget = inject
             .as_ref()
             .and_then(|i| i.budget())

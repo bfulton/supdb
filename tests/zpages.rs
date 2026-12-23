@@ -4912,44 +4912,88 @@ fn cached_of(paths: &[PathBuf]) -> usize {
 /// and a few reads bring in windows and not pages. Once the room is gone
 /// they are advised for reads far apart again, and a read brings in its own
 /// pages. Over a store read raw and one read through its form files, each
-/// file's pages counted by the kernel; and a store with no room to begin
-/// with is never read around.
+/// file's pages counted by the kernel; and with no room, with room and
+/// nothing read from the device, or with a merge in flight, no fill is
+/// begun.
 #[cfg(all(target_os = "linux", not(supdb_emulated)))]
 #[test]
 fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
-    for (form, room) in [(false, true), (true, true), (false, false)] {
-        let what = format!("form {form} room {room}");
-        let dir = scratch(&format!("fill-{form}-{room}"));
-        let inject = std::sync::Arc::new(supdb::ZInject::new());
-        inject.set_budget(1 << 30);
-        inject.set_slack(if room { 1 << 30 } else { 0 });
-        let opts = |i: &std::sync::Arc<supdb::ZInject>| {
-            forced_files(|o| {
-                o.zpages = if form { ZPages::Always } else { ZPages::Off };
-                o.partition_bytes = Some(4 << 20);
-                o.seal_bytes = 4 << 20;
-                o.zpages_inject = Some(i.clone());
-            })
-        };
+    let turns = |db: &Db| {
+        let c = db.zpage_counts();
+        (c.fills, c.fill_ends)
+    };
+    // Two seconds of ticks, past any look put off, with `faults` taken
+    // before each.
+    let ticks = |db: &Db, faults: u64| {
+        for _ in 0..20 {
+            let inject = db.options().zpages_inject.clone().unwrap();
+            inject.add_faults_between(faults);
+            wait_steps(db, 1);
+        }
+    };
+    for form in [false, true] {
+        let what = format!("form {form}");
+        let n = 240_000usize;
         // Values that do not compress, so that either form is past what a
         // fill is begun for.
-        let n = 240_000usize;
-        let mut db = Db::create(&dir, opts(&inject)).unwrap();
-        let mut rng = Rng(0xF111);
-        for i in 0..n {
-            let v: Vec<u8> = (0..13).flat_map(|_| rng.next().to_le_bytes()).collect();
-            db.append(&spaced_key(i), &v);
-            if i % 2_000 == 1_999 {
-                db.commit().unwrap();
+        let load = |db: &mut Db| {
+            let mut rng = Rng(0xF111);
+            for i in 0..n {
+                let v: Vec<u8> = (0..13).flat_map(|_| rng.next().to_le_bytes()).collect();
+                db.append(&spaced_key(i), &v);
+                if i % 2_000 == 1_999 {
+                    db.commit().unwrap();
+                }
             }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            Model::new()
+        };
+        let (budget, refaults) = if form { (1 << 20, 1e6) } else { (1 << 30, 0.0) };
+        let (dir, mut db, _, inject) = auto_store_loaded(
+            &format!("fill-{form}"),
+            budget,
+            refaults,
+            FAULT_1MS,
+            |o| {
+                o.partition_bytes = Some(4 << 20);
+                o.seal_bytes = 4 << 20;
+                // Its files are found and advised by name.
+                o.one_file = false;
+            },
+            |_| {},
+            load,
+        );
+        if !form {
+            // Room, and reads from the device, while a merge is in flight.
+            db.hold_merge_landing(true);
+            let mut i = 0;
+            while db.stats().merges_in_flight == 0 {
+                assert!(i < 4 * n, "premise, {what}: no merge begun");
+                db.append(&spaced_key(i * 7 % n), &[7; 100]);
+                i += 1;
+                if i % 2_000 == 0 {
+                    db.commit().unwrap();
+                }
+            }
+            inject.set_slack(1 << 30);
+            wait_secs(&db, 1, 1);
+            ticks(&db, 1);
+            assert_eq!(turns(&db), (0, 0), "{what}: a merge in flight");
+            assert!(db.stats().merges_in_flight >= 1, "{what}: it held");
+            inject.set_slack(0);
+            db.hold_merge_landing(false);
+            db.settle().unwrap();
         }
-        db.commit().unwrap();
-        db.flush().unwrap();
-        db.settle().unwrap();
+        let r = db.reader().unwrap();
+        // Where no room is read, no look is made.
         if form {
-            db.zpages_settle().unwrap();
+            ticks(&db, 1);
+            assert_eq!(db.zpage_counts().fill_looks, 0, "{what}: no room read");
+            let keys: Vec<Vec<u8>> = (0..n).map(spaced_key).collect();
+            let compact = drive_to(&db, &r, &keys, &inject, &mut 0, 640, 1, 3, 400);
+            assert!(compact, "premise: {:?}", db.zpage_counts());
         }
-        assert_eq!(db.zpage_counts().fills, 0, "{what}: nothing read yet");
         let suffix = if form { ".zpg" } else { ".sup" };
         let files: Vec<PathBuf> = common::store_paths(&dir)
             .into_iter()
@@ -4967,56 +5011,64 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
             assert!(left < 256, "premise, {what}: {left} pages left");
         };
         // Eight reads far apart, and the pages they brought in.
-        let far = |db: &Db, from: usize| {
+        let far = |from: usize| {
             for i in 0..8 {
                 let mut got = 0;
                 let k = spaced_key(from + i * (n / 8));
-                db.read_all(&k, common::vf(&mut |_| got += 1)).unwrap();
-                assert_eq!(got, 1, "{what}");
+                r.read_all(&k, common::vf(&mut |_| got += 1)).unwrap();
+                assert!(got >= 1, "{what}");
             }
         };
         cold();
-        far(&db, 11);
+        far(11);
         assert!(db.advice_random(), "{what}: a phase of point reads");
-        inject.add_faults_between(8);
-        if !room {
-            // The look is made, and begins nothing: held to the fault
-            // count's next move and a second's turns of the loop.
-            let looks = db.zpage_counts().fill_looks;
-            common::wait_past("a look at the room", looks, || {
-                inject.add_faults_between(1);
-                db.zpage_counts().fill_looks
-            });
-            assert_eq!(db.zpage_counts().fills, 0, "{what}");
-            assert!(advised(&dir, suffix).iter().all(|&r| r), "{what}");
-            drop(db);
-            let _ = std::fs::remove_dir_all(&dir);
-            continue;
-        }
-        common::wait_past("a fill begun", 0, || db.zpage_counts().fills);
+        // Room of none: looks, and no fill. Room, and nothing read from the
+        // device: no fill.
+        let looks = db.zpage_counts().fill_looks;
+        inject.set_slack(0);
+        wait_secs(&db, 1, 1);
+        ticks(&db, 1);
+        assert!(db.zpage_counts().fill_looks > looks, "{what}: looks made");
+        ticks(&db, 0);
+        inject.set_slack(1 << 30);
+        ticks(&db, 0);
+        assert_eq!(turns(&db), (0, 0), "{what}");
+        assert!(advised(&dir, suffix).iter().all(|&r| r), "{what}");
+        cold();
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (1, 0), "{what}: one fill begun");
         assert!(db.advice_random(), "{what}: the phase is as it was");
         assert!(advised(&dir, suffix).iter().all(|&r| !r), "{what}: filling");
         // A scan's phase and back leaves a fill as it is.
         check_long_scan(&db);
         assert!(!db.advice_random(), "{what}: a phase of scans");
         cold();
-        far(&db, 23);
+        far(23);
         assert!(db.advice_random(), "{what}: point reads again");
         assert!(advised(&dir, suffix).iter().all(|&r| !r), "{what}: filling");
         let around = cached_of(&files);
+        // Between the two thresholds a fill goes on, and one ended is not
+        // begun again.
+        inject.set_slack(8 << 20);
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (1, 0), "{what}: room for a little more");
         inject.set_slack(0);
-        inject.add_faults_between(1);
-        common::wait_past("the fill ended", 0, || db.zpage_counts().fill_ends);
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (1, 1), "{what}: the room gone");
+        inject.set_slack(8 << 20);
+        ticks(&db, 1);
+        assert_eq!(turns(&db), (1, 1), "{what}: room too little to begin for");
         assert!(advised(&dir, suffix).iter().all(|&r| r), "{what}: filled");
         cold();
         let left = cached_of(&files);
-        far(&db, 37);
+        far(37);
         let alone = cached_of(&files) - left;
         assert!(
             alone <= 8 * 4 && around >= 8 * 8,
             "{what}: eight reads brought in {around} pages in a fill and {alone} after it"
         );
-        drop(db);
+        drop(r);
+        db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -5025,8 +5077,9 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
 #[cfg(all(target_os = "linux", not(supdb_emulated)))]
 fn check_long_scan(db: &Db) {
     let mut n = 0;
-    db.scan(b"", 20_000, common::kv(&mut |_, _| n += 1)).unwrap();
-    assert_eq!(n, 20_000);
+    db.scan(b"", 20_000, common::kv(&mut |_, _| n += 1))
+        .unwrap();
+    assert!(n >= 20_000);
 }
 
 #[cfg(target_os = "linux")]

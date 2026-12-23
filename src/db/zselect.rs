@@ -3282,6 +3282,26 @@ mod tests {
         assert_eq!(Budget::stated(0).budget, 0);
     }
 
+    /// A fill is begun for room worth it, by the files' own missing bytes
+    /// where those are fewer, and only where the cache will hold half the
+    /// files; it ends well under the room one is begun for, so that no
+    /// reading of the room is both.
+    #[test]
+    fn a_fill_is_begun_where_the_cache_will_hold_half_the_files() {
+        const M: u64 = 1 << 20;
+        assert!(fill_begins(1000 * M, 300 * M, 200 * M));
+        assert!(!fill_begins(1000 * M, 300 * M, 199 * M));
+        // The files' missing bytes, not the room, are what it takes.
+        assert!(fill_begins(100 * M, 84 * M, 1000 * M));
+        assert!(!fill_begins(100 * M, 85 * M, 1000 * M));
+        assert!(!fill_begins(100 * M, 100 * M, 1000 * M));
+        assert!(!fill_begins(0, 0, 1000 * M));
+        assert!(fill_begins(100 * M, 60 * M, FILL_LEAST));
+        assert!(!fill_begins(100 * M, 60 * M, FILL_LEAST - 1));
+        assert!(fill_ends(0) && fill_ends(4 * M - 1));
+        assert!(!fill_ends(4 * M) && !fill_ends(FILL_LEAST));
+    }
+
     #[test]
     fn the_budget_takes_the_margin_and_the_anon_off_the_limit() {
         // A small limit keeps the sixty-four mebibyte floor; a large one a
