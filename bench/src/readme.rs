@@ -2324,6 +2324,35 @@ mod tests {
         assert!(buffered(&[], None).is_err(), "buffers no row says");
     }
 
+    /// Rows of two tuned RocksDBs, one with write buffers of the store's size
+    /// and one with its own, are refused: no one sentence is true of both.
+    #[test]
+    fn rows_of_two_tuned_rocksdbs_are_refused() {
+        let of = |buffer: f64| {
+            let all: Vec<_> = crate::engines::ARMS_EVERYWHERE
+                .into_iter()
+                .filter(|a| engine_of(a).is_some())
+                .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
+                .collect();
+            let mut r = row(&all);
+            let tuned = |m: &&Measurement| m.arm == "rocksdb-tuned";
+            let one = r.measurements.iter().find(tuned).unwrap().clone();
+            r.measurements.push(Measurement {
+                workload: crate::run::AUDIT_WORKLOAD.into(),
+                quantity: "write_buffer_bytes".into(),
+                samples: vec![buffer; 2],
+                ..one
+            });
+            r
+        };
+        let (small, own) = (464_000.0, 67_108_864.0);
+        let said = |rows: &[Row]| absent(rows).err();
+        let two = "the rows' tuned RocksDB is two configurations";
+        assert_eq!(said(&[of(small), of(own)]).as_deref(), Some(two));
+        assert_eq!(said(&[of(small), of(small)]), None);
+        assert_eq!(said(&[of(own), of(own)]), None);
+    }
+
     /// The default's own choices are counted against the arms that fix a
     /// layout, a line each and the times alone, and one that fixes none has
     /// no line and is in no best.
