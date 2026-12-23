@@ -288,7 +288,7 @@ fn a_recycled_file_is_headed_before_it_is_named() {
     let (spare, path) = (dir.join("spare-00000001"), dir.join("wal-00000007"));
     // A directory under the log's name: the rename onto it fails.
     std::fs::create_dir_all(&path).unwrap();
-    let link = || vault::Link::from([0; 16]);
+    let link = || [0; 16];
     drop(Wal::create(&spare, 1, WAL_CHAINED, 0, link()).unwrap());
     let kind = |p: &Path| wal_kind(&std::fs::read(p).unwrap());
     assert_eq!(kind(&spare), Some(WAL_CHAINED), "premise: the last life's");

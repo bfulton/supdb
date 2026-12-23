@@ -4505,7 +4505,7 @@ impl HelperFault {
     fn wait(flag: &std::sync::atomic::AtomicBool, ms: u64) {
         let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         while !flag.load(AtomicOrdering::Acquire) && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_micros(200));
+            std::hint::spin_loop();
         }
     }
 
