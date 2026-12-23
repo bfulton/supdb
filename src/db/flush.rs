@@ -1810,6 +1810,7 @@ impl Db {
         &mut self,
         make: impl Fn(&State) -> Option<State>,
     ) -> Option<*const State> {
+        self.r.reads_pinned();
         loop {
             let cur_p = self.shared.state.load(AtomicOrdering::Acquire);
             // SAFETY: the writer is pinned for its operation, and a state
