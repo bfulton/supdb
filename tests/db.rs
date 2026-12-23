@@ -2006,6 +2006,9 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
         m.append(&mut db, &key(k), "old");
     }
     db.commit().unwrap();
+    // Lent before the seal: a pass begun after it is of the table live then,
+    // and none finds another.
+    wait_for("the pass at its hold", || db.upkeep_holding());
     db.seal().unwrap();
     for &k in keys.iter().rev().take(1000) {
         m.delete(&mut db, &key(k));
