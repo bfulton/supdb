@@ -2034,11 +2034,12 @@ impl Db {
     /// failure, that one or the one the commit met (the run's failed
     /// fdatasync, the log's under a cipher), the run's file and its writer
     /// are left as they stand, and the batch is cut out of the table
-    /// (`cut_run_at_mark`): read by no read of the writer's and by no
-    /// point read of a handle's, and written by no later call. A handle
-    /// under `Isolation::Dirty` that scanned the batch while it was staged
-    /// scans it still, its snapshot its own (`ROADMAP.md`). What a
-    /// reopened store holds of it is the device's to say.
+    /// (`cut_run_at_mark`): read by no read begun after, the writer's or a
+    /// handle's, and written by no later call. A handle under
+    /// `Isolation::Dirty` that scanned the batch while it was staged finds
+    /// the table's log shorter than it read it, and drops its snapshot
+    /// (`Reader::log_behind`). What a reopened store holds of it is the
+    /// device's to say.
     #[cold]
     #[inline(never)]
     pub(super) fn run_commit_failed(&mut self, e: std::io::Error) -> std::io::Error {
