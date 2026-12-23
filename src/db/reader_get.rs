@@ -3380,10 +3380,14 @@ impl Reader {
     ) -> Result<usize> {
         let long = match self.scan_wants_readahead(span) {
             Some(long) => long,
-            // The walks below are of one key at the least.
+            // Asked of the span, which is the product's own: a walk of a
+            // longer scan (`scan_rested`, `scan_below`, `Cursor::fill`) is
+            // of one key at the least, so a limit of nought is a scan's
+            // whole span.
             None if span == 0 => return Ok(0),
             None => false,
         };
+        debug_assert!(limit > 0, "a walk of no key in a scan of {span}");
         if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.advice_random()) {
             self.advise_scan(long, from);
         }
