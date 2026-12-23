@@ -644,7 +644,9 @@ impl Db {
     /// ranges an open noted and, in the clear, the segments' ordered indexes,
     /// which are written unsynced (`Options::ord_durable`) and held to their
     /// checksum once, where the open maps them. A sync or a writeback of any
-    /// may have failed in a life before this one. A segment a slot names is
+    /// may have failed in a life before this one. Of a run what a returned
+    /// sync covered stands, as its last marker says (`RunWalk::doubted`), but
+    /// its first bytes, which a finish writes again in place. A segment a slot names is
     /// none of them: it was named once its fsync had returned, and one named
     /// before (`Options::manifest_pending`) is asked where it is read back
     /// (`Db::pending_whole`). Nor is a form file, synced before it has its
@@ -663,7 +665,13 @@ impl Db {
             let index = clear && name.ends_with(".oidx");
             if log || run || slot || range || index {
                 let p = dir.join(&name);
-                let taken = vault::from_device(&p, !index).and_then(|written| match written {
+                let from = match run {
+                    true => RunWalk::doubted(&p)?,
+                    false => 0,
+                };
+                let head = RunWalk::BASE as u64;
+                let taken = vault::from_device_but(&p, !index, head, from);
+                let taken = taken.and_then(|written| match written {
                     // Which no step after this syncs, written where it lies.
                     true if range => vault::open(&p)?.sync_data(),
                     _ => Ok(()),

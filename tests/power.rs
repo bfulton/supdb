@@ -7774,3 +7774,245 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
     assert_eq!(lives_cut("lives-7", N, &[7], false, 1).lost, 7);
     assert_eq!(lives_cut("lives-8", N, &[8], false, 1).lost, 0);
 }
+
+/// The asks of the trail for the pages of files whose names begin with
+/// `prefix`: the name, the place asked from, and the length, nothing where
+/// it reaches the file's end.
+fn asked(trail: &[String], prefix: &str) -> Vec<(String, u64, u64)> {
+    trail
+        .iter()
+        .filter_map(|l| {
+            let mut w = l.split(' ').skip(2);
+            let range = w.next()?.strip_prefix("dropped(")?.strip_suffix(')')?;
+            let (at, len) = range.split_once(',')?;
+            let name = Path::new(w.next()?).file_name()?.to_string_lossy();
+            name.starts_with(prefix)
+                .then(|| (name.into_owned(), at.parse().unwrap(), len.parse().unwrap()))
+        })
+        .collect()
+}
+
+/// The first and the last page a sync wrote that failed, told to nobody, or
+/// to another party than the store, and the process killed: the open after
+/// reads no page of the log or of a run that the device does not hold as it
+/// reads it, whatever the page's place among the commits a sync did cover,
+/// and what it answers with stands past a cut. Under a policy that syncs
+/// every commit it asks back no page of a run's commits before; and under
+/// one that syncs when told to, the last sync's word covers what stood
+/// before it in the run and nothing after. And the word the open's own life writes over what
+/// it read lies to no open after it.
+#[test]
+fn an_open_asks_back_every_page_a_failed_sync_lost_and_few_that_one_covered() {
+    let mut left = 0;
+    for (form, o) in forms() {
+        for (runs, always, size) in [
+            (false, true, 90),
+            (false, true, 1500),
+            (false, true, 9000),
+            (false, false, 90),
+            (false, false, 1500),
+            (true, true, 400),
+            (true, true, 1500),
+            (true, false, 1500),
+        ] {
+            // Commits before the last sync that returned, and after it: the
+            // page the two share, and its place in the file, move with them.
+
+            for (n, past) in (3..60).step_by(14).flat_map(|n| [(n, 1), (n, 3)]) {
+                let tag = format!("{form} runs {runs} always {always} {size} {n}+{past}");
+                let d = scratch("asked-back");
+                let opts = Options {
+                    sync: match always {
+                        true => SyncPolicy::Always,
+                        false => SyncPolicy::EveryN(1 << 30),
+                    },
+                    direct_ingest: runs,
+                    direct_puts: runs,
+                    // No seal, whose segment would hold what the log lost.
+                    seal_bytes: 4 << 20,
+                    ..o.clone()
+                };
+                let s = cutfs::watch(&[&d]);
+                let mut db = Db::create(&d, opts.clone()).unwrap();
+                // A run is begun by a commit of ascending keys, several.
+                let per = if runs { 20 } else { 1 };
+                let k = |i: usize, j: usize| match runs {
+                    true => format!("k{i:06}-{j:02}").into_bytes(),
+                    false => format!("k{:06}", 999_999 - i).into_bytes(),
+                };
+                let one = |db: &mut Db, i: usize| {
+                    for j in 0..per {
+                        db.put(&k(i, j), &vec![i as u8; size / per]);
+                    }
+                    db.commit()
+                };
+                for i in 0..n {
+                    one(&mut db, i).unwrap();
+                }
+                db.sync().unwrap();
+                let mut armed = true;
+                s.fault(Box::new(move |w: &str, p: &Path| {
+                    let of = named(p, "wal-") || named(p, "direct-");
+                    let hit = armed && w == "fdatasync" && of;
+                    armed &= !hit;
+                    hit.then_some(libc::EIO)
+                }));
+                for i in n..n + past {
+                    let done = one(&mut db, i);
+                    assert_eq!(done.is_err(), always, "{tag}: premise");
+                    if always {
+                        break;
+                    }
+                }
+                if !always {
+                    db.sync().expect_err("the device's error");
+                }
+                assert_eq!(s.faults(), 1, "{tag}: premise");
+                assert!(!s.lost_and_read().is_empty(), "{tag}: premise: pages lost");
+                db.crash();
+                let from = s.trail().len();
+                let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+                assert_eq!(s.lost_and_read(), [], "{tag}: read as the device holds it");
+                let asks = s.trail().split_off(from);
+                let part = |prefix: &str| asked(&asks, prefix).iter().any(|a| a.1 > 8192);
+                let (log, run) = (part("wal-"), part("direct-"));
+                assert!(!log, "{tag}: a log's file is asked back whole");
+                if runs && !form.contains("cipher") && n * size > 4 * 4096 {
+                    assert!(run, "{tag}: the whole run: {asks:#?}");
+                    // Which a finish that failed wrote again in place.
+                    let head = asked(&asks, "direct-").iter().any(|a| a.1 == 0);
+                    assert!(head, "{tag}: the first bytes: {asks:#?}");
+                }
+                left += usize::from(run);
+                let has = |db: &Db| -> Vec<bool> {
+                    (0..n + past)
+                        .map(|i| {
+                            let whole = |j| read_vec(db, &k(i, j)) == [vec![i as u8; size / per]];
+                            let held = (0..per).filter(|&j| whole(j)).count();
+                            assert!([0, per].contains(&held), "{tag}: whole or gone");
+                            held > 0
+                        })
+                        .collect()
+                };
+                let answered = has(&db);
+                assert!(answered[..n].iter().all(|&b| b), "{tag}: {answered:?}");
+                // A life over what that open took: a page begun behind it,
+                // the last commit's sync lost as the first life's was.
+                s.fault(Box::new(|_, _| None));
+                let mut db = db;
+                let more = format!("a{:06}", n).into_bytes();
+                db.put(&more, &[1; 5000]);
+                db.commit().unwrap();
+                s.fault(Box::new(|w: &str, p: &Path| {
+                    let of = named(p, "wal-") || named(p, "direct-");
+                    (w == "fdatasync" && of).then_some(libc::EIO)
+                }));
+                db.put(&more, &[2; 5000]);
+                let _ = db.commit().and_then(|()| db.sync());
+                db.crash();
+                s.fault(Box::new(|_, _| None));
+                let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+                assert_eq!(s.lost_and_read(), [], "{tag}: the open after");
+                assert_eq!(has(&db), answered, "{tag}: the open after");
+                db.sync().unwrap();
+                s.cut_now();
+                gone(db, &opts);
+                s.restore(Mode::Drop);
+                drop(s);
+                let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: the cut: {e}"));
+                assert_eq!(has(&db), answered, "{tag}: what was answered stands");
+                drop(db);
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+    assert!(left > 0, "premise: a run asked back in part");
+}
+
+/// A run whose last bytes are gone, its file ending at any place about the
+/// end of what a sync covered, before it, at it and past it, in the pages
+/// the last marker's word parts: the open answers with every commit whose
+/// marker the file holds and with no part of another, and what it answers
+/// stands past a cut.
+#[test]
+fn a_run_cut_before_at_and_past_its_last_syncs_end_is_read_to_its_last_marker() {
+    const PER: usize = 20;
+    let key = |i: usize, j: usize| format!("k{i:06}-{j:02}").into_bytes();
+    for (form, o) in forms() {
+        // A run under a cipher is memory until it closes.
+        if form.contains("cipher") {
+            continue;
+        }
+        let opts = Options {
+            sync: SyncPolicy::EveryN(1 << 30),
+            direct_ingest: true,
+            direct_puts: true,
+            seal_bytes: 4 << 20,
+            ..o
+        };
+        let d = scratch("run-cut");
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut ends = Vec::new();
+        for i in 0..30 {
+            for j in 0..PER {
+                db.put(&key(i, j), &[i as u8 + 1; 75]);
+            }
+            db.commit().unwrap();
+            if i == 19 || i == 29 {
+                db.sync().unwrap();
+                let run = names(&d).into_iter().find(|n| n.starts_with("direct-"));
+                let bytes = std::fs::read(d.join(run.expect("a run"))).unwrap();
+                ends.push(bytes.iter().rposition(|&b| b != 0).unwrap() + 1);
+            }
+        }
+        db.crash();
+        let [mid, end] = ends[..] else { panic!() };
+        assert!(end > mid + 8192, "{form}: premise: pages behind the mark");
+        for at in (mid - 26..mid + 30).chain([mid - 5000, mid + 4096, mid + 8192, end]) {
+            let tag = format!("{form} cut at {at} of {mid} and {end}");
+            let e = scratch("run-cut-at");
+            let s = cutfs::watch(&[&e]);
+            std::fs::create_dir_all(&e).unwrap();
+            for n in names(&d) {
+                let mut b = std::fs::read(d.join(&n)).unwrap();
+                if n.starts_with("direct-0") && !b.is_empty() && b.len() >= at {
+                    b.truncate(at);
+                }
+                std::fs::write(e.join(&n), b).unwrap();
+            }
+            let has = |db: &Db| -> usize {
+                let whole: Vec<bool> = (0..30)
+                    .map(|i| {
+                        let held = (0..PER)
+                            .filter(|&j| read_vec(db, &key(i, j)) == [[i as u8 + 1; 75]])
+                            .count();
+                        assert!([0, PER].contains(&held), "{tag}: whole or gone");
+                        held > 0
+                    })
+                    .collect();
+                let n = whole.iter().take_while(|&&b| b).count();
+                assert!(whole[n..].iter().all(|&b| !b), "{tag}: {whole:?}");
+                n
+            };
+            let db = Db::open(&e, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            let n = has(&db);
+            db.close().unwrap();
+            s.cut_now();
+            s.restore(Mode::Drop);
+            let db = Db::open(&e, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert_eq!(has(&db), n, "{tag}: past the cut");
+            drop(db);
+            // The marker's own last bytes may be zeroes: past them is sure.
+            match at as i64 - mid as i64 {
+                -4095..0 => assert_eq!(n, 19, "{tag}"),
+                ..0 => assert!(n < 19, "{tag}: {n}"),
+                0..24 => assert!([19, 20].contains(&n), "{tag}: {n}"),
+                24..4096 => assert_eq!(n, 20, "{tag}"),
+                _ => assert!(n > 20, "{tag}: {n}"),
+            }
+            drop(s);
+            let _ = std::fs::remove_dir_all(&e);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
