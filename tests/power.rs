@@ -686,7 +686,17 @@ fn history_with(
     n: usize,
     loose: bool,
 ) -> (usize, usize) {
-    let mut db = Db::create(d, opts.clone()).unwrap();
+    history_in(Db::create(d, opts.clone()).unwrap(), opts, s, n, loose)
+}
+
+/// `history_with` in a store already made.
+fn history_in(
+    mut db: Db,
+    opts: &Options,
+    s: &cutfs::Session,
+    n: usize,
+    loose: bool,
+) -> (usize, usize) {
     // The commits a returned commit promised by the policy: under
     // `EveryN(n)` the commit that finds n standing unsynced syncs them, and
     // nothing (a seal's sync, an explicit one) leaves more, so once commit
@@ -779,24 +789,12 @@ fn gone(db: Db, _opts: &Options) {
 
 /// The store at `d` holds the first `k` commits of the history for some
 /// `k` between `at_least` and `at_most`: each key's values are a prefix of
-/// its own, of one length across keys.
+/// its own, of one length across keys, and the pin the k-th's.
 fn holds_a_prefix(
     d: &Path,
     opts: &Options,
     at_least: usize,
     at_most: usize,
-) -> Result<usize, String> {
-    holds_a_prefix_but(d, opts, at_least, at_most, &[])
-}
-
-/// `holds_a_prefix`, with the commits `refused` answered as writes the
-/// store did not take (`Db::commit`): none of their values in any prefix.
-fn holds_a_prefix_but(
-    d: &Path,
-    opts: &Options,
-    at_least: usize,
-    at_most: usize,
-    refused: &[usize],
 ) -> Result<usize, String> {
     let db = match Db::open(d, opts.clone()) {
         Ok(db) => db,
@@ -807,7 +805,11 @@ fn holds_a_prefix_but(
                 return Err(format!("open: {e}"));
             }
             let db = Db::create(d, opts.clone()).map_err(|e| format!("create again: {e}"))?;
-            let held: usize = (0..37).map(|k| read_vec(&db, &key(k)).len()).sum();
+            let held: usize = (0..37)
+                .map(key)
+                .chain([b"pin".to_vec()])
+                .map(|k| read_vec(&db, &k).len())
+                .sum();
             gone(db, opts);
             if held != 0 {
                 return Err(format!("a store made again holds {held} values"));
@@ -817,6 +819,7 @@ fn holds_a_prefix_but(
         Err(e) => return Err(format!("open: {e}")),
     };
     let got: Vec<Vec<Vec<u8>>> = (0..37).map(|k| read_vec(&db, &key(k))).collect();
+    let pin = read_vec(&db, b"pin");
     if db.ord_rebuilt() > 0 {
         let at = LAID.with(|l| l.get());
         ORD_REBUILT.with(|c| {
@@ -827,10 +830,18 @@ fn holds_a_prefix_but(
     }
     for k in at_least..=at_most {
         let mut want: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 37];
-        for i in (0..k * 3).filter(|i| !refused.contains(&(i / 3))) {
+        for i in 0..k * 3 {
             want[i % 37].push(val(i));
         }
-        if want == got {
+        // Under `put_in_place` commit c left `pin-{c}`, and the batch
+        // dropped before it nothing.
+        let want_pin: Vec<Vec<u8>> = (0..k)
+            .next_back()
+            .filter(|_| opts.put_in_place)
+            .map(|c| format!("pin-{c:04}").into_bytes())
+            .into_iter()
+            .collect();
+        if want == got && pin == want_pin {
             gone(db, opts);
             return Ok(k);
         }
@@ -855,8 +866,9 @@ fn holds_a_prefix_but(
         })
         .collect();
     Err(format!(
-        "the store holds {total} values, no prefix of {at_least} to {at_most} commits: {}",
-        held.join(" ")
+        "the store holds {total} values, no prefix of {at_least} to {at_most} commits: {}; pin {:?}",
+        held.join(" "),
+        pin.iter().map(|v| String::from_utf8_lossy(v)).collect::<Vec<_>>()
     ))
 }
 
@@ -1103,9 +1115,9 @@ fn every_step_of_a_held_log_reopens_to_what_a_sync_promised() {
 }
 
 /// A held log under `put_in_place`, a batch that overwrote in place
-/// dropped before every other commit (ROADMAP, "A batch that overwrote in
-/// place cannot be dropped"): the drop writes nothing, and a cut at every
-/// step, in the clear and under a cipher, reopens to what a sync promised.
+/// dropped before every other commit: the drop writes nothing, and a cut
+/// at every step, in the clear and under a cipher, reopens to what a sync
+/// promised, the overwritten key's value its last kept commit's.
 #[test]
 fn every_step_of_a_held_log_dropping_what_it_overwrote_in_place_reopens_to_what_a_sync_promised() {
     let in_place = |o: Options| Options {
@@ -1546,38 +1558,23 @@ fn a_creation_cut_before_its_slot_is_no_store_and_is_made_again() {
 
 // -- the items on devices --------------------------------------------------
 
-/// What a failure is kept as (`SyncPolicy`): a failed sync of the log or of
-/// a run is answered by every commit, sync and flush after it; a seal's by
-/// every flush, while the commits go on into the log as their policy makes
-/// them durable.
-#[derive(Clone, Copy, PartialEq)]
-enum Kept {
-    Everything,
-    Flushes,
-}
-
 /// A history under `opts` whose calls `fault` fails as a device would:
 /// the commits a returned call promised, the commits that may stand (each
-/// that returned, and the first that failed), each answer after the first
-/// failure that the failure's `Kept` says is an error and was not, and the
-/// commits refused where the failure is kept for flushes alone: a commit
-/// that meets the segment work's error is refused, its writes not taken
-/// (`Db::commit`), and the commits after it go on.
+/// that returned, and the first that failed), and each commit, sync and
+/// flush after the first failure that answered `Ok`: a failure is kept.
 fn faulted_history(
     d: &Path,
     opts: &Options,
     s: &cutfs::Session,
     n: usize,
-    kept: Kept,
     fault: cutfs::Fault,
     loose: bool,
-) -> (usize, usize, Vec<String>, Vec<usize>) {
+) -> (usize, usize, Vec<String>) {
     let mut db = Db::create(d, opts.clone()).unwrap();
     s.fault(fault);
     let always = matches!(opts.sync, SyncPolicy::Always);
     // Under `EveryN(n)` a returned commit promises every commit through n
-    // - 1 before it (`history`), counted while no commit has been refused:
-    // a refused one is no commit of the policy's count.
+    // - 1 before it (`history`), counted while none has failed.
     let every = match opts.sync {
         SyncPolicy::EveryN(n) => Some(n.max(1) as usize),
         _ => None,
@@ -1586,14 +1583,13 @@ fn faulted_history(
     let mut wrong: Vec<String> = Vec::new();
     let mut failed = false;
     let mut stopped = false;
-    let mut refused = Vec::new();
     for c in 0..n {
         for j in 0..3 {
             let i = c * 3 + j;
             db.append(&key(i), &val(i));
         }
         match db.commit() {
-            Ok(()) if failed && kept == Kept::Everything => {
+            Ok(()) if failed => {
                 wrong.push(format!("commit {c} answered Ok after the failure"));
             }
             Ok(()) if !stopped => {
@@ -1605,10 +1601,6 @@ fn faulted_history(
                 }
             }
             Ok(()) => {}
-            Err(_) if kept == Kept::Flushes && !stopped => {
-                refused.push(c);
-                failed = true;
-            }
             Err(_) => {
                 if !stopped {
                     done = c + 1;
@@ -1632,7 +1624,7 @@ fn faulted_history(
         };
         if let Some((what, r, promises)) = call {
             match r {
-                Ok(()) if failed && (kept == Kept::Everything || what == "flush") => {
+                Ok(()) if failed => {
                     wrong.push(format!(
                         "{what} after commit {c} answered Ok after the failure"
                     ));
@@ -1653,35 +1645,29 @@ fn faulted_history(
         if db.flush().is_ok() {
             wrong.push("the last flush answered Ok after the failure".into());
         }
-        if kept == Kept::Everything && db.sync().is_ok() {
+        if db.sync().is_ok() {
             wrong.push("the last sync answered Ok after the failure".into());
         }
     }
     s.cut_now();
     drop(db);
-    (acked, done, wrong, refused)
+    (acked, done, wrong)
 }
 
 /// Each call the rule names failed in turn, the k-th for each k up to the
-/// count a history makes, and for each: every later call its `Kept` names
-/// answers the failure, and the store reopens, dropped and torn, to a
+/// count a history makes, and for each: every commit, sync and
+/// flush after it answers the failure, and the store reopens, dropped and torn, to a
 /// prefix of what was committed that holds everything a call promised.
-fn every_failed(name: &str, opts: Options, n: usize, kept: Kept, hits: fn(&str, &Path) -> bool) {
-    every_failed_beside(name, opts, n, kept, hits, None, false);
+fn every_failed(name: &str, opts: Options, n: usize, hits: fn(&str, &Path) -> bool) {
+    every_failed_beside(name, opts, n, hits, None, false);
 }
 
 /// `every_failed` of histories whose seals each leave their run loose for
 /// the writer (`history_with`): the calls the rule names are then as many
 /// in every whole history, and that is held, so that every one of them is
 /// failed in turn and none is left to the threads' order.
-fn every_failed_loose(
-    name: &str,
-    opts: Options,
-    n: usize,
-    kept: Kept,
-    hits: fn(&str, &Path) -> bool,
-) {
-    every_failed_beside(name, opts, n, kept, hits, None, true);
+fn every_failed_loose(name: &str, opts: Options, n: usize, hits: fn(&str, &Path) -> bool) {
+    every_failed_beside(name, opts, n, hits, None, true);
 }
 
 /// `every_failed`, with the syncs `park` names held at their tickets
@@ -1695,7 +1681,6 @@ fn every_failed_beside(
     name: &str,
     opts: Options,
     n: usize,
-    kept: Kept,
     hits: fn(&str, &Path) -> bool,
     park: Option<fn(&str, &Path) -> bool>,
     loose: bool,
@@ -1715,6 +1700,8 @@ fn every_failed_beside(
     let mut counts = Vec::new();
     for _ in 0..3 {
         seen.store(0, std::sync::atomic::Ordering::Relaxed);
+        // Counted from the store's making, as `faulted_history` fails them.
+        let db = Db::create(&d, opts.clone()).unwrap();
         // Set for each history: a restore takes the session's rule away.
         let count = seen.clone();
         s.fault(Box::new(move |w, p| {
@@ -1723,7 +1710,7 @@ fn every_failed_beside(
             }
             None
         }));
-        history_with(&d, &opts, &s, n, loose);
+        history_in(db, &opts, &s, n, loose);
         counts.push(seen.load(std::sync::atomic::Ordering::Relaxed));
         // The history's cut taken up, and the directory emptied for the
         // next.
@@ -1776,12 +1763,11 @@ fn every_failed_beside(
             let made_here = made.clone();
             let made = made.clone();
             let mut left = k;
-            let (acked, done, wrong, refused) = faulted_history(
+            let (acked, done, wrong) = faulted_history(
                 &d,
                 &opts,
                 &s,
                 n,
-                kept,
                 Box::new(move |w, p| {
                     // Inside the layer's hook, which must not unwind.
                     if left > 0 && hits(w, p) {
@@ -1815,7 +1801,7 @@ fn every_failed_beside(
             }
             LAID.with(|l| l.set(usize::from(mode != Mode::Drop)));
             s.restore(mode);
-            if let Err(e) = holds_a_prefix_but(&d, &opts, acked, done, &refused) {
+            if let Err(e) = holds_a_prefix(&d, &opts, acked, done) {
                 fails.push(format!(
                     "{name}, failure {k}, {mode:?}: {e}; {acked} commits promised\n  {}",
                     trail.join("\n  ")
@@ -1978,9 +1964,9 @@ fn a_sync_beside_another_descriptions_failure_is_before_it_or_after_it_on_both_c
 #[test]
 fn a_failed_sync_of_the_log_is_kept_and_the_store_reopens_to_what_returned() {
     let wal = |w: &str, p: &Path| w == "fdatasync" && named(p, "wal-");
-    every_failed("fail-wal-always", base(), 24, Kept::Everything, wal);
-    every_failed("fail-wal-every", every(3), 24, Kept::Everything, wal);
-    every_failed("fail-wal-held", held(), 24, Kept::Everything, wal);
+    every_failed("fail-wal-always", base(), 24, wal);
+    every_failed("fail-wal-every", every(3), 24, wal);
+    every_failed("fail-wal-held", held(), 24, wal);
 }
 
 /// The same of a run of ordered ingest's file, by its writer and by its
@@ -1991,8 +1977,8 @@ fn a_failed_sync_of_the_log_is_kept_and_the_store_reopens_to_what_returned() {
 #[test]
 fn a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned() {
     let run = |w: &str, p: &Path| w == "fdatasync" && named(p, "direct-");
-    every_failed_loose("fail-run-always", base(), 24, Kept::Everything, run);
-    every_failed_loose("fail-run-every", every(3), 24, Kept::Everything, run);
+    every_failed_loose("fail-run-always", base(), 24, run);
+    every_failed_loose("fail-run-every", every(3), 24, run);
 }
 
 /// The same with the close of the run beside the writer's failing sync of
@@ -2023,6 +2009,16 @@ fn a_failed_sync_of_a_run_beside_its_closes_sync_is_kept_and_the_store_reopens_t
             let s = cutfs::watch(&[&d]);
             // SAFETY: gettid reads this thread's id.
             let writer = unsafe { libc::syscall(libc::SYS_gettid) };
+            // A commit the store promised, in a segment before any call is
+            // failed or held.
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            db.append(b"b0000", b"before");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            // Each commit after it, in order, and whether it answered `Ok`.
+            let mut commits: Vec<(String, &[u8], bool)> =
+                vec![("b0000".into(), &b"before"[..], true)];
             let (asked, occupied, ended, made, closed) = (
                 Arc::new(AtomicU64::new(0)),
                 Arc::new(AtomicU64::new(0)),
@@ -2087,13 +2083,13 @@ fn a_failed_sync_of_a_run_beside_its_closes_sync_is_kept_and_the_store_reopens_t
                     }));
                 }
             }
-            let mut db = Db::create(&d, opts.clone()).unwrap();
             if !layer {
                 db.hold_seal_durable(true);
             }
             for c in 0..run_len {
                 db.append(format!("r{c:04}").as_bytes(), b"run");
                 db.commit().unwrap();
+                commits.push((format!("r{c:04}"), b"run", true));
             }
             db.seal().unwrap();
             // The writer's commits until its policy's sync is due, which
@@ -2102,6 +2098,7 @@ fn a_failed_sync_of_a_run_beside_its_closes_sync_is_kept_and_the_store_reopens_t
             for c in 0..3 {
                 db.append(format!("a{c:04}").as_bytes(), b"after");
                 let r = db.commit();
+                commits.push((format!("a{c:04}"), b"after", r.is_ok()));
                 if made.load(SeqCst) && due.is_none() {
                     due = Some(r.is_ok());
                 }
@@ -2145,12 +2142,26 @@ fn a_failed_sync_of_a_run_beside_its_closes_sync_is_kept_and_the_store_reopens_t
             drop(s);
             match Db::open(&d, opts.clone()) {
                 Ok(back) => {
-                    let run: Vec<usize> = (0..run_len)
-                        .map(|c| read_vec(&back, format!("r{c:04}").as_bytes()).len())
+                    // Every commit with its value, a prefix of them in
+                    // order, the promised one at least, and at most the
+                    // first that failed.
+                    let got: Vec<Vec<Vec<u8>>> = commits
+                        .iter()
+                        .map(|(k, _, _)| read_vec(&back, k.as_bytes()))
                         .collect();
-                    if run.windows(2).any(|w| w[1] > w[0]) {
+                    let most = commits.iter().position(|c| !c.2).unwrap() + 1;
+                    let prefix = (1..=most).any(|n| {
+                        got.iter().zip(&commits).enumerate().all(|(i, (g, c))| {
+                            if i < n {
+                                *g == [c.1.to_vec()]
+                            } else {
+                                g.is_empty()
+                            }
+                        })
+                    });
+                    if !prefix {
                         fails.push(format!(
-                            "{name}, {mode:?}: the run reopened as no prefix: {run:?}"
+                            "{name}, {mode:?}: reopened as no prefix of {commits:?}: {got:?}"
                         ));
                     }
                 }
@@ -2162,22 +2173,20 @@ fn a_failed_sync_of_a_run_beside_its_closes_sync_is_kept_and_the_store_reopens_t
     assert!(fails.is_empty(), "{}", fails.join("\n\n"));
 }
 
-/// A seal's failed fsync (ROADMAP, "A seal's failed sync held on a
-/// device"): of its segment or of the directory after its landing.
+/// A seal's failed fsync: of its segment, and, in a history of its own,
+/// each of the directory's once the store is made, a seal's behind its
+/// landing among them.
 #[test]
 fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
     // A store of files: kept in one file, a seal's segment is no file of
     // its own to fail the sync of.
-    every_failed(
-        "fail-seal",
-        common::files(base()),
-        24,
-        Kept::Everything,
-        |w, p| {
-            w == "fsync"
-                && (named(p, "seal-") || named(p, "pcs-") || named(p, "seg-") || named(p, "par-"))
-        },
-    );
+    every_failed("fail-seal", common::files(base()), 24, |w, p| {
+        w == "fsync"
+            && (named(p, "seal-") || named(p, "pcs-") || named(p, "seg-") || named(p, "par-"))
+    });
+    every_failed("fail-dir", common::files(base()), 24, |w, p| {
+        w == "fsync" && p.is_dir()
+    });
 }
 
 /// The syncs an open makes, by the layer's count at the libc call: the
