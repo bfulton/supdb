@@ -198,7 +198,12 @@ def red():
         print(f"cited red: did not run: no ref under {space}", file=sys.stderr)
         return 2
     d = DIRS[0]
-    orphan = git("commit-tree", head + "^{tree}", "-m", "cited.py red").stdout.strip()
+    # A hosted runner names no one to commit as.
+    who = ("-c", "user.name=cited.py", "-c", "user.email=cited@localhost")
+    orphan = git(*who, "commit-tree", head + "^{tree}", "-m", "cited.py red").stdout.strip()
+    if not orphan:
+        print("cited red: did not run: git made no commit for no ref to reach", file=sys.stderr)
+        return 2
     cases = [
         ("a path its commit holds", f"(`README.md` and `{d}/x.md`)", None, 0, [("t", "README.md", head)]),
         ("a path its commit does not hold", f"`{d}/no-such-note.md` at `{head}`", 1, 1, None),
