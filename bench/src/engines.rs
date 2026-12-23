@@ -13479,6 +13479,7 @@ mod tests {
         }
         let bound = of("rocksdb-tuned", Some(1 << 30));
         assert!(bound.ends_with("; block cache a third of the memory"));
+        assert!(!bound.contains("recycle_log_file_num"), "{bound}");
         assert_eq!(of("rocksdb-nosync", None), "block cache 33554432");
         assert!(of("rocksdb-none", None).starts_with("not read: "));
         // And FASTER's arms their pages, but the one on FASTER's own.

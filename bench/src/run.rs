@@ -2312,16 +2312,8 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         let q = format!("{CPU_PER_OP}{suffix}");
         s.push(workload, sz, arm, g, (q.as_str(), "µs/op"), *x);
     }
-    // The counts around each phase, a bounded row's only, and none of a
-    // rate the arm did not hold: they are of reads beside fewer updates.
-    let missed = |w: &str| {
-        let mut paced = one.beside_paced.iter();
-        paced.any(|p| p.workload() == w && !p.held())
-    };
-    for (workload, suffix, c) in &one.phase_counts {
-        if missed(workload) {
-            continue;
-        }
+    // The counts around each phase, a bounded row's only.
+    for (workload, suffix, c) in one.counts_kept() {
         for (base, v) in c.each() {
             let Some(v) = v else { continue };
             let q = format!("{base}{suffix}");
@@ -3510,6 +3502,15 @@ fn cold_quantities(check: Option<supdb::KeyCheck>) -> (&'static str, &'static st
 }
 
 impl OnePass {
+    /// The counts around each phase but those of a rate the arm did not
+    /// hold, which are of reads beside fewer updates.
+    fn counts_kept(&self) -> impl Iterator<Item = &(String, String, PhaseCounts)> {
+        self.phase_counts.iter().filter(|(w, ..)| {
+            let mut paced = self.beside_paced.iter();
+            !paced.any(|p| p.workload() == w && !p.held())
+        })
+    }
+
     /// The recovery workloads' readings by workload, or none where the
     /// pass left them out.
     fn recoveries(&self) -> impl Iterator<Item = (&'static str, &Recovered)> {
@@ -3685,7 +3686,7 @@ impl OnePass {
         for (n, x) in &self.counters {
             v.push((format!("count {n}"), *x));
         }
-        for (workload, suffix, c) in &self.phase_counts {
+        for (workload, suffix, c) in self.counts_kept() {
             for (base, x) in c.each() {
                 if let Some(x) = x {
                     v.push((format!("{workload} {base}{suffix}"), x));
@@ -11066,6 +11067,62 @@ mod tests {
         // The jobs' mappings standing by site (`Db::mapped_by_site`), the
         // process's own: none stands in this test's.
         assert!(parts[13].starts_with("sites"), "{line}");
+    }
+
+    /// A paced pass enters the row and the pairing with its rewrites and the
+    /// counts around it, and one whose arm did not hold the rate without the
+    /// counts, which are of reads beside fewer updates.
+    #[test]
+    fn a_missed_rate_leaves_its_counts_out_of_the_row_and_the_pairing() {
+        let root = std::env::temp_dir().join(format!("supdb-next-missed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut plan = Plan::new(Scale::Quick, vec![], 2_000, 4);
+        plan.passes = Passes::parse("beside").unwrap();
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+        let mut one = one_pass("supdb", &root.join("s"), 2_000, 1, &plan, &payload, None).unwrap();
+        let of = |offered: Offered, took: f64, rewrites| {
+            let mut got = one.beside.unwrap();
+            got.updates_s = took * offered.rate as f64;
+            got.rewrites = Some(rewrites);
+            BesidePaced {
+                offered: offered.rate,
+                got,
+            }
+        };
+        let [held, missed, _] = BESIDE_RATES;
+        one.beside_paced = vec![of(held, 1.0, 3), of(missed, 0.5, 4)];
+        let counts = PhaseCounts {
+            read_bytes_per_op: 1.0,
+            majfaults_per_op: 1.0,
+            bg_read_bytes_per_op: 1.0,
+            refaults_per_op: 1.0,
+            read_us_per_io: Some(1.0),
+            plausible: true,
+            own_read: 4096,
+            own_majflt: 1,
+            refaults: 1,
+        };
+        one.phase_counts = [held.workload, missed.workload, "read"]
+            .map(|w| (w.to_string(), String::new(), counts))
+            .to_vec();
+        let ms = pass_measurements(2_000, "supdb", Guarantee::Durable, &one);
+        let row: Vec<String> = ms
+            .iter()
+            .map(|m| format!("{} {}", m.workload, m.quantity))
+            .collect();
+        let pairing: Vec<String> = one.flat().into_iter().map(|(n, _)| n).collect();
+        for names in [&row, &pairing] {
+            let has = |w: &str, q: &str| names.contains(&format!("{w} {q}"));
+            for (q, _) in counts.each() {
+                assert!(has(held.workload, q) && has("read", q), "{q}: {names:?}");
+                assert!(!has(missed.workload, q), "{q}: {names:?}");
+            }
+        }
+        for (w, n) in [(held.workload, 3.0), (missed.workload, 4.0)] {
+            let of = |m: &&Measurement| m.workload == w && m.quantity == "rewrites";
+            assert_eq!(ms.iter().find(of).map(|m| m.samples[0]), Some(n), "{w}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A bounded pass's start enters the row with the rest of the pass
