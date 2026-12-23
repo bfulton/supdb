@@ -1608,6 +1608,24 @@ against 61.1 and 53.6 at three hundred thousand. Every commit takes 70-95
 load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
 --reps 8`, at `16d68eb`.
 
+### Bytes the device writes beside RocksDB
+
+The bytes the device wrote for a byte of keys and values given it, every
+commit durable, against RocksDB's tuned arm (`device_bytes_per_byte`,
+`bench/scripts/pair.sh supdb rocksdb-tuned SIZE --passes load,beside
+--reps 3`, at `ed701d3a`). A second sitting's figure is given where it
+differs.
+
+| Workload | Keys | Supdb | RocksDB |
+|---|---|---|---|
+| Every key updated once, in a random order (`beside-rewrite`) | 300K | 6.1 | 3.1 |
+| | 1M | 6.5 | 2.1 |
+| | 3M | 5.1 | 3.7 |
+| Loaded shuffled (`load-shuffled`) | 300K | 3.7 | 2.1 |
+| | 1M | 3.8 | 2.1 |
+| | 3M | 5.7 to 6.1 | 2.7 |
+| Loaded in order (`load`) | each | 1.4 | 2.1 |
+
 ## The build
 
 ### The engine under a dependent's profile

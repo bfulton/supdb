@@ -800,7 +800,7 @@ fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String
         .filter(|((w, a, z, q), n)| {
             **n >= MIN_HISTORY
                 && !is_floor(w)
-                && !is_comparator(a)
+                && !is_comparator(a.trim_end_matches(SMALL_BUFFERED))
                 && !crate::run::is_ops(q)
                 && !crate::run::is_secs(q)
                 && !crate::run::is_cpu(q)
@@ -867,12 +867,15 @@ fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
         .collect()
 }
 
+/// What the name of an arm's series says after the arm's (`series_arm`).
+const SMALL_BUFFERED: &str = " at buffers of the store's size";
+
 /// The arm whose series a row's cell belongs to: its own, and of an arm in
 /// `small` (`small_buffered`) one of those rows alone, so that a change of
 /// what an arm is opened with is no move of its rates.
 fn series_arm(small: &std::collections::HashSet<String>, arm: &str) -> String {
     if small.contains(arm) {
-        format!("{arm} at buffers of the store's size")
+        format!("{arm}{SMALL_BUFFERED}")
     } else {
         arm.to_string()
     }
@@ -2360,6 +2363,8 @@ mod tests {
         let judged_against = |new: &Row, dir: &Path| {
             let rep = gate(new, dir).unwrap();
             assert_eq!(rep.prior_rows, WINDOW);
+            // The series an arm left is a comparator's, and no cell gone.
+            assert!(rep.gone.is_empty(), "{:?}", rep.gone);
             rep.findings
                 .iter()
                 .all(|f| !matches!(f.verdict, Verdict::InsufficientHistory(_)))
