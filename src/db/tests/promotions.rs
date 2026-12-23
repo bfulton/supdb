@@ -576,3 +576,77 @@ fn a_store_whose_links_are_refused_merges_what_it_would_promote() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A piece above a partition whose merge is in flight waits for the
+/// landing, though the merge took no piece of the range: the partition is
+/// due by itself, one an older release left holding deleted keys
+/// (`Seg::bare`). Promoted, the piece would close the partition's fence
+/// under a new name, and the landing, which takes its inputs out of the
+/// live set by name, would leave the partition beside its own rewrite.
+/// Under one merge at a time, where a plan is made of every due range:
+/// with room for more it leaves out those a merge holds (`plan_once`).
+#[test]
+fn a_piece_over_a_partition_a_merge_is_rewriting_is_not_promoted() {
+    let d = std::env::temp_dir().join(format!("supdb-next-promote-flying-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let o = Options {
+        direct_ingest: false,
+        publish_in_background: false,
+        merge_plan_idle: false,
+        partition_on_flush: false,
+        merge_parallel: 1,
+        l0_trigger: 1,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.write_as_older_release(true);
+    let mut model = Model::new();
+    for keys in [0..4, 4..40] {
+        for k in keys.clone() {
+            db.append(&key(k), b"v");
+            model.insert(key(k), vec![b"v".to_vec()]);
+        }
+        for k in keys.skip(1).step_by(2).filter(|k| *k > 4) {
+            db.delete(&key(k));
+            model.remove(&key(k));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(db.levels(), (2, 0), "premise: the deletes promoted");
+    db.close().unwrap();
+    let mut db = Db::open(&d, o).unwrap();
+    assert_eq!(db.bare_walks().1, 1, "premise: one bare partition");
+    db.hold_merge_start(true);
+    db.flush().unwrap();
+    assert!(db.in_flight().1, "premise: the bare partition's merge");
+    db.append(&key(40), b"tail");
+    model.insert(key(40), vec![b"tail".to_vec()]);
+    db.commit().unwrap();
+    db.seal().unwrap();
+    crate::bytes::wait_for("the seal's landing", || {
+        if db.in_flight().0 {
+            db.commit().unwrap();
+        }
+        !db.in_flight().0
+    });
+    let plans = db.with_maint(|m| m.maybe_compact_at(1));
+    plans.unwrap();
+    assert!(db.in_flight().1, "premise: the merge still held");
+    assert_eq!(db.levels(), (2, 1), "the piece waits for the landing");
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    holds(&db, &model, "after the landing");
+    let segs = db.with_maint(|m| Ok(m.segs().to_vec())).unwrap();
+    assert!(
+        segs.iter().all(|s| s.level > 0)
+            && segs.windows(2).all(|w| w[0].hi.as_ref() == Some(&w[1].lo)),
+        "the partitions tile the keys: {:?}",
+        live(&db)
+    );
+    drop((segs, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
