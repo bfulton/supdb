@@ -1020,7 +1020,7 @@ impl Reader {
             }
             #[cfg(test)]
             super::dirty::look(super::dirty::At::RunLeaving);
-            std::thread::yield_now();
+            crate::sync::spin_loop();
         }
     }
 
