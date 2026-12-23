@@ -291,6 +291,16 @@ pub(super) const ATTN_COUNTING: u8 = 4;
 /// open verified every section, or that was created, has neither bit, and
 /// pays nothing for the check at first read.
 pub(super) const ATTN_LAZY: u8 = 8;
+/// The handle keeps an order of unsealed keys (`FormsState::scan_keys`,
+/// `FormsState::nested_keys`), in both, from the scan that makes the first
+/// (`Reader::keeps_list`), which every scan inside a scan is inside. Its
+/// operations begin as they did, and the outermost end through
+/// `leave_slow`, where a compare of two generations says whether the store
+/// has moved on: then a list of the state it left goes
+/// (`Reader::lists_end`). A handle's with a slot alone, since the writer's
+/// own is kept current by its commits; one that keeps none has neither bit
+/// and pays nothing.
+pub(super) const ATTN_LISTS: u8 = 16;
 
 /// How long a turn of the segment work verifies pieces ahead of the reads
 /// (`Maint::key_check_step`), a batch of `KEY_CHECK_BATCH` at a time: short
@@ -1980,7 +1990,7 @@ impl<'a> Entered<'a> {
         let rd = self.r;
         std::mem::forget(self);
         let r = if rd.attn.get() != 0
-            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY) != 0
+            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY | ATTN_LISTS) != 0
         {
             rd.end_slow(r)
         } else {

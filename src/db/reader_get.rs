@@ -2021,7 +2021,8 @@ impl Reader {
             self.advise(true);
             self.note_read(false);
             if self.attn.get() != 0
-                && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW)
+                && (self.attn_open.get() & !ATTN_LISTS != 0
+                    || self.shared.zgate.word() != ZGATE_RAW)
             {
                 // SAFETY: a read of a field of `self`, which is borrowed;
                 // volatile only so that it is a load of its own (above).
@@ -3661,6 +3662,37 @@ impl Reader {
         Ok(snap)
     }
 
+    /// This handle's note, its log position and what it keeps over the
+    /// state's sources moved to `st`, a state published since the one they
+    /// are of: carried where they stand in it, dropped where they do not.
+    #[inline(never)]
+    pub(super) fn log_moved(&self, st: &State) {
+        if self.rebase_tables(st) {
+            return;
+        }
+        // Asked of the note before the note moves to `st`.
+        let stands = self.snapshot_stands(st);
+        self.note_over(st);
+        self.fs().log_gen.set(st.gen);
+        // A new state counts its own scans from zero, so the count
+        // this handle last maintained at belongs to the old one.
+        self.fs().scans_seen.set(0);
+        // The keys kept for scans inside a scan are the old state's.
+        *self.fs().nested_keys.borrow_mut() = None;
+        if !stands {
+            self.fs().log_seen.set(0);
+            self.fs().snap_entries.set(0);
+            *self.fs().scan_keys.borrow_mut() = None;
+            self.fs().snap_added.borrow_mut().clear();
+            self.fs().snap_stale.borrow_mut().clear();
+        }
+        self.fs().pending.borrow_mut().clear();
+        self.drop_blocks_for(1);
+        if self.fs().tables.borrow().len() != st.segs.len() {
+            *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
+        }
+    }
+
     /// PROTOTYPE: every cached block dropped, and the flag that says a
     /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
@@ -3672,31 +3704,9 @@ impl Reader {
     pub(super) fn sync_log(&self) -> bool {
         let st = self.state();
         let mut moved = false;
-        if self.fs().log_gen.get() != st.gen && self.rebase_tables(st) {
+        if self.fs().log_gen.get() != st.gen {
+            self.log_moved(st);
             moved = true;
-        } else if self.fs().log_gen.get() != st.gen {
-            moved = true;
-            // Asked of the note before the note moves to `st`.
-            let stands = self.snapshot_stands(st);
-            self.note_over(st);
-            self.fs().log_gen.set(st.gen);
-            // A new state counts its own scans from zero, so the count
-            // this handle last maintained at belongs to the old one.
-            self.fs().scans_seen.set(0);
-            // The keys kept for scans inside a scan are the old state's.
-            *self.fs().nested_keys.borrow_mut() = None;
-            if !stands {
-                self.fs().log_seen.set(0);
-                self.fs().snap_entries.set(0);
-                *self.fs().scan_keys.borrow_mut() = None;
-                self.fs().snap_added.borrow_mut().clear();
-                self.fs().snap_stale.borrow_mut().clear();
-            }
-            self.fs().pending.borrow_mut().clear();
-            self.drop_blocks_for(1);
-            if self.fs().tables.borrow().len() != st.segs.len() {
-                *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
-            }
         }
         let mem = &st.mem;
         let mut n = mem.log_end(self.log_bound.get());

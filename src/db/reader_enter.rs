@@ -233,7 +233,7 @@ impl Reader {
         }
         if census
             && self.attn.get() != 0
-            && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0
+            && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LISTS) != 0
         {
             self.leave_slow();
         }
@@ -265,7 +265,7 @@ impl Reader {
     #[inline(never)]
     pub(super) fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
         if self.depth_plain() == 1
-            && (self.page_snap.get() || self.attn_open.get() & ATTN_COUNTING != 0)
+            && (self.page_snap.get() || self.attn_open.get() & (ATTN_COUNTING | ATTN_LISTS) != 0)
         {
             self.leave_slow();
         }
@@ -291,6 +291,16 @@ impl Reader {
     /// (`paged_begin`), which the slot's own word says.
     #[inline(never)]
     pub(super) fn leave_slow(&self) {
+        // First, and by a call of its own where there is anything to do: a
+        // handle that has scanned comes here at every read's end.
+        if self.attn_open.get() & ATTN_LISTS != 0 {
+            if self.fs().log_gen.get() != self.state().gen {
+                self.lists_end();
+            }
+            if self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) == 0 {
+                return;
+            }
+        }
         if self.attn.get() & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
             self.zcensus_end();
         }
@@ -299,6 +309,32 @@ impl Reader {
             && !self.shared.readers.page_is_idle_at(self.own())
         {
             self.shared.readers.page_idle_at(self.own());
+        }
+    }
+
+    /// This handle keeps an order of the unsealed keys from here
+    /// (`ATTN_LISTS`).
+    pub(super) fn keeps_list(&self) {
+        if self.slot.is_some() {
+            self.attn.set(self.attn.get() | ATTN_LISTS);
+            self.attn_open.set(self.attn_open.get() | ATTN_LISTS);
+        }
+    }
+
+    /// The end of the outermost operation over a state published since the
+    /// orders of the unsealed keys this handle keeps were made: the
+    /// handle's note moves to it as its next scan's log read would move it
+    /// (`log_moved`), which keeps of them what stands there and drops the
+    /// rest, the copies of the tables that have landed with it. Left to
+    /// the next scan, a handle that made none held whole tables' copies
+    /// for its life.
+    #[cold]
+    #[inline(never)]
+    fn lists_end(&self) {
+        self.log_moved(self.state());
+        if self.fs().scan_keys.borrow().is_none() && self.fs().nested_keys.borrow().is_none() {
+            self.attn.set(self.attn.get() & !ATTN_LISTS);
+            self.attn_open.set(self.attn_open.get() & !ATTN_LISTS);
         }
     }
 
@@ -408,7 +444,7 @@ impl Reader {
         // walk with rests where it is long. Behind the same two bytes, so
         // a store under none is asked nothing more than it was.
         self.attn.get() != 0
-            && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW)
+            && (self.attn_open.get() & !ATTN_LISTS != 0 || self.shared.zgate.word() != ZGATE_RAW)
             && self.begin_slow(scan)
     }
 

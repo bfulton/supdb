@@ -2280,6 +2280,7 @@ impl Reader {
                 }
             }
             *cache = Some((gen, snap));
+            self.keeps_list();
             // Every key created since the old snapshot is in the new one:
             // the lists that held them are emptied, and the bounds each
             // table walked are walked again on its next touch.

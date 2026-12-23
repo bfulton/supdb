@@ -75,3 +75,107 @@ fn the_unsealed_keys_cuts_are_one_a_key_however_many_partitions() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A handle that scanned while a seal was in flight lets go of the sealed
+/// table's copy at the end of its next operation after the landing, though
+/// it never scans again, and of its whole list of the unsealed keys once
+/// their table is sealed as well: the order kept for scans inside a scan
+/// goes at the first. What stands of the list stays and answers, and an
+/// operation over the state it was made in leaves it as it is.
+#[test]
+fn a_handle_drops_the_copies_of_a_landed_table_at_its_next_read() {
+    let dir = scratch("kept-lists");
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let walk = |r: &Reader| {
+        let mut n = 0;
+        r.scan(b"", usize::MAX, |k, v| {
+            assert_eq!((k, v), (&key(n)[..], &key(n)[..]));
+            n += 1;
+        })
+        .unwrap();
+        n
+    };
+    let get = |r: &Reader| assert_eq!(values(r, &key(7)), [key(7)]);
+    for i in 0..3_000 {
+        db.put(&key(i), &key(i));
+    }
+    db.commit().unwrap();
+    let rd = db.reader().unwrap();
+    // Scans near, so that the seal publishes its copy.
+    assert_eq!(walk(&rd), 3_000);
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while db.seals_at_landing_hold() == 0 {
+        assert!(std::time::Instant::now() < end, "premise: a seal held");
+        std::thread::yield_now();
+    }
+    for i in 3_000..3_100 {
+        db.put(&key(i), &key(i));
+    }
+    db.commit().unwrap();
+    // A scan with one inside it: the handle's list and the order kept for
+    // the scans inside.
+    let mut inner = 0;
+    rd.scan(b"", 1, |_, _| inner = walk(&rd)).unwrap();
+    assert_eq!(inner, 3_100);
+    assert_eq!(walk(&rd), 3_100);
+    let list = || {
+        let kept = rd.fs().scan_keys.borrow();
+        let (_, s) = kept.as_ref()?;
+        Some((std::sync::Arc::downgrade(s), s.bases.len()))
+    };
+    let (mine, bases) = list().expect("premise: a list");
+    assert_eq!(bases, 1, "premise: the seal's copy in it");
+    get(&rd);
+    assert!(
+        std::ptr::eq(list().unwrap().0.as_ptr(), mine.as_ptr()),
+        "a read over the state it was made in keeps it"
+    );
+    // A handle whose scan had none inside it, for the other end an
+    // operation has.
+    let flat = db.reader().unwrap();
+    assert_eq!(walk(&flat), 3_100);
+
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    {
+        let _op = db.op();
+        assert_eq!(db.r.frozen().len(), 0, "premise: the table landed");
+        assert!(db.r.mem_len() == 100, "premise: the live table stands");
+    }
+    // Asked of the handle and not of the copy, which the table holds as
+    // well, for as long as the writer's own next look at it is to come.
+    let nested = || rd.fs().nested_keys.borrow().is_some();
+    assert!(nested() && list().unwrap().1 == 1, "premise: both held");
+    get(&rd);
+    assert!(!nested(), "the order for the scans inside");
+    let (_, bases) = list().expect("the live table's keys stand");
+    assert_eq!(bases, 0, "the landed table's copy");
+    let held = |r: &Reader| {
+        r.fs()
+            .scan_keys
+            .borrow()
+            .as_ref()
+            .map(|(_, s)| s.bases.len())
+    };
+    assert_eq!(held(&flat), Some(1), "premise: held until its next read");
+    assert_eq!(flat.count(&key(5)).unwrap(), 1);
+    assert_eq!(held(&flat), Some(0), "by a count's end");
+    assert_eq!(walk(&rd), 3_100);
+
+    assert!(list().is_some(), "premise: a list");
+    db.flush().unwrap();
+    get(&rd);
+    assert!(list().is_none(), "the list of a sealed table");
+    assert_eq!(
+        rd.attn_open.get() & ATTN_LISTS,
+        0,
+        "a handle that keeps none looks for none"
+    );
+    assert_eq!(walk(&rd), 3_100);
+    drop((rd, flat));
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
