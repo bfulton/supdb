@@ -12828,7 +12828,7 @@ fn windows_with_commits_count_for_the_rate_and_not_for_the_price_of_a_fault() {
         c2.census_commit_wait_ns, c.census_commit_wait_ns,
         "commit-free windows' waits are their busy time's: {c2:?}"
     );
-    // Commits and no fault: nothing was waited for.
+    // Commits and no fault past the read before them: nothing waited for.
     for _ in 0..640 {
         r.count(&keys[(i * 7) % keys.len()]).unwrap();
         i += 1;
@@ -12843,7 +12843,11 @@ fn windows_with_commits_count_for_the_rate_and_not_for_the_price_of_a_fault() {
         c3.census_commit_windows > c2.census_commit_windows,
         "{c3:?}"
     );
-    assert_eq!(c3.census_commit_wait_ns, c2.census_commit_wait_ns, "{c3:?}");
+    assert_eq!(
+        c3.census_commit_wait_ns - c2.census_commit_wait_ns,
+        40_000,
+        "the read that closed the windows before, and no other: {c3:?}"
+    );
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
