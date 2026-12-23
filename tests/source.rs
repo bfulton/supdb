@@ -6312,19 +6312,25 @@ fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
 
 /// A test that waits for the processors to show a reordering asks for it
 /// neither under qemu nor in the cover group's build, whose counts between
-/// the pair's store and load hide it: the lines of `text` that ask by an
-/// attribute that does not say both.
+/// the pair's store and load hide it: the lines of `text` that ask where no
+/// attribute, the assertion's or its function's, says both.
 fn asked_under_cover(text: &str) -> Vec<usize> {
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let both = |attr: String| attr.contains("not(any(supdb_emulated, supdb_cover");
+    // The attributes of the item or the statement that ends at line `to`:
+    // up to the end of what stands before it, less the comments.
+    let above = |to: usize| {
+        let from = (lines[..to].iter())
+            .rposition(|l| l.is_empty() || l.ends_with([';', '}', '{']))
+            .map_or(0, |l| l + 1);
+        let own = lines[from..to].iter().filter(|l| !l.starts_with("//"));
+        own.copied().collect::<String>()
+    };
     (0..lines.len())
         .filter(|&i| lines[i].contains("\"the processors never showed the pair's outcome\""))
         .filter(|&i| {
-            let from = lines[..i]
-                .iter()
-                .rposition(|l| l.trim_start().starts_with("#[cfg("));
-            let attr = from.map_or(String::new(), |a| lines[a..i].concat());
-            // The attribute is the assertion's: no statement ends between.
-            attr.contains(';') || !attr.contains("not(any(supdb_emulated, supdb_cover")
+            let item = lines[..i].iter().rposition(|l| l.starts_with("fn "));
+            !both(above(i)) && !item.is_some_and(|f| both(above(f)))
         })
         .map(|i| i + 1)
         .collect()
@@ -6348,12 +6354,19 @@ fn no_reordering_is_asked_for_in_the_cover_groups_build() {
     let ask = "assert!(m > 0, \"the processors never showed the pair's outcome\");";
     let kept = "#[cfg(not(any(supdb_emulated, supdb_cover)))]\n";
     assert!(asked_under_cover(&format!("{kept}{ask}")).is_empty());
+    let whole = "#[cfg(all(\n    not(any(supdb_emulated, supdb_cover, supdb_tsan)),\n    unix\n))]\n#[test]\n";
+    let within = |head: &str| format!("{head}fn a() {{\n    let m = 0;\n    {ask}\n}}\n");
+    assert!(asked_under_cover(&within(whole)).is_empty());
     for bad in [
-        "",
-        "#[cfg(not(supdb_emulated))]\n",
-        &format!("{kept}let a = 1;\n"),
+        ask.to_string(),
+        format!("#[cfg(not(supdb_emulated))]\n{ask}"),
+        format!("{kept}let a = 1;\n{ask}"),
+        within(""),
+        within("#[cfg(not(supdb_emulated))]\n#[test]\n"),
+        within(&format!("// {kept}#[test]\n")),
+        within(&format!("{whole}fn b() {{}}\n\n#[test]\n")),
     ] {
-        assert_eq!(asked_under_cover(&format!("{bad}{ask}")).len(), 1, "{bad}");
+        assert_eq!(asked_under_cover(&bad).len(), 1, "{bad}");
     }
 }
 
