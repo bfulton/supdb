@@ -527,9 +527,9 @@ An open takes the lock, takes the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses and leaves every
 file as found. Then it removes what the manifest does not name, and replays
-the log and the ordered runs as one history past the manifest's sequence,
-under a cipher from the place the slot names. Under `SyncPolicy::Always` it
-makes what it replayed durable before returning.
+log and runs as one history past the manifest's sequence, under a cipher
+from the place the slot names. `SyncPolicy::Always` makes the replay durable
+before the open returns.
 
 A commit that returns `Err` has committed none of its batch, unless what
 failed is a sync, after which it is not known what the device holds. A
