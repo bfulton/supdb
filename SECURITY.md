@@ -26,7 +26,8 @@ and what they get from it. A store or an input that shows it is best.
 - The cipher itself. The crate defines the envelope and takes the cipher
   and the keys from its caller; it ships neither.
 - Access control between users of one store. A process that can open the
-  directory can read and change what is in it.
+  directory can read and change what is in it, and
+  [docs/rust.md](docs/rust.md#who-can-read-a-stores-files) says who that is.
 
 ## Supported versions
 

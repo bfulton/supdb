@@ -74,8 +74,10 @@ plaintext; `open` refuses a directory that is not under the key it was
 given. It needs a filesystem with the feature (ext4 or f2fs with `encrypt`
 on) and protects the device: file contents and names, not sizes, and not
 against whoever can read the files while the kernel holds the key
-(`supdb::dirkey::lock` gives it up). The `supdb::dirkey` module docs have
-the rest.
+(`supdb::dirkey::lock` gives it up): on a machine others use, close the
+directory to them as well
+([who can read a store's files](rust.md#who-can-read-a-stores-files)). The
+`supdb::dirkey` module docs have the rest.
 
 ### Under a cipher you supply
 
@@ -120,7 +122,10 @@ where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
 directory without the key, and `supdb::cipher_rewrap` hands a store from
 one of your keys to another by rewriting that one wrapped key, beside an
 open store too; one v0.1.0 made and no later release has opened has to be
-closed first. That is not
+closed first. The marker's writers take turns by a lock on the store's
+directory (`flock`), which whoever can read the directory can take too: a
+rewrap that finds it held for some seconds answers an error, with the
+marker as it was. That is not
 a revocation: the store's own key does not change, so whoever holds the old
 key and an earlier copy of the marker (a backup, a snapshot) can still read
 the store, what it writes later included.

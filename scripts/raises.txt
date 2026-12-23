@@ -523,3 +523,4 @@ tests/data/cost-entries.txt	Db::drop_forms	0	1	a test seam of the writer's forms
 tests/data/cost-entries.txt	Db::forget_forms_unretracted	0	1	a test seam of the writer's forms, which was `Reader`'s while a Db lent its Reader mutably, at no key, entry, block or step of an operation
 tests/data/couplings.txt	src/db.rs vault::plain_name code	0	1	the manifest parse holds each name to the door's plain-name test before it is joined to the store's directory, so a slot cannot name a file outside the store
 tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-file store's table of extents holds each name the same way before it is joined to the store's directory
+tests/data/door.txt	thread src/db/vault.rs *	1	2	a writer of a cipher store's marker tries the directory's lock for a bounded time, asleep between its tries, where it waited for good on whoever held it

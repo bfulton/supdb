@@ -3538,6 +3538,71 @@ fn a_store_handed_to_another_key_opens_under_that_one() {
     holds(&Db::open(&dir, under(9)).unwrap(), n);
 }
 
+/// The directory's lock, which the marker's writers take turns by and
+/// anyone who can read the directory can take, held by someone else for
+/// good: an open that has no marker to write is not held up by it and
+/// leaves the temporary name a writer may be at, a rewrap and an open that
+/// has one to write answer an error that names the directory, and the
+/// marker is as it was.
+#[test]
+fn the_directorys_lock_held_elsewhere_holds_up_no_open_for_good() {
+    let dir = common::scratch("dir-locked");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, 100);
+    }
+    let marker = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    let tmp = dir.join("supdb.cipher.tmp");
+    std::fs::write(&tmp, b"another's").unwrap();
+    let theirs = std::fs::File::open(&dir).unwrap();
+    theirs.lock().unwrap();
+    // On threads of their own, so that a wait with no end is this test's
+    // failure and not its hang.
+    let within = |what: &str, f: Box<dyn FnOnce() -> supdb::Result<()> + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f().map_err(|e| e.to_string())));
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{what}: waits for good"))
+    };
+    let d = dir.clone();
+    within(
+        "the open",
+        Box::new(move || {
+            holds(&Db::open(&d, under(8))?, 100);
+            Ok(())
+        }),
+    )
+    .unwrap();
+    assert!(tmp.exists(), "a name a writer may be at");
+    let d = dir.clone();
+    let e = within(
+        "the rewrap",
+        Box::new(move || supdb::cipher_rewrap(&d, &cipher(8), &cipher(9))),
+    )
+    .expect_err("the lock is another's");
+    assert!(
+        e.contains("is locked") && e.contains(dir.to_str().unwrap()),
+        "{e}"
+    );
+    assert_eq!(std::fs::read(dir.join("supdb.cipher")).unwrap(), marker);
+
+    marker_as_v2(&dir, &Gcm::new(&[8; 32]));
+    let marker = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    let d = dir.clone();
+    let e = within(
+        "the open that writes a marker",
+        Box::new(move || Db::open(&d, under(8)).map(drop)),
+    )
+    .expect_err("the lock is another's");
+    assert!(e.contains("is locked"), "{e}");
+    assert_eq!(std::fs::read(dir.join("supdb.cipher")).unwrap(), marker);
+
+    drop(theirs);
+    holds(&Db::open(&dir, under(8)).unwrap(), 100);
+    assert!(!tmp.exists(), "swept once nobody holds the lock");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A caller's key that a test parks a call inside: the test cipher, with a
 /// call the test gives made once from inside its next wrap or its next
 /// unwrap, on the thread the store asked it on -- between the store's read

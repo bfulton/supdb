@@ -1192,9 +1192,37 @@ const MARKER_TRIES: usize = 4;
 /// has one user, the sweep that removes it among them (`Vault::sweep`).
 fn marker_excl(dir: &Path) -> Result<OsFile> {
     let d = OsFile::open(dir)?;
-    d.lock()?;
-    Ok(d)
+    match d.try_lock() {
+        Ok(()) => Ok(Some(d)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
+    let until = std::time::Instant::now() + MARKER_WAIT;
+    loop {
+        if let Some(d) = marker_excl_now(dir)? {
+            return Ok(d);
+        }
+        if std::time::Instant::now() >= until {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                format!(
+                    "the store's directory {} is locked (flock) by another process, which the \
+                     writers of its marker wait for: nothing was written",
+                    dir.display()
+                ),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// How long `marker_excl` waits for its turn.
+const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `marker_excl` where it is to be had at once, `None` where another holds
+/// it.
+fn marker_excl_now(dir: &Path) -> Result<Option<OsFile>> {
 
 /// The marker `bytes` written whole and durable: under a temporary name,
 /// synced, renamed into place, and the directory synced. By a creation,
@@ -4129,10 +4157,11 @@ impl Vault {
         // as due: `swept` counts the envelopes.
         // The temporary name is a writer's while the writer holds the
         // marker's exclusion: a rewrap beside this open is between its
-        // write and its rename.
-        let mut due = {
-            let _excl = marker_excl(&self.real)?;
-            usize::from(gone(&self.real.join(format!("{MARKER}.tmp"))))
+        // write and its rename. Where another holds it the name is left to
+        // the next open.
+        let mut due = match marker_excl_now(&self.real)? {
+            Some(_excl) => usize::from(gone(&self.real.join(format!("{MARKER}.tmp")))),
+            None => 0,
         };
         // A data file beside a store that is not kept in one is nobody's:
         // a creation's that never wrote its manifest. One that holds
