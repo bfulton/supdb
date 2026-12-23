@@ -3243,8 +3243,8 @@ pub struct BesidePaced {
 
 impl BesidePaced {
     fn workload(&self) -> &'static str {
-        let named = BESIDE_RATES.iter().find(|(rate, _)| *rate == self.offered);
-        named.map_or("beside-unnamed", |(_, w)| w)
+        let named = BESIDE_RATES.iter().find(|o| o.rate == self.offered);
+        named.map_or("beside-unnamed", |o| o.workload)
     }
 
     /// Whether the arm took the rate it was offered. One that did not read
@@ -4574,14 +4574,31 @@ pub const BESIDE_WORKLOAD: &str = "beside-rewrite";
 
 /// The updates a second offered beside the reads (`beside_paced`), each a
 /// workload of its own.
-pub const BESIDE_RATES: [(u64, &str); 3] = [
-    (10_000, "beside-10k"),
-    (30_000, "beside-30k"),
-    (100_000, "beside-100k"),
+pub const BESIDE_RATES: [Offered; 3] = [
+    Offered::new(10_000, 0.5, "beside-10k"),
+    Offered::new(30_000, 0.5, "beside-30k"),
+    // The hundred commits a p99 is drawn over.
+    Offered::new(100_000, 1.0, "beside-100k"),
 ];
 
-/// How long each rate is offered: ten commits of a thousand at the lowest.
-const BESIDE_PACED_SECS: f64 = 1.0;
+/// One rate of `BESIDE_RATES`: updates a second, the seconds they are
+/// offered for, and the workload's name.
+#[derive(Clone, Copy, Debug)]
+pub struct Offered {
+    rate: u64,
+    secs: f64,
+    workload: &'static str,
+}
+
+impl Offered {
+    const fn new(rate: u64, secs: f64, workload: &'static str) -> Offered {
+        Offered {
+            rate,
+            secs,
+            workload,
+        }
+    }
+}
 
 /// The part of an offered rate an arm takes to have held it.
 const BESIDE_HELD: f64 = 0.95;
@@ -4594,7 +4611,7 @@ pub fn is_beside_unpaced(workload: &str) -> bool {
 
 /// Whether a workload is reads beside updates offered at a rate.
 pub fn is_beside_paced(workload: &str) -> bool {
-    BESIDE_RATES.iter().any(|(_, w)| *w == workload)
+    BESIDE_RATES.iter().any(|o| o.workload == workload)
 }
 const BESIDE_READ_SEED: u64 = 0xBE51;
 const BESIDE_WRITE_SEED: u64 = 0xBE52;
@@ -4633,8 +4650,7 @@ fn beside_rewrite(
     )
 }
 
-/// `beside_rewrite` with the updates offered at `rate` a second for
-/// `BESIDE_PACED_SECS`, so that every arm's reads are beside the same
+/// `beside_rewrite` with the updates offered at a rate (`Offered`), so that every arm's reads are beside the same
 /// writes: batch `i` is due `i` batches' time from the start, the writer
 /// waits for it, and its commit is timed from when it was due, so a stall
 /// is in the time of every commit it kept waiting. The store owes no
@@ -4647,7 +4663,7 @@ fn beside_paced(
     plan: &Plan,
     payload: &Payload,
     counting: &mut Counting<'_>,
-    offered: (u64, &'static str),
+    offered: Offered,
 ) -> Result<BesidePaced, String> {
     e.settle()?;
     let got = by_width!(
@@ -4655,7 +4671,7 @@ fn beside_paced(
         beside_rewrite_w::<N>(e, arm, size, plan, payload, counting, Some(offered))
     )?;
     Ok(BesidePaced {
-        offered: offered.0,
+        offered: offered.rate,
         got,
     })
 }
@@ -4670,11 +4686,11 @@ fn beside_rewrite_w<const N: usize>(
     plan: &Plan,
     payload: &Payload,
     counting: &mut Counting<'_>,
-    offered: Option<(u64, &'static str)>,
+    offered: Option<Offered>,
 ) -> Result<Beside, String> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
-    let workload = offered.map_or(BESIDE_WORKLOAD, |(_, w)| w);
+    let workload = offered.map_or(BESIDE_WORKLOAD, |o| o.workload);
     let km = plan.keymap(size);
     let opener = e.thread_reader()?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -4743,11 +4759,11 @@ fn beside_rewrite_w<const N: usize>(
             commits.fetch_add(1, Ordering::Release);
             Ok(())
         };
-        if let Some((rate, _)) = offered {
+        if let Some(Offered { rate, secs, .. }) = offered {
             let wait =
                 |due: Instant| std::thread::sleep(due.saturating_duration_since(Instant::now()));
             let each = plan.batch as f64 / rate as f64;
-            let batches = (BESIDE_PACED_SECS / each).ceil() as u64;
+            let batches = (secs / each).ceil() as u64;
             let due = |b: u64| t + std::time::Duration::from_secs_f64(b as f64 * each);
             for b in 0..batches {
                 for i in b * plan.batch as u64..(b + 1) * plan.batch as u64 {
@@ -12552,17 +12568,17 @@ mod tests {
             let before = Instant::now();
             let p =
                 beside_paced(&mut e, "rewriting", 1_500, &plan, &payload, &mut c, offered).unwrap();
-            let rate = offered.0;
+            let rate = offered.rate;
             let made = p.got.updates_s / rate as f64;
             assert!(made <= 1.0, "{rate} a second: {p:?}");
-            assert!(p.got.secs >= BESIDE_PACED_SECS && p.got.reads > 0, "{p:?}");
-            assert_eq!(p.got.commits, rate / 1_000);
+            assert!(p.got.secs >= offered.secs && p.got.reads > 0, "{p:?}");
+            assert_eq!(p.got.commits as f64, rate as f64 * offered.secs / 1e3);
             // Each came when it was due and not before.
             let apart = std::time::Duration::from_secs_f64(1_000.0 / rate as f64);
             for (b, at) in e.at.iter().enumerate() {
                 assert!(at.duration_since(before) >= apart * b as u32);
             }
-            assert_eq!(p.workload(), offered.1);
+            assert_eq!(p.workload(), offered.workload);
             // By no margin of the machine's: an arm at 95% of the rate held it.
             for (took, held) in [(0.95, true), (0.949, false)] {
                 let mut p = p;
@@ -12570,7 +12586,7 @@ mod tests {
                 assert_eq!(p.left_out().is_none(), held, "{took}");
                 assert_eq!(p.cells().len() > 1, held, "{took}");
             }
-            assert_eq!(c.ops.last().unwrap().0, offered.1);
+            assert_eq!(c.ops.last().unwrap().0, offered.workload);
         }
         // Every commit of 20 ms where one is due each 10: the last is due
         // at 0.99 s and done at 2, so late by the queue and not by its own

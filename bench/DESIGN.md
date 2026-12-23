@@ -70,7 +70,7 @@ bytes unless a row says otherwise.
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
 | `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
 | `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit; device bytes per byte updated |
-| `beside-10k`, `beside-30k`, `beside-100k` | the same reads while the writer is offered that many updates a second for a second (`beside-paced` among the passes) | reads/s; p50, p99 and p99.9 of a read; p99 of a commit from when it was due |
+| `beside-10k`, `beside-30k`, `beside-100k` | the same reads while the writer is offered that many updates a second (`beside-paced` among the passes) | reads/s; p50, p99 and p99.9 of a read; p99 of a commit from when it was due |
 | `multi` | keys of eight values: appended a value a round, then read whole, and read again with each read timed (`multi-latency`) | values/s; keys/s; p99 of a key's read |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
 
@@ -301,10 +301,11 @@ The reads are compared where every arm reads beside the same updates:
 second, a batch of a thousand at a time, each due at its own moment. A
 commit is timed from when it was due, so a stall is in the time of every
 commit it kept waiting. Each begins once the store owes no merges, and lasts
-a second, which at these rates writes less than one of RocksDB's buffers
-holds: its cells are of reads beside commits, and `beside-rewrite` is where
-the segment work runs. An arm that takes under 95% of the rate has no read
-cell there and is named in the row with what it took (`left_out`).
+half a second, the last a whole one, which at these rates writes less than
+one of RocksDB's buffers holds: its cells are of reads beside commits, and
+`beside-rewrite` is where the segment work runs. An arm that takes under 95%
+of the rate has no read cell there and is named in the row with what it took
+(`left_out`).
 
 A tail is drawn only over enough samples in every rep, a hundred for a p99
 and a thousand for a p99.9, and the row records the count of each.
