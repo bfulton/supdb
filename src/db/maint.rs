@@ -303,6 +303,7 @@ impl Maint {
         }
         let op = self.op();
         self.collecting = true;
+        self.landed_unasked = true;
         let mut done = self.collect_seal();
         if done.is_err() {
             seal_hold_wait(&self.shared, SEAL_HOLD_FAILED);

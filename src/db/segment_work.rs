@@ -1483,7 +1483,9 @@ pub(super) struct Maint {
     /// a range it has nothing to do with. The settle or the flush that
     /// meets the range answers.
     pub(super) unasked: bool,
-    /// Whether the merge landed last was one of those.
+    /// Whether every merge joined in this turn of `collect` was one of
+    /// those: what is chained from a turn that joined a seal's merge too may
+    /// hold that seal's ranges, and is asked for.
     pub(super) landed_unasked: bool,
     /// A plan that gave up owes another (`Maint::start_compact`): it read
     /// its due ranges before a landing it then collected, so what it would

@@ -1073,7 +1073,7 @@ impl Maint {
             unasked,
             ..
         } = self.compacting.remove(i);
-        self.landed_unasked = unasked;
+        self.landed_unasked &= unasked;
         self.z_cancel_inputs(&inputs);
         // The plan this landing is owed, marked before the merge is
         // counted out: a writer that waits on the merges for the pieces

@@ -227,6 +227,8 @@ fn a_promotion_never_closes_a_partition_at_its_own_lower_fence() {
             scan_block_cache: false,
             l0_trigger: 2,
             promote: true,
+            // The emptied partition kept, which a join gives to a neighbour.
+            join_partitions: false,
             ..common::options()
         },
     )

@@ -2041,19 +2041,23 @@ impl Db {
     /// what those policies mean. A handle under `Isolation::Dirty` reads
     /// what is staged under every policy.
     ///
-    /// What the store does after a commit -- the seal at the threshold,
-    /// a finished seal's or merge's landing -- is no part of the commit,
-    /// and a failure of it does not fail the commit that came before it:
-    /// it is kept for the next `commit`, which answers it once and commits
-    /// nothing, as the first commit after a failure the segment work met
-    /// on its own does. A merge the store's open began, or one that
-    /// followed from it, was asked for by nobody, and its failure is
-    /// answered by the settle or the flush that needs its range and by no
-    /// commit. So a store with a damaged segment that is due to be
-    /// merged, and nothing else due, refuses one commit for each seal that
-    /// lands. The block cache is upkeep a commit does too, and a failure of
-    /// that is no commit's: the read that needs the bytes answers it. A
-    /// failed
+    /// What the store does after a commit -- the seal at the threshold, a
+    /// finished seal's or merge's landing -- is no part of the commit, and
+    /// a failure of it does not fail the commit that came before it. It is
+    /// answered elsewhere:
+    ///
+    /// - By the next `commit`, once, which commits nothing: a failure of
+    ///   what the writes led to, a seal or the merges it made due. So a
+    ///   store with a damaged segment that is due to be merged, and nothing
+    ///   else due, refuses one commit for each seal that lands.
+    /// - By no commit, and only by the `settle` or the `flush` that needs
+    ///   the range: a merge that opening the store began, or one that
+    ///   followed from it.
+    ///
+    /// The block cache is upkeep a commit does too, and a failure of that is
+    /// no commit's: the read that needs the bytes answers it.
+    ///
+    /// A failed
     /// sync or barrier, a seal's step or a manifest slot's is the
     /// store's to keep (`SyncPolicy`, `Db::lost`): the commit that meets
     /// it, and every commit after it until the store is reopened, is

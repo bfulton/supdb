@@ -1185,13 +1185,14 @@ fn a_merge_an_open_began_over_damage_answers_the_settle_and_no_commit() {
 
 /// Six partitions of ten keys, half of each deleted by a piece over it, and
 /// no merge begun: the landing's was refused its thread.
-fn due_and_unmerged(name: &str) -> (PathBuf, Db) {
+fn due_and_unmerged(name: &str, cap: u64) -> (PathBuf, Db) {
     let d = scratch(name);
     let mut model = Model::new();
     let o = Options {
         join_partitions: false,
         l0_trigger: 64,
         partition_bytes: Some(1 << 20),
+        merge_bytes_cap: cap,
         ..opts()
     };
     let mut db = Db::create(&d, o).unwrap();
@@ -1229,7 +1230,7 @@ fn look_as_an_open(db: &mut Db) {
 /// refuses no commit either: the settle answers it.
 #[test]
 fn a_merge_an_open_could_not_begin_refuses_no_commit() {
-    let (d, mut db) = due_and_unmerged("dead-unbegun");
+    let (d, mut db) = due_and_unmerged("dead-unbegun", MERGE_BYTES_CAP);
     vault::remove_file(db.dir.join(&live(&db)[0])).unwrap();
     look_as_an_open(&mut db);
     assert!(!db.in_flight().1, "premise: none begun");
@@ -1240,12 +1241,44 @@ fn a_merge_an_open_could_not_begin_refuses_no_commit() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Merges that land in one turn chain merges nobody asked for only where
+/// nobody asked for any of them, whichever was joined last.
+#[test]
+fn a_merge_chained_from_a_seals_beside_an_opens_is_asked_for() {
+    for unasked in [[true, true], [true, false], [false, true], [false, false]] {
+        let (d, mut db) = due_and_unmerged(&format!("dead-two-{unasked:?}"), 1);
+        let chained = db
+            .with_maint(|m| {
+                let ranges = m.dead_ranges();
+                for (f, by_open) in ranges.into_iter().zip(unasked) {
+                    m.unasked = by_open;
+                    m.start_compact(Some(vec![f]), false)?;
+                }
+                m.unasked = false;
+                assert_eq!(m.compacting.len(), 2, "premise: two in flight");
+                crate::bytes::wait_for("both to finish", || {
+                    m.compacting.iter().all(|c| c.handle.is_finished())
+                });
+                m.collect();
+                Ok(m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>())
+            })
+            .unwrap();
+        assert!(!chained.is_empty(), "premise: a merge chained");
+        let nobodys = unasked == [true, true];
+        assert!(chained.iter().all(|&c| c == nobodys), "{unasked:?}");
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (6, 0));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// One in flight that fails for what may pass under a flush or a settle is
 /// made again by it, and not answered as work it could not do.
 #[test]
 fn a_merge_an_open_began_that_fails_is_made_again_by_who_waits_for_it() {
     for flush in [true, false] {
-        let (d, mut db) = due_and_unmerged(&format!("dead-again-{flush}"));
+        let (d, mut db) = due_and_unmerged(&format!("dead-again-{flush}"), MERGE_BYTES_CAP);
         a_landing_that_fails(&mut db, &mut Model::new(), |db, _| look_as_an_open(db));
         match flush {
             true => db.flush().unwrap(),
@@ -1261,7 +1294,7 @@ fn a_merge_an_open_began_that_fails_is_made_again_by_who_waits_for_it() {
 /// the first after it is refused no more leaves nothing due.
 #[test]
 fn a_settle_whose_merges_get_no_thread_answers_it() {
-    let (d, mut db) = due_and_unmerged("dead-threads");
+    let (d, mut db) = due_and_unmerged("dead-threads", MERGE_BYTES_CAP);
     for _ in 0..3 {
         refuse_a_merge(&db);
         db.settle().expect_err("no thread, and the ranges due");
@@ -1277,7 +1310,7 @@ fn a_settle_whose_merges_get_no_thread_answers_it() {
 /// plan makes again while its inputs stand (`merges_refused`).
 #[test]
 fn a_settle_over_a_merge_refused_for_good_answers_it() {
-    let (d, mut db) = due_and_unmerged("dead-refused");
+    let (d, mut db) = due_and_unmerged("dead-refused", MERGE_BYTES_CAP);
     let mut inputs = live(&db);
     inputs.sort_unstable();
     db.with_maint(|m| {
