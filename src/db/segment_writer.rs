@@ -1603,7 +1603,6 @@ pub struct SegmentWriter {
     pub(super) raw: Vec<u8>,
     pub(super) lens: Vec<u32>,
     pub(super) last: usize,
-    pub(super) records: u32,
     pub(super) parallel_index: bool,
     /// Runs up to this many bytes go into the record's tail instead of a
     /// block (`Ext::INLINE`); zero keeps every run in blocks.
@@ -1612,6 +1611,9 @@ pub struct SegmentWriter {
     /// in 32 bits, so a key's run past it is cut into several extents
     /// (`SegmentWriter::end_cut`). `u32::MAX` but under a test's seam.
     pub(super) max_extent: usize,
+    /// The most values one extent counts: `Ext::FIXED - 1`, but in a test
+    /// (`set_max_extent_values`).
+    pub(super) max_values: usize,
     /// Whether the records are hashed batch by batch for `mark`: on for
     /// a direct segment, off for a seal, which never marks.
     pub(super) marks: bool,
@@ -2017,10 +2019,10 @@ impl SegmentWriter {
             raw: Vec::new(),
             lens: Vec::new(),
             last: 0,
-            records: 0,
             parallel_index: opts.parallel_index,
             inline_max: 0,
             max_extent: u32::MAX as usize,
+            max_values: Ext::FIXED as usize - 1,
             marks: false,
             mark_crc: 0,
             mark_seed: None,
@@ -2871,6 +2873,14 @@ impl SegmentWriter {
         self.max_extent = bytes.clamp(1, u32::MAX as usize);
     }
 
+    /// A test's: the most values one extent counts, 2^30 less one but here
+    /// (`end_cut`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn set_max_extent_values(&mut self, values: usize) {
+        self.max_values = values.clamp(1, Ext::FIXED as usize - 1);
+    }
+
     /// Compress the blocks. Off by default, because a segment written by the
     /// the seal is read back by its own merge and the seal path
     /// has never paid for compression; a segment written as an index to be
@@ -3010,19 +3020,18 @@ impl SegmentWriter {
         self.open_key = Some((start, key.len()));
         self.run.clear();
         self.last = 0;
-        self.records = 0;
         Ok(())
     }
 
     /// One value of the open key, in append order. A value of 4 GiB or
     /// more is refused at `end`; a key's values past 4 GiB less a byte all
-    /// together are written as several extents (`end_cut`).
+    /// together, or past 2^30 less one of them, are written as several
+    /// extents (`end_cut`).
     pub fn value(&mut self, v: &[u8]) {
         debug_assert!(self.open_key.is_some(), "value without begin");
         // Raw bytes and a length: the encoding is chosen at `end`, when the
         // whole run is in hand and it is known whether every value shares
         // one width (fixed, no prefixes) or not (prefixed).
-        self.records += 1;
         self.lens.push(v.len() as u32);
         self.raw.extend_from_slice(v);
     }
@@ -3039,12 +3048,14 @@ impl SegmentWriter {
             .open_key
             .take()
             .ok_or_else(|| err("segment writer: end without begin"))?;
-        let value_len = if self.records == 1 { self.raw.len() } else { 0 };
+        let records = self.lens.len();
+        let value_len = if records == 1 { self.raw.len() } else { 0 };
         // A run past what one extent's length holds is cut into several:
         // its values' bytes held to the limit before the run is encoded,
         // since `value` took each length as 32 bits and a run's offsets are
-        // 32 bits too, and the run, prefixed, after.
-        if self.raw.len() > self.max_extent {
+        // 32 bits too, and the run, prefixed, after. So is one of more
+        // values than an extent's count holds.
+        if self.raw.len() > self.max_extent || records > self.max_values {
             return self
                 .end_cut(start, len, tombstone)
                 .map_err(crate::Error::from);
@@ -3059,18 +3070,12 @@ impl SegmentWriter {
         // A put is its key and value and a delete its key and sixteen, as
         // the memtable counts them, so a sealed memtable's payload and the
         // segment's agree.
-        self.payload += (len * self.records as usize
-            + self.raw.len()
-            + if tombstone { len + 16 } else { 0 }) as u64;
+        self.payload +=
+            (len * records + self.raw.len() + if tombstone { len + 16 } else { 0 }) as u64;
         self.raw.clear();
         self.lens.clear();
         let n = self.run.len();
-        if self.records >= Ext::FIXED {
-            return Err(crate::Error::from(err(
-                "segment writer: a key's values exceed the extent's count",
-            )));
-        }
-        let count = self.records | flag | if tombstone { Ext::TOMBSTONE } else { 0 };
+        let count = records as u32 | flag | if tombstone { Ext::TOMBSTONE } else { 0 };
         let layout = self.layout()?;
         let inline = inlines(self.inline_max, n);
         let ext = if inline {
@@ -3169,12 +3174,13 @@ impl SegmentWriter {
     }
 
     /// `end_with` for a key whose run is past what one extent's length
-    /// holds (`max_extent`): its values cut, in order, into runs that each
+    /// holds (`max_extent`), or its values past what one counts
+    /// (`max_values`): its values cut, in order, into runs that each
     /// fit, each its own extent in blocks, and one record naming them all,
     /// as every reader reads a record of several extents: the counts
     /// summed, the values walked extent after extent, a tombstone on any
     /// one of them the record's. A value is never cut, and one of 4 GiB
-    /// less a byte fits alone. Off every path but a key's run past 4 GiB in
+    /// less a byte fits alone. Off every path but such a key's in
     /// one segment, and kept off the functions `end_with` inlines -- its
     /// runs encoded here, prefixed, and its record written by
     /// `FlatIndex::encode_record` -- since a second caller of either moved them out
@@ -3189,14 +3195,8 @@ impl SegmentWriter {
         if named != self.raw.len() as u64 {
             return Err(err("segment writer: a value exceeds 4 GiB"));
         }
-        if self.records >= Ext::FIXED {
-            return Err(err(
-                "segment writer: a key's values exceed the extent's count",
-            ));
-        }
-        self.payload += (len * self.records as usize
-            + self.raw.len()
-            + if tombstone { len + 16 } else { 0 }) as u64;
+        self.payload +=
+            (len * self.lens.len() + self.raw.len() + if tombstone { len + 16 } else { 0 }) as u64;
         let raw = std::mem::take(&mut self.raw);
         let lens = std::mem::take(&mut self.lens);
         let layout = self.layout()?;
@@ -3206,10 +3206,10 @@ impl SegmentWriter {
         let (mut g, mut from) = (0usize, 0usize);
         while g < lens.len() {
             // The group from `g`: one value at least, then each that keeps
-            // its run, prefixed, within the limit.
+            // its run, prefixed, within the limit, and its count.
             let mut end = g + 1;
             let mut size = uvarint(lens[g]) + lens[g] as usize;
-            while end < lens.len() {
+            while end < lens.len() && end - g < self.max_values {
                 let more = uvarint(lens[end]) + lens[end] as usize;
                 if size + more > self.max_extent {
                     break;
@@ -4785,7 +4785,7 @@ impl PieceWriter {
         // first partition a seal names directly is asked for none by the
         // flag alone.
         debug_assert!(
-            tombstone || self.0.records > 0,
+            tombstone || !self.0.lens.is_empty(),
             "a piece's record with no value carries the tombstone flag"
         );
         // Asked of a delete alone, as the open's walk asks it
@@ -4793,7 +4793,7 @@ impl PieceWriter {
         // was four instructions a key in its walk (`scripts/cost.sh`).
         if tombstone {
             self.2.any = true;
-            self.2.dels += usize::from(self.0.records == 0);
+            self.2.dels += usize::from(self.0.lens.is_empty());
         }
         self.0.end_with(tombstone).map_err(std::io::Error::from)
     }
