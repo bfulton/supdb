@@ -2921,6 +2921,17 @@ fn a_piece_below_its_fence_reads_and_merges(name: &str, emptied: usize, opts: fn
         db.piece_names().contains(&s.piece) && !db.pieces_aligned(),
         "the widened piece stands unaligned"
     );
+    // Checked as they are read, the segments are read once each has been
+    // returned to the plain mapping, opened again by its name.
+    if (s.opts)().key_check == supdb::KeyCheck::AtFirstRead {
+        common::wait_for("every segment returned to the plain mapping", || {
+            db.segments_checked_as_read() == 0
+        });
+        assert!(
+            db.key_check_counts()[0] > 0,
+            "premise: the open left the segments' checks to their reads"
+        );
+    }
     hold_below("opened", &db, &s);
     assert!(
         db.piece_names().contains(&s.piece),
@@ -2993,6 +3004,22 @@ fn a_piece_laid_below_its_fence_reads_and_merges_after_the_open() {
 #[test]
 fn a_piece_laid_below_its_fence_by_three_partitions_reads_and_merges() {
     a_piece_below_its_fence_reads_and_merges("below-fence-3", 3, emptied_options);
+}
+
+/// The same where the keys are checked as they are read: the piece, opened
+/// again by its name once its keys are verified, keeps the fences the open
+/// widened it to.
+#[test]
+fn a_piece_laid_below_its_fence_and_checked_as_it_is_read_reads_and_merges() {
+    fn opts() -> Options {
+        Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            // The return is the segment work's, on a thread of its own.
+            publish_in_background: true,
+            ..emptied_options()
+        }
+    }
+    a_piece_below_its_fence_reads_and_merges("below-fence-first-read", 1, opts);
 }
 
 /// The same under a cipher, whose runs a writer before the check laid the

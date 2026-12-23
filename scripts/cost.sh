@@ -86,7 +86,7 @@
 # scripts/cost-hot.txt; a function a `~` line of that list names, to the
 # bound the line gives it; and one a `+` line the base's list has not names,
 # past the gain it declares. A function an `@` line names is held in the
-# probes with a toggle alone.
+# probes with a toggle alone, and in none of the probes the line names.
 #
 # The environment, all of it that the script reads:
 #   COST_DIR     the working directory (default $TMPDIR/supdb-cost-PID),

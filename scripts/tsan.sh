@@ -106,15 +106,21 @@ python3 "$root/scripts/edit.py" "$copy/src/db.rs" \
   fail "the red input's edit did not apply"
 cat >> "$copy/tests/shared.rs" <<'EOF' || fail "the second red input was not written"
 
-/// A box read by one thread after another freed it, with nothing that
-/// orders the two: the sleep is what puts the read last.
+/// A box read by one thread after another freed it: a relaxed flag puts the
+/// read last and orders nothing.
 #[test]
 fn a_box_is_read_after_another_thread_freed_it() {
     let b = Box::new(7u64);
     let at = &*b as *const u64 as usize;
-    let free = std::thread::spawn(move || drop(b));
+    static FREED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let free = std::thread::spawn(move || {
+        drop(b);
+        FREED.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
     let read = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        while !FREED.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
         std::hint::black_box(unsafe { std::ptr::read_volatile(at as *const u64) });
     });
     free.join().unwrap();

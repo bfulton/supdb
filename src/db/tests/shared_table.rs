@@ -1354,9 +1354,9 @@ fn own_put_beside_a_claim(name: &str, scanned: bool) {
 /// a batch dropped before the look and answered then notwithstanding.
 #[test]
 fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
-    for staged in [true, false] {
+    for (run, staged) in [(false, true), (false, false), (true, true), (true, false)] {
         let dir = std::env::temp_dir().join(format!(
-            "supdb-next-look-failure-{staged}-{}",
+            "supdb-next-look-failure-{run}-{staged}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1366,15 +1366,18 @@ fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
                 share_on_write: true,
                 sync: crate::SyncPolicy::Explicit,
                 held_frames: false,
-                direct_ingest: false,
+                direct_ingest: run,
                 ..Default::default()
             },
         )
         .unwrap();
-        let r = db.reader().unwrap();
-        assert!(!r.put(b"handle", b"v").unwrap(), "refused, and counted");
         db.append(b"k", b"rolled back");
         db.rollback().unwrap();
+        db.append(b"j", b"committed");
+        db.commit().unwrap();
+        assert_eq!(db.direct.is_some(), run, "premise");
+        let r = db.reader().unwrap();
+        assert!(!r.put(b"handle", b"v").unwrap(), "refused, and counted");
         assert!(db.look_dropped, "premise: a drop before the look");
         if staged {
             db.append(b"k", b"x");
@@ -1433,7 +1436,7 @@ fn a_kept_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
         assert!(db.lost.is_some(), "{what}: premise: kept");
         let got = db.share_look_failed(e);
         assert_eq!(got.is_err(), staged, "{what}");
-        assert!(got.map_or(true, |over| over), "{what}: the commit is over");
+        assert!(got.unwrap_or(true), "{what}: the commit is over");
         if staged && !run {
             // As a drop refused its fresh table leaves it.
             let mem = db.r.mem();

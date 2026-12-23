@@ -172,7 +172,7 @@
 #            scripts/cost-hot.txt names past the bound the line gives it,
 #            or past the gain a `+` line new since the base declares
 #            (one an `@` line names follows the machine's speed and is held
-#            under a toggle alone)
+#            under a toggle alone, or not in the probes the line names)
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
 #            them under callgrind, most of an hour, and needs valgrind
@@ -227,9 +227,10 @@
 #   tsan     the shared table's concurrency tests under ThreadSanitizer
 #            (scripts/tsan.sh): the lib's db::shared_table, tests/share.rs
 #            and tests/shared.rs, with the standard library rebuilt under
-#            the sanitizer, failing a data race, a failed test and a target
-#            that ran none, its red input (the lean read's copy made plain
-#            again, in a copy of the tree) first. The sequence lock's copies
+#            the sanitizer, failing every report but a thread left running,
+#            a failed test and a target that ran none, its two red inputs
+#            (in a copy of the tree, the lean read's copy made plain again
+#            and a read of a freed box) first. The sequence lock's copies
 #            are a race no other check sees: a torn copy is thrown away and
 #            every test passes. Not in the default set: it needs a nightly
 #            toolchain with rust-src, where alone the sanitizer is, and
