@@ -53,6 +53,10 @@
 //! - `ZFUZZ_FROM`, `ZFUZZ_TO`: the seeds, half open. The default is a few
 //!   seeds that run in seconds.
 //! - `ZFUZZ_SEEDS`: a comma separated list of seeds in place of the range.
+//!   What a range has to have reached, below, is asked of one as long as
+//!   the gate's (`GATE_SEEDS`) and of no shorter one, so a failing seed runs
+//!   again alone; three counts that any few seeds reach are asked from the
+//!   default's length on.
 //! - `ZFUZZ_KEYCHECK=1`: the `z` store checks its key sections as they are
 //!   read (`KeyCheck::AtFirstRead`), where `r` checks them at its open; a
 //!   range whose reopens left no segment's checks to its reads fails, and
@@ -265,6 +269,11 @@ mod cutfs;
 
 /// The seeds a run with no range takes: few, because the test lives in the gate.
 const DEFAULT_SEEDS: u64 = 4;
+
+/// The seeds of each of the gate's ranges under a switch, from which a
+/// range is held to having reached what it is a test of: a failing seed run
+/// again alone is held to its own checks.
+const GATE_SEEDS: usize = 24;
 
 /// What a switch takes.
 enum Takes {
@@ -3515,8 +3524,8 @@ struct Ends<'a> {
 }
 
 /// `src`, named `name`, walked a page at a time and by scans with a start,
-/// an end, a prefix and a limit, each drawn (`Ends`), against `want`, the
-/// live keys it is to answer.
+/// an end, a prefix and a limit, each drawn (`Ends`), and whole with other calls
+/// made inside it, against `want`, the live keys it is to answer.
 fn paged_against(name: &str, src: &Reader, want: &Model, ends: &mut Ends, fails: &mut Vec<String>) {
     let page = ends.page;
     let (got, faults) = page_all(src, page);
@@ -3574,6 +3583,94 @@ fn paged_against(name: &str, src: &Reader, want: &Model, ends: &mut Ends, fails:
             }
         }
     }
+    // And walked with other calls of the same handle made inside its
+    // callback, each drawn (`nested`), and the walk's own answer unmoved.
+    let every = 5 + ends.rng.below(60);
+    let (mut at, mut wrong) = (0, None);
+    let mut walked: Model = BTreeMap::new();
+    let (keys, rng) = (ends.keys, &mut ends.rng);
+    let mut walk = |k: &[u8], v: &[u8]| {
+        walked.entry(k.to_vec()).or_default().push(v.to_vec());
+        at += 1;
+        if at % every == 0 && wrong.is_none() && !keys.is_empty() {
+            wrong = nested(src, want, &keys[rng.below(keys.len())], rng);
+        }
+    };
+    src.scan(b"", usize::MAX, common::kv(&mut walk)).unwrap();
+    if let Some(w) = wrong {
+        fail(
+            fails,
+            format!("{name}: {w}, made inside a scan's callback, differs from the model"),
+        );
+    }
+    if walked != *want {
+        fail(
+            fails,
+            format!(
+                "{name}: a scan with reads made in its callback differs from the model: {}",
+                model_diff(&walked, want)
+            ),
+        );
+    }
+}
+
+/// One call of a handle, drawn, made while a scan of it hands over a value:
+/// a point read, a count, a short scan, a page, a cursor or a scan of the
+/// whole store, from `key`, each of the state the scan is of, `want`; or a
+/// snapshot taken, or let go, about a point read. What differed.
+fn nested(src: &Reader, want: &Model, key: &[u8], rng: &mut Rng) -> Option<String> {
+    let read = || {
+        let mut got = Vec::new();
+        src.read_all(key, common::vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        got == want.get(key).cloned().unwrap_or_default()
+    };
+    let scanned = |from: &[u8], limit: usize, paged: bool| {
+        let mut got: Model = BTreeMap::new();
+        let f = &mut |k: &[u8], v: &[u8]| {
+            got.entry(k.to_vec()).or_default().push(v.to_vec());
+        };
+        if paged {
+            src.scan_page(from, limit, common::kv(f)).unwrap();
+        } else {
+            src.scan(from, limit, common::kv(f)).unwrap();
+        }
+        got.iter().eq(want.range(from.to_vec()..).take(limit))
+    };
+    let (what, same) = match rng.below(16) {
+        0..=5 => ("a point read of", read()),
+        6 => {
+            let n = want.get(key).map_or(0, |v| v.len() as u64);
+            ("a count of", src.count(key).unwrap() == n)
+        }
+        7..=10 => ("a scan of three from", scanned(key, 3, false)),
+        11 => ("a page of two from", scanned(key, 2, true)),
+        12 | 13 => {
+            let mut c = src.cursor(key, 3);
+            let mut got: Model = BTreeMap::new();
+            while let Some((k, v)) = c.next_value().unwrap() {
+                got.entry(k.to_vec()).or_default().push(v.to_vec());
+            }
+            let from = want.range(key.to_vec()..).take(3);
+            ("a cursor over three from", got.iter().eq(from))
+        }
+        14 => (
+            "a scan of the whole store beside",
+            scanned(b"", usize::MAX, false),
+        ),
+        _ => {
+            // The writer's own handle takes none, and one that holds a
+            // snapshot has it held: `want` is what it holds.
+            let held = src.isolation() == supdb::Isolation::Snapshot;
+            src.snapshot();
+            let under = read();
+            if !held {
+                src.release();
+            }
+            ("a snapshot about a read of", under && read())
+        }
+    };
+    (!same).then(|| format!("{what} {}", show(key)))
 }
 
 /// A claimed handle, a snapshot or a checkpoint, named `name`, scanned
@@ -3597,55 +3694,6 @@ fn scanned_against(
             format!(
                 "{name}: a scan differs from the model: {}",
                 model_diff(&got, &want)
-            ),
-        );
-    }
-    // And walked with other reads of the same handle made inside its
-    // callback: a point read of a drawn key, or a short scan from one, both
-    // of the state the walk is of, and the walk's own answer unmoved.
-    let every = 5 + ends.rng.below(60);
-    let (mut at, mut wrong) = (0, None);
-    let mut walked: Model = BTreeMap::new();
-    let (keys, rng) = (ends.keys, &mut ends.rng);
-    let mut walk = |k: &[u8], v: &[u8]| {
-        walked.entry(k.to_vec()).or_default().push(v.to_vec());
-        at += 1;
-        if at % every != 0 || wrong.is_some() || keys.is_empty() {
-            return;
-        }
-        let key = &keys[rng.below(keys.len())];
-        if rng.chance(2) {
-            let mut got = Vec::new();
-            src.read_all(key, common::vf(&mut |v| got.push(v.to_vec())))
-                .unwrap();
-            if got != want.get(key).cloned().unwrap_or_default() {
-                wrong = Some(format!("read_all of {}", show(key)));
-            }
-        } else {
-            let mut got: Model = BTreeMap::new();
-            let f = &mut |k: &[u8], v: &[u8]| {
-                got.entry(k.to_vec()).or_default().push(v.to_vec());
-            };
-            src.scan(key, 3, common::kv(f)).unwrap();
-            let from = want.range(key.clone()..).take(3);
-            if !got.iter().eq(from) {
-                wrong = Some(format!("a scan of three from {}", show(key)));
-            }
-        }
-    };
-    src.scan(b"", usize::MAX, common::kv(&mut walk)).unwrap();
-    if let Some(w) = wrong {
-        fail(
-            fails,
-            format!("{name}: {w}, made inside a scan's callback, differs from the model"),
-        );
-    }
-    if walked != want {
-        fail(
-            fails,
-            format!(
-                "{name}: a scan with reads made in its callback differs from the model: {}",
-                model_diff(&walked, &want)
             ),
         );
     }
@@ -5773,7 +5821,8 @@ fn run_range() {
     // makes no checkpoint, and one whose handles all write shares its table,
     // over which no cursor is made.
     let skipped = [share_mode() == 2, false, false, under_cipher(), false];
-    if bad.is_empty() && ran >= 24 && aside.iter().zip(skipped).any(|(n, s)| *n == 0 && !s) {
+    if bad.is_empty() && ran >= GATE_SEEDS && aside.iter().zip(skipped).any(|(n, s)| *n == 0 && !s)
+    {
         bad.push(format!(
             "no cursor, transaction, checkpoint or dirty handle of one kind in {ran} seeds: {aside:?}"
         ));
@@ -5785,7 +5834,7 @@ fn run_range() {
     // held to them.
     let forms = [point[0], point[2], point[8] + u64::from(!stride_on())];
     if bad.is_empty()
-        && ran >= 24
+        && ran >= GATE_SEEDS
         && zpages_forced()
         && want_cache
         && env_flag("ZFUZZ_OPTVARY")
@@ -5797,15 +5846,22 @@ fn run_range() {
     }
     // A range that drew flushes that do not partition and never had one
     // find a merge in flight tested nothing of the owed drain.
-    if bad.is_empty() && ran >= 24 && unpartitioned > 0 && owed == 0 {
+    if bad.is_empty() && ran >= GATE_SEEDS && unpartitioned > 0 && owed == 0 {
         bad.push(format!(
             "{unpartitioned} seeds flushed without partitioning and no drain found a merge in flight"
+        ));
+    }
+    // Asked to turn its heads copies on and off as it runs, a range that
+    // made none, or gave none back, tested nothing of either.
+    if bad.is_empty() && ran >= GATE_SEEDS && env_flag("ZFUZZ_HEADSFLIP") && heads.contains(&0) {
+        bad.push(format!(
+            "ZFUZZ_HEADSFLIP made no heads copy or gave none back in {ran} seeds: {heads:?}"
         ));
     }
     // The pages are held to the model wherever the deletes stand: a range
     // whose walks never met a deleted key's record in one of the places a
     // store keeps it tested nothing of that place.
-    if bad.is_empty() && ran >= 24 && paged[0] > 0 && paged[1..].contains(&0) {
+    if bad.is_empty() && ran >= GATE_SEEDS && paged[0] > 0 && paged[1..].contains(&0) {
         bad.push(format!(
             "the paged walks met no deleted key in one of the places a store holds one: {paged:?}"
         ));
@@ -5831,7 +5887,7 @@ fn run_range() {
         // seed: no drop can come there, and none is asked for.
         let drops = share_mode() == 2 || power[3] > 0;
         if bad.is_empty()
-            && ran >= 24
+            && ran >= GATE_SEEDS
             && (power[1] == 0 || power[0] == power[1] || power[2] == 0 || !drops || !held_drops)
         {
             bad.push(format!(
@@ -5851,7 +5907,7 @@ fn run_range() {
         // under a log that builds frames or under one that builds none; asked
         // of two such seeds, since one may drop none.
         let placed = (0..2).all(|i| placed_due[i] < 2 || placed_drops[i] > 0);
-        if bad.is_empty() && ran >= 24 && !(placed && !rolled.contains(&0)) {
+        if bad.is_empty() && ran >= GATE_SEEDS && !(placed && !rolled.contains(&0)) {
             bad.push(format!(
                 "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, or none written in place, in {ran} seeds: {rolled:?} {placed_drops:?} of {placed_due:?}"
             ));
@@ -5868,7 +5924,7 @@ fn run_range() {
         // Each kind failed and answered, in a range of the gate's length.
         // And a seal's, in every seed whose held log builds no frames.
         let frameless_due = frameless_steps < frameless;
-        if bad.is_empty() && ran >= 24 && (seal_steps.contains(&0) || frameless_due) {
+        if bad.is_empty() && ran >= GATE_SEEDS && (seal_steps.contains(&0) || frameless_due) {
             bad.push(format!(
                 "ZFUZZ_ROLLBACK failed no step of the segment work of a kind in {ran} seeds, or none of a seal in one of {frameless} seeds with no frames ({frameless_steps}): {}",
                 steps.join(", ")
@@ -5903,7 +5959,8 @@ fn run_range() {
         // table and back tested nothing of it, nor one whose seeds with
         // the block cache never had a table closed by their scans, or none
         // closed beside handles alive and idle.
-        if sharing_seeds > 0
+        if ran >= GATE_SEEDS
+            && sharing_seeds > 0
             && (share[0] == 0
                 || share[1] + share[2] == 0
                 || share[3] == 0
@@ -5920,7 +5977,7 @@ fn run_range() {
         // And a range whose conditional writes never took one of their
         // paths, or never met a condition that applies or one that refuses
         // on it, tested nothing of that.
-        if sharing_seeds > 0 && cond.contains(&0) {
+        if ran >= GATE_SEEDS && sharing_seeds > 0 && cond.contains(&0) {
             bad.push(format!(
                 "ZFUZZ_SHARE made no conditional write on one of its paths in {sharing_seeds} sharing seeds: {cond:?}"
             ));
@@ -5932,21 +5989,21 @@ fn run_range() {
         // A steer that reaches no partition passes every check over the
         // block form alone, so a range in which no stride file answered a
         // read is a run that did not test what it was asked to.
-        if stride.reads == 0 && ran > 0 {
+        if stride.reads == 0 && ran >= GATE_SEEDS {
             bad.push(format!(
                 "the stride form served no read in {ran} seeds: the steer reached no partition ({stride})"
             ));
         }
         // Asked for the sparse form, a range that built none read no key
         // by a search of its numbers.
-        if sparse_on() && stride.sparse == 0 && ran > 0 {
+        if sparse_on() && stride.sparse == 0 && ran >= GATE_SEEDS {
             bad.push(format!(
                 "no sparse stride file was built in {ran} seeds: the steer made no run with gaps ({stride})"
             ));
         }
         // And asked to move its partitions between the forms, a range in
         // which none left the stride form moved nothing.
-        if convert_on() && stride.converts_back == 0 && ran > 0 {
+        if convert_on() && stride.converts_back == 0 && ran >= GATE_SEEDS {
             bad.push(format!(
                 "no partition left the stride form in {ran} seeds: the asks reached none ({stride})"
             ));
@@ -5959,7 +6016,8 @@ fn run_range() {
     // A run under a cache too small for its stores is a run of nothing
     // unless the cache turned over: every chunk read was decrypted for the
     // read and given back behind it, many times over.
-    if under_cipher() && cipher_cache().is_some_and(|b| b < 1 << 20) {
+    let some = ran >= DEFAULT_SEEDS as usize;
+    if some && under_cipher() && cipher_cache().is_some_and(|b| b < 1 << 20) {
         assert!(
             evicted > 0 && fills > 0,
             "a small cache gave nothing back: {evicted} units, {fills} chunks"
@@ -5967,13 +6025,13 @@ fn run_range() {
     }
     // And a run with the compact form forced is a run of the raw form
     // unless reads were answered through form files.
-    if zpages_forced() {
+    if some && zpages_forced() {
         assert!(zreads > 0, "no read or scan went through a form file");
     }
     // And a run under `ZFUZZ_ONEFILE` is a run of two stores of files
     // unless `z` kept files in its data file: its segments, or under
     // `ZFUZZ_CIPHER` their envelopes.
-    if one_file_on() && ran > 0 {
+    if some && one_file_on() {
         assert!(one > 0, "no store kept a file in its data file");
     }
     // And one under `ZFUZZ_KEYCHECK` read through no segment whose checks
@@ -5990,7 +6048,10 @@ fn run_range() {
                 "a store under a cipher left a section's checks to its reads"
             );
         } else {
-            assert!(lazy > 0, "no reopen left a segment's checks to its reads");
+            assert!(
+                ran < GATE_SEEDS || lazy > 0,
+                "no reopen left a segment's checks to its reads"
+            );
             assert!(
                 returned >= routed,
                 "{routed} seeds waited for a return to the plain mapping and {returned} came"
