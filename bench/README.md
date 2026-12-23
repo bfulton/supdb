@@ -1,4 +1,4 @@
-# The benchmark suite
+# Running the benchmark suite
 
 How fast is supdb against what you would otherwise use, on the workloads
 that matter, on the machines people actually run — and is that getting
@@ -34,16 +34,14 @@ sh scripts/zram.sh -- pair.sh A B SIZE --bound BYTES --passes read  # the same i
 
 `quick` tops its ladder at 300 000 keys. `full` sizes its ladder to the
 machine, up to a store of 1.5× its memory, unless `--top` stops it lower: on
-16 GB that is hundreds of millions of keys and weeks. No banked full row is
-past three million keys, which is in memory. A run says what it asks before
-it starts: its largest store, the disk it needs beside what is free, and
-about how long its timed passes take. A
-row lands at
-`runs/<scale>/<utc>-<sha7>.json`; commit the ones worth keeping. A run
-writes what it measures to `runs/inflight/` as it goes and composes its
-row from that, so a run that was cut is resumed rather than repeated;
-a bounded row with a pass the bound killed lands under `runs/killed/`
-instead, with the kill named, and the command exits 137.
+16 GB that is hundreds of millions of keys and weeks. A run says what it asks
+before it starts: its largest store, the disk it needs beside what is free,
+and about how long its timed passes take. A row lands at
+`runs/<scale>/<utc>-<sha7>.json`; commit the ones worth keeping. A run that
+was cut is resumed rather than repeated
+([how](DESIGN.md#runs-and-resumption)); a bounded row with a pass the bound
+killed lands under `runs/killed/` instead, with the kill named, and the
+command exits 137.
 
 Build from `bench/`. Its `.cargo/config.toml` compiles every engine, the
 Rust and the comparators' C and C++, to one machine level and one
@@ -68,15 +66,105 @@ Linux x86-64 alone, and the script does nothing anywhere else.
 
 ## What the README counts
 
-The suite runs loads, point reads, scans, YCSB's workloads, mixes in their
-proportions, held snapshots, and crash recovery, with durability matched ([`DESIGN.md`](DESIGN.md)).
+The suite runs loads, point reads, scans, mixes of reads and updates, held
+snapshots, and crash recovery, with durability matched
+([`DESIGN.md`](DESIGN.md)).
 
-The rows are of virtual machines with 4 CPUs (Intel Xeon @ 2.10GHz, Intel Xeon @ 2.30GHz and Intel Xeon @ 2.80GHz) and 16 GB of memory. In memory stores hold 10K to 3M keys, over 7 rounds with every engine in one process, interleaved. Under a memory limit of 1 or 1.25 GiB stores hold 3M to 10M keys, over 3 rounds with each engine's round in a process of its own. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A commit holds 1,000 puts in the loads and 100 updates in the mixes.
+<!-- printed: what was measured on -->
+
+| The rows counted | |
+|---|---|
+| Machines | virtual machines of 4 CPUs (Intel Xeon @ 2.10GHz, Intel Xeon @ 2.30GHz and Intel Xeon @ 2.80GHz) and 16 GB of memory |
+| Stores in memory | 10K to 3M keys, over 7 rounds, every engine in one process, interleaved |
+| Stores under a memory limit of 1 or 1.25 GiB | 3M to 10M keys, over 3 rounds, each engine's round in a process of its own |
+| Records | Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible |
+| A commit | 1,000 new keys in the loads and 100 updates in the mixes |
+| A pass | makes its count of operations and goes on until it has lasted 0.1 s. Half of the rates and latencies rest on a pass of Supdb's of 0.12 s or less, and the longest, in the shuffled load of 10M keys, takes 24 s |
+| Mixes A to F | the proportions of [YCSB](https://github.com/brianfrankcooper/YCSB)'s workloads A to F. One family draws its keys as YCSB does; in the other the hot keys lie side by side, and D's are uniform. YCSB itself commits each write alone, and no row counted here holds that |
+
+<!-- /printed -->
+
+<!-- printed: what a cell is -->
 
 A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,614 cells are 1,164 different ones. Another 5 have no verdict, a round of theirs being missing. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
 
+<!-- /printed -->
+
+<!-- printed: what chance decides -->
+
+How much of this is chance shows between two arms that do the same work: Supdb, and Supdb with its second layout off, in memory, where none is built. Of 345 rates and latencies between them the rule calls 21 won or lost. The cells of an arm's round move together: taken a round at a time, all rates at once, the first stands at 0.93x to 1.04x of the second. So a verdict rests on its rounds, and many cells that agree are not as many pieces of evidence.
+
+<!-- /printed -->
+
+<!-- printed: which Supdb the cells are of -->
+
+| Supdb's arm | Cells | What it moves from the defaults |
+|---|---|---|
+| `supdb` | 1,539 | nothing: every commit is synced |
+| `supdb-ingest` | 629 | each commit is written to the log and not synced (`SyncPolicy::EveryN`), and merging is left to the background threads (`Options::partition_on_flush` off) |
+| `supdb-heldnoframes` | 250 | against FASTER in memory: nothing is durable until a `sync` (`SyncPolicy::Explicit`), merging is left to the background threads, and no log frames are built (`Options::held_frames` off) |
+| `supdb-heldpart` | 196 | against FASTER under a memory limit: nothing is durable until a `sync` (`SyncPolicy::Explicit`), the log being held in memory |
+
+<!-- /printed -->
+
+<!-- printed: the keys' shapes beside each other -->
+
+What the keys' shape changes is counted over the 1,934 cells that rows of both kinds hold at the same commits, which are not the commits of the rows above. Supdb wins:
+
+| Keys | RocksDB | LMDB | FASTER |
+|---|---|---|---|
+| Numbered | 78% | 74% | 33% |
+| Random ids | 76% | 67% | 35% |
+
+<!-- /printed -->
+
+<!-- printed: what cache and compression change -->
+
+With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 238 of its 295 durable rates and latencies against RocksDB in memory, and 238 as it opens. Under a memory limit it wins 198 of 304 cells against RocksDB uncompressed, as it opens, and 182 of 304 against RocksDB with LZ4, as its guide recommends.
+
+<!-- /printed -->
+
+<!-- printed: the comparators no row holds -->
+
+The suite also runs LMDB with a writable map and RocksDB's PlainTable, which these rows are too old to hold.
+
+<!-- /printed -->
+
+## What Supdb loses
+
+<!-- printed: the cells lost -->
+
+Of every cell, in memory and under a limit, Supdb loses 398 of 2,614: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. It loses more than half of these kinds:
+
+- To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); in the ordered load, stored bytes (14 of 20); under a held snapshot, growth of its files (12 of 12); while one thread reads and another updates, p99 commit latency (10 of 16).
+- To LMDB: after a crash, open time (24 of 24) and open time from a cold cache (24 of 24); in the ordered load, stored bytes (16 of 16) and bytes written (11 of 16); under a held snapshot, growth of its files (12 of 12).
+- To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99 read latency (9 of 10), p99.9 read latency (9 of 10), read rate (8 of 10), median read latency (7 of 10), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8) and bytes read (3 of 4); in mix F, rate (6 of 10); in mix F with adjacent hot keys, rate (6 of 10).
+
+The other 169 lost cells are of kinds it loses half of or fewer.
+
+<!-- /printed -->
+
+<!-- printed: the cells lost under a memory limit -->
+
+Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. These are its rates and latencies lost there, how many more on mixed rounds, and how far behind the farthest would still be on [another machine](#checking-a-claim):
+
+| Under a memory limit | RocksDB | LMDB | FASTER |
+|---|---|---|---|
+| While one thread reads and another updates | 16 of 56 and 8 mixed, by over 10x | 6 of 28 and 5 mixed, by over 100x | 22 of 28 and 2 mixed, by over 10x |
+| In the shuffled load | none of 16 | none of 8 | 8 of 8, by over 2x |
+| In point reads | none of 32 | none of 16 | 3 of 16 |
+| With eight values a key | 0 of 24 and 1 mixed | 4 of 12 | not run |
+| In the mixes with adjacent hot keys, and D with uniform keys | none of 48 | none of 24 | 6 of 20 and 1 mixed |
+| In the ordered load | none of 16 | 2 of 8 | none of 8 |
+| In scans after a burst of updates | 1 of 56 and 1 mixed | 2 of 28 | 2 of 12 and 3 mixed |
+| In the mixes | none of 48 | 0 of 24 and 2 mixed | 9 of 20 and 1 mixed |
+
+<!-- /printed -->
+
 Every kind of rate or latency lost under a memory limit, the farthest behind first, as
-`Supdb`'s over the competitor's:
+Supdb's over the competitor's:
+
+<!-- printed: every kind lost under a memory limit -->
 
 | Under a memory limit | To | Lost | Mixed loss | Of | Farthest behind |
 |---|---|---|---|---|---|
@@ -112,7 +200,7 @@ Every kind of rate or latency lost under a memory limit, the farthest behind fir
 | With eight values a key, p99 read latency | RocksDB | 0 | 1 | 8 | 0.67x at 10M |
 | While one thread reads and another updates, update rate | RocksDB | 2 | 2 | 8 | 0.69x at 3M |
 | In mix B, rate | FASTER | 2 | 0 | 4 | 0.71x at 3M |
-| In mix D with adjacent hot keys, rate | FASTER | 1 | 0 | 4 | 0.74x at 3M |
+| In mix D with uniform keys, rate | FASTER | 1 | 0 | 4 | 0.74x at 3M |
 | In mix B with adjacent hot keys, rate | FASTER | 1 | 0 | 4 | 0.74x at 3M |
 | In mix D, rate | FASTER | 2 | 0 | 4 | 0.75x at 3M |
 | In scans after a burst of updates, scan rate | RocksDB | 1 | 1 | 32 | 0.76x at 10M |
@@ -122,12 +210,31 @@ Every kind of rate or latency lost under a memory limit, the farthest behind fir
 | In mix D, rate | LMDB | 0 | 1 | 4 | 0.86x at 3M |
 | In mix E, rate | LMDB | 0 | 1 | 4 | 0.92x at 10M |
 
+<!-- /printed -->
+
+<!-- printed: the open after a crash -->
+
+The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opened it in 248 ms on the machine it was measured on, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
+
+<!-- /printed -->
+
+<!-- printed: the table of bytes -->
+
+| Most bytes on disk per byte stored | Supdb | LMDB | RocksDB | RocksDB with LZ4 | FASTER |
+|---|---|---|---|---|---|
+| Files after the load, 1M keys and up | 2.2x | 1.1x | 1.0x | 0.6x | 2.3x |
+| Growth of the files under a held snapshot, any size | 5.2x | 1.8x | 1.0x | not run | not run |
+
+<!-- /printed -->
+
 ## Checking a claim
 
 `bench readme` counts every figure of the README's results again from the rows
 it names, with no benchmark run, and fails on a passage with no line here or a
 line whose row is gone. It also says where a newer row could stand for a named
-one. To measure again, take a row by its command and set it beside the
+one. `bench readme --write` writes every passage of both pages in its place,
+so taking newer rows is naming them in the README's `rows` comment and that
+command. To measure again, take a row by its command and set it beside the
 committed one: `bench cells --beside ROW MINE`.
 
 A clone of the main branch does not hold every commit a row names. This
@@ -137,21 +244,20 @@ fetches them:
 git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'
 ```
 
+<!-- printed: how each claim is checked -->
+
 Each line is a passage of the README's that claims a figure, the rows it is counted from, and what the same rows taken on another machine should give, by the pairs of Linux machines in the last table here:
 
 | The README's passage | Rows | Expect |
 |---|---|---|
-| [What it wins](../README.md) | A, B, C, D | each share within 6 points |
-| [The table of cells](../README.md#results) | A, B, C, D | 70 of 4,280 cells on the other side of level |
-| [What the counts are of](../README.md#results) | A, B, C, D | said of the rows alone |
+| [What it is worth](../README.md) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten; under a memory limit not known |
+| [Its rate over each competitor's](../README.md#results) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten; under a memory limit not known |
+| [The table of cells](../README.md#results) | A, B, C, D | 70 of 4,280 cells on the other side of level; under a memory limit not known |
+| [What a cell rests on](../README.md#results) | A, B, C, D | said of the rows alone |
+| [What it loses](../README.md#results) | A, B, C, D | 70 of 4,280 cells on the other side of level; under a memory limit not known |
 | [What the keys' shape changes](../README.md#results) | E, F, G, H, I, J, K, L | each share within 6 points |
-| [What cache and compression change](../README.md#results) | A, B, C, D | each share within 6 points |
-| [The comparators no row holds](../README.md#results) | A, B, C, D | said of the rows alone |
-| [The cells lost](../README.md#results) | A, B, C, D | 70 of 4,280 cells on the other side of level |
-| [The cells lost under a memory limit](../README.md#results) | A, B, C, D | not known: no commit was measured under a limit on several machines |
-| [The open after a crash](../README.md#results) | A, B, C, D | the order, and a ratio within 3.03x in nine cells of ten |
-| [The table of bytes](../README.md#results) | A, B, C, D | the order, and a ratio within 1.02x in nine cells of ten |
-| [The default against its fixed choices](../README.md#how-it-chooses-a-layout) | A, B, C, D | the median within 1.01x and the 90th percentile within 1.13x |
+| [The caches beside each other](../README.md#results) | A, B, C, D | said of the rows alone |
+| [What a choice is worth](../README.md#how-it-chooses-a-layout) | A, B, C, D | a ratio within 1.55x in nine cells of ten; against the best arm, the median within 1.01x and the 90th percentile within 1.15x; under a memory limit not known |
 | [The first version's share](../README.md#how-a-change-is-accepted) | M | each share within 6 points |
 
 Each row is of the commit its name ends in. The time is of its timed passes alone, without what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks to find free.
@@ -172,6 +278,10 @@ Each row is of the commit its name ends in. The time is of its timed passes alon
 | L | [`20261204T025838Z-acf1c2a.json`](runs/full/20261204T025838Z-acf1c2a.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000` | not recorded | 1.2 GB |
 | M | [`20261219T145815Z-f0e2f38.json`](runs/first-version/quick/20261219T145815Z-f0e2f38.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/v0.sh && target/release/bench run --scale quick --top 300000 --pass-limit 5 --arms faster,lmdb,lmdb-nosync,rocksdb-tuned,rocksdb-tuned-nosync,supdb,supdb-cache256,supdb-heldnoframes,supdb-ingest,supdb-noadvice,supdb-nocache,supdb-nosnap,supdb-nozpages,supdb-settle,supdb-v0,supdb-v0held` | 0.9 h | 0.4 GB |
 
+<!-- /printed -->
+
+<!-- printed: what another machine gives -->
+
 8 commits were each measured on several machines, over stores of 10K to 300K keys and none under a memory limit. This is how far a cell's ratio, Supdb's over the competitor's, moved between two machines at one commit, and how many cells were ahead on one and behind on the other:
 
 | Between | Measure | Cells | Ahead and behind | Median | 90th percentile | Most |
@@ -188,6 +298,8 @@ Each row is of the commit its name ends in. The time is of its timed passes alon
 | Linux on x86-64 and macOS on ARM | Latencies | 104 | 9 | 1.39x | 3.18x | 16x |
 | Linux on x86-64 and macOS on ARM | Opens after a crash | 512 | 41 | 1.64x | 3.85x | 19x |
 | Linux on x86-64 and macOS on ARM | Bytes | 256 | 42 | 1.06x | 3.22x | 122x |
+
+<!-- /printed -->
 
 ## The documents
 

@@ -466,32 +466,58 @@ pub(crate) fn is_time(quantity: &str) -> bool {
     !AMPLIFICATIONS.contains(&base(quantity)) && read_amplification(quantity).is_none()
 }
 
-/// The row's durable times, the default's against the best by median of the
-/// layouts held fixed (`FIXED`), one cell each. The best is chosen by the
-/// samples it is then read by, one for each cell and after the fact, which
-/// no fixed layout is: a stricter bar than any one of them.
+/// The row's durable times, the default's against the best of the layouts
+/// held fixed (`FIXED`), one cell each. The best is picked for each round by
+/// the others, the geometric mean of an arm's samples there, and is read by
+/// the round it was not picked on: picked by the rounds it is read by, the
+/// best of several equal arms would be ahead of the default by chance. A
+/// cell has the name of the arm most of its rounds picked. An arm whose
+/// samples are not the default's rounds is not picked.
 pub fn best_fixed(class: &str, row: &Row) -> Vec<Cell> {
     each_cell(class, row, OWN[0], |quantity, at| {
         if !is_time(quantity) {
             return None;
         }
         let mine = at(OWN[0])?;
-        let up = up(quantity);
-        let median = |r: Reps| Samples::new(r.samples.to_vec()).median();
-        let (best, reps) = FIXED
+        let rounds = mine.samples.len();
+        let whole = |r: &Reps| {
+            r.samples.len() == rounds && r.whole == rounds && r.samples.iter().all(|v| *v > 0.0)
+        };
+        let fixed: Vec<(&str, Reps)> = FIXED
             .iter()
             .filter(|f| f.2)
             .filter_map(|f| Some((f.0, at(f.0)?)))
-            .filter(|(_, r)| median(*r) > 0.0)
-            .max_by(|a, b| {
-                let (a, b) = (median(a.1), median(b.1));
-                if up {
-                    a.total_cmp(&b)
-                } else {
-                    b.total_cmp(&a)
-                }
-            })?;
-        Some(vec![(best.to_string(), standing(quantity, mine, reps)?)])
+            .filter(|(_, r)| whole(r))
+            .collect();
+        if fixed.is_empty() || rounds < 2 || !whole(&mine) {
+            return None;
+        }
+        let up = up(quantity);
+        let picked: Vec<(&str, f64)> = (0..rounds)
+            .filter_map(|round| {
+                let others = |r: &Reps| -> f64 {
+                    let of = r.samples.iter().enumerate().filter(|(i, _)| *i != round);
+                    let logs: f64 = of.map(|(_, v)| v.ln()).sum();
+                    if up {
+                        logs
+                    } else {
+                        -logs
+                    }
+                };
+                let best = fixed
+                    .iter()
+                    .max_by(|a, b| others(&a.1).total_cmp(&others(&b.1)))?;
+                Some((best.0, best.1.samples[round]))
+            })
+            .collect();
+        let times = |arm: &str| picked.iter().filter(|p| p.0 == arm).count();
+        let most = fixed.iter().map(|f| f.0).max_by_key(|a| times(a))?;
+        let samples: Vec<f64> = picked.iter().map(|p| p.1).collect();
+        let best = Reps {
+            samples: &samples,
+            whole: rounds,
+        };
+        Some(vec![(most.to_string(), standing(quantity, mine, best)?)])
     })
 }
 
@@ -544,9 +570,11 @@ pub struct Regret {
     pub p90: f64,
 }
 
-/// The regret of `best_fixed`'s cells, none where there is no cell.
+/// The regret of `best_fixed`'s cells by the mean of their rounds, none
+/// where there is no cell.
 pub fn regret(cells: &[Cell]) -> Option<Regret> {
-    let over = Samples::new(cells.iter().map(|c| 1.0 / c.standing.factor).collect());
+    let factor = |c: &Cell| c.standing.mean.unwrap_or(c.standing.factor);
+    let over = Samples::new(cells.iter().map(|c| 1.0 / factor(c)).collect());
     (!cells.is_empty()).then(|| Regret {
         cells: cells.len(),
         median: over.median(),
@@ -592,8 +620,8 @@ pub fn render_fixed(rows: &[(String, Row)], list: bool) -> String {
     if let Some(r) = regret(&best) {
         let _ = writeln!(
             s,
-            "  against the best fixed layout of each cell, chosen after the fact, over {} times: \
-             {:.2}x its time at the median, {:.2}x at the 90th percentile",
+            "  against the best fixed layout of each cell, picked on the other rounds than the one \
+             compared, over {} times: {:.2}x its time at the median, {:.2}x at the 90th percentile",
             r.cells, r.median, r.p90
         );
     }
@@ -1376,12 +1404,37 @@ mod tests {
                 ("reads_per_s", "supdb-nocache", 0.96)
             ]
         );
+        // Three equal arms, each the best of one round: picked by the round it
+        // is read by, the best would be ahead in every one, and picked by the
+        // others it is not. An arm with a round missing is not picked.
+        let q = "reads_per_s";
+        let mut chance: Vec<M> = Vec::new();
+        for (arm, samples) in [
+            ("supdb", &[100.0, 100.0, 100.0][..]),
+            ("supdb-nozpages", &[120.0, 100.0, 100.0]),
+            ("supdb-nocache", &[100.0, 120.0, 100.0]),
+            ("supdb-cache256", &[100.0, 100.0, 120.0]),
+            ("supdb-cache256tofit", &[900.0, 900.0]),
+        ] {
+            chance.push((arm, Durable, "read", q, 10_000, samples));
+        }
+        let of = best_fixed("c", &row("20260101T000000Z", &chance));
+        assert_eq!(of.len(), 1);
+        assert_eq!(of[0].standing.mean, Some(1.0), "{of:?}");
+
         let g = regret(&best).unwrap();
         let (fast, slow) = (1.0 / 0.96, 4.0);
         assert_eq!(g.cells, 2);
         assert!((g.median - (fast + slow) / 2.0).abs() < 1e-9, "{g:?}");
         assert!((g.p90 - (fast + 0.9 * (slow - fast))).abs() < 1e-9, "{g:?}");
         assert_eq!(regret(&[]), None);
+        // Over its rounds' mean, as its verdict is, and not its median's round.
+        let one: [M; 2] = [
+            ("supdb", Durable, "read", q, 10_000, &[100.0, 100.0, 800.0]),
+            ("supdb-nocache", Durable, "read", q, 10_000, &[100.0; 3]),
+        ];
+        let g = regret(&best_fixed("c", &row("20260101T000000Z", &one))).unwrap();
+        assert!((g.median - 0.5).abs() < 1e-9, "{g:?}");
 
         let rows = [("c".to_string(), r)];
         let text = render_fixed(&rows, true);

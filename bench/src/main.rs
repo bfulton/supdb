@@ -28,7 +28,7 @@ usage:
   bench cells [--runs DIR] [--scale quick|full|ooc] [--counts]
   bench cells --fixed|--encrypted ROW.json... [--counts]
   bench cells --beside ROW.json MINE.json [--counts]
-  bench readme [README.md] [--red|--print]
+  bench readme [README.md] [--red|--print|--write]
   bench machine
   bench stamp
 
@@ -150,7 +150,7 @@ cells  where the engine stands against each comparator, from the rows the figure
 readme holds README.md (default ../README.md) to the rows it names: every passage they give is
        there word for word, or in bench/README.md beside it where the passage is of the method,
        and the results of either name no figure and no comparator besides. --print
-       writes the passages, for the README to take; --red damages one figure first and passes
+       prints the passages, and --write writes each in its place in the two pages; --red damages one figure first and passes
        where that is refused
 machine prints the machine fields as a row records them, and its derived class";
 
@@ -502,6 +502,22 @@ fn cmd_cells(a: Args) -> i32 {
     0
 }
 
+/// The README at `path` and the page beside it with their passages written
+/// from the rows the README names (`readme::written`).
+fn write_readme(text: &str, path: &Path, dir: &Path) -> Result<(), String> {
+    let at = dir.join(readme::METHOD);
+    let named = |p: &Path| {
+        let p = p.display().to_string();
+        move |e| format!("{p}: {e}")
+    };
+    let method = std::fs::read_to_string(&at).map_err(named(&at))?;
+    let (readme, method) = readme::written(text, &method, dir)?;
+    std::fs::write(path, readme).map_err(named(path))?;
+    std::fs::write(&at, method).map_err(named(&at))?;
+    println!("readme: {} and {} written", path.display(), at.display());
+    Ok(())
+}
+
 /// The README's results against the rows it names (`readme::check`); with
 /// `--red`, its table damaged by one first, which has to fail; with
 /// `--print`, the passages the rows give, for the README to hold.
@@ -534,6 +550,15 @@ fn cmd_readme(a: Args) -> i32 {
         };
     }
     let red = a.has("--red");
+    if a.has("--write") {
+        return match write_readme(&text, &path, dir) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("readme: {e}");
+                1
+            }
+        };
+    }
     let text = if red {
         match readme::damaged(&text) {
             Some(t) => t,

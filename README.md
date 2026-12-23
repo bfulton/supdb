@@ -4,7 +4,11 @@
 
 Supdb is an embedded key-value storage engine for Rust: a log-structured merge-tree read through `mmap`, with one writer, any number of reader threads, snapshots, atomic batches, and a commit that is durable when it returns. A key holds one value or an ordered list of them. The engine picks its data layouts at run time, from what it measures.
 
-It wins 70% of its [benchmarks](#results) against RocksDB, 66% against LMDB and 33% against FASTER, at the cost of more stored bytes and more code.
+<!-- printed: what it is worth -->
+
+In memory it answers point reads at 2.2x LMDB's rate, 8.7x RocksDB's and 1.2x FASTER's, and scans at 1.7x LMDB's and 16x RocksDB's. FASTER, which has no scans, is ahead of it in 3 of the 7 workloads [compared](#results). Once a store is about as large as its memory limit, the layout it picks reads at 15x the rate of the one it started with, and scans at 17x. It pays in stored bytes, in reopen time and in code.
+
+<!-- /printed -->
 
 ## Usage
 
@@ -48,50 +52,82 @@ Look elsewhere, or read [the design](docs/design.md) first:
 
 ![Supdb, LMDB and RocksDB from ten thousand to a million keys: loads, point reads, scans, three mixes of reads and updates and the open after a crash](docs/figures/full/latest/full-overview.svg)
 
-| Competitor | Won | Mixed win | Level | Mixed loss | Lost |
-|---|---|---|---|---|---|
-| [RocksDB](https://github.com/facebook/rocksdb) | 871 | 46 | 141 | 32 | 146 |
-| [LMDB](https://github.com/LMDB/lmdb) | 619 | 61 | 94 | 30 | 128 |
-| [FASTER](https://github.com/microsoft/FASTER) | 145 | 55 | 82 | 40 | 124 |
+<!-- printed: its rate over each competitor's -->
 
-A cell is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs and 16 GB of memory, of 3 processor models counted together. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. The stores hold up to 3M keys in memory and 10M under a cgroup's limit of 1 or 1.25 GiB. A commit holds 1,000 puts in the loads and 100 updates in the mixes. Mixes A to F have the proportions of [YCSB](https://github.com/brianfrankcooper/YCSB)'s workloads and, but where their hot keys are adjacent, its draws; YCSB itself commits each write, and the rows counted here hold none of it.
+Supdb's rate over the competitor's, so that under 1x is behind:
 
-Where keys are numbered Supdb can place their values by arithmetic. Over random ids it wins 76% against RocksDB, 67% against LMDB and 35% against FASTER; over numbered keys, in the same 1,934 cells of rows of the same commits, 78% against RocksDB, 74% against LMDB and 33% against FASTER. The table is of other commits.
-
-In memory Supdb's block cache has no bound and RocksDB's is 256 MB. With Supdb's held to 256 MB as well, it wins 238 of its 295 durable rates and latencies against RocksDB there, and 238 without. Under a memory limit it wins 198 of 304 cells against RocksDB uncompressed, as it opens, and 182 of 304 against RocksDB with LZ4, as its guide recommends.
-
-The suite also runs LMDB with a writable map and RocksDB's PlainTable, which these rows are too old to hold.
-
-[Benchmarks](bench/README.md#what-the-readme-counts) says how the cells are counted. Every engine is [compiled](bench/ARMS.md) for one level of the processor. Supdb is built with link-time optimization, which a program [sets for itself](docs/rust.md#building), and the others, which are C and C++, without it.
-
-Supdb loses 398 of 2,614 cells: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. It loses more than half of these kinds:
-
-- To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); in the ordered load, stored bytes (14 of 20); under a held snapshot, growth of its files (12 of 12); while one thread reads and another updates, p99 commit latency (10 of 16).
-- To LMDB: after a crash, open time (24 of 24) and open time from a cold cache (24 of 24); in the ordered load, stored bytes (16 of 16) and bytes written (11 of 16); under a held snapshot, growth of its files (12 of 12).
-- To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99 read latency (9 of 10), p99.9 read latency (9 of 10), read rate (8 of 10), median read latency (7 of 10), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8) and bytes read (3 of 4); in mix F, rate (6 of 10); in mix F with adjacent hot keys, rate (6 of 10).
-
-The other 169 lost cells are of kinds it loses half of or fewer.
-
-Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. These are its rates and latencies lost there, how many more on mixed rounds, and how far behind the farthest would still be on [another machine](bench/README.md#checking-a-claim):
-
-| Under a memory limit | RocksDB | LMDB | FASTER |
+| In memory, 10K to 3M keys | LMDB | RocksDB | FASTER |
 |---|---|---|---|
-| While one thread reads and another updates | 16 of 56 and 8 mixed, by over 10x | 6 of 28 and 5 mixed, by over 100x | 22 of 28 and 2 mixed, by over 10x |
-| In the shuffled load | none of 16 | none of 8 | 8 of 8, by over 2x |
-| In point reads | none of 32 | none of 16 | 3 of 16 |
-| With eight values a key | 0 of 24 and 1 mixed | 4 of 12 | not run |
-| In the mixes with adjacent hot keys | none of 48 | none of 24 | 6 of 20 and 1 mixed |
-| In the ordered load | none of 16 | 2 of 8 | none of 8 |
-| In scans after a burst of updates | 1 of 56 and 1 mixed | 2 of 28 | 2 of 12 and 3 mixed |
-| In the mixes | none of 48 | 0 of 24 and 2 mixed | 9 of 20 and 1 mixed |
+| Point reads | 2.2x (1.5 to 3.6) | 8.7x (4.8 to 22) | 1.2x (0.92 to 1.6) |
+| Scans | 1.7x (1.3 to 2.1) | 16x (8.8 to 24) | no scans |
+| Ordered load | 1.0x (0.82 to 1.3) | 1.3x (1.1 to 1.5) | 2.2x (1.4 to 4.4) |
+| Shuffled load | 6.3x (1.4 to 18) | 1.2x (0.90 to 1.6) | 1.3x (0.75 to 2.5) |
+| Mix A, half updates | 8.4x (4.6 to 18) | 2.9x (2.2 to 4.5) | 0.91x (0.65 to 1.1) |
+| Mix C, all reads | 2.0x (1.4 to 2.4) | 9.2x (7.2 to 12) | 1.0x (0.82 to 1.2) |
+| Mix E, scans | 1.6x (1.1 to 1.9) | 14x (8.1 to 24) | no scans |
+| Reads beside a writer | 1.5x (0.87 to 2.1) | 10x (6.6 to 14) | 0.53x (0.44 to 0.66) |
+| Updates beside a reader | 4.9x (2.8 to 11) | 0.62x (0.39 to 1.0) | 0.89x (0.54 to 1.2) |
+| Open after a crash | 0.025x (0.003 to 0.20) | 0.47x (0.11 to 2.9) | not run |
 
-The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opened it in 248 ms on the machine it was measured on, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
+| 10M keys, 0.86 and 1.08 of the memory limit | LMDB | RocksDB | RocksDB with LZ4 | FASTER |
+|---|---|---|---|---|
+| Point reads | 4.5x (1.2 to 17) | 37x (8.7 to 102) | 22x (3.7 to 77) | 26x (6.1 to 71) |
+| Scans | 3.7x (1.2 to 9.9) | 40x (28 to 63) | 32x (23 to 49) | no scans |
+| Ordered load | 1.2x (1.1 to 1.2) | 1.3x (1.1 to 1.4) | 1.2x (1.1 to 1.3) | 2.0x (1.9 to 2.1) |
+| Shuffled load | 16x (14 to 18) | 1.3x (1.2 to 1.4) | 1.2x (1.1 to 1.3) | 0.40x (0.39 to 0.41) |
+| Mix A, half updates | 11x (10 to 11) | 10x (10 to 10) | 9.1x (8.7 to 9.5) | 11x (9.3 to 12) |
+| Mix C, all reads | 3.4x (2.2 to 5.2) | 34x (18 to 63) | 31x (17 to 55) | 29x (18 to 47) |
+| Mix E, scans | 1.7x (0.92 to 3.0) | 19x (14 to 25) | 16x (13 to 21) | no scans |
+| Reads beside a writer | 1.6x (1.2 to 2.2) | 2.6x (1.7 to 4.0) | 2.6x (1.7 to 4.0) | 1.2x (0.80 to 1.8) |
+| Updates beside a reader | 41x (35 to 48) | 2.1x (2.0 to 2.2) | 2.2x (2.1 to 2.2) | 0.62x (0.57 to 0.67) |
 
-| Most bytes on disk per byte stored | Supdb | LMDB | RocksDB | RocksDB with LZ4 | FASTER |
-|---|---|---|---|---|---|
-| Files after the load, any size | 2.2x | 1.2x | 4.7x | 0.6x | 87x |
-| Files after the load, 1M keys and up | 2.2x | 1.1x | 1.0x | 0.6x | 2.3x |
-| Growth of the files under a held snapshot, any size | 5.2x | 1.8x | 1.0x | not run | not run |
+Each is the geometric mean over sizes, limits and threads, with the range after it, an open being its time turned over. Commits are synced, but beside FASTER, which keeps no log. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. At 3M keys, 0.26 and 0.32 of the memory limit, these fall behind, to less than half of their factor in memory: shuffled load (0.47x of FASTER's) and reads beside a writer (0.062x of LMDB's).
+
+<!-- /printed -->
+
+<!-- printed: the table of cells -->
+
+| Competitor | A commit survives | Won | Mixed win | Level | Mixed loss | Lost | Median win | Median loss |
+|---|---|---|---|---|---|---|---|---|
+| [RocksDB](https://github.com/facebook/rocksdb) | a power cut | 626 | 39 | 138 | 21 | 97 | 9.7x | 3.6x |
+| [RocksDB](https://github.com/facebook/rocksdb) | its process's death | 245 | 7 | 3 | 11 | 49 | 9.3x | 2.7x |
+| [LMDB](https://github.com/LMDB/lmdb) | a power cut | 403 | 35 | 85 | 20 | 75 | 2.6x | 5.3x |
+| [LMDB](https://github.com/LMDB/lmdb) | its process's death | 216 | 26 | 9 | 10 | 53 | 2.2x | 3.5x |
+| [FASTER](https://github.com/microsoft/FASTER) | nothing until a checkpoint | 145 | 55 | 82 | 40 | 124 | 1.9x | 2.0x |
+
+Against FASTER Supdb keeps no log either, and 72 of those 446 cells are of threads that write through handles of their own, a mode the crate marks as an experiment.
+
+<!-- /printed -->
+
+<!-- printed: what a cell rests on -->
+
+A cell is one measure of one workload at one size against one competitor. It is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs and 16 GB of memory, and rests on those rounds: the cells of one round move together. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A pass makes its count of operations and goes on until it has lasted 0.1 s. Half of the rates and latencies rest on a pass of Supdb's of 0.12 s or less, and the longest, in the shuffled load of 10M keys, takes 24 s. [How the rows were run and are read](bench/README.md#what-the-readme-counts) is a page of its own.
+
+<!-- /printed -->
+
+<!-- printed: what it loses -->
+
+These are the kinds of cell it loses more than half of, and the rates and latencies it loses anywhere by over 10x ([every kind lost](bench/README.md#what-supdb-loses)):
+
+- To RocksDB, 146 of 1,236 cells: after a crash, open time from a cold cache and open time; in the ordered load, stored bytes; under a held snapshot, growth of its files; while one thread reads and another updates, p99 commit latency and p99.9 read latency.
+- To LMDB, 128 of 932 cells: after a crash, open time and open time from a cold cache; in the ordered load, stored bytes and bytes written; under a held snapshot, growth of its files; while one thread reads and another updates, p99 read latency, p99.9 read latency and read rate.
+- To FASTER, 124 of 446 cells: while one thread reads and another updates, p99 commit latency, p99 read latency, p99.9 read latency, read rate, median read latency, p99.9 commit latency and bytes read; in the shuffled load, p99 commit latency and bytes read; in mix F, rate; in mix F with adjacent hot keys, rate.
+
+<!-- /printed -->
+
+<!-- printed: what the keys' shape changes -->
+
+Numbered keys favour Supdb, which can then place their values by arithmetic: over random ids it wins 76% against RocksDB, 67% against LMDB and 35% against FASTER, where numbered keys at the same commits give 78% against RocksDB, 74% against LMDB and 33% against FASTER.
+
+<!-- /printed -->
+
+<!-- printed: the caches beside each other -->
+
+Supdb reads through the kernel's page cache, as LMDB does. Its [block cache](docs/glossary.md) holds merged results of scans and no disk blocks, starts at an eighth of the machine's memory, about 2 GB here and more than any of the stores in memory, and grows into what the store's files leave free. RocksDB reads through its block cache, 256 MB in the rows in memory.
+
+<!-- /printed -->
+
+Every engine is [compiled](bench/ARMS.md) for one level of the processor, and Supdb alone is built with link-time optimization, which a program [sets for itself](docs/rust.md#building) and which reaches no C or C++.
 
 <!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
 
@@ -108,20 +144,33 @@ Each layout and path below ships in some engine, where the application picks it.
 - **Read layout:** a hash index over uncompressed records, which is how every store starts. Once the store does not fit in memory, a second copy of the same records may stand in for them: records compressed into pages, or a plain array of values where the keys are consecutive numbers and the values one length. RocksDB ships the first two as its PlainTable and block-based formats, and [Berkeley DB](https://docs.oracle.com/database/bdb181/html/gsg/JAVA/accessmethods.html) the third as Queue, its method for records of a fixed length.
 - **Write path:** through the write-ahead log, or appended straight to a data file. The second is taken when keys arrive above the greatest key, and begins only while the live table is empty and nothing is staged. In RocksDB an application gets it by writing sorted files with `SstFileWriter` and [ingesting them](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/sst_file_writer.h).
 
-The suite also runs Supdb with one layout choice held fixed. These are the rates and latencies the default wins, holds level or on mixed rounds, and loses against each:
+<!-- printed: what a choice is worth -->
 
-| Held fixed | Won | Level or mixed | Lost |
-|---|---|---|---|
-| No compressed copy of the records | 90 | 380 | 43 |
-| No block cache | 79 | 355 | 79 |
-| A block cache of 256 MB | 27 | 306 | 11 |
-| A block cache of 256 MB, or what fits the memory limit | 35 | 96 | 37 |
+What a choice is worth is Supdb's rate over its own with the choice taken away, the geometric mean over sizes, limits and threads, with the range after it:
 
-Against the best of these for each of 514 cells, chosen after the fact, the default takes 1.09x the time at the median and 1.48x at the 90th percentile.
+| Taken away | Rate | In memory, 10K to 3M keys | 3M keys, 0.26 and 0.32 of the memory limit | 10M keys, 0.86 and 1.08 of the memory limit |
+|---|---|---|---|---|
+| The second layout | Point reads | 0.99x (0.89 to 1.08) | 1.00x (0.95 to 1.10) | 15x (7.8 to 26) |
+|  | Scans | 0.97x (0.83 to 1.15) | 0.97x (0.94 to 1.05) | 17x (10 to 33) |
+|  | Mixes A to F | 1.03x (0.85 to 1.22) | 1.00x (0.60 to 1.30) | 8.1x (3.1 to 15) |
+|  | Reads beside a writer | 0.96x (0.85 to 1.05) | 0.24x (0.13 to 0.45) | 3.6x (2.4 to 5.3) |
+|  | Updates beside a reader | 0.98x (0.88 to 1.09) | 2.1x (1.90 to 2.3) | 3.0x (2.7 to 3.3) |
+|  | Ordered load | 0.97x (0.86 to 1.08) | 1.11x (1.08 to 1.14) | 0.87x (0.86 to 0.87) |
+|  | Shuffled load | 0.97x (0.88 to 1.10) | 0.98x (0.94 to 1.03) | 0.87x (0.77 to 0.97) |
+| The cache of merged scans | Scans after a burst of updates | 2.2x (0.84 to 17) | 3.0x (0.88 to 15) | 0.98x (0.78 to 1.11) |
+|  | Updates in the burst | 0.73x (0.48 to 1.08) | 0.50x (0.36 to 0.83) | 0.98x (0.73 to 1.20) |
+
+The mixes are those that draw their keys as YCSB does. In memory no second layout is built, and a store given one there reads slower ([measured](docs/measurements.md#the-hot-partitions-served-raw)). Against the best of every arm with a choice held fixed, picked for each of 513 cells on the other rounds than the one compared, the default takes 1.04x the time at the median and 1.43x at the 90th percentile.
+
+<!-- /printed -->
 
 ## How a change is accepted
 
-On today's suite at 10K to 300K keys, the first version can run 492 of the 1,002 cells. Of those 492, it wins 16% and today's engine 70%.
+<!-- printed: the first version's share -->
+
+On today's suite at 10K to 300K keys, [the first version](bench/ARMS.md#the-first-version) can run 492 of the 1,002 cells. Of those 492, it wins 16% and today's engine 70%.
+
+<!-- /printed -->
 
 <!-- first-version: bench/runs/first-version/quick/20261219T145815Z-f0e2f38.json -->
 
