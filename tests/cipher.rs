@@ -3036,6 +3036,48 @@ fn a_load_seals_no_smaller_for_the_caches_nothing_fills() {
     assert!(with <= without + without / 4, "{with} against {without}");
 }
 
+/// A settle that waits for the form files a merge's finish builds holds
+/// nothing of the files' plaintext meanwhile: the cache gives back what the
+/// builds have read, and they do not stop for it at every rest.
+#[test]
+fn a_settle_leaves_the_cache_to_the_builds_it_waits_for() {
+    let _quiet = one_at_a_time();
+    let dir = common::scratch_name("settle-builds");
+    let o = Options {
+        memory_budget: Some(16 << 20),
+        encryption: Encryption::Cipher(cipher(56)),
+        ..base()
+    };
+    let mut db = Db::create(&dir, o).unwrap();
+    let mut x = 0x0B17u64;
+    let mut value = [0u8; 100];
+    const KEYS: u64 = 150_000;
+    for i in 0..KEYS {
+        for b in value.chunks_mut(4) {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            b.copy_from_slice(&((x >> 32) as u32).to_le_bytes());
+        }
+        let k = i * 2_654_435_761 % KEYS;
+        db.put(format!("key-{k:012}").as_bytes(), &value);
+        if i % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    let was = db.zpage_counts().finish_starts;
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (z, c) = (db.zpage_counts(), db.cipher_counts().unwrap().cache);
+    assert!(z.finish_starts > was, "a build for the settle to wait for");
+    assert!(
+        c.evicted_bytes > 4 * c.budget && c.fills > 0,
+        "a cache that has to give back: {c:?}"
+    );
+    // A build rests at every page: some two thousand of them waited here.
+    assert!(c.breaths < 200, "stopped for the cache: {c:?}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The memory a caller states (`Options::memory_budget`) is the plaintext
 /// cache's too, where the cipher names no size: the cache holds what the
 /// statement leaves, and less as the store's tables fill. The same store

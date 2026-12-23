@@ -2080,14 +2080,6 @@ impl Maint {
         }
     }
 
-    /// The rewarm's thread joined, where a settle
-    /// asks that nothing the segment work started is still running.
-    pub(super) fn z_rewarm_join(&mut self) {
-        if let Some(h) = self.z_rewarm.take() {
-            let _ = h.join();
-        }
-    }
-
     /// The kernel's read of the form files the store asked for, waited
     /// out: the live partitions' form files on disk, whichever the ask was
     /// for, since a merge landed after it leaves partitions no ask named,
