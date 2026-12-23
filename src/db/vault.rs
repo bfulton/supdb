@@ -1176,13 +1176,6 @@ fn first_bound(dir: &Path) -> Result<u64> {
 ///
 /// A store open under `from`, here or elsewhere, goes on as it was -- it
 /// holds its own key already -- and opens under `to` the next time.
-pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
-    // The caller's ciphers are asked with nothing held, and the marker is
-    // written only over the bytes the wrap was made from, read again
-    // under the exclusion its writers share (`marker_excl`): an open of a
-    // store of v0.1.0's layout writes its marker anew beside this
-    // (`Vault::finish_open`), and a marker made from the one before it
-    // would name another first log file of this layout than the one that
 ///
 /// An error says which marker stands. One of the device's before the new
 /// marker has its name leaves the store under `from`. One whose words are
@@ -1191,6 +1184,13 @@ pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result
 /// ask [`cipher_key_id`](crate::cipher_key_id) which the marker names.
 /// Asked again with the same two, this answers that `from` is wrong; asked
 /// from `to` to `to`, it writes the marker again and syncs it.
+pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result<()> {
+    // The caller's ciphers are asked with nothing held, and the marker is
+    // written only over the bytes the wrap was made from, read again
+    // under the exclusion its writers share (`marker_excl`): an open of a
+    // store of v0.1.0's layout writes its marker anew beside this
+    // (`Vault::finish_open`), and a marker made from the one before it
+    // would name another first log file of this layout than the one that
     // open has begun writing. Read again where it changed; an open writes
     // it once, so a marker that keeps changing is another's rewraps.
     for _ in 0..MARKER_TRIES {
@@ -1533,6 +1533,10 @@ pub(crate) struct Vault {
     /// envelopes the segment's persist writes after its own. Taken after
     /// `files` where both are.
     forms_owed: Mutex<Vec<OwedForm>>,
+    /// A test's: the next form file's envelope fails once its bytes are
+    /// written, its sync with 1, its write with 2 (`write_envelope_at`).
+    #[cfg(test)]
+    pub(crate) fail_form: std::sync::atomic::AtomicU8,
     /// The memory files their writer has mapped for itself (`Mapped`).
     /// Taken after `files` where both are.
     mapped: Mutex<Vec<MappedFile>>,
@@ -1540,10 +1544,6 @@ pub(crate) struct Vault {
     pager: Arc<Pager>,
     /// Whether that cache follows the platform's room, which the stores
     /// of a process that do share (`PlatformRoom`).
-    /// A test's: the next form file's envelope fails once its bytes are
-    /// written, its sync with 1, its write with 2 (`write_envelope_at`).
-    #[cfg(test)]
-    pub(crate) fail_form: std::sync::atomic::AtomicU8,
     follows: bool,
     /// What the store's writers have said is coming, which the room its
     /// cache follows has as well (`Coming`).
@@ -2645,6 +2645,8 @@ impl Vault {
             files: Mutex::new(HashMap::new()),
             persisting: Mutex::new(()),
             forms_owed: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            fail_form: std::sync::atomic::AtomicU8::new(0),
             mapped: Mutex::new(Vec::new()),
             follows: cipher.cache.is_none() && cipher.room.is_none(),
             pager: {
@@ -2652,8 +2654,6 @@ impl Vault {
                     Some(bytes) => Pager::new(bytes),
                     None => Pager::following(Box::new(PlatformRoom(
                         cipher.room.clone(),
-            #[cfg(test)]
-            fail_form: std::sync::atomic::AtomicU8::new(0),
                         coming.clone(),
                     ))),
                 };
@@ -2946,6 +2946,7 @@ impl Vault {
         Counts::add(&self.counts.looked_past, 1);
     }
 
+    /// What the store has done with its cipher, and what it holds.
     pub(crate) fn counts(&self) -> CipherCounts {
         let files = self.files().values().filter(|e| e.mem.is_some()).count();
         self.counts.read(files as u64, self.pager.counts())
@@ -2975,7 +2976,6 @@ impl Vault {
         let c = (self.data)(self.store_key.bytes())?;
         Ok(&**self.store_v2.get_or_init(|| c))
     }
-    /// What the store has done with its cipher, and what it holds.
 
     /// `plain` sealed under the store's key: `salt | nonce | ciphertext |
     /// tag`, under a key of the seal's own, salt and nonce drawn for it.
@@ -3427,13 +3427,6 @@ impl Vault {
             crypt::encrypt_for(&src, &mut out, &*aead, &opts, &ctx)?;
         }
         let out = out.file;
-        if sync {
-            out.sync_all().map_err(sync_failed)?;
-        } else {
-            out.ride();
-        }
-        Counts::add(&self.counts.persisted, 1);
-        Counts::add(&self.counts.persisted_bytes, len);
         #[cfg(test)]
         if name.ends_with(ENVELOPE_TMP) {
             let e = || Error::from_raw_os_error(libc::EIO);
@@ -3443,6 +3436,13 @@ impl Vault {
                 _ => {}
             }
         }
+        if sync {
+            out.sync_all().map_err(sync_failed)?;
+        } else {
+            out.ride();
+        }
+        Counts::add(&self.counts.persisted, 1);
+        Counts::add(&self.counts.persisted_bytes, len);
         Ok(len)
     }
 
@@ -3678,6 +3678,9 @@ impl Vault {
                             _ => {}
                         }
                     }
+                    if let Some(e) = failed {
+                        return Err(e);
+                    }
                     disk
                 }
             };
@@ -3685,9 +3688,6 @@ impl Vault {
             // and in either store one composed after its segment had its
             // envelope, which an open that found none makes.
             if let Some(ord) = ord {
-                    if let Some(e) = failed {
-                        return Err(e);
-                    }
                 let waits = matches!(
                     self.files().get(ord),
                     Some(Entry {
@@ -4386,6 +4386,18 @@ impl Vault {
         ))
     }
 
+    /// `log_begin` as v0.1.0 began a file, for a test of what this release
+    /// makes of one: no link, and the wrap under the store's key itself.
+    #[cfg(test)]
+    pub(crate) fn log_begin_v2(&self, id: u64, kind: u8) -> Result<(LogCipher, Wrapped)> {
+        let key = Key::draw()?;
+        let wrapped = self.wrap_v2(&log_aad(id, kind), &key)?;
+        let enc = self
+            .log_resume(id, kind, kind, None, wrapped.bytes())?
+            .ok_or_else(|| refused("a wrap just made does not open"))?;
+        Ok((enc, wrapped))
+    }
+
     /// The cipher of the log file `id` from the wrapped key in its header,
     /// where it is this store's key for that file wrapped as of `kind` and
     /// the header's `link` -- none for a header of v0.1.0's form -- and
@@ -4435,18 +4447,6 @@ impl Counts {
             files,
             persisted: get(&self.persisted),
             persisted_bytes: get(&self.persisted_bytes),
-    /// `log_begin` as v0.1.0 began a file, for a test of what this release
-    /// makes of one: no link, and the wrap under the store's key itself.
-    #[cfg(test)]
-    pub(crate) fn log_begin_v2(&self, id: u64, kind: u8) -> Result<(LogCipher, Wrapped)> {
-        let key = Key::draw()?;
-        let wrapped = self.wrap_v2(&log_aad(id, kind), &key)?;
-        let enc = self
-            .log_resume(id, kind, kind, None, wrapped.bytes())?
-            .ok_or_else(|| refused("a wrap just made does not open"))?;
-        Ok((enc, wrapped))
-    }
-
             adopted: get(&self.adopted),
             left: get(&self.left),
             swept: get(&self.swept),
@@ -9498,13 +9498,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A wrap under the store's key draws a salt of its own and is sealed
-    /// under the key derived from it, not under the store's key itself:
-    /// two wraps of one key share no salt, neither opens under the store's
-    /// own key as v0.1.0 sealed its wraps, and each opens as itself. So
-    /// does a slot.
-    #[test]
-    #[cfg(feature = "cipher")]
     /// Memory for a key refused, with the key's wrap whole, is the memory's
     /// error and says nothing of the wrap, which opens at the next ask.
     #[test]
@@ -9529,6 +9522,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&real);
     }
 
+    /// A wrap under the store's key draws a salt of its own and is sealed
+    /// under the key derived from it, not under the store's key itself:
+    /// two wraps of one key share no salt, neither opens under the store's
+    /// own key as v0.1.0 sealed its wraps, and each opens as itself. So
+    /// does a slot.
+    #[test]
+    #[cfg(feature = "cipher")]
     fn a_wrap_draws_a_salt_of_its_own_and_is_sealed_under_its_derived_key() {
         let real = dir("salted");
         let held = Vault::create(&real, &cipher(1)).unwrap();

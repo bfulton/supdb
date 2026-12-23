@@ -1931,13 +1931,13 @@ impl Paged {
             #[cfg(debug_assertions)]
             None,
         )?;
-        trace_back(label, &back);
         if p.mapped != 0 {
             // Nothing is in it yet: pages the mapping came with, a locked
             // one's, go now, since no chunk's going would take them.
             // SAFETY: the whole of the mapping just made, lent to nobody.
             unsafe { give_back(p.base, p.mapped) };
         }
+        trace_back(label, &back);
         let _ = p.back.set(back);
         Ok(p)
     }
@@ -2789,9 +2789,9 @@ pub(crate) struct Stream {
     mapped: usize,
     /// The holder's rests (`Hold::rests`).
     rests: Arc<AtomicU64>,
-    ring: std::cell::UnsafeCell<Ring>,
     /// The holder's count of what its streams wrote (`Hold::streamed`).
     streamed: Arc<AtomicU64>,
+    ring: std::cell::UnsafeCell<Ring>,
     label: String,
     #[cfg(debug_assertions)]
     owner: usize,
@@ -2890,13 +2890,13 @@ const STREAM_RUNS: usize = 8;
 #[cfg(feature = "cipher")]
 const STREAM_BUF: usize = 64 << 10;
 
-#[cfg(feature = "cipher")]
 /// What a holder's streams write before it is asked to rest
 /// (`Hold::wanted`): two stretches of it are what their buffers hold, and
 /// the widest record beside.
 #[cfg(feature = "cipher")]
 const STREAM_REST: u64 = 4 << 20;
 
+#[cfg(feature = "cipher")]
 impl Stream {
     #[cfg(feature = "cipher")]
     fn new(
@@ -2904,8 +2904,8 @@ impl Stream {
         back: Back,
         cached: Option<Arc<Paged>>,
         rests: Arc<AtomicU64>,
-        label: &str,
         streamed: Arc<AtomicU64>,
+        label: &str,
     ) -> Result<Arc<Stream>> {
         let len = back.plain_len();
         let size = usize::try_from(len)
@@ -2947,8 +2947,8 @@ impl Stream {
                 newest: 0,
             }),
             rests,
-            label: label.to_string(),
             streamed,
+            label: label.to_string(),
             #[cfg(debug_assertions)]
             owner: this_thread(),
         }))
@@ -3002,9 +3002,9 @@ impl Stream {
                     == s.at.wrapping_add(s.used).cast_const()
                     && s.used + (b + 1 - r.end) as usize * CHUNK <= s.cap
             });
-        let (from, dst) = if grows {
         let new = (b + 1 - if grows { r.end } else { a }) * CHUNK as u64;
         self.streamed.fetch_add(new, Ordering::Relaxed);
+        let (from, dst) = if grows {
             (r.end, ring.take((b + 1 - r.end) as usize * CHUNK))
         } else {
             (a, ring.take((b + 1 - a) as usize * CHUNK))
@@ -3503,7 +3503,6 @@ pub(crate) mod secret {
         crate::bytes::os_page_size().max(4096)
     }
 
-    /// A piece for `layout`, zeroed.
     #[cfg(test)]
     thread_local! {
         /// A test's: this thread's next piece is refused, as a mapping for
@@ -3511,12 +3510,13 @@ pub(crate) mod secret {
         pub(crate) static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    /// A piece for `layout`, zeroed.
     fn alloc(layout: Layout) -> Result<NonNull<u8>> {
-        let Some(c) = class(layout) else {
         #[cfg(test)]
         if REFUSED.take() {
             return Err(Error::from_raw_os_error(libc::ENOMEM));
         }
+        let Some(c) = class(layout) else {
             let len = layout.size().div_ceil(page()) * page();
             return Ok(NonNull::new(map(len)?).expect("a mapping is not at null"));
         };
@@ -4371,18 +4371,6 @@ mod tests {
         assert!(pager.check().is_ok());
     }
 
-    /// What a stream lends stands until its holder rests or idles, however
-    /// much is asked for meanwhile, and a walk in order decrypts each chunk
-    /// once. After a rest the walk asks again for where it stood, which is
-    /// lent from the stretch before without decrypting it again and kept
-    /// another stretch for being found; what nothing asks for through two
-    /// rests is written over, from the first buffer, and a chunk of it is
-    /// decrypted again. An idle is a rest.
-    #[test]
-    fn a_stream_keeps_its_lends_until_a_rest_and_the_stretch_before_until_the_next() {
-        use crate::bytes::Bytes;
-        let dir = scratch("stream-rests");
-        let bytes = plain(4 * STREAM_BUF, 6);
     /// A hold is asked to rest by a pass that waits on it, and by what its
     /// streams have written since it last rested, whatever its holder has
     /// counted; and a rest answers both.
@@ -4526,6 +4514,18 @@ mod tests {
         assert!(said.contains("1 passed"), "the child ran no test: {said}");
     }
 
+    /// What a stream lends stands until its holder rests or idles, however
+    /// much is asked for meanwhile, and a walk in order decrypts each chunk
+    /// once. After a rest the walk asks again for where it stood, which is
+    /// lent from the stretch before without decrypting it again and kept
+    /// another stretch for being found; what nothing asks for through two
+    /// rests is written over, from the first buffer, and a chunk of it is
+    /// decrypted again. An idle is a rest.
+    #[test]
+    fn a_stream_keeps_its_lends_until_a_rest_and_the_stretch_before_until_the_next() {
+        use crate::bytes::Bytes;
+        let dir = scratch("stream-rests");
+        let bytes = plain(4 * STREAM_BUF, 6);
         let path = dir.join("e");
         envelope(&path, &bytes, 2);
         let pager = Pager::new(u64::MAX);
