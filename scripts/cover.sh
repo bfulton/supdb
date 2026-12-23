@@ -286,8 +286,12 @@ range() {
     exit 1
   }
 }
+# Less the tests that count how often the processor reorders two threads, as
+# the sanitizers' runs are (scripts/asan.sh): the counts written between the
+# two accesses hide it. The test group runs them as they are.
 # shellcheck disable=SC2086
-run cargo test --profile checked --features cipher --no-fail-fast $targets -- --color never
+run cargo test --profile checked --features cipher --no-fail-fast $targets -- --color never \
+  --skip db::quiet_litmus:: --skip db::room_order:: --skip db::pager::tests::pairs::
 # Every binary of the list ran, as cargo names each it starts, and every one
 # ran a test.
 ran=$(grep -c "^     Running " "$target/run.log" || true)

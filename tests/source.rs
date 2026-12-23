@@ -6328,8 +6328,20 @@ fn the_coverage_run_is_the_test_groups_with_the_cipher() {
         .filter(|l| l.contains("cargo test "))
         .collect();
     assert_eq!(cargo.len(), 3, "{cargo:?}");
-    for l in cargo {
+    for l in &cargo {
         assert!(l.contains(" --features cipher "), "{l}");
+    }
+    // It leaves out the tests the sanitizers do for the same reason, and no
+    // other: each names a module the library has.
+    let left: Vec<&str> = (cargo.iter())
+        .flat_map(|l| l.split(" --skip ").skip(1))
+        .map(str::trim)
+        .collect();
+    assert_eq!(left.len(), 3, "{left:?}");
+    let asan = read("scripts/asan.sh").join("\n");
+    for l in left {
+        let named = l.replace("db::quiet_litmus::", "db::*litmus::");
+        assert!(asan.contains(&format!("\"lib::{named}*=$litmus\"")), "{l}");
     }
     let of = |lines: &[String], head: &str| {
         let mut got: Vec<Vec<String>> = (lines.iter())
