@@ -300,14 +300,76 @@ pub fn store_paths(d: impl AsRef<std::path::Path>) -> Vec<std::path::PathBuf> {
 #[allow(dead_code)]
 pub fn store_place(p: impl AsRef<std::path::Path>) -> (std::path::PathBuf, u64, u64) {
     let p = p.as_ref();
+    place_of(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn place_of(p: &std::path::Path) -> std::io::Result<(std::path::PathBuf, u64, u64)> {
     match std::fs::metadata(p) {
-        Ok(m) => (p.to_path_buf(), 0, m.len()),
+        Ok(m) => Ok((p.to_path_buf(), 0, m.len())),
         Err(e) => {
             let dir = p.parent().unwrap();
             let name = p.file_name().unwrap().to_string_lossy();
-            let (at, len) =
-                supdb::Db::one_place(dir, &name).unwrap_or_else(|| panic!("{}: {e}", p.display()));
-            (dir.join("store.one"), at, len)
+            let (at, len) = supdb::Db::one_place(dir, &name).ok_or(e)?;
+            Ok((dir.join("store.one"), at, len))
+        }
+    }
+}
+
+/// Whether `p` is a name a file is written under before it has its own
+/// (`.tmp`). A store that runs renames or removes such a file whenever its
+/// writer is done, so one listed and then not there is no fault; a file
+/// under a name of its own is looked for by a test that knows why it stays.
+fn temp_name(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|x| x == "tmp")
+}
+
+/// `store_place` of each of `paths`, listed from a store that may be
+/// running, the temporary names gone since left out.
+#[allow(dead_code)]
+pub fn store_places(
+    paths: &[std::path::PathBuf],
+) -> Vec<(std::path::PathBuf, (std::path::PathBuf, u64, u64))> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            place_of(p)
+                .map_err(|e| assert!(temp_name(p), "{}: {e}", p.display()))
+                .ok()
+                .map(|at| (p.clone(), at))
+        })
+        .collect()
+}
+
+/// The files of the directory `from` copied into `to`, made anew: of a
+/// store that may be running, with the temporary names gone since they were
+/// listed left out.
+#[allow(dead_code)]
+pub fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    copy_dir_with(from, to, |_| true)
+}
+
+/// `copy_dir` of the names `take` says, each asked once the directory has
+/// been listed and before its file is opened.
+#[allow(dead_code)]
+pub fn copy_dir_with(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    mut take: impl FnMut(&std::path::Path) -> bool,
+) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    let listed: Vec<_> = std::fs::read_dir(from)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    for e in listed {
+        let p = e.path();
+        if !e.file_type().unwrap().is_file() || !take(&p) {
+            continue;
+        }
+        if let Err(err) = std::fs::copy(&p, to.join(e.file_name())) {
+            let gone = err.kind() == std::io::ErrorKind::NotFound && temp_name(&p);
+            assert!(gone, "copying {}: {err}", p.display());
         }
     }
 }

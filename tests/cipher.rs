@@ -100,14 +100,15 @@ fn len_of(dir: &Path, name: &str) -> u64 {
 /// one, which has to be open for the asking. For a test that changes a
 /// byte of one of them.
 fn places(dir: &Path, pick: impl Fn(&str) -> bool) -> Vec<(String, String, u64, u64)> {
-    names(dir)
+    let picked: Vec<_> = names(dir)
         .into_iter()
         .filter(|n| pick(n))
-        .map(|n| {
-            let (file, at, len) = common::store_place(dir.join(&n));
-            let file = file.file_name().unwrap().to_string_lossy().into_owned();
-            (n, file, at, len)
-        })
+        .map(|n| dir.join(n))
+        .collect();
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    common::store_places(&picked)
+        .into_iter()
+        .map(|(p, (file, at, len))| (name(&p), name(&file), at, len))
         .collect()
 }
 

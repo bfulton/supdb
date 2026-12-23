@@ -716,15 +716,7 @@ fn inode(p: &Path) -> u64 {
 /// The files of `from` copied to `to`, but `leave`, as a power cut that
 /// took `leave`'s directory entry leaves them.
 fn copy_without(from: &Path, to: &Path, leave: &Path) {
-    let _ = std::fs::remove_dir_all(to);
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        if e.path() == leave || !e.file_type().unwrap().is_file() {
-            continue;
-        }
-        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-    }
+    common::copy_dir_with(from, to, |p| p != leave);
 }
 
 /// A barrier that fails is never retried: Linux may drop what a failed
@@ -2419,10 +2411,7 @@ fn a_replayed_delete_above_every_put_is_the_greatest_key() {
 /// same state, for another open to start from.
 fn copy_of(from: &Path, name: &str) -> PathBuf {
     let to = scratch(name);
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-    }
+    common::copy_dir(from, &to);
     to
 }
 
