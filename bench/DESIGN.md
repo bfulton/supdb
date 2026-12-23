@@ -643,7 +643,10 @@ A row from before a field existed is read as it was run (`src/row.rs`).
 Beside each timed phase is `cpu_us_per_op`, the CPU time of every thread of
 the process inside the phase, over its operations. A rate is one thread's, or
 the callers'; what the engine's own threads spend beside it is here and
-nowhere else. It is a record, and no cell.
+nowhere else. A phase that builds a store counts the builds alone, as its
+seconds do. The cold reads and the rewrite beside reads have none: the first
+walk the caches over between their reads, and the second is reads and updates
+at once. It is a record, and no cell.
 
 Rows are committed like any other change. `main.yml`'s `perf-record` jobs
 on the hosted runners publish theirs as artifacts, and the next request's

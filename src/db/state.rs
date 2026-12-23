@@ -1310,8 +1310,9 @@ pub(super) struct Shared {
     pub(super) tables_landed: AtomicU64,
     /// A test's (`Db::hold_upkeep_pass`): bit 1 holds the upkeep thread
     /// before it begins a pass, bit 2 holds it inside one, pinned, and bit
-    /// 4 inside a settle's apply (`Db::hold_upkeep_applying`); and whether
-    /// it is waiting at any.
+    /// 4 inside a settle's apply (`Db::hold_upkeep_applying`), and bit 8 a
+    /// builder ahead before its first block (`Db::hold_ahead`); and whether
+    /// one is waiting at any.
     pub(super) upkeep_hold_at: std::sync::atomic::AtomicU8,
     pub(super) upkeep_holding: std::sync::atomic::AtomicBool,
     /// A test's (`Db::hold_landing_swap`, `Db::look_after_a_landing`): bit

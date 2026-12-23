@@ -632,6 +632,8 @@ impl Reader {
             .name("supdb-ahead".into())
             .spawn(move || {
                 let _live = live.on_thread();
+                #[cfg(feature = "testing")]
+                Reader::upkeep_held(&r.shared, 8);
                 let at = AtCommit {
                     gen,
                     wm,
