@@ -214,7 +214,6 @@ src/db.rs	impl<'a>PartReader<'a>::fn cursor_at	6	untested
 src/db.rs	fn thread_runq	5	untested
 src/db.rs	impl CachedBlock::fn emits_as::fn live	5	untested
 src/db.rs	impl Db::fn history_reach	5	untested
-src/db.rs	impl Db::fn share_look_failed	5	untested
 src/db.rs	impl Db::fn wal_owed	5	untested
 src/db.rs	impl Maint::fn publish_segs_with	5	untested
 src/db.rs	impl Maint::fn z_drive	5	untested

@@ -2,7 +2,7 @@
 //! smaller than the store.
 //!
 //! ```sh
-//! cargo run --release --example cipher_store -- [KEYS] [CACHE_MIB]
+//! cargo run --release --features cipher --example cipher_store -- [KEYS] [CACHE_MIB]
 //! ```
 //!
 //! `supdb` ships no cipher. `Gcm` below is the whole of what a caller

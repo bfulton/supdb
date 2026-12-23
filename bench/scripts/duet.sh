@@ -1,6 +1,8 @@
 #!/bin/sh
 # `scripts/check.sh perf`, or `perf 5m`: the engine as it stands against its base, one
 # suite over both, run as duets (scripts/duet.py), all of it or for that long.
+# The suite is the head's, or the base's where the head's calls what the base's
+# engine lacks (scripts/pair-gate.sh, `build_base` and `build_head`).
 #
 #   PERF_BASE=SHA sh scripts/duet.sh MINUTES|all [TEST...]
 #
@@ -56,18 +58,30 @@ before() {
   rm -rf "$bin"/base-*
   LAYOUTS_DIR=$(fresh base.new) LAYOUTS_FROM=1 PAIR_CARGO=$options \
     sh scripts/pair-gate.sh --build-base "$base" > /dev/null || return 2
-  mv "$bin/base.new" "$bin/base-$key"
+  cp target-pair-base/suite.txt "$bin/base-$key.suite" && mv "$bin/base.new" "$bin/base-$key"
 }
+# Whether the base's build is of its own suite, the head's not building over
+# its engine (`build_base`).
+own() { grep -qs "^differ" "$bin/base-$key.suite"; }
 at=$(date +%s)
 before &
 pid=$!
 head=0
 touch src/main.rs
 # shellcheck disable=SC2086
-LAYOUTS_DIR=$(fresh head) LAYOUTS_FROM=1001 CARGO_TARGET_DIR=target-duet \
+own || LAYOUTS_DIR=$(fresh head) LAYOUTS_FROM=1001 CARGO_TARGET_DIR=target-duet \
   cargo build --release $options --bin bench || head=2
 wait "$pid" || head=2
 [ "$head" = 0 ] || exit 2
+# One suite is over both engines: a change to the suite is not the engine's.
+if own; then
+  LAYOUTS_DIR=$(fresh head) LAYOUTS_FROM=1001 CARGO_TARGET_DIR=target-duet PAIR_CARGO=$options \
+    sh scripts/pair-gate.sh --build-head "$base" > /dev/null || {
+    echo "perf: neither suite builds over the other's engine, so nothing compares the two engines: leave what the base's suite calls where it is, and take it out in a change of its own" >&2
+    exit 2
+  }
+  echo "perf: the base's suite over both engines, since the head's does not build over the base's"
+fi
 echo "perf: both builds in $(($(date +%s) - at)) s; the base is $base"
 # The lines the base has: an ask git refuses is no empty file.
 had=$(git ls-tree "$base" -- scripts/slower.txt)
