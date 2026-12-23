@@ -1142,6 +1142,7 @@ pub(crate) fn comparisons(row: &Row, drawn: &[Guarantee]) -> (Vec<Comparison>, F
         !crate::gate::is_audit(&m.workload)
             && !crate::run::is_ops(&m.quantity)
             && !crate::run::is_secs(&m.quantity)
+            && !crate::run::is_cpu(&m.quantity)
             && !crate::run::is_tail_count(&m.quantity)
             && tail_holds(row, m)
     }) {

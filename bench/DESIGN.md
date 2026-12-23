@@ -574,6 +574,11 @@ family and the threaded mixes; a sentence or a figure about a durable rate
 says it. `fresh_process` is whether each arm's rep had a process of its own.
 A row from before a field existed is read as it was run (`src/row.rs`).
 
+Beside each timed phase is `cpu_us_per_op`, the CPU time of every thread of
+the process inside the phase, over its operations. A rate is one thread's, or
+the callers'; what the engine's own threads spend beside it is here and
+nowhere else. It is a record, and no cell.
+
 Rows are committed like any other change. `main.yml`'s `perf-record` jobs
 on the hosted runners publish theirs as artifacts, and the next request's
 first commit takes them into the series (`scripts/hosted_rows.py`), each
@@ -839,7 +844,13 @@ Benchmarking* (2020), with one CPU for their two.
 - **Counts** are judged beside the rates and are the same at every run of one
   build: the bytes a load hands to the files and those it leaves there, and
   the bytes an open reads and replays. One that grew by a hundredth is the
-  change's, and one that was not the same at every run is held to the signs.
+  change's. One that was not the same at every run is the change's by the
+  signs, clear where no run or no more than half of them grew by a hundredth,
+  and otherwise not settled, as a rate is.
+- **The CPU** each operation took, over every thread of its process, is judged
+  as a rate is. The sides share a CPU, so a thread one of them runs beside its
+  pass slows both alike, and the ratio of their rates does not see it. A
+  burst's, and that of readers and writers together, is not judged.
 - **The order** is the tests that failed on GitHub most recently (each failed
   run leaves their names as its annotations), then those that failed most
   before there was that record (`scripts/duet-seed.txt`), then the rest, the

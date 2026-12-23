@@ -73,6 +73,9 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // but the minimum a pass lasts (`short_passes`).
         q if crate::run::is_ops(q) || crate::run::is_tail_count(q) => true,
         q if crate::run::is_secs(q) => true,
+        // A phase's CPU an operation: judged by the duet, whose two sides
+        // share a CPU, and by nothing here (`judged_by_nothing`).
+        q if crate::run::is_cpu(q) => false,
         "entries_per_s_lag0pct" | "entries_per_s_lag1pct" => true,
         "entries_per_s_lag10pct" | "entries_per_s_lag100pct" => true,
         "updates_per_s_lag1pct" | "updates_per_s_lag10pct" | "updates_per_s_lag100pct" => true,
@@ -247,6 +250,7 @@ pub fn judged_by_nothing(quantity: &str) -> bool {
             | "bytes_on_disk_per_byte"
     ) || crate::run::is_ops(quantity)
         || crate::run::is_secs(quantity)
+        || crate::run::is_cpu(quantity)
         || crate::run::is_tail_count(quantity)
 }
 
@@ -677,6 +681,7 @@ pub fn every_rep_refused(row: &Row) -> Vec<(String, u64)> {
                 && m.size == Some(r.size)
                 && !crate::run::is_ops(&m.quantity)
                 && !crate::run::is_secs(&m.quantity)
+                && !crate::run::is_cpu(&m.quantity)
                 && !m.samples.is_empty()
         });
         if !sampled && !out.iter().any(|(a, z)| *a == r.arm && *z == r.size) {

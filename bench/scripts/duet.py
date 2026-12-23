@@ -84,10 +84,16 @@ PASSES = (
     "scan lag scan-threaded scan-mixed read mixes beside mixes-scrambled load recover multi"
 ).split()
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
+# The CPU an operation takes over every thread of its process, fewer the
+# better, judged as a rate is. The two sides share a CPU, so a thread one of
+# them runs beside its pass takes as much from the other as from its own, and
+# their rates' ratio stands: this is the quantity that thread is in.
+CPU = re.compile(r" cpu_us_per_op")
 # A burst of a few hundred updates, over before the two sides have shared it;
 # and readers beside writers on one CPU, whose rate is the kernel's division of
 # it between them.
-UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside|multi) reads_per_s")
+# So is the CPU of a burst, and of readers and writers an operation of both.
+UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside|multi) reads_per_s|^(lag-burst|beside|multi) cpu_")
 # Read off the store and the calls it made: the same at every run of one
 # build, so one that moved is the change's.
 COUNTS = re.compile(
@@ -108,7 +114,7 @@ def quantity(m):
 
 
 def judged(q):
-    return bool(COUNTS.search(q) or (RATE.search(q) and not UNPAIRED.search(q)))
+    return bool(COUNTS.search(q) or ((RATE.search(q) or CPU.search(q)) and not UNPAIRED.search(q)))
 
 
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
@@ -159,7 +165,8 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                 # Fewer is better, and none on either side is none.
                 out[q] = [0.0 if x == y else math.log(max(x, 1e-9) / max(y, 1e-9)) for x, y in zip(b, h)]
             elif min(b) > 0 and min(h) > 0:
-                out[q] = [math.log(y / x) for x, y in zip(b, h)]
+                less = -1 if CPU.search(q) else 1
+                out[q] = [less * math.log(y / x) for x, y in zip(b, h)]
             else:
                 raise DidNotRun(f"{test}: {q}: a rate of nothing")
         return out
@@ -194,9 +201,10 @@ def verdict(q, runs):
     """`slower`, `clear` or None (not settled) from a mean log ratio a run."""
     mean = statistics.fmean(runs)
     if COUNTS.search(q):
-        if max(runs) >= -0.01:
+        # No run grew by a hundredth, or as many did not as did.
+        if min(runs) >= -0.01 or statistics.median(runs) >= -0.01:
             return "clear"
-        # One that is not the same at every run has to be more each time.
+        # One that is not the same at every run has to be more by the signs.
         return "slower" if max(runs) - min(runs) < 0.002 or flipped(runs) < CHANCE else None
     slow, clear = LOOKS[len(runs)]
     off = max(statistics.stdev(runs), SPREAD) / math.sqrt(len(runs))
@@ -414,7 +422,7 @@ def perf(a, sample=run, pause=time.sleep):
             cut = test
             break
         done += 1
-        unsettled += [(test, q, v) for q, v in said.items() if v[0] is None and not slow]
+        unsettled += [(test, q, v) for q, v in said.items() if v[0] is None]
         word = "slower?" if slow else "ok" if all(v[0] for v in said.values()) else "not settled"
         cells = ", ".join(f"{q} {shown(test, q, m)}" for q, (_, m, _) in said.items())
         for q, (_, m, _) in said.items():
@@ -494,7 +502,16 @@ def self_test():
     assert verdict("recover replayed_log_bytes", [-0.02, -0.5] * 4) is None
     assert verdict("recover replayed_log_bytes", [-0.02, -0.5] * 9) == "slower"
     assert verdict("load handed_bytes_per_byte", [0.0] * 8) == "clear"
-    assert verdict("load handed_bytes_per_byte", [0.0, -0.02, -0.02, -0.02, -0.02]) == "clear"
+    # One that grew at most runs is not clear for the run it did not, and is
+    # the change's once its runs are enough to say so; a level middle is clear.
+    assert verdict("load handed_bytes_per_byte", [0.0, -0.02, -0.02, -0.02, -0.02]) is None
+    assert verdict("load handed_bytes_per_byte", [0.0] + [-0.02] * 39) == "slower"
+    assert verdict("load handed_bytes_per_byte", [0.0] * 5 + [-0.02] * 3) == "clear"
+    assert verdict("load handed_bytes_per_byte", [-0.005, -0.009] * 4) == "clear"
+    # The CPU of every thread is judged, by the rule a rate is.
+    assert judged("scan cpu_us_per_op") and judged("scan cpu_us_per_op_3t")
+    assert not judged("beside cpu_us_per_op") and not judged("lag-burst cpu_us_per_op_lag1pct")
+    assert verdict("scan cpu_us_per_op", [-0.05, -0.052] * 9) == "slower"
     assert judged("scan-lag entries_per_s_lag1pct") and not judged("scan-lag updates_per_s_lag1pct")
     assert judged("beside updates_per_s") and not judged("beside reads_per_s")
     # A total over as many loads as the run made, and the device's own.
@@ -535,7 +552,7 @@ def self_test():
         return 0
     # The whole of it over stand-in builds: a row a run, at a rate of theirs.
     with tempfile.TemporaryDirectory() as d:
-        def stand_in(name, rate, code=0):
+        def stand_in(name, rate, code=0, cpu=None):
             path = os.path.join(d, name)
             with open(path, "w") as f:
                 f.write(
@@ -543,8 +560,9 @@ def self_test():
                     "if '--print-plan' in a: print('arms lmdb,supdb\\nrungs 30000,10000'); sys.exit()\n"
                     f"if {code}: sys.exit('broke')\n"
                     "assert os.environ['BENCH_DUET'] and len(os.sched_getaffinity(0)) == 1\n"
-                    f"m = dict(arm='supdb', workload='scan', quantity='entries_per_s', samples=[{rate}, {rate}])\n"
-                    "json.dump({'measurements': [m]}, open(a[a.index('--out') + 1] + '/r.json', 'w'))\n"
+                    f"m = [dict(arm='supdb', workload='scan', quantity='entries_per_s', samples=[{rate}, {rate}])]\n"
+                    f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
+                    "json.dump({'measurements': m}, open(a[a.index('--out') + 1] + '/r.json', 'w'))\n"
                 )
             os.chmod(path, 0o755)
             return path
@@ -567,6 +585,11 @@ def self_test():
         assert code == 0 and "1 of 1 tests" in said, said
         code, said = go(a, slow, "supdb:scan:10000", "supdb:lag:10000")
         assert code == 1 and "SLOWER supdb:lag:10000 scan entries_per_s -10.0%" in said, said
+        # The same rate on more CPU is slower, and on less is not.
+        lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)
+        code, said = go(lean, busy, "supdb:scan:10000")
+        assert code == 1 and "SLOWER supdb:scan:10000 scan cpu_us_per_op -9.1%" in said, said
+        assert go(busy, lean, "supdb:scan:10000")[0] == 0
         code, said = go(a, broke, "supdb:scan:10000")
         assert code == 2 and "head ended" in said, said
         assert go(a, b, "supdb:scan:10000", seconds=0)[0] == 2
@@ -583,6 +606,10 @@ def self_test():
         assert code == 0 and "slower in one sitting and not in the next: supdb:scan:10000" in said, said
         five = lambda *_: {"scan entries_per_s": [rng.gauss(-0.05, 0.02)]}
         assert sum(go(a, b, "supdb:scan:10000", sample=five)[0] for _ in range(50)) == 50
+        # A rate not settled is named beside one that was slower.
+        both = lambda *_: dict(five(), **{"scan ops_per_s": [rng.gauss(0.0, 0.5)]})
+        code, said = go(a, b, "supdb:scan:10000", sample=both)
+        assert code == 1 and "not ruled out: supdb:scan:10000 scan ops_per_s" in said, said
         # Declared, it passes, and a build that loses twice as much does not;
         # nor does the loss where another size is declared, or half of it is.
         ten = lambda *_: {"scan entries_per_s": [rng.gauss(-0.105, 0.02)]}

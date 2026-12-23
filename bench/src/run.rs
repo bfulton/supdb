@@ -164,6 +164,20 @@ pub fn is_secs(quantity: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || is_ops(&format!("ops{rest}")))
 }
 
+/// The CPU a phase took an operation, in microseconds, over every thread of
+/// the process, the engine's own background ones among them
+/// (`Counting::end`), under the phase's thread or lag suffix.
+pub const CPU_PER_OP: &str = "cpu_us_per_op";
+
+/// Whether a quantity is a phase's CPU an operation (`CPU_PER_OP`). Its
+/// wall is what the rate is; this is what of it, and of the threads beside
+/// it, was work, which a rate alone does not say where another core paid.
+pub fn is_cpu(quantity: &str) -> bool {
+    quantity
+        .strip_prefix(CPU_PER_OP)
+        .is_some_and(|rest| rest.is_empty() || is_ops(&format!("ops{rest}")))
+}
+
 /// The phase a lag point's burst is timed under (`lag_sweep`): its rate is
 /// the point's `updates_per_s_lag<N>pct` under `scan-lag`, its operations
 /// and its seconds under this name.
@@ -2186,6 +2200,10 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         let q = format!("secs{suffix}");
         s.push(workload, sz, arm, g, (q.as_str(), "s"), *x);
     }
+    for (workload, suffix, x) in &one.phase_cpu {
+        let q = format!("{CPU_PER_OP}{suffix}");
+        s.push(workload, sz, arm, g, (q.as_str(), "µs/op"), *x);
+    }
     // The counts around each phase, a bounded row's only.
     for (workload, suffix, c) in &one.phase_counts {
         for (base, v) in c.each() {
@@ -2952,6 +2970,11 @@ pub struct OnePass {
     /// pass made before it.
     #[serde(default)]
     phase_secs: Vec<(String, String, f64)>,
+    /// Every timed phase's CPU an operation (`Counting::cpu`), in the row
+    /// under the phase's workload as `CPU_PER_OP` with the phase's suffix.
+    /// Absent from a pass made before it.
+    #[serde(default)]
+    phase_cpu: Vec<(String, String, f64)>,
     /// Under a bound, what the pass's group held at its start and the
     /// pass's own resident bytes then, read by its process before anything
     /// else (`one_pass_child`): the audit that the pass was given its bound
@@ -3402,6 +3425,9 @@ impl OnePass {
         for (workload, suffix, x) in &self.phase_secs {
             v.push((format!("{workload} secs{suffix}"), *x));
         }
+        for (workload, suffix, x) in &self.phase_cpu {
+            v.push((format!("{workload} {CPU_PER_OP}{suffix}"), *x));
+        }
         v
     }
 
@@ -3565,6 +3591,11 @@ struct Counting<'a> {
     /// Every timed phase's seconds, bounded or not: what the gate holds to
     /// the minimum a pass lasts (`MIN_PASS_SECS`).
     secs: Vec<(String, String, f64)>,
+    /// Every timed phase's CPU an operation (`CPU_PER_OP`), bounded or not.
+    cpu: Vec<(String, String, f64)>,
+    /// The process's CPU where the phase in hand began (`start_cpu`), taken
+    /// by its end.
+    cpu_at: std::cell::Cell<Option<u64>>,
     trace: Option<PhaseTrace>,
 }
 
@@ -3594,6 +3625,8 @@ impl<'a> Counting<'a> {
             out: Vec::new(),
             ops: Vec::new(),
             secs: Vec::new(),
+            cpu: Vec::new(),
+            cpu_at: std::cell::Cell::new(None),
             trace,
         })
     }
@@ -3618,10 +3651,23 @@ impl<'a> Counting<'a> {
         }
     }
 
+    /// The process's CPU so far, in microseconds, less what a duet's sides
+    /// spun waiting for each other.
+    fn cpu_now() -> u64 {
+        process_cpu_us().saturating_sub(crate::duet::spun_us())
+    }
+
+    /// Starts the phase's CPU: what `begin` does, for a phase no count is
+    /// read around.
+    fn start_cpu(&self) {
+        self.cpu_at.set(Some(Self::cpu_now()));
+    }
+
     /// The readings before a phase's first operation, or none unbounded.
     /// A counter that cannot be read after the probe leaves the phase
     /// uncounted, never counted as zero.
     fn begin(&self) -> Option<CountSnap> {
+        self.start_cpu();
         let bound = self.bound?;
         Some(CountSnap {
             process: IoCounters::read_now(),
@@ -3646,6 +3692,12 @@ impl<'a> Counting<'a> {
         ops: u64,
         secs: f64,
     ) {
+        // First, so that nothing read or written below is the phase's.
+        if let (Some(at), true) = (self.cpu_at.take(), ops > 0) {
+            let us = Self::cpu_now().saturating_sub(at) as f64 / ops as f64;
+            self.cpu
+                .push((workload.to_string(), suffix.to_string(), us));
+        }
         self.mark(workload, suffix);
         self.ops
             .push((workload.to_string(), suffix.to_string(), ops));
@@ -5285,6 +5337,7 @@ fn one_pass(
             for threads in std::iter::once(1).chain(plan.threads.iter().copied()) {
                 let ops = per_thread * threads as u64;
                 let seed = THREADED_MIX_SEED ^ ((i as u64) << 8) ^ threads as u64;
+                counting.start_cpu();
                 let got = threaded_mix(
                     e.as_mut(),
                     &format!("threads-{name}"),
@@ -5298,8 +5351,9 @@ fn one_pass(
                     payload,
                     plan.min_pass_secs,
                 )?;
-                // No count is read around them, but their operations and
-                // seconds are recorded as every timed phase's are.
+                // No count is read around them, but their operations, their
+                // seconds and their CPU are recorded as every timed phase's
+                // are.
                 counting.end(
                     None,
                     &format!("threads-{name}"),
@@ -5567,6 +5621,7 @@ fn one_pass(
         phase_counts: counting.out,
         phase_ops: counting.ops,
         phase_secs: counting.secs,
+        phase_cpu: counting.cpu,
     })
 }
 
@@ -10255,6 +10310,38 @@ mod tests {
         }
     }
 
+    /// A phase's CPU an operation is every thread's of the process: a thread
+    /// that works beside the timed one is in it, and a phase with no
+    /// operation, or one that never began, has none.
+    #[test]
+    fn a_phases_cpu_is_every_threads_work_inside_it() {
+        let spin = |ms: u64| {
+            std::thread::spawn(move || {
+                let t = thread_cpu_us();
+                while thread_cpu_us() - t < ms * 1_000 {
+                    std::hint::spin_loop();
+                }
+            })
+            .join()
+            .unwrap()
+        };
+        let mut c = Counting::new(None, Path::new("."), None).unwrap();
+        spin(40);
+        let b = c.begin();
+        spin(40);
+        c.end(b, "scan", "", None, 10, 1.0);
+        c.start_cpu();
+        c.end(None, "load", "_3t", None, 0, 1.0);
+        c.end(None, "read", "", None, 5, 1.0);
+        let [(w, s, us)] = &c.cpu[..] else {
+            panic!("one phase began and made operations: {:?}", c.cpu)
+        };
+        assert_eq!((w.as_str(), s.as_str()), ("scan", ""));
+        // Forty milliseconds over ten operations, beside whatever the other
+        // tests of this process did meanwhile.
+        assert!(*us >= 4_000.0, "{us}");
+    }
+
     #[test]
     fn a_row_is_of_its_plans_keys_and_its_build() {
         let machine = crate::env::capture();
@@ -10342,6 +10429,9 @@ mod tests {
             "commits",
             "reads",
             "rewrites",
+            "cpu_us_per_op",
+            "cpu_us_per_op_3t",
+            "cpu_us_per_op_lag10pct",
         ] {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
         }
