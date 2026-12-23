@@ -4981,7 +4981,9 @@ fn unstated_memory(cost: &str, suite: &str, probes: &[(String, String)]) -> Vec<
     if run.len() != 1 || !run[0].contains(" SUPDB_MEMORY_BUDGET=8589934592 ") {
         bad.push("scripts/cost.sh: a probe's run states no memory".to_string());
     }
-    if !suite.contains("\n        opts.memory_budget = memory_budget_env().or(opts.memory_budget);\n") {
+    if !suite
+        .contains("\n        opts.memory_budget = memory_budget_env().or(opts.memory_budget);\n")
+    {
         bad.push("bench/src/engines.rs: an arm's options take no stated memory".to_string());
     }
     for (name, text) in probes {
@@ -8013,7 +8015,9 @@ fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
 // does so. A plain copy at any of them races the other side's accesses,
 // which the memory model makes undefined however the lock's fences order
 // them, and passes every test: a torn copy is thrown away. So each body is
-// held here to naming its atomic copy and no plain one.
+// held here to naming its atomic copy and no plain one. The `tsan` group
+// reports a plain copy at each of the four, and runs on main alone: this is
+// what a request has.
 
 /// Each site, the scope the lexer keys it by in `src/db.rs`, and the
 /// atomic copy it makes.
@@ -8078,7 +8082,8 @@ fn the_sequence_locks_copies_are_atomic_on_both_sides() {
 /// and then its read, all four sequentially consistent. The release half
 /// has a processor test that fails without it (`db::quiet_litmus`); the
 /// look half has none, nor a model, so its orderings are held here by
-/// their text: each site's one ordering, by name.
+/// their text: each site's one ordering, by name. Every model of the `loom`
+/// group passes with any one of the four weakened.
 const SB_RELEASE_SITES: &[&str] = &[
     "Readers::unpin_snapshot",
     "RetireList::len_quiet",
@@ -8130,7 +8135,8 @@ fn a_snapshots_release_and_the_quiet_sweeps_look_stay_sequentially_consistent() 
 /// plain store the barrier makes seen, and the sweeps before the look may
 /// issue none. `db::quiet_litmus` shows the pair missing without the
 /// barrier on the processors and never with it; this holds the engine's
-/// own look to calling it, before its read of the pins.
+/// own look to calling it, before its read of the pins. Every model of the
+/// `loom` group passes with that call taken away.
 fn quiet_look_barrier_check(db_rs: &str) -> Result<(), String> {
     let start = db_rs
         .find("\nfn sweep_quiet_lists(")
