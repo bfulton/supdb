@@ -932,15 +932,17 @@ fn opening(by: &BTreeMap<&'static str, BTreeMap<Verdict, usize>>) -> Result<Stri
 
 /// What the shape of a key changes: Supdb's shares over random ids, and
 /// over numbered keys in the same cells of rows of the same commits, which
-/// is what holds the engine still between the two.
-fn shapes(ids: &[Row], numbered: &[Row]) -> Result<String, String> {
+/// is what holds the engine still between the two. Commits none of `rows`,
+/// the table's, is of are said to be others.
+fn shapes(rows: &[Row], ids: &[Row], numbered: &[Row]) -> Result<String, String> {
     if ids.iter().any(|r| r.keys != KeyShape::Ids)
         || numbered.iter().any(|r| r.keys != KeyShape::Numbered)
     {
         return Err("a row named for its keys' shape is of another".into());
     }
     let commits = |rows: &[Row]| rows.iter().map(|r| r.sha.clone()).collect::<BTreeSet<_>>();
-    if commits(ids) != commits(numbered) {
+    let measured = commits(ids);
+    if measured != commits(numbered) {
         return Err("the rows of ids and of numbered keys are of different commits".into());
     }
     let at = |rows: &[Row]| -> BTreeMap<_, Cell> {
@@ -971,10 +973,15 @@ fn shapes(ids: &[Row], numbered: &[Row]) -> Result<String, String> {
     Ok(format!(
         "Where keys are numbered Supdb can place their values by arithmetic. Over random ids it \
          wins {}; over numbered keys, in the same {} cells of rows of the same commits, \
-         {}. Those commits are older than the table's.",
+         {}.{}",
         listed(&ids),
         count(both),
-        listed(&numbered)
+        listed(&numbered),
+        if commits(rows).is_disjoint(&measured) {
+            " The table is of other commits."
+        } else {
+            ""
+        }
     ))
 }
 
@@ -1148,7 +1155,7 @@ pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
         one("what the counts are of", brief(rows, &cells)?),
         one(
             "what the keys' shape changes",
-            shapes(&of.ids, &of.numbered)?,
+            shapes(rows, &of.ids, &of.numbered)?,
         ),
         one("what cache and compression change", settings(rows)?),
         one("the cells lost", losses(&cells)?),
@@ -1606,7 +1613,10 @@ mod tests {
         };
         let (mut ids, numbered) = (cells(0.5, true), cells(2.0, false));
         ids.keys = KeyShape::Ids;
-        let said = |i: &Row, n: &Row| shapes(std::slice::from_ref(i), std::slice::from_ref(n));
+        let mut table = numbered.clone();
+        table.sha = "the table's".into();
+        let of = std::slice::from_ref;
+        let said = |i: &Row, n: &Row| shapes(of(&table), of(i), of(n));
         let text = said(&ids, &numbered).unwrap();
         assert!(
             text.contains(
@@ -1615,6 +1625,9 @@ mod tests {
             ),
             "{text}"
         );
+        assert!(text.ends_with(" The table is of other commits."), "{text}");
+        let same = shapes(of(&numbered), of(&ids), of(&numbered)).unwrap();
+        assert!(same.ends_with("100% against LMDB."), "{same}");
         assert!(said(&numbered, &numbered).is_err());
         assert!(said(&ids, &ids).is_err());
         let mut limited = numbered.clone();
