@@ -21,6 +21,61 @@ fn the_state_is_shared_and_the_handle_is_sent() {
     sent::<super::Db>();
 }
 
+/// A forked child's drop of its copy of a store waits for no lock another
+/// thread of its parent's held at the fork, which nothing in the child
+/// lets go: the store's memory, which goes back through the pools of
+/// blocks and pieces and the list of mapped ones, is left to the child's
+/// end, a run's writer's among it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-locks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        direct_ingest: true,
+        seal_bytes: 64 << 20,
+        ..super::Options::default()
+    };
+    let mut db = super::Db::create(&d, opts).unwrap();
+    for i in 0..64u32 {
+        db.append(format!("k{i:04}").as_bytes(), &[7; 100]);
+        db.commit().unwrap();
+    }
+    assert!(db.direct.is_some(), "premise: a run is open");
+    let (blocks, pieces) = (db.shared.block_pool.clone(), db.shared.piece_pool.clone());
+    let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+    let status = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _locks = (
+                super::blocks::hold_live(),
+                blocks.as_ref().map(|p| p.hold()),
+                pieces.as_ref().map(|p| p.hold()),
+            );
+            held.wait();
+            forked.wait();
+        });
+        held.wait();
+        // SAFETY: the child drops its copy and ends, or its alarm ends it.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // SAFETY: calls with no memory of this process's in them.
+            unsafe {
+                libc::alarm(10);
+                drop(std::ptr::read(&db));
+                libc::_exit(0);
+            }
+        }
+        forked.wait();
+        let mut status = 0;
+        // SAFETY: this test's own child, waited for once.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        status
+    });
+    assert_eq!(status, 0, "the child's end: 14 is its alarm");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The store's writer key, and the proof it lends, are one each: the
 /// compiler refuses a copy, a clone or a default of either, which is
 /// what keeps a table's writer-only state to the one thread that holds

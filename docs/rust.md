@@ -135,8 +135,9 @@ A store does not cross a `fork`. In the child, every call of an inherited
 `close`) answers an error, whatever its parent is doing, and dropping it
 writes nothing and waits for nothing. Nothing else of it, a read included,
 is to be called there: it may wait for a thread the child does not have. The
-child ends with `exec` or `_exit`, or opens the store itself once its parent has closed
-it. A child made by the `clone` system call directly, past the C library, is
+child ends with `exec` or `_exit`, or opens the store itself once its parent
+has closed it, where no thread of the parent, the store's own among them, was
+at work in a store as it forked. A child made by the `clone` system call directly, past the C library, is
 not seen, and is not to touch the store at all.
 
 ### Who can read a store's files

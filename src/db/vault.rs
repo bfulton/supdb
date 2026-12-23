@@ -2074,6 +2074,34 @@ static VAULTS: AtomicUsize = AtomicUsize::new(0);
 static REGISTRY: Mutex<Vec<VaultArc>> = Mutex::new(Vec::new());
 static ONES: Mutex<Vec<Arc<One>>> = Mutex::new(Vec::new());
 
+/// The registrations held across a `fork` (`db::forked`), so that the
+/// child's copy of each list is a whole one and its locks are free.
+pub(crate) struct Registered(
+    MutexGuard<'static, Vec<VaultArc>>,
+    MutexGuard<'static, Vec<Arc<One>>>,
+);
+
+/// Both lists held. No thread that holds one waits for the other, or for
+/// `db::forked`'s list of the stores open, which is taken before them.
+pub(crate) fn hold_registered() -> Registered {
+    Registered(lock(&REGISTRY), lock(&ONES))
+}
+
+impl Registered {
+    /// In a child just forked: nothing is registered, since every store that
+    /// was is its parent's, so one the child opens is found by its own
+    /// registration alone. Nothing is freed, which a child may not do as it
+    /// is forked: what the lists held is leaked with the stores they are of.
+    pub(crate) fn left_to_parent(mut self) {
+        // SAFETY: none of what is dropped from the lists is read again.
+        unsafe {
+            self.0.set_len(0);
+            self.1.set_len(0);
+        }
+        VAULTS.store(0, Ordering::Release);
+    }
+}
+
 /// A store kept in one file held open: the registration the door finds its
 /// table by (`onefile`), for as long as the store is open.
 pub(crate) struct OneHeld(Arc<One>);

@@ -128,7 +128,8 @@ impl AlignedWriter {
         piece: usize,
         ahead: u64,
         maps: blocks::PieceMaps,
-    ) -> AlignedWriter {
+    ) -> Result<AlignedWriter> {
+        let forks = forked::forks()?;
         let piece = piece.clamp(4096, WRITE_PIECE_MOST);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
@@ -138,7 +139,7 @@ impl AlignedWriter {
         if placed {
             file.hint_writes(true);
         }
-        AlignedWriter {
+        Ok(AlignedWriter {
             file,
             buf: blocks::PieceBuf::with_capacity(piece, blocks::Site::WriterBuf, maps),
             written: 0,
@@ -166,9 +167,9 @@ impl AlignedWriter {
             fault: if placed { RUN_FILE_PLACED } else { 0 },
             fail_helper: None,
             helper_fault: None,
-            forks: forked::forks_now(),
+            forks,
             held_err: None,
-        }
+        })
     }
 
     /// The buffer written at `at` by a writer with something to answer
@@ -1869,7 +1870,7 @@ impl SegmentWriter {
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
         let mut out =
-            AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.piece_maps());
+            AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.piece_maps())?;
         // The writer hashes the section's pieces itself until the helper
         // runs, as their bytes are buffered and hot.
         out.own_on = true;
@@ -2643,7 +2644,7 @@ impl SegmentWriter {
         // No helper thread and no row kept as the bytes land: the records
         // were written by another process, so the finish reads the
         // section back for its checksum row (`row_for`).
-        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.piece_maps());
+        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.piece_maps())?;
         out.written = run.end;
         let mut w = SegmentWriter::over(out, opts);
         w.pos = run.end;

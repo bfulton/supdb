@@ -149,6 +149,27 @@ fn closed_beside_a_forked_child(cipher: bool) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Whether this process runs the test `me` and nothing beside it: where not,
+/// one that does is run here and held to passing. A child forked beside
+/// another test has for good every lock that test was inside, and what that
+/// test opened has asked to be told of the fork.
+#[cfg(target_os = "linux")]
+fn alone(me: &str) -> bool {
+    const ALONE: &str = "SUPDB_TEST_FORK_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let ran = Command::new(std::env::current_exe().unwrap())
+        .args([me, "--exact", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    let told = String::from_utf8_lossy(&ran.stderr);
+    assert!(said.contains("1 passed"), "{me}: {said}{told}");
+    false
+}
+
 /// A forked child's copy of an open store promises nothing and writes
 /// nothing: every call of it that promises durability is refused, a batch
 /// past the run writer's buffer stays off the run's file, and its drop
@@ -158,6 +179,9 @@ fn closed_beside_a_forked_child(cipher: bool) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents() {
+    if !alone("a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents") {
+        return;
+    }
     for cipher in [false, true] {
         if cipher && !cfg!(feature = "cipher") {
             continue;
@@ -356,5 +380,125 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     let more = if runs || inline { 4 } else { 0 };
     assert_eq!(n, 16 + more, "{tag}: nothing of the child's");
     db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A forked child opens the store its parent has closed, in every form a
+/// store takes and whether or not the child dropped the copy it inherited:
+/// the stores its parent had open are registered in the parent alone. The
+/// child's store writes, closes, and holds what both wrote.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_child_opens_a_store_its_parent_has_closed() {
+    if !alone("a_forked_child_opens_a_store_its_parent_has_closed") {
+        return;
+    }
+    for form in 0..8u32 {
+        let [cipher, one_file, dropped] = [1, 2, 4].map(|b| form & b != 0);
+        if cipher && !cfg!(feature = "cipher") {
+            continue;
+        }
+        let tag = format!("cipher {cipher}, one file {one_file}, dropped {dropped}");
+        let d = common::scratch(&format!("fork-opens-{form}"));
+        let opts = || supdb::Options {
+            one_file,
+            ..opts(cipher)
+        };
+        let mut db = Db::create(&d, opts()).unwrap();
+        for i in (0..50u32).rev() {
+            db.put(format!("k{i:02}").as_bytes(), &[1; 400]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let (mut go_r, mut go_w) = std::io::pipe().unwrap();
+        // SAFETY: as `beside_a_child_that_writes`, the store at rest.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: two calls with no memory of this process's in them.
+            unsafe {
+                libc::alarm(30);
+                libc::close(go_w.as_raw_fd());
+            }
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let kept = if dropped {
+                    drop(db);
+                    None
+                } else {
+                    Some(db)
+                };
+                let _ = go_r.read(&mut [0u8]);
+                let mut own = Db::open(&d, opts()).unwrap();
+                own.put(b"child", b"wrote");
+                own.commit().unwrap();
+                own.close().unwrap();
+                std::mem::forget(kept);
+            }));
+            // SAFETY: ends the child.
+            unsafe { libc::_exit(if ran.is_ok() { 0 } else { 99 }) };
+        }
+        db.close().unwrap();
+        go_w.write_all(&[1]).unwrap();
+        let mut status = 0;
+        // SAFETY: this test's own child, waited for once.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "{tag}: the child's end");
+        let db = Db::open(&d, opts()).unwrap();
+        let n = db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
+        assert_eq!(n, 51, "{tag}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A forked child's copy of a segment's writer writes nothing to its
+/// parent's file, in a process that has opened no store: the writer itself
+/// asks to be told of a fork.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
+    if !alone("a_forked_childs_segment_writer_is_refused_where_no_store_was_opened") {
+        return;
+    }
+    let d = common::scratch("fork-writer");
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("x.sup");
+    let opts = supdb::SegmentOptions {
+        write_piece: 64 << 10,
+        ..supdb::SegmentOptions::default()
+    };
+    let mut w = supdb::SegmentWriter::create(&p, &opts).unwrap();
+    let put = |w: &mut supdb::SegmentWriter, is: std::ops::Range<u32>, v: u8| {
+        is.into_iter()
+            .try_for_each(|i| w.put_one(format!("k{i:06}").as_bytes(), &[v; 300]))
+    };
+    put(&mut w, 0..2000, 1).unwrap();
+    let (mut go_r, mut go_w) = std::io::pipe().unwrap();
+    // SAFETY: as `beside_a_child_that_writes`; this process has no store.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        // SAFETY: two calls with no memory of this process's in them.
+        unsafe {
+            libc::alarm(30);
+            libc::close(go_w.as_raw_fd());
+        }
+        let _ = go_r.read(&mut [0u8]);
+        let refused = |e: supdb::Error| e.to_string().contains("forked from");
+        let put = put(&mut w, 2000..6000, 2).is_err_and(refused);
+        let end = w.finish(1).is_err_and(refused);
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(i32::from(!put) + 2 * i32::from(!end)) };
+    }
+    put(&mut w, 2000..6000, 1).unwrap();
+    w.finish(1).unwrap();
+    let whole = std::fs::read(&p).unwrap();
+    go_w.write_all(&[1]).unwrap();
+    let mut status = 0;
+    // SAFETY: this test's own child, waited for once.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert!(whole == std::fs::read(&p).unwrap(), "the child wrote it");
+    assert_eq!(status, 0, "the child's calls");
     let _ = std::fs::remove_dir_all(&d);
 }

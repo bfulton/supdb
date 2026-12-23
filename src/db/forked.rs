@@ -33,9 +33,12 @@ struct Opened(*const Shared);
 // (above) and shared as `Shared` is.
 unsafe impl Send for Opened {}
 
-/// `OPEN`'s guard across a `fork`: taken before it and let go after it on
-/// both sides, so the child's copy of the list is a whole one.
-struct Across(UnsafeCell<Option<MutexGuard<'static, Vec<Opened>>>>);
+/// `OPEN`'s guard across a `fork`, and the door's lists of the stores it
+/// finds files for: taken before it and let go after it on both sides, so
+/// the child's copy of each list is a whole one.
+struct Across(UnsafeCell<Option<Lists>>);
+
+type Lists = (MutexGuard<'static, Vec<Opened>>, vault::Registered);
 
 // SAFETY: written and read only by the thread that holds `OPEN`, which the
 // guard in it is the holding of.
@@ -44,7 +47,8 @@ unsafe impl Sync for Across {}
 static ACROSS: Across = Across(UnsafeCell::new(None));
 
 extern "C" fn before() {
-    let held = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let held = (open, vault::hold_registered());
     // SAFETY: this thread holds the lock.
     unsafe { *ACROSS.0.get() = Some(held) };
 }
@@ -57,8 +61,11 @@ extern "C" fn in_parent() {
 extern "C" fn in_child() {
     FORKS.fetch_add(1, AtomicOrdering::Relaxed);
     // SAFETY: as `in_parent`, in the copy of that thread the child is.
-    let held = unsafe { (*ACROSS.0.get()).take() };
-    for o in held.iter().flat_map(|h| h.iter()) {
+    let Some((open, registered)) = (unsafe { (*ACROSS.0.get()).take() }) else {
+        return;
+    };
+    registered.left_to_parent();
+    for o in open.iter() {
         // SAFETY: `Opened`. Atomics alone are written: another thread of the
         // parent's may have held any lock of the store's at the fork.
         unsafe { (*o.0).left_to_parent() };
