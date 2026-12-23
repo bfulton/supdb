@@ -71,7 +71,8 @@ as much as two runs of one build have been measured to move it, three times
 over. It makes no function hot, so a library function in a probe with no
 toggle is held to nothing still. Written so it holds in every probe with no
 toggle; written `~probe,probe: path BOUND`, in those probes alone, whatever
-their mode. Where several apply, the largest.
+their mode. Where several apply, the largest; two of one path in one
+probe are refused.
 A `~` line without its bound is refused: a line that took its function out
 with no bound let any gain in it through. A `~` line is the noise of one
 build and allows its bound at every run, so it is no place for a gain.
@@ -260,7 +261,7 @@ def hot_list(path, name, mode):
     lines = [l.strip() for l in open(path) if l.strip() and not l.startswith("#")]
     fns = [norm(l) for l in lines if l[0] not in "!~@+"]
     out = [norm(l[1:]) for l in lines if l[0] == "!" or (l[0] == "@" and mode == "whole")]
-    bounds = []
+    bounds, named = [], set()
     for l in lines:
         if l[0] != "~":
             continue
@@ -269,6 +270,12 @@ def hot_list(path, name, mode):
             print(f"cost: the `~` line `{l}` names no bound an operation")
             sys.exit(2)
         probes, fn, bound = m.groups()
+        # The larger would hold, and the other's reason be of no count.
+        keys = {(p, norm(fn)) for p in (probes or "").split(",")}
+        if keys & named:
+            print(f"cost: the `~` line `{l}` bounds a function a line above does in the same probe")
+            sys.exit(2)
+        named |= keys
         if (mode == "whole" if probes is None else name in probes.split(",")):
             bounds.append((norm(fn), float(bound)))
     if not fns:

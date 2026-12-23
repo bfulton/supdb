@@ -28,7 +28,8 @@
 #      of the engine by name is hot, a new one included, and one with a bare
 #      name in a file of the workspace; libc's and a library's are not. A `~`
 #      line holds its function to its own bound, red past it, the larger of
-#      two lines' where both name it; one with no bound is refused; one that
+#      two lines' where both name it, which two of one path in one probe may
+#      not; one with no bound is refused; one that
 #      names its probes holds in those alone, a toggled one included; and
 #      under a toggle one that names libc's function holds it to the bound
 #      in place of the library tests, red past it where the tests read noise
@@ -316,6 +317,14 @@ printf '%s\n' 'supdb::db::Reader::read_all' '!supdb::db::zfile::read_budget' '~s
 # Of two lines that name one function, the larger bound holds.
 printf '%s\n' 'supdb::db::Reader::read_all' '~supdb::db::Reader::sweep_retired_states 3' '~supdb::db::Reader:: 5' >"$hot"
 [ "$(diffs a25 whole "$OWN")" = 0 ] || fail "A: of two ~ lines naming one function, the smaller bound held"
+# Two of one path in one probe are refused, whatever their other probes.
+for l in 'a25: supdb::db::Reader::sweep_retired_states 3' 'a28,a25: supdb::db::Reader::sweep_retired_states 5'; do
+    printf '%s\n' 'supdb::db::Reader::read_all' '~a25,a26: supdb::db::Reader::sweep_retired_states 5' "~$l" >"$hot"
+    [ "$(diffs a25 whole "$OWN")" = 2 ] && grep -q 'a line above does' "$R/fx/a25.out" ||
+        fail "A: a second ~ line of one function in one probe was not refused"
+done
+printf '%s\n' 'supdb::db::Reader::read_all' '~a28: supdb::db::Reader::sweep_retired_states 1' '~a25: supdb::db::Reader::sweep_retired_states 5' >"$hot"
+[ "$(diffs a25 whole "$OWN")" = 0 ] || fail "A: two probes' ~ lines of one function were taken for one"
 # A `~` line with no bound is refused.
 printf '%s\n' 'supdb::db::Reader::read_all' '~supdb::db::Reader::sweep_retired_states' >"$hot"
 [ "$(diffs a25 whole "$OWN")" = 2 ] && grep -q 'names no bound' "$R/fx/a25.out" ||
