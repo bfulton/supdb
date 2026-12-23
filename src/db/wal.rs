@@ -751,23 +751,6 @@ impl Laid<'_> {
             + (len % page).saturating_sub(WAL_PAGE_HEAD)
     }
 
-    /// Where the last of `n` bytes of the stream from the place `q` ends, or
-    /// none where the file ends first: `gather`, with nothing read.
-    pub(super) fn skip(&self, mut q: usize, mut n: usize) -> Option<usize> {
-        while q < self.buf.len() {
-            let e = self.stretch(q);
-            if n <= e - q {
-                return Some(q + n);
-            }
-            if !self.paged {
-                return None;
-            }
-            n -= e - q;
-            q = e + WAL_PAGE_HEAD;
-        }
-        None
-    }
-
     /// `n` bytes of the stream from the place `q`, across the page headers
     /// among them, appended to `out`: answers where the last one ends, or
     /// none where the file ends first.
@@ -3394,76 +3377,51 @@ impl Wal {
     /// a header would. A file whose first sector is lost is read for the
     /// headers of its pages past the first, the sector having taken the
     /// kind with it.
-    pub(super) fn durable_named(path: &Path, id: u64) -> Result<u64> {
-        Ok(Wal::with_bytes(path, |buf| Wal::named_in(buf, id))?.unwrap_or(0))
-    }
-
-    /// What `f` answers of the bytes of the log file at `path`, mapped for
-    /// the call; none for a file that is not there or holds nothing.
     // The door (tests/data/door.txt): the log mapped through a handle vault::open gave.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-    fn with_bytes<T>(path: &Path, f: impl FnOnce(&[u8]) -> T) -> Result<Option<T>> {
+    pub(super) fn durable_named(path: &Path, id: u64) -> Result<u64> {
         let file = match vault::open(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e),
         };
         if file.len()? == 0 {
-            return Ok(None);
+            return Ok(0);
         }
         // SAFETY: as `replay`'s view: a read-only view of a file this open
         // holds the store's lock over, dropped before anything writes it.
         let mapped = vault::mapped(unsafe { memmap2::Mmap::map(file.as_os()?) })?;
-        Ok(Some(f(&mapped)))
+        Ok(Wal::named_in(&mapped, id))
     }
 
     /// From where each of the log's files, `ids` in order, may hold bytes a
-    /// failed sync lost while the page cache kept them: the place the last
-    /// commit a returned sync covered ends, before which the device holds
-    /// what the cache does.
+    /// failed sync lost while the page cache kept them: the first page
+    /// written since the last sync that returned, before which the device
+    /// holds what the cache does.
     ///
     /// The files say it. One begun chained (`WAL_CHAINED`), or made so,
     /// says that every file before it had been synced; and a page's header
     /// names the sequence below which every commit was on the device
-    /// (`Wal::durable`), which moves only behind a sync that returned: so
-    /// the claim holds of a header the device never took. A writer whose
-    /// sync failed writes nothing after it (`Db::lost`). Read from the
-    /// cache, both are the writer's words or fail their check.
-    ///
-    /// Nothing is said of the files after the last one chained, nor of the
-    /// frames of a sealed one, whose sequences are read only as they are
-    /// opened: each is in doubt whole.
+    /// (`Wal::durable`), which moves only behind a sync of every byte
+    /// written, and which each write lays in the page it begins in
+    /// (`Wal::ride`): so a page that names less than the last does was
+    /// written before that sync. A writer whose sync failed writes nothing
+    /// after it (`Db::lost`). Read from the cache, both are the writer's
+    /// words or fail their check. Nothing is said of the files after the
+    /// last one chained: each is in doubt whole.
     ///
     /// A header that names no more than the slot covers, `covered`, may say
     /// it for the slot (`Wal::name_covered`), whose segments hold commits
     /// no sync of the log did. The open replays none of them, but writes on
     /// behind them, and what it syncs there a hole before it would end the
-    /// next walk short of: the file is in doubt whole. One that names more
-    /// was written behind a sync of all the file held. A file before one
+    /// next walk short of: the file is in doubt whole. A file before one
     /// chained that a slot covers is written no more, and may have gone
     /// unsynced: its frames are passed over whatever they read as.
-    ///
-    /// The end answered is the frame's before, not the next one's place: a
-    /// page the log ended at the end of may have had its header written
-    /// again (`Wal::name_covered`).
     pub(super) fn doubted(dir: &Path, ids: &[u64], covered: u64) -> Result<Vec<u64>> {
         let mut from = vec![0; ids.len()];
-        let mut durable = 0;
         for (i, &id) in ids.iter().enumerate().rev() {
-            let said = Wal::with_bytes(&Db::wal_path(dir, id), |buf| {
-                durable = durable.max(Wal::last_named(buf, id));
-                let chained = Wal::begun_chained(buf, id);
-                (
-                    chained,
-                    if chained && durable > covered {
-                        Wal::end_below(buf, durable)
-                    } else {
-                        0
-                    },
-                )
-            })?;
-            if let Some((true, end)) = said {
-                from[i] = end;
+            if let Some(at) = Wal::doubted_in(&Db::wal_path(dir, id), id, covered)? {
+                from[i] = at;
                 from[..i].fill(u64::MAX);
                 break;
             }
@@ -3471,36 +3429,61 @@ impl Wal {
         Ok(from)
     }
 
-    /// Whether the paged log file's bytes begin with a header of its own
-    /// that says every file before it was synced (`WAL_CHAINED`).
-    fn begun_chained(buf: &[u8], id: u64) -> bool {
+    /// `doubted` of one file, none where it is not begun chained. A few
+    /// headers are read and no more, since what a sync covered may be long
+    /// out of the cache: the names only rise along the file, so the last
+    /// page and the first that names what it does are each searched for by
+    /// halves. A page whose header does not check, past the log's end or
+    /// lost by the device and out of the cache, stands at or past the first
+    /// in doubt, and either search goes on before it.
+    fn doubted_in(path: &Path, id: u64, covered: u64) -> Result<Option<u64>> {
         const KIND: u8 = WAL_CHAINED | WAL_PAGED;
-        Wal::head_len(buf).is_some_and(|head| {
-            buf.get(WAL_HEAD.len()) == Some(&KIND)
-                && buf
-                    .get(head..)
-                    .is_some_and(|b| wal_page_durable(b, id, 0).is_some())
-        })
-    }
-
-    /// What the last page header that checks out in a paged log file's
-    /// bytes names, which no header before it names more than; zero for
-    /// none.
-    fn last_named(buf: &[u8], id: u64) -> u64 {
-        let Some(head) = Wal::head_len(buf).filter(|_| wal_paged(buf)) else {
-            return 0;
+        let file = match vault::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
         };
-        (0..(buf.len() as u64).div_ceil(WAL_PAGE))
-            .rev()
-            .find_map(|page| {
-                let at = if page == 0 {
-                    head
-                } else {
-                    (page * WAL_PAGE) as usize
-                };
-                wal_page_durable(buf.get(at..)?, id, page)
-            })
-            .unwrap_or(0)
+        let len = file.len()?;
+        let mut first = [0; WAL_SEALED_LEN + WAL_PAGE_HEAD];
+        let n = len.min(first.len() as u64) as usize;
+        file.read_exact_at(&mut first[..n], 0)?;
+        let first = &first[..n];
+        let Some(begun) = Wal::head_len(first)
+            .filter(|_| first.get(WAL_HEAD.len()) == Some(&KIND))
+            .and_then(|head| wal_page_durable(first.get(head..)?, id, 0))
+        else {
+            return Ok(None);
+        };
+        let named = |page: u64| -> Result<Option<u64>> {
+            if page == 0 {
+                return Ok(Some(begun));
+            }
+            let mut h = [0; WAL_PAGE_HEAD];
+            file.read_exact_at(&mut h, page * WAL_PAGE)?;
+            Ok(wal_page_durable(&h, id, page))
+        };
+        // The pages that hold a whole header.
+        let pages = (len + WAL_PAGE - WAL_PAGE_HEAD as u64) / WAL_PAGE;
+        let (mut last, mut durable, mut past) = (0, begun, pages);
+        while last + 1 < past {
+            let page = last + (past - last) / 2;
+            match named(page)? {
+                Some(d) => (last, durable) = (page, d),
+                None => past = page,
+            }
+        }
+        if durable <= covered {
+            return Ok(Some(0));
+        }
+        let (mut from, mut to) = (0, last);
+        while from < to {
+            let page = from + (to - from) / 2;
+            match named(page)? {
+                Some(d) if d < durable => from = page + 1,
+                _ => to = page,
+            }
+        }
+        Ok(Some(from * WAL_PAGE))
     }
 
     /// The length of the header a log file's bytes begin with, before page
@@ -3514,39 +3497,6 @@ impl Wal {
         .into_iter()
         .find(|(name, _)| buf.starts_with(&name[..]))
         .map(|(_, len)| len)
-    }
-
-    /// Where the last of the frames below `durable` ends that a plain paged
-    /// log file's bytes begin with, stepped over by their lengths; zero for
-    /// a sealed file. A step that finds no frame of a later sequence ends
-    /// there, before what it can say nothing of: the walk that takes the
-    /// frames holds each to its checksum.
-    fn end_below(buf: &[u8], durable: u64) -> u64 {
-        if !buf.starts_with(WAL_HEAD) {
-            return 0;
-        }
-        let laid = Laid { buf, paged: true };
-        let mut end = WAL_MAGIC.len() + WAL_PAGE_HEAD;
-        let mut before = None;
-        let mut head = Vec::with_capacity(FRAME_HEADER + 8);
-        loop {
-            let at = laid.past(end);
-            head.clear();
-            if laid.gather(at, FRAME_HEADER + 8, &mut head).is_none() {
-                break;
-            }
-            let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
-            let seq = u64::from_le_bytes(head[FRAME_HEADER..].try_into().unwrap());
-            if len < 9 || seq >= durable || before.is_some_and(|b| seq <= b) {
-                break;
-            }
-            let Some(e) = laid.skip(at, FRAME_HEADER + len) else {
-                break;
-            };
-            before = Some(seq);
-            end = e;
-        }
-        end as u64
     }
 
     /// `durable_named` of a log file's bytes, `buf`.

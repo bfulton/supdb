@@ -3163,8 +3163,13 @@ fn a_log_of_several_files_is_asked_back_from_its_last_sync() {
 /// the kernel's own writeback, and the process killed: the log's page names
 /// them for the slot (`Wal::name_covered`). The commits a second life syncs
 /// behind them in the file are there after a power cut, whose walk of the
-/// file meets no hole that only the cache had filled. A run beside the log,
-/// and a log that holds its commits, so too.
+/// file meets no hole that only the cache had filled. A run beside the log
+/// too. Of a log that holds its commits the slot's never reach the file, so
+/// no page of it but the first is lost here: that arm is the control.
+///
+/// So too where a second slot, of a seal after, was written and its sync
+/// refused, before the kill: the log names nothing for it, and of the two
+/// slots whichever the open takes covers what the log's pages name.
 #[test]
 fn commits_synced_behind_frames_only_a_slot_covers_stand_past_a_cut() {
     let mut reached = 0;
@@ -3174,8 +3179,13 @@ fn commits_synced_behind_frames_only_a_slot_covers_stand_past_a_cut() {
             ("run", SyncPolicy::EveryN(1 << 30), true),
             ("held", SyncPolicy::Explicit, false),
         ] {
-            for (seal, size) in [(false, 90), (false, 700), (true, 700)] {
-                let tag = format!("{form} {kind} seal {seal} {size}");
+            for (seal, size, refused) in [
+                (false, 90, false),
+                (false, 700, false),
+                (true, 700, false),
+                (true, 700, true),
+            ] {
+                let tag = format!("{form} {kind} seal {seal} {size} refused {refused}");
                 let d = scratch("behind-slot");
                 let opts = Options {
                     sync,
@@ -3224,6 +3234,16 @@ fn commits_synced_behind_frames_only_a_slot_covers_stand_past_a_cut() {
                 // A header laid that names what the slot covers.
                 (60..64).for_each(|i| put(&mut db, i));
                 written_back();
+                if refused {
+                    let at = s.faults();
+                    s.fault(Box::new(|w: &str, p: &Path| {
+                        (w == "fdatasync" && named(p, "manifest")).then_some(libc::EIO)
+                    }));
+                    let _ = db.seal().and_then(|()| db.settle());
+                    db.flush().expect_err("the slot's refused sync");
+                    assert!(s.faults() > at, "{tag}: premise: a slot's sync refused");
+                    s.fault(Box::new(|_, _| None));
+                }
                 let lost = s.lost_and_read();
                 db.crash();
                 let stood = names(&d);
@@ -3268,7 +3288,10 @@ fn a_slots_word_in_the_log_is_not_taken_for_a_syncs_once_the_slot_is_damaged() {
         .into_iter()
         .chain(ciphered([("cipher", common::files(base()))]));
     for (form, o) in forms {
-        for harm in ["none", "bytes", "gone"] {
+        for harm in ["none", "bytes", "gone", "older"] {
+            if harm == "older" && form != "files" {
+                continue;
+            }
             let tag = format!("{form} {harm}");
             let d = scratch("slots-word");
             let opts = Options {
@@ -3331,11 +3354,28 @@ fn a_slots_word_in_the_log_is_not_taken_for_a_syncs_once_the_slot_is_damaged() {
                     std::fs::write(&newest, b).unwrap();
                 }
                 "gone" => std::fs::remove_file(&newest).unwrap(),
+                // Both slots of a store's a release before wrote, whose open
+                // named durable what it had read and not synced.
+                "older" => {
+                    for slot in ["manifest", "manifest.alt"] {
+                        let p = d.join(slot);
+                        let mut b = std::fs::read(&p).unwrap();
+                        let at = b.len() - 16;
+                        assert_eq!(b[at..at + 4], [4, 0, 0, 0], "premise: the format's word");
+                        b[at] = 2;
+                        let crc = common::crc32c_from(0, &[&b[9..17], &b[25..]].concat());
+                        b[21..25].copy_from_slice(&crc.to_le_bytes());
+                        std::fs::write(&p, b).unwrap();
+                    }
+                }
                 _ => {}
             }
             let opened = Db::open(&d, opts);
             match harm {
-                "none" => {
+                "none" | "older" => {
+                    if harm == "older" {
+                        assert_eq!(s.lost_and_read(), [], "{tag}: read as the device holds it");
+                    }
                     let db = opened.unwrap_or_else(|e| panic!("{tag}: {e}"));
                     assert_eq!(read_vec(&db, b"k030"), [[30; 700]], "{tag}");
                     assert_eq!(read_vec(&db, b"later"), [b"synced"], "{tag}");

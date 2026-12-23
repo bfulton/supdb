@@ -467,14 +467,30 @@ fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
 fn a_run_says_where_what_no_sync_covered_begins_and_no_value_says_it() {
     let dir = fresh("run-doubt");
     let path = dir.join("direct-00000001.tmp");
-    let forged = |n: usize| -> Vec<u8> {
+    // Of a batch before it, whose CRC is not right; or, for a run of no
+    // seed, of a batch of nothing, whose CRC is right wherever it stands.
+    let forged = |n: usize, right: bool| -> Vec<u8> {
         let mut m = [0u8; DIRECT_MARK_LEN];
         m[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
-        m[12..16].copy_from_slice(&4096u32.to_le_bytes());
         m[20..24].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        if right {
+            let crc = crate::block::crc32_resume(crc32(&[]), &m[12..24]) ^ seed_crc(0);
+            m[8..12].copy_from_slice(&crc.to_le_bytes());
+        } else {
+            m[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        }
         m.repeat(n)
     };
-    for (seed, tail) in [(true, 1), (true, 5000), (true, 50_000), (false, 1)] {
+    for (seed, tail, last) in [
+        (true, 1, 20),
+        (true, 1, 10_000),
+        (true, 5000, 20),
+        // What reads as a marker costs a hash each, and no more is hashed
+        // than the file holds: the last commit's own is past that.
+        (true, 5000, 10_000),
+        (true, 50_000, 20),
+        (false, 1, 20),
+    ] {
         let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
         w.set_inline_max(1 << 14);
         w.set_marks(true);
@@ -487,11 +503,11 @@ fn a_run_says_where_what_no_sync_covered_begins_and_no_value_says_it() {
         w.mark().unwrap();
         w.sync().unwrap();
         let synced = RunWalk::BASE + w.recs_len;
-        put(&mut w, 100, b"behind the sync");
+        put(&mut w, 100, &vec![b'l'; last]);
         w.mark().unwrap();
         // Records of a commit that has no marker yet.
         for (i, _) in (0..tail).step_by(500).enumerate() {
-            put(&mut w, 101 + i as u32, &forged(tail.min(500)));
+            put(&mut w, 101 + i as u32, &forged(tail.min(500), !seed));
         }
         w.write_out().unwrap();
         drop(w);
@@ -512,12 +528,13 @@ fn a_run_says_where_what_no_sync_covered_begins_and_no_value_says_it() {
         file.extend_from_slice(&[0; 300_000]);
         std::fs::write(&path, &file).unwrap();
         // The last holds more of the values than the look reaches past.
-        let want = if seed && tail < 50_000 {
-            synced as u64
-        } else {
-            0
-        };
-        assert_eq!(RunWalk::doubted(&path).unwrap(), want, "{seed} {tail}");
+        let said = seed && tail < 50_000 && (tail, last) != (5000, 10_000);
+        let want = if said { synced as u64 } else { 0 };
+        assert_eq!(
+            RunWalk::doubted(&path).unwrap(),
+            want,
+            "{seed} {tail} {last}"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

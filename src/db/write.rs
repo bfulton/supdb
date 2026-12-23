@@ -658,8 +658,9 @@ impl Db {
     /// The slots go first, alone (`Db::drop_slots`), since they say whether
     /// the log's own words are to be taken for what a sync covered
     /// (`Wal::doubted`, `RunWalk::doubted`): `said` is what the slot taken
-    /// covers where they are, and of each file of the log and each run only what no returned sync covered
-    /// goes, with the first bytes, which are written again in place.
+    /// covers where they are, and of each file of the log and each run only
+    /// what no returned sync covered goes, with the first bytes, which are
+    /// written again in place.
     pub(super) fn drop_pages(dir: &Path, said: Option<u64>, kept: &mut Vec<String>) -> Result<()> {
         let clear = vault::under(dir).is_none();
         let names = vault::names(dir)?;
@@ -693,8 +694,9 @@ impl Db {
             } else {
                 continue;
             };
-            // The byte before the place is of the last write a sync
-            // covered, and its page the least the next one wrote.
+            // The page before the place too: a run's place is inside one,
+            // and a log's page the device holds as an earlier write left it
+            // names less than it was last written with.
             let from = from.saturating_sub(1);
             if vault::drop_pages_but(dir.join(on_disk), head, from)
                 .map_err(|e| not_taken(on_disk, &e))?
