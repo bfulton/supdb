@@ -65,10 +65,11 @@
 // it: an answer for an object of another length drops the cache and throws
 // `SupdbCacheStale`, before a byte of the answer is kept, and so does one of
 // another version than the first answer to this cache named (its `ETag`).
-// The map does not record the version, and a resumed cache asks the server
-// nothing until a page is missing: an object replaced since the session
-// before by one of the same length, under a reused name, is not seen. Only
-// inside a Web Worker, like every sync access handle.
+// The map records a hash of that version too, so a resumed cache is held to
+// the version its pages are of. It asks the server nothing until a page is
+// missing, though: under a reused name, an object replaced since the session
+// before is answered from the old one's pages until then. Only inside a Web
+// Worker, like every sync access handle.
 
 const PAGE = 1 << 16;
 
@@ -77,12 +78,27 @@ const PAGE = 1 << 16;
 const LANES = 6;
 
 // The map file, in 32-bit words of the machine's order: the page size, the
-// slot count, the object's length in two words and this magic, then for
+// slot count, the object's length in two words, its version's hash in two
+// (`versionHash`; 0 in either is no version known) and this magic, then for
 // each slot the number of the page it holds plus one, or 0 for none. The
 // magic is the head's last word and 0 is no page, so that a map cut short
 // in an empty file reads as no map, or as a map with empty slots.
-const META_MAGIC = 0x53504332; // "SPC2"
-const META_HEAD = 5;
+const META_MAGIC = 0x53504333; // "SPC3"
+const META_HEAD = 7;
+
+/// The version `v` as the two words the map keeps of it, neither of them 0:
+/// a map cut short between them says no version, and never another one.
+function versionHash(v) {
+  let a = 0x811c9dc5;
+  let b = 0x9e3779b9;
+  for (let i = 0; i < v.length; i++) {
+    const c = v.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x85ebca77);
+    b ^= b >>> 13;
+  }
+  return [a >>> 0 || 1, b >>> 0 || 1];
+}
 
 function miss(at, page) {
   const e = new Error(
@@ -247,7 +263,7 @@ export class CachedBytes {
       const bytes = new Uint8Array(this.words.byteLength);
       this.meta.read(bytes, { at: 0 });
       const w = new Uint32Array(bytes.buffer);
-      if (w[0] !== this.ps || w[1] !== this.slots || w[4] !== META_MAGIC) return false;
+      if (w[0] !== this.ps || w[1] !== this.slots || w[6] !== META_MAGIC) return false;
       this.words.set(w);
       this.length = w[2] + w[3] * 2 ** 32;
       for (let s = this.slots - 1; s >= 0; s--) {
@@ -272,7 +288,8 @@ export class CachedBytes {
     w[1] = this.slots;
     w[2] = this.length >>> 0;
     w[3] = Math.floor(this.length / 2 ** 32);
-    w[4] = META_MAGIC;
+    // `w[4]` and `w[5]` are as `resume` or `fetch` left them.
+    w[6] = META_MAGIC;
     writeWhole(this.meta, this.mapBytes, 0);
   }
 
@@ -344,13 +361,21 @@ export class CachedBytes {
     }
     // One of the same length, by the server's word.
     if (r.version != null) {
-      this.version ??= r.version;
-      if (r.version !== this.version) {
+      const w = this.words;
+      const [a, b] = versionHash(r.version);
+      // The version as this session met it, or as the map a session before
+      // left says it.
+      const other =
+        this.version === undefined ? w[4] && w[5] && (w[4] !== a || w[5] !== b) : r.version !== this.version;
+      if (other) {
         throw this.drop(
-          `its fetcher now answers for version ${r.version}, not ${this.version} (servers that ` +
-            `give one object several ETags need a fetcher with versions: false)`,
+          `its fetcher now answers for version ${r.version}, not ${this.version ?? "the one its pages are of"} ` +
+            `(servers that give one object several ETags need a fetcher with versions: false)`,
         );
       }
+      this.version = r.version;
+      w[4] = a;
+      w[5] = b;
     }
     return r;
   }
