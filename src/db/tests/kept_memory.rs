@@ -224,3 +224,90 @@ fn the_tables_after_long_values_fill_their_blocks_from_the_pool() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A batch far past the seal's size leaves a log file of its length, which
+/// is recycled with no more of it than a log grows to: the log's files, the
+/// spare among them, are back at about the seal's size once the next few
+/// have been retired.
+#[test]
+fn a_log_file_one_long_batch_left_is_recycled_at_the_seals_size() {
+    const SEAL: usize = 1 << 20;
+    let dir = scratch("kept-spare");
+    let opts = Options {
+        seal_bytes: SEAL,
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let logs = || -> Vec<u64> {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.starts_with("wal-") || n.starts_with("spare-")
+            })
+            .map(|e| e.metadata().unwrap().len())
+            .collect()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let value = |i: usize| vec![i as u8; 1_000];
+    let key = |i: usize| format!("k{:08}", (i * 7_919) % 1_000_000).into_bytes();
+    let mut n = 0;
+    let mut batch = |db: &mut Db, puts: usize| {
+        for _ in 0..puts {
+            db.put(&key(n), &value(n));
+            n += 1;
+        }
+        db.commit().unwrap();
+        n
+    };
+    batch(&mut db, 16_000);
+    let long = logs().into_iter().max().unwrap();
+    assert!(long > 12 * SEAL as u64, "premise: a long log, {long} bytes");
+    let mut spares = 0;
+    let mut wrote = 0;
+    for _ in 0..6 {
+        for _ in 0..12 {
+            wrote = batch(&mut db, 100);
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        spares += usize::from(!db.shared.spare_wal.load(AtomicOrdering::Acquire).is_null());
+    }
+    assert!(spares > 0, "premise: a file kept as the spare");
+    let now = logs();
+    assert!(
+        now.iter().sum::<u64>() <= 4 * SEAL as u64,
+        "the log's files: {now:?}"
+    );
+    db.crash();
+    let db = Db::open(&dir, Options::default()).unwrap();
+    for i in 0..wrote {
+        assert_eq!(values(&db, &key(i)), [value(i)], "key {i}");
+    }
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A spare is cut past twice the seal's size and nowhere below, so that
+/// batches that carry the log a little past its rotation cut none; and the
+/// cut leaves whole pages.
+#[test]
+fn a_spare_is_cut_past_twice_the_seals_size_and_not_before() {
+    let dir = scratch("kept-cut");
+    std::fs::create_dir_all(&dir).unwrap();
+    let seal = 3 * zselect::PAGE - 100;
+    let at = dir.join("spare-00000001");
+    for (len, left) in [
+        (seal, seal),
+        (2 * seal, 2 * seal),
+        (2 * seal + 1, 3 * zselect::PAGE),
+        (900 * seal, 3 * zselect::PAGE),
+    ] {
+        std::fs::write(&at, vec![1u8; len as usize]).unwrap();
+        maint::hold_spare(&at, seal).unwrap();
+        assert_eq!(std::fs::metadata(&at).unwrap().len(), left, "of {len}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
