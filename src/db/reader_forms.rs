@@ -1010,6 +1010,15 @@ impl Reader {
             .load(AtomicOrdering::Acquire)
     }
 
+    /// The scan snapshot published in `st`, or null: a word a publish
+    /// replaces in place, so a snapshot's handle loads it with the end of
+    /// its pin taken away (`reach`).
+    #[inline(always)]
+    pub(super) fn snap_of(&self, st: &State) -> *mut Snapshot {
+        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
+        st.snap.load(AtomicOrdering::Acquire)
+    }
+
     pub(super) fn canonical(&self, p: usize, b: usize) -> Option<&Cached> {
         debug_assert!(self.reaches(), "a form followed past the snapshot's end");
         let st = self.state();
@@ -1174,7 +1183,7 @@ impl Reader {
             return None;
         }
         let _reach = self.reach();
-        let p = self.state().snap.load(AtomicOrdering::Acquire);
+        let p = self.snap_of(self.state());
         if p.is_null() {
             return None;
         }
@@ -1199,7 +1208,7 @@ impl Reader {
         }
         let _reach = self.reach();
         let st = self.state();
-        let mut cur = st.snap.load(AtomicOrdering::Acquire);
+        let mut cur = self.snap_of(st);
         loop {
             if !cur.is_null() {
                 // SAFETY: as in `adopt_snapshot`.
@@ -2097,7 +2106,7 @@ impl Reader {
             return false;
         }
         let _reach = self.reach();
-        let p = st.snap.load(AtomicOrdering::Acquire);
+        let p = self.snap_of(st);
         // SAFETY: as in `adopt_snapshot`: published into the state this
         // handle has pinned, and freed only past every reader pinned then.
         !p.is_null() && unsafe { &*p }.frozen_copied()

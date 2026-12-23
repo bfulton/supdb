@@ -7476,8 +7476,8 @@ fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
         ),
         (
             "Readers::read_in_flight",
-            "            let e = s.epoch.load(AtomicOrdering::SeqCst);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
-            "            let e = s.epoch.load(AtomicOrdering::Relaxed);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
+            "            let e = s.epoch.load(AtomicOrdering::SeqCst);\n            e != 0\n                && e != u64::MAX",
+            "            let e = s.epoch.load(AtomicOrdering::Relaxed);\n            e != 0\n                && e != u64::MAX",
         ),
     ];
     for (scope, from, to) in swaps {

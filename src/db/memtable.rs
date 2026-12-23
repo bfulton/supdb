@@ -3915,6 +3915,14 @@ impl Readers {
         self.epoch.fetch_add(1, AtomicOrdering::SeqCst) + 1
     }
 
+    /// The epoch a thing about to be published is published at: one no
+    /// snapshot taken before this call ends at or past, so that it holds
+    /// nothing of the thing's (`Readers::close_at`), and one every reader
+    /// that finds the thing published reads, or a later one.
+    pub(super) fn birth(&self) -> u64 {
+        self.bump()
+    }
+
     /// The oldest epoch a reader that can reach something published at
     /// `born` or later is pinned at, or `u64::MAX` when none is: of what
     /// was published from `born` on, nothing retired at an epoch at or
@@ -3929,7 +3937,7 @@ impl Readers {
     /// (`Slot::upto`), which is answered: called by a snapshot once it has
     /// loaded its state, and holding nothing else. What it reaches by that
     /// state was published before it: each thing's epoch of publishing was
-    /// read before the publish (`Db::swap_state`), the publish came before
+    /// taken before the publish (`Readers::birth`), the publish came before
     /// the load that found it, and this read of the epoch comes after, so
     /// it reads that epoch or a later one.
     pub(super) fn close_at(&self, s: &Slot) -> u64 {

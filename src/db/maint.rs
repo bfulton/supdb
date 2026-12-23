@@ -1757,7 +1757,7 @@ impl Maint {
                 &self.shared.seal_counts.publishes,
                 Platform::Unread,
             )?;
-            t.born = self.shared.readers.epoch.load(AtomicOrdering::SeqCst);
+            t.born = self.shared.readers.birth();
             t.recs_bound
                 .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
             Some(std::sync::Arc::new(t))
@@ -3205,10 +3205,8 @@ impl Maint {
     /// A segment this store wrote, opened to be installed: an index its
     /// open rebuilt is counted (`Db::ord_rebuilt_at_install`).
     pub(super) fn count_install(&self, seg: &Seg) {
-        seg.born.store(
-            self.shared.readers.epoch.load(AtomicOrdering::SeqCst),
-            AtomicOrdering::Relaxed,
-        );
+        seg.born
+            .store(self.shared.readers.birth(), AtomicOrdering::Relaxed);
         if seg.ord_rebuilt {
             self.shared
                 .ord_rebuilt_at_install

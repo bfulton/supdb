@@ -91,7 +91,7 @@ impl Db {
             self.opts.block_shape(&self.shared.table_pool),
             self.opts.segment.compact_records,
         );
-        table.born = self.shared.readers.epoch.load(AtomicOrdering::SeqCst);
+        table.born = self.shared.readers.birth();
         table
             .recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);

@@ -112,7 +112,7 @@ pub(super) struct State {
     /// are keyed by, so either is rebuilt when the segments or the
     /// memtables change under it.
     pub(super) gen: u64,
-    /// The epoch before the state was published (`Db::swap_state`): a
+    /// The epoch the state was published at (`Db::swap_state`): a
     /// snapshot whose end is short of it (`Slot::upto`) holds an older
     /// state and cannot reach this one.
     pub(super) born: u64,

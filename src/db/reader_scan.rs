@@ -1427,7 +1427,7 @@ impl Reader {
             }
         }
         let _reach = self.reach();
-        let sp = st.snap.load(AtomicOrdering::Acquire);
+        let sp = self.snap_of(st);
         if !sp.is_null() && seen.snaps.insert(sp as usize) {
             // SAFETY: published into the state, which this read holds,
             // and freed only past every pinned reader.

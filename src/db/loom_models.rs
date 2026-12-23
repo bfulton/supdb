@@ -36,7 +36,7 @@ use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
 /// once a sweep has freed it.
 struct Payload {
     cell: UnsafeCell<u32>,
-    /// The epoch before it was published, as `State::born`: no word of the
+    /// The epoch it was published at, as `State::born`: no word of the
     /// model's, being written before the publish and read past it.
     born: std::sync::atomic::AtomicU64,
 }
@@ -160,9 +160,7 @@ impl World {
             read(cur);
             // As `Db::swap_state` stamps the state it publishes.
             // SAFETY: the model keeps every payload until its run ends.
-            unsafe { &*next }
-                .born
-                .store(self.readers.epoch.load(SeqCst), Relaxed);
+            unsafe { &*next }.born.store(self.readers.birth(), Relaxed);
             if publish_over(&self.state, cur, next) {
                 self.log
                     .lock()

@@ -291,6 +291,63 @@ fn what_a_snapshot_loads_was_published_before_its_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a run's table replaces in itself -- its index as it grows, its
+/// run's mapping, the blocks of its stream the file holds -- is freed under
+/// a snapshot taken before the table was made, and waits for one that holds
+/// the table.
+#[test]
+fn a_runs_table_waits_for_the_snapshots_that_hold_it() {
+    for holds in [false, true] {
+        let (dir, mut db) = fixture(
+            "ends-run",
+            Options {
+                direct_map_bytes: 16 << 10,
+                seal_bytes: 64 << 20,
+                segment: crate::SegmentOptions {
+                    write_piece: 4096,
+                    ..Default::default()
+                },
+                ..Options::default()
+            },
+        );
+        let r = db.reader().unwrap();
+        if !holds {
+            r.snapshot();
+        }
+        let mut waits = (0, 0, 0);
+        for b in 0..16u32 {
+            for k in b * 1000..(b + 1) * 1000 {
+                db.append(&k.to_be_bytes(), &[7; 250]);
+            }
+            db.commit().unwrap();
+            if holds && b == 0 {
+                r.snapshot();
+            }
+            let mem = {
+                let _op = db.op();
+                db.mem().clone()
+            };
+            let w = &mut db.wkey;
+            waits.0 = waits.0.max(mem.retired.with(w.writing(), |l| l.len()));
+            waits.1 = waits.1.max(mem.retired_runs.with(w.writing(), |l| l.len()));
+            waits.2 = waits
+                .2
+                .max(mem.vals.tail.with(w.writing(), |t| t.retired.len()));
+        }
+        assert!(db.stream_recycled() >= 2, "premise: blocks given up");
+        assert!(db.run_remaps() >= 4, "premise: the mapping replaced");
+        if holds {
+            assert!(waits.1 >= 4 && waits.2 >= 4, "{waits:?}");
+        } else {
+            // The last of each, which the commit that replaced it holds.
+            assert!(waits.0 <= 1 && waits.1 <= 1 && waits.2 <= 1, "{waits:?}");
+        }
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The forms a snapshot's state held are asked of the allocator at its
 /// release, by a store that fits no forms and so had no trim thread.
 #[test]

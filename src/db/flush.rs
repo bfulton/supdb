@@ -367,7 +367,7 @@ impl Db {
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
         t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
-        t.born = self.shared.readers.epoch.load(AtomicOrdering::SeqCst);
+        t.born = self.shared.readers.birth();
         t.recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
         // The table the writer installs for its handles, made whole here,
@@ -2000,9 +2000,9 @@ impl Db {
         cur_p: *mut State,
         p: *mut State,
     ) -> bool {
-        // Read before the publish, so that whoever loads the state reads
+        // Taken before the publish, so that whoever loads the state reads
         // this epoch or a later one after (`Readers::close_at`).
-        let born = shared.readers.epoch.load(AtomicOrdering::SeqCst);
+        let born = shared.readers.birth();
         // SAFETY: the caller's alone until the swap below publishes it.
         unsafe { (*p).born = born };
         if !publish_over(&shared.state, cur_p, p) {
