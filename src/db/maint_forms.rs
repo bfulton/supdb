@@ -43,6 +43,12 @@ impl AskRoom {
 /// (`Maint::fill_look`).
 const FILL_WAIT: u32 = 10;
 
+/// The segments a step of the controller gives an advice for a stretch of
+/// commits with no read between, and takes it back from after
+/// (`Maint::quiet_look`): a bound on what a step asks of the kernel,
+/// whatever the store holds.
+const QUIET_STEP: usize = 64;
+
 /// The form file `s`'s point reads are answered from, where one serves it.
 fn fill_form(s: &Seg, raw_gate: bool) -> Option<&zfile::ZFile> {
     s.z.get().filter(|_| s.level > 0 && !raw_gate)
@@ -388,6 +394,53 @@ impl Maint {
     pub(super) fn fill_look(&mut self) {
         if self.fill_bounded {
             self.fill_look_due();
+        }
+    }
+
+    /// A stretch of commits with no read between (`z_loading`): the segments
+    /// left the kernel's advice while it lasts, their form files with them.
+    ///
+    /// The kernel keeps no record of the use of a page mapped for reads far
+    /// apart, so what the writer brings into a full page cache pushes out
+    /// the pages the last reads wanted with those they did not, and the
+    /// first reads after the stretch take them back from the device. Under
+    /// its own advice it knows them apart, and nothing reads around a fault
+    /// in a stretch with no read.
+    ///
+    /// `QUIET_STEP` segments a step at the most, by turns over the store,
+    /// and as many put back a step once a read has come or the commits have
+    /// stopped. Where the platform
+    /// counts the page cache against a limit alone, as a fill's look is.
+    #[inline]
+    pub(super) fn quiet_look(&mut self) {
+        if self.fill_bounded && (self.z_loading || !self.quiet.is_empty()) {
+            self.quiet_step();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn quiet_step(&mut self) {
+        let _op = self.op();
+        if !self.z_loading {
+            let keep = self.quiet.len().saturating_sub(QUIET_STEP);
+            for s in self.quiet.split_off(keep) {
+                if let Some(s) = s.upgrade() {
+                    self.quiet_ends(&s);
+                }
+            }
+            return;
+        }
+        let n = self.segs().len();
+        for i in 0..n.min(QUIET_STEP) {
+            let s = self.segs()[(self.quiet_at + i) % n].clone();
+            if self.quiet_begins(&s) {
+                self.quiet.push(std::sync::Arc::downgrade(&s));
+            }
+        }
+        self.quiet_at = (self.quiet_at + QUIET_STEP) % n.max(1);
+        if self.quiet.len() > 2 * n {
+            self.quiet.retain(|s| s.strong_count() > 0);
         }
     }
 
@@ -2640,6 +2693,7 @@ impl Maint {
                 self.z_footprint(),
             )
         };
+        self.quiet_look();
         // The partitions changed since the last step (a landing, a
         // promotion, a form attached or retired): the coding's pick taken
         // again against them as they now stand (`Maint::z_repick`). A

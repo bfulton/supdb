@@ -1270,6 +1270,8 @@ impl Maint {
             fill_wait: 0,
             fill_faults: 0,
             z_loading: false,
+            quiet: Vec::new(),
+            quiet_at: 0,
             z_log_mark: 0,
             z_misfit_caches: false,
             z_past_fill: false,

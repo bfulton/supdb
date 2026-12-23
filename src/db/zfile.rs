@@ -6641,6 +6641,9 @@ pub(super) struct ZEvents {
     /// or a fill, one a segment each time (`Reader::scan_enters`,
     /// `Reader::far_again`, `Reader::advise_fill`).
     pub seg_advices: AtomicU64,
+    /// Segments left the kernel's advice for a stretch of commits with no
+    /// read between (`Maint::quiet_look`).
+    pub quiets: AtomicU64,
     /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files left for want of room.
     pub raw_rewarms: AtomicU64,

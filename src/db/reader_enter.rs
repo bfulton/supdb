@@ -1601,6 +1601,48 @@ impl Reader {
         }
     }
 
+    /// Segment `s` and its form file left the kernel's advice for a stretch
+    /// of commits with no read between (`Maint::quiet_look`): whether they
+    /// were, and `quiet_ends` is owed. Not one a scan walked or a fill
+    /// covers, which has it already.
+    pub(super) fn quiet_begins(&self, s: &Seg) -> bool {
+        let _near = self.shared.near();
+        if !advice_maps_random(self.shared.advice.load(AtomicOrdering::Relaxed))
+            || s.near.swap(true, AtomicOrdering::Relaxed)
+        {
+            return false;
+        }
+        s.blob.advise_normal();
+        if let Some(z) = s.z.get() {
+            z.advise(false);
+        }
+        zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+        zfile::ZEvents::add(&self.shared.z.quiets, 1);
+        true
+    }
+
+    /// The stretch over for `s`: advised for reads far apart again, its
+    /// form file too; or, where a phase of scans began meanwhile, listed as
+    /// one a scan walked; or left to the fill that has.
+    pub(super) fn quiet_ends(&self, s: &std::sync::Arc<Seg>) {
+        let mut near = self.shared.near();
+        let word = self.shared.advice.load(AtomicOrdering::Relaxed);
+        if word & ADVICE_FILL != 0 {
+            s.near.store(false, AtomicOrdering::Relaxed);
+            return;
+        }
+        if let Some(z) = s.z.get() {
+            z.advise(true);
+        }
+        if word & ADVICE_FAR == 0 {
+            near.push(std::sync::Arc::downgrade(s));
+            return;
+        }
+        s.near.store(false, AtomicOrdering::Relaxed);
+        s.blob.advise_random();
+        zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+    }
+
     /// A fill begun or ended (`ADVICE_FILL`): the form files, and every
     /// segment of the state, left the kernel's advice or advised for reads
     /// far apart again. By the segment work alone, which also opens every

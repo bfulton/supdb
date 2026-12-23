@@ -798,6 +798,7 @@ impl Reader {
             fills: get(&ev.fills),
             fill_ends: get(&ev.fill_ends),
             seg_advices: get(&ev.seg_advices),
+            quiets: get(&ev.quiets),
             raw_rewarms: get(&ev.raw_rewarms),
             raw_rewarm_files: get(&ev.raw_rewarm_files),
             raw_rewarm_bytes: get(&ev.raw_rewarm_bytes),

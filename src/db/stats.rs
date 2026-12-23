@@ -498,6 +498,9 @@ pub struct ZCounts {
     /// each time: by a long scan as it enters them, by the point read that
     /// ends a phase of long scans, and by a fill.
     pub seg_advices: u64,
+    /// Segments left the kernel's advice for a stretch of commits with no
+    /// read between.
+    pub quiets: u64,
     /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files short of the line left
     /// for want of room.

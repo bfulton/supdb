@@ -1488,6 +1488,11 @@ pub(super) struct Maint {
     /// table's log as the last step found it: a load, beside which one
     /// build ahead runs and not two.
     pub(super) z_loading: bool,
+    /// The segments left the kernel's advice for a stretch of commits with
+    /// no read between, and where the next step of it begins
+    /// (`Maint::quiet_look`).
+    pub(super) quiet: Vec<std::sync::Weak<Seg>>,
+    pub(super) quiet_at: usize,
     pub(super) z_log_mark: usize,
     /// Whether the misfit the model last read is the block cache's own
     /// bytes (`z_misfit_is_the_caches`): with no point read near, the
