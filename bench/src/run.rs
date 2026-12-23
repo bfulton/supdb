@@ -11327,6 +11327,29 @@ mod tests {
         assert_eq!(c.cpu[1].2, 3.0);
     }
 
+    /// A row names an arm of the roster its bound has no room for, with why,
+    /// and one it has room for not at all.
+    #[test]
+    fn a_row_names_the_arm_its_bound_has_no_room_for() {
+        let named = |limit: u64, arms: &[&str]| {
+            let arms = arms.iter().map(|a| a.to_string()).collect();
+            let mut plan = Plan::new(Scale::Ooc, arms, 3_000_000, 4);
+            plan.bottom = 3_000_000;
+            let none = PathBuf::new();
+            let bound = serde_json::json!({
+                "group": none, "parent": none, "limit": limit, "v2": true,
+            });
+            plan.bound = Some(serde_json::from_value(bound).unwrap());
+            let out = left_out(&plan);
+            let of = |o: &(String, String)| o.0 == "faster" && o.1.contains("beside its index");
+            out.iter().filter(|o| of(o)).count()
+        };
+        let there = usize::from(engines::ARMS.contains(&"faster"));
+        assert_eq!(named(256 << 20, &["supdb"]), there);
+        assert_eq!(named(5 << 30, &["supdb"]), 0);
+        assert_eq!(named(256 << 20, &["supdb", "faster"]), 0, "it is run");
+    }
+
     /// What a pass had no value for comes back with it from the run's
     /// ledger, for the row of the run that resumed it.
     #[test]

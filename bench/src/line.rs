@@ -69,8 +69,10 @@ pub struct Phase {
     /// What the engine had been asked by then.
     pub before: Asked,
     /// The most records the phase's writes were ahead of an even pace over
-    /// its length, as each commit was handed over (`Timed::paced`).
-    pub ahead: u64,
+    /// its length, as each commit was handed over: none where the phase was
+    /// held to no pace (`Timed::paced`).
+    #[serde(default)]
+    pub ahead: Option<u64>,
 }
 
 /// A stretch of a pass: a phase, or the whole of a pass of none.
@@ -80,7 +82,7 @@ pub struct Span<'a> {
     pub from: f64,
     pub to: f64,
     pub asked: Asked,
-    pub ahead: u64,
+    pub ahead: Option<u64>,
 }
 
 impl Span<'_> {
@@ -131,7 +133,7 @@ impl Line {
                 from: 0.0,
                 to: self.secs,
                 asked: self.asked,
-                ahead: 0,
+                ahead: None,
             }];
         }
         let next = self.phases.iter().skip(1).map(|p| (p.at, p.before));
@@ -238,7 +240,7 @@ impl<'a> Timed<'a> {
             name: name.into(),
             at,
             before: self.line.asked,
-            ahead: 0,
+            ahead: None,
         });
         at
     }
@@ -247,6 +249,9 @@ impl<'a> Timed<'a> {
     /// here is held to that by the clock (`Phase::ahead`).
     pub fn paced(&mut self, records: u64, secs: f64) {
         self.pace = Some((records, secs));
+        if let Some(p) = self.line.phases.last_mut() {
+            p.ahead = Some(0);
+        }
     }
 
     /// The line, its last whole second closed.
@@ -323,7 +328,7 @@ impl<'a> Timed<'a> {
         };
         let due = records as f64 * ((at - p.at) / secs).min(1.0);
         let written = self.line.asked.written() - p.before.written() + ops;
-        p.ahead = p.ahead.max(written.saturating_sub(due as u64));
+        p.ahead = p.ahead.max(Some(written.saturating_sub(due as u64)));
     }
 
     fn timed<T>(
@@ -571,7 +576,7 @@ mod tests {
         assert_eq!(spans[2].asked.commits, 2);
         assert_eq!(
             spans.iter().map(|s| s.ahead).collect::<Vec<_>>(),
-            [0, 0, 3, 0]
+            [None, Some(0), Some(3), None]
         );
         assert_eq!(spans[1].from, at);
         assert_eq!(spans[0].to, at);

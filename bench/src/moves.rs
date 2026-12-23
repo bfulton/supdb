@@ -199,11 +199,15 @@ pub(crate) fn did(l: &Line, size: u64, secs: f64) -> Result<(), String> {
         if !as_named {
             return Err(format!("{name} asked for {a:?}"));
         }
-        if s.ahead > COMMIT as u64 {
-            return Err(format!(
-                "{name} wrote {} records before their time, where a commit is {COMMIT}",
-                s.ahead
-            ));
+        match (matches!(does, Does::Grows | Does::Shrinks), s.ahead) {
+            (false, None) => {}
+            (true, Some(n)) if n <= COMMIT as u64 => {}
+            (true, Some(n)) => {
+                return Err(format!(
+                    "{name} wrote {n} records before their time, where a commit is {COMMIT}"
+                ))
+            }
+            (_, ahead) => return Err(format!("{name} was held to a pace of {ahead:?}")),
         }
         if s.secs() < secs {
             return Err(format!("{name} lasted {:.3} s of {secs}", s.secs()));
@@ -441,7 +445,7 @@ mod tests {
                     name: name.into(),
                     at: 2.0 * i as f64,
                     before: l.asked,
-                    ahead: 0,
+                    ahead: matches!(does, Does::Grows | Does::Shrinks).then_some(990),
                 });
                 let a = &mut l.asked;
                 match does {
@@ -484,11 +488,15 @@ mod tests {
         refused(&asks(1, &|a| a.puts -= 1), "grow asked for");
         refused(&asks(5, &|a| a.deletes += 1), "shrink asked for");
         refused(&asks(1, &|a| a.gets -= 9), "grow asked for");
-        let ahead = |by| move |l: &mut Line| l.phases[1].ahead = by;
+        let ahead = |by| move |l: &mut Line| l.phases[1].ahead = Some(by);
         refused(&ahead(1_001), "grow wrote 1001 records before their time");
         let mut level = good();
         ahead(1_000)(&mut level);
         assert_eq!(held(&level), Ok(()));
+        refused(
+            &|l| l.phases[5].ahead = None,
+            "shrink was held to a pace of None",
+        );
         refused(&|l| l.phases[4].at = 7.99, "scans lasted 1.990 s of 2");
         refused(&|l| l.secs = 13.9, "small-again lasted 1.900 s of 2");
         refused(&|l| l.phases[0].name = "reads".into(), "its phases are");

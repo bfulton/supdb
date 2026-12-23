@@ -766,7 +766,7 @@ pub(crate) mod tests {
                 puts: done(*at) as u64,
                 ..Asked::default()
             },
-            ahead: 0,
+            ahead: None,
         };
         r.line.phases = phases.iter().map(of).collect();
         r.line.secs = r.line.ops.len() as f64;
