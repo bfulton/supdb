@@ -454,16 +454,16 @@ impl StoreCipher {
     }
 
     /// The cipher of a store whose caller states its memory
-    /// (`Options::memory_budget`), `room` what the statement leaves the
-    /// plaintext as the store stands: the cache's room where neither a size
+    /// (`Options::memory_budget`), `room` what the statement leaves a
+    /// cache that holds so many bytes as the store stands: the cache's room where neither a size
     /// nor a room is set, and the platform is not read for it.
     #[cfg(feature = "cipher")]
     pub(crate) fn within(
         mut self,
-        room: Option<impl Fn() -> u64 + Send + Sync + 'static>,
+        room: Option<impl Fn(u64) -> u64 + Send + Sync + 'static>,
     ) -> StoreCipher {
         if let (Some(room), None, None) = (room, self.cache, &self.room) {
-            self.room = Some(Arc::new(move |_| Some(room())));
+            self.room = Some(Arc::new(move |held| Some(room(held))));
         }
         self
     }

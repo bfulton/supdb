@@ -11239,7 +11239,7 @@ pub(super) fn time_file_decodes(
 /// came: the cost gate holds the reading's work under `read_budget`
 /// (scripts/cost-hot.txt), and a second caller took the body out of line.
 /// The reading itself out of line: in a build without the `cipher`
-/// feature its one caller, `Options::platform_budget`, took it in, where
+/// feature its one caller, `StoreBytes::budget`, took it in, where
 /// the gate does not hold it.
 // The door (tests/data/door.txt): /proc and cgroup reads (G3: Memory).
 #[allow(clippy::disallowed_methods)]

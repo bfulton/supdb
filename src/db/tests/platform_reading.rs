@@ -69,3 +69,92 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Every owner of the store's memory is out of what a caller's statement
+/// leaves, by its own bytes, and what an owner takes unasked is left to it
+/// by the ones that ask: the tables' room leaves the block caches their
+/// floors, a block cache that grows leaves those and three tables, and the
+/// plaintext, which the tables do not wait for past its least, leaves both.
+#[test]
+fn every_owner_is_out_of_the_memory_stated() {
+    const MB: usize = 1 << 20;
+    const STATED: u64 = 4000 << 20;
+    const LEAVES: u64 = STATED - STATED / 20;
+    let own = std::sync::Arc::new(StoreBytes::default());
+    let opts = Options {
+        memory_budget: Some(STATED),
+        seal_room: true,
+        ..Options::default()
+    };
+    let budget = |own: &StoreBytes| own.budget(&opts, zfile::Usage::Left).unwrap();
+    assert_eq!(budget(&own).budget, LEAVES, "a store that holds nothing");
+
+    let at = AtomicOrdering::Relaxed;
+    own.tables.store(MB, at);
+    own.writers.store(2 * MB, at);
+    own.handles.store(4 * MB, at);
+    own.block_tables.store(8 << 20, at);
+    own.plaintext.store(16 << 20, at);
+    for (place, bytes) in [(0, 32 * MB), (1, 64 * MB)] {
+        let pool = blocks::BlockPool::joined(bytes, true);
+        own.keeps(place, Some(pool.clone()));
+        let src = blocks::Source::new(true, Some(pool));
+        let block = src.alloc(bytes, false).unwrap();
+        // SAFETY: this source's block of this length, read by nobody.
+        unsafe { src.free(block, bytes) };
+    }
+    let held: Vec<u64> = own.by_owner().iter().map(|(_, n)| n >> 20).collect();
+    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64]);
+    assert_eq!(budget(&own).budget, LEAVES - (127 << 20));
+
+    // The caches' floors, ten megabytes each, of which they hold two and four.
+    assert_eq!(own.cache_lack(), 0, "no block cache, no floor");
+    let _ = own.floored(&opts, 10 * MB);
+    assert_eq!(own.cache_lack(), 14 << 20);
+    assert_eq!(own.promised(5 * MB), (14 + 3 * 5 - 1) << 20);
+    own.writers.store(11 * MB, at);
+    assert_eq!(
+        own.cache_lack(),
+        6 << 20,
+        "a cache past its floor lacks none"
+    );
+    own.writers.store(2 * MB, at);
+    let given = Options {
+        scan_cache_bytes: 20 * MB,
+        ..opts.clone()
+    };
+    let _ = own.floored(&given, 0);
+    assert_eq!(own.cache_lack(), 34 << 20, "a budget given is the floor");
+    let _ = own.floored(&opts, 10 * MB);
+
+    // The tables' room: a third of what the others and the floors leave,
+    // less the step, which a first reading takes for what the others hold.
+    let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own.clone());
+    let top = |own: &StoreBytes| opts.room_top(&pool, 0, 0, 0, Platform::Unread(own));
+    let others = STATED / 20 + ((126 + 14) << 20);
+    assert_eq!(top(&own) as u64, (STATED - 2 * others) / 3);
+
+    // The plaintext past its eighth, five hundred megabytes, is no part of
+    // what the tables' room is short by.
+    own.plaintext.store(500 << 20, at);
+    let least = budget(&own);
+    own.plaintext.store(900 << 20, at);
+    let more = budget(&own);
+    assert_eq!((least.gives, more.gives), (0, 400 << 20));
+    assert_eq!(more.anon - least.anon, 400 << 20);
+    let before = top(&own);
+    own.plaintext.store(500 << 20, at);
+    assert_eq!(top(&own), before);
+
+    #[cfg(feature = "cipher")]
+    {
+        // The others hold 111 megabytes and may take 14 more unasked.
+        let room = LEAVES - ((111 + 14) << 20);
+        assert_eq!(own.plaintext_room(STATED, 700 << 20), room);
+        assert_eq!(own.plaintext.load(at), 700 << 20, "what it said it holds");
+        assert_eq!(own.plaintext_room(STATED, 3 << 20), room);
+        assert_eq!(own.plaintext.load(at), 500 << 20, "its least is its own");
+        own.tables.store(STATED as usize, at);
+        assert_eq!(own.plaintext_room(STATED, 0), STATED / 8, "and is left it");
+    }
+}

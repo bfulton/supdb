@@ -44,13 +44,141 @@ pub(super) struct CommitMark {
 /// fields are cells it alone touches, and that is the whole of what the
 /// `Sync` below asserts.
 /// The store's pool of given-back blocks, its count of its tables'
-/// bytes, as a table is made from them (`Options::block_shape`), and its
-/// room (`Room`), none where the store keeps none (`Options::seal_room`).
+/// bytes, as a table is made from them (`Options::block_shape`), its
+/// room (`Room`), none where the store keeps none (`Options::seal_room`),
+/// and what the store holds of the memory by owner.
 pub(super) type TablePool = (
     Option<std::sync::Arc<blocks::BlockPool>>,
     Option<std::sync::Arc<AtomicUsize>>,
     Option<std::sync::Arc<Room>>,
+    std::sync::Arc<StoreBytes>,
 );
+
+/// What the store holds of the process's memory, by owner: what a memory
+/// the caller stated (`Options::memory_budget`) is charged with, as the
+/// process's anonymous bytes are charged against the platform's, so that
+/// whoever takes room of it is asked for what every other owner has.
+#[derive(Default)]
+pub(super) struct StoreBytes {
+    /// The memtables' blocks, live, frozen and the seals' copies: every
+    /// table's charge (`blocks::Charge`).
+    pub(super) tables: std::sync::Arc<AtomicUsize>,
+    /// The writer's block cache (`Reader::set_cache_bytes`), which the
+    /// controller's tick gives back to the model's budget to ask whose the
+    /// misfit is (`Maint::z_misfit_is_the_caches`).
+    pub(super) writers: AtomicUsize,
+    /// The bytes every caller's handle holds in built blocks
+    /// (`Reader::set_cache_bytes`), which each one's budget is less the
+    /// others' part of (`Reader::cache_budget`).
+    pub(super) handles: AtomicUsize,
+    /// The bytes of every block table standing, the engine's and the
+    /// callers' handles' (`TableCharge`), which a caller's handle claimed
+    /// past the cache's budget does not add to (`Reader::tables_refused`).
+    pub(super) block_tables: std::sync::Arc<AtomicU64>,
+    /// Under a cipher, the files' plaintext its cache holds, as the cache
+    /// said when it last asked for its room (`StoreBytes::plaintext_room`),
+    /// and never less than the least it is given, which no other owner is
+    /// to take.
+    pub(super) plaintext: AtomicU64,
+    /// The budget a block cache has whatever else is held
+    /// (`Shared::auto_cache_bytes`, or the one given), the writer's and the
+    /// handles' together each: what the owners that grow leave them
+    /// (`StoreBytes::cache_lack`).
+    pub(super) cache_floor: AtomicUsize,
+    /// The pools of given-back blocks: the tables' and the pieces'.
+    pub(super) pools: [std::sync::OnceLock<std::sync::Arc<blocks::BlockPool>>; 2],
+}
+
+impl StoreBytes {
+    /// `pool` counted among the store's, in its place, as the open makes it.
+    pub(super) fn keeps(
+        &self,
+        place: usize,
+        pool: Option<std::sync::Arc<blocks::BlockPool>>,
+    ) -> Option<std::sync::Arc<blocks::BlockPool>> {
+        if let Some(p) = &pool {
+            let _ = self.pools[place].set(p.clone());
+        }
+        pool
+    }
+
+    /// The block cache's own budget `auto` (`Shared::auto_cache_bytes`),
+    /// said as the caches' floor where none is given.
+    pub(super) fn floored(&self, opts: &Options, auto: usize) -> AtomicUsize {
+        let floor = auto.max(opts.scan_cache_bytes);
+        self.cache_floor.store(floor, AtomicOrdering::Relaxed);
+        AtomicUsize::new(auto)
+    }
+
+    /// What each owner holds, bytes.
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 7] {
+        let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
+        let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
+        [
+            ("tables", ld(&self.tables)),
+            ("writer's blocks", ld(&self.writers)),
+            ("handles' blocks", ld(&self.handles)),
+            (
+                "block tables",
+                self.block_tables.load(AtomicOrdering::Relaxed),
+            ),
+            ("plaintext", self.plaintext.load(AtomicOrdering::Relaxed)),
+            ("tables' pool", kept(0)),
+            ("pieces' pool", kept(1)),
+        ]
+    }
+
+    /// Every owner's bytes together.
+    pub(super) fn total(&self) -> u64 {
+        self.by_owner().iter().map(|(_, n)| n).sum()
+    }
+
+    /// The memory as the store reads it: the caller's statement
+    /// (`Options::memory_budget`) where there is one, charged with what the
+    /// store holds and read from nothing, and the platform's reading
+    /// otherwise, which counts what the process holds.
+    pub(super) fn budget(&self, opts: &Options, usage: zfile::Usage) -> Option<zselect::Budget> {
+        match opts.memory_budget {
+            Some(bytes) => {
+                let plaintext = self.plaintext.load(AtomicOrdering::Relaxed);
+                Some(zselect::Budget::stated(bytes, self.total()).giving(plaintext))
+            }
+            None => zfile::read_budget(usage),
+        }
+    }
+
+    /// Under a cipher, the room of `memory` stated that its cache of
+    /// plaintext, which holds `held`, may fill (`zselect::stated_room`).
+    #[cfg(feature = "cipher")]
+    pub(super) fn plaintext_room(&self, memory: u64, held: u64) -> u64 {
+        let held = held.max(zselect::stated_least(memory));
+        self.plaintext.store(held, AtomicOrdering::Relaxed);
+        let others = self.total().saturating_sub(held) + self.cache_lack();
+        zselect::stated_room(memory, others)
+    }
+
+    /// What the two block caches may still take without asking.
+    pub(super) fn cache_lack(&self) -> u64 {
+        let floor = self.cache_floor.load(AtomicOrdering::Relaxed);
+        [&self.writers, &self.handles]
+            .map(|n| floor.saturating_sub(n.load(AtomicOrdering::Relaxed)) as u64)
+            .iter()
+            .sum()
+    }
+
+    /// What a block cache that would grow into a stated memory leaves of
+    /// it to the others: the caches' floors, and the tables that may stand
+    /// at the seal's `threshold`. The threshold and not the live table's
+    /// top, which falls as the caches take: held to the top they would take
+    /// a step more at every table, down to the floor of the tables.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn promised(&self, threshold: usize) -> u64 {
+        let tables = (threshold as u64).saturating_mul(TABLES_AT_THE_FLOORS);
+        let held = self.tables.load(AtomicOrdering::Relaxed) as u64;
+        tables.saturating_sub(held) + self.cache_lack()
+    }
+}
 
 /// The platform's budget as a caller hands it down: the one reading an
 /// open or a create takes and gives every part of itself that asks
@@ -64,8 +192,8 @@ pub(super) type TablePool = (
 pub(super) enum Platform<'a> {
     /// A reading taken by the caller, `None` where the platform gave none.
     Read(&'a Option<zselect::Budget>),
-    /// No reading in hand: whoever asks reads.
-    Unread,
+    /// No reading in hand: whoever asks reads, for a store that holds this.
+    Unread(&'a StoreBytes),
 }
 
 impl Platform<'_> {
@@ -73,18 +201,20 @@ impl Platform<'_> {
     /// `Platform::Read`: with the group's usage where the store keeps a
     /// room, whose top is the one asker of it.
     pub(super) fn read(opts: &Options) -> Option<zselect::Budget> {
-        opts.platform_budget(if opts.seal_room {
+        let usage = if opts.seal_room {
             zfile::Usage::Read
         } else {
             zfile::Usage::Left
-        })
+        };
+        // Nothing of the store's stands yet.
+        StoreBytes::default().budget(opts, usage)
     }
 
     /// The budget: the reading in hand, or one read now.
     pub(super) fn budget(self, opts: &Options) -> Option<zselect::Budget> {
         match self {
             Platform::Read(b) => *b,
-            Platform::Unread => opts.platform_budget(zfile::Usage::Left),
+            Platform::Unread(own) => own.budget(opts, zfile::Usage::Left),
         }
     }
 
@@ -93,7 +223,7 @@ impl Platform<'_> {
     pub(super) fn room(self, opts: &Options) -> Option<zselect::Budget> {
         match self {
             Platform::Read(b) => *b,
-            Platform::Unread => opts.platform_budget(zfile::Usage::Read),
+            Platform::Unread(own) => own.budget(opts, zfile::Usage::Read),
         }
     }
 }
@@ -480,7 +610,7 @@ pub(super) fn room_reread(
             shared.seal_counts.publishes.load(AtomicOrdering::Relaxed),
             pieces_standing(segs),
             // A freeze's or a landing's reading is its own, taken now.
-            Platform::Unread,
+            Platform::Unread(&shared.table_pool.3),
         );
         if top == usize::MAX {
             return;

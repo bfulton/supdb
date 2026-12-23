@@ -288,6 +288,19 @@ pub struct Options {
     /// not set) is sized by this. For a
     /// caller that knows its memory better than the platform says, and for
     /// a measurement that has to read the same in two runs.
+    ///
+    /// What the store counts of its own is held within it together: the
+    /// memtables, the block caches of the writer and of the callers'
+    /// handles with their tables, the freed blocks it keeps, and under a
+    /// cipher the files' plaintext; what those leave is for the file pages.
+    /// Three things may pass it. What no owner counts, which a twentieth is
+    /// left for: a merge's and a build's own buffers while they run, the
+    /// segments' own structures, the kernel's part. The least a store runs
+    /// with, for as long as a smaller memory is stated: three fresh
+    /// memtables, an eighth for the writer's block cache and one for the
+    /// handles' together, and under a cipher an eighth for the plaintext.
+    /// And under a cipher the plaintext, which gives way to the others at
+    /// its cache's next look, a fraction of a second behind them.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
@@ -2368,7 +2381,7 @@ pub struct Options {
     /// (`Maint::rank_before_publish`) only where a table stands to read
     /// them: not while no handle is live and either the writer has given
     /// its block forms up (`scan_forms_off_unreused`) or no block table
-    /// stands at all (`Shared::tables_bytes`), when nothing makes a table
+    /// stands at all (`StoreBytes::block_tables`), when nothing makes a table
     /// and the walks are the landing thread's time and, out of core, its
     /// faults, for nobody -- and their vectors held by pieces until the
     /// merges that retire them. A handle claimed later, or the
@@ -3539,7 +3552,12 @@ impl Options {
             None => match platform.room(self) {
                 Some(b) => (
                     b.limit,
-                    b.anon.saturating_add(b.shmem.unwrap_or(0)),
+                    b.anon
+                        .saturating_sub(b.gives)
+                        .saturating_add(match self.memory_budget {
+                            Some(_) => pool.3.cache_lack(),
+                            None => b.shmem.unwrap_or(0),
+                        }),
                     b.kernel.unwrap_or(0),
                 ),
                 None => return unread(),
@@ -4104,16 +4122,6 @@ impl Options {
     #[inline(always)]
     pub(super) fn inject(&self) -> Option<&std::sync::Arc<zfile::ZInject>> {
         None
-    }
-
-    /// The platform's memory as the store reads it: the caller's statement
-    /// (`memory_budget`) where there is one, read from nothing, and the
-    /// platform's reading otherwise.
-    pub(super) fn platform_budget(&self, usage: zfile::Usage) -> Option<zselect::Budget> {
-        match self.memory_budget {
-            Some(bytes) => Some(zselect::Budget::stated(bytes)),
-            None => zfile::read_budget(usage),
-        }
     }
 
     /// A seed for a table, or for the segments a merge or a run writes:

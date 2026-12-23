@@ -2665,6 +2665,10 @@ pub struct Budget {
     /// cache's slack: `margin`'s, or of a stated memory its twentieth
     /// (`Budget::stated`).
     pub margin: u64,
+    /// Of `anon`, what its owner gives back as the others take: of a stated
+    /// memory the files' plaintext past its least (`stated_room`), which the
+    /// tables' room is not shortened by (`Options::room_top`).
+    pub gives: u64,
 }
 
 /// A twentieth of the limit, and sixty-four mebibytes at least: what the
@@ -2673,18 +2677,20 @@ pub fn margin(limit: u64) -> u64 {
     (limit / 20).max(64 << 20)
 }
 
+/// The least of a stated memory a store's plaintext is given, and the block
+/// caches' share before they grow: an eighth.
+pub fn stated_least(memory: u64) -> u64 {
+    memory.min(i64::MAX as u64) / 8
+}
+
 /// What a stated memory (`Options::memory_budget`) leaves of itself to a
-/// store that holds its files' bytes in the process, where its tables hold
-/// `tables` of it: the statement less the twentieth left for the kernel's
-/// own (`Budget::stated`), the block cache's eighth and the tables, and an
-/// eighth at least, under which a store reads at the rate of its misses.
-pub fn stated_room(memory: u64, tables: u64) -> u64 {
-    let b = Budget::stated(memory);
-    let eighth = b.limit / 8;
-    b.budget
-        .saturating_sub(eighth)
-        .saturating_sub(tables)
-        .max(eighth)
+/// store that holds its files' bytes in the process, where its other owners
+/// hold `others` or may take it unasked: the statement less the twentieth
+/// left for the kernel's own (`Budget::stated`) and the others; and an eighth
+/// at least, under which a store reads at the rate of its misses.
+pub fn stated_room(memory: u64, others: u64) -> u64 {
+    let least = stated_least(memory);
+    Budget::stated(memory, others).budget.max(least)
 }
 
 impl Budget {
@@ -2698,22 +2704,32 @@ impl Budget {
             shmem: None,
             kernel: None,
             margin: margin(limit),
+            gives: 0,
         }
     }
 
     /// The budget of a caller who states the memory
-    /// (`Options::memory_budget`), nothing charged against it: a twentieth
-    /// left for the kernel's own and none of the margin's least, which is
-    /// for a limit the process shares with what the store does not see and
-    /// would leave a small statement no page. No statement is past what a
-    /// signed count holds, which the rooms are taken in.
-    pub fn stated(limit: u64) -> Budget {
+    /// (`Options::memory_budget`), charged with the `held` bytes the store
+    /// counts as its own: a twentieth left for the kernel's own and none of
+    /// the margin's least, which is for a limit the process shares with what
+    /// the store does not see and would leave a small statement no page. No
+    /// statement is past what a signed count holds, which the rooms are
+    /// taken in.
+    pub fn stated(limit: u64, held: u64) -> Budget {
         let limit = limit.min(i64::MAX as u64);
+        let margin = limit / 20;
         Budget {
-            budget: limit - limit / 20,
-            margin: limit / 20,
-            ..Budget::of(limit, 0, None)
+            budget: limit.saturating_sub(margin).saturating_sub(held),
+            margin,
+            kernel: Some(margin),
+            ..Budget::of(limit, held, None)
         }
+    }
+
+    /// The budget with `plaintext` of what is held the files' (`gives`).
+    pub fn giving(self, plaintext: u64) -> Budget {
+        let gives = plaintext.saturating_sub(stated_least(self.limit));
+        Budget { gives, ..self }
     }
 
     /// The budget with the group's file pages read beside it.
@@ -3283,7 +3299,7 @@ mod tests {
     #[test]
     fn a_stated_budget_leaves_room_however_large_or_small() {
         for stated in [u64::MAX, i64::MAX as u64, 1 << 40, 64 << 20, 10 << 20, 100] {
-            let b = Budget::stated(stated);
+            let b = Budget::stated(stated, 0);
             assert!(
                 i64::try_from(b.budget).is_ok_and(|n| n > 0),
                 "{stated}: {b:?}"
@@ -3291,7 +3307,7 @@ mod tests {
             assert!(b.budget >= b.limit / 20 * 19 && b.budget < b.limit, "{b:?}");
             assert_eq!((b.anon, b.refaults, b.slack()), (0, None, None));
         }
-        assert_eq!(Budget::stated(0).budget, 0);
+        assert_eq!(Budget::stated(0, 0).budget, 0);
     }
 
     #[test]
@@ -4510,7 +4526,7 @@ mod tests {
         assert_eq!(tight.held_at(100 << 20), tight.budget);
         assert_eq!(tight.held_at(900 << 20), gib - (900 << 20) - (64 << 20));
         // A stated memory leaves its twentieth there too, and no least.
-        let small = Budget::stated(40 << 20);
+        let small = Budget::stated(40 << 20, 0);
         assert_eq!(small.held_at(0), 38 << 20);
         assert_eq!(small.held_at(10 << 20), 28 << 20);
     }

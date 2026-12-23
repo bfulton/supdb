@@ -263,9 +263,9 @@ impl Db {
         // fails (`put_back`): the directory is left as the creation found
         // it, the first slot included. Ok would claim a durable store whose
         // slot's or directory's sync failed.
-        // The count of the tables' bytes, which a cipher's cache gives way to
+        // What the store holds by owner, which a cipher's cache gives way to
         // under a stated budget (`StoreCipher::within`).
-        let tables: std::sync::Arc<AtomicUsize> = Default::default();
+        let own: std::sync::Arc<StoreBytes> = Default::default();
         let mut lock = None;
         #[cfg(feature = "cipher")]
         let mut held = None;
@@ -300,7 +300,7 @@ impl Db {
                     cipher_controller(&mut opts);
                     held = Some(vault::Vault::create(
                         dir,
-                        &cipher.within(Db::stated_room(&opts, &tables)),
+                        &cipher.within(Db::stated_room(&opts, &own)),
                     )?);
                 }
             }
@@ -418,9 +418,10 @@ impl Db {
             let reading = Platform::read(&opts);
             let platform = Platform::Read(&reading);
             let block_pool: TablePool = (
-                opts.block_pool(platform),
-                Some(tables),
+                own.keeps(0, opts.block_pool(platform)),
+                Some(own.tables.clone()),
                 opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
+                own,
             );
             let mean_key_bytes = 0;
             let store_bytes = 0;
@@ -562,7 +563,7 @@ impl Db {
                 z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
                 zgate: ZGate::new(opts.zpages),
                 block_pool: block_pool.0.clone(),
-                piece_pool: opts.piece_pool(&block_pool),
+                piece_pool: block_pool.3.keeps(1, opts.piece_pool(&block_pool)),
                 table_pool: block_pool.clone(),
                 asks: AskCounts::default(),
                 run_remaps: AtomicU64::new(0),
@@ -686,16 +687,15 @@ impl Db {
                 keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, platform)),
                 frozen_bytes: AtomicU64::new(frozen_bytes),
                 seal_div: Db::seal_div_of(&opts),
-                auto_cache_bytes: AtomicUsize::new(Db::resolve_auto_cache(&opts, platform)),
-                tables_bytes: Default::default(),
-                handles_bytes: AtomicUsize::new(0),
+                auto_cache_bytes: block_pool
+                    .3
+                    .floored(&opts, Db::resolve_auto_cache(&opts, platform)),
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
                 cache_growths: AtomicU64::new(0),
                 cache_copies_grants: AtomicU64::new(0),
                 cache_copies_revokes: AtomicU64::new(0),
                 copies_stand: std::sync::atomic::AtomicBool::new(false),
-                cache_seen: AtomicUsize::new(0),
                 points_far: std::sync::atomic::AtomicBool::new(true),
                 cache_bound_any: std::sync::atomic::AtomicBool::new(false),
                 abandon_at: AtomicU64::new(u64::MAX),
@@ -1074,9 +1074,9 @@ impl Db {
             Encryption::Cipher(c) => c.expected().map(|mark| mark.seq()),
             _ => None,
         };
-        // The count of the tables' bytes, which a cipher's cache gives way to
+        // What the store holds by owner, which a cipher's cache gives way to
         // under a stated budget (`StoreCipher::within`).
-        let tables: std::sync::Arc<AtomicUsize> = Default::default();
+        let own: std::sync::Arc<StoreBytes> = Default::default();
         let held = match std::mem::take(&mut opts.encryption) {
             Encryption::None => {
                 dirkey::refuse_locked(dir)?;
@@ -1097,7 +1097,7 @@ impl Db {
                 cipher_controller(&mut opts);
                 Some(vault::Vault::open(
                     dir,
-                    &cipher.within(Db::stated_room(&opts, &tables)),
+                    &cipher.within(Db::stated_room(&opts, &own)),
                 )?)
             }
         };
@@ -1868,9 +1868,10 @@ impl Db {
         let reading = Platform::read(&opts);
         let platform = Platform::Read(&reading);
         let block_pool: TablePool = (
-            opts.block_pool(platform),
-            Some(tables),
+            own.keeps(0, opts.block_pool(platform)),
+            Some(own.tables.clone()),
             opts.room(vault::piece_standing_bytes(held.as_ref(), opts.one_file)),
+            own,
         );
         // The one writer's table whatever the store shares: the replay
         // writes through the one writer's path (`MemTable::write`), which a
@@ -2550,7 +2551,7 @@ impl Db {
             z_redrop_owe: std::sync::atomic::AtomicBool::new(false),
             zgate: ZGate::new(opts.zpages),
             block_pool: block_pool.0.clone(),
-            piece_pool: opts.piece_pool(&block_pool),
+            piece_pool: block_pool.3.keeps(1, opts.piece_pool(&block_pool)),
             table_pool: block_pool.clone(),
             asks: AskCounts::default(),
             run_remaps: AtomicU64::new(0),
@@ -2676,16 +2677,15 @@ impl Db {
             keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, platform)),
             frozen_bytes: AtomicU64::new(frozen_bytes),
             seal_div: Db::seal_div_of(&opts),
-            auto_cache_bytes: AtomicUsize::new(Db::resolve_auto_cache(&opts, platform)),
-            tables_bytes: Default::default(),
-            handles_bytes: AtomicUsize::new(0),
+            auto_cache_bytes: block_pool
+                .3
+                .floored(&opts, Db::resolve_auto_cache(&opts, platform)),
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),
             cache_copies_grants: AtomicU64::new(0),
             cache_copies_revokes: AtomicU64::new(0),
             copies_stand: std::sync::atomic::AtomicBool::new(false),
-            cache_seen: AtomicUsize::new(0),
             points_far: std::sync::atomic::AtomicBool::new(true),
             cache_bound_any: std::sync::atomic::AtomicBool::new(false),
             abandon_at: AtomicU64::new(u64::MAX),

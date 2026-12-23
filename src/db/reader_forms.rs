@@ -2302,13 +2302,6 @@ impl Reader {
     /// may be shed.
     pub(super) fn maintain_forms(&self) -> Result<()> {
         self.hold_copies_look();
-        // The cache as it stands, for the controller's tick
-        // (`Maint::z_misfit_is_the_caches`); the writer's alone.
-        if self.slot.is_none() {
-            self.shared
-                .cache_seen
-                .store(self.fs().cache_bytes.get(), AtomicOrdering::Relaxed);
-        }
         if self.settle_due(true) != Some(true) {
             return Ok(());
         }
@@ -2774,7 +2767,7 @@ impl Reader {
             .checked
             .is_none_or(|t| now.duration_since(t) >= SETTLE_ROOM_PERIOD)
         {
-            let platform = self.opts.platform_budget(zfile::Usage::Left);
+            let platform = self.shared.budget(&self.opts);
             let refaults = platform.and_then(|b| b.refaults);
             if let (Some(n), Some(n0), Some(t0)) = (refaults, r.refaults, r.checked) {
                 let (grew, over) = (n.saturating_sub(n0), now.duration_since(t0));
@@ -3150,65 +3143,45 @@ impl Reader {
             return 0;
         }
         self.shared
-            .handles_bytes
+            .own()
+            .handles
             .load(AtomicOrdering::Relaxed)
             .saturating_sub(self.fs().cache_bytes.get())
     }
 
-    /// The bytes of this handle's built blocks, and with them the count of
-    /// every caller's handle's (`Shared::handles_bytes`): moved where a
-    /// form is built, grown or shed, never by a walk.
+    /// The bytes of this handle's built blocks, and with them the store's
+    /// count of them, the callers' handles' or the engine's
+    /// (`StoreBytes::handles`, `StoreBytes::writers`): moved where a form is
+    /// built, grown or shed, never by a walk.
     #[inline(never)]
     pub(super) fn set_cache_bytes(&self, now: usize) {
         let was = self.fs().cache_bytes.replace(now);
-        if self.counted && now != was {
-            self.move_handles_bytes(was, now);
+        if now != was {
+            let own = self.shared.own();
+            let of = if self.counted {
+                &own.handles
+            } else {
+                &own.writers
+            };
+            // One add of the difference, which wraps where it is a loss.
+            of.fetch_add(now.wrapping_sub(was), AtomicOrdering::Relaxed);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn move_handles_bytes(&self, was: usize, now: usize) {
-        // One add of the difference, which wraps where it is a loss.
-        self.shared
-            .handles_bytes
-            .fetch_add(now.wrapping_sub(was), AtomicOrdering::Relaxed);
     }
 
     /// The page cache's budget as the cache's room is reckoned from it: a
-    /// test's where one has set it, and the platform's, which counts what
-    /// the process holds. Memory the caller stated
-    /// (`Options::memory_budget`) counts nothing, so what the store holds
-    /// comes out of it here: the writer's block cache and the callers'
-    /// handles', the tables that hang them, and the memtables.
+    /// test's where one has set it, and the memory's less what the store
+    /// holds (`Shared::budget`), and of one the caller stated what the
+    /// others are promised of it.
     pub(super) fn cache_page_budget(&self) -> Option<u64> {
-        if let Some(b) = self.opts.inject().and_then(|i| i.budget()) {
-            return Some(b);
+        if let Some(seam) = self.opts.inject().and_then(|i| i.budget()) {
+            return Some(seam);
         }
-        let b = self.opts.platform_budget(zfile::Usage::Left)?.budget;
-        Some(if self.opts.memory_budget.is_some() {
-            b.saturating_sub(self.held_bytes())
-        } else {
-            b
-        })
-    }
-
-    /// The store's own memory a stated budget is charged with
-    /// (`cache_page_budget`), bytes.
-    #[cold]
-    #[inline(never)]
-    fn held_bytes(&self) -> u64 {
-        let writers = if self.slot.is_none() {
-            self.fs().cache_bytes.get()
-        } else {
-            self.shared.cache_seen.load(AtomicOrdering::Relaxed)
+        let budget = self.shared.budget(&self.opts)?.budget;
+        let promised = match self.opts.memory_budget {
+            Some(_) => self.shared.own().promised(self.threshold_for(false)),
+            None => 0,
         };
-        let mem = self.shared.table_pool.1.as_ref();
-        let mem = mem.map_or(0, |t| t.load(AtomicOrdering::Relaxed));
-        writers as u64
-            + self.shared.handles_bytes.load(AtomicOrdering::Relaxed) as u64
-            + self.shared.tables_bytes.load(AtomicOrdering::Relaxed)
-            + mem as u64
+        Some(budget.saturating_sub(promised))
     }
 
     /// Whether the cache, past the store's own budget and unable to grow
@@ -5063,7 +5036,7 @@ impl Reader {
             layout: self.layout_of_seg(seg),
             blob: seg.blob.id(),
             keyseq: seg.keyseq,
-            _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
+            _charge: TableCharge::new(&self.shared.own().block_tables, nblocks),
         })
     }
 

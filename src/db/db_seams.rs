@@ -161,7 +161,7 @@ impl Reader {
     /// Whether a caller's handle claimed now keeps no block tables, and
     /// so no forms, for its life, its scans taking the merge path
     /// (`forms_off_scan`): where the tables it would make over the
-    /// partitions, beside every table standing (`Shared::tables_bytes`),
+    /// partitions, beside every table standing (`StoreBytes::block_tables`),
     /// pass the block cache's budget. Each handle makes its own, a
     /// partition at a time as its scans reach it, and their vectors stand
     /// beside every block whatever the forms hold: at thirty million keys
@@ -184,7 +184,7 @@ impl Reader {
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         let blocks: u64 = self.segs()[..np].iter().map(|s| s.blocks() as u64).sum();
-        let standing = self.shared.tables_bytes.load(AtomicOrdering::Relaxed);
+        let standing = self.shared.own().block_tables.load(AtomicOrdering::Relaxed);
         let refused = standing.saturating_add(blocks * TABLE_BYTES_A_BLOCK) > budget;
         if refused {
             self.shared
@@ -1191,7 +1191,7 @@ impl Db {
     #[doc(hidden)]
     pub fn tables_held(&self) -> (u64, u64) {
         (
-            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+            self.shared.own().block_tables.load(AtomicOrdering::Relaxed),
             self.shared.tables_refusals.load(AtomicOrdering::Relaxed),
         )
     }
@@ -1504,6 +1504,14 @@ impl Db {
         if let Some(pool) = &self.shared.table_pool.0 {
             pool.refusal.arm(roles, ways, after, times);
         }
+    }
+
+    /// A test's: what the store counts itself holding of the memory, by
+    /// owner (`StoreBytes`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn own_bytes(&self) -> Vec<(&'static str, u64)> {
+        self.shared.own().by_owner().to_vec()
     }
 
     /// A test's: the makings of this store's blocks refused so far

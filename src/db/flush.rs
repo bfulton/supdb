@@ -360,7 +360,7 @@ impl Db {
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
             &self.state().segs,
             &self.shared.seal_counts.publishes,
-            Platform::Unread,
+            Platform::Unread(&self.shared.table_pool.3),
         )?;
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
@@ -2041,15 +2041,15 @@ impl Db {
         Db::frozen_bytes_of(opts.frozen_bytes, platform.budget(opts).map(|b| b.limit))
     }
 
-    /// What a stated memory leaves a store's plaintext as its tables' count
-    /// moves (`zselect::stated_room`); none where none is stated.
+    /// What a stated memory leaves a store's plaintext beside what it holds
+    /// (`StoreBytes::plaintext_room`); none where none is stated.
     #[cfg(feature = "cipher")]
     pub(super) fn stated_room(
         opts: &Options,
-        tables: &std::sync::Arc<AtomicUsize>,
-    ) -> Option<impl Fn() -> u64 + Send + Sync + 'static> {
-        let (memory, tables) = (opts.memory_budget?, tables.clone());
-        Some(move || zselect::stated_room(memory, tables.load(AtomicOrdering::Relaxed) as u64))
+        own: &std::sync::Arc<StoreBytes>,
+    ) -> Option<impl Fn(u64) -> u64 + Send + Sync + 'static> {
+        let (memory, own) = (opts.memory_budget?, own.clone());
+        Some(move |held| own.plaintext_room(memory, held))
     }
 
     /// The memory limit of a reading of the platform, the seam's where a

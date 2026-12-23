@@ -24,7 +24,7 @@ fn the_index_population_reaches_every_index_a_table_grows() {
             index_populated: on,
             ..Options::default()
         };
-        let shape = opts.block_shape(&(None, None, None));
+        let shape = opts.block_shape(&(None, None, None, Default::default()));
         assert_eq!(shape.index_populated, on);
         let m = MemTable::new(shape).unwrap();
         assert_eq!(

@@ -9412,15 +9412,16 @@ fn a_raw_partitions_settle_files_a_key_under_the_block_its_samples_name() {
 /// Memory the caller states (`Options::memory_budget`) holds the block cache
 /// as the platform's reading would: the room the cache grows into is what the
 /// partitions, the memtables and the cache itself leave of it, so a store
-/// written until its blocks' copies pass that binds the cache inside it. 80
-/// MiB stated is 16 of page cache past the margin.
+/// written until its blocks' copies pass that binds the cache inside it. A
+/// twentieth of what is stated is the kernel's.
 #[test]
 fn the_caches_own_budget_grows_inside_the_memory_stated() {
-    const PAGES: u64 = 16 << 20;
+    const PAGES: u64 = STATED - STATED / 20;
+    const STATED: u64 = 17 << 20;
     let mut db = Db::create(
         &scratch("cache-stated"),
         Options {
-            memory_budget: Some(80 << 20),
+            memory_budget: Some(STATED),
             seal_bytes: 256 << 20,
             scan_cache_ahead: false,
             forms_settle_backlog_pct: 0,
@@ -9456,8 +9457,9 @@ fn the_caches_own_budget_grows_inside_the_memory_stated() {
             let census: BTreeMap<String, u64> = db.memory_census().into_iter().collect();
             let (forms, vectors) = (db.block_cache_bytes() as u64, db.tables_held().0);
             assert!(forms > 0 && vectors > 0 && census["mem_charged"] > 0);
+            let kept: u64 = db.own_bytes()[5..].iter().map(|(_, n)| n).sum();
             assert_eq!(
-                db.cache_page().unwrap() + forms + vectors + census["mem_charged"],
+                db.cache_page().unwrap() + forms + vectors + census["mem_charged"] + kept,
                 PAGES
             );
         }
@@ -9480,15 +9482,15 @@ fn the_caches_own_budget_grows_inside_the_memory_stated() {
 /// (`Options::memory_budget`): each grows its cache into the room the
 /// others, the memtables and the partitions leave of it, so the first few
 /// hold every form they built and are not bound by what the rest hold, and
-/// the last are bound before the whole passes it. 136 MiB stated is 72 of
-/// page cache past the margin.
+/// the last are bound before the whole passes it.
 #[test]
 fn the_handles_caches_grow_inside_the_memory_stated_together() {
-    const PAGES: usize = 72 << 20;
+    const PAGES: usize = (STATED - STATED / 20) as usize;
+    const STATED: u64 = 76 << 20;
     let mut db = Db::create(
         &scratch("handles-stated"),
         Options {
-            memory_budget: Some(136 << 20),
+            memory_budget: Some(STATED),
             seal_bytes: 256 << 20,
             scan_cache_ahead: false,
             scan_cache_copies_fit: false,

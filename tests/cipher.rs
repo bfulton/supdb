@@ -2784,6 +2784,82 @@ fn a_stride_build_holds_its_cache_and_not_its_partition() {
     form_build_rests("striderests", true);
 }
 
+/// Memory the caller states (`Options::memory_budget`) holds all the store
+/// counts as its own together (`Db::own_bytes`), in the clear and under a
+/// cipher: the memtables, the block caches of the writer and of the callers'
+/// handles, the block tables, the kept blocks and the files' plaintext, over
+/// a store past the statement whose every scan would fill the cache. Under
+/// the cipher the plaintext gives way behind the others, so the statement is
+/// waited for there, and passed until then by no more than an eighth.
+#[test]
+fn a_stated_memory_holds_every_owner_together() {
+    let _quiet = one_at_a_time();
+    const STATED: u64 = 80 << 20;
+    const KEYS: u32 = 120_000;
+    for cipher in [false, true] {
+        let what = if cipher { "cipher" } else { "clear" };
+        let dir = common::scratch_name(&format!("owners-{what}"));
+        let mut o = under(54);
+        if !cipher {
+            o.encryption = Encryption::None;
+        }
+        o.memory_budget = Some(STATED);
+        o.seal_bytes = 8 << 20;
+        let mut db = Db::create(&dir, o).unwrap();
+        let mut x = 0x0B17u64;
+        let mut value = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                    (x >> 40) as u8
+                })
+                .collect()
+        };
+        let key = |i: u32| format!("key-{i:08}").into_bytes();
+        for i in 0..KEYS {
+            db.append(&key(i), &value(1024));
+            if i % 1_000 == 0 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let sum = |db: &Db| db.own_bytes().iter().map(|(_, n)| n).sum::<u64>();
+        let most = STATED + if cipher { STATED / 8 } else { 0 };
+        let look = |db: &Db, at: &str| {
+            assert!(
+                sum(db) <= most,
+                "{what}, {at}: {:?} under {STATED}",
+                db.own_bytes()
+            );
+        };
+        let standing = db.reader().unwrap();
+        for round in 0..5 {
+            for i in (round % 3..KEYS).step_by(3) {
+                db.append(&key(i), &value(200));
+                if i % 999 < 3 {
+                    db.commit().unwrap();
+                    look(&db, "a commit");
+                }
+            }
+            db.commit().unwrap();
+            let n = db.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap();
+            assert_eq!(n, KEYS as usize);
+            look(&db, "the writer's scan");
+            for r in [&standing, &db.reader().unwrap()] {
+                let got = r.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap();
+                assert_eq!(got, n);
+                look(&db, "a handle's scan");
+            }
+            common::wait_for("the store within what was stated", || sum(&db) <= STATED);
+        }
+        drop(standing);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The memory a caller states (`Options::memory_budget`) is the plaintext
 /// cache's too, where the cipher names no size: the cache holds what the
 /// statement leaves, and less as the store's tables fill. The same store

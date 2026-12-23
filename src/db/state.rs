@@ -1272,14 +1272,6 @@ pub(super) struct Shared {
     /// The block cache's automatic budget as resolved against `mem_limit`
     /// (`Options::scan_cache_auto`), zero for none.
     pub(super) auto_cache_bytes: AtomicUsize,
-    /// The bytes of every handle's block tables' per-block vectors
-    /// (`TableCharge`), which a caller's handle claimed past the cache's
-    /// budget does not add to (`Reader::tables_refused`).
-    pub(super) tables_bytes: std::sync::Arc<AtomicU64>,
-    /// The bytes every caller's handle holds in built blocks
-    /// (`Reader::set_cache_bytes`), which each one's budget is less the
-    /// others' part of (`Reader::cache_budget`).
-    pub(super) handles_bytes: AtomicUsize,
     /// Caller's handles claimed with no block tables (`tables_refused`).
     pub(super) tables_refusals: AtomicU64,
     /// The times a handle's automatic budget bound.
@@ -1298,11 +1290,6 @@ pub(super) struct Shared {
     /// work's look at the heads,
     /// which cannot read the writer's own record of it.
     pub(super) copies_stand: std::sync::atomic::AtomicBool,
-    /// The writer's block cache, bytes, as its last commit's maintenance
-    /// counted it (`Reader::maintain_forms`): what the controller's tick
-    /// gives back to the model's budget to ask whose the misfit is
-    /// (`Maint::z_misfit_is_the_caches`).
-    pub(super) cache_seen: AtomicUsize,
     /// Whether the store reads as far from point reads: none in its life,
     /// or two stores' worth of writes since the last, as scans are read
     /// (`reads_around`). Published by the writer's commit
@@ -2186,6 +2173,17 @@ impl Drop for Shared {
 }
 
 impl Shared {
+    /// The memory as the store reads it now (`StoreBytes::budget`).
+    pub(super) fn budget(&self, opts: &Options) -> Option<zselect::Budget> {
+        self.table_pool.3.budget(opts, zfile::Usage::Left)
+    }
+
+    /// What the store holds of the memory, by owner.
+    #[inline(always)]
+    pub(super) fn own(&self) -> &StoreBytes {
+        &self.table_pool.3
+    }
+
     /// A test's (`twin_next_merge`): the id a merge output is named by,
     /// the output's own or, where the test asked for the twin, the one
     /// before it's.

@@ -1669,7 +1669,7 @@ impl Maint {
                 // out.
                 &segs,
                 &self.shared.seal_counts.publishes,
-                Platform::Unread,
+                Platform::Unread(&self.shared.table_pool.3),
             )?;
             t.recs_bound
                 .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
@@ -1821,7 +1821,7 @@ impl Maint {
             // shuffled load ends in.
             if self.opts.land_bounds_read
                 && (self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
-                    || self.shared.tables_bytes.load(AtomicOrdering::Relaxed) == 0)
+                    || self.shared.own().block_tables.load(AtomicOrdering::Relaxed) == 0)
                 && self.shared.table_handles.load(AtomicOrdering::Relaxed) == 0
             {
                 self.shared

@@ -1107,8 +1107,8 @@ impl Maint {
         let (budget, slack) = match inject.as_ref().and_then(|i| i.budget()) {
             Some(b) => (Some(b), inject.as_ref().and_then(|i| i.slack())),
             None => self
-                .opts
-                .platform_budget(zfile::Usage::Left)
+                .shared
+                .budget(&self.opts)
                 .map_or((None, None), |b| (Some(b.budget), b.slack())),
         };
         struct Part {
@@ -1807,10 +1807,7 @@ impl Maint {
                 .iter()
                 .map(|(_, r, b)| format!("{:.2}/{}", r, b >> 20))
                 .collect();
-            let slack = self
-                .opts
-                .platform_budget(zfile::Usage::Left)
-                .and_then(|b| b.slack());
+            let slack = self.shared.budget(&self.opts).and_then(|b| b.slack());
             eprintln!(
                 "zrewarm t={:.1} files {} line {line} of_all {:.3}/{} other_mb {:.1} life {life} room_mb {} resident {}",
                 now.as_secs_f64(),
@@ -1918,7 +1915,7 @@ impl Maint {
     /// room for the copies without one, and the same misfit. Asked where
     /// the model is read, once a second, with the populations it read.
     pub(super) fn z_misfit_is_the_caches(&self, budget: u64) -> bool {
-        let cache = self.shared.cache_seen.load(AtomicOrdering::Relaxed) as u64;
+        let cache = self.shared.own().writers.load(AtomicOrdering::Relaxed) as u64;
         let z = &self.shared.z;
         let hash = z.model_hash.load(AtomicOrdering::Relaxed);
         let records = z.model_records.load(AtomicOrdering::Relaxed);
@@ -1933,10 +1930,7 @@ impl Maint {
         let inject = self.opts.inject();
         match inject.and_then(|i| i.budget()) {
             Some(_) => inject.and_then(|i| i.slack()),
-            None => self
-                .opts
-                .platform_budget(zfile::Usage::Left)
-                .and_then(|b| b.slack()),
+            None => self.shared.budget(&self.opts).and_then(|b| b.slack()),
         }
     }
 
@@ -3776,7 +3770,7 @@ impl Maint {
         if let Some(b) = self.opts.inject().and_then(|i| i.budget()) {
             return Some(b);
         }
-        let b = self.opts.platform_budget(zfile::Usage::Left)?;
+        let b = self.shared.budget(&self.opts)?;
         let peak = self.z_anon_note(b.anon);
         Some(if self.opts.zpages_stride_convert {
             b.held_at(peak)
@@ -4277,11 +4271,8 @@ impl Maint {
             self.z_land_read = Some(now);
             zfile::ZEvents::add(&self.shared.z.land_budget_reads, 1);
         }
-        let Some(budget) = injected.or_else(|| {
-            self.opts
-                .platform_budget(zfile::Usage::Left)
-                .map(|b| b.budget)
-        }) else {
+        let Some(budget) = injected.or_else(|| self.shared.budget(&self.opts).map(|b| b.budget))
+        else {
             self.z_land_due = false;
             return;
         };
@@ -4490,10 +4481,7 @@ impl Maint {
         let refaults = match inject.as_ref().and_then(|i| i.refault_rate()) {
             Some(rate) => Some((rate * zselect::CENSUS_INTERVAL.as_secs_f64()).round() as u64),
             None => {
-                let r = self
-                    .opts
-                    .platform_budget(zfile::Usage::Left)
-                    .and_then(|b| b.refaults);
+                let r = self.shared.budget(&self.opts).and_then(|b| b.refaults);
                 let delta = match (r, self.z_census_refaults) {
                     (Some(r), Some(r0)) => Some(r.saturating_sub(r0)),
                     (Some(_), None) => Some(0),
@@ -4579,11 +4567,10 @@ impl Maint {
     /// The budget the model prices against: the seam's where a test has set
     /// one, else the platform's (`zfile::read_budget`), else none.
     pub(super) fn z_budget(&self) -> Option<u64> {
-        self.opts.inject().and_then(|i| i.budget()).or_else(|| {
-            self.opts
-                .platform_budget(zfile::Usage::Left)
-                .map(|b| b.budget)
-        })
+        self.opts
+            .inject()
+            .and_then(|i| i.budget())
+            .or_else(|| self.shared.budget(&self.opts).map(|b| b.budget))
     }
 
     /// The memory limit of a reading (`Db::limit_of`), followed where it is
@@ -4611,7 +4598,7 @@ impl Maint {
             return;
         }
         self.limit_looked = Some(now);
-        let platform = self.opts.platform_budget(zfile::Usage::Left);
+        let platform = self.shared.budget(&self.opts);
         self.limit_note(platform.as_ref());
     }
 
@@ -4621,7 +4608,7 @@ impl Maint {
     /// where the platform gives no budget.
     pub(super) fn z_model(&mut self, now: std::time::Duration) -> Option<zselect::Model> {
         let inject = self.opts.inject().cloned();
-        let platform = self.opts.platform_budget(zfile::Usage::Left);
+        let platform = self.shared.budget(&self.opts);
         if let Some(b) = &platform {
             self.z_anon_note(b.anon);
         }
