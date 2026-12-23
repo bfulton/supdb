@@ -561,11 +561,11 @@ fn a_freeze_settles_its_table_only_once_an_overwrite_in_flight_is_through() {
 /// A hold's microseconds past every test's end: one that is lifted.
 const HELD: u64 = 600_000_000;
 
-/// The writer's flush beside a write that is held: it has not returned
-/// while the write is, and does once `release` has let the write go. The
-/// freeze is seen to come to its wait for the writers first, by the grace's
-/// hold there; the sleep after it is for a flush that waits for nobody to
-/// return in, and one that waits is never failed by it.
+/// The writer's flush beside a write that is held: it comes to wait for the
+/// write, has not returned while the write is held, and does once `release`
+/// has let the write go. A flush that waits for nobody returns, which ends
+/// the wait for it to come to one. The grace's hold is what clears the word
+/// of a wait before this one.
 fn flush_waits_for(
     db: &mut Db,
     gate: supdb::Reader,
@@ -586,7 +586,10 @@ fn flush_waits_for(
                 gate.shared_grace_holding()
             });
             gate.release_shared_grace();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            wait_for(
+                "the freeze to wait for the write, or the flush to return",
+                || gate.shared_grace_waits() || back.load(SeqCst),
+            );
             assert!(!back.load(SeqCst), "the flush did not wait for {what}");
         });
         db.flush().unwrap();
@@ -2476,6 +2479,125 @@ fn a_flush_inside_an_rmws_closure_seals_its_put() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A closure that panics inside another's, the panic caught there, leaves
+/// both puts made and both keys free to the outer closure.
+#[test]
+fn a_panic_out_of_an_inner_rmw_leaves_both_puts_and_both_keys_free() {
+    let _w = Watchdog::arm_for(20, "a write waited for its own thread's");
+    let d = scratch("rmw-nested-panic");
+    let mut db = Db::create(&d, options(256 << 10)).unwrap();
+    let (a, b, c) = (
+        db.reader().unwrap(),
+        db.reader().unwrap(),
+        db.reader().unwrap(),
+    );
+    assert!(a.put(b"outer", b"aaaa").unwrap());
+    assert!(a.put(b"inner", b"bbbb").unwrap());
+    assert!(a
+        .rmw(b"outer", b"AAAA", |_| {
+            let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                b.rmw(b"inner", b"BBBB", |_| {
+                    std::panic::resume_unwind(Box::new(()))
+                })
+            }));
+            assert!(inner.is_err());
+            assert_eq!(handle_values(&c, b"inner"), vec![b"BBBB".to_vec()]);
+            assert_eq!(handle_values(&c, b"outer"), vec![b"AAAA".to_vec()]);
+            assert!(c.put(b"inner", b"free").unwrap());
+            assert!(c.append(b"outer", b"more").unwrap());
+            db.flush().unwrap();
+        })
+        .unwrap());
+    db.flush().unwrap();
+    assert_eq!(
+        values(&db, b"outer"),
+        vec![b"AAAA".to_vec(), b"more".to_vec()]
+    );
+    assert_eq!(values(&db, b"inner"), vec![b"free".to_vec()]);
+    drop((a, b, c, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A commit asked from inside a read-modify-write's closure, the table
+/// full, freezes it with the put the closure runs behind, and a write the
+/// full table refused lands there and then.
+#[test]
+fn a_commit_inside_an_rmws_closure_makes_room_in_a_full_table() {
+    let d = scratch("rmw-commit");
+    let mut db = Db::create(&d, options(64 << 10)).unwrap();
+    let (r, w) = (db.reader().unwrap(), db.reader().unwrap());
+    assert!(r.put(b"k", b"aaaa").unwrap());
+    let mut n = 0;
+    while w.put(&own_key(0, n), &[7; 100]).unwrap() {
+        n += 1;
+    }
+    let mut ran = 0;
+    assert!(r
+        .rmw(b"k", b"bbbb", |_| {
+            ran += 1;
+            assert!(
+                !w.put(&own_key(0, n), &[7; 100]).unwrap(),
+                "the table is full"
+            );
+            db.commit().unwrap();
+            assert!(
+                w.put(&own_key(0, n), &[7; 100]).unwrap(),
+                "in the table made since"
+            );
+        })
+        .unwrap());
+    assert_eq!(ran, 1);
+    db.close().unwrap();
+    let db = Db::open(&d, options(64 << 10)).unwrap();
+    assert_eq!(values(&db, b"k"), vec![b"bbbb".to_vec()]);
+    for i in 0..=n {
+        assert_eq!(
+            values(&db, &own_key(0, i)),
+            vec![vec![7; 100]],
+            "{i} of {n}"
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A close beside the first write of a table waits for it: the table reads
+/// empty until the write lands, and what the write answered is in the
+/// store that opens after.
+#[test]
+fn a_close_waits_out_the_first_write_of_an_empty_table() {
+    let _w = Watchdog::arm_for(20, "a close beside a held write never ended");
+    let d = scratch("close-first-write");
+    let mut db = Db::create(&d, options(256 << 10)).unwrap();
+    let r = db.reader().unwrap();
+    // A handle on the list of those that write, and its table sealed.
+    assert!(r.put(b"before", b"0").unwrap());
+    db.flush().unwrap();
+    assert_eq!(db.unsealed_keys(), 0, "the live table is empty");
+    let gate = db.reader().unwrap();
+    db.hold_shared_grace(true);
+    db.hold_shared_writes(HELD);
+    std::thread::scope(|s| {
+        let held = s.spawn(move || r.put(b"first", b"landed"));
+        wait_for("the write to be held", || db.shared_writes_held() > 0);
+        s.spawn(move || {
+            let _go = OnDrop(|| {
+                gate.release_shared_grace();
+                gate.release_shared_writes();
+            });
+            wait_for("the close to come to the writers", || {
+                gate.shared_grace_holding()
+            });
+        });
+        db.close().unwrap();
+        assert!(held.join().unwrap().unwrap(), "the write had read it open");
+    });
+    let db = Db::open(&d, options(256 << 10)).unwrap();
+    assert_eq!(values(&db, b"first"), vec![b"landed".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Handles that take a snapshot and let it go between their writes lose no

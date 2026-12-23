@@ -2534,3 +2534,79 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
         );
     }
 }
+
+/// The writer's commits inside a read-modify-write's closure do as any do,
+/// however much of the writer's own work they find to leave the shared table
+/// for: they stand, and so do the put the closure runs behind and the first
+/// commit after it.
+#[test]
+fn commits_inside_an_rmws_closure_lose_nothing() {
+    let d = common::scratch("rmw-look");
+    let mut db = Db::create(&d, options()).unwrap();
+    db.put(b"a", b"0");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    while !r.put(b"held", b"before").unwrap() {
+        db.commit().unwrap();
+    }
+    let mut ran = 0;
+    assert!(r
+        .rmw(b"held", b"landed", |_| {
+            ran += 1;
+            for i in 0..50 {
+                // One key over again: work that pays for a leave, in a
+                // table that grows by none of it.
+                db.put(b"writer", &key(i));
+                db.commit().unwrap_or_else(|e| panic!("commit {i}: {e}"));
+            }
+        })
+        .unwrap());
+    assert_eq!(ran, 1);
+    db.commit().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&d, options()).unwrap();
+    assert_eq!(values(&db, b"held"), vec![b"landed".to_vec()]);
+    assert_eq!(values(&db, b"writer"), vec![key(49)]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A table the handles' scans closed inside a read-modify-write's closure
+/// is replaced by the commit asked there, with the put the closure runs
+/// behind in what it freezes.
+#[test]
+fn a_commit_inside_an_rmws_closure_replaces_a_table_a_scan_closed() {
+    let d = common::scratch("rmw-scan-closed");
+    let mut db = Db::create(&d, options()).unwrap();
+    db.put(b"a", b"0");
+    db.commit().unwrap();
+    let (r, w) = (db.reader().unwrap(), db.reader().unwrap());
+    while !r.put(b"held", b"before").unwrap() {
+        db.commit().unwrap();
+    }
+    let mut ran = 0;
+    assert!(r
+        .rmw(b"held", b"landed", |_| {
+            ran += 1;
+            let mut scans = 0;
+            while w.put(b"other", b"x").unwrap() {
+                assert!(scans < 100, "the scans never closed the table");
+                for _ in 0..8 {
+                    w.scan(b"", 50, kv(&mut |_, _| {})).unwrap();
+                }
+                scans += 1;
+            }
+            db.commit().unwrap();
+        })
+        .unwrap());
+    assert_eq!(ran, 1);
+    let mut commits = 0;
+    while !w.put(b"after", b"x").unwrap() {
+        assert!(commits < 3, "no commit made the handle a table");
+        db.commit().unwrap();
+        commits += 1;
+    }
+    assert_eq!(values(&db, b"held"), vec![b"landed".to_vec()]);
+    drop((r, w, db));
+    let _ = std::fs::remove_dir_all(&d);
+}

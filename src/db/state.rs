@@ -1015,7 +1015,9 @@ pub(super) struct Shared {
     pub(super) shared_writes_held: AtomicU64,
     /// A test's: a freeze's grace held between its read of the writers' list
     /// and its reads of their slots, for as long as bit 0 stands
-    /// (`Db::hold_shared_grace`); bit 1 says the grace is waiting there.
+    /// (`Db::hold_shared_grace`); bit 1 says the grace is waiting there,
+    /// and bit 6 that a grace since has come to wait for a write in flight
+    /// (`Reader::shared_grace_waits`).
     pub(super) shared_grace_hold: std::sync::atomic::AtomicU8,
     /// Whether the writer keeps no block forms just now
     /// (`Options::scan_forms_off_unreused`), mirrored where the segment

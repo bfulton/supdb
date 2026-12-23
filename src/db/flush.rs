@@ -1958,9 +1958,9 @@ impl Db {
     /// refused (`Reader::no_table`), whether the live table is a shared
     /// one, closed here, or the one writer's. The flag is stored before
     /// the table is closed, for a write that reads it closed to read. A
-    /// write that read it open is not waited for: a close waits for it
-    /// (`close_shared`), and a drop or a crash, which keeps nothing of it,
-    /// does not.
+    /// write that read it open is not waited for: a close waits for it in
+    /// its flush's freeze (`close_shared`), and a drop or a crash, which
+    /// keeps nothing of it, does not.
     pub(super) fn end_writes(&self) {
         self.shared.ended.store(true, AtomicOrdering::SeqCst);
         let mem = self.mem();
@@ -1991,7 +1991,7 @@ impl Db {
             while hold.load(AtomicOrdering::Acquire) & 1 != 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            hold.fetch_and(!2, AtomicOrdering::AcqRel);
+            hold.fetch_and(!(2 | 64), AtomicOrdering::AcqRel);
         }
         let rd = &self.shared.readers;
         rd.bump();
@@ -2006,6 +2006,9 @@ impl Db {
                 if spins < 64 {
                     std::hint::spin_loop();
                 } else {
+                    if spins == 64 {
+                        hold.fetch_or(64, AtomicOrdering::AcqRel);
+                    }
                     std::thread::yield_now();
                 }
             }

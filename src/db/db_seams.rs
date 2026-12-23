@@ -2815,10 +2815,10 @@ impl Db {
             // the writer's own included.
             let _op = self.op();
             self.commit_staged()?;
+            // The live table closed, the flush freezes it whatever it holds
+            // (`seal_live`), and the freeze waits out the handles' writes in
+            // flight: what one answered is in what the flush seals.
             self.end_writes();
-            // The handles' writes in flight are waited out of the live
-            // table, so that what one answered is in what the flush seals.
-            self.close_shared(self.mem());
         }
         self.flush()?;
         // A flush is answered before the slot's fdatasync and the WAL's
