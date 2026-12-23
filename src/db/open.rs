@@ -2414,15 +2414,19 @@ impl Db {
         // under the link it had, the commits this life synced in it were
         // refused at the open after as another history's.
         let after = links.get(live_wal).copied().flatten();
+        // What the life's first page header names: every commit replayed,
+        // where a sync this open issued covers each file they were read
+        // from, and otherwise what the headers and the slot say already.
+        // Left at those where the open had synced the rest, a store of
+        // one commit a life never named one, and a record lost before its
+        // last read as the log's end.
+        let known = if loose_wals.is_empty() && settled {
+            from
+        } else {
+            named.max(sealed)
+        };
         let mut wal = Wal::open_append(
-            &wal_path,
-            wal_id,
-            from,
-            kind,
-            settled,
-            named.max(sealed),
-            after,
-            valid_len,
+            &wal_path, wal_id, from, kind, settled, known, after, valid_len,
         )?;
         if let Some((cap, frames)) = wal_hold(&opts) {
             wal.set_hold(cap, frames);

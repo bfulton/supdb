@@ -17782,6 +17782,34 @@ fn a_changed_bit_in_a_logs_first_bytes_loses_no_commit() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Lives of one commit and of several, each left without a close: damage to
+/// any commit but the store's last is refused at the open.
+/// The first page header a life writes names every commit its open replayed
+/// and synced; it named what the headers before it did, so a store of one
+/// commit a life had no commit named, and one bit in the first record
+/// opened it empty.
+#[test]
+fn a_commit_of_a_life_with_no_close_is_named_by_the_life_after() {
+    use common::MidLife::*;
+    let opts = |recycle_wal: bool, one_file: bool| Options {
+        sync: SyncPolicy::Always,
+        direct_ingest: false,
+        seal_rotates_wal: true,
+        recycle_wal,
+        one_file,
+        ..base()
+    };
+    let files = || opts(false, false);
+    let one = || opts(false, true);
+    let recycled = || opts(true, false);
+    common::lives_in_a_log("lives-drop", &files, (30, 1), false, Commits);
+    common::lives_in_a_log("lives-kill", &files, (30, 1), true, Commits);
+    common::lives_in_a_log("lives-one", &one, (10, 1), true, Commits);
+    common::lives_in_a_log("lives-rotated", &files, (10, 1), true, Rotates);
+    common::lives_in_a_log("lives-recycled", &recycled, (10, 1), true, Recycles);
+    common::lives_in_a_log("lives-longer", &files, (4, 4), false, Commits);
+}
+
 /// The pause a live store's copy is taken under (`copy_live`): while the
 /// segment work is paused nothing lands, so a merge let go under it
 /// finishes and waits, its slot unwritten and its inputs in place, and it
