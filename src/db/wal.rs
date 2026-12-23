@@ -764,20 +764,6 @@ pub(super) fn wal_kind_named(head: &[u8; 7], header: &[u8]) -> Option<u8> {
 /// on every block device; a filesystem's block is a whole number of them.
 pub(super) const WAL_LOST_SECTOR: usize = 512;
 
-/// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
-/// all through where shorter: the first page of a file no fdatasync ever
-/// covered, lost by a power cut that kept the file's size -- a store just
-/// created, a file a rotation began, a log under a direct run whose own
-/// file was synced at every commit -- which is a log with nothing in it.
-/// No write puts zeroes there, plain or sealed, and an fdatasync covers
-/// the header with the frames, so no frame behind such a sector was ever
-/// acknowledged. A zero header over a first sector that holds anything
-/// else is not a lost page, and stays refused as a header that is not a
-/// log's. A file `Options::recycle_wal` writes through to its length
-/// before its first use was synced with its header, so a crash leaves it
-/// whole there, and so does a recycled file's header, rewritten in place
-/// over one an earlier life synced; a file the open itself begins is not
-/// written through, and reads by this rule as any fresh file does.
 /// Whether a log file of id `id` whose first sector is zeroes holds a commit
 /// frame that verifies anywhere behind it (`wal_head_lost`): a power cut
 /// that kept a page of frames no sync covered leaves one, and so does
@@ -838,6 +824,20 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     Ok(n)
 }
 
+/// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
+/// all through where shorter: the first page of a file no fdatasync ever
+/// covered, lost by a power cut that kept the file's size -- a store just
+/// created, a file a rotation began, a log under a direct run whose own
+/// file was synced at every commit -- which is a log with nothing in it.
+/// No write puts zeroes there, plain or sealed, and an fdatasync covers
+/// the header with the frames, so no frame behind such a sector was ever
+/// acknowledged. A zero header over a first sector that holds anything
+/// else is not a lost page, and stays refused as a header that is not a
+/// log's. A file `Options::recycle_wal` writes through to its length
+/// before its first use was synced with its header, so a crash leaves it
+/// whole there, and so does a recycled file's header, rewritten in place
+/// over one an earlier life synced; a file the open itself begins is not
+/// written through, and reads by this rule as any fresh file does.
 pub(super) fn wal_head_lost(buf: &[u8]) -> bool {
     buf[..buf.len().min(WAL_LOST_SECTOR)]
         .iter()
@@ -2330,6 +2330,32 @@ impl Wal {
             "the page kept is the file's"
         );
         Some((from, wal_page_header(self.id, at / WAL_PAGE, self.durable)))
+    }
+
+    /// The header of the file's last page written again to name `covered`,
+    /// the sequence a slot on the device covers (`Shared::log_covered`),
+    /// where nothing the file holds was synced past it: the commits below
+    /// it whose frames this log dropped or never took are in segments that
+    /// slot names, and an open that passes the slot over, damaged, finds
+    /// here that they were on the device (`Wal::durable_named`). The header
+    /// alone, over itself, as a write that rides lays it (`Wal::ride`), and
+    /// behind no sync of its own: it is written once the slot is durable,
+    /// and a power cut that takes it back leaves one that names less.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn name_covered(&mut self, covered: u64) -> Result<()> {
+        if self.paged {
+            let page = (self.written - 1) / WAL_PAGE;
+            let h = wal_page_header(self.id, page, covered);
+            let from = wal_page_from(page * WAL_PAGE, self.head);
+            self.file.write_all_at(&h, from)?;
+            if !self.written.is_multiple_of(WAL_PAGE) {
+                self.tail[..WAL_PAGE_HEAD].copy_from_slice(&h);
+                self.named = (page, covered);
+            }
+        }
+        self.durable = covered;
+        Ok(())
     }
 
     /// The page of the file's end read from the file, after a failed write

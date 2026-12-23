@@ -275,7 +275,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 3. `format` must be 2, 3, 4 or 5 in every valid slot. Formats 3 and 5 are a store in one file and need a table.
 4. If the first slot has pending names and they do not all read back whole, it is passed over for the next. A pending segment reads back whole when all of these hold: it is in the directory, it opens (section 6.1) with its key section's checksum row verified (section 6.10), its superblock flag bit 0 is clear, and every block's CRC verifies over a walk of every record. A pending segment that carries superblock flags this release does not know refuses the store.
 5. With no valid slot, the open fails with the torn slot's error. A store with no slot at all is refused.
-6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses.
+6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses. A creation's slot, of `seq` 0, needs `wal-00000000` where any later `wal-` file is in the directory.
 7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Otherwise the open refuses.
 
 Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
@@ -344,8 +344,10 @@ Page header:
 | Offset | Size | Type | Field | Value |
 |---|---|---|---|---|
 | 0 | 4 | bytes | magic | `"SUPG"` |
-| 4 | 8 | u64 | `durable` | Every commit with a sequence below this was on the device when the header was written. |
+| 4 | 8 | u64 | `durable` | Every commit with a sequence below this was on the device when the header was written, in the log or in a segment a slot on the device names. |
 | 12 | 4 | u32 | `check` | `crc32c(magic ‖ durable as u64 ‖ id as u64 ‖ page_index as u64) ^ wal_seed(id)`, where `page_index` = the header's page number (0 for the header at offset 8). |
+
+The header of the last page is written again in place, alone or with the write that begins in its page, to name more.
 
 The frame walk does not read page headers. It skips them by position. Their only use is the open's check that no header that verifies names a `durable` past the history the walk reached (section 5.6).
 

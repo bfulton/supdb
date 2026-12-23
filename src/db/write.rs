@@ -269,8 +269,24 @@ impl Db {
     /// and that slot needs a later one, so where the file is gone a newer
     /// slot retired it and the open is falling back past that slot's
     /// writes, which no log holds now. Refused with every file as found.
-    pub(super) fn log_refusal(dir: &Path, slot: &str, needs_log: u64) -> Result<()> {
-        if needs_log == 0 {
+    ///
+    /// A slot that names no log file needs none, but for a creation's, of
+    /// sequence 0: the store's first log file and that slot are behind one
+    /// barrier, made before the creation returns and before any later log
+    /// file is, so a later one listed (`listed`) with the first gone says
+    /// a newer slot retired the first.
+    pub(super) fn log_refusal(
+        dir: &Path,
+        slot: &str,
+        seq: u64,
+        needs_log: u64,
+        listed: &[String],
+    ) -> Result<()> {
+        let later = |n: &String| {
+            let id = n.strip_prefix("wal-").and_then(|r| r.parse::<u64>().ok());
+            id.is_some_and(|i| i > 0)
+        };
+        if needs_log == 0 && (seq > 0 || !listed.iter().any(later)) {
             return Ok(());
         }
         let name = format!("wal-{needs_log:08}");
@@ -460,16 +476,17 @@ impl Db {
             let (Some(id), Some(end)) = (Db::name_id(u), Db::name_end_seq(u)) else {
                 continue;
             };
-            // What a segment past what the slot covers says it is, in its
-            // first page: a run's piece, a merge's output, or neither -- a
-            // seal's. Read only there, where both questions are asked; one
-            // that cannot be read says nothing.
-            let head = if end > sealed {
+            // What a segment that may hold writes past what the slot covers
+            // says it is, in its first page: a run's piece, a merge's
+            // output, or neither -- a seal's. Read only there, where the
+            // questions are asked; one that cannot be read says nothing.
+            let head = if end >= sealed {
                 SegmentWriter::head_of(&dir.join(u)).unwrap_or_default()
             } else {
                 Vec::new()
             };
-            let run = run_note_start(&head).is_some();
+            let run_start = run_note_start(&head).map(|(start, _)| start);
+            let run = run_start.is_some();
             let merge = merge_note_end(&head).is_some();
             // A run's piece past what the slot covers holds records no log
             // does, and its temp name is what holds them until a manifest
@@ -498,8 +515,13 @@ impl Db {
             // fell back past the one that named it, and with that slot's
             // landing the output's inputs, the run's temp names among
             // them, may have retired. Its id may stand below the slot's
-            // highest, as a run's may.
-            let past = end > sealed && merge;
+            // highest, as a run's may. And so is the piece an open made of
+            // a run it took (`finish_run`): named by what the slot covered
+            // and not by where the run ends, it starts there or past there,
+            // and its temp name goes once the slot that names it is on the
+            // device.
+            let recovered = end == sealed && run_start.is_some_and(|s| s >= sealed);
+            let past = end > sealed && merge || recovered;
             if id < next_id && !past {
                 continue;
             }
@@ -658,18 +680,12 @@ impl Db {
         facts: &mut Vec<(String, (BlockedBloom, Tombs))>,
         slots: &mut OpenSlots,
     ) -> Result<()> {
-        let last_lo: Option<Vec<u8>> = live
-            .iter()
-            .filter(|n| n.starts_with("par-"))
-            .filter_map(|n| {
-                let f: Vec<&str> = n.trim_end_matches(".sup").split('-').collect();
-                (f.len() == 4 && f[3].is_empty())
-                    .then(|| unhex(f[2]))
-                    .flatten()
-            })
-            .next();
+        let last_lo = live.iter().find_map(|n| match fenced_fields(n) {
+            Some((NAME_PAR, _, _, lo, None)) => Some(lo.to_string()),
+            _ => None,
+        });
         let name = match &last_lo {
-            Some(lo) => format!("pcs-{id:08}-{sealed:016}-{}-.sup", fence_hex(lo)),
+            Some(lo) => format!("pcs-{id:08}-{sealed:016}-{lo}-.sup"),
             None => Db::seg_name(id, sealed),
         };
         let w = PieceWriter::resume_run(tmp, &Db::segment_opts(opts), run, run_start)?;
@@ -943,11 +959,12 @@ impl Db {
         // With no header past the slot, nothing to refuse for a header;
         // and nothing for two histories in the clear, where the replay
         // asks no record of it (`Wal::overlap`). But where the open has
-        // something to remove or to write (`acts`) and syncs what it
-        // replays (`replays`), the walk is made for what it finds the
-        // replay will apply, which is synced before that
-        // (`Wal::sync_replayed`).
-        if named <= sealed && !sealed_floor && !(acts && replays.is_some()) {
+        // something to remove or to write (`acts`), the walk is made for
+        // the gap in the log the replay would refuse, which is refused
+        // before that, and for the files it finds the replay will apply,
+        // which an open that syncs what it replays (`replays`) syncs
+        // before that (`Wal::sync_replayed`).
+        if named <= sealed && !sealed_floor && !acts {
             return Ok(false);
         }
         let mut covs: Vec<(u64, u64)> = listed

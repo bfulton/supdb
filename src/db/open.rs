@@ -1393,7 +1393,7 @@ impl Db {
             held.is_some(),
             one.as_ref().map(|o| &**o.one()),
         )?;
-        Db::log_refusal(dir, taken, needs_log)?;
+        Db::log_refusal(dir, taken, mseq, needs_log, &listed)?;
         // And what it does not name, before the log is replayed, which an
         // open that refuses here would have done for nothing.
         if held.is_none() {

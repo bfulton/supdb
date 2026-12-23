@@ -12005,6 +12005,292 @@ struct OoMerged {
     model: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
 }
 
+/// The same run taken by an open after a crash and not by its own life's
+/// close: the piece the open makes of it is named by the sequence the slot
+/// before covers, which it goes on covering, and starts there. With the
+/// slot that named it damaged, the piece is the only holder of its records
+/// again, at that sequence and not past it, under an id below the ids the
+/// slot names, and the log's gap is noted as a piece's (`cov-`). It is
+/// refused by its last key; and once a merge has folded it in and a crash
+/// left it behind, it is swept.
+///
+/// The piece stands over the last partition's range, as a run its own life
+/// closed does.
+#[test]
+fn a_run_an_open_took_is_not_lost_when_that_opens_slot_is_damaged() {
+    let d = scratch("oo-run-taken");
+    let c = scratch("oo-run-taken-kill");
+    let opts = Options {
+        // Nothing publishes past the open's own slot.
+        promote: false,
+        flush_schedules: false,
+        l0_trigger: 1000,
+        // Two partitions of the load, so that the last begins at a key.
+        partition_bytes: Some(64 << 10),
+        ..common::files(base())
+    };
+    let merging = Options {
+        flush_schedules: true,
+        l0_trigger: 1,
+        ..opts.clone()
+    };
+    let mut db = Db::create(&d, merging.clone()).unwrap();
+    let mut model = BTreeMap::new();
+    for i in 0..2000u32 {
+        let k = format!("a-{:06}", (i * 7919) % 2000).into_bytes();
+        db.put(&k, &[b's'; 100]);
+        model.insert(k, vec![vec![b's'; 100]]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().0 > 1, "premise: {:?}", db.levels());
+    for k in 0..2000u32 {
+        db.append(key(k).as_bytes(), b"run");
+        model.insert(key(k).into_bytes(), vec![b"run".to_vec()]);
+    }
+    db.commit().unwrap();
+    db.crash();
+    assert!(open_run(&d), "premise: the run is a crash's");
+    Db::open(&d, opts.clone()).unwrap().crash();
+    copy_closed(&d, &c);
+    assert!(!open_run(&c), "premise: the open took the run");
+    assert!(
+        files_of(&c).keys().any(|n| n.starts_with("cov-")),
+        "premise: the run's range is noted"
+    );
+    let [newest, older] = oo_by_age(&c);
+    let (cov, old_names) = oo_names(&std::fs::read(&older).unwrap());
+    let old_names: Vec<String> = old_names.into_iter().map(|(n, _)| n).collect();
+    let segs = seg_names(&c);
+    let taken: Vec<&String> = segs.iter().filter(|n| !old_names.contains(n)).collect();
+    let [taken] = taken[..] else {
+        panic!("premise: one segment the older slot does not name: {taken:?}")
+    };
+    let field = |n: &str, i: usize| {
+        n.trim_end_matches(".sup")
+            .split('-')
+            .nth(i)
+            .unwrap()
+            .to_string()
+    };
+    let num = |n: &str, i| field(n, i).parse::<u64>().unwrap();
+    assert!(
+        num(taken, 2) == cov && old_names.iter().any(|n| num(n, 1) > num(taken, 1)),
+        "premise: {taken} ends where the slot before does, {cov}, below {old_names:?}"
+    );
+    let last = old_names.iter().find(|n| field(n, 4).is_empty()).unwrap();
+    assert!(
+        taken.starts_with("pcs-")
+            && field(taken, 3) == field(last, 3)
+            && field(taken, 4).is_empty(),
+        "{taken} stands over the last range, {last}"
+    );
+    let saved = std::fs::read(&newest).unwrap();
+    oo_damage(&newest);
+    oo_refused(&c, &opts, OO_KEYS, "run taken");
+    std::fs::write(&newest, &saved).unwrap();
+    let db = Db::open(&c, opts.clone()).expect("the store with its slot put back opens");
+    oo_holds(&db, &model, "run taken, repaired");
+    drop(db);
+    // Folded in by a merge, and its file back as a crash before the unlink
+    // leaves it.
+    let piece = std::fs::read(c.join(taken)).unwrap();
+    let mut db = Db::open(&c, merging).unwrap();
+    db.put(b"z", b"z");
+    model.insert(b"z".to_vec(), vec![b"z".to_vec()]);
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.close().unwrap();
+    assert!(!c.join(taken).exists(), "premise: the merge took {taken}");
+    std::fs::write(c.join(taken), piece).unwrap();
+    let db = Db::open(&c, opts).expect("a merge's input left behind is no loss");
+    assert!(!c.join(taken).exists(), "{taken} is swept");
+    oo_holds(&db, &model, "run taken, merged");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+/// A store under `opts`, of one batch of `n` shuffled keys that passes
+/// `seal_bytes`, sealed behind the writer and its landing's slot on the
+/// device; the keys' values are `v`, and `model` takes them.
+fn oo_sealed_behind(db: &mut Db, d: &Path, n: u32, v: u8, model: &mut SsModel) {
+    let covered = || {
+        let newest = std::fs::read(&oo_by_age(d)[0]).unwrap();
+        common::plain_slot(&newest).map_or(0, |m| m.covered)
+    };
+    let was = covered();
+    for i in 0..n {
+        let k = key((i * 7919) % n).into_bytes();
+        db.put(&k, &[v; 100]);
+        model.insert(k, vec![vec![v; 100]]);
+    }
+    db.commit().unwrap();
+    common::wait_past("the seal's slot", was, covered);
+    wait_for("the landing past its slot's sync", || !db.in_flight().0);
+}
+
+/// A log that holds its commits drops the ones a landing's slot covers,
+/// and a `sync` after it promises them with nothing in the log to say so:
+/// the call leaves the log's last page naming the sequence that slot
+/// covers (`Wal::name_covered`). With that slot damaged, the slot before
+/// covers none of them and the seal's segment reads as one a crash left
+/// ahead of its slot; the open refuses, where it answered the store
+/// without the synced commits and removed the segment. Over a store of one
+/// seal, and over updates of a load a flush put down. A `flush` needs no
+/// such word: its drain leaves both slots covering what it promised, or
+/// the slot before naming a file the drain retired, so the open that passes
+/// the newest over holds every key or refuses.
+#[test]
+fn what_a_sync_promised_of_a_held_log_is_not_lost_when_the_newest_slot_is_damaged() {
+    const N: u32 = 20_000;
+    for (tag, loaded, flush, quiet) in [
+        ("held-new", false, false, true),
+        ("held-over", true, false, true),
+        ("held-flush-new", false, true, true),
+        ("held-flush", true, true, true),
+        ("held-flush-shaped-new", false, true, false),
+        ("held-flush-shaped", true, true, false),
+    ] {
+        let d = scratch(&format!("oo-{tag}"));
+        let c = scratch(&format!("oo-{tag}-kill"));
+        let opts = Options {
+            sync: SyncPolicy::Explicit,
+            direct_ingest: false,
+            seal_bytes: 1 << 20,
+            l0_trigger: 1000,
+            // Nothing renames what the slot before names.
+            promote: !quiet,
+            flush_schedules: !quiet,
+            ..common::files(base())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut model = BTreeMap::new();
+        if loaded {
+            oo_sealed_behind(&mut db, &d, N, b'a', &mut model);
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        if flush {
+            for i in (0..N).step_by(7) {
+                db.put(key(i).as_bytes(), b"f");
+                model.insert(key(i).into_bytes(), vec![b"f".to_vec()]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        } else {
+            oo_sealed_behind(&mut db, &d, N, b'b', &mut model);
+            db.sync().unwrap();
+        }
+        copy_live(&db, &d, &c);
+        if flush {
+            drop(db);
+            oo_damage(&oo_by_age(&c)[0]);
+            let found = files_of(&c);
+            match Db::open(&c, opts) {
+                Ok(db) => oo_holds(&db, &model, tag),
+                Err(e) => {
+                    assert!(e.to_string().contains("nothing was removed"), "{tag}: {e}");
+                    assert!(files_of(&c) == found, "{tag}: a refusal leaves the files");
+                }
+            }
+            continue;
+        }
+        let dropped = db.wal_held().dropped;
+        assert!(dropped >= 100 * u64::from(N), "{tag}: premise: {dropped}");
+        drop(db);
+        let [newest, older] = oo_by_age(&c);
+        let (cov_new, _) = oo_names(&std::fs::read(&newest).unwrap());
+        let (cov_old, old_names) = oo_names(&std::fs::read(&older).unwrap());
+        assert!(
+            cov_old < cov_new
+                && old_names.is_empty() != loaded
+                && old_names.iter().all(|(n, _)| c.join(n).exists()),
+            "{tag}: premise: the slot before covers less, its files in place: \
+             {old_names:?} at {cov_old} beside {cov_new}"
+        );
+        let saved = std::fs::read(&newest).unwrap();
+        oo_damage(&newest);
+        oo_refused(&c, &opts, "was on the device", tag);
+        std::fs::write(&newest, &saved).unwrap();
+        let db = Db::open(&c, opts).expect("the store with its slot put back opens");
+        oo_holds(&db, &model, tag);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&c);
+    }
+}
+
+/// A fall back whose log has a gap where the newer slot covered it is
+/// refused before the open removes the segment that fills the gap, under
+/// the policies that sync nothing at an open too: the first log file
+/// retired, which the creation's slot needs (`Db::log_refusal`), and the
+/// first log file standing with the frames a held log dropped missing from
+/// it, which the walk ahead of the sweep meets
+/// (`Db::log_named_past_runs`). Each refused with every file as found, and
+/// whole once the slot is put back. The retired file's refusal does not
+/// need the later file to hold a frame, which leaves no gap to meet.
+#[test]
+fn a_fallback_over_a_gap_in_the_log_is_refused_before_anything_is_removed() {
+    for case in ["retired", "retired-empty", "dropped"] {
+        let d = scratch(&format!("oo-gap-{case}"));
+        let c = scratch(&format!("oo-gap-{case}-kill"));
+        let opts = Options {
+            sync: if case == "dropped" {
+                SyncPolicy::Explicit
+            } else {
+                SyncPolicy::EveryN(u32::MAX)
+            },
+            direct_ingest: false,
+            recycle_wal: false,
+            seal_bytes: 1 << 20,
+            l0_trigger: 1000,
+            promote: false,
+            ..common::files(base())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut model = BTreeMap::new();
+        oo_sealed_behind(&mut db, &d, 20_000, b'a', &mut model);
+        let first = |d: &Path| d.join("wal-00000000").exists();
+        if case != "dropped" {
+            wait_for("the first log file's retirement", || !first(&d));
+        }
+        if case != "retired-empty" {
+            for i in 0..3u32 {
+                let k = format!("late-{i}").into_bytes();
+                db.put(&k, b"l");
+                db.commit().unwrap();
+                model.insert(k, vec![b"l".to_vec()]);
+            }
+        }
+        if case == "dropped" {
+            db.sync().unwrap();
+        }
+        copy_live(&db, &d, &c);
+        drop(db);
+        assert_eq!(first(&c), case == "dropped", "{case}: premise");
+        let [newest, older] = oo_by_age(&c);
+        let older = std::fs::read(&older).unwrap();
+        assert_eq!(oo_seq(&older), Some(0), "{case}: premise: the creation's");
+        let saved = std::fs::read(&newest).unwrap();
+        oo_damage(&newest);
+        let words = if case == "dropped" {
+            "wal sequence gap"
+        } else {
+            OO_LOG
+        };
+        oo_refused(&c, &opts, words, case);
+        std::fs::write(&newest, &saved).unwrap();
+        let db = Db::open(&c, opts).expect("the store with its slot put back opens");
+        oo_holds(&db, &model, case);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&c);
+    }
+}
+
 fn oo_merged_run(tag: &str) -> OoMerged {
     let d = scratch(&format!("oo-merge-run-{tag}"));
     let c = scratch(&format!("oo-merge-run-{tag}-kill"));
