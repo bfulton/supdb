@@ -241,10 +241,13 @@ mod tests {
         assert!(pair(q, (MixedLoss, 0.9), (MixedWin, 1.1)).crossed());
         let gone = pair(q, (Won, 2.0), (Level, 1.0));
         assert!(!gone.crossed());
-        assert_eq!(
-            moved(&[gone, up], None).map(|m| (m.crossed, m.turned)),
-            Some((0, 1))
-        );
+        let pairs = [gone, up];
+        let m = moved(&pairs, None).unwrap();
+        assert_eq!((m.crossed, m.turned), (0, 1));
+        let said = render(&pairs, false);
+        let line = said.lines().last().unwrap();
+        let of: Vec<&str> = line.split_whitespace().take(4).collect();
+        assert_eq!(of, ["All", "2", "0", "1"]);
         assert!(!pair(q, (Lost, 0.5), (MixedLoss, 0.9)).crossed());
     }
 

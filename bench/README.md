@@ -142,81 +142,80 @@ Several threads that write one store are measured against FASTER alone. A read o
 
 <!-- printed: the cells lost -->
 
-Of every cell, in memory and under a limit, Supdb loses 398 of 2,614: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. Another 102 are mixed losses. It loses more than half of these kinds:
+Of every cell, in memory and under a limit, Supdb loses 398 of 2,614: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. Another 102 are mixed losses. These are the kinds it loses more than half of, or is behind in by over 10x in any cell, with how many it loses of how many:
 
-- To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); in the ordered load, stored bytes (14 of 20); under a held snapshot, growth of its files (12 of 12); while one thread reads and another updates, p99 commit latency (10 of 16).
-- To LMDB: after a crash, open time (24 of 24) and open time from a cold cache (24 of 24); in the ordered load, stored bytes (16 of 16) and bytes written (11 of 16); under a held snapshot, growth of its files (12 of 12).
+- To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); while one thread reads and another updates, p99 commit latency (10 of 16), p99.9 commit latency (6 of 12), p99 read latency (3 of 20) and p99.9 read latency (2 of 20); in the ordered load, stored bytes (14 of 20); under a held snapshot, growth of its files (12 of 12).
+- To LMDB: after a crash, open time (24 of 24) and open time from a cold cache (24 of 24); in the ordered load, stored bytes (16 of 16) and bytes written (11 of 16); under a held snapshot, growth of its files (12 of 12); while one thread reads and another updates, p99 read latency (1 of 16), p99.9 read latency (1 of 16) and read rate (1 of 16).
 - To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99 read latency (9 of 10), p99.9 read latency (9 of 10), read rate (8 of 10), median read latency (7 of 10), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8) and bytes read (3 of 4); in mix F, rate (6 of 10); in mix F with adjacent hot keys, rate (6 of 10).
 
-The other 169 lost cells are of kinds it loses half of or fewer.
+The other 155 lost cells are of kinds it loses half of or fewer.
 
 <!-- /printed -->
 
 <!-- printed: the cells lost under a memory limit -->
 
-Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. Of those cells 554 are at 3M keys, where the store fits under the limit and no point read or scan reads the device. These are the rates and latencies it loses under the limit, how many more on mixed rounds, and the farthest behind, as Supdb's over the competitor's:
+Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. Of those cells 554 are at 3M keys, where the store fits under the limit and no point read or scan reads the device. These are the rates and latencies it loses under the limit, how many more on mixed rounds, and by how many times the competitor is ahead at most, its rate over Supdb's or Supdb's latency over its:
 
 | Under a memory limit | RocksDB | LMDB | FASTER |
 |---|---|---|---|
-| While one thread reads and another updates | 16 of 56 and 8 mixed, 0.033x | 6 of 28 and 5 mixed, 0.002x | 22 of 28 and 2 mixed, 0.016x |
-| In the shuffled load | none of 16 | none of 8 | 8 of 8, 0.16x |
-| In point reads | none of 32 | none of 16 | 3 of 16, 0.32x |
-| With eight values a key | 0 of 24 and 1 mixed, 0.67x | 4 of 12, 0.46x | not run |
-| In the mixes with adjacent hot keys, and D with uniform keys | none of 48 | none of 24 | 6 of 20 and 1 mixed, 0.49x |
-| In the ordered load | none of 16 | 2 of 8, 0.58x | none of 8 |
-| In scans after a burst of updates | 1 of 56 and 1 mixed, 0.76x | 2 of 28, 0.58x | 2 of 12 and 3 mixed, 0.58x |
-| In the mixes | none of 48 | 0 of 24 and 2 mixed, 0.86x | 9 of 20 and 1 mixed, 0.62x |
+| While one thread reads and another updates | 16 of 56 and 8 mixed, by 30x | 6 of 28 and 5 mixed, by 412x | 22 of 28 and 2 mixed, by 63x |
+| In the shuffled load | none of 16 | none of 8 | 8 of 8, by 6.2x |
+| In point reads | none of 32 | none of 16 | 3 of 16, by 3.1x |
+| With eight values a key | 0 of 24 and 1 mixed, by 1.50x | 4 of 12, by 2.2x | not run |
+| In the mixes with adjacent hot keys, and D with uniform keys | none of 48 | none of 24 | 6 of 20 and 1 mixed, by 2.1x |
+| In the ordered load | none of 16 | 2 of 8, by 1.74x | none of 8 |
+| In scans after a burst of updates | 1 of 56 and 1 mixed, by 1.31x | 2 of 28, by 1.73x | 2 of 12 and 3 mixed, by 1.71x |
+| In the mixes | none of 48 | 0 of 24 and 2 mixed, by 1.17x | 9 of 20 and 1 mixed, by 1.62x |
 
 <!-- /printed -->
 
-Every kind of rate or latency lost under a memory limit, the farthest behind first, as
-Supdb's over the competitor's:
+Every kind of rate or latency lost under a memory limit, the farthest behind first:
 
 <!-- printed: every kind lost under a memory limit -->
 
-| Under a memory limit | To | Lost | Mixed loss | Of | Farthest behind |
+| Under a memory limit | To | Lost | Mixed loss | Of | Behind by at most |
 |---|---|---|---|---|---|
-| While one thread reads and another updates, p99 read latency | LMDB | 1 | 1 | 4 | 0.002x at 3M |
-| While one thread reads and another updates, p99.9 read latency | LMDB | 1 | 2 | 4 | 0.006x at 3M |
-| While one thread reads and another updates, p99.9 commit latency | FASTER | 4 | 0 | 4 | 0.016x at 3M |
-| While one thread reads and another updates, read rate | LMDB | 1 | 1 | 4 | 0.017x at 3M |
-| While one thread reads and another updates, p99.9 read latency | FASTER | 3 | 1 | 4 | 0.027x at 3M |
-| While one thread reads and another updates, p99.9 read latency | RocksDB | 2 | 2 | 8 | 0.033x at 3M |
-| While one thread reads and another updates, p99 read latency | RocksDB | 3 | 0 | 8 | 0.072x at 3M |
-| While one thread reads and another updates, p99.9 commit latency | RocksDB | 3 | 4 | 8 | 0.11x at 3M |
-| While one thread reads and another updates, p99 commit latency | FASTER | 4 | 0 | 4 | 0.13x at 3M |
-| While one thread reads and another updates, p99 commit latency | RocksDB | 4 | 0 | 8 | 0.16x at 3M |
-| In the shuffled load, p99 commit latency | FASTER | 4 | 0 | 4 | 0.16x at 3M |
-| While one thread reads and another updates, median read latency | LMDB | 3 | 0 | 4 | 0.17x at 3M |
-| While one thread reads and another updates, read rate | RocksDB | 2 | 0 | 8 | 0.19x at 3M |
-| While one thread reads and another updates, read rate | FASTER | 2 | 1 | 4 | 0.23x at 3M |
-| In point reads, p99 read latency | FASTER | 2 | 0 | 4 | 0.32x at 3M |
-| While one thread reads and another updates, p99 read latency | FASTER | 3 | 0 | 4 | 0.34x at 3M |
-| In the shuffled load, rate | FASTER | 4 | 0 | 4 | 0.39x at 10M |
-| With eight values a key, read rate | LMDB | 2 | 0 | 4 | 0.46x at 10M |
-| In mix F with adjacent hot keys, rate | FASTER | 2 | 0 | 4 | 0.49x at 3M |
-| While one thread reads and another updates, median read latency | FASTER | 2 | 0 | 4 | 0.53x at 3M |
-| In mix A with adjacent hot keys, rate | FASTER | 1 | 1 | 4 | 0.55x at 3M |
-| While one thread reads and another updates, update rate | FASTER | 4 | 0 | 4 | 0.57x at 10M |
-| In the ordered load, p99 commit latency | LMDB | 2 | 0 | 4 | 0.58x at 10M |
-| In scans after a burst of updates, scan rate | LMDB | 2 | 0 | 16 | 0.58x at 10M |
-| In scans after a burst of updates, update rate | FASTER | 2 | 3 | 12 | 0.58x at 10M |
-| While one thread reads and another updates, p99.9 commit latency | LMDB | 0 | 1 | 4 | 0.61x at 3M |
-| In mix A, rate | FASTER | 2 | 0 | 4 | 0.62x at 3M |
-| With eight values a key, p99 read latency | LMDB | 2 | 0 | 4 | 0.63x at 10M |
-| In mix F, rate | FASTER | 2 | 0 | 4 | 0.66x at 3M |
-| With eight values a key, p99 read latency | RocksDB | 0 | 1 | 8 | 0.67x at 10M |
-| While one thread reads and another updates, update rate | RocksDB | 2 | 2 | 8 | 0.69x at 3M |
-| In mix B, rate | FASTER | 2 | 0 | 4 | 0.71x at 3M |
-| In mix D with uniform keys, rate | FASTER | 1 | 0 | 4 | 0.74x at 3M |
-| In mix B with adjacent hot keys, rate | FASTER | 1 | 0 | 4 | 0.74x at 3M |
-| In mix D, rate | FASTER | 2 | 0 | 4 | 0.75x at 3M |
-| In scans after a burst of updates, scan rate | RocksDB | 1 | 1 | 32 | 0.76x at 10M |
-| In mix C, rate | FASTER | 1 | 1 | 4 | 0.79x at 3M |
-| In mix C with adjacent hot keys, rate | FASTER | 1 | 0 | 4 | 0.83x at 3M |
-| In point reads, read rate | FASTER | 1 | 0 | 12 | 0.85x at 3M |
-| In mix D, rate | LMDB | 0 | 1 | 4 | 0.86x at 3M |
-| In mix E, rate | LMDB | 0 | 1 | 4 | 0.92x at 10M |
+| While one thread reads and another updates, p99 read latency | LMDB | 1 | 1 | 4 | 412x at 3M |
+| While one thread reads and another updates, p99.9 read latency | LMDB | 1 | 2 | 4 | 157x at 3M |
+| While one thread reads and another updates, p99.9 commit latency | FASTER | 4 | 0 | 4 | 63x at 3M |
+| While one thread reads and another updates, read rate | LMDB | 1 | 1 | 4 | 59x at 3M |
+| While one thread reads and another updates, p99.9 read latency | FASTER | 3 | 1 | 4 | 37x at 3M |
+| While one thread reads and another updates, p99.9 read latency | RocksDB | 2 | 2 | 8 | 30x at 3M |
+| While one thread reads and another updates, p99 read latency | RocksDB | 3 | 0 | 8 | 14x at 3M |
+| While one thread reads and another updates, p99.9 commit latency | RocksDB | 3 | 4 | 8 | 9.5x at 3M |
+| While one thread reads and another updates, p99 commit latency | FASTER | 4 | 0 | 4 | 7.5x at 3M |
+| While one thread reads and another updates, p99 commit latency | RocksDB | 4 | 0 | 8 | 6.4x at 3M |
+| In the shuffled load, p99 commit latency | FASTER | 4 | 0 | 4 | 6.2x at 3M |
+| While one thread reads and another updates, median read latency | LMDB | 3 | 0 | 4 | 5.8x at 3M |
+| While one thread reads and another updates, read rate | RocksDB | 2 | 0 | 8 | 5.4x at 3M |
+| While one thread reads and another updates, read rate | FASTER | 2 | 1 | 4 | 4.3x at 3M |
+| In point reads, p99 read latency | FASTER | 2 | 0 | 4 | 3.1x at 3M |
+| While one thread reads and another updates, p99 read latency | FASTER | 3 | 0 | 4 | 2.9x at 3M |
+| In the shuffled load, rate | FASTER | 4 | 0 | 4 | 2.5x at 10M |
+| With eight values a key, read rate | LMDB | 2 | 0 | 4 | 2.2x at 10M |
+| In mix F with adjacent hot keys, rate | FASTER | 2 | 0 | 4 | 2.1x at 3M |
+| While one thread reads and another updates, median read latency | FASTER | 2 | 0 | 4 | 1.90x at 3M |
+| In mix A with adjacent hot keys, rate | FASTER | 1 | 1 | 4 | 1.81x at 3M |
+| While one thread reads and another updates, update rate | FASTER | 4 | 0 | 4 | 1.76x at 10M |
+| In the ordered load, p99 commit latency | LMDB | 2 | 0 | 4 | 1.74x at 10M |
+| In scans after a burst of updates, scan rate | LMDB | 2 | 0 | 16 | 1.73x at 10M |
+| In scans after a burst of updates, update rate | FASTER | 2 | 3 | 12 | 1.71x at 10M |
+| While one thread reads and another updates, p99.9 commit latency | LMDB | 0 | 1 | 4 | 1.65x at 3M |
+| In mix A, rate | FASTER | 2 | 0 | 4 | 1.62x at 3M |
+| With eight values a key, p99 read latency | LMDB | 2 | 0 | 4 | 1.60x at 10M |
+| In mix F, rate | FASTER | 2 | 0 | 4 | 1.51x at 3M |
+| With eight values a key, p99 read latency | RocksDB | 0 | 1 | 8 | 1.50x at 10M |
+| While one thread reads and another updates, update rate | RocksDB | 2 | 2 | 8 | 1.44x at 3M |
+| In mix B, rate | FASTER | 2 | 0 | 4 | 1.41x at 3M |
+| In mix D with uniform keys, rate | FASTER | 1 | 0 | 4 | 1.35x at 3M |
+| In mix B with adjacent hot keys, rate | FASTER | 1 | 0 | 4 | 1.34x at 3M |
+| In mix D, rate | FASTER | 2 | 0 | 4 | 1.33x at 3M |
+| In scans after a burst of updates, scan rate | RocksDB | 1 | 1 | 32 | 1.31x at 10M |
+| In mix C, rate | FASTER | 1 | 1 | 4 | 1.27x at 3M |
+| In mix C with adjacent hot keys, rate | FASTER | 1 | 0 | 4 | 1.21x at 3M |
+| In point reads, read rate | FASTER | 1 | 0 | 12 | 1.18x at 3M |
+| In mix D, rate | LMDB | 0 | 1 | 4 | 1.17x at 3M |
+| In mix E, rate | LMDB | 0 | 1 | 4 | 1.09x at 10M |
 
 <!-- /printed -->
 

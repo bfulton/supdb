@@ -107,7 +107,7 @@ A cell is one measure of one workload at one size against one competitor. It is 
 
 <!-- printed: what it loses -->
 
-These are the kinds of cell it loses more than half of, and the rates and latencies it is behind in by over 10x in any cell, with how far at most ([every kind lost](bench/README.md#what-supdb-loses)):
+These are the kinds of cell it loses more than half of, and the rates and latencies it is behind in by over 10x in any cell, with how far at most ([how many of each](bench/README.md#what-supdb-loses)):
 
 - To RocksDB, 146 of 1,236 cells: after a crash, open time from a cold cache (52x) and open time; while one thread reads and another updates, p99 commit latency, p99.9 commit latency (13x), p99 read latency (14x) and p99.9 read latency (30x); in the ordered load, stored bytes; under a held snapshot, growth of its files.
 - To LMDB, 128 of 932 cells: after a crash, open time (318x) and open time from a cold cache (297x); in the ordered load, stored bytes and bytes written; under a held snapshot, growth of its files; while one thread reads and another updates, p99 read latency (412x), p99.9 read latency (157x) and read rate (59x).

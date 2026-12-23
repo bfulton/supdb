@@ -351,43 +351,67 @@ fn table(cells: &[Cell]) -> String {
     s
 }
 
+/// How many times behind a rate or a latency is named by itself.
+const FAR: f64 = 10.0;
+
+/// One kind of cell to one engine: how many are lost, how many there are,
+/// and how many times behind the farthest of those lost, or on mixed rounds,
+/// is as it was measured; zero for a kind that is no rate or latency.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    lost: usize,
+    of: usize,
+    far: f64,
+}
+
+impl Tally {
+    /// Whether the pages name the kind: one lost in more than half its
+    /// cells, or behind by over `FAR` times in one.
+    fn named(self) -> bool {
+        2 * self.lost > self.of || self.far > FAR
+    }
+}
+
+fn tallies(cells: &[Cell]) -> Result<BTreeMap<&'static str, BTreeMap<Kind, Tally>>, String> {
+    let mut by: BTreeMap<_, BTreeMap<Kind, Tally>> = BTreeMap::new();
+    for (e, c) in counted(cells) {
+        let kind = kind_of(&c.workload, &c.quantity)?;
+        let n = by.entry(e).or_default().entry(kind).or_default();
+        n.of += 1;
+        n.lost += usize::from(c.standing.verdict == Verdict::Lost);
+        let behind = matches!(c.standing.verdict, Verdict::Lost | Verdict::MixedLoss);
+        if behind && cells::is_time(&c.quantity) {
+            n.far = n.far.max(1.0 / rounds_mean(c));
+        }
+    }
+    Ok(by)
+}
+
 /// The kinds of cell a store loses, a line an engine: those lost in more
 /// than half their cells, and every rate and latency with a cell behind by
 /// more than ten times as it was measured, lost or on mixed rounds, with how
-/// far the farthest is. The lists with their counts are the method's
-/// (`losses`, `limited`).
+/// far the farthest is. Their counts are the method's (`losses`).
 fn loses(cells: &[Cell]) -> Result<String, String> {
-    const FAR: f64 = 10.0;
-    let mut by: BTreeMap<&str, BTreeMap<Kind, (usize, usize, f64)>> = BTreeMap::new();
-    for (e, c) in counted(cells) {
-        let n = by
-            .entry(e)
-            .or_default()
-            .entry(kind_of(&c.workload, &c.quantity)?)
-            .or_insert((0, 0, 0.0));
-        n.1 += 1;
-        if c.standing.verdict == Verdict::Lost {
-            n.0 += 1;
-        }
-        let behind = matches!(c.standing.verdict, Verdict::Lost | Verdict::MixedLoss);
-        if behind && cells::is_time(&c.quantity) {
-            n.2 = n.2.max(1.0 / rounds_mean(c));
-        }
-    }
+    let by = tallies(cells)?;
     let mut s = format!(
         "These are the kinds of cell it loses more than half of, and the rates and latencies \
-         it is behind in by over {FAR:.0}x in any cell, with how far at most ([every kind lost](bench/README.md#what-supdb-loses)):\n"
+         it is behind in by over {FAR:.0}x in any cell, with how far at most ([how many of each](bench/README.md#what-supdb-loses)):\n"
     );
     for (e, _) in ENGINES {
         let Some(kinds) = by.get(e) else { continue };
-        let (lost, all) = kinds.values().fold((0, 0), |a, n| (a.0 + n.0, a.1 + n.1));
+        let (lost, all) = kinds
+            .values()
+            .fold((0, 0), |a, n| (a.0 + n.lost, a.1 + n.of));
         let mut at: BTreeMap<&str, Vec<(usize, String)>> = BTreeMap::new();
-        for ((place, what), (l, n, far)) in kinds {
-            let far = (*far > FAR).then(|| format!(" ({}x)", figure(*far)));
-            if 2 * l > *n || far.is_some() {
-                let what = format!("{what}{}", far.unwrap_or_default());
-                at.entry(place).or_default().push((*l, what));
-            }
+        for ((place, what), n) in kinds.iter().filter(|(_, n)| n.named()) {
+            let far = if n.far > FAR {
+                format!(" ({}x)", figure(n.far))
+            } else {
+                String::new()
+            };
+            at.entry(place)
+                .or_default()
+                .push((n.lost, format!("{what}{far}")));
         }
         let mut at: Vec<_> = at.into_iter().collect();
         let sum = |k: &[(usize, String)]| k.iter().map(|n| n.0).sum::<usize>();
@@ -413,21 +437,16 @@ fn loses(cells: &[Cell]) -> Result<String, String> {
 }
 
 /// The cells lost, of all and to each engine, and the kinds of cell more
-/// than half lost to it, a line an engine, the most lost first; then how
-/// many losses those lines leave out.
+/// than half lost to it or behind by over ten times in one, which are those
+/// the README names, a line an engine, the most lost first; then how many
+/// losses those lines leave out.
 fn losses(cells: &[Cell]) -> Result<String, String> {
-    let mut by: BTreeMap<&str, BTreeMap<Kind, (usize, usize)>> = BTreeMap::new();
-    for (e, c) in counted(cells) {
-        let kind = kind_of(&c.workload, &c.quantity)?;
-        let n = by.entry(e).or_default().entry(kind).or_default();
-        n.0 += usize::from(c.standing.verdict == Verdict::Lost);
-        n.1 += 1;
-    }
+    let by = tallies(cells)?;
     let of = |e: &str| -> (usize, usize) {
         by.get(e)
             .into_iter()
             .flat_map(|k| k.values())
-            .fold((0, 0), |a, n| (a.0 + n.0, a.1 + n.1))
+            .fold((0, 0), |a, n| (a.0 + n.lost, a.1 + n.of))
     };
     let held: Vec<&str> = ENGINES
         .iter()
@@ -444,7 +463,8 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
         .collect();
     let mut s = format!(
         "Of every cell, in memory and under a limit, Supdb loses {} of {}: {}. Another {} are mixed \
-         losses. It loses more than half of these kinds:\n",
+         losses. These are the kinds it loses more than half of, or is behind in by over \
+         {FAR:.0}x in any cell, with how many it loses of how many:\n",
         count(lost),
         count(all),
         listed(&each),
@@ -458,11 +478,9 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
     for e in held {
         // Where: what is lost there, the most lost first in each.
         let mut at: BTreeMap<&str, LostAt> = BTreeMap::new();
-        for ((place, what), (l, n)) in &by[e] {
-            if 2 * l > *n {
-                at.entry(place).or_default().push((*l, *n, what));
-                covered += l;
-            }
+        for ((place, what), n) in by[e].iter().filter(|(_, n)| n.named()) {
+            at.entry(place).or_default().push((n.lost, n.of, what));
+            covered += n.lost;
         }
         if at.is_empty() {
             let _ = write!(s, "\n- To {e}: none.");
@@ -494,12 +512,14 @@ fn losses(cells: &[Cell]) -> Result<String, String> {
     Ok(s)
 }
 
-/// A factor as the README writes it: two decimals, three under a tenth.
-fn behind(x: f64) -> String {
-    if x < 0.1 {
-        format!("{x:.3}x")
+/// How many times ahead the competitor is, by Supdb's factor over it: two
+/// decimals under two, so that a little behind does not read as level.
+fn behind(factor: f64) -> String {
+    let times = 1.0 / factor;
+    if times < 2.0 {
+        format!("{times:.2}x")
     } else {
-        format!("{x:.2}x")
+        format!("{}x", figure(times))
     }
 }
 
@@ -686,7 +706,8 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
     let mut short = format!(
         "Under a memory limit of {}, with {} keys, {} GiB of records, Supdb loses {} of {} cells. \
          {stayed}These are the rates and latencies it loses under the limit, how many \
-         more on mixed rounds, and the farthest behind, as Supdb's over the competitor's:\n\n| Under a memory limit | {} |\n|---|{}",
+         more on mixed rounds, and by how many times the competitor is ahead at most, its rate over \
+         Supdb's or Supdb's latency over its:\n\n| Under a memory limit | {} |\n|---|{}",
         limits(&bounded),
         span(keys(lo), keys(hi)),
         span(figure(gibs(lo * record)), figure(gibs(hi * record))),
@@ -715,7 +736,13 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
                         0 => String::new(),
                         n => format!(" and {n} mixed"),
                     };
-                    let _ = write!(short, " {} of {}{mixed}, {} |", b.lost, b.of, behind(b.far));
+                    let _ = write!(
+                        short,
+                        " {} of {}{mixed}, by {} |",
+                        b.lost,
+                        b.of,
+                        behind(b.far)
+                    );
                 }
             }
         }
@@ -726,7 +753,7 @@ fn limited(rows: &[Row]) -> Result<(String, String), String> {
         .collect();
     kinds.sort_by(|a, b| a.1.far.total_cmp(&b.1.far));
     let mut whole = String::from(
-        "| Under a memory limit | To | Lost | Mixed loss | Of | Farthest behind |\n\
+        "| Under a memory limit | To | Lost | Mixed loss | Of | Behind by at most |\n\
          |---|---|---|---|---|---|",
     );
     for (((place, what), e), b) in &kinds {
@@ -3045,7 +3072,7 @@ mod tests {
         assert_eq!(
             said(&ms).unwrap(),
             "Of every cell, in memory and under a limit, Supdb loses 4 of 7: 0 of 1 to RocksDB, 3 of 5 to LMDB and 1 of 1 to FASTER. \
-             Another 0 are mixed losses. It loses more than half of these kinds:\n\n\
+             Another 0 are mixed losses. These are the kinds it loses more than half of, or is behind in by over 10x in any cell, with how many it loses of how many:\n\n\
              - To RocksDB: none.\n\
              - To LMDB: in the ordered load, stored bytes (2 of 3).\n\
              - To FASTER: in mix F, rate (1 of 1).\n\n\
@@ -3267,7 +3294,7 @@ mod tests {
         assert_eq!(
             said,
             "These are the kinds of cell it loses more than half of, and the rates and latencies \
-             it is behind in by over 10x in any cell, with how far at most ([every kind lost](bench/README.md#what-supdb-loses)):\n\n\
+             it is behind in by over 10x in any cell, with how far at most ([how many of each](bench/README.md#what-supdb-loses)):\n\n\
              - To RocksDB, 1 of 2 cells.\n\
              - To LMDB, 6 of 12 cells: in the ordered load, stored bytes; in point reads, read rate (100x)."
         );
@@ -3278,10 +3305,16 @@ mod tests {
     /// machines, and on mixed rounds too; one behind by less is not.
     #[test]
     fn a_loss_past_ten_times_is_named_by_its_own_ratio() {
-        let said = |behind: f64, verdict: Verdict| {
+        let behind = |behind: f64, verdict: Verdict| {
             let mut ms = Vec::new();
-            for (i, size) in [10_000, 30_000, 100_000].into_iter().enumerate() {
-                let p99 = if i == 0 { behind } else { 0.5 };
+            // The farthest first, a lesser one after it, and two cells won.
+            for (size, p99) in [
+                (10_000, behind),
+                (30_000, 3.0),
+                (100_000, 0.5),
+                (300_000, 0.5),
+                (1_000_000, 0.5),
+            ] {
                 ms.push(("supdb", Durable, "beside", "p99_us", size, p99));
                 ms.push(("rocksdb-tuned", Durable, "beside", "p99_us", size, 1.0));
                 for arm in ["supdb", "rocksdb-tuned"] {
@@ -3292,14 +3325,23 @@ mod tests {
             let one = cells.iter_mut().find(|c| c.size == 10_000).unwrap();
             assert_eq!(one.standing.verdict, Verdict::Lost, "the premise");
             one.standing.verdict = verdict;
-            loses(&cells).unwrap()
+            cells
         };
+        let said = |far, verdict| loses(&behind(far, verdict)).unwrap();
         let named = "while one thread reads and another updates, p99 read latency (14x).";
         assert!(said(13.8, Verdict::Lost).ends_with(named));
         assert!(said(13.8, Verdict::MixedLoss).ends_with(named));
         let not = said(9.9, Verdict::Lost);
-        assert!(not.ends_with("- To RocksDB, 1 of 3 cells."), "{not}");
+        assert!(not.ends_with("- To RocksDB, 2 of 5 cells."), "{not}");
         assert!(!said(13.8, Verdict::Won).contains("p99"));
+        // The method's page says how many of it are lost.
+        let cells = behind(13.8, Verdict::Lost);
+        let counts = losses(&cells).unwrap();
+        assert!(
+            counts.contains("updates, p99 read latency (2 of 5)."),
+            "{counts}"
+        );
+        assert!(counts.contains("The other 0 lost cells"), "{counts}");
     }
 
     /// The family whose hot keys lie side by side draws its D uniformly, and
@@ -3558,7 +3600,50 @@ mod tests {
                 whole.contains(" For 3 of them the two rows were taken on different processors"),
                 "{whole}"
             );
+            // Two commits, one of them measured on two processors: the
+            // sentence is of the other, and the table of both.
+            let later = |r: &Row| {
+                let mut r = r.clone();
+                r.sha = "later".into();
+                r
+            };
+            let (both, twice) = (
+                [ids.clone(), later(&of(n, KeyShape::Ids))],
+                [numbered.clone(), later(&there)],
+            );
+            let (short, whole) = shapes(&twice, &both, &twice).unwrap();
+            assert!(short
+                .unwrap()
+                .contains(&format!("ids Supdb wins {},", won(i))));
+            assert!(whole.contains("over the 6 cells"), "{whole}");
+            assert!(whole.contains(" For 3 of them the two rows"), "{whole}");
         }
+    }
+
+    /// Rows of both shapes that one processor took put the sentence in the
+    /// README.
+    #[test]
+    fn the_keys_shape_is_a_passage_of_the_readmes() {
+        let named = read_named(&named_rows(), here()).unwrap();
+        let rows = |key: &str| -> Vec<Row> { named[key].iter().map(|(_, r)| r.clone()).collect() };
+        let numbered = rows("rows")[0].clone();
+        let mut ids = numbered.clone();
+        ids.keys = KeyShape::Ids;
+        let mut of = Beside {
+            first: rows("first-version").remove(0),
+            ids: rows("ids"),
+            numbered: rows("numbered"),
+            band: rows("band"),
+        };
+        let what = "what the keys' shape changes";
+        let on = |of: &Beside| {
+            let said = said(&rows("rows"), of).unwrap();
+            let at = said.iter().find(|s| s.what == what);
+            at.map(|s| s.page == Page::Readme)
+        };
+        assert_eq!(on(&of), None, "no one processor took these for all three");
+        (of.ids, of.numbered) = (vec![ids], vec![numbered]);
+        assert_eq!(on(&of), Some(true));
     }
 
     /// The bound on Supdb's cache is read in memory, over the rows that hold
@@ -3836,19 +3921,20 @@ mod tests {
             short,
             "Under a memory limit of 1 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb \
              loses 3 of 7 cells. These are the rates and latencies it loses under the limit, how many \
-             more on mixed rounds, and the farthest behind, as Supdb's over the competitor's:\n\n\
+             more on mixed rounds, and by how many times the competitor is ahead at most, its rate over \
+             Supdb's or Supdb's latency over its:\n\n\
              | Under a memory limit | RocksDB | LMDB |\n|---|---|---|\n\
-             | While one thread reads and another updates | none of 1 | 1 of 2, 0.020x |\n\
-             | In the mixes | not run | 1 of 1, 0.50x |\n\
-             | In YCSB's workloads | not run | 0 of 1 and 1 mixed, 0.89x |"
+             | While one thread reads and another updates | none of 1 | 1 of 2, by 50x |\n\
+             | In the mixes | not run | 1 of 1, by 2.0x |\n\
+             | In YCSB's workloads | not run | 0 of 1 and 1 mixed, by 1.12x |"
         );
         assert_eq!(
             whole,
-            "| Under a memory limit | To | Lost | Mixed loss | Of | Farthest behind |\n\
+            "| Under a memory limit | To | Lost | Mixed loss | Of | Behind by at most |\n\
              |---|---|---|---|---|---|\n\
-             | While one thread reads and another updates, read rate | LMDB | 1 | 0 | 1 | 0.020x at 3M |\n\
-             | In mix A, rate | LMDB | 1 | 0 | 1 | 0.50x at 10M |\n\
-             | In YCSB B, rate | LMDB | 0 | 1 | 1 | 0.89x at 10M |"
+             | While one thread reads and another updates, read rate | LMDB | 1 | 0 | 1 | 50x at 3M |\n\
+             | In mix A, rate | LMDB | 1 | 0 | 1 | 2.0x at 10M |\n\
+             | In YCSB B, rate | LMDB | 0 | 1 | 1 | 1.12x at 10M |"
         );
     }
 
@@ -4069,6 +4155,8 @@ mod tests {
             let line = format!("\n| [{}](", capital(s.what));
             assert_eq!(table.matches(&line).count(), 1, "{}", s.what);
         }
+        // No sentence of the README's is of the rows of the keys' shapes.
+        assert!(table.contains(" E, F, G, H, I, J, K and L are counted on this page alone"));
         let named = ROWS.len() + 4 + 4 + 1;
         assert_eq!(table.matches("](runs/").count(), named);
         for (row, command) in [
@@ -4171,6 +4259,15 @@ mod tests {
         let (median, p90) = band.regret().unwrap();
         assert!(median >= 1.0 && p90 >= median, "{median} {p90}");
         let table = band.table().unwrap();
+        let of = |f: fn(&Moved) -> usize| f(&band.of_kind(Measure::Rate).unwrap());
+        let rates = format!(
+            "Linux on x86-64 | Rates | {} | {} | {} |",
+            count(of(|m| m.cells)),
+            count(of(|m| m.crossed)),
+            count(of(|m| m.turned))
+        );
+        assert_ne!(of(|m| m.crossed), of(|m| m.turned), "the premise");
+        assert!(table.contains(&rates), "{table}");
         assert!(table.starts_with("1 commits were each"), "{table}");
         assert!(table.contains("10K to 300K keys and none under a memory limit."));
         assert_eq!(
