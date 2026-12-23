@@ -967,7 +967,7 @@ helper() { # name old new probe said
     [ "$st" = 2 ] && grep -q "$5" "$R/$1.log" || fail "H: $1: the job exited $st"
     [ ! -e "$R/w/out/head.$4.self" ] || fail "H: $1: the head was counted all the same"
 }
-helper H1 'load_only|supdb-ingest 15000 4' 'load_only|supdb-ingest 100000 1' load_buffered \
+helper H1 'load_only|supdb-ingest 10000 6' 'load_only|supdb-ingest 100000 1' load_buffered \
     "base load_buffered started the segment writer's helper thread"
 helper H2 "grep -c 'WriterHelper>::spawn'" "grep -c 'NoSuchThread>::spawn'" load_durable \
     "base load_durable names no start of the segment writer's helper thread"

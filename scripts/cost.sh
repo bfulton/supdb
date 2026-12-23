@@ -163,15 +163,15 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     # memory once the device has it, so past that the device says at which
     # commit each goes, which block the next takes and which records are read
     # from the file, and one tree counted against itself is red. So a store of
-    # the buffered arm's takes 15,000 keys here, 1.5 MiB of records, under the
-    # lower of the two, and `run` refuses a count in which the helper started.
-    # The load is of four such stores, for its slack; the commits' is of one,
-    # whose count is the same to the instruction, where a second store meets
-    # the heap the first one left. The durable arm syncs every commit itself,
-    # and counts the blocks' leaving.
-    load_buffered) echo "60000||load_only|supdb-ingest 15000 4" ;;
+    # the buffered arm's takes 10,000 keys here, whose file stays under the
+    # lower of the two to its close, and `run` refuses a count in which the
+    # helper started. The load is of six such stores, for its slack; the
+    # commits' is of one, whose count is the same to the instruction, where a
+    # second store meets the heap the first one left. The durable arm syncs
+    # every commit itself, and counts the blocks' leaving.
+    load_buffered) echo "60000||load_only|supdb-ingest 10000 6" ;;
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
-    commit_buffered) echo "15000|$WB|load_only|supdb-ingest 15000 1" ;;
+    commit_buffered) echo "10000|$WB|load_only|supdb-ingest 10000 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
     # Two probes of keys behind a namespace of forty-eight bytes, whose
     # partitions' names carry fences past what a directory takes: the point
