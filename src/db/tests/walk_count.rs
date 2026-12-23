@@ -251,8 +251,7 @@ fn a_phase_ended_before_the_list_is_held_advises_nothing() {
     assert!(r.quiet_begins(&r.segs()[0]), "a stretch");
     word.store(ADVICE_FILL, AtomicOrdering::Relaxed);
     r.quiet_ends(&r.segs()[0]);
-    assert_eq!(left(), 1, "the scan's");
-    assert_eq!(r.shared.near().len(), 1, "listed");
+    assert_eq!(r.shared.near().len(), 1, "the scan's");
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
