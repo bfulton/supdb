@@ -18,7 +18,7 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-lz4_flex = { version = "0.11.7", default-features = false, features = ["std", "frame"] }
+lz4_flex = { version = "0.11.7", default-features = false, features = ["std"] }
 
 # Not merely unused on wasm -- unreachable there, by cfg rather than by hoping.
 #
@@ -72,7 +72,7 @@ required-features = ["cipher"]
 loom = "0.7.3"
 
 # `supdb_emulated` is set by the CI job that runs the unit tests under
-# qemu-user (`.github/workflows/ci.yml`, cross-arm), which takes `madvise`
+# qemu-user (`.github/workflows/main.yml`, cross-arm), which takes `madvise`
 # advice as a no-op: the tests that read the kernel's answer to that advice
 # are compiled out there and run on the native legs. `supdb_tsan` is set by
 # scripts/tsan.sh, which builds the shared table's copies in atomics the

@@ -28,7 +28,8 @@
 #      of the engine by name is hot, a new one included, and one with a bare
 #      name in a file of the workspace; libc's and a library's are not. A `~`
 #      line holds its function to its own bound, red past it, the larger of
-#      two lines' where both name it; one with no bound is refused; one that
+#      two lines' where both name it, which two of one path in one probe may
+#      not; one with no bound is refused; one that
 #      names its probes holds in those alone, a toggled one included; and
 #      under a toggle one that names libc's function holds it to the bound
 #      in place of the library tests, red past it where the tests read noise
@@ -38,6 +39,10 @@
 #      types, green under the bound and red past it, and no function of
 #      another name, whether it names them by the function's name or as
 #      `<path> (over the engine)`, the comparator's key.
+#      A `+` line's gain is allowed once: green up to it, red past it, red
+#      where the base's list has the line too, in the probes it names alone;
+#      two on one function add up, and one that names no probe or no gain is
+#      refused. The tree's own list allows a point read no gain.
 #      A listing whose functions do not sum to its program total,
 #      or that has none, is red, and a mode the comparator does not know is
 #      refused.
@@ -92,13 +97,9 @@
 #      the head's on both sides, so a probe that changes is no cost.
 #   Q. the job's shared-table probes, the read and the update at the
 #      suite's shape, over a scratch copy whose sequence-lock copy
-#      (`copy_bytewise`) begins with the load and the branch of B three
-#      times over, against HEAD: exit 1, `cost: RED`, the gain reported in
-#      the read's function and in the update's, which the copy is inlined
-#      into. Three times, since the read's function carries a bound of its
-#      own in the shared read (scripts/cost-hot.txt, 5.1 an operation, a
-#      price of keyed hashes), which one load and branch, 3 an operation,
-#      stays under: a gain the bound lets through is not this step's.
+#      (`copy_bytewise`) begins with the load and the branch of B, against
+#      HEAD: exit 1, `cost: RED`, the gain reported in the read's function
+#      and in the update's, which the copy is inlined into.
 #   R. the probes' link: a program built here, padded with thread-local
 #      data until lld lays its data segment on the page where its RELRO
 #      segment ends, which valgrind reads no symbols of with RELRO and whose
@@ -136,6 +137,8 @@ fail() {
 step_A() {
 # A. The comparator, over a hundred thousand made-up operations.
 hot="$R/fx/hot.txt"
+was="$R/fx/was.txt" # the list as the base has it
+: >"$was"
 printf '%s\n' '# a comment' 'supdb::db::Reader::read_all' >"$hot"
 LIBC=./string/../sysdeps/x86_64/multiarch/memmove-vec-unaligned-erms.S
 STD=/rustc/0000/library/alloc/src/raw_vec/mod.rs
@@ -158,7 +161,7 @@ diffs() { # head-fixture mode own -> the comparator's exit status
     totalled "$R/fx/base" >"$R/fx/base.t"
     totalled "$R/fx/$1" >"$R/fx/$1.t"
     st=0
-    python3 "$ROOT/scripts/cost-diff.py" "$R/fx/base.t" "$R/fx/$1.t" 100000 "$hot" "$1" "$2" "$3" >"$R/fx/$1.out" || st=$?
+    python3 "$ROOT/scripts/cost-diff.py" "$R/fx/base.t" "$R/fx/$1.t" 100000 "$hot" "$was" "$1" "$2" "$3" >"$R/fx/$1.out" || st=$?
     echo "$st"
 }
 # The list alone (a probe with no toggle, whose own names are none here).
@@ -327,6 +330,14 @@ printf '%s\n' 'supdb::db::Reader::read_all' '!supdb::db::zfile::read_budget' '~s
 # Of two lines that name one function, the larger bound holds.
 printf '%s\n' 'supdb::db::Reader::read_all' '~supdb::db::Reader::sweep_retired_states 3' '~supdb::db::Reader:: 5' >"$hot"
 [ "$(diffs a25 whole "$OWN")" = 0 ] || fail "A: of two ~ lines naming one function, the smaller bound held"
+# Two of one path in one probe are refused, whatever their other probes.
+for l in 'a25: supdb::db::Reader::sweep_retired_states 3' 'a28,a25: supdb::db::Reader::sweep_retired_states 5'; do
+    printf '%s\n' 'supdb::db::Reader::read_all' '~a25,a26: supdb::db::Reader::sweep_retired_states 5' "~$l" >"$hot"
+    [ "$(diffs a25 whole "$OWN")" = 2 ] && grep -q 'a line above does' "$R/fx/a25.out" ||
+        fail "A: a second ~ line of one function in one probe was not refused"
+done
+printf '%s\n' 'supdb::db::Reader::read_all' '~a28: supdb::db::Reader::sweep_retired_states 1' '~a25: supdb::db::Reader::sweep_retired_states 5' >"$hot"
+[ "$(diffs a25 whole "$OWN")" = 0 ] || fail "A: two probes' ~ lines of one function were taken for one"
 # A `~` line with no bound is refused.
 printf '%s\n' 'supdb::db::Reader::read_all' '~supdb::db::Reader::sweep_retired_states' >"$hot"
 [ "$(diffs a25 whole "$OWN")" = 2 ] && grep -q 'names no bound' "$R/fx/a25.out" ||
@@ -392,6 +403,53 @@ m='<alloc::raw_vec::RawVec<supdb::db::Seg>>::grow_one'
     fail "A: under a toggle, a library monomorph over the engine under its ~ line's bound was not green: $(cat "$R/fx/a35.out")"
 [ "$(diffs a36 toggle "$OWN")" = 1 ] && grep -q 'grow_one (over the engine)' "$R/fx/a36.out" ||
     fail "A: under a toggle, a library monomorph over the engine past its ~ line's bound was not red: $(cat "$R/fx/a36.out")"
+# A `+` line: a gain of five an operation, in the probe that names it.
+of='supdb::db::KeyWord::of'
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/base"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,500,000 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/a50"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,500,100 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/a51"
+{ row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$of"; row 2,500,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/a52"
+for m in toggle whole; do
+    printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
+    [ "$(diffs a50 $m "$OWN")" = 1 ] || fail "A: $m: five an operation more, declared nowhere, was not red"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" >"$hot"
+    [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: a declared gain was red: $(cat "$R/fx/a50.out")"
+    grep '^+' "$hot" >"$was"
+    [ "$(diffs a50 $m "$OWN")" = 1 ] && grep -q "HOT GAINED: $of " "$R/fx/a50.out" &&
+        grep -q 'declared gain spent' "$R/fx/a50.out" ||
+        fail "A: $m: a gain the base's list declares already was allowed again"
+    # Twice in the head's list and once in the base's: one is fresh.
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" "+a50,a51: $of 5" >"$hot"
+    [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: a line written a second time was spent by the first"
+    : >"$was"
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a51: $of 5" >"$hot"
+    [ "$(diffs a50 $m "$OWN")" = 1 ] || fail "A: $m: a gain declared in another probe was allowed"
+    # Two raises of one function add up.
+    printf '%s\n' 'supdb::db::Reader::read_all' "+a50: $of 3" "+a50,a51: $of 2" >"$hot"
+    [ "$(diffs a50 $m "$OWN")" = 0 ] || fail "A: $m: two declared gains of one function did not add up"
+done
+printf '%s\n' 'supdb::db::Reader::read_all' "+a50,a51: $of 5" >"$hot"
+[ "$(diffs a51 toggle "$OWN")" = 1 ] && grep -q "HOT GAINED: $of .*declared 5 an op" "$R/fx/a51.out" ||
+    fail "A: a hundred instructions past a declared gain were not red"
+printf '%s\n' 'supdb::db::Reader::read_all' '+a52: __memcmp_avx2_movbe 4' >"$hot"
+[ "$(diffs a52 toggle "$OWN")" = 0 ] || fail "A: a library function's declared gain was red"
+printf '%s\n' 'supdb::db::Reader::read_all' '+a52: __memcmp_avx2_movbe 2' >"$hot"
+[ "$(diffs a52 toggle "$OWN")" = 1 ] || fail "A: a library function past its declared gain was not red"
+for l in "+$of 5" "+a50: $of"; do
+    printf '%s\n' 'supdb::db::Reader::read_all' "$l" >"$hot"
+    [ "$(diffs a50 toggle "$OWN")" = 2 ] || fail "A: the line \`$l\` was not refused"
+done
+# The tree's own list, itself the base's: no function of the point read's is
+# let gain.
+{ row 60,000,000 'supdb::db::Reader::read_all'; row 2,400,000 "$of"; row 1,900,000 'supdb::db::Seg::word'; } >"$R/fx/base"
+{ row 60,000,000 'supdb::db::Reader::read_all'; row 4,799,500 "$of"; row 3,799,500 'supdb::db::Seg::word'; } >"$R/fx/read"
+hot=$ROOT/scripts/cost-hot.txt
+was=$hot
+[ "$(diffs read toggle "$OWN")" = 1 ] && [ "$(grep -c 'HOT GAINED: ' "$R/fx/read.out")" = 2 ] ||
+    fail "A: the tree's list let a point read's functions gain: $(cat "$R/fx/read.out")"
+hot="$R/fx/hot.txt"
+was="$R/fx/was.txt"
+printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
 # A listing cut short of its program total: callgrind_annotate's default
 # threshold leaves out the functions under it, and a cost added to one of
 # them would read as nothing on both sides.
@@ -400,11 +458,11 @@ m='<alloc::raw_vec::RawVec<supdb::db::Seg>>::grow_one'
     fail "A: a listing whose functions fall short of its total was not red"
 totalled "$R/fx/base" >"$R/fx/base.t"
 st=0
-python3 "$ROOT/scripts/cost-diff.py" "$R/fx/base.t" "$R/fx/base" 100000 "$hot" a18 toggle "$OWN" >"$R/fx/a18.out" || st=$?
+python3 "$ROOT/scripts/cost-diff.py" "$R/fx/base.t" "$R/fx/base" 100000 "$hot" "$was" a18 toggle "$OWN" >"$R/fx/a18.out" || st=$?
 [ "$st" = 1 ] && grep -q 'PARTIAL: the head side.*no PROGRAM TOTALS' "$R/fx/a18.out" ||
     fail "A: a listing with no program total was not red"
 st=0
-python3 "$ROOT/scripts/cost-diff.py" "$R/fx/base.t" "$R/fx/base.t" 100000 "$hot" a27 timed "$OWN" >"$R/fx/a27.out" || st=$?
+python3 "$ROOT/scripts/cost-diff.py" "$R/fx/base.t" "$R/fx/base.t" 100000 "$hot" "$was" a27 timed "$OWN" >"$R/fx/a27.out" || st=$?
 [ "$st" = 2 ] || fail "A: a mode the comparator does not know was not refused"
 echo "cost-red: A ok"
 }
@@ -684,21 +742,14 @@ rm -rf "$R/h"
 
 step_Q() {
 same_as_head Q
-# Q. A load and a branch, three times, at the top of the sequence lock's
-# copy, which the shared table's read and its overwrite in place both make:
-# past the bound the read's function carries in the shared read.
+# Q. A load and a branch at the top of the sequence lock's copy, which the
+# shared table's read and its overwrite in place both make.
 copy "$R/h"
 edit "$R/h/src/db.rs" \
     '    unsafe {
         if len > 64 {
             asm!(' \
     '    unsafe {
-        if std::hint::black_box(len) == usize::MAX {
-            std::hint::black_box(());
-        }
-        if std::hint::black_box(len) == usize::MAX {
-            std::hint::black_box(());
-        }
         if std::hint::black_box(len) == usize::MAX {
             std::hint::black_box(());
         }

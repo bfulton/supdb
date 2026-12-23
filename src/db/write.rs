@@ -67,7 +67,7 @@ impl Db {
     /// handed back, so that the append beside it keeps nothing for a
     /// return from here: an answer to branch on is a register kept in its
     /// frame, an instruction of every append of the hashed way
-    /// (`scripts/cost-hot.txt`, the `work` probe's bound).
+    /// (`scripts/cost.sh`, the `work` probe).
     #[cold]
     #[inline(never)]
     pub(super) fn append_opening(&mut self, key: &[u8], value: &[u8]) {
