@@ -1607,3 +1607,37 @@ against 61.1 and 53.6 at three hundred thousand. Every commit takes 70-95
 `pair.sh SUPDB_MIX_KINDS=1 supdb-ingest lmdb-nosync N --passes
 load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled
 --reps 8`, at `16d68eb`.
+
+## The build
+
+### The engine under a dependent's profile
+
+A program that sets no release profile builds the engine without link-time
+optimization, in sixteen codegen units. Its rates over those of the profile the
+suite measures under, the geometric mean of the runs of a duet; at a hundred
+thousand keys the two sittings are given apart:
+
+| | 100K keys, 12 runs | 100K keys, 12 more | 1M keys, 8 runs |
+|---|---|---|---|
+| Ordered load | 0.83 | 0.83 | |
+| Shuffled load | 0.81 | 0.84 | |
+| Point reads | 0.99 | 0.98 | 0.98 |
+| Scans | 0.91 | 0.91 | 0.89 |
+| Mix A, scrambled | 0.93 | 0.92 | 0.96 |
+| Mix B, scrambled | 0.92 | 0.90 | 0.95 |
+| Mix C, scrambled | 0.92 | 0.91 | 0.96 |
+| Mix D, scrambled | 0.90 | 0.89 | 0.90 |
+| Mix E, scrambled | 0.86 | 0.91 | 0.89 |
+| Mix F, scrambled | 0.87 | 0.83 | 0.85 |
+
+A hundred thousand keys' loads and mix E spread by a tenth between runs. Both
+builds are for the suite's machine level, so what the baseline level costs
+beside this is not in the table.
+
+Two builds of the suite at `1e3c10ca`, each linked in forty orders as
+`bench/scripts/duet.sh` links them, the second with
+`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`, then
+`python3 bench/scripts/duet.py collect BASE HEAD OUT --runs 12
+supdb:load:100000 supdb:read:100000 supdb:scan:100000
+supdb:mixes-scrambled:100000`, again with `--start 12`, and `--runs 8` of the
+last three at 1000000.

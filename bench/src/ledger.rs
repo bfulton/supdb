@@ -47,7 +47,7 @@ pub struct Head {
     pub utc: String,
     pub sha: String,
     pub rustc: String,
-    /// The flags the run's binary was built with (`run::build`): empty for
+    /// What the run's engines were built with (`run::build_of`): empty for
     /// a ledger from before the field, which no binary since may resume.
     #[serde(default)]
     pub build: String,
@@ -445,6 +445,7 @@ mod tests {
             rotational: None,
             write_cache: None,
             device: None,
+            filesystem: None,
         }
     }
 

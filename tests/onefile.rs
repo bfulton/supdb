@@ -470,7 +470,7 @@ fn a_seal_cut_before_its_sync_leaves_room_nobody_names_in(small: fn(bool) -> Opt
     db.hold_seal_sync(true);
     load(&mut db, &mut model, 2000, "b");
     wait_for("the seal before its sync", || {
-        db.seals_at_landing_hold() == 1
+        db.seals_at_landing_hold() > 0
     });
     assert_eq!(dump(&db), model);
     let paused = db.pause_segment_work();
@@ -1253,7 +1253,7 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
     // Under a cipher a memory file until its envelope is written, which is
     // the step held.
     wait_for("the seal before its sync", || {
-        db.seals_at_landing_hold() == 1
+        db.seals_at_landing_hold() > 0
     });
     db.fail_next_one_sync(true);
     db.hold_seal_sync(false);

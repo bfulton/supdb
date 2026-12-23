@@ -134,13 +134,9 @@ fn put_roomed(m: &MemTable, rd: &Readers, k: &[u8], v: &[u8], overwrite: bool, u
 fn table_values(m: &MemTable, k: &[u8]) -> Vec<Vec<u8>> {
     let e = m.get(k, MemTable::ALL).expect("the key's entry");
     let mut out = Vec::new();
-    m.live_values(
-        e,
-        u64::MAX,
-        &mut Vec::new(),
-        &mut super::ChainCopy::default(),
-        |v| out.push(v.to_vec()),
-    );
+    m.look_values(&m.look(e), u64::MAX, &mut Vec::new(), |v| {
+        out.push(v.to_vec())
+    });
     out
 }
 

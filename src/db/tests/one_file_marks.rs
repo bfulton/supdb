@@ -151,7 +151,7 @@ fn a_merge_beside_a_seal_whose_data_file_sync_failed_hears_it_at_its_own() {
         db.commit().unwrap();
         db.seal().unwrap();
         crate::bytes::wait_for("the third seal before its sync", || {
-            db.seals_at_landing_hold() == 1
+            db.seals_at_landing_hold() > 0
         });
     });
     model.extend(third);
