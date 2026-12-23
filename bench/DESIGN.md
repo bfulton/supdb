@@ -923,7 +923,15 @@ Benchmarking* (2020), with one CPU for their two.
   the bytes an open reads and replays. One that grew by a hundredth is the
   change's. One that was not the same at every run is the change's by the
   signs, clear where no run or no more than half of them grew by a hundredth,
-  and otherwise not settled, as a rate is.
+  and otherwise not settled, as a rate is. What that can see is a matter of how
+  far one build's runs part. Of a thousand sittings drawn for each
+  (`python3 bench/scripts/duet.py chances`), a count that grew by twice its
+  spread read slower in 99 of 100 or more, whether the spread was one, three or
+  ten in a hundred; one that grew by its spread read clear in 2 of 100 at a
+  spread of ten, 6 at three, and 72 at one, where the growth is the hundredth
+  that is let pass; and one that grew by half its spread mostly read clear or
+  not settled. So a clear count is no word on growth within its spread, and one
+  that says not settled in run after run judges nothing.
 - **The CPU** each operation took, over every thread of its process, is judged
   as a rate is, of the workloads whose rate the test judges. The sides share a
   CPU, so a thread one of them runs beside its pass slows both alike, and the

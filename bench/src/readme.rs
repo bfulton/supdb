@@ -2,10 +2,11 @@
 //! readme`).
 //!
 //! The README names its rows in a comment, `<!-- rows: PATH ... -->`, each
-//! path from the README's own directory, and the row that holds the first
-//! version beside today's engine the same way, `<!-- first-version: PATH
-//! -->`. Every figure of its results is one this module counts from those
-//! rows, and it writes the sentence or the table the figure stands in
+//! path from the README's own directory, and the same way the row that holds
+//! the first version beside today's engine (`first-version`), the rows of
+//! random ids and the rows of numbered keys of the same commits (`ids`,
+//! `numbered`). Every figure of its results is one this module counts from
+//! those rows, and it writes the sentence or the table the figure stands in
 //! (`said`), so that what the words claim is what was counted. `bench
 //! readme --print` prints them, and `bench readme` fails, naming each,
 //! where the README does not hold one word for word.
@@ -13,10 +14,11 @@
 //! How the rows were run and how a cell is read are passages too, of the
 //! suite's own README (`METHOD`), held there the same way.
 //!
-//! Between them, in the results' two sections and the method's (`HELD`), the README may say
-//! nothing else about a figure or a comparator: a digit or a comparator's
-//! name that is in no written passage fails too. A claim the rows cannot
-//! make is so refused rather than overlooked.
+//! Between them, in the results' two sections and the method's (`HELD`), the
+//! README may say nothing else about a figure or a comparator: a digit or a
+//! comparator's name that is in no written passage fails too. That is all
+//! it holds. A figure or a claim in any other section, and a claim made in
+//! words with neither in any, passes unread.
 
 use crate::cells::{self, percent, Cell, Verdict, AHEAD, NO_ROUND_UNDER, OWN};
 use crate::figures::of_a_commit;
@@ -54,7 +56,7 @@ pub const METHOD: &str = "bench/README.md";
 /// written passage's, the README's and then the method's.
 const HELD: [(Page, &str); 3] = [
     (Page::Readme, "## Results"),
-    (Page::Readme, "## How it climbs"),
+    (Page::Readme, "## How a change is accepted"),
     (Page::Method, "## What the README counts"),
 ];
 
@@ -708,6 +710,51 @@ fn gib(b: u64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+/// What the rows were measured on, virtual or not.
+fn host_of(rows: &[Row]) -> Result<&'static str, String> {
+    Ok(
+        if agreed(rows, "whether their machine is virtual", |r| {
+            r.machine.virtualised != "none"
+        })? {
+            "virtual machines"
+        } else {
+            "machines"
+        },
+    )
+}
+
+/// The shape of a record in words: its key's and its value's.
+fn shape_of(rows: &[Row]) -> Result<String, String> {
+    let shape = match agreed(rows, "their keys", |r| r.keys)? {
+        KeyShape::Numbered => "Keys are sixteen digits, numbered with no gap",
+        KeyShape::Ids => "Keys are sixteen hex digits of a random id",
+        KeyShape::Long => "Keys are a shared prefix of 48 bytes and sixteen digits",
+    };
+    let value = agreed(rows, "their values' length", |r| r.value_size)?;
+    let compress = agreed(rows, "how far their values compress", |r| {
+        (r.compress * 100.0).round() as u64
+    })?;
+    Ok(format!(
+        "{shape}, and values are {value} bytes, {compress}% of them compressible"
+    ))
+}
+
+/// What a commit holds, in words.
+fn commit_of(rows: &[Row]) -> Result<String, String> {
+    let commits = agreed(rows, "what a commit holds", |r| r.commits)?;
+    let mut held = vec![
+        format!("{} in the loads", of_a_commit(commits.load, "put")),
+        format!("{} in the mixes", of_a_commit(commits.mix, "update")),
+    ];
+    if holds_ycsb(rows) {
+        held.push(format!(
+            "{} in YCSB's workloads",
+            of_a_commit(commits.ycsb, "write")
+        ));
+    }
+    Ok(format!("A commit holds {}", listed(&held)))
+}
+
 /// The machine, the sizes, the processes and rounds, the shape of a record
 /// and what a commit holds: what every figure beside them was measured on.
 fn setup(rows: &[Row]) -> Result<String, String> {
@@ -715,13 +762,7 @@ fn setup(rows: &[Row]) -> Result<String, String> {
     let memory = agreed(rows, "their memory", |r| {
         (r.machine.mem_total_kb as f64 / 1e6).round() as u64
     })?;
-    let host = if agreed(rows, "whether their machine is virtual", |r| {
-        r.machine.virtualised != "none"
-    })? {
-        "virtual machines"
-    } else {
-        "machines"
-    };
+    let host = host_of(rows)?;
     // A model less its marks: `Intel Xeon @ 2.10GHz`.
     let model = |r: &Row| {
         ["(R)", "(TM)", " Processor", " CPU"]
@@ -763,33 +804,7 @@ fn setup(rows: &[Row]) -> Result<String, String> {
             span(keys(lo), keys(hi))
         );
     }
-    let shape = agreed(rows, "their keys", |r| r.keys)?;
-    let shape = match shape {
-        KeyShape::Numbered => "Keys are sixteen digits, numbered with no gap",
-        KeyShape::Ids => "Keys are sixteen hex digits of a random id",
-        KeyShape::Long => "Keys are a shared prefix of 48 bytes and sixteen digits",
-    };
-    let value = agreed(rows, "their values' length", |r| r.value_size)?;
-    let compress = agreed(rows, "how far their values compress", |r| {
-        (r.compress * 100.0).round() as u64
-    })?;
-    let commits = agreed(rows, "what a commit holds", |r| r.commits)?;
-    let mut held = vec![
-        format!("{} in the loads", of_a_commit(commits.load, "put")),
-        format!("{} in the mixes", of_a_commit(commits.mix, "update")),
-    ];
-    if holds_ycsb(rows) {
-        held.push(format!(
-            "{} in YCSB's workloads",
-            of_a_commit(commits.ycsb, "write")
-        ));
-    }
-    let _ = write!(
-        s,
-        " {shape}, and values are {value} bytes, {compress}% of them compressible. A commit holds \
-         {}.",
-        listed(&held)
-    );
+    let _ = write!(s, " {}. {}.", shape_of(rows)?, commit_of(rows)?);
     Ok(s)
 }
 
@@ -846,15 +861,12 @@ fn rule(cells: &[Cell]) -> String {
 }
 
 /// What a reader of the counts is misled without, beside them: what is won,
-/// how many cells are one another's repeats, how large the stores and the
-/// machine were, and what a commit held. The whole of it is the method's
-/// (`setup`, `rule`).
+/// how many cells are one another's repeats, and what they were measured
+/// on. The whole of it is the method's (`setup`, `rule`).
 fn brief(rows: &[Row], cells: &[Cell]) -> Result<String, String> {
     let (bounded, free): (Vec<&Row>, Vec<&Row>) = rows
         .iter()
         .partition(|r| r.machine.mem_limit_bytes.is_some());
-    let commits = agreed(rows, "what a commit holds", |r| r.commits)?;
-    let cpus = agreed(rows, "their CPUs", |r| r.machine.cpus)?;
     let mut stores = Vec::new();
     if !free.is_empty() {
         stores.push(format!("{} keys in memory", keys(rungs(&free)?.1)));
@@ -866,57 +878,179 @@ fn brief(rows: &[Row], cells: &[Cell]) -> Result<String, String> {
             limits(&bounded)
         ));
     }
+    let reps: BTreeSet<usize> = rows.iter().map(rounds).collect();
+    let end = |n: Option<&usize>| n.map(usize::to_string).ok_or("no round");
     Ok(format!(
         "A cell is won when Supdb is more than {}% ahead on average and more than {}% behind in no \
          round. The {} cells are {} different measurements, counted again for each durability, \
-         configuration of the competitor and memory limit. The stores hold up to {}, on machines \
-         of {cpus} CPUs, and a commit holds {} in the loads and {} in the mixes. Mixes A to F have \
-         the proportions of [YCSB]({YCSB})'s workloads and, but where their hot keys are adjacent, \
-         its draws; {}.",
+         configuration of the competitor and memory limit. Each is over {} rounds, on {} of {} \
+         CPUs. {}. The stores hold up to {}. {}. Mixes A to F have the proportions of [YCSB]({YCSB})'s \
+         workloads and, but where their hot keys are adjacent, its draws; {}.",
         over(),
         under(),
         count(counted(cells).count()),
         count(distinct(cells)),
+        span(end(reps.first())?, end(reps.last())?),
+        host_of(rows)?,
+        agreed(rows, "their CPUs", |r| r.machine.cpus)?,
+        shape_of(rows)?,
         listed(&stores),
-        of_a_commit(commits.load, "put"),
-        of_a_commit(commits.mix, "update"),
+        commit_of(rows)?,
         if holds_ycsb(rows) {
-            format!(
-                "YCSB's own are counted apart, {} a commit",
-                of_a_commit(commits.ycsb, "write")
-            )
+            "YCSB's own are counted apart"
         } else {
-            "YCSB itself commits each write, and the rows counted here hold none of it".into()
+            "YCSB itself commits each write, and the rows counted here hold none of it"
         }
     ))
 }
 
-/// What Supdb wins, in the words the README opens with: the engines most of
-/// whose cells it wins, and the ones it does not, a mixed win being no win.
-/// An error where it wins most against none, for which there are no words.
-fn opening(by: &BTreeMap<&'static str, BTreeMap<Verdict, usize>>) -> Result<String, String> {
-    let (most, fewer): (Vec<_>, Vec<_>) = ENGINES
+/// The share of its cells Supdb wins against each engine, a mixed win being
+/// no win: `70% against RocksDB, 66% against LMDB`.
+fn shares_of(by: &BTreeMap<&'static str, BTreeMap<Verdict, usize>>) -> Vec<String> {
+    ENGINES
         .iter()
-        .filter_map(|(e, _)| Some((e.to_string(), by.get(e)?)))
-        .partition(|(_, v)| {
-            2 * v.get(&Verdict::Won).copied().unwrap_or(0) > v.values().sum::<usize>()
-        });
-    let names = |of: Vec<(String, &BTreeMap<Verdict, usize>)>| {
-        listed(&of.into_iter().map(|(e, _)| e).collect::<Vec<_>>())
+        .filter_map(|(e, _)| {
+            let of = by.get(e)?;
+            let won = of.get(&Verdict::Won).copied().unwrap_or(0);
+            Some(format!("{}% against {e}", percent(won, of.values().sum())))
+        })
+        .collect()
+}
+
+/// What Supdb wins, in the words the README opens with.
+fn opening(by: &BTreeMap<&'static str, BTreeMap<Verdict, usize>>) -> Result<String, String> {
+    let shares = shares_of(by);
+    let [first, rest @ ..] = &shares[..] else {
+        return Err("the rows hold no comparator".into());
     };
-    if most.is_empty() {
-        return Err("Supdb wins most of its cells against no engine".into());
-    }
-    let but = if fewer.is_empty() {
-        String::new()
-    } else {
-        format!(" and no more than half against {}", names(fewer))
-    };
+    let first = first.replacen("% against", "% of its [benchmarks](#results) against", 1);
     Ok(format!(
-        "It wins most of its [benchmarks](#results) against {}{but}, at the cost of more stored \
-         bytes and more code.",
-        names(most)
+        "It wins {}, at the cost of more stored bytes and more code.",
+        listed(&[&[first], rest].concat())
     ))
+}
+
+/// What the shape of a key changes: Supdb's shares over random ids, and
+/// over numbered keys in the same cells of rows of the same commits, which
+/// is what holds the engine still between the two.
+fn shapes(ids: &[Row], numbered: &[Row]) -> Result<String, String> {
+    if ids.iter().any(|r| r.keys != KeyShape::Ids)
+        || numbered.iter().any(|r| r.keys != KeyShape::Numbered)
+    {
+        return Err("a row named for its keys' shape is of another".into());
+    }
+    let commits = |rows: &[Row]| rows.iter().map(|r| r.sha.clone()).collect::<BTreeSet<_>>();
+    if commits(ids) != commits(numbered) {
+        return Err("the rows of ids and of numbered keys are of different commits".into());
+    }
+    let at = |rows: &[Row]| -> BTreeMap<_, Cell> {
+        rows.iter()
+            .flat_map(|r| {
+                let of = (r.sha.clone(), r.machine.mem_limit_bytes);
+                cells::of_row(&r.class(), r, &[])
+                    .0
+                    .into_iter()
+                    .filter(|c| c.standing.verdict != Verdict::Unpaired)
+                    .map(move |c| {
+                        let cell = (c.workload.clone(), c.quantity.clone(), c.size);
+                        let arms = (c.own.clone(), c.comparator.clone());
+                        ((of.clone(), cell, arms), c)
+                    })
+            })
+            .collect()
+    };
+    let (mut ids, mut numbered) = (at(ids), at(numbered));
+    ids.retain(|k, _| numbered.contains_key(k));
+    numbered.retain(|k, _| ids.contains_key(k));
+    let by = |of: BTreeMap<_, Cell>| shares_of(&counts(&of.into_values().collect::<Vec<_>>()));
+    let both = ids.len();
+    let (ids, numbered) = (by(ids), by(numbered));
+    if ids.is_empty() {
+        return Err("the rows of ids and of numbered keys share no cell".into());
+    }
+    Ok(format!(
+        "Where keys are numbered Supdb can place their values by arithmetic. Over random ids it \
+         wins {}; over numbered keys, in the same {} cells of rows of the same commits, \
+         {}. Those commits are older than the table's.",
+        listed(&ids),
+        count(both),
+        listed(&numbered)
+    ))
+}
+
+/// What the comparators' memory and compression change: Supdb's rates and
+/// latencies against RocksDB in memory with and without a bound on its own
+/// block cache, and its cells under a limit against RocksDB as it opens and
+/// compressed.
+fn settings(rows: &[Row]) -> Result<String, String> {
+    let tuned = "rocksdb-tuned";
+    let bounded = "supdb-cache256";
+    let share = |own: &str| {
+        let of: Vec<Cell> = rows
+            .iter()
+            .filter(|r| r.machine.mem_limit_bytes.is_none())
+            .filter(|r| r.measurements.iter().any(|m| m.arm == bounded))
+            .flat_map(|r| cells::between(&r.class(), r, own, &[tuned]))
+            .filter(|c| cells::is_time(&c.quantity) && c.standing.verdict != Verdict::Unpaired)
+            .collect();
+        let won = |c: &&Cell| c.standing.verdict == Verdict::Won;
+        (of.iter().filter(won).count(), of.len())
+    };
+    let ((held, n), (free, m)) = (share(bounded), share(OWN[0]));
+    if n == 0 || n != m {
+        return Err(format!(
+            "{n} cells of a bounded cache's and {m} of the default's"
+        ));
+    }
+    let limited = |comparator: &str| {
+        let of: Vec<Cell> = rows
+            .iter()
+            .filter(|r| r.machine.mem_limit_bytes.is_some())
+            .flat_map(|r| cells::of_row(&r.class(), r, &[]).0)
+            .filter(|c| c.comparator == comparator && c.standing.verdict != Verdict::Unpaired)
+            .collect();
+        let won = |c: &&Cell| c.standing.verdict == Verdict::Won;
+        format!(
+            "{} of {}",
+            count(of.iter().filter(won).count()),
+            count(of.len())
+        )
+    };
+    let mb = crate::engines::ROCKS_CACHE_IN_CORE >> 20;
+    Ok(format!(
+        "In memory Supdb's block cache has no bound and RocksDB's is {mb} MB. With Supdb's held to \
+         {mb} MB as well, it wins {held} of its {n} durable rates and latencies against RocksDB \
+         there, and {free} without. Under a memory limit it wins {} cells against RocksDB \
+         uncompressed, as it opens, and {} against RocksDB with LZ4, as its guide recommends.",
+        limited(tuned),
+        limited("rocksdb-tuned-lz4")
+    ))
+}
+
+/// The comparators the suite runs and none of the rows holds, which a reader
+/// would otherwise take to be counted; none where there are none.
+fn absent(rows: &[Row]) -> Result<Option<String>, String> {
+    let ran: BTreeSet<&str> = rows
+        .iter()
+        .flat_map(|r| r.measurements.iter().map(|m| m.arm.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    for arm in crate::engines::ARMS_EVERYWHERE {
+        if !cells::COMPARATORS.contains(&arm) || ran.contains(arm) {
+            continue;
+        }
+        out.push(match arm {
+            "lmdb-writemap" => "LMDB with a writable map".to_string(),
+            "rocksdb-plain" => "RocksDB's PlainTable".to_string(),
+            a => return Err(format!("the README has no words for the comparator {a}")),
+        });
+    }
+    Ok((!out.is_empty()).then(|| {
+        format!(
+            "The suite also runs {}, which these rows are too old to hold.",
+            listed(&out)
+        )
+    }))
 }
 
 /// How the default stands against itself with a layout held fixed: each by
@@ -973,18 +1107,28 @@ fn first_sentence(row: &Row) -> Result<String, String> {
         sizes.last().ok_or("the row holds no rung")?,
     );
     Ok(format!(
-        "On today's suite at {} keys, the first version can run {} of the {} cells. It wins {}% of \
-         those, and today's engine wins {}%.",
+        "On today's suite at {} keys, the first version can run {} of the {} cells. Of those {}, it \
+         wins {}% and today's engine {}%.",
         span(keys(*lo), keys(*hi)),
         count(sh.ran),
         count(sh.cells),
+        count(sh.ran),
         percent(sh.first, sh.ran),
         percent(sh.today_ran, sh.ran)
     ))
 }
 
+/// The rows the README names beside those it counts.
+pub struct Beside {
+    /// Of the first version, beside today's engine.
+    pub first: Row,
+    /// Of random ids, and of numbered keys at the same commits.
+    pub ids: Vec<Row>,
+    pub numbered: Vec<Row>,
+}
+
 /// Every passage the rows give, in each page's order.
-pub fn said(rows: &[Row], first: &Row) -> Result<Vec<Said>, String> {
+pub fn said(rows: &[Row], of: &Beside) -> Result<Vec<Said>, String> {
     let cells = cells_of(rows);
     let by = counts(&cells);
     let (short, whole) = limited(rows)?;
@@ -998,35 +1142,56 @@ pub fn said(rows: &[Row], first: &Row) -> Result<Vec<Said>, String> {
         what,
         text,
     };
-    Ok(vec![
+    let mut said = vec![
         one("what it wins", opening(&by)?),
         one("the table of cells", table(&by)),
         one("what the counts are of", brief(rows, &cells)?),
+        one(
+            "what the keys' shape changes",
+            shapes(&of.ids, &of.numbered)?,
+        ),
+        one("what cache and compression change", settings(rows)?),
         one("the cells lost", losses(&cells)?),
         one("the cells lost under a memory limit", short),
         one("the open after a crash", reopen(rows)?),
         one("the table of bytes", bytes(rows)?),
         one("the default against its fixed choices", selection(rows)?),
-        one("the first version's share", first_sentence(first)?),
+        one("the first version's share", first_sentence(&of.first)?),
         method("what was measured on", setup(rows)?),
         method("what a cell is", rule(&cells)),
         method("every kind lost under a memory limit", whole),
-    ])
+    ];
+    if let Some(text) = absent(rows)? {
+        said.insert(5, one("the comparators no row holds", text));
+    }
+    Ok(said)
 }
 
 /// The passages the rows a README names give it. `dir` is the README's
 /// directory, from which its rows' paths are read.
 pub fn said_of(text: &str, dir: &Path) -> Result<Vec<Said>, String> {
     let read = |p: &String| Row::read(&dir.join(p)).map_err(|e| format!("{p}: {e}"));
-    let paths = named(text, "rows").ok_or("no `<!-- rows: ... -->` comment names the rows")?;
-    if paths.is_empty() {
-        return Err("the rows comment names no row".into());
-    }
-    let rows = paths.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-    match named(text, "first-version").as_deref() {
-        Some([p]) => said(&rows, &read(p)?),
-        _ => Err("no `<!-- first-version: PATH -->` comment names one row".into()),
-    }
+    let rows = |key: &str| -> Result<Vec<Row>, String> {
+        let paths = named(text, key)
+            .filter(|p| !p.is_empty())
+            .ok_or(format!("no `<!-- {key}: PATH ... -->` comment names a row"))?;
+        paths.iter().map(read).collect()
+    };
+    let first = <[Row; 1]>::try_from(rows("first-version")?).map_err(|r| {
+        format!(
+            "the first-version comment names {} rows and not one",
+            r.len()
+        )
+    })?;
+    let [first] = first;
+    said(
+        &rows("rows")?,
+        &Beside {
+            first,
+            ids: rows("ids")?,
+            numbered: rows("numbered")?,
+        },
+    )
 }
 
 /// A section of the text: from its heading to the next of its level.
@@ -1145,6 +1310,14 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
     }
 
+    /// The banked rows of random ids and of numbered keys, one commit's each.
+    const IDS: &str = "runs/full/20261202T013032Z-5488cd3.json \
+         runs/ooc/20261202T072813Z-5488cd3.json runs/ooc/20261202T110956Z-5488cd3.json \
+         runs/full/20261204T032744Z-acf1c2a.json";
+    const NUMBERED: &str = "runs/full/20261201T200633Z-5488cd3.json \
+         runs/ooc/20261201T124253Z-5488cd3.json runs/ooc/20261201T154958Z-5488cd3.json \
+         runs/full/20261204T025838Z-acf1c2a.json";
+
     /// A page of the method's passages.
     fn method_for() -> String {
         let said = said_of(&named_rows(), here()).unwrap();
@@ -1161,7 +1334,8 @@ mod tests {
 
     fn named_rows() -> String {
         format!(
-            "<!-- rows: {} -->\n\n<!-- first-version: {FIRST} -->\n",
+            "<!-- rows: {} -->\n\n<!-- ids: {IDS} -->\n\n<!-- numbered: {NUMBERED} -->\n\n\
+             <!-- first-version: {FIRST} -->\n",
             ROWS.join(" ")
         )
     }
@@ -1186,8 +1360,8 @@ mod tests {
             "# Supdb\n\nA store of version 7. {opening}\n\n## Results\n\n\
              ![Supdb and LMDB from 10K up](docs/figures/latest-2.svg)\n\n\
              The suite runs the six [YCSB](https://example.org/2010) mixes.\n\n{}\n\n\
-             ## How it selects\n\nRocksDB ships 2 of them. {selects}\n\n\
-             ## How it climbs\n\n{first}\n\n{named}\n## How it is tested\n\nWith 3 tests.\n",
+             ## How it chooses a layout\n\nRocksDB ships 2 of them. {selects}\n\n\
+             ## How a change is accepted\n\n{first}\n\n{named}\n## How it is tested\n\nWith 3 tests.\n",
             results.join("\n\n")
         )
     }
@@ -1239,7 +1413,11 @@ mod tests {
                 .filter(|(_, c)| c.is_ascii_digit())
                 .map(|(i, _)| i)
                 .collect();
-            assert!(!digits.is_empty() || s.what == "what it wins", "{}", s.what);
+            assert!(
+                !digits.is_empty() || s.what == "the comparators no row holds",
+                "{}",
+                s.what
+            );
             // The first, the last and one between.
             for at in [0, digits.len() / 2, digits.len().saturating_sub(1)] {
                 let Some(at) = digits.get(at) else { continue };
@@ -1272,7 +1450,7 @@ mod tests {
         for (heading, claim) in [
             ("## Results", "FASTER leads in about half the mixes."),
             ("## Results", "Reads are 3x ahead."),
-            ("## How it climbs", "LMDB was ahead at first."),
+            ("## How a change is accepted", "LMDB was ahead at first."),
         ] {
             let t = text.replacen(heading, &format!("{heading}\n\n{claim}"), 1);
             let w = wrong(&t);
@@ -1283,8 +1461,9 @@ mod tests {
                 )]
             );
         }
-        let t = text.replace("## How it climbs", "## Climbing");
-        assert!(wrong(&t).contains(&"the README has no section `## How it climbs`".to_string()));
+        let t = text.replace("## How a change is accepted", "## Climbing");
+        assert!(wrong(&t)
+            .contains(&"the README has no section `## How a change is accepted`".to_string()));
         let m = method_for().replacen("counts\n", "counts\n\nLMDB is behind.\n", 1);
         let w = check(&text, &m, here()).unwrap();
         assert_eq!(w.len(), 1, "{w:?}");
@@ -1382,31 +1561,136 @@ mod tests {
         assert!(said(&ms).unwrap_err().contains("the workload a-new-one"));
     }
 
-    /// What the README opens with is so only of an engine most of whose
-    /// cells are won, and there are no words for winning most against none.
+    /// The opening is a share an engine, a mixed win being no win and a half
+    /// rounded up, and an engine no row holds is not named.
     #[test]
-    fn what_it_wins_is_said_of_the_engines_it_wins_most_against() {
-        let of =
-            |won: usize, lost: usize| BTreeMap::from([(Verdict::Won, won), (Verdict::Lost, lost)]);
-        let by = |r: usize, l: usize, f: usize| {
+    fn what_it_wins_is_said_as_a_share_against_each_engine() {
+        let of = |won: usize, mixed: usize, lost: usize| {
             BTreeMap::from([
-                ("RocksDB", of(r, 5)),
-                ("LMDB", of(l, 5)),
-                ("FASTER", of(f, 5)),
+                (Verdict::Won, won),
+                (Verdict::MixedWin, mixed),
+                (Verdict::Lost, lost),
             ])
         };
-        let said = opening(&by(6, 9, 5)).unwrap();
-        assert!(
-            said.starts_with(
-                "It wins most of its [benchmarks](#results) against RocksDB and LMDB and no \
-                 more than half against FASTER,"
-            ),
-            "{said}"
+        let mut by = BTreeMap::from([
+            ("RocksDB", of(7, 1, 2)),
+            ("LMDB", of(2, 0, 1)),
+            ("FASTER", of(1, 3, 4)),
+        ]);
+        assert_eq!(
+            opening(&by).unwrap(),
+            "It wins 70% of its [benchmarks](#results) against RocksDB, 67% against LMDB and 13% \
+             against FASTER, at the cost of more stored bytes and more code."
         );
-        assert!(opening(&by(6, 6, 6))
+        by.remove("RocksDB");
+        assert!(opening(&by).unwrap().starts_with(
+            "It wins 67% of its [benchmarks](#results) against LMDB and 13% against FASTER, at"
+        ));
+        assert!(opening(&BTreeMap::new()).is_err());
+    }
+
+    /// The keys' shape is priced over the cells both shapes' rows hold at one
+    /// commit and one limit, and over rows of one commit alone.
+    #[test]
+    fn the_keys_shape_is_read_in_the_cells_both_shapes_hold() {
+        let cells = |ours: f64, more: bool| {
+            let mut ms = vec![
+                ("supdb", Durable, "read", "reads_per_s", 10_000, ours),
+                ("lmdb", Durable, "read", "reads_per_s", 10_000, 1.0),
+            ];
+            if more {
+                ms.push(("supdb", Durable, "read", "reads_per_s", 30_000, 9.0));
+                ms.push(("lmdb", Durable, "read", "reads_per_s", 30_000, 1.0));
+            }
+            row(&ms)
+        };
+        let (mut ids, numbered) = (cells(0.5, true), cells(2.0, false));
+        ids.keys = KeyShape::Ids;
+        let said = |i: &Row, n: &Row| shapes(std::slice::from_ref(i), std::slice::from_ref(n));
+        let text = said(&ids, &numbered).unwrap();
+        assert!(
+            text.contains(
+                "Over random ids it wins 0% against LMDB; over numbered keys, in the same 1 cells \
+                 of rows of the same commits, 100% against LMDB."
+            ),
+            "{text}"
+        );
+        assert!(said(&numbered, &numbered).is_err());
+        assert!(said(&ids, &ids).is_err());
+        let mut limited = numbered.clone();
+        limited.machine.mem_limit_bytes = Some(1 << 30);
+        assert!(said(&ids, &limited).unwrap_err().contains("share no cell"));
+        let mut later = numbered.clone();
+        later.sha = "another".into();
+        assert!(said(&ids, &later)
+            .unwrap_err()
+            .contains("different commits"));
+    }
+
+    /// The bound on Supdb's cache is read in memory, over the rows that hold
+    /// its arm, and compressed RocksDB apart from RocksDB under a limit.
+    #[test]
+    fn a_cache_as_large_and_compression_are_counted_apart() {
+        let (w, q) = ("read", "reads_per_s");
+        let free = row(&[
+            ("supdb", Durable, w, q, 10_000, 3.0),
+            ("supdb", Durable, w, q, 30_000, 3.0),
+            ("supdb-cache256", Durable, w, q, 10_000, 3.0),
+            ("supdb-cache256", Durable, w, q, 30_000, 1.0),
+            ("rocksdb-tuned", Durable, w, q, 10_000, 2.0),
+            ("rocksdb-tuned", Durable, w, q, 30_000, 2.0),
+        ]);
+        let mut bounded = row(&[
+            ("supdb", Durable, w, q, 10_000, 3.0),
+            ("rocksdb-tuned", Durable, w, q, 10_000, 9.0),
+            ("rocksdb-tuned-lz4", Durable, w, q, 10_000, 1.0),
+        ]);
+        bounded.machine.mem_limit_bytes = Some(1 << 30);
+        let other = row(&[
+            ("supdb", Durable, w, q, 10_000, 1.0),
+            ("rocksdb-tuned", Durable, w, q, 10_000, 9.0),
+        ]);
+        let text = settings(&[free, bounded.clone(), other]).unwrap();
+        assert!(
+            text.contains("is 256 MB. With Supdb's held to 256 MB as well, it wins 1 of its 2 "),
+            "{text}"
+        );
+        assert!(text.contains(" there, and 2 without."), "{text}");
+        assert!(
+            text.contains("it wins 0 of 1 cells against RocksDB uncompressed, as it opens, and 1 of 1 against RocksDB with LZ4"),
+            "{text}"
+        );
+        assert!(settings(&[bounded]).is_err());
+    }
+
+    /// A comparator of the roster that no row holds is said to be missing,
+    /// until one does.
+    #[test]
+    fn a_comparator_no_row_holds_is_named_until_one_does() {
+        let all: Vec<_> = crate::engines::ARMS_EVERYWHERE
+            .into_iter()
+            .filter(|a| cells::COMPARATORS.contains(a))
+            .map(|a| (a, Durable, "read", "reads_per_s", 10_000, 1.0))
+            .collect();
+        let but = |gone: &[&str]| {
+            let of: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|m| !gone.contains(&m.0))
+                .collect();
+            absent(&[row(&of)])
+        };
+        assert_eq!(but(&[]).unwrap(), None);
+        assert_eq!(
+            but(&["rocksdb-plain", "lmdb-writemap"]).unwrap().unwrap(),
+            "The suite also runs LMDB with a writable map and RocksDB's PlainTable, which these \
+             rows are too old to hold."
+        );
+        assert!(but(&["rocksdb-plain"])
             .unwrap()
-            .contains("against RocksDB, LMDB and FASTER, at the cost"));
-        assert!(opening(&by(5, 4, 5)).is_err());
+            .unwrap()
+            .contains("PlainTable"));
+        assert!(but(&["lmdb"]).is_err());
     }
 
     /// The default's own choices are counted against the arms that fix a
@@ -1565,7 +1849,7 @@ mod tests {
         let of = |rows: &[Row]| brief(rows, &cells_of(rows)).unwrap();
         assert!(of(&rows).ends_with("the rows counted here hold none of it."));
         rows[1].measurements[0].workload = "ycsb1-A".into();
-        assert!(of(&rows).ends_with("YCSB's own are counted apart, 1 write a commit."));
+        assert!(of(&rows).ends_with("YCSB's own are counted apart."));
         assert!(setup(&rows)
             .unwrap()
             .ends_with(" in the loads, 1 update in the mixes and 1 write in YCSB's workloads."));
@@ -1603,9 +1887,10 @@ mod tests {
             first_sentence(&Row::read(&here().join(FIRST)).unwrap()).unwrap(),
             format!(
                 "On today's suite at 10K to 300K keys, the first version can run {} of the {} \
-                 cells. It wins {}% of those, and today's engine wins {}%.",
+                 cells. Of those {}, it wins {}% and today's engine {}%.",
                 sh.ran,
                 count(sh.cells),
+                sh.ran,
                 percent(sh.first, sh.ran),
                 percent(sh.today_ran, sh.ran)
             )

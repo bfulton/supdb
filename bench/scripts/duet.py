@@ -3,6 +3,7 @@
 
     duet.py run BASE HEAD [--seconds N] [--shard I/N] [--cpu C] [--spent FILE] [TEST...]
     duet.py collect BASE HEAD OUT --runs N [--cpu C] TEST...
+    duet.py chances
     duet.py --self-test
 
 A test is ARM:PASS:SIZE. A run is one process of each build, both held to one
@@ -24,6 +25,9 @@ test has failed. Exit 1 where a test is slower, 2 where one did not run.
 A loss that is meant is a line of `slower.txt`, and the test is judged as if
 the base were that much slower. `--spent` is the base's copy of that file:
 the lines it lacks are the change's own and are counted, and without it none is.
+
+`chances` prints what a first sitting says of a count that grew, by how far its
+runs part.
 
 A shard is every Nth test from the Ith, for N machines to share them, and is
 run in the same order.
@@ -494,6 +498,21 @@ def collect(a):
     return 0
 
 
+def chances(times=1000):
+    """What a first sitting says of a count that grew by `grew`, with runs
+    that part by `spread`: the share of `times` sittings for each verdict."""
+    rng = random.Random(1)
+    print("spread  grew   slower  clear  not settled")
+    for spread in (0.01, 0.03, 0.1):
+        for grew in (spread / 2, spread, 2 * spread):
+            said = collections.Counter()
+            for _ in range(times):
+                got, _ = settle(lambda i: {"load handed_bytes_per_byte": [rng.gauss(-grew, spread)]}, lambda: False)
+                said[got["load handed_bytes_per_byte"][0]] += 1
+            row = "  ".join(f"{said[v] / times:6.1%}" for v in ("slower", "clear", None))
+            print(f"{spread:6.1%} {grew:5.1%}  {row}")
+
+
 def self_test():
     rng = random.Random(1)
 
@@ -709,6 +728,7 @@ def main():
     r.add_argument("--gap", type=float, default=GAP)
     r.add_argument("--spent")
     r.add_argument("--cpu", type=int, default=(os.cpu_count() or 1) - 1)
+    sub.add_parser("chances")
     c = sub.add_parser("collect")
     c.add_argument("base")
     c.add_argument("head")
@@ -718,6 +738,8 @@ def main():
     c.add_argument("--start", type=int, default=0)
     c.add_argument("--cpu", type=int, default=(os.cpu_count() or 1) - 1)
     a = ap.parse_args()
+    if a.cmd == "chances":
+        return chances()
     try:
         if a.cmd == "collect":
             return collect(a)
