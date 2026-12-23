@@ -14218,6 +14218,7 @@ mod tests {
             Passes {
                 recover: true,
                 threads_held: true,
+                memory: true,
                 ycsb: true,
                 ..Passes::paired()
             },
@@ -14228,6 +14229,7 @@ mod tests {
         old.as_object_mut().unwrap().remove("recover").unwrap();
         old.as_object_mut().unwrap().remove("threads_held").unwrap();
         old.as_object_mut().unwrap().remove("ycsb").unwrap();
+        old.as_object_mut().unwrap().remove("memory").unwrap();
         let old: Passes = serde_json::from_value(old).unwrap();
         assert_eq!(old, Passes::paired());
     }

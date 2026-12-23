@@ -378,7 +378,21 @@ pub fn moving(row: &LongRow) -> Option<String> {
         "Operations a second, the default in blue over a held layout in grey, {}",
         store_said(row)
     );
-    let h = TOP + 14.0 + held.len() as f64 * (PANEL + GAP) + 10.0;
+    let first = runs_of(row, moves::MOVES, base)[0];
+    // What the panels cannot say: the mark under them, and each held layout
+    // that has none, its run killed.
+    let mut notes = Vec::new();
+    if MARKS[3..]
+        .iter()
+        .any(|m| !moved(&first.line, m.0).is_empty())
+    {
+        notes.push("\u{25b2} the default changed its layout".to_string());
+    }
+    for r in (row.runs.iter()).filter(|r| r.workload == moves::MOVES && r.killed) {
+        notes.push(format!("{}, run {}: {}", layout(&r.arm), r.run, death(r)));
+    }
+    let foot = TOP + 14.0 + held.len() as f64 * (PANEL + GAP) - GAP;
+    let h = foot + GAP + 10.0 + 14.0 * notes.len() as f64;
     let runs: Vec<&LongRun> = arms
         .iter()
         .flat_map(|a| runs_of(row, moves::MOVES, a))
@@ -399,17 +413,15 @@ pub fn moving(row: &LongRow) -> Option<String> {
     let (d0, d1) = ((low as f64).log10().floor(), top_rate.log10().ceil());
     let mut s = String::new();
     head(&mut s, h, &title, &context, row);
-    let first = runs_of(row, moves::MOVES, base)[0];
     for (name, at) in &first.phases {
         let x = LEFT + *at as f64 / secs * PLOT;
         text(&mut s, x + 2.0, TOP + 4.0, "start", MUTED, name);
-        let foot = TOP + 14.0 + held.len() as f64 * (PANEL + GAP) - GAP;
         rule(&mut s, x, TOP + 8.0, x, foot, RULE);
     }
     for (i, arm) in held.iter().enumerate() {
         let top = TOP + 14.0 + i as f64 * (PANEL + GAP);
         let bottom = top + PANEL;
-        let y = |n: f64| bottom - (n.max(low as f64).log10() - d0) / (d1 - d0) * PANEL;
+        let y = |n: f64| bottom - (n.max(10f64.powf(d0)).log10() - d0) / (d1 - d0) * PANEL;
         rule(&mut s, LEFT, bottom, LEFT + PLOT, bottom, RULE);
         rule(&mut s, LEFT, top, LEFT, bottom, RULE);
         let mut e = d0;
@@ -452,8 +464,11 @@ pub fn moving(row: &LongRow) -> Option<String> {
             );
         }
     }
-    let foot = TOP + 14.0 + held.len() as f64 * (PANEL + GAP) - GAP;
     time_axis(&mut s, foot + 10.0, secs);
+    for (i, note) in notes.iter().enumerate() {
+        let y = foot + GAP + 6.0 + 14.0 * i as f64;
+        text(&mut s, LEFT, y, "start", MUTED, note);
+    }
     s.push_str("</svg>\n");
     Some(s)
 }
@@ -654,8 +669,20 @@ mod tests {
         let svg = moving(&row).unwrap();
         assert!(svg.contains("behind the compact form") && svg.contains("50% of the time"));
         assert!(tables(&row).contains("| supdb-nozpages | 1 | 500 | 10 | 1.50x |"));
+        assert!(!svg.contains("changed its layout"), "it never did");
+        // Its lowest tick stands on the axis, at the panel's foot.
+        let ten = format!(r#"y="{:.1}""#, TOP + 18.0 + PANEL);
+        assert!(svg.lines().any(|l| l.contains(&ten) && l.contains(">10<")));
         row.runs.pop();
-        assert!(moving(&row).unwrap().contains("ahead of every layout held"));
+        let mut dead = of("supdb-zpages", &[]);
+        (dead.killed, dead.killed_after) = (true, Some(571.3));
+        row.runs.push(dead);
+        let turns = [("to_compact".to_string(), vec![0, 1, 1])];
+        row.runs[0].line.marks.extend(turns);
+        let svg = moving(&row).unwrap();
+        assert!(svg.contains("ahead of every layout held"));
+        assert!(svg.contains("the compact form, run 1: killed under its limit after 571 s"));
+        assert!(svg.contains("\u{25b2} the default changed its layout"));
         row.runs.remove(0);
         assert_eq!(moving(&row), None, "nothing to stand against");
     }
