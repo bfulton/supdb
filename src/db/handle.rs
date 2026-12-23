@@ -1998,7 +1998,7 @@ impl Drop for Reader {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let mine = self.shared.write_counts[slot]
-                    .0
+                    .count
                     .load(AtomicOrdering::Relaxed);
                 self.shared
                     .writes_departed
@@ -2023,7 +2023,7 @@ impl Drop for Reader {
             // The slot's next handle holds no snapshot (`release` above
             // cleared it where one was held).
             self.shared.write_counts[slot]
-                .1
+                .snapshot
                 .store(false, AtomicOrdering::SeqCst);
             self.shared.readers.release(slot);
         }
@@ -2039,7 +2039,14 @@ impl Reader {
     /// nothing written, where the live table is full: the writer's next
     /// `commit` freezes it, and the write is made again after that.
     /// `InvalidInput`, with nothing written, for a key longer than
-    /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`].
+    /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`], and
+    /// through a handle that holds a snapshot.
+    ///
+    /// Inside a read of this handle's -- its callback, or while a cursor of
+    /// it stands -- the write goes to the store as it is and not as the
+    /// read began on, and every read begun after it is of that store too;
+    /// the read in progress goes on as it began, and keeps no commit of the
+    /// writer's waiting.
     pub fn put(&self, key: &[u8], value: &[u8]) -> crate::Result<bool> {
         self.write_shared(key, SharedWrite::Put(value))
             .map_err(crate::Error::from)
@@ -2083,7 +2090,7 @@ impl Reader {
     /// A handle's conditional write: in the live table where it holds the
     /// key, under the key's stripe; and where it does not, the key's newest
     /// value read below the table, in this pin, whose sources no write
-    /// changes and whose table no freeze closes before the pin moves on,
+    /// changes and whose table no freeze replaces before the write ends,
     /// then the write laid down in the slot the key would take, which
     /// another writer's insert of the key takes first, the probe made
     /// again.
@@ -2102,8 +2109,7 @@ impl Reader {
                 SharedWrite::Delete => &[],
             },
         )?;
-        self.may_write_shared()?;
-        let _e = self.entered();
+        let (_w, _e) = self.write_entered()?;
         let st = self.state();
         if st.mem.shared.is_none() {
             // As `write_shared` answers a put to the one writer's table.
@@ -2240,6 +2246,7 @@ impl Reader {
         key: &[u8],
         value: &[u8],
         mut hint: (bool, Option<Fell>),
+        in_flight: WriteInFlight<'_>,
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool> {
         let mem = &st.mem;
@@ -2267,6 +2274,9 @@ impl Reader {
                 None => {}
             }
         }
+        // The write is made: `f` runs with nothing held, and may ask the
+        // writer for a freeze.
+        drop(in_flight);
         let mut start = 0;
         for &end in &ends {
             f(&vals[start..end]);
@@ -2489,8 +2499,7 @@ impl Reader {
             SharedWrite::Delete => &[],
         };
         write_fits(key, value)?;
-        self.may_write_shared()?;
-        let _e = self.entered();
+        let (_w, _e) = self.write_entered()?;
         let mem = &self.state().mem;
         if mem.shared.is_none() {
             // The one writer's table, in a store that shares on demand
@@ -2502,8 +2511,8 @@ impl Reader {
             return Ok(false);
         }
         // A table its freeze has closed takes no write (`Db::close_shared`):
-        // read after the pin, so that a write that reads it open is one the
-        // freeze waits for.
+        // read after the write has said it is in flight, so that one that
+        // reads it open is one the freeze waits for.
         if write_reads_closed(&mem.closed) {
             return Ok(false);
         }
@@ -2569,7 +2578,10 @@ impl Reader {
     /// its stripe -- is refused with `ErrorKind::Refused`, through any
     /// handle, and the writer's own is answered by its next commit; and any
     /// write through this handle is refused the same way while `f` runs.
-    /// Another thread's read or write of the key waits for the hold.
+    /// Another thread's read or write of the key waits for the hold, and so
+    /// does the writer's `commit`, `flush` or `sync` where it freezes the
+    /// live table: asked by `f` itself it is refused the same way, and `f`
+    /// waits for no other thread that asks it.
     /// Otherwise the read is made and then the put on
     /// condition that the key's newest value is still the one read, as
     /// `put_if` puts, both again where another writer's write of the key
@@ -2586,8 +2598,7 @@ impl Reader {
     pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> crate::Result<bool> {
         // As `put` refuses a key or a value past its limit.
         write_fits(key, value)?;
-        self.may_write_shared()?;
-        let _e = self.entered();
+        let (w, _e) = self.write_entered()?;
         let st = self.state();
         let mem = &st.mem;
         if mem.shared.is_none() {
@@ -2647,13 +2658,41 @@ impl Reader {
             }
         }
         drop(l);
-        self.rmw_spread(st, hash, key, value, hint, &mut f)
+        self.rmw_spread(st, hash, key, value, hint, w, &mut f)
             .map_err(crate::Error::from)
     }
 
+    /// A handle's write to the shared live table begun: in flight to a
+    /// freeze (`write_begins`), and then pinned as its reads are.
+    ///
+    /// Inside an operation of the handle's -- a read's callback, or while a
+    /// cursor stands -- the write is of the store as it is now, and not of
+    /// the state that operation holds, whose table a freeze may have closed
+    /// since: no commit of the writer's would open that one again.
+    #[inline(always)]
+    pub(super) fn write_entered(&self) -> Result<(WriteInFlight<'_>, Entered<'_>)> {
+        let w = write_begins(&self.may_write_shared()?.writing);
+        if self.depth.get() > 0 {
+            self.write_inside();
+        }
+        Ok((w, self.entered()))
+    }
+
+    /// A write inside an operation of its handle's: the handle's reads
+    /// moved to the store as it is, as an isolation set here moves them
+    /// (`move_to`), so that the write and every read begun after it, inside
+    /// the operation and past it, are of the store the write goes to.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn write_inside(&self) {
+        write_nests();
+        self.move_to(self.isolation_now());
+    }
+
     /// Whether this handle may write the shared live table, its slot among
-    /// the writers a freeze waits out before its first write pins.
-    pub(super) fn may_write_shared(&self) -> Result<()> {
+    /// the writers a freeze waits out before its first write begins; the
+    /// slot's words, for the write to say it is in flight.
+    pub(super) fn may_write_shared(&self) -> Result<&WriteCount> {
         if !self.opts.shared_writers && !self.shared.shares {
             return Err(misuse(
                 "a handle writes only to a store opened with Options::shared_writers, \
@@ -2663,14 +2702,16 @@ impl Reader {
         let Some(slot) = self.slot else {
             return Err(misuse("the engine's own handles do not write"));
         };
-        // A handle holding a snapshot is pinned for as long as it holds it,
-        // and a freeze waits for every writer's pin to move on.
+        // A handle holding a snapshot reads the store as it was, and would
+        // read nothing of what it wrote.
         if self.isolation_now() == Isolation::Snapshot {
             return Err(misuse(
-                "a handle holding a snapshot does not write: a freeze would wait for it",
+                "a handle holding a snapshot does not write: its reads would not see the \
+                 write; release the snapshot first",
             ));
         }
-        let writes = &self.shared.write_counts[slot].0;
+        let words = &self.shared.write_counts[slot];
+        let writes = &words.count;
         if !self.wrote_shared.replace(true) {
             let mut w = self
                 .shared
@@ -2686,7 +2727,7 @@ impl Reader {
             writes.load(AtomicOrdering::Relaxed).wrapping_add(1),
             AtomicOrdering::Release,
         );
-        Ok(())
+        Ok(words)
     }
 
     /// The clock for a scan phase, read only under `Options::scan_timers`.

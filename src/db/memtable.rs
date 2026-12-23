@@ -7492,6 +7492,39 @@ impl MemTable {
         r.as_ref().map(|(k, m)| std::io::Error::new(*k, m.clone()))
     }
 
+    /// Shared: whether this thread may freeze the table: not from inside a
+    /// read-modify-write's closure that holds a key of it (`STRIPE_MARK`),
+    /// a write in flight that only the closure's return ends.
+    pub(super) fn freeze_goes(&self) -> Result<()> {
+        let mark = STRIPE_MARK.with(|m| m.get());
+        if mark == 0 || !self.holds_word(mark) {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Deadlock,
+            FREEZE_HELD,
+        ))
+    }
+
+    /// Shared: whether the lock word at `addr` is one of this table's: a
+    /// stripe's, or one in a record.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn holds_word(&self, addr: usize) -> bool {
+        let of = |start: usize, len: usize| addr.wrapping_sub(start) < len;
+        self.shared.as_deref().is_some_and(|st| {
+            of(st.vers.as_ptr() as usize, std::mem::size_of_val(&*st.vers))
+        }) || self
+            .vals
+            .blocks
+            .iter()
+            .zip(self.vals.caps.iter())
+            .any(|(p, cap)| {
+                let p = p.load(AtomicOrdering::Acquire);
+                !p.is_null() && of(p as usize, cap.load(AtomicOrdering::Acquire))
+            })
+    }
+
     /// Shared: the slab's length moved over every entry written below the
     /// first one not yet written, by whichever writer gets there.
     ///
@@ -7645,6 +7678,11 @@ pub(super) fn stripe_writes<W>(lock: &W) {
         "a write under a stripe while a closure's mark still names it"
     );
 }
+
+/// The words a freeze asked from inside a read-modify-write's closure, on
+/// the closure's thread, is refused by (`MemTable::freeze_goes`).
+pub(crate) const FREEZE_HELD: &str =
+    "the closure asked the writer to freeze the table whose key it holds";
 
 /// The refusal of a write through the handle a read-modify-write's
 /// closure runs inside (`RMW_HANDLE_HELD`).

@@ -1240,9 +1240,8 @@ impl Reader {
     }
 
     /// What a snapshot held outside any operation of its handle's says of
-    /// itself: to a freeze of a shared table (`WriteCount`) and to the
-    /// quiet sweep's look (`sweep_quiet_lists`), a pin of no write and no
-    /// read in flight; to the store's cache of plaintext (`Slot::page`),
+    /// itself: to the quiet sweep's look (`sweep_quiet_lists`), a pin of no
+    /// read in flight (`WriteCount`); to the store's cache of plaintext (`Slot::page`),
     /// holding nothing of any file until its next read. At the snapshot,
     /// or at the end of the operation it was taken inside. Out of line:
     /// an operation's end reaches it only where a snapshot is owed.
@@ -1251,7 +1250,7 @@ impl Reader {
     pub(super) fn snapshot_settle(&self, slot: usize) {
         self.snap_owed.set(false);
         self.shared.write_counts[slot]
-            .1
+            .snapshot
             .store(true, AtomicOrdering::SeqCst);
         if attn_paged(self.attn.get()) {
             self.page_snap.set(true);
@@ -1316,7 +1315,7 @@ impl Reader {
         }
         // Before the unpin: from here the slot's pin is an operation's.
         self.shared.write_counts[slot]
-            .1
+            .snapshot
             .store(false, AtomicOrdering::SeqCst);
         // The unpin and what the snapshot held swept by its end: a
         // handle's operations unpin and sweep nothing, and the segment

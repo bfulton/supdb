@@ -1652,8 +1652,15 @@ impl Db {
     ///
     /// The fresh table is made first: a block the kernel or the allocator
     /// will not give is the error, with nothing frozen.
+    ///
+    /// Asked from inside a read-modify-write's closure that holds a key of
+    /// the live table, on the closure's thread, it is refused, with nothing
+    /// frozen: the wait would be for the write it is asked inside.
     #[inline(never)]
     pub(super) fn freeze(&mut self) -> Result<std::sync::Arc<MemTable>> {
+        if self.mem().shared.is_some() {
+            self.mem().freeze_goes()?;
+        }
         let fresh = std::sync::Arc::new(self.fresh_table()?);
         Ok(self.freeze_under(fresh))
     }
@@ -1793,12 +1800,12 @@ impl Db {
     /// freeze publishes it frozen, and the writes in flight waited out, so
     /// that a frozen table is one nothing writes, as the one writer's is.
     ///
-    /// A handle's write reads the table's `closed` after it has pinned and
-    /// before it writes anything (`Reader::write_shared`, `Reader::rmw`),
-    /// sequentially consistent beside the store of it here and the bump of
-    /// the wait after it: a write that read it open pinned before the bump,
-    /// so the wait is for it and it lands in the table before the publish;
-    /// one that pins after reads it closed, is answered `false` as a full
+    /// A handle's write says that it is in flight, pins, and reads the
+    /// table's `closed` before it writes anything (`Reader::write_entered`),
+    /// sequentially consistent beside the store of it here and the wait
+    /// after it: a write that read it open is one the wait is for
+    /// (`write_begins`), and it lands in the table before the publish;
+    /// one that begins after reads it closed, is answered `false` as a full
     /// table's is, and is made again once the writer's commit has installed
     /// the next table. Then the table's length is carried over every entry
     /// claimed (`advance_shared`), which a checked build holds it to, and
@@ -1845,11 +1852,11 @@ impl Db {
     }
 
     /// Shared: the handles that have written a shared table waited out of
-    /// the table a freeze has closed (`close_shared`). An epoch is bumped
-    /// after the table is closed, and each writer's slot read until it
-    /// holds that epoch or none: a handle's write pins before it reads
-    /// whether the table is closed, so one pinned below the epoch may be
-    /// writing it, and one at or past it read it closed.
+    /// the table a freeze has closed (`close_shared`): each one's word read
+    /// until no write of its is in flight (`write_begins`), after the
+    /// table is closed. Its pin is not waited for, which a read of the
+    /// handle's holds as well: a cursor that stands, a scan whose callback
+    /// is what asked this freeze.
     pub(super) fn wait_shared_writers_out(&self) {
         let slots = self
             .shared
@@ -1869,23 +1876,14 @@ impl Db {
             hold.fetch_and(!2, AtomicOrdering::AcqRel);
         }
         let rd = &self.shared.readers;
-        let tag = rd.bump();
+        rd.bump();
         rd.sync_pins();
         for slot in slots {
             let mut spins = 0u32;
-            // Zero is a slot given back (`Readers::release`), whose handle
-            // dropped after the list was read: the epochs start at one, so
-            // no pin is ever zero. A wait on it as a pin below the epoch
-            // waited for ever, the freeze holding the writer's lock that the
-            // other writers queued on.
-            loop {
-                let e = rd.slots[slot].epoch.load(AtomicOrdering::SeqCst);
-                // A snapshot's pin stays below the epoch for as long as it
-                // is held, and writes nothing (`WriteCount`).
-                let snap = &self.shared.write_counts[slot].1;
-                if e == 0 || e >= tag || snap.load(AtomicOrdering::SeqCst) {
-                    break;
-                }
+            // A slot given back, its handle dropped after the list was
+            // read, has no write in flight either.
+            let word = &self.shared.write_counts[slot].writing;
+            while !write_is_out(&rd.slots[slot], word) {
                 spins += 1;
                 if spins < 64 {
                     std::hint::spin_loop();

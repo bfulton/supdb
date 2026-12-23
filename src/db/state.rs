@@ -422,25 +422,30 @@ pub(super) const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 /// the writers' list's lock where the store asks whether a handle has
 /// written (`Shared::handle_writes`).
 ///
-/// Beside the count, whether the slot's pin is a snapshot's, taken outside
-/// any operation of its handle. A freeze waits out the handles that have
-/// written the shared table by their pins (`Db::wait_shared_writers_out`),
-/// and a snapshot's pin stands for as long as it is held while its handle
-/// writes nothing (`Reader::may_write_shared`), so the freeze reads this in
-/// place of such a pin: a flush waited for as long as a handle that had
-/// written held a snapshot. Set after the pin and cleared before the unpin,
-/// sequentially consistent on both sides, so a write the handle makes
-/// after its release pins after the freeze closed the table, and reads it
-/// closed. Here and not in the slot, whose four lines are full.
+/// Beside the count, whether a write of the handle's is in flight, which is
+/// what a freeze of the shared table waits for
+/// (`Db::wait_shared_writers_out`, `write_begins`). Not the slot's pin: a
+/// read holds that too, a cursor's or one whose callback runs, for as long
+/// as its caller likes and on whichever thread, the writer's own among them.
+///
+/// And whether the slot's pin is a snapshot's, taken outside any operation
+/// of its handle, for the quiet sweep, which waits out a read in flight and
+/// sleeps on a snapshot (`sweep_quiet_lists`): set after the pin and cleared
+/// before the unpin. Here and not in the slot, whose four lines are full.
 #[repr(align(128))]
-pub(super) struct WriteCount(
-    pub(super) AtomicU64,
-    pub(super) std::sync::atomic::AtomicBool,
-);
+pub(super) struct WriteCount {
+    pub(super) count: AtomicU64,
+    pub(super) writing: crate::sync::AtomicBool,
+    pub(super) snapshot: std::sync::atomic::AtomicBool,
+}
 
 impl WriteCount {
     pub(super) fn new() -> WriteCount {
-        WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false))
+        WriteCount {
+            count: AtomicU64::new(0),
+            writing: crate::sync::AtomicBool::new(false),
+            snapshot: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 }
 
@@ -2177,7 +2182,7 @@ impl Shared {
         let w = self.writer_slots.lock().unwrap_or_else(|e| e.into_inner());
         let listed: u64 = w
             .iter()
-            .map(|&s| self.write_counts[s].0.load(AtomicOrdering::Acquire))
+            .map(|&s| self.write_counts[s].count.load(AtomicOrdering::Acquire))
             .sum();
         (
             self.writes_departed
