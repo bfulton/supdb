@@ -6491,11 +6491,6 @@ fn reopened_history(
 /// it, cut, dropped and torn: every open after reads the `from` commits
 /// the store held and what a call promised since. The calls the cuts
 /// were taken before, each once.
-/// The asks an open makes of the page cache are no steps here: a cut before
-/// one leaves what a cut before the call after it leaves, and how many there
-/// are is the kernel's to say, by the pages it has written out, so that a
-/// call counted behind them was a step of one number in one life and of
-/// another in the next, and no cut came before it.
 #[cfg(feature = "cipher")]
 fn every_step_of_a_reopen(
     name: &str,
@@ -6507,9 +6502,6 @@ fn every_step_of_a_reopen(
 ) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
-    s.count_only(Box::new(|what, _| {
-        !(what.starts_with("dropped") || what == "sync_file_range")
-    }));
     lay(&d, found);
     s.restore(Mode::Drop);
     let before = s.steps();
