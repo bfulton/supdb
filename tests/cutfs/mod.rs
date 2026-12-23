@@ -481,8 +481,12 @@ fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
 /// What a sync covers of a file a failed sync lost pages of: each page
 /// written again since the failure (it differs from the bytes then) as it
 /// stands, and each page dirty at the failure and not written since as it
-/// was synced before.
-fn past_loss(synced: &[u8], at: &[u8], now: Vec<u8>) -> Vec<u8> {
+/// was synced before. Where the cache kept its pages (`Session::keep_pages`),
+/// a page whose first write is the one that failed stays as it was synced,
+/// zeroes, whatever was written over it since: ext4 leaves its block marked
+/// unwritten while the page counts as mapped, and a later sync of the file
+/// answers `Ok` over it. A file made anew has no such page.
+fn past_loss(synced: &[u8], at: &[u8], now: Vec<u8>, kept: bool) -> Vec<u8> {
     const PAGE: usize = 4096;
     let page = |b: &[u8], i: usize| -> Vec<u8> {
         let mut p = vec![0u8; PAGE];
@@ -496,7 +500,8 @@ fn past_loss(synced: &[u8], at: &[u8], now: Vec<u8>) -> Vec<u8> {
     let mut i = 0;
     while i < now.len() {
         let (c, l, d) = (page(&now, i), page(at, i), page(synced, i));
-        if c == l && l != d {
+        let stuck = kept && d.iter().all(|&b| b == 0);
+        if l != d && (c == l || stuck) {
             let n = (now.len() - i).min(PAGE);
             out[i..i + n].copy_from_slice(&d[..n]);
         }
@@ -1167,7 +1172,9 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
                     // failure did not lose; one that began before it, what
                     // it read.
                     let bytes = match s.lossy.get(&id) {
-                        Some((t, synced, at)) if ticket > *t => past_loss(synced, at, bytes),
+                        Some((t, synced, at)) if ticket > *t => {
+                            past_loss(synced, at, bytes, s.keeps)
+                        }
                         _ => bytes,
                     };
                     s.images.insert(id, bytes);
@@ -1363,16 +1370,6 @@ pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
 }
 
 /// # Safety
-/// libc's `sync_file_range`.
-#[no_mangle]
-pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_uint) -> c_int {
-    // SAFETY: as `fsync`.
-    ret_int(on_range(fd, flags, || unsafe {
-        libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags)
-    }))
-}
-
-/// # Safety
 /// libc's `syncfs`: a sync of the directory it is asked through, and of
 /// nothing else here, which is less than the call promises.
 #[no_mangle]
@@ -1380,6 +1377,16 @@ pub unsafe extern "C" fn syncfs(fd: c_int) -> c_int {
     // SAFETY: as `fsync`.
     ret_int(on_sync(fd, "syncfs", || unsafe {
         libc::syscall(libc::SYS_syncfs, fd)
+    }))
+}
+
+/// # Safety
+/// libc's `sync_file_range`.
+#[no_mangle]
+pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_uint) -> c_int {
+    // SAFETY: as `fsync`.
+    ret_int(on_range(fd, flags, || unsafe {
+        libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags)
     }))
 }
 
@@ -1455,7 +1462,12 @@ fn written_again(fd: c_int, at: usize, n: usize) {
                 if synced.len() < to {
                     synced.resize(to, 0);
                 }
-                synced[from..to].copy_from_slice(&lost[from..to]);
+                for i in (from..to).step_by(4096) {
+                    let page = i..(i + 4096).min(to);
+                    if !(s.keeps && synced[page.clone()].iter().all(|&b| b == 0)) {
+                        synced[page.clone()].copy_from_slice(&lost[page]);
+                    }
+                }
             }
         }
     });
