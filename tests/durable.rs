@@ -20185,12 +20185,11 @@ fn a_rollback_forgets_the_refusal_of_a_write_it_drops() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A pass of the upkeep thread that fails leaves its failure for the
-/// writer (`Upkeep::take_err`): the commit that finds it has committed
-/// its batch and answers `Ok`, and the commit after it answers the
-/// failure once and commits nothing (`Db::commit`). The store goes on.
+/// A pass of the upkeep thread that fails fails no commit: what it files
+/// are copies of what the store holds, so every commit beside it is taken,
+/// and every batch stands when the store is opened again.
 #[test]
-fn a_failed_pass_of_the_upkeep_thread_is_answered_by_a_commit_once() {
+fn a_failed_pass_of_the_upkeep_thread_fails_no_commit() {
     let d = scratch("dur-contract-upkeep-pass");
     let opts = Options {
         upkeep: supdb::Upkeep::Background(1),
@@ -20204,39 +20203,28 @@ fn a_failed_pass_of_the_upkeep_thread_is_answered_by_a_commit_once() {
         db.fail_next_upkeep_pass(),
         "premise: a thread keeps the upkeep"
     );
-    // Commits, each lending a pass, until one answers the failed pass.
-    let (mut i, mut answered) = (0u32, None);
-    wait_for("a commit to answer the pass that failed", || {
+    // Commits, each lending a pass, until one has failed, and some after.
+    let mut i = 0u32;
+    let mut one_more = |db: &mut Db| {
         i += 1;
         db.put(&key(i), b"v");
-        answered = db.commit().err().map(|e| (i, e));
-        answered.is_some()
+        db.commit().expect("a commit beside the pass that failed");
+        i
+    };
+    wait_for("the pass that fails", || {
+        one_more(&mut db);
+        db.forms_not_made() > 0
     });
-    let (at, e) = answered.expect("the commit that answered the pass that failed");
-    assert!(
-        e.to_string()
-            .contains("injected: a pass of the upkeep failed"),
-        "the commit answers the pass's own failure: {e}"
-    );
-    assert!(
-        read_vec(&db, &key(at)).is_empty(),
-        "the commit that answered it committed nothing"
-    );
-    for i in 0..at {
-        assert_eq!(
-            read_vec(&db, &key(i)),
-            vec![b"v".to_vec()],
-            "every commit before it stands: {i}"
-        );
+    let mut last = 0;
+    for _ in 0..20 {
+        last = one_more(&mut db);
     }
-    db.put(&key(at), b"again");
-    db.commit()
-        .expect("answered once: the commit after commits");
     db.sync().expect("and a sync");
     drop(db);
     let db = Db::open(&d, opts).unwrap();
-    assert_eq!(read_vec(&db, &key(at)), vec![b"again".to_vec()]);
-    assert_eq!(read_vec(&db, &key(at - 1)), vec![b"v".to_vec()]);
+    for i in 0..=last {
+        assert_eq!(read_vec(&db, &key(i)), vec![b"v".to_vec()], "{i}");
+    }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
