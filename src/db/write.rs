@@ -657,10 +657,10 @@ impl Db {
     ///
     /// The slots go first, alone (`Db::drop_slots`), since they say whether
     /// the log's own words are to be taken for what a sync covered
-    /// (`Wal::doubted`, `RunWalk::doubted`): where `said` they are, and of
-    /// each file of the log and each run only what no returned sync covered
+    /// (`Wal::doubted`, `RunWalk::doubted`): `said` is what the slot taken
+    /// covers where they are, and of each file of the log and each run only what no returned sync covered
     /// goes, with the first bytes, which are written again in place.
-    pub(super) fn drop_pages(dir: &Path, said: bool, kept: &mut Vec<String>) -> Result<()> {
+    pub(super) fn drop_pages(dir: &Path, said: Option<u64>, kept: &mut Vec<String>) -> Result<()> {
         let clear = vault::under(dir).is_none();
         let names = vault::names(dir)?;
         let logs = Db::log_ids(&{
@@ -669,8 +669,8 @@ impl Db {
             l
         });
         let doubted = match said {
-            true => Wal::doubted(dir, &logs)?,
-            false => vec![0; logs.len()],
+            Some(covered) => Wal::doubted(dir, &logs, covered)?,
+            None => vec![0; logs.len()],
         };
         for on_disk in &names {
             let name = on_disk.trim_end_matches(vault::GUARD_SUFFIX);
@@ -681,7 +681,7 @@ impl Db {
                 let i = logs.binary_search(&id);
                 (WAL_PAGE, i.map_or(0, |i| doubted[i]))
             } else if Db::run_id(name).is_some() {
-                let from = match said && name == on_disk {
+                let from = match said.is_some() && name == on_disk {
                     true => RunWalk::doubted(&dir.join(name))?,
                     false => 0,
                 };

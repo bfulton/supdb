@@ -1338,7 +1338,7 @@ impl Db {
         // and of a store this release has written alone.
         let said =
             !slot_fell_back && !slots_kept && !upgrade && slot_files.iter().all(Option::is_some);
-        Db::drop_pages(dir, said, &mut kept)?;
+        Db::drop_pages(dir, said.then_some(manifest.covered), &mut kept)?;
         // Both slots made durable as the page cache holds them before
         // anything below unlinks a file the slot read does not name or
         // writes over the other slot: a process kill leaves the page cache
@@ -1407,24 +1407,23 @@ impl Db {
         // memory alone until the open has taken the store.
         let one = match &manifest {
             m if store_format_in_one(m.format) => {
-                let refused = |what: String| {
-                    err(&format!(
-                        "refused: the manifest slot {} is of a store kept in one file, {what}; \
-                         nothing was removed",
-                        MANIFEST_SLOTS[m.slot]
-                    ))
+                let words = |what: &str| {
+                    let slot = MANIFEST_SLOTS[m.slot];
+                    format!(
+                        "refused: the manifest slot {slot} is of a store kept in one file, \
+                         {what}; nothing was removed"
+                    )
                 };
+                let refused = |e: std::io::Error| vault::reworded(&e, words(&format!("and {e}")));
                 if opts.manifest_pending {
-                    return Err(crate::Error::from(refused(
-                        "which opens under no manifest_pending".into(),
-                    )));
+                    return Err(crate::Error::from(err(&words(
+                        "which opens under no manifest_pending",
+                    ))));
                 }
                 match &held {
                     None => {
-                        let one =
-                            onefile::One::open(dir).map_err(|e| refused(format!("and {e}")))?;
-                        one.adopt(m.seq, &m.extents)
-                            .map_err(|e| refused(format!("and {e}")))?;
+                        let one = onefile::One::open(dir).map_err(refused)?;
+                        one.adopt(m.seq, &m.extents).map_err(refused)?;
                         Some(vault::hold_one(one))
                     }
                     // Under a cipher the table is the vault's, and the
@@ -1434,10 +1433,8 @@ impl Db {
                     // read before it did.
                     Some(h) => {
                         let v = h.vault();
-                        let one = onefile::One::open(v.real_dir())
-                            .map_err(|e| refused(format!("and {e}")))?;
-                        one.adopt(m.seq, &m.extents)
-                            .map_err(|e| refused(format!("and {e}")))?;
+                        let one = onefile::One::open(v.real_dir()).map_err(refused)?;
+                        one.adopt(m.seq, &m.extents).map_err(refused)?;
                         v.keep_in(one);
                         v.adopt_ords(&Db::with_ords(&m.names));
                         None

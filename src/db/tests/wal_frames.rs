@@ -992,10 +992,14 @@ fn a_log_says_where_what_no_sync_covered_begins() {
         if path != file {
             std::fs::rename(&path, &file).unwrap();
         }
-        let from = |ids: &[u64]| Wal::doubted(&dir, ids).unwrap();
+        let from = |ids: &[u64]| Wal::doubted(&dir, ids, 0).unwrap();
         assert_eq!(from(&[7]), [end], "a value of {len}");
         edges += usize::from(end.is_multiple_of(WAL_PAGE));
         if len % 97 == 0 {
+            // What the header names no more than, a slot covers.
+            for (covered, want) in [(0, end), (1, 0), (2, 0)] {
+                assert_eq!(Wal::doubted(&dir, &[7], covered).unwrap(), [want]);
+            }
             let whole = std::fs::read(&file).unwrap();
             assert_eq!(from(&[6, 7]), [u64::MAX, end], "a file before it");
             // A loose file after it, whose first page names no more.

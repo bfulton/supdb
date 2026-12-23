@@ -3434,10 +3434,19 @@ impl Wal {
     /// frames of a sealed one, whose sequences are read only as they are
     /// opened: each is in doubt whole.
     ///
+    /// A header that names no more than the slot covers, `covered`, may say
+    /// it for the slot (`Wal::name_covered`), whose segments hold commits
+    /// no sync of the log did. The open replays none of them, but writes on
+    /// behind them, and what it syncs there a hole before it would end the
+    /// next walk short of: the file is in doubt whole. One that names more
+    /// was written behind a sync of all the file held. A file before one
+    /// chained that a slot covers is written no more, and may have gone
+    /// unsynced: its frames are passed over whatever they read as.
+    ///
     /// The end answered is the frame's before, not the next one's place: a
     /// page the log ended at the end of may have had its header written
     /// again (`Wal::name_covered`).
-    pub(super) fn doubted(dir: &Path, ids: &[u64]) -> Result<Vec<u64>> {
+    pub(super) fn doubted(dir: &Path, ids: &[u64], covered: u64) -> Result<Vec<u64>> {
         let mut from = vec![0; ids.len()];
         let mut durable = 0;
         for (i, &id) in ids.iter().enumerate().rev() {
@@ -3446,7 +3455,7 @@ impl Wal {
                 let chained = Wal::begun_chained(buf, id);
                 (
                     chained,
-                    if chained {
+                    if chained && durable > covered {
                         Wal::end_below(buf, durable)
                     } else {
                         0
@@ -3545,16 +3554,10 @@ impl Wal {
         if wal_head_lost(buf) {
             return wal_pages_durable(buf, id, None);
         }
-        let head = if buf.starts_with(WAL_HEAD_SEALED) {
-            WAL_SEALED_LEN
-        } else if buf.starts_with(WAL_HEAD_SEALED_V2) {
-            WAL_SEALED_LEN_V2
-        } else {
-            WAL_MAGIC.len()
-        };
         if buf.len() < WAL_MAGIC.len() || !wal_paged(buf) {
             return 0;
         }
+        let head = Wal::head_len(buf).unwrap_or(WAL_MAGIC.len());
         wal_pages_durable(buf, id, Some(head))
     }
 

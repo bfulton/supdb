@@ -205,6 +205,7 @@ const DOOR: &[&str] = &[
     "sync_slot",
     "sync_made",
     "drop_pages",
+    "drop_pages_but",
     "copy_held",
     "try_exists",
     "hold_one",

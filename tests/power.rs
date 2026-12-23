@@ -3161,6 +3161,102 @@ fn a_log_of_several_files_is_asked_back_from_its_last_sync() {
     assert!(parts > 0, "premise: a file asked back in part");
 }
 
+/// Frames of the live log a slot covers and no sync of the log did, lost by
+/// the kernel's own writeback, and the process killed: the log's page names
+/// them for the slot (`Wal::name_covered`). The commits a second life syncs
+/// behind them in the file are there after a power cut, whose walk of the
+/// file meets no hole that only the cache had filled. A run beside the log,
+/// and a log that holds its commits, so too.
+#[test]
+fn commits_synced_behind_frames_only_a_slot_covers_stand_past_a_cut() {
+    let mut reached = 0;
+    for (form, o) in forms() {
+        for (kind, sync, runs) in [
+            ("log", SyncPolicy::EveryN(1 << 30), false),
+            ("run", SyncPolicy::EveryN(1 << 30), true),
+            ("held", SyncPolicy::Explicit, false),
+        ] {
+            for (seal, size) in [(false, 90), (false, 700), (true, 700)] {
+                let tag = format!("{form} {kind} seal {seal} {size}");
+                let d = scratch("behind-slot");
+                let opts = Options {
+                    sync: sync.clone(),
+                    direct_ingest: runs,
+                    direct_puts: runs,
+                    seal_bytes: 4 << 20,
+                    ..o.clone()
+                };
+                let s = cutfs::watch(&[&d]);
+                let mut db = Db::create(&d, opts.clone()).unwrap();
+                let k = |i: usize| format!("k{:06}", 999_999 - i).into_bytes();
+                let put = |db: &mut Db, i: usize| {
+                    db.put(&k(i), &vec![i as u8; size]);
+                    db.commit().unwrap();
+                };
+                // The kernel's own writeback of the log's files.
+                let written_back = || {
+                    for n in names(&d) {
+                        if n.starts_with("wal-") || n.starts_with("direct-") {
+                            let _ = std::fs::File::open(d.join(n)).unwrap().sync_data();
+                        }
+                    }
+                };
+                (0..20).for_each(|i| put(&mut db, i));
+                written_back();
+                (20..60).for_each(|i| put(&mut db, i));
+                if runs {
+                    // A run beside the log's frames.
+                    for i in 0..40 {
+                        db.put(format!("r{i:06}").as_bytes(), &[7; 700]);
+                    }
+                    db.commit().unwrap();
+                }
+                if seal {
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                }
+                // Leaves the page naming what the slot covers.
+                db.flush().unwrap();
+                s.fault(Box::new(|w: &str, p: &Path| {
+                    let of = named(p, "wal-") || named(p, "direct-");
+                    (w == "fdatasync" && of).then_some(libc::EIO)
+                }));
+                written_back();
+                s.fault(Box::new(|_, _| None));
+                // A header laid that names what the slot covers.
+                (60..64).for_each(|i| put(&mut db, i));
+                written_back();
+                let lost = s.lost_and_read();
+                db.crash();
+                let stood = names(&d);
+                reached += usize::from(lost.iter().any(|(n, _)| stood.contains(n)));
+                let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+                assert_eq!(s.lost_and_read(), [], "{tag}: read as the device holds it");
+                let took = (0..64)
+                    .filter(|&i| !read_vec(&db, &k(i)).is_empty())
+                    .count();
+                assert!(took >= 60, "{tag}: the slot's: {took}");
+                (64..70).for_each(|i| put(&mut db, i));
+                db.sync().unwrap();
+                s.cut_now();
+                gone(db, &opts);
+                s.restore(Mode::Drop);
+                drop(s);
+                let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: the cut: {e}"));
+                for i in (0..took).chain(64..70) {
+                    assert_eq!(read_vec(&db, &k(i)), [vec![i as u8; size]], "{tag}: {i}");
+                }
+                drop(db);
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+    assert!(
+        reached > 0,
+        "premise: a file with lost pages stood at the kill"
+    );
+}
+
 /// A log file a seal's slot covers goes unsynced, and the live file says
 /// every file before it was synced, or its pages name what the slot covers
 /// (`Wal::name_covered`): the slot's word and not the log's. A kill before

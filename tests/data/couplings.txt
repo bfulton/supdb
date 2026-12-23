@@ -77,7 +77,6 @@ src/db.rs	Db::create	vault::Held	code	1	stays	the open names the mode; S5 takes 
 src/db.rs	Db::create	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::create	vault::refuse_marked	code	2	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::drop	unlent/unlend	code	2	S1	a wait under no pin: pin::idle (R6)
-src/db.rs	Db::guard_names	vault::under	code	1	S6	the lost-directory mark is a plain name; under the envelope arm an unclassed name is memory
 src/db.rs	Db::hold_for_upkeep	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::hold_within	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::join_upkeep	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
@@ -247,7 +246,7 @@ src/db.rs	Wal::begin	vault::LogCipher	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::begin	vault::under	code	1	S6	log_begin under vault::under
 src/db.rs	Wal::chain	sealed log/manifest	code	1	S6	under a cipher the header is written whole as chained, its key wrapped as of that kind (LogCipher::chained)
 src/db.rs	Wal::chain	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
-src/db.rs	Wal::named_in	sealed log/manifest	code	1	S6	the page headers of a sealed log begin past its sealed header
+src/db.rs	Wal::head_len	sealed log/manifest	code	1	S6	the page headers of a sealed log begin past its sealed header
 src/db.rs	Wal::open_append	sealed log/manifest	code	2	S6	sealed header read
 src/db.rs	Wal::open_append	vault::under	code	1	S6	sealed header read
 src/db.rs	Wal::replay_view	sealed log/manifest	code	1	S6	open_records; a paged sealed file's records read where they lie behind its sealed header (vault::LogStream, wal_file_end)
@@ -322,6 +321,7 @@ src/db.rs	manifest_image	sealed log/manifest	code	1	S6	v.persist + seal_manifest
 src/db.rs	manifest_image	vault/pager method	code	1	S6	v.persist + seal_manifest (tokens part goes at S3)
 src/db.rs	manifest_image	vault::Stored	code	3	S6	the three ways a store is kept, each with its manifest's image: files, v.persist + seal_manifest, the table's places behind the manifest (tokens part goes at S3)
 src/db.rs	manifest_image	vault::stored	code	1	S6	how the store is kept, in the one load vault::under took there
+src/db.rs	name_kind	vault::HELD	code	1	stays	the temp name a held file is copied through, which the vault writes, is a temp name to the sweep
 src/db.rs	manifest_open	sealed log/manifest	code	2	S6	open_manifest + adopt_all (tokens part goes at S3)
 src/db.rs	manifest_open	vault::under	code	1	S6	open_manifest + adopt_all (tokens part goes at S3)
 src/db.rs	merge_keys	MergeRest/NoRest	code	1	R4	R: MergeRest
@@ -497,7 +497,6 @@ src/ordindex.rs	OrdIndex::over	piecewise/ASK_PIECES	code	1	stays	the CRC skip an
 src/ordindex.rs	a_top_level_read_late_is_asked_for_a_run_at_a_time	paged	test	1	stays	a test of the reader over the seam's Paging: a source that counts its asks
 src/ordindex.rs	an_index_read_by_the_piece_seeks_as_the_mapped_one	piecewise/ASK_PIECES	test	1	stays	a test of the reader over the seam's Paging
 src/ordindex.rs	in_memory	paged	test	1	stays	a test of the reader over the seam's Paging
-
 src/db.rs	After::<item>	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
 src/db.rs	BuildCtx::snap_bounds	pager	code	1	stays	a walk of a table's bounds asks once whether the store has a cache, and rests before each key it reads where it has
 src/db.rs	BuildCtx::table_bounds	pager	code	1	stays	a walk of a table's bounds asks once whether the store has a cache, and rests before each key it reads where it has
@@ -531,7 +530,7 @@ src/db.rs	checkpoint_file	vault::copy_synced	code	1	stays	a checkpoint's copy of
 src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	MergeRest/NoRest	test	1	R4	the test drives a merge's emitter directly over a store in the clear, whose walk rests on nothing (NoRest)
 src/db.rs	Db::create	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Db::drop_in_child	vault (field or module word)	code	1	stays	the child's drop leaks the parent's vault: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
-src/db.rs	Db::from_device	vault::under	code	1	stays	an open takes an ordered index from the device in a store in the clear alone: under a cipher its envelope is synced, and each chunk held to its tag
+src/db.rs	Db::drop_pages	vault::under	code	1	stays	an open takes an ordered index from the device in a store in the clear alone: under a cipher its envelope is synced, and each chunk held to its tag
 src/db.rs	Db::open	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Reader::drop	pager	code	1	stays	a caller's handle dropped: under a cipher the cache counts its users, and the last ends its evictor
 src/db.rs	Reader::new_reader	pager	code	2	stays	a caller's handle made: under a cipher its looks are rests, written with its other fields (CLAUDE.md, the plain store price: a handle made), and the cache counts it among its users
@@ -611,7 +610,7 @@ src/db/pager.rs	Pager::is_forked	path out of the encryption modules	code	1	stays
 src/db/pager.rs	Pager::make	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
 src/db/pager.rs	a_forked_child_is_lent_nothing	path out of the encryption modules	test	1	stays	the process's one count of its forks (db::forked), started by the test
 src/db/vault.rs	const HELD	file name prefix/suffix	code	1	stays	the temp name a file whose pages an open cannot give back is copied through
-src/db/vault.rs	from_device	passes(	code	1	stays	whether the file taken from the device is the directory's own or an envelope
+src/db/vault.rs	kept_as	passes(	code	1	stays	whether the file taken from the device is the directory's own or an envelope
 src/db/vault.rs	link	passes(	code	3	stays	a link of two names of one store is made where both are the directory's own or both the vault's
 src/db/vault.rs	rewrap	path out of the encryption modules	code	1	stays	the marker is written over under the store's lock (StoreLock)
 src/db.rs	Db::no_slot_refusal	envelope	code	2	stays	the open names the mode; split out of Db::open since 3b36b029
@@ -631,3 +630,5 @@ src/db.rs	a_log_replayed_into_several_tables_is_found_from_each_ones_slot	vault:
 src/db.rs	a_log_replayed_into_several_tables_is_found_from_each_ones_slot	vault::under	test	1	stays	a log under a cipher replayed into several tables, found again from the slot of each: the test names the store's cipher and the place it asks for
 src/db.rs	a_file_closed_at_the_slots_place_leaves_the_place_said	vault::under	test	1	stays	a log file closed at the very end the slot says the place at: the test asks the vault for the place
 src/db.rs	bound_pieces_of	pager	code	1	stays	a walk of a table's bounds asks once whether the store has a cache, and rests before each key it reads where it has
+src/db/vault.rs	Nonces::new	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
+src/db/vault.rs	Nonces::take	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
