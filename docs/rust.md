@@ -199,7 +199,7 @@ matches on and whose text names the step that failed:
 | `Exists`, `NoStore` | `create` over something, or `open` over nothing |
 | `Locked` | the store is open elsewhere |
 | `Refused` | the call was wrong: a key too long, a write out of place |
-| `Unsupported` | a format or a combination of options this release does not take |
+| `Unsupported` | a format, an option out of its bounds or a combination of options this release does not take |
 | `WrongKey` | the key or the cipher does not fit the store |
 | `Kept` | an earlier failed sync or seal, answered until the store is reopened |
 | `Internal` | a fault of the library's own |
