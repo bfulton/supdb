@@ -436,6 +436,12 @@ impl Seg {
             ord.learn_prefix(first);
             key0_len = first.len() as u32;
         }
+        let last = blob
+            .keys()
+            .checked_sub(1)
+            .and_then(|i| blob.key_at(i))
+            .unwrap_or_default()
+            .into();
         // Taken from the POLICY, not from the phase the store is in. The
         // segment's advice follows the workload and `Db::advise` flips it;
         // the companion is binary-searched in either phase, so a segment
@@ -501,6 +507,7 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
+                last,
                 slot_ask,
                 key_hash,
                 bloom: Some(bloom),
@@ -555,6 +562,7 @@ impl Seg {
                 z_drop_noted: std::sync::atomic::AtomicBool::new(false),
                 z_stride_no: std::sync::atomic::AtomicU8::new(0),
                 key0_len,
+                last,
                 slot_ask,
                 key_hash,
                 bloom: None,
@@ -602,6 +610,7 @@ impl Seg {
             z_drop_noted: std::sync::atomic::AtomicBool::new(false),
             z_stride_no: std::sync::atomic::AtomicU8::new(0),
             key0_len,
+            last,
             slot_ask,
             key_hash,
             bloom: Some(bloom),
