@@ -2448,6 +2448,7 @@ impl Maint {
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
         loop {
+            debug_assert!(self.r.depth.get() > 0, "a state read under no pin");
             let cur_p = self.shared.state.load(AtomicOrdering::Acquire);
             // SAFETY: this handle is pinned for its operation, and a state
             // is freed only past every pinned slot.
