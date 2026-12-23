@@ -2073,3 +2073,265 @@ fn a_cursor_past_the_most_a_handle_holds_is_refused() {
     drop(first);
     assert_eq!(r.depth.get(), 0);
 }
+
+/// A walk of a handle's operations drawn at random, held at every step to
+/// what the handle's slot, its marks and its isolation have to say.
+struct CountsWalk<'a, 'w> {
+    r: &'a Reader,
+    /// The store's writer, which commits inside the walk's callbacks; none
+    /// where the walk is of the store's own handle.
+    db: Option<&'w std::cell::RefCell<Db>>,
+    cursors: Vec<Cursor<'a>>,
+    rng: u64,
+    /// The epoch each call in progress was lent at, at the latest.
+    lent: Vec<u64>,
+    /// Each key's value now, and as the snapshot the handle was last asked
+    /// for took them.
+    now: Vec<u32>,
+    snap: Option<Vec<u32>>,
+    steps: u64,
+}
+
+impl CountsWalk<'_, '_> {
+    fn draw(&mut self, n: u64) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 11) % n
+    }
+
+    fn check(&self, at: &str) {
+        let (r, calls) = (self.r, self.lent.len() as u32);
+        let page = held_from(r);
+        assert_eq!(r.depth_plain(), calls + r.cursors.get(), "{at}: depth");
+        assert_eq!(
+            r.isolation_now() == Isolation::Snapshot,
+            self.snap.is_some(),
+            "{at}: asked"
+        );
+        if r.depth_plain() == 0 {
+            assert_eq!(r.depth.get(), 0, "{at}: a mark left");
+            assert!(
+                r.moved.get().is_none() && r.moved_under.borrow().is_empty(),
+                "{at}: a move left"
+            );
+            let snap = self.snap.is_some();
+            assert_eq!(
+                r.isolation.get() == Isolation::Snapshot,
+                snap,
+                "{at}: isolation"
+            );
+            assert_eq!(
+                (r.page_snap.get(), page.is_none()),
+                (snap, snap),
+                "{at}: the slot at rest"
+            );
+            assert!(!r.snap_owed.get(), "{at}: a snapshot owed");
+            if let Some(slot) = r.slot {
+                let said = r.shared.write_counts[slot]
+                    .snapshot
+                    .load(AtomicOrdering::SeqCst);
+                assert_eq!(said, snap, "{at}: the snapshot's flag");
+                let pin = r.own().epoch.load(AtomicOrdering::SeqCst);
+                assert_eq!(pin != u64::MAX, snap, "{at}: the pin");
+            }
+        } else if calls == 0 {
+            assert_eq!(page, None, "{at}: cursors alone hold nothing");
+        } else {
+            let page = page.expect("a call in progress with its slot saying it holds nothing");
+            let from = r.own().epoch.load(AtomicOrdering::SeqCst).max(page);
+            assert!(
+                from <= *self.lent.last().unwrap(),
+                "{at}: holds from {from}, lent at {:?}",
+                self.lent
+            );
+        }
+    }
+
+    /// `key`'s value where the walk knows what a read begun now sees.
+    fn want(&self, key: usize) -> Option<u32> {
+        match &self.snap {
+            Some(s) => Some(s[key]),
+            None => (self.r.depth.get() == 0).then(|| self.now[key]),
+        }
+    }
+
+    /// Inside a call's callback: what it was lent stands through what is
+    /// drawn there, and one in eight ends in a panic.
+    fn inside(&mut self, deep: u32, lent: &[&[u8]], more: bool, boom: bool) {
+        let epoch = self.r.shared.readers.epoch.load(AtomicOrdering::SeqCst);
+        self.lent
+            .push(self.lent.last().map_or(epoch, |&e| e.min(epoch)));
+        self.check("in a callback");
+        let copy: Vec<Vec<u8>> = lent.iter().map(|b| b.to_vec()).collect();
+        if more {
+            for _ in 0..self.draw(5) {
+                self.step(deep + 1);
+            }
+        }
+        for (a, b) in lent.iter().zip(&copy) {
+            assert_eq!(a, b, "bytes lent to a callback moved");
+        }
+        if boom {
+            std::panic::resume_unwind(Box::new(7u8));
+        }
+        self.lent.pop();
+    }
+
+    /// `f`, a call whose callback may end in the walk's own panic.
+    fn caught(&mut self, f: impl FnOnce(&mut Self)) {
+        let calls = self.lent.len();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        if let Err(e) = ran {
+            if !e.is::<u8>() {
+                std::panic::resume_unwind(e);
+            }
+            self.lent.truncate(calls);
+        }
+    }
+
+    fn step(&mut self, deep: u32) {
+        const KEYS: u64 = 3000;
+        self.steps += 1;
+        let r = self.r;
+        let k = self.draw(KEYS) as usize;
+        let key = rest_key(k as u32);
+        let want = self.want(k);
+        if self.draw(3) == 0 {
+            r.shared.readers.bump();
+        }
+        let boom = self.draw(8) == 0;
+        match self.draw(18) {
+            0..=2 if deep < 5 => self.caught(|w| {
+                r.read_all(&key, |v| {
+                    if let Some(want) = want {
+                        assert_eq!(v, want.to_le_bytes(), "key {k}");
+                    }
+                    w.inside(deep, &[v], true, boom);
+                })
+                .unwrap();
+            }),
+            3..=5 if deep < 5 => self.caught(|w| {
+                let (limit, mut i) = (1 + w.draw(4) as usize, 0);
+                r.scan(&key, limit, |key, v| {
+                    if let (Some(want), 0) = (want, i) {
+                        assert_eq!(v, want.to_le_bytes(), "key {k}");
+                    }
+                    w.inside(deep, &[key, v], i == 0, boom);
+                    i += 1;
+                })
+                .unwrap();
+            }),
+            6 | 7 if self.cursors.len() < 6 => {
+                let limit = [0, 1, 5, 1500, usize::MAX][self.draw(5) as usize];
+                self.cursors.push(r.cursor(&key, limit));
+            }
+            8 | 9 if !self.cursors.is_empty() => {
+                let i = self.draw(self.cursors.len() as u64) as usize;
+                for _ in 0..[1, 3, 1100][self.draw(3) as usize] {
+                    if self.cursors[i].next_value().unwrap().is_none() {
+                        break;
+                    }
+                }
+            }
+            10 | 11 if !self.cursors.is_empty() => {
+                let i = self.draw(self.cursors.len() as u64) as usize;
+                drop(self.cursors.swap_remove(i));
+            }
+            12 | 13 if r.slot.is_some() => {
+                let to = [Isolation::Latest, Isolation::Dirty, Isolation::Snapshot]
+                    [self.draw(3) as usize];
+                match (to, self.draw(2)) {
+                    // Kept where one stands.
+                    (Isolation::Snapshot, 0) => {
+                        r.snapshot();
+                        self.snap.get_or_insert_with(|| self.now.clone());
+                    }
+                    (Isolation::Latest, 0) => {
+                        let stood = r.isolation_now() == Isolation::Snapshot;
+                        r.release();
+                        assert!(!stood || r.isolation_now() == Isolation::Latest);
+                        self.snap = None;
+                    }
+                    // Taken again where one stands.
+                    _ => {
+                        r.set_isolation(to);
+                        self.snap = (to == Isolation::Snapshot).then(|| self.now.clone());
+                    }
+                }
+            }
+            14 | 15 => {
+                if let Some(db) = self.db {
+                    let v = self.now[k].wrapping_add(1 << 16);
+                    let land = self.draw(8) == 0;
+                    let mut db = db.borrow_mut();
+                    db.put(&key, &v.to_le_bytes());
+                    db.commit().unwrap();
+                    if land {
+                        db.flush().unwrap();
+                        db.settle().unwrap();
+                    }
+                    self.now[k] = v;
+                }
+            }
+            _ => assert_eq!(r.count(&key).unwrap(), 1),
+        }
+        self.check("after a step");
+    }
+}
+
+/// Whatever a caller does with a handle -- reads and scans nested in each
+/// other's callbacks, cursors made, stepped and dropped in any order and at
+/// any depth, the isolation set, commits and landings beside it, callbacks
+/// that panic -- the slot holds from the start of the calls in progress and
+/// says it holds nothing where cursors alone are, a snapshot reads what it
+/// took, and nothing is left on the handle once all of it has ended.
+#[test]
+fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
+    let env = |n: &str, d: u64| {
+        std::env::var(n)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(d)
+    };
+    let (from, to) = (env("WALK_FROM", 0), env("WALK_TO", 40));
+    let mut steps = 0;
+    for seed in from..to {
+        let mut db = store_of_keys(&format!("walk-{seed}"), 3000);
+        db.commit().unwrap();
+        let own = seed % 5 == 4;
+        let db = std::cell::RefCell::new(db);
+        let (theirs, writer);
+        let (r, db_of): (&Reader, _) = if own {
+            writer = db.borrow();
+            (&writer.r, None)
+        } else {
+            theirs = db.borrow().reader().unwrap();
+            (&theirs, Some(&db))
+        };
+        let mut w = CountsWalk {
+            r,
+            db: db_of,
+            cursors: Vec::new(),
+            rng: (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+            lent: Vec::new(),
+            now: (0..3000).collect(),
+            snap: None,
+            steps: 0,
+        };
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..400 {
+                w.step(0);
+            }
+            w.cursors.clear();
+            w.check("at the end");
+        }));
+        if let Err(e) = ran {
+            eprintln!("seed {seed}, step {}", w.steps);
+            std::mem::forget(std::mem::take(&mut w.cursors));
+            std::panic::resume_unwind(e);
+        }
+        steps += w.steps;
+    }
+    assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
+}
