@@ -18,10 +18,12 @@ many orders (`cc-layouts.sh`), of which each run takes the next.
 latest first, then `duet-seed.txt`'s, then the rest, the smallest stores
 first. Each is run until a rate of it is slower, or every one is not slower by
 MARGIN (a time by its own, TIMES, and printed as the rate it makes), or LOOKS
-is spent. One that reads slower has a second sitting of its own runs, GAP
+is spent. A test whose first look cannot come in what is left of the clock, by
+a run of it or of its arm's pass at a smaller size, is passed over and named. One that reads slower has a second sitting of its own runs, GAP
 seconds or more after the first, and fails if it reads slower there too. The clock stops the run between two processes, and the test it
 cuts has no verdict; a second sitting owed is held past the clock, until a
-test has failed. Exit 1 where a test is slower, 2 where one did not run.
+test has failed. Exit 1 where a test is slower, 2 where one did not run or the
+clock left none its verdict.
 
 A loss that is meant is a line of `slower.txt`, and the test is judged as if
 the base were that much slower. `--spent` is the base's copy of that file:
@@ -311,10 +313,38 @@ def again(sample, slow):
     return {}
 
 
-def settle(sample, over, cpu=False):
+class Lengths:
+    """How long a run of each test took, and what fits in the clock.
+
+    A test not begun is taken to be as long as its arm's same pass at a smaller
+    size, by the quickest run of each, so that one slow run turns no test away.
+    Of any other nothing is known until a run of it.
+    """
+
+    def __init__(self, left):
+        self.left, self.took = left, {}
+
+    def ran(self, test, seconds):
+        name, size = test.rsplit(":", 1)
+        key = name, int(size)
+        self.took[key] = min(self.took.get(key, seconds), seconds)
+
+    def fits(self, test, had=0):
+        """Whether the first look, `had` of its runs made, may come in time.
+
+        A run begun before the clock ends is finished, so its last one need
+        only begin.
+        """
+        name, size = test.rsplit(":", 1)
+        known = [s for (p, n), s in self.took.items() if p == name and n <= int(size)]
+        return not known or max(known) * (min(LOOKS) - had - 1) < self.left()
+
+
+def settle(sample, over, cpu=False, hopeless=lambda made: False):
     """Runs `sample(i)` until every quantity has its verdict or `over()`.
 
-    ({quantity: (verdict, mean, runs)}, whether the clock cut it). The CPU's
+    ({quantity: (verdict, mean, runs)}, whether the clock cut it, or None where
+    it was `hopeless` after that many runs, before the first look). The CPU's
     verdict is `read` where `cpu` does not ask for one: it ends nothing, holds
     up nothing and fails nothing.
     """
@@ -324,6 +354,8 @@ def settle(sample, over, cpu=False):
             return said, True
         for q, pairs in sample(i).items():
             got.setdefault(q, []).append(statistics.fmean(pairs))
+        if i + 1 < min(LOOKS) and hopeless(i + 1):
+            return said, None
         if i + 1 in LOOKS:
             for q, runs in got.items():
                 if CPU.search(q) and not cpu:
@@ -500,8 +532,13 @@ def perf(a, sample=run, pause=time.sleep):
         tests = in_order(tests, lately, seed())
     began = time.time()
 
+    def left():
+        return math.inf if a.seconds is None else began + a.seconds - time.time()
+
     def over():
-        return a.seconds is not None and time.time() - began >= a.seconds
+        return left() <= 0
+
+    lengths = Lengths(left)
 
     def allowed(test, q):
         return sum(d.log for d in meant(a.declared, test, q))
@@ -509,7 +546,9 @@ def perf(a, sample=run, pause=time.sleep):
     def runs_of(test):
         # Against a base slower by what the change declares.
         def pairs(i):
+            at = time.time()
             got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
+            lengths.ran(test, time.time() - at)
             return {q: [x - allowed(test, q) for x in xs] for q, xs in got.items()}
 
         return pairs
@@ -521,7 +560,8 @@ def perf(a, sample=run, pause=time.sleep):
         own = allowed(test, q)
         return percent(m + own) + (f" of {percent(own)} declared" if own else "")
 
-    done, slower, once, unsettled, cut = 0, [], [], [], None
+    done, slower, once, unsettled, cut = [], [], [], [], None
+    passed = []
     bare = []
     owed = []
 
@@ -537,13 +577,22 @@ def perf(a, sample=run, pause=time.sleep):
         word = "SLOWER" if held else "not again"
         print(f"{word:11} {test}  second sitting, {time.time() - at:.0f} s: {cells or 'level'}", flush=True)
 
-    for test in tests:
+    for n, test in enumerate(tests):
+        # The last test that may fit is run on, whatever its first run said.
+        others = lambda: any(lengths.fits(t) for t in tests[n + 1 :])
         while owed and time.time() - owed[0][0] >= a.gap:
             sit_again()
         if over():
             break
+        if not lengths.fits(test):
+            passed.append(test)
+            continue
         at = time.time()
-        said, stopped = settle(runs_of(test), over, a.judge_cpu)
+        hopeless = lambda made: not over() and not lengths.fits(test, made) and others()
+        said, stopped = settle(runs_of(test), over, a.judge_cpu, hopeless)
+        if stopped is None:
+            passed.append(test)
+            continue
         # A rate already settled as slower when the clock stopped is slower.
         slow = [(q, v) for q, v in said.items() if v[0] == "slower"]
         if slow:
@@ -551,7 +600,7 @@ def perf(a, sample=run, pause=time.sleep):
         if stopped and not slow:
             cut = test
             break
-        done += 1
+        done.append(test)
         spun = {q.split()[0] for q in said if CPU.search(q)}
         rates = {q.split()[0] for q in said if RATE.search(q)}
         if any(w not in spun and judged(w + " cpu_us_per_op") for w in rates):
@@ -567,7 +616,7 @@ def perf(a, sample=run, pause=time.sleep):
     # Past the clock only while no test has failed: the verdict is in then.
     while owed and not (slower and over()):
         sit_again()
-    print(f"\nperf: {done} of {len(tests)} tests in {(time.time() - began) / 60:.1f} min, {len(slower)} rates slower")
+    print(f"\nperf: {len(done)} of {len(tests)} tests in {(time.time() - began) / 60:.1f} min, {len(slower)} rates slower")
     if bare:
         print(
             f"perf: no cpu_us_per_op beside the rates of {len(bare)} tests, {bare[0]} the first: "
@@ -577,10 +626,13 @@ def perf(a, sample=run, pause=time.sleep):
         print(f"perf: the clock cut {cut}, which has no verdict")
     # The rest had no turn. One that failed a run lately is named, since a
     # green verdict beside it is none of it.
-    waiting = tests[done + bool(cut) :]
+    if passed:
+        print(f"perf: too long for what was left of the clock, and have no verdict: {' '.join(passed)}")
+    none = [t for t in tests if t not in done]
+    waiting = [t for t in none if t != cut and t not in passed]
     if waiting:
         print(f"perf: the clock ended before {len(waiting)} tests began, which have no verdict")
-    for test in [t for t in tests[done:] if t in lately]:
+    for test in [t for t in none if t in lately]:
         print(f"perf: NO VERDICT, and it failed a run lately: {test}")
         if os.environ.get("GITHUB_ACTIONS"):
             print(f"::warning title=perf: no verdict::{test} failed a run lately, and the clock left it none")
@@ -605,7 +657,7 @@ def perf(a, sample=run, pause=time.sleep):
         for test, q, (m, _) in slower:
             print(f"{test}\t{q}\t{percent(m)}\tWHY")
     if not done:
-        print("perf: no test had its verdict", file=sys.stderr)
+        print("perf: judged nothing: no test had its verdict", file=sys.stderr)
         return 2
     return 1 if slower else 0
 
@@ -931,6 +983,64 @@ def self_test():
                 assert ("the clock cut" in said) == cut, (seconds, said)
                 assert f"ended before {every - had - cut} tests began" in said, (seconds, said)
             assert "NO VERDICT" not in go(a, b, sample=level)[1]
+        # A clock that no test's first look fits in judged nothing, and one
+        # that a shorter test fits in judges that one: the longer is passed
+        # over after a run of it, or before any where its arm's pass was timed
+        # at a smaller size, and is named.
+        def lasting(seconds):
+            def sample(bins, test, cpu, i):
+                began.append(test)
+                clock[0] += seconds(*test.split(":"))
+                return level()
+
+            return sample
+
+        def timed(tests, seconds, lasts):
+            began.clear()
+            with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+                code, said = go(a, b, *tests, seconds=seconds, sample=lasting(lasts))
+            over = re.findall(r"^perf: too long for what was left of the clock, and have no verdict: (.*)$", said, re.M)
+            return code, said, " ".join(over).split(), dict(collections.Counter(began))
+
+        began = []
+        first = min(LOOKS)
+        longest, wide, short = "supdb:lag:100000", "supdb:lag:300000", "supdb:scan:10000"
+        lasts = lambda arm, name, size: 50 if name == "lag" else 1
+        code, said, over, ran = timed([longest], 300, lasts)
+        assert code == 2 and "judged nothing" in said and f"the clock cut {longest}" in said and not over, said
+        assert ran == {longest: 6}, ran
+        code, said, over, ran = timed([longest, wide, short], 300, lasts)
+        assert code == 0 and over == [longest, wide] and ran == {longest: 1, short: first}, (said, ran)
+        assert "2 tests began" not in said and "the clock cut" not in said and "1 of 3 tests" in said, said
+        # One whose last run begins with a second left is run in its turn, and
+        # one whose last run would begin as the clock ends is not.
+        for seconds, had in ((50 * (first - 1) + 1, longest), (50 * (first - 1), short)):
+            code, said, over, ran = timed([longest, short], seconds, lasts)
+            assert code == 0 and ran[had] == first and (longest in over) == (had == short), (said, ran)
+        # Where nothing that waits may fit, the one begun is run on.
+        code, said, over, ran = timed([longest, wide], 300, lasts)
+        assert code == 2 and not over and ran == {longest: 6} and "judged nothing" in said, (said, ran)
+        # A smaller size of a pass says nothing against a larger's being short,
+        # and a larger size's length nothing of a smaller one's.
+        small = "supdb:lag:10000"
+        lasts = lambda arm, name, size: 50 if size == "100000" else 1
+        code, said, over, ran = timed([longest, small], 300, lasts)
+        assert code == 0 and over == [longest] and ran[small] == first, (said, ran)
+        # One slow run turns no test away, the one it is of or the next.
+        slow_once = lambda arm, name, size: 100 if began == [short, short] else 1
+        code, said, over, ran = timed([short, "supdb-old:scan:10000"], 116, slow_once)
+        assert code == 0 and not over and "2 of 2 tests" in said, (said, ran)
+        # Nor does one arm's length say anything of another's.
+        other = "supdb-old:lag:100000"
+        code, said, over, ran = timed([longest, other], 300, lambda arm, *_: 50 if arm == "supdb" else 1)
+        assert code == 0 and over == [longest] and ran[other] == first, (said, ran)
+        # One passed over that failed a run lately is named as that too.
+        with unittest.mock.patch.object(sys.modules[__name__], "failed_lately", lambda: ["supdb:lag:30000"]):
+            code, said, over, ran = timed([], 300, lambda arm, name, size: 50 if name == "lag" else 1)
+        assert code == 0 and "supdb:lag:30000" in over and "it failed a run lately: supdb:lag:30000" in said, said
+        # With no clock nothing is passed over, however long.
+        code, said, over, ran = timed([longest, short], None, lambda *_: 1e9)
+        assert code == 0 and not over and "2 of 2 tests" in said, said
         plan = [f"{x}:scan:10000" for x in ("supdb", "supdb-old")]
         sides = (["scan"], ["supdb", "supdb-new", "supdb-unbuilt"]), (["scan"], ["supdb", "supdb-old", "supdb-unbuilt"])
         with contextlib.redirect_stdout(io.StringIO()) as out:
