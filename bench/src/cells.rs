@@ -42,15 +42,17 @@ pub const FIRST: [&str; 2] = ["supdb-v0", "supdb-v0held"];
 pub const FIRST_RUNS: &str = "runs/first-version";
 
 /// The comparators a cell is read against, in the order they are said.
-pub const COMPARATORS: [&str; 10] = [
+pub const COMPARATORS: [&str; 12] = [
     "lmdb",
     "lmdb-nordahead",
     "lmdb-writemap",
     "lmdb-nosync",
     "rocksdb-tuned",
+    "rocksdb-tuned-smallbuffers",
     "rocksdb-tuned-lz4",
     "rocksdb-plain",
     "rocksdb-tuned-nosync",
+    "rocksdb-tuned-nosync-smallbuffers",
     "rocksdb-nosync",
     "faster",
 ];

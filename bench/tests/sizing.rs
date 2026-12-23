@@ -1,7 +1,7 @@
 //! A run's store is opened under its pass's sizing and loaded as its arm
 //! loads in order: the row's audit carries RocksDB's write buffer as the
-//! store recorded it, sized from the run's keys and values, and LMDB's
-//! appends, one a record of the ordered load.
+//! store recorded it, RocksDB's own in the tuned arm and sized from the
+//! run's keys and values in the arm of small buffers, and LMDB's appends, one a record of the ordered load.
 
 use std::path::Path;
 use std::process::Command;
@@ -39,8 +39,8 @@ fn audit(out: &Path, arm: &str, size: u64, quantity: &str) -> Vec<f64> {
 fn a_runs_stores_are_sized_by_its_records_and_loaded_by_append() {
     let root = std::env::temp_dir().join(format!("supdb-next-sizing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    // RocksDB's buffer at ten thousand keys is its floor of four commits,
-    // a commit a thousand records of a sixteen-byte key and the value.
+    // A small buffer at ten thousand keys is its floor of four commits, a
+    // commit a thousand records of a sixteen-byte key and the value.
     for (value, buffer) in [(100u64, 4 * 1000 * 116), (200, 4 * 1000 * 216)] {
         let out = root.join(format!("v{value}"));
         let status = Command::new(env!("CARGO_BIN_EXE_bench"))
@@ -53,7 +53,7 @@ fn a_runs_stores_are_sized_by_its_records_and_loaded_by_append() {
                 "--passes",
                 "load",
                 "--arms",
-                "rocksdb-tuned,lmdb",
+                "rocksdb-tuned,rocksdb-tuned-smallbuffers,lmdb",
             ])
             .args(["--value-size", &value.to_string(), "--out"])
             .arg(&out)
@@ -61,11 +61,16 @@ fn a_runs_stores_are_sized_by_its_records_and_loaded_by_append() {
             .status()
             .unwrap();
         assert!(status.success(), "{status}");
-        assert_eq!(
-            audit(&out, "rocksdb-tuned", 10_000, "write_buffer_bytes"),
-            vec![buffer as f64],
-            "values of {value} bytes"
-        );
+        for (arm, want) in [
+            ("rocksdb-tuned", 64 << 20),
+            ("rocksdb-tuned-smallbuffers", buffer),
+        ] {
+            assert_eq!(
+                audit(&out, arm, 10_000, "write_buffer_bytes"),
+                vec![want as f64],
+                "{arm}, values of {value} bytes"
+            );
+        }
         assert_eq!(
             audit(&out, "lmdb", 10_000, "appended_per_record"),
             vec![1.0],

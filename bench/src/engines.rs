@@ -7475,8 +7475,9 @@ const ROCKS_WB_COMMITS: u64 = 4;
 const ROCKS_BUFFERS: u64 = 32;
 
 /// The files level 0 holds before RocksDB compacts it, where its default is
-/// four: paired at three million keys, both loads of both arms read faster
-/// or level at eight in two sittings (`bench/DESIGN.md`).
+/// four, in the arm of the small write buffers: paired beside them at three
+/// million keys, both loads of both arms read faster or level at eight in
+/// two sittings (`bench/ARMS.md`).
 const ROCKS_L0_TRIGGER: i32 = 8;
 
 /// The files level 0 takes past its compaction trigger before RocksDB slows
@@ -7492,8 +7493,9 @@ const ROCKS_L0_STOP_AFTER: i32 = 32;
 /// buffers of 128 MiB the base gave every store, which the full rows ran.
 const ROCKS_BUFFERS_TOTAL: u64 = 4 * (128 << 20);
 
-/// RocksDB's write side for a store of `bytes` of records, committed
-/// `batch_bytes` at a time, under a bound of `bound` bytes (zero: none):
+/// The write side of `rocksdb-tuned-smallbuffers` for a store of `bytes` of
+/// records, committed `batch_bytes` at a time, under a bound of `bound`
+/// bytes (zero: none):
 /// the write buffer's bytes and the count of buffers. The buffer is a
 /// thirty-second of the store, between `ROCKS_WB_COMMITS` commits (and
 /// 64 KiB) and 128 MiB, so a load flushes about thirty-two of them
@@ -7614,13 +7616,14 @@ fn rocks_block_cache(bound: u64) -> u64 {
 /// settings*).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Moved {
-    /// The write side as RocksDB ships it: two buffers of 64 MiB, level 0
-    /// compacted at four files, slowed at 20 and stopped at 36.
-    StockWrite,
-    /// The write buffers as RocksDB ships them, level 0 the tuned arm's.
-    StockBuffers,
-    /// Level 0 as RocksDB ships it, the write buffers the tuned arm's.
-    StockL0,
+    /// Write buffers sized to the store (`rocks_write_side`) with level 0
+    /// compacted at eight files, where RocksDB ships two buffers of 64 MiB
+    /// and four files: the write side its loads are faster under and its
+    /// scans and its reads beside writes slower, in the rosters beside the
+    /// default as the arm that shows the other side.
+    SmallBuffers,
+    /// Level 0 compacted at eight files alone.
+    L0Eight,
     /// Blocks of 16 KiB where RocksDB's default is 4 KiB ("Setup Options
     /// and Basic Tuning": `table_options.block_size = 16 * 1024`).
     Block16k,
@@ -7642,17 +7645,15 @@ enum Moved {
 
 /// The arms that price one setting of the tuned RocksDB: the arm, whether
 /// its commits reach the device, and the setting it moves.
-const ROCKS_PRICED: [(&str, bool, Moved); 18] = [
-    ("rocksdb-tuned-stockwrite", true, Moved::StockWrite),
-    ("rocksdb-tuned-nosync-stockwrite", false, Moved::StockWrite),
-    ("rocksdb-tuned-stockbuffers", true, Moved::StockBuffers),
+const ROCKS_PRICED: [(&str, bool, Moved); 16] = [
+    ("rocksdb-tuned-smallbuffers", true, Moved::SmallBuffers),
     (
-        "rocksdb-tuned-nosync-stockbuffers",
+        "rocksdb-tuned-nosync-smallbuffers",
         false,
-        Moved::StockBuffers,
+        Moved::SmallBuffers,
     ),
-    ("rocksdb-tuned-stockl0", true, Moved::StockL0),
-    ("rocksdb-tuned-nosync-stockl0", false, Moved::StockL0),
+    ("rocksdb-tuned-l0eight", true, Moved::L0Eight),
+    ("rocksdb-tuned-nosync-l0eight", false, Moved::L0Eight),
     ("rocksdb-tuned-block16k", true, Moved::Block16k),
     ("rocksdb-tuned-nosync-block16k", false, Moved::Block16k),
     ("rocksdb-tuned-bytespersync", true, Moved::BytesPerSync),
@@ -7720,10 +7721,10 @@ fn rocks_settings(s: &Sizing, moved: Option<Moved>) -> Res<RocksSettings> {
         // The same page, Other General Options: `opts.max_background_jobs =
         // 6;`. RocksDB widens its thread pools to the jobs at its open.
         jobs: 6,
-        buffers: (!is(Moved::StockWrite) && !is(Moved::StockBuffers)).then(|| {
+        buffers: is(Moved::SmallBuffers).then(|| {
             rocks_write_side(s.keys * record, bound, s.batch * record).unwrap_or((128 << 20, 4))
         }),
-        l0: (!is(Moved::StockWrite) && !is(Moved::StockL0)).then_some((
+        l0: (is(Moved::SmallBuffers) || is(Moved::L0Eight)).then_some((
             ROCKS_L0_TRIGGER,
             ROCKS_L0_TRIGGER + ROCKS_L0_SLOWDOWN_AFTER,
             ROCKS_L0_TRIGGER + ROCKS_L0_STOP_AFTER,
@@ -7836,15 +7837,16 @@ impl Rocks {
     }
 
     /// The deployed shape rather than the shipped one, stated in full so the
-    /// claim can name it: a 256 MB LRU block cache in core, so every block
-    /// a read wants is in memory after the first touch, as it is for the
-    /// mapped engines, and a third of the bound under one
+    /// claim can name it: a 256 MB LRU block cache in core, which holds the
+    /// whole store after its first touch up to about 2.3 million of the
+    /// suite's records, past which a block it let go is read again from the
+    /// page cache, and a third of the bound under one
     /// (`rocks_block_cache`), a 10-bit Bloom filter per SST with index and
-    /// filter blocks cached and level 0's pinned, six background jobs, each
-    /// as "Setup Options and Basic Tuning" sets it, and write buffers sized
-    /// to the store (`rocks_write_side`), its memtables flushed and its
-    /// compactions waited out at `sync` (see `with`). Not a tuning contest:
-    /// one stated configuration a reader can recognise as a deployment.
+    /// filter blocks cached and level 0's pinned, and six background jobs,
+    /// each as "Setup Options and Basic Tuning" sets it, the write side
+    /// RocksDB's own, its memtables flushed and its compactions waited out
+    /// at `sync` (see `with`). Not a tuning contest: one stated
+    /// configuration a reader can recognise as a deployment.
     pub fn create_tuned(path: &Path) -> Res<Rocks> {
         Rocks::with(path, RocksShape::TUNED)
     }
@@ -9677,22 +9679,24 @@ macro_rules! roster {
             "lmdb",
             "lmdb-writemap",
             "rocksdb-tuned",
+            "rocksdb-tuned-smallbuffers",
             "rocksdb-plain",
             "supdb-ingest",
             "lmdb-nosync",
             "rocksdb-tuned-nosync",
+            "rocksdb-tuned-nosync-smallbuffers",
             $($also),*
         ]
     };
 }
 #[cfg(faster)]
-pub const ARMS: [&str; 16] = ARMS_EVERYWHERE;
+pub const ARMS: [&str; 18] = ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const ARMS: [&str; 14] = roster!();
+pub const ARMS: [&str; 16] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 16] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 18] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -12313,7 +12317,8 @@ mod tests {
             ..Sizing::map(1)
         };
         ROCKS_TEST_RATE.with(|r| r.set(Some(2 << 20)));
-        let mut e = sized(&sizing, || Rocks::create_tuned_nosync(&root.join("rocks"))).unwrap();
+        let small = || Rocks::create_moved(&root.join("rocks"), false, Moved::SmallBuffers);
+        let mut e = sized(&sizing, small).unwrap();
         ROCKS_TEST_RATE.with(|r| r.set(None));
         assert_eq!(e.write_stall_us(), Some(0));
         let val = [9u8; 100];
@@ -12428,8 +12433,8 @@ mod tests {
             assert_eq!(e.db.property_int_value(p).unwrap(), Some(0), "{p}");
         }
         assert_eq!(e.memtable_entries(), Some(0), "the memtables flushed");
-        // Level 0's trigger the suite's, its slowdown and stop RocksDB's
-        // distances past it, as the store's options file names them.
+        // The write side is as RocksDB ships it, as the store's options
+        // file names it.
         let opts = std::fs::read_dir(root.join("rocks"))
             .unwrap()
             .map(|d| d.unwrap().path())
@@ -12443,9 +12448,11 @@ mod tests {
             .unwrap();
         let text = std::fs::read_to_string(opts).unwrap();
         for (name, want) in [
-            ("level0_file_num_compaction_trigger", 8),
-            ("level0_slowdown_writes_trigger", 24),
-            ("level0_stop_writes_trigger", 40),
+            ("write_buffer_size", 64 << 20),
+            ("max_write_buffer_number", 2),
+            ("level0_file_num_compaction_trigger", 4),
+            ("level0_slowdown_writes_trigger", 20),
+            ("level0_stop_writes_trigger", 36),
         ] {
             let got = text
                 .lines()
@@ -12921,28 +12928,21 @@ mod tests {
         };
         let moves: &[(Moved, &[(&str, &str)])] = &[
             (
-                Moved::StockWrite,
+                Moved::SmallBuffers,
                 &[
-                    ("level0_file_num_compaction_trigger", "4"),
-                    ("level0_slowdown_writes_trigger", "20"),
-                    ("level0_stop_writes_trigger", "36"),
-                    ("max_write_buffer_number", "2"),
-                    ("write_buffer_size", "67108864"),
+                    ("level0_file_num_compaction_trigger", "8"),
+                    ("level0_slowdown_writes_trigger", "24"),
+                    ("level0_stop_writes_trigger", "40"),
+                    ("max_write_buffer_number", "32"),
+                    ("write_buffer_size", "1087500"),
                 ],
             ),
             (
-                Moved::StockBuffers,
+                Moved::L0Eight,
                 &[
-                    ("max_write_buffer_number", "2"),
-                    ("write_buffer_size", "67108864"),
-                ],
-            ),
-            (
-                Moved::StockL0,
-                &[
-                    ("level0_file_num_compaction_trigger", "4"),
-                    ("level0_slowdown_writes_trigger", "20"),
-                    ("level0_stop_writes_trigger", "36"),
+                    ("level0_file_num_compaction_trigger", "8"),
+                    ("level0_slowdown_writes_trigger", "24"),
+                    ("level0_stop_writes_trigger", "40"),
                 ],
             ),
             (Moved::Block16k, &[("block_size", "16384")]),
@@ -12968,7 +12968,9 @@ mod tests {
             assert_eq!(e.features().durable_commit, sync, "{arm}");
             assert_eq!(arm.contains("-nosync-"), !sync, "{arm}");
             assert!(crate::gate::is_comparator(arm), "{arm}");
-            assert!(!every_arm().contains(&arm), "{arm} is in a roster");
+            // The one that shows the write side's other answer is rostered.
+            let shown = moved == Moved::SmallBuffers;
+            assert_eq!(ARMS.contains(&arm), shown, "{arm} in the roster");
             let third = crate::env::memory_bytes().unwrap() / 3;
             let want = if moved == Moved::ThirdCache {
                 third

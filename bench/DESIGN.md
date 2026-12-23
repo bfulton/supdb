@@ -326,8 +326,11 @@ none: every arm that can leave them off at a read does.
 **A comparator runs one stated configuration**, the same in both groups but
 for the sync. LMDB runs as it opens, and loads in order with `MDB_APPEND`.
 RocksDB runs at its defaults except where its own tuning guide, or a pairing
-in the suite's shape, says it does better. FASTER runs at its own benchmark's
-sizes, and under a bound at the division a user of it would make.
+in the suite's shape, says it does better. Where one setting serves its
+loads and another its reads, as its write buffers' size does, the arm runs
+RocksDB's own and an arm beside it in the row runs the other. FASTER runs at
+its own benchmark's sizes, and under a bound at the division a user of it
+would make.
 `rocksdb-plain` and `lmdb-writemap` are each comparator's form for a store
 that is all in memory: PlainTable files, and `MDB_WRITEMAP`.
 
@@ -345,10 +348,11 @@ records the flags, and a build the file did not reach refuses to run.
 hand (`comparators.yml`), where a change moves a comparator's version, its
 options or its build flags: db_bench, built from the source the suite links
 and run with the options the tuned arm's own code prints (`bench
-db-bench-flags`), and a C program against the same LMDB, over the quick ladder. The suite's cell must be at least 0.7 times the tool's
-on the load, the point reads and the scans at every rung, or the job fails.
-The two are run once, one after the other, so a quantity is believed under
-the margin where it is under in run after run.
+db-bench-flags`), and a C program against the same LMDB, over the quick
+ladder. The suite's cell must be at least 0.7 times the tool's on the load,
+the point reads and the scans at every rung, or the job fails. The two are
+run once, one after the other, so a quantity is believed under the margin
+where it is under in run after run.
 
 **All arms run in one process, a rep at a time,** so a machine that drifts
 drifts across all of them. Each rep takes the arms in an order of its own
