@@ -624,7 +624,9 @@ impl Db {
     /// (`Db::pending_whole`). Nor is a form file, synced before it has its
     /// name, or any file of a store in one data file, which a slot lists once
     /// a sync has covered it. Under a cipher an index is its envelope, and
-    /// each chunk read of it is held to its tag.
+    /// each chunk read of it is held to its tag. An index made anew is not
+    /// synced, as it need not be where it is first written: torn, it is
+    /// composed again from its segment (`Seg::open_ord`).
     pub(super) fn from_device(dir: &Path) -> Result<()> {
         let clear = vault::under(dir).is_none();
         for name in vault::names(dir)? {
@@ -632,10 +634,10 @@ impl Db {
             let run = name.starts_with("direct-") && name.ends_with(".tmp");
             let slot = MANIFEST_SLOTS.contains(&name.as_str());
             let range = Db::cov_range(&name).is_some();
-            let index = clear && name.starts_with("ord-");
+            let index = clear && name.ends_with(".oidx");
             if log || run || slot || range || index {
                 let p = dir.join(&name);
-                let taken = vault::from_device(&p).and_then(|written| match written {
+                let taken = vault::from_device(&p, !index).and_then(|written| match written {
                     // Which no step after this syncs, written where it lies.
                     true if range => vault::open(&p)?.sync_data(),
                     _ => Ok(()),
@@ -665,7 +667,7 @@ impl Db {
         // Not their ordered indexes, which an open makes again from the
         // segments' keys where they do not check out.
         for name in names {
-            vault::from_device(dir.join(name))?;
+            vault::from_device(dir.join(name), true)?;
         }
         for name in names {
             let seg = match Seg::open(

@@ -129,13 +129,13 @@ src/db.rs	an_open_over_a_covered_hole_makes_its_table_again_from_the_place	vault
 src/db.rs	an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past	vault::OLD_FORM	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	begins_create	vault::MARKER	code	1	stays	what a creation a crash ended before its first slot landed leaves names the cipher's marker among its own files: the open reads such a directory as no store and a creation sweeps it, the marker under its name and its temp name
 src/db.rs	Db::open	attn/rest word	code	1	stays	the open names the mode: the bits every handle takes (Shared::attn_bits), ATTN_PAGED where the store is under a cipher, read by Reader::paged_bits
-src/db.rs	Db::open	cipher	code	10	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
+src/db.rs	Db::open	cipher	code	5	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	crypt	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	dirkey	code	3	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	paged	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	pager	code	6	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault (field or module word)	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
-src/db.rs	Db::open	vault/pager method	code	9	stays	the open names the mode; S5 takes one cipher token (cipher_controller call); and asks the vault whether its sweep is due before it decides its refusals (Vault::sweep_due)
+src/db.rs	Db::open	vault/pager method	code	8	stays	the open names the mode; S5 takes one cipher token (cipher_controller call); and asks the vault whether its sweep is due before it decides its refusals (Vault::sweep_due)
 src/db.rs	Db::open	vault::Held	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open	vault::fitted	code	1	stays	the open gives its listing the slot's name for each segment the directory holds under a shorter one, a name past what a directory takes, before any check or sweep reads the listing
 src/db.rs	Db::open	vault::Vault	code	1	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
@@ -530,6 +530,8 @@ src/db.rs	Db::copy_run	vault::copy_synced	code	1	stays	the copy a run's segment 
 src/db.rs	checkpoint_file	vault::copy_synced	code	1	stays	a checkpoint's copy of a file the store renames, its bytes and its sync through the one description that wrote them (vault::copy_synced), where a copy then a sync by name answered Ok over a writeback the copy's own description was told
 src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	MergeRest/NoRest	test	1	R4	the test drives a merge's emitter directly over a store in the clear, whose walk rests on nothing (NoRest)
 src/db.rs	Db::create	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
+src/db.rs	Db::drop_in_child	vault (field or module word)	code	1	stays	the child's drop leaks the parent's vault: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
+src/db.rs	Db::from_device	vault::under	code	1	stays	an open takes an ordered index from the device in a store in the clear alone: under a cipher its envelope is synced, and each chunk held to its tag
 src/db.rs	Db::open	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Reader::drop	pager	code	1	stays	a caller's handle dropped: under a cipher the cache counts its users, and the last ends its evictor
 src/db.rs	Reader::new_reader	pager	code	2	stays	a caller's handle made: under a cipher its looks are rests, written with its other fields (CLAUDE.md, the plain store price: a handle made), and the cache counts it among its users
@@ -581,11 +583,11 @@ src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pi
 src/db.rs	Maint::merged_set	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::unlink_promoted	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
 src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	a_copy_is_made_under_a_new_name_alone	vault::copy_synced	test	2	stays	a checkpoint's copy is made under a new name alone: the test calls the door's copy
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cipher	test	4	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	cipher	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-src/db.rs	Db::drop_in_child	vault (field or module word)	code	1	stays	a store dropped in a forked child leaves its vault's threads and files to the parent
 src/db.rs	Db::open_direct_table	vault (field or module word)	code	1	stays	a run's table is built in memory under a cipher, whose files are the vault's, and on a file of its own in the clear
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault/pager method	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault::LOOK_TOOK	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
@@ -598,14 +600,8 @@ src/db.rs	type Lists	vault::Registered	code	1	stays	the lists a fork is held acr
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault::TAG_LEN	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_log_that_ends_before_the_slots_place_is_refused_by_the_places_file	vault::TAG_LEN	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault::Vault	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-src/db.rs	a_copy_is_made_under_a_new_name_alone	vault::copy_synced	test	2	stays	the copy a run's segment is made by where links are refused, held to a name nothing stands at
-src/db.rs	Db::from_device	vault::from_device	code	1	stays	what an open is to believe is taken from the device before it is read (vault::from_device): the page cache may hold bytes a failed sync dropped
-src/db.rs	Db::pending_whole	vault::from_device	code	1	stays	what an open is to believe is taken from the device before it is read (vault::from_device): the page cache may hold bytes a failed sync dropped
 src/db.rs	before	vault::hold_registered	code	1	stays	the lists a fork is held across, the vaults' register among them (forked)
-src/db.rs	Db::create	vault::sync_made	code	1	stays	the directories a creation makes are asked after and made durable by the door's calls, which say what the filesystem lacks
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	vault::tests	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-src/db.rs	Db::create	vault::try_exists	code	1	stays	the directories a creation makes are asked after and made durable by the door's calls, which say what the filesystem lacks
-src/db.rs	Db::from_device	vault::under	code	1	stays	what an open is to believe is taken from the device before it is read (vault::from_device): the page cache may hold bytes a failed sync dropped
 src/db/pager.rs	Pager::is_forked	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
 src/db/pager.rs	Pager::make	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
 src/db/pager.rs	a_forked_child_is_lent_nothing	path out of the encryption modules	test	1	stays	the process's one count of its forks (db::forked), started by the test

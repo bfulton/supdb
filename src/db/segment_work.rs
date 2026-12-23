@@ -1064,7 +1064,7 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
 pub(super) struct SyncHelper {
     pub(super) jobs: Option<std::sync::mpsc::Sender<SyncJob>>,
     pub(super) done: std::sync::mpsc::Receiver<std::io::Result<()>>,
-    pub(super) thread: Option<SyncThread>,
+    pub(super) thread: Option<HelperThread>,
     /// Where the system refused the thread: the directory it would have
     /// synced and the end its outcomes are sent by, each sync made by the
     /// caller as it hands it over, behind the seal's fsync instead of
@@ -1072,8 +1072,8 @@ pub(super) struct SyncHelper {
     pub(super) refused: Option<SyncHere>,
 }
 
-/// The thread of a `SyncHelper`.
-type SyncThread = std::thread::JoinHandle<()>;
+/// The helper's thread, whose answers go by its channel.
+type HelperThread = std::thread::JoinHandle<()>;
 
 /// What `SyncHelper::refused` holds.
 type SyncHere = (
@@ -1102,7 +1102,7 @@ impl SyncHelper {
     /// `spawn`, the thread asked for by `ask`, which a test refuses.
     pub(super) fn spawn_by(
         dir: vault::HeldDir,
-        ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<SyncThread>,
+        ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<HelperThread>,
     ) -> SyncHelper {
         let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
         let (tx, done) = std::sync::mpsc::channel();
