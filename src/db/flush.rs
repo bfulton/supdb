@@ -2224,9 +2224,9 @@ impl Db {
             return Some(b.limit);
         }
         let shmem = match opts.encryption {
-            Encryption::None => b.shmem.unwrap_or(0),
             #[cfg(feature = "cipher")]
-            _ => 0,
+            Encryption::Cipher(_) => 0,
+            _ => b.shmem.unwrap_or(0),
         };
         let others = b.anon.saturating_add(shmem).saturating_sub(own);
         Some(b.limit.saturating_sub(others))
