@@ -611,7 +611,7 @@ impl Reader {
         if !self.understudy {
             if self.depth_plain() >= WRITER_OP {
                 let _ = self.build_rest();
-            } else if self.depth_plain() == 1 {
+            } else if self.outermost() {
                 self.rest_ahead();
             }
             return false;
@@ -628,13 +628,14 @@ impl Reader {
     }
 
     /// A look's rest inside a read, in a store under a cipher: where the
-    /// read is its handle's outermost. Every look a read reaches falls
-    /// ahead of the read's walk -- the settle of what was written since
-    /// the handle last looked (`settle_each`), the install of the builder
-    /// ahead's forms (`install_ahead`) -- where the read has lent its
-    /// caller nothing and holds nothing it was lent itself, each key
-    /// resolved being asked for and done with. A read inside another
-    /// read's callback is lent what that read is, and rests nothing.
+    /// read is its handle's outermost (`outermost`), a snapshot's as any.
+    /// Every look a read reaches falls ahead of the read's walk -- the
+    /// settle of what was written since the handle last looked
+    /// (`settle_each`), the install of the builder ahead's forms
+    /// (`install_ahead`) -- where the read has lent its caller nothing and
+    /// holds nothing it was lent itself, each key resolved being asked for
+    /// and done with. A read inside another read's callback is lent what
+    /// that read is, and rests nothing; and so is a cursor's walk there.
     ///
     /// Without it a read's settle was one pin as long as the backlog: the
     /// first scan after write mixes that had left fifty thousand
@@ -646,8 +647,7 @@ impl Reader {
     /// (`pager::Pager::swamped`), as a long scan does between two walks.
     #[cold]
     pub(super) fn rest_ahead(&self) {
-        let slot = self.slot.or(self.pin_slot);
-        if slot.filter(|_| !self.page_snap.get()).is_some() {
+        if self.slot.or(self.pin_slot).is_some() {
             self.read_rest();
         }
     }
@@ -663,7 +663,7 @@ impl Reader {
     pub(super) fn bounds_rest(&self) {
         if self.understudy || self.depth_plain() >= WRITER_OP {
             let _ = self.build_rest();
-        } else if self.depth_plain() == 1 && self.slot.or(self.pin_slot).is_some() {
+        } else if self.outermost() && self.slot.or(self.pin_slot).is_some() {
             self.read_rest();
         }
     }

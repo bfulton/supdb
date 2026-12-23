@@ -1994,7 +1994,7 @@ impl Reader {
     /// rest of the end is the guard's, as a plain read's is.
     #[inline(never)]
     pub(super) fn read_all_paged<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> Result<u64> {
-        self.begin_slow(false);
+        self.begin_slow::<false>(false);
         let r = self.read_all_in::<F, true>(key, f);
         self.end_slow(r)
     }
@@ -2030,7 +2030,7 @@ impl Reader {
                 {
                     return self.read_all_paged(key, f);
                 }
-                self.begin_slow(false);
+                self.begin_slow::<false>(false);
             }
         }
         // The state once, and the memtable's hash and slot line only when
@@ -3223,12 +3223,11 @@ impl Reader {
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.entered();
         self.note_read(true);
-        self.zcensus_begin(true);
+        self.read_begins::<true>(true);
         let view = self.view();
         self.cursor_made();
         Cursor {
             r: self,
-            rest: None,
             view,
             entered: Some(entered),
             next: (limit > 0).then(|| from.to_vec()),

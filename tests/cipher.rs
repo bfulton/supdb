@@ -758,6 +758,68 @@ fn a_cursor_under_a_cipher_holds_its_state_and_none_of_the_cache() {
     );
 }
 
+/// No cursor and no scan of a handle's holds more of a store under a
+/// cipher than the cache's budget and a slack, whatever else of the handle
+/// stands: a cursor through a handle that holds a snapshot, a scan beside a
+/// cursor left standing, a cursor left at its last page while another
+/// handle scans, and one of two cursors at rest with the other dropped.
+#[test]
+fn a_handles_cursors_and_scans_keep_the_cache_to_its_budget_together() {
+    let _quiet = one_at_a_time();
+    let n = 200_000;
+    let cache: u64 = 2 << 20;
+    let slack: u64 = 8 << 20;
+    let mut over = Vec::new();
+    for shape in ["snapshot", "beside", "last page", "one of two"] {
+        let dir = common::scratch_name("cursor-shapes");
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+                ..small()
+            },
+        )
+        .unwrap();
+        fill(&mut db, n);
+        let size = stored_bytes(&dir);
+        assert!(size > 2 * (cache + slack), "the store is {size} bytes");
+        let h = db.reader().unwrap();
+        let mut seen = 0u32;
+        match shape {
+            "snapshot" => {
+                h.snapshot();
+                let mut c = h.cursor(b"", usize::MAX);
+                while c.next_value().unwrap().is_some() {
+                    seen += 1;
+                }
+            }
+            "beside" => {
+                let mut c = h.cursor(b"", 10);
+                c.next_value().unwrap().unwrap();
+                h.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+            "last page" => {
+                let mut c = h.cursor(b"", 10);
+                c.next_value().unwrap().unwrap();
+                db.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+            _ => {
+                let (mut a, mut b) = (h.cursor(b"", usize::MAX), h.cursor(b"", usize::MAX));
+                a.next_value().unwrap().unwrap();
+                b.next_value().unwrap().unwrap();
+                drop(a);
+                db.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+        }
+        assert_eq!(seen, n, "{shape}");
+        let c = db.cipher_counts().unwrap().cache;
+        if c.peak >= cache + slack {
+            over.push(format!("{shape}: {} bytes", c.peak));
+        }
+    }
+    assert!(over.is_empty(), "past a budget of {cache}: {over:?}");
+}
+
 /// A snapshot taken inside a read of its handle's, in the read's callback,
 /// says at the read's end what a snapshot taken outside one says at once:
 /// that it holds nothing of the cache until its next read. Until then its

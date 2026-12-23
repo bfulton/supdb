@@ -2747,7 +2747,7 @@ impl Db {
     /// maintained them moves it to the commit's own position, one that
     /// did not leaves it where it was.
     pub fn forms_position(&self) -> usize {
-        let _op = self.op();
+        let _op = self.look();
         match self.state().forms_at.load(AtomicOrdering::Acquire) {
             FORMS_AT_NONE => usize::MAX,
             at => at,
