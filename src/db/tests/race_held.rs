@@ -736,7 +736,6 @@ fn a_claim_that_panics_gives_its_slot_and_its_count_back() {
 }
 
 /// What `f` panicked with.
-#[cfg(debug_assertions)]
 fn caught(f: impl FnOnce()) -> String {
     let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
     match e.downcast::<String>() {

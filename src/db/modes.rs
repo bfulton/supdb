@@ -341,6 +341,9 @@ pub enum Upkeep {
     ///   are around a commit holds for every batch, however small, where
     ///   level 2 files a small one itself.
     ///
+    /// A level past 3 is 3, and 0 lends a commit's batch as 1 does without
+    /// the cases in which a commit of 1 files or waits for a burst's.
+    ///
     /// Whatever the level, the thread takes the latest commit at each
     /// pass rather than one pass per commit, is woken only for a batch
     /// worth waking it for or a commit that holds, and a read that arrives
