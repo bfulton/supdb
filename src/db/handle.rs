@@ -1436,7 +1436,7 @@ impl StoreLock {
     /// clear. Not under a cipher, where a `flock` on the directory is what
     /// the writers of its marker take turns by (`vault::marker_excl`).
     pub(super) fn hold_dir(&mut self, dir: &Path) -> Result<()> {
-        self.dir = vault::lock_dir(dir).map_err(|e| StoreLock::refusal(dir, e))?;
+        self.dir = vault::lock_dir(dir)?;
         Ok(())
     }
 

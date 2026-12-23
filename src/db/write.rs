@@ -34,7 +34,9 @@ impl Drop for Leaving {
 
 /// The files of the log and the runs an open holds from before it gives
 /// their pages back, at most (`Db::drop_pages`): more than a state's tables
-/// leave, and few beside the descriptors a process has.
+/// leave, a file of each to a table, and few beside the least limit of
+/// descriptors a process is given (256, macOS's), which an open met before
+/// it held any.
 const HEARD_MAX: usize = 16;
 
 impl Db {
@@ -761,21 +763,13 @@ impl Db {
             .partition(|n| MANIFEST_SLOTS.contains(&n.as_str()));
         for name in slots.into_iter().chain(others) {
             let p = dir.join(name);
-            let taken = match vault::copy_held(&p, !name.ends_with(".oidx")) {
-                // Which no step after this syncs, written where it lies.
-                Ok(true) if Db::cov_range(name).is_some() => {
-                    vault::open(&p).and_then(|f| f.sync_data())
+            let taken = vault::copy_held(&p, !name.ends_with(".oidx")).and_then(|copy| {
+                copied |= copy;
+                match heard.iter_mut().find(|(n, _)| copy && n == name) {
+                    Some((_, f)) => vault::open_rw(&p).map(|new| *f = new),
+                    None => Ok(()),
                 }
-                Ok(true) => Ok(()),
-                Ok(false) => {
-                    copied = true;
-                    match heard.iter_mut().find(|(n, _)| n == name) {
-                        Some((_, f)) => vault::open_rw(&p).map(|new| *f = new),
-                        None => Ok(()),
-                    }
-                }
-                Err(e) => Err(e),
-            };
+            });
             taken.map_err(|e| not_taken(name, &e))?;
         }
         Ok(copied)
@@ -802,9 +796,12 @@ impl Db {
     ) -> Result<bool> {
         let mut whole = true;
         // Opened before their pages go, for the open's sync of each
-        // (`sync_pending`), as the log's files are (`drop_pages`).
+        // (`sync_pending`), as the log's files are (`drop_pages`). Under a
+        // cipher an envelope is synced before a slot names it, and the open
+        // syncs none.
         heard.clear();
-        for name in names {
+        let synced_here = vault::under(dir).is_none();
+        for name in names.iter().filter(|_| synced_here) {
             match vault::open(dir.join(name)) {
                 Ok(f) => heard.push((name.clone(), f)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

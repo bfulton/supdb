@@ -530,9 +530,9 @@ leaves a state the open understands.
 An open takes the lock and the newest valid slot, and checks the format
 version, then the slot against the directory before it removes or writes
 anything. A slot that cannot be the store it refuses, removing nothing.
-Then it removes what the manifest does not name, and replays
-log and runs as one history past the slot's sequence, under a cipher
-from the place the slot names. What they do not say was synced it reads from
+Segments checked, it removes what the manifest does not name and
+replays log and runs as one history past the slot's sequence, under a cipher
+from the place the slot names. Its log and a run's unsynced end come from
 the device, as the page cache keeps what a failed writeback lost, and
 under `SyncPolicy::Always` syncs.
 

@@ -597,6 +597,39 @@ fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Another program's `flock` on a closed store's directory: held shared, as
+/// a backup's, it keeps no open out; held exclusive, it is not told from a
+/// store's whose `LOCK` was removed, and the refusal names the directory's
+/// lock and not `LOCK`, which nobody else holds.
+#[test]
+fn another_programs_lock_on_the_directory_is_not_said_to_be_the_stores() {
+    let d = common::scratch("dir-flock");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    db.put(b"a", b"1");
+    db.commit().unwrap();
+    db.close().unwrap();
+    let dir = std::fs::File::open(&d).unwrap();
+    dir.lock_shared().unwrap();
+    for _ in 0..2 {
+        let db = Db::open(&d, common::options()).expect("beside a shared lock");
+        let e = Db::open(&d, common::options()).err().expect("two opens");
+        assert!(e.to_string().contains("LOCK is held"), "{e}");
+        db.close().unwrap();
+    }
+    dir.unlock().unwrap();
+    dir.lock().unwrap();
+    let e = Db::open(&d, common::options()).err().expect("exclusive");
+    assert_eq!(e.kind(), supdb::ErrorKind::Locked);
+    let said = e.to_string();
+    assert!(
+        said.contains("directory of the store") && !said.contains("LOCK is held"),
+        "{e}"
+    );
+    dir.unlock().unwrap();
+    drop(Db::open(&d, common::options()).expect("the lock given up"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `LOCK` removed by hand under an open store: the next open makes the name
 /// again, and is refused by the lock on the directory, with the store left
 /// writing alone. Its close gives both up.
@@ -611,7 +644,8 @@ fn a_lock_file_removed_by_hand_lets_no_second_open_in() {
         let e = Db::open(&d, common::options())
             .err()
             .expect("a second open beside the first");
-        assert!(e.to_string().contains("open elsewhere"), "{e}");
+        assert!(e.to_string().contains("`LOCK` file was removed"), "{e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Locked);
     }
     db.put(b"b", b"2");
     db.commit().unwrap();
