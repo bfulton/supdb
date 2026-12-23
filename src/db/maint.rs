@@ -351,7 +351,9 @@ impl Maint {
                 && (reads || writes || self.range_behind(base.saturating_mul(2)));
             if plans {
                 self.merge_why.1 = true;
+                self.unasked = self.landed_unasked;
                 done = self.plan_merges(base);
+                self.unasked = false;
                 self.merge_why.1 = false;
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
                 self.plan_made();
@@ -1263,6 +1265,8 @@ impl Maint {
             merge_trace: switch!("SUPDB_MERGE_TRACE"),
             plan_marks: [0.0; 4],
             merge_why: (0, false),
+            unasked: false,
+            landed_unasked: false,
             replan_owed: false,
             short_last: None,
             quiet_looks: 0,
@@ -2248,6 +2252,9 @@ impl Maint {
             return self.flush_schedule();
         }
         self.join_compact()?;
+        // One nobody asked for failed in silence there (`join_merge`): its
+        // ranges are the flush's to merge.
+        self.end_the_wait();
         // Leave the store routed. A flush is a caller saying it has
         // stopped writing, and what it leaves behind otherwise is a set of
         // OVERLAPPING full-range segments -- each one costing every
@@ -2288,20 +2295,28 @@ impl Maint {
     }
 
     /// The rounds of `settle_merges`. No seal lands under a settle, so each
-    /// round takes pieces from level 0 and adds none, and they end.
+    /// round takes pieces from level 0 and adds none, and they end. A merge
+    /// that failed for what may pass is tried again at once: held off, its
+    /// range would be left due behind an `Ok`.
     #[cold]
     #[inline(never)]
     fn settle_dead(&mut self) -> Result<()> {
+        self.end_the_wait();
+        self.merge_unstarted = None;
+        self.refused_due = None;
         while self.range_behind(usize::MAX) {
             let held = self.l0_len();
             self.plan_merges(usize::MAX)?;
             self.join_compact()?;
             let left = self.l0_len();
             debug_assert!(left <= held, "a settle's merge left more pieces");
-            // None taken: what is due holds a segment no merge may take
-            // (`past_kept_out`).
+            // None taken: no merge of what is due was started, or none may
+            // be (`past_kept_out`, `merges_refused`).
             if left >= held {
-                break;
+                let why = self.merge_unstarted.take();
+                return Err(why.or_else(|| self.refused_due.take()).unwrap_or_else(|| {
+                    err("a range due by its deletes holds a segment no merge may take")
+                }));
             }
         }
         // What the deletes emptied, as a landing joins it.
@@ -2319,10 +2334,18 @@ impl Maint {
 
     /// The ranges a store was opened with that are due by their deletes:
     /// the first planned here, and the rest by its landing (`collect`).
-    fn plan_at_open(&mut self) {
+    /// Of the segment work's thread, as `shape_if_read`: with
+    /// `Options::publish_in_background` off they wait for the next seal or
+    /// settle. Nobody asked for these merges, so that a failure of one is
+    /// posted for no commit (`unasked`), a failed sync excepted, which is
+    /// kept as ever.
+    pub(super) fn plan_at_open(&mut self) {
         let op = self.op();
         if self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX) {
-            if let Err(e) = self.plan_merges(usize::MAX) {
+            self.unasked = true;
+            let done = self.plan_merges(usize::MAX);
+            self.unasked = false;
+            if let Some(e) = done.err().filter(vault::is_sync_failure) {
                 self.post(e);
             }
             self.plan_made();

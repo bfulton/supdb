@@ -1061,6 +1061,238 @@ fn a_damaged_partition_due_by_its_deletes_ends_a_settle() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A merge of what deletes made due that failed for what may pass is tried
+/// again by the settle after it, whatever while the plans still hold it off:
+/// a settle's `Ok` leaves no range due.
+#[test]
+fn a_settle_waits_for_no_while_a_failed_merge_is_held_off() {
+    let d = scratch("dead-passing");
+    let mut model = Model::new();
+    let o = Options {
+        join_partitions: false,
+        l0_trigger: 64,
+        partition_bytes: Some(1 << 20),
+        ..opts()
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    for r in 0..6 {
+        write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+        db.flush().unwrap();
+    }
+    a_landing_that_fails(&mut db, &mut model, |db, _| {
+        for k in (0..600).filter(|k| k % 100 < 5) {
+            db.delete(&key(k));
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        landed(db);
+    });
+    let e = db.settle().expect_err("the failure answered");
+    assert_ne!(e.kind(), crate::ErrorKind::Kept, "{e}");
+    let held_off = db
+        .with_maint(|m| {
+            for f in &mut m.failing {
+                f.until = std::time::Instant::now() + MERGE_RETRY_MOST;
+            }
+            Ok((m.failing.len(), m.range_behind(usize::MAX)))
+        })
+        .unwrap();
+    assert!(held_off.0 > 0 && held_off.1, "premise: {held_off:?}");
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (6, 0), "nothing due is left behind an Ok");
+    let mut n = 0;
+    db.scan(b"", 1000, |_, _| n += 1).unwrap();
+    assert_eq!(n, 30);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The merges an open begins of what deletes made due were asked for by
+/// nobody: one that meets damage refuses no commit elsewhere, and the
+/// ranges beside it are merged. Every settle answers it, since the range is
+/// due; where the deletes make nothing due the damage is no settle's.
+#[test]
+fn a_merge_an_open_began_over_damage_answers_the_settle_and_no_commit() {
+    // The ranges in one merge, and each in one of its own, the damaged
+    // one's chained from the first's landing.
+    for (share, due, cap) in [
+        (5, true, MERGE_BYTES_CAP),
+        (5, true, 1),
+        (1, false, MERGE_BYTES_CAP),
+    ] {
+        let d = scratch(&format!("dead-open-{share}-{cap}"));
+        let mut model = Model::new();
+        let o = Options {
+            join_partitions: false,
+            l0_trigger: 64,
+            partition_bytes: Some(1 << 20),
+            publish_in_background: true,
+            merge_bytes_cap: cap,
+            ..opts()
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for r in 0..6 {
+            write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+            db.flush().unwrap();
+        }
+        assert_eq!(db.levels(), (6, 0), "premise");
+        let cold = live(&db)[2].clone();
+        drop(db);
+        // The deletes sealed with no merge planned over them.
+        let off = Options {
+            compact: false,
+            ..o.clone()
+        };
+        let mut db = Db::open(&d, off).unwrap();
+        for k in (0..600).filter(|k| k % 100 < share) {
+            db.delete(&key(k));
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        let pieces = db.levels().1;
+        assert!(pieces > 0, "premise");
+        drop(db);
+        damage(&d, &cold);
+        let mut db = Db::open(&d, o).unwrap();
+        if due {
+            crate::bytes::wait_for("the open's merges", || db.levels().1 == 1);
+            let shared = db.shared.clone();
+            crate::bytes::wait_for("the damage met", || shared.store_checks.damage().is_some());
+        }
+        for k in 0..20 {
+            db.append(&key(550 + k), b"elsewhere");
+            db.commit().unwrap_or_else(|e| panic!("commit {k}: {e}"));
+            // Taken between two turns of the segment work: what the turn
+            // before it met is posted by now.
+            drop(db.pause_segment_work().expect("a thread of its own"));
+        }
+        for round in 0..3 {
+            let said = db.settle();
+            match due {
+                true => {
+                    let e = said.expect_err("the range is due").to_string();
+                    assert!(e.contains(&cold), "round {round}: {e}");
+                }
+                false => said.unwrap_or_else(|e| panic!("round {round}: {e}")),
+            }
+        }
+        assert_eq!(db.levels(), (6, if due { 1 } else { pieces }));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Six partitions of ten keys, half of each deleted by a piece over it, and
+/// no merge begun: the landing's was refused its thread.
+fn due_and_unmerged(name: &str) -> (PathBuf, Db) {
+    let d = scratch(name);
+    let mut model = Model::new();
+    let o = Options {
+        join_partitions: false,
+        l0_trigger: 64,
+        partition_bytes: Some(1 << 20),
+        ..opts()
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    for r in 0..6 {
+        write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+        db.flush().unwrap();
+    }
+    refuse_a_merge(&db);
+    for k in (0..600).filter(|k| k % 100 < 5) {
+        db.delete(&key(k));
+    }
+    db.commit().unwrap();
+    landed(&mut db);
+    assert_eq!(db.levels(), (6, 6), "premise: due, and no merge begun");
+    (d, db)
+}
+
+/// The next merge refused its thread.
+fn refuse_a_merge(db: &Db) {
+    db.shared
+        .refuse_threads
+        .fetch_or(REFUSE_MERGE, AtomicOrdering::AcqRel);
+}
+
+/// The open's look at what is due, by hand in a store of no thread of its own.
+fn look_as_an_open(db: &mut Db) {
+    db.with_maint(|m| {
+        m.plan_at_open();
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// And a merge the open could not begin, an input of it gone from its name,
+/// refuses no commit either: the settle answers it.
+#[test]
+fn a_merge_an_open_could_not_begin_refuses_no_commit() {
+    let (d, mut db) = due_and_unmerged("dead-unbegun");
+    vault::remove_file(db.dir.join(&live(&db)[0])).unwrap();
+    look_as_an_open(&mut db);
+    assert!(!db.in_flight().1, "premise: none begun");
+    db.append(b"elsewhere", b"1");
+    db.commit().unwrap();
+    db.settle().expect_err("the range is due");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// One in flight that fails for what may pass under a flush or a settle is
+/// made again by it, and not answered as work it could not do.
+#[test]
+fn a_merge_an_open_began_that_fails_is_made_again_by_who_waits_for_it() {
+    for flush in [true, false] {
+        let (d, mut db) = due_and_unmerged(&format!("dead-again-{flush}"));
+        a_landing_that_fails(&mut db, &mut Model::new(), |db, _| look_as_an_open(db));
+        match flush {
+            true => db.flush().unwrap(),
+            false => db.settle().unwrap(),
+        }
+        assert_eq!(db.levels(), (6, 0), "flush {flush}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A settle whose merges the system refuses a thread says so each time, and
+/// the first after it is refused no more leaves nothing due.
+#[test]
+fn a_settle_whose_merges_get_no_thread_answers_it() {
+    let (d, mut db) = due_and_unmerged("dead-threads");
+    for _ in 0..3 {
+        refuse_a_merge(&db);
+        db.settle().expect_err("no thread, and the ranges due");
+    }
+    assert_eq!(db.levels(), (6, 6));
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (6, 0));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Nor is a settle `Ok` over ranges whose merge refused its output, which no
+/// plan makes again while its inputs stand (`merges_refused`).
+#[test]
+fn a_settle_over_a_merge_refused_for_good_answers_it() {
+    let (d, mut db) = due_and_unmerged("dead-refused");
+    let mut inputs = live(&db);
+    inputs.sort_unstable();
+    db.with_maint(|m| {
+        m.merges_refused.push(inputs);
+        Ok(())
+    })
+    .unwrap();
+    for _ in 0..2 {
+        db.settle().expect_err("no merge may take what is due");
+    }
+    assert_eq!(db.levels(), (6, 6));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A partition nobody writes to, damaged, among small ones that a join
 /// would take: no flush answers for it, the partitions beside it are
 /// joined, and it is refused by its name to the first write over it.

@@ -756,6 +756,7 @@ impl Maint {
             handle,
             why: self.merge_why,
             join,
+            unasked: self.unasked,
             began,
             taken,
             ended,
@@ -942,6 +943,12 @@ impl Maint {
     /// itself.
     pub(super) fn retry_failing(&mut self) {
         self.promotion_due = None;
+        self.end_the_wait();
+    }
+
+    /// The while a failed merge or promotion is kept out of the plans for
+    /// ended now (`failing`), and a failure not yet answered left to be.
+    pub(super) fn end_the_wait(&mut self) {
         let now = std::time::Instant::now();
         for f in &mut self.failing {
             f.until = now;
@@ -1062,8 +1069,10 @@ impl Maint {
             why,
             taken,
             join,
+            unasked,
             ..
         } = self.compacting.remove(i);
+        self.landed_unasked = unasked;
         self.z_cancel_inputs(&inputs);
         // The plan this landing is owed, marked before the merge is
         // counted out: a writer that waits on the merges for the pieces
@@ -1086,8 +1095,9 @@ impl Maint {
             Ok(merged) => merged,
             Err(e) => {
                 let e = self.merge_failed(inputs, &taken, e);
-                // A join nobody asked for answers nobody (`join_ranges`).
-                if join && !vault::is_sync_failure(&e) && !panicked {
+                // A merge nobody asked for answers nobody: a join
+                // (`join_ranges`), or one an open began (`unasked`).
+                if (join || unasked) && !vault::is_sync_failure(&e) && !panicked {
                     return Ok(());
                 }
                 return Err(e);

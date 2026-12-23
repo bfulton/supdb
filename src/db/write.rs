@@ -1765,7 +1765,10 @@ impl Db {
     /// and a failure of it does not fail the commit that came before it:
     /// it is kept for the next `commit`, which answers it once and commits
     /// nothing, as the first commit after a failure the segment work met
-    /// on its own does. So a store with a damaged segment that is due to be
+    /// on its own does. A merge the store's open began, or one that
+    /// followed from it, was asked for by nobody, and its failure is
+    /// answered by the settle or the flush that needs its range and by no
+    /// commit. So a store with a damaged segment that is due to be
     /// merged, and nothing else due, refuses one commit for each seal that
     /// lands. The block cache is upkeep a commit does too, and a failure of
     /// that is no commit's: the read that needs the bytes answers it. A

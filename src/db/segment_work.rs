@@ -1441,6 +1441,14 @@ pub(super) struct Maint {
     /// was due at and whether a landing's chain asked; each merge in flight
     /// keeps its own (`Merging::why`).
     pub(super) merge_why: (usize, bool),
+    /// The merges started now are the open's (`Maint::plan_at_open`) or
+    /// chained from one of them (`Maint::collect`): nobody asked for them,
+    /// so their failure is posted for no commit, which would refuse it for
+    /// a range it has nothing to do with. The settle or the flush that
+    /// meets the range answers.
+    pub(super) unasked: bool,
+    /// Whether the merge landed last was one of those.
+    pub(super) landed_unasked: bool,
     /// A plan that gave up owes another (`Maint::start_compact`): it read
     /// its due ranges before a landing it then collected, so what it would
     /// have started was planned against a store that landing rewrote. Paid
