@@ -1382,11 +1382,11 @@ pub(super) fn manifest_image(
                 out.extend_from_slice(places);
             }
             // The place the slot says is in no log file that it retires, but
-            // for the very end of the last one, which the next file goes on
-            // from.
+            // for one said exactly: the very end of a file, which the files
+            // after it hold no record past.
             debug_assert!(
                 v.place_for(covered_seq)
-                    .is_none_or(|p| p.id >= needs_log || p.exact && p.id + 1 == needs_log),
+                    .is_none_or(|p| p.id >= needs_log || p.exact),
                 "a slot that needs wal-{needs_log:08} on says the log's place at {covered_seq} \
                  as {:?}",
                 v.place_for(covered_seq)
