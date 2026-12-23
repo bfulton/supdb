@@ -2695,7 +2695,7 @@ pub struct Budget {
 /// What the model leaves for the kernel's own and the page cache's slack: a
 /// twentieth of the limit, and sixty-four mebibytes at least, or a tenth
 /// where that is less. Under 276 MiB of ten million keys written, read,
-/// scanned and deleted, the kernel held 13 MiB at most, and sixty-four left
+/// scanned and deleted, the kernel held 15 MiB at most, and sixty-four left
 /// a store that fitted read as one that did not.
 pub fn margin(limit: u64) -> u64 {
     (limit / 20).max((64 << 20).min(limit / 10))
