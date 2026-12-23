@@ -473,6 +473,9 @@ def percent(x):
 
 def perf(a, sample=run, pause=time.sleep):
     """The verdict: `run`'s, each test in the order, second sittings between."""
+    for test in a.tests:
+        if not re.fullmatch(r"[^:]+:[^:]+:\d+", test):
+            raise DidNotRun(f"{test} is no ARM:PASS:SIZE")
     new = []
     if a.suite:
         with open(beside("../src/engines.rs")) as f:
@@ -772,6 +775,8 @@ def self_test():
         assert every_test(a)[:2] == ["supdb:scan:10000", "supdb:lag:10000"]
         code, said = go(a, b, "supdb:scan:10000")
         assert code == 0 and "1 of 1 tests" in said, said
+        code, said = go(a, b, "supdb:scan:10000", "scan")
+        assert code == 2 and "scan is no ARM:PASS:SIZE" in said and "Traceback" not in said, said
         code, said = go(a, slow, "supdb:scan:10000", "supdb:lag:10000")
         assert code == 1 and "SLOWER supdb:lag:10000 scan entries_per_s -10.0%" in said, said
         # The same rate on more CPU is slower, and on less is not.
