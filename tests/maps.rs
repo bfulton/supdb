@@ -484,6 +484,34 @@ fn a_refused_shared_slab_block_refuses_a_handles_write() {
     a_refused_shared_write("shared-slab", BlockSite::SlabCell);
 }
 
+/// A snapshot's block refused by the kernel and by the allocator once, and
+/// mapped for the scan after: the store reads, seals, closes and reopens as
+/// one that was refused nothing.
+#[test]
+fn a_snapshots_block_refused_once_is_made_and_given_back() {
+    let d = common::scratch("snapshot-once");
+    let o = opts();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    puts(&mut db, 200);
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    db.refuse_blocks(BlockSite::Snapshot, 0, 2);
+    h.scan(b"", usize::MAX, kv(&mut |_, _| {}))
+        .expect_err("the premise: refused both ways");
+    let expect: Store = (0..200)
+        .map(|i| (format!("key-{i:06}").into_bytes(), vec![b"v".to_vec()]))
+        .collect();
+    assert_eq!(all(&h), expect);
+    drop(h);
+    db.flush().unwrap();
+    assert_eq!(all(&db), expect);
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(all(&db), expect);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A scan whose snapshot of the unsealed keys is refused its arena's block,
 /// mapped and then from the allocator: the scan answers the refusal, of
 /// the kernel's kind and in its words, with no snapshot made; once the
