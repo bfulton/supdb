@@ -248,7 +248,7 @@ impl Reader {
         if self.slot.is_some() {
             if census
                 && self.attn.get() != 0
-                && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LISTS) != 0
+                && self.attn_open.get() & (ATTN_ENDS | ATTN_LISTS) != 0
                 && !self.lists_stand()
             {
                 self.leave_slow();
@@ -264,7 +264,7 @@ impl Reader {
                     self.snapshot_settle(slot);
                 }
             }
-        } else if census && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0 {
+        } else if census && self.attn_open.get() & ATTN_ENDS != 0 {
             // `attn` is not asked: neither bit is open with it zero, and
             // asked in both arms it was loaded before either, an
             // instruction a read.
@@ -343,7 +343,7 @@ impl Reader {
     /// one's look is made: the state in hand, where the lists are all there
     /// is to look at.
     fn lists_looked(&self) {
-        let open = self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LISTS);
+        let open = self.attn_open.get() & (ATTN_ENDS | ATTN_LISTS);
         self.lists_at.set(if open == ATTN_LISTS {
             self.state().gen
         } else {
@@ -361,7 +361,7 @@ impl Reader {
         // SAFETY: the operation in progress holds the state pinned.
         let stand = unsafe { &*held }.gen == self.lists_at.get();
         debug_assert!(
-            !stand || self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) == 0,
+            !stand || self.attn_open.get() & ATTN_ENDS == 0,
             "an end with more than the lists to look at"
         );
         stand

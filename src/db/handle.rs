@@ -277,6 +277,10 @@ pub(super) const ATTN_OPEN: u8 = 1;
 /// behind it is removed.
 pub(super) const ATTN_PAGED: u8 = 2;
 
+/// What the end of an outermost operation has work for beside the lists
+/// (`ATTN_LISTS`): a census window that counts it, and the cache's looks.
+pub(super) const ATTN_ENDS: u8 = ATTN_COUNTING | ATTN_PAGED;
+
 /// Whether `attn` holds `ATTN_PAGED`: never in a build without the cipher
 /// (`cipher`), where no store is paged and the question folds away.
 pub(super) fn attn_paged(attn: u8) -> bool {

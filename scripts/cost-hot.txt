@@ -395,3 +395,10 @@ scan_at_probe::scans
 # open that takes flags: 26 instructions a file, in a function of its own.
 +merge: supdb::bytes::MmapBytes::open_store 0.02
 +land: supdb::bytes::MmapBytes::open_store 0.0105
+# A handle's memo is held to its cap by the bytes its buffers have, where it
+# was held by the count of its slots, thirty times the cap by arithmetic: at
+# each group it takes, one compare of the buffer's length with a page and its
+# branch. A buffer grows inside the decode, which knows no memo; told of it by
+# a word in the buffer, every read's buffer was longer and cost more.
++read_z: supdb::db::zfile::ZFile::open_group_with 2.7
++scan_z: supdb::db::zfile::ZFile::open_group_with 7.7
