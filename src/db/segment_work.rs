@@ -1845,7 +1845,8 @@ impl<T> QuietList for RetireList<T> {
 /// `Readers::read_in_flight`). Where no read stands, every list is swept
 /// once more: a read whose pin held something at the first sweep and has
 /// ended since is past it now, and a pin taken since is at an epoch past
-/// everything that waits. `hold` is a test's seam between the first sweep
+/// everything that waits, a look of a snapshot's handle among them
+/// (`Reader::reach`). `hold` is a test's seam between the first sweep
 /// and the look at the pins.
 pub(super) fn sweep_quiet_lists(
     rd: &Readers,
@@ -2047,6 +2048,21 @@ pub(super) fn write_is_out(s: &Slot, word: &crate::sync::AtomicBool) -> bool {
 /// only snapshots' pins sleeps on (`sweep_quiet_lists`).
 pub(super) fn release_and_sweep(rd: &Readers, s: &Slot, lists: &[&dyn QuietList]) {
     rd.unpin_snapshot(s);
+    sweep_waiting(rd, lists);
+}
+
+/// A snapshot taken inside an operation, at that operation's end
+/// (`Reader::snapshot_ends`): its slot moved to what the snapshot holds
+/// alone, and what waited for the operation's pin past that swept, as a
+/// release sweeps, since a quiet sweep that found it held sleeps on it.
+pub(super) fn move_and_sweep(rd: &Readers, s: &Slot, to: (u64, u64), lists: &[&dyn QuietList]) {
+    rd.move_up_at(s, to);
+    sweep_waiting(rd, lists);
+}
+
+/// Each list with anything in it swept, its length read sequentially
+/// consistent after its caller's store of a pin.
+fn sweep_waiting(rd: &Readers, lists: &[&dyn QuietList]) {
     for l in lists {
         if l.len_quiet() > 0 {
             l.sweep_past(rd);

@@ -2798,3 +2798,42 @@ fn an_insert_leaves_the_length_to_its_readers_where_the_table_says() {
         assert_eq!(m.entries.len(), 100, "lazy {lazy}: and leaves it carried");
     }
 }
+
+/// The range a read-modify-write replaces (`MemTable::rmw_shared`) is
+/// written again under a snapshot taken before its table was made, and
+/// waits for one taken after.
+#[test]
+fn a_range_a_read_modify_write_replaced_waits_for_the_snapshots_that_hold_its_table() {
+    for older in [true, false] {
+        let rd = Readers::new(false);
+        let s = rd.claim().unwrap();
+        rd.pin(s);
+        let end = rd.close_at(&rd.slots[s]);
+        let mut m = shaped(64 << 20, true);
+        m.born = end + u64::from(older);
+        rd.bump();
+        let mut l = TableLocal::default();
+        const WRITES: u64 = 20_000;
+        for n in 0..WRITES {
+            let v = [n as u8; 100];
+            let k = key(n % 8);
+            let h = m.hash(&k);
+            if n < 8 {
+                assert!(m
+                    .write_shared(&mut l, Some(&rd), h, &k, SharedWrite::Put(&v))
+                    .unwrap());
+                continue;
+            }
+            let mut old = super::OldValues::new();
+            let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &v, &mut old);
+            assert!(matches!(done, SharedRmw::Whole(true)));
+        }
+        let used = m.vals.shared_used();
+        if older {
+            assert!(used < 1 << 20, "{used} bytes for eight keys");
+        } else {
+            assert!(used as u64 > WRITES * 100, "{used} bytes, some reused");
+        }
+        rd.release(s);
+    }
+}

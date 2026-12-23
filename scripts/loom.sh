@@ -32,12 +32,18 @@
 #                     (`Readers::unpin_snapshot`): the pin of the slot's next
 #                     snapshot stands under it, and the sweep frees the state
 #                     that one loaded;
-#                     its store as it is taken away a release
-#                     (`Readers::reopen_at`): the walk loads what a sweep
-#                     that read the end still there frees; and a snapshot
-#                     with none not counted as a read in flight
-#                     (`Readers::read_in_flight`): what its walk held stands
-#                     as the thread sleeps;
+#                     and its store as it is taken away a release
+#                     (`Readers::reopen_at`): the operation loads what a
+#                     sweep that read the end still there frees;
+#   a move            the pin read after the state it is for
+#                     (`Readers::pin_past`): a retirement between the two
+#                     is tagged at the pin, and the sweep frees the state;
+#                     and the sweep after the move gone
+#                     (`move_and_sweep`): what the operation held beside
+#                     its snapshot stands with the snapshot;
+#   a look's pin      its store a release (`Readers::pin_at`): the quiet
+#                     sweep reads past a snapshot's look, whose end sweeps
+#                     nothing, and sleeps on what it holds;
 #   a stripe's hold   the reader's second reading of the lock gone
 #                     (`seq_kept`), and the writer's test for a hold taken
 #                     gone (`shared_lock`): a torn copy kept, two holds at
@@ -153,7 +159,8 @@ db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behin
 db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothing_behind
 db::loom_models::a_snapshots_end_is_gone_before_the_next_ones_pin
-db::loom_models::a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads
+db::loom_models::a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load
+db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
@@ -299,11 +306,7 @@ EOF
 red release src/db.rs db::loom_models::a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind \
   "a retired state left behind past every pin" <<'EOF'
     rd.unpin_snapshot(s);
-    for l in lists {
-        if l.len_quiet() > 0 {
-            l.sweep_past(rd);
-        }
-    }
+    sweep_waiting(rd, lists);
 =>
     rd.unpin_snapshot(s);
     let _ = lists;
@@ -326,8 +329,8 @@ red end src/db.rs db::loom_models::a_snapshots_end_is_gone_before_the_next_ones_
         pager::debug_pinned(false);
 EOF
 
-red reopen src/db.rs db::loom_models::a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads \
-  "Causality violation" <<'EOF'
+red reopen src/db.rs db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone \
+  "a pinned reader read a freed state" <<'EOF'
         s.upto.store(u64::MAX, AtomicOrdering::SeqCst);
         let _ = self.epoch.load(AtomicOrdering::SeqCst);
 =>
@@ -335,11 +338,32 @@ red reopen src/db.rs db::loom_models::a_snapshots_walk_of_what_is_replaced_in_pl
         let _ = self.epoch.load(AtomicOrdering::SeqCst);
 EOF
 
-red walks-look src/db.rs db::loom_models::a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads \
-  "a retired state left behind past every pin" <<'EOF'
-                && !(snapshot(i) && s.upto.load(AtomicOrdering::SeqCst) != u64::MAX)
+red move-pin src/db.rs db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone \
+  "a pinned reader read a freed state" <<'EOF'
+        (pin, self.epoch.load(AtomicOrdering::SeqCst))
 =>
-                && !snapshot(i)
+        let e = self.epoch.load(AtomicOrdering::SeqCst);
+        (e.max(pin), e)
+EOF
+
+red move-sweep src/db.rs db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone \
+  "left behind past the move" <<'EOF'
+    rd.move_up_at(s, to);
+    sweep_waiting(rd, lists);
+=>
+    rd.move_up_at(s, to);
+    let _ = lists;
+EOF
+
+red look-pin src/db.rs db::loom_models::a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load \
+  "a retired state left behind past every pin" <<'EOF'
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::SeqCst);
+=>
+        loop {
+            let e = self.epoch.load(AtomicOrdering::SeqCst);
+            s.epoch.store(e, AtomicOrdering::Release);
 EOF
 
 red relook src/db.rs db::loom_models::a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind \

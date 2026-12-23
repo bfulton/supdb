@@ -111,10 +111,16 @@ pub struct Reader {
     /// (`Slot::upto`): `u64::MAX` where the handle holds no snapshot, or
     /// one with no end (`Reader::pin_at`).
     pub(super) upto: std::cell::Cell<u64>,
-    /// How many of the handle's walks have that end taken away
-    /// (`Reader::reach`), one more while a move of its isolation holds a
-    /// state taken since (`Reader::move_to`).
-    pub(super) reached: std::cell::Cell<u32>,
+    /// Whether the handle looks at a word a publish replaces in place under
+    /// a pin of its own (`Reader::reach`), and the slot of that pin: claimed
+    /// at the first such look of a handle that holds a snapshot, and kept
+    /// for the handle's life.
+    pub(super) reaching: std::cell::Cell<bool>,
+    pub(super) look_slot: std::cell::Cell<Option<usize>>,
+    /// Where `moved` is a snapshot, the epoch it is pinned at and its end,
+    /// for its slot to stand at from the operation's end
+    /// (`Reader::move_to`, `Reader::snapshot_ends`).
+    pub(super) moved_pin: std::cell::Cell<Option<(u64, u64)>>,
     /// What this handle's reads are to see from here on, where its caller
     /// said so from inside one of its operations (`snapshot`, `release`,
     /// `set_isolation` in a read's callback or while a cursor stands):
@@ -654,6 +660,18 @@ impl<const N: usize> Counts<N> {
 /// address, and how many of the table's entries the handle reads.
 pub(super) type NestedOf = (u64, usize, usize);
 
+/// A scan of a snapshot's handle that takes published forms into the
+/// handle's own table (`Reader::adopts_forms`): its tick, the state and the
+/// position it reads at, and whether the published table was complete as it
+/// began, a block with no form then being a clean one.
+#[derive(Clone, Copy)]
+pub(super) struct Adopts {
+    pub(super) tick: u32,
+    pub(super) gen: u64,
+    pub(super) bound: Option<usize>,
+    pub(super) complete: bool,
+}
+
 pub(super) struct FormsState {
     /// PROTOTYPE: the block cache's table for each segment, by position
     /// in `segs`, made on first use and dropped whenever the segments
@@ -690,6 +708,9 @@ pub(super) struct FormsState {
     /// PROTOTYPE: counts scans on the block path; a block records the
     /// count when walked, and the budget sheds the block with the oldest.
     pub(super) scan_tick: std::cell::Cell<u32>,
+    /// The scan that takes published forms into this handle's own table
+    /// (`Reader::adopts_forms`).
+    pub(super) adopts: std::cell::Cell<Option<Adopts>>,
     /// PROTOTYPE: the state of the sampler that picks blocks to shed.
     pub(super) shed_seed: std::cell::Cell<u64>,
     /// PROTOTYPE: keys written since the last scan on the block path, as
@@ -965,6 +986,7 @@ impl FormsState {
             cache_bytes: std::cell::Cell::new(0),
             freed: std::cell::Cell::new(0),
             scan_tick: std::cell::Cell::new(0),
+            adopts: std::cell::Cell::new(None),
             shed_seed: std::cell::Cell::new(0x9E37_79B9_7F4A_7C15),
             pending: std::cell::RefCell::new(Vec::new()),
             pending_frozen: std::cell::RefCell::new(Vec::new()),
@@ -2128,6 +2150,9 @@ impl Drop for Reader {
             // Nor any compact page, which only a handle that counts its own
             // clears (`zfootprint_track`).
             self.own().zcpages.store(0, AtomicOrdering::Relaxed);
+            self.shared.readers.release(slot);
+        }
+        if let Some(slot) = self.look_slot.get() {
             self.shared.readers.release(slot);
         }
     }

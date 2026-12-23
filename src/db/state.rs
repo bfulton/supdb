@@ -1,5 +1,33 @@
 //! The one state a reader takes, the structures the writer and the segment work
 //! share, and the lists that free what a state replaced.
+//!
+//! A thing is kept while somebody can still reach it, in three steps, each of
+//! which takes the epoch on by one or reads it, sequentially consistent
+//! (`loom_models` explores them):
+//!
+//! 1. *Published.* The epoch is taken before the publish (`Readers::birth`):
+//!    whoever finds the thing reads the epoch after that at no less. So a
+//!    snapshot, which reads the epoch once its state is loaded, ends no
+//!    sooner than anything it can reach was born
+//!    (`a_snapshots_end_is_gone_before_the_next_ones_pin`).
+//! 2. *Retired.* The epoch is taken once the thing is replaced
+//!    (`retire_in`): a pin at that epoch or later finds what replaced it. So
+//!    a sweep frees what no pin from before it reaches, by the pin's epoch
+//!    and, where it has one, its end
+//!    (`a_pin_holds_what_it_read_past_a_publish`).
+//! 3. *Swept.* By whoever retires it, by an engine thread's operation and a
+//!    snapshot's release at their end
+//!    (`a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind`),
+//!    and by the thread that goes quiet last, which waits out the reads that
+//!    sweep nothing (`sweep_quiet_lists`,
+//!    `a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind`).
+//!
+//! What a word names that is replaced in place in a state that stands has no
+//! epoch a snapshot could compare (`REACHED_OPEN`): a snapshot's handle looks
+//! at it under a second pin, as any read
+//! (`a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load`),
+//! and moved inside an operation it loads its next state with no end
+//! (`a_snapshot_taken_inside_an_operation_holds_its_own_state_alone`).
 
 use super::*;
 
@@ -1768,14 +1796,29 @@ pub(super) struct RetiredSnap(pub(super) *const Snapshot);
 /// A form file taken out of its segment's cell (`zfile::ZCell::take`), as
 /// `RetiredForm`: dropping it frees the form file and its mapping, past every
 /// reader that could have loaded the pointer.
-pub(super) struct RetiredZ(pub(super) *mut zfile::ZFile);
+pub(super) struct RetiredZ {
+    pub(super) z: *mut zfile::ZFile,
+    /// The segment it was attached to (`SegBlob::id`), where its file was
+    /// left on disk under its name for the way back (`Maint::z_hot_back`),
+    /// which takes this one again while it waits (`RetireList::take_back`).
+    pub(super) back: Option<u64>,
+}
+
+impl RetiredZ {
+    /// The form file's address, the list's hold of it given up: for its
+    /// segment's cell again, where a reader that still walks it from
+    /// before it was taken out finds it where it was.
+    pub(super) fn into_raw(self) -> *mut zfile::ZFile {
+        std::mem::ManuallyDrop::new(self).z
+    }
+}
 
 impl Drop for RetiredZ {
     fn drop(&mut self) {
         // SAFETY: from `Box::into_raw` in `ZCell::install`, taken out of
         // the cell once by `take`, and the sweep drops it past every pinned
         // reader.
-        drop(unsafe { Box::from_raw(self.0) });
+        drop(unsafe { Box::from_raw(self.z) });
     }
 }
 
@@ -1788,6 +1831,9 @@ impl Drop for RetiredZ {
 pub(super) struct HeadsBuf {
     pub(super) p: *mut u8,
     pub(super) len: usize,
+    /// The segment they are of (`SegBlob::id`), which takes them again
+    /// while they wait (`RetireList::take_back`).
+    pub(super) of: u64,
 }
 
 // SAFETY: plain bytes, written once before the address is published and
@@ -1908,10 +1954,9 @@ mod heads_left_raw_tests {
 /// thread every landing goes through.
 pub(super) const HEADS_A_LOOK: usize = 4;
 
-/// `RetireNode::born` of what a snapshot reaches only while its pin has no
-/// end (`Reader::reach`): a published form, a published scan snapshot. The
-/// slot it stood in is read then alone, so a snapshot between its walks
-/// holds none, whenever each was published.
+/// `RetireNode::born` of what a snapshot's own pin never holds, whenever it
+/// was published: a published form, a published scan snapshot. The slot it
+/// stood in is looked at only under a pin with no end (`Reader::reach`).
 pub(super) const REACHED_OPEN: u64 = u64::MAX;
 
 /// What a sweep asks of the pins: the reader table (`Readers`), or a
@@ -1984,6 +2029,10 @@ pub(super) struct RetireList<T> {
     /// and take weakened fail it (`scripts/loom.sh`'s red input
     /// `later-sweep`).
     pub(super) asks: crate::sync::AtomicU64,
+    /// Told of an item a sweep finds no pin holds but snapshots' with an
+    /// end (`Pins::ended`): what a snapshot does not read of it is given up
+    /// there (`RetireList::of_states`).
+    pub(super) alone: fn(&T),
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2017,14 +2066,27 @@ pub(super) struct RetireNode<T> {
     pub(super) by: (usize, u64),
     /// Whether that pin stood at the look of the sweep in progress.
     pub(super) stood: bool,
-    /// Never read: held to be dropped.
+    /// Held to be dropped, or taken back (`RetireList::take_back`).
     pub(super) _item: T,
     pub(super) next: *mut RetireNode<T>,
+}
+
+impl RetireList<Box<State>> {
+    /// The replaced states' list. One held by snapshots alone gives up the
+    /// tables it lists for the upkeep's look (`State::replaced`), which an
+    /// operation of the writer or its upkeep reads, under a pin with no
+    /// end, and no snapshot does.
+    pub(super) fn of_states() -> RetireList<Box<State>> {
+        let mut l = RetireList::new();
+        l.alone = |st: &Box<State>| st.replaced().clear();
+        l
+    }
 }
 
 impl<T> RetireList<T> {
     pub(super) fn new() -> RetireList<T> {
         RetireList {
+            alone: |_| {},
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
@@ -2085,6 +2147,38 @@ impl<T> RetireList<T> {
             }
         }
         self.splice(first, last);
+    }
+
+    /// An item that waits here and that `want` says is wanted again, taken
+    /// out for its caller to publish as it was: what a held snapshot keeps
+    /// serves again, where a second beside it would wait for the snapshot
+    /// in its turn. The readers that held it hold it still, and it is
+    /// retired again at a later epoch than before. The list is swept after,
+    /// since a sweep that came while it was in these hands left its part
+    /// (`asks`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn take_back(&self, pins: &impl PinTable, want: impl Fn(&T) -> bool) -> Option<T> {
+        if self.len() == 0 {
+            return None;
+        }
+        let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
+        let mut found = None;
+        while !p.is_null() {
+            // SAFETY: taken off the list by the swap, so this call's alone.
+            let next = unsafe { (*p).next };
+            // SAFETY: as above.
+            if found.is_none() && want(unsafe { &(*p)._item }) {
+                // SAFETY: made by `push`, and in nobody else's hands.
+                found = Some(unsafe { Box::from_raw(p) }._item);
+                self.len.fetch_sub(1, AtomicOrdering::Relaxed);
+            } else {
+                self.splice(p, p);
+            }
+            p = next;
+        }
+        self.sweep(pins);
+        found
     }
 
     /// `item`, published at `born` or after it, which no reader pinned at
@@ -2194,7 +2288,13 @@ impl<T> RetireList<T> {
                 // What was found is of the items not held already: where a
                 // pin below them all answered, it names no other.
                 let by = match &found {
-                    Some(found) if !n.stood => found.holds(n.born, n.epoch),
+                    Some(found) if !n.stood => {
+                        let by = found.holds(n.born, n.epoch);
+                        if by.is_some() && found.ended(n.epoch) {
+                            (self.alone)(&n._item);
+                        }
+                        by
+                    }
                     _ => Some(n.by),
                 };
                 match by {

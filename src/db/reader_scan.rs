@@ -108,20 +108,56 @@ impl Reader {
         self.shared.resume_forms.store(on, AtomicOrdering::Relaxed);
     }
 
-    /// `scan_blocks` of a snapshot's handle over the published forms, each
-    /// of which may be published past the snapshot's end: made again with
-    /// the end taken away for as long as the walk goes on (`reach`).
+    /// A scan of a snapshot's handle finds the published forms at its
+    /// position: from here to its end it takes each block's into its own
+    /// table where it would build one (`adopt_form`), and walks its own
+    /// table alone, so that no callback runs with a published form in hand
+    /// for a pin to hold. False, for the walk to take none in place.
     #[cold]
     #[inline(never)]
-    fn scan_blocks_reaching<F: FnMut(&[u8], &[u8])>(
-        &self,
-        from: &[u8],
-        limit: usize,
-        unsealed: &Snapshot,
-        f: &mut F,
-    ) -> Result<usize> {
+    fn adopts_forms(&self, st: &State) -> bool {
+        let fs = self.fs();
+        fs.adopts.set(Some(Adopts {
+            tick: fs.scan_tick.get(),
+            gen: st.gen,
+            bound: self.forms_bound(),
+            complete: st.forms_complete.load(AtomicOrdering::Acquire),
+        }));
+        false
+    }
+
+    /// What `adopts_forms` said of the scan in progress, where it said it:
+    /// not of a scan made inside it or around it, whose view may be another.
+    fn adopting(&self) -> Option<Adopts> {
+        let fs = self.fs();
+        fs.adopts.get().filter(|a| {
+            a.tick == fs.scan_tick.get()
+                && a.gen == self.state().gen
+                && a.bound == self.forms_bound()
+        })
+    }
+
+    /// Block `b` of partition `p` as published, for a scan `adopts_forms`
+    /// is said of: the form's own `Arc`, taken under a look's pin
+    /// (`reach`), or the clean form where the table is complete and holds
+    /// none. None where the block is the handle's own to build: another
+    /// scan's, a form past the handle's position, or a wide one, which
+    /// names what its maker holds.
+    pub(super) fn adopt_form(&self, p: usize, b: usize) -> Option<std::sync::Arc<Cached>> {
+        let Adopts {
+            bound, complete, ..
+        } = self.adopting()?;
+        let bound = bound?;
         let _reach = self.reach();
-        self.scan_blocks(from, limit, unsealed, f)
+        let at = self.state().forms.get(p)?.get(b)?;
+        let e = at.load(AtomicOrdering::Acquire);
+        if e.is_null() {
+            return complete.then(|| self.fs().clean.clone());
+        }
+        // SAFETY: loaded under the look's pin, and a form replaced in its
+        // slot is freed only past every reader pinned then.
+        let e = unsafe { &*e };
+        (e.at <= bound && !matches!(*e.form, Cached::Wide(_))).then(|| e.form.clone())
     }
 
     /// PROTOTYPE: the scan over partitions and everything above them,
@@ -196,7 +232,7 @@ impl Reader {
                 }
             }
         }
-        let canonical = self.opts.commit_forms()
+        let mut canonical = self.opts.commit_forms()
             && self
                 .forms_bound()
                 .is_some_and(|n| st.forms_at.load(AtomicOrdering::Acquire) == n);
@@ -205,10 +241,10 @@ impl Reader {
                 Some(_) => {
                     let s = self.own();
                     if canonical {
-                        if !self.reaches() {
-                            return self.scan_blocks_reaching(from, limit, unsealed, f);
-                        }
                         s.hit.fetch_add(1, AtomicOrdering::Relaxed);
+                        if !self.reaches() {
+                            canonical = self.adopts_forms(st);
+                        }
                     }
                     s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                 }
@@ -685,7 +721,8 @@ impl Reader {
                 if resumed {
                     self.count_takes(takes);
                     self.fs().window_resumes.add(0, 1);
-                    self.fs().walk_cut.set(1 | (u8::from(canonical) << 1));
+                    let hit = canonical || self.adopting().is_some();
+                    self.fs().walk_cut.set(1 | (u8::from(hit) << 1));
                     return Ok(seen | WALK_CUT);
                 }
                 b += 1;

@@ -2186,6 +2186,8 @@ impl Db {
         if !publish_over(&shared.state, cur_p, p) {
             return false;
         }
+        #[cfg(test)]
+        super::reader_enter::after_publish();
         if let Some(keep) = Db::replaced_from(opts, shared) {
             // SAFETY: just published by this call, whose caller is pinned.
             unsafe { &*p }.drop_replaced_before(keep.from);

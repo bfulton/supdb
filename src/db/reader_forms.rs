@@ -5255,7 +5255,9 @@ impl Reader {
     /// the kernel where the store is out of core (`Reader::blocks_willneed`),
     /// the
     /// form materialized from the sources and the snapshot, counted by its
-    /// kind, and its bytes listed and shed against the budget.
+    /// kind, and its bytes listed and shed against the budget. In a
+    /// snapshot's scan at the published forms' position, the published one
+    /// in its place (`Reader::adopt_form`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_slot(
         &self,
@@ -5268,6 +5270,14 @@ impl Reader {
         unsealed: &Snapshot,
     ) -> Result<()> {
         let seg = src.seg;
+        if let Some(form) = self.adopt_form(pi, b) {
+            self.count_takes(1);
+            let bytes = self.fbytes(&form);
+            table.slots[b] = Some(form);
+            self.list_built_bytes(pi, b, table, bytes);
+            self.shed(pi, b, table);
+            return Ok(());
+        }
         let lo = b * CACHE_BLOCK;
         let hi = ((b + 1) * CACHE_BLOCK).min(seg.blob.keys());
         if self.blocks_willneed(seg) {

@@ -22,11 +22,11 @@
 //! memory.
 
 use super::{
-    asleep_seen, close_to_writes, look_lives, look_stands, publish_over, put_where_empty,
-    raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
-    seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists, take_waiting,
-    write_begins, write_is_out, write_nests, write_reads_closed, QuietEnd, QuietList, Readers,
-    RetireList, REACHED_OPEN,
+    asleep_seen, close_to_writes, look_lives, look_stands, move_and_sweep, publish_over,
+    put_where_empty, raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin,
+    seq_kept, seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists,
+    take_waiting, write_begins, write_is_out, write_nests, write_reads_closed, QuietEnd, QuietList,
+    Readers, RetireList, REACHED_OPEN,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -227,19 +227,42 @@ impl World {
         self.release(slot);
     }
 
-    /// A snapshot's walk of what is replaced in place in the state it holds
-    /// (`Reader::reach`): the end taken away, the word loaded and what it
-    /// named read, and the end put back, the snapshot standing on. The
-    /// model's one pointer is that word here, so the snapshot loads nothing
-    /// by it as it is taken.
-    fn snapshot_walk(&self, slot: usize) {
-        let s = &self.readers.slots[slot];
+    /// A snapshot and two looks of its handle at a word that is replaced in
+    /// place in the state it holds (`Reader::reach`): each a pin of the
+    /// slot `look`, the word loaded and what it named read, and the unpin,
+    /// the snapshot standing on. The model's one pointer is that word here,
+    /// so the snapshot loads nothing by it as it is taken.
+    fn snapshot_looks(&self, slot: usize, look: usize) {
         self.readers.pin(slot);
-        let end = self.readers.close_at(s);
+        self.readers.close_at(&self.readers.slots[slot]);
         self.snapshots[slot].store(true, SeqCst);
-        self.readers.reopen_at(s);
-        read(self.state.load(Acquire));
-        self.readers.reclose_at(s, end);
+        self.handle_read(look);
+        self.handle_read(look);
+    }
+
+    /// A handle's operation that takes a snapshot inside itself, over no
+    /// snapshot or, `under` one, over the one it began under: the state it
+    /// walks taken, the end taken away where there is one, the state the
+    /// snapshot is of loaded between the two reads of the epoch
+    /// (`Reader::move_to`), both read, and at the operation's end the slot
+    /// moved to the snapshot (`Reader::snapshot_ends`), which stands on.
+    fn snapshot_inside(&self, slot: usize, under: bool) {
+        let (rd, s) = (&self.readers, &self.readers.slots[slot]);
+        rd.pin(slot);
+        let walked = self.state.load(Acquire);
+        if under {
+            rd.close_at(s);
+            self.snapshots[slot].store(true, SeqCst);
+            rd.reopen_at(s);
+        }
+        let pin = rd.pin_ahead();
+        let taken = self.state.load(Acquire);
+        let to = rd.pin_past(pin);
+        read(walked);
+        let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
+        move_and_sweep(rd, s, to, &lists);
+        self.snapshots[slot].store(true, SeqCst);
+        read(taken);
     }
 
     fn release(&self, slot: usize) {
@@ -412,26 +435,52 @@ fn a_snapshots_end_is_gone_before_the_next_ones_pin() {
     });
 }
 
-/// A snapshot's walk of a word a publish replaces in place, published past
-/// the snapshot's end: the end is taken away before the word is loaded
-/// (`Readers::reopen_at`), so that either the sweep of what was replaced
-/// finds a pin with no end, or the walk loads what replaced it. And what
-/// the walk held is freed though the walk's end sweeps nothing and the
-/// snapshot stands on: the quiet sweep counts a snapshot with no end as a
-/// read in flight (`Readers::read_in_flight`).
+/// A snapshot's looks at a word a publish replaces in place, published past
+/// the snapshot's end: each under a pin of its own, at the epoch as it
+/// stands, so that either the sweep of what was replaced finds that pin, or
+/// the look loads what replaced it. And what a look held is freed though
+/// its end sweeps nothing, the handle looks again and the snapshot stands
+/// on: a look begun since the quiet sweep did holds nothing that waits.
 #[test]
-fn a_snapshots_walk_of_what_is_replaced_in_place_holds_what_it_loads() {
-    model(3, || {
-        let w = World::new(2);
-        let (rs, ws) = (w.claim(), w.claim());
+fn a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load() {
+    model(2, || {
+        let w = World::new(3);
+        let (rs, ls, ws) = (w.claim(), w.claim(), w.claim());
         let r = w.clone();
-        let reader = loom::thread::spawn(move || r.snapshot_walk(rs));
+        let reader = loom::thread::spawn(move || r.snapshot_looks(rs, ls));
         w.publish_form(ws);
         w.quiet();
         reader.join().unwrap();
         w.settled(1);
         w.release(rs);
     });
+}
+
+/// A snapshot taken inside an operation of its handle's holds the state it
+/// loaded from that load on, through the operation's end, which moves the
+/// slot's pin and its end to the snapshot's; and what the operation alone
+/// held is freed there though the snapshot stands on.
+#[test]
+fn a_snapshot_taken_inside_an_operation_holds_its_own_state_alone() {
+    for under in [false, true] {
+        model(2, move || {
+            let w = World::new(2);
+            let (rs, ws) = (w.claim(), w.claim());
+            let r = w.clone();
+            let reader = loom::thread::spawn(move || r.snapshot_inside(rs, under));
+            w.publish(ws);
+            w.publish(ws);
+            w.quiet();
+            reader.join().unwrap();
+            // The snapshot's words hold all that waits: a sweep with nobody
+            // else about frees nothing.
+            let waits = w.retired.len();
+            w.retired.sweep(&w.readers);
+            assert_eq!(w.retired.len(), waits, "left behind past the move");
+            w.release(rs);
+            w.settled(2);
+        });
+    }
 }
 
 /// A handle's read against a retirement to a list no leave sweeps, pushed

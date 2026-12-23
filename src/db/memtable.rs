@@ -3490,6 +3490,12 @@ impl Pins {
             .map(|&(epoch, _, at)| (at, epoch))
     }
 
+    /// Whether no pin without an end holds what was retired at `retired`.
+    #[inline]
+    pub(super) fn ended(&self, retired: u64) -> bool {
+        self.oldest >= retired
+    }
+
     /// The lowest epoch pinned that reaches what was published at `born`.
     pub(super) fn oldest_reaching(&self, born: u64) -> u64 {
         self.closed
@@ -3564,8 +3570,9 @@ pub(super) struct Slot {
     /// which pins first and loads what it walks after, so that what it
     /// holds may be published past the epoch it is pinned at. A snapshot
     /// loads its state once, and sets this to the epoch after the load
-    /// (`Readers::close_at`); where it follows a word that is replaced in
-    /// place in what it holds, it takes the end away first
+    /// (`Readers::close_at`); a word that is replaced in place in what it
+    /// holds it looks at under another slot's pin (`Reader::reach`), and
+    /// where it is moved inside an operation it takes the end away first
     /// (`Readers::reopen_at`).
     pub(super) upto: crate::sync::AtomicU64,
     /// The handle's statistics, on this line rather than on the store's
@@ -4146,24 +4153,40 @@ impl Readers {
         e
     }
 
-    /// The end of what `s`'s pin holds taken away, before its reader loads
-    /// a pointer that may have been published past it. By the pin's own
-    /// protocol: the store, and the epoch read after it. Where that reads
-    /// the epoch from before a retirement's bump, the store came before
-    /// the sweep's read of it, and the sweep finds a pin with no end; where
-    /// it reads the bump, what the bump retired was replaced already, and
-    /// the loads after find what replaced it. The pin itself stands
-    /// throughout, at an epoch no later than any of this.
+    /// The end of what `s`'s pin holds taken away, before its reader, inside
+    /// an operation, loads a state that may have been published past it
+    /// (`Reader::move_to`). By the pin's own protocol: the store, and the
+    /// epoch read after it. Where that reads the epoch from before a
+    /// retirement's bump, the store came before the sweep's read of it, and
+    /// the sweep finds a pin with no end; where it reads the bump, what the
+    /// bump retired was replaced already, and the load after finds what
+    /// replaced it. The pin itself stands throughout, at an epoch no later
+    /// than any of this.
     pub(super) fn reopen_at(&self, s: &Slot) {
         s.upto.store(u64::MAX, AtomicOrdering::SeqCst);
         let _ = self.epoch.load(AtomicOrdering::SeqCst);
     }
 
-    /// The end put back at `to`, once the reader holds nothing it loaded
-    /// since `reopen_at`: a release, which the sweep that reads it
-    /// synchronizes with before it frees.
-    pub(super) fn reclose_at(&self, s: &Slot, to: u64) {
-        s.upto.store(to, AtomicOrdering::SeqCst);
+    /// The epoch a state about to be loaded is to be pinned at
+    /// (`move_up_at`): read before the load, so that whatever retires the
+    /// state is tagged past it.
+    pub(super) fn pin_ahead(&self) -> u64 {
+        self.epoch.load(AtomicOrdering::SeqCst)
+    }
+
+    /// `pin`, and the end of what a snapshot of the state loaded since
+    /// `pin_ahead` holds, read after the load as `close_at` reads it.
+    pub(super) fn pin_past(&self, pin: u64) -> (u64, u64) {
+        (pin, self.epoch.load(AtomicOrdering::SeqCst))
+    }
+
+    /// `s`, pinned from no later than `pin` and with no end, made the pin of
+    /// a snapshot alone. Two stores, and whichever of the words a sweep
+    /// finds moved, what it reads holds all the snapshot reaches: the old
+    /// epoch is before the new one, and no end is past every end.
+    pub(super) fn move_up_at(&self, s: &Slot, (pin, upto): (u64, u64)) {
+        s.upto.store(upto, AtomicOrdering::SeqCst);
+        s.epoch.store(pin, AtomicOrdering::SeqCst);
     }
 
     /// Whether the pin a sweep found holding an item published at `born`
@@ -4529,9 +4552,9 @@ impl Readers {
     /// `snapshot` saying of a slot whether its pin is (`WriteCount`'s
     /// flag, set after a snapshot's pin and cleared before its unpin): a
     /// read in flight that may hold something retired before `below`. A
-    /// snapshot's pin with no end (`Readers::reopen_at`) is a read in
-    /// flight too: what it holds past the snapshot's own is let go at the
-    /// read's end, which sweeps nothing. Its
+    /// snapshot's is none though it has no end (`Readers::reopen_at`): the
+    /// operation that took it away sweeps at its own (`move_and_sweep`,
+    /// `release_and_sweep`). Its
     /// reads of the pins are sequentially consistent, after the push of
     /// everything it looks past (`RetireList::push`): the other half of the
     /// pair a snapshot's release makes (`Readers::unpin_snapshot`). What
@@ -4548,10 +4571,7 @@ impl Readers {
     pub(super) fn read_in_flight(&self, below: u64, snapshot: impl Fn(usize) -> bool) -> bool {
         self.slots.iter().enumerate().any(|(i, s)| {
             let e = s.epoch.load(AtomicOrdering::SeqCst);
-            e != 0
-                && e != u64::MAX
-                && e < below
-                && !(snapshot(i) && s.upto.load(AtomicOrdering::SeqCst) != u64::MAX)
+            e != 0 && e != u64::MAX && e < below && !snapshot(i)
         })
     }
 }

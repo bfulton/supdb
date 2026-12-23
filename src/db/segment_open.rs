@@ -17,14 +17,28 @@ impl Seg {
     /// from there from here on (`Options::heads_owned`): whether this call
     /// made the copy. The mapping's pages are asked for whole first, since
     /// the copy reads every one and the mapping is advised for seeks.
-    /// A test's refusal (`blocks::Refusal`), the store's, is asked first.
-    pub(super) fn own_heads(&self, refusal: Option<&blocks::Refusal>) -> bool {
+    /// The copy given up before, where a snapshot has kept it since, is
+    /// taken again in the place of a new one (`RetireList::take_back`). A
+    /// test's refusal (`blocks::Refusal`), the store's, is asked first.
+    pub(super) fn own_heads(&self, shared: &Shared) -> bool {
+        let refusal = shared.block_pool.as_deref().map(|p| &p.refusal);
         if self.ord.is_empty() {
             return false;
         }
         let mut held = self.heads.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() {
             return false;
+        }
+        let of = self.blob.id();
+        if let Some(buf) = shared
+            .retired_heads
+            .take_back(&shared.readers, |b| b.of == of)
+        {
+            // SAFETY: a copy made whole below for this index, freed as one
+            // made now is.
+            unsafe { self.ord.set_heads(buf.p) };
+            *held = Some(buf);
+            return true;
         }
         self.ord.willneed_heads_all();
         // A mapping read by the piece has no heads to copy: its reads go
@@ -47,7 +61,11 @@ impl Seg {
         // SAFETY: the copy is whole, and it is freed with the segment or
         // through the epoch by whoever takes it out (`disown_heads`).
         unsafe { self.ord.set_heads(p) };
-        *held = Some(HeadsBuf { p, len: src.len() });
+        *held = Some(HeadsBuf {
+            p,
+            len: src.len(),
+            of,
+        });
         true
     }
 

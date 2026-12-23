@@ -66,8 +66,9 @@ fn a_pin_holds_what_it_stood_between_the_ends_of() {
                     "{what}: {born}..{retired}"
                 );
                 assert_eq!(rd.oldest_reaching(born), 10, "{what}");
-                // And lets it go once the end is back.
-                rd.reclose_at(&rd.slots[s], end);
+                // And lets it go once an end is set: a snapshot's, moved to
+                // by the operation that took the first away.
+                rd.move_up_at(&rd.slots[s], (10, end));
                 assert_eq!(
                     held(&open, &rd),
                     usize::from(reaches),
@@ -194,10 +195,7 @@ fn a_segments_form_file_waits_for_the_snapshots_that_hold_the_segment() {
     assert!(z_take_cell(&sh, &old, false), "premise: a form file");
     assert_eq!(sh.retired_z.len(), 1, "the snapshot holds the segment");
 
-    assert!(
-        new.own_heads(None) && old.own_heads(None),
-        "premise: copies"
-    );
+    assert!(new.own_heads(&sh) && old.own_heads(&sh), "premise: copies");
     assert!(heads_retire(&sh, &new));
     sh.retired_heads.sweep(&sh.readers);
     assert_eq!(sh.retired_heads.len(), 0);
@@ -245,7 +243,6 @@ fn a_move_inside_a_snapshots_scan_holds_what_it_moves_to() {
                 if !release {
                     r.snapshot();
                 }
-                assert!(r.reaches(), "no end while the move stands");
                 assert_eq!(r.own().upto.load(AtomicOrdering::SeqCst), u64::MAX);
                 // What the handle moved to is replaced under it.
                 let mut db = db.borrow_mut();
@@ -266,7 +263,7 @@ fn a_move_inside_a_snapshots_scan_holds_what_it_moves_to() {
         })
         .unwrap();
         assert_eq!(n, 4000);
-        assert_eq!(r.reached.get(), 0);
+        assert!(!r.reaching.get());
         assert_eq!(r.own().upto.load(AtomicOrdering::SeqCst), r.upto.get());
         if release {
             assert_eq!(r.upto.get(), u64::MAX);
@@ -452,11 +449,11 @@ fn a_landings_live_table_is_stamped() {
 }
 
 /// A snapshot's scans follow what a publish replaces in place in the state
-/// it holds only with its end taken away, which each load of one asserts:
-/// the published forms a scan walks, and the look for the seal's snapshot
-/// of the frozen table. Its end is back after each.
+/// it holds only under a look's pin, which each load of one asserts: the
+/// published forms a scan takes, and the look for the seal's snapshot of
+/// the frozen table. Its own end stands throughout.
 #[test]
-fn a_snapshots_scans_take_its_end_away_for_what_is_replaced_in_place() {
+fn a_snapshots_scans_look_at_what_is_replaced_in_place_and_keep_its_end() {
     let (dir, mut db) = fixture("ends-scan", Options::default());
     fill(&mut db, 1);
     sees(&db, 1);
@@ -555,4 +552,669 @@ fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn inline() -> Options {
+    Options {
+        upkeep: Upkeep::Inline,
+        publish_in_background: false,
+        ..Options::default()
+    }
+}
+
+/// What a snapshot's handle holds was published no later than its end.
+fn ends_past_what_it_loads(r: &Reader, what: &str) {
+    let (st, end) = (r.state(), r.upto.get());
+    assert!(
+        st.born <= end,
+        "{what}: the state's {} past the end {end}",
+        st.born
+    );
+    assert!(
+        st.mem.born <= end,
+        "{what}: the table's {} past the end {end}",
+        st.mem.born
+    );
+    for s in &st.segs {
+        let born = s.born.load(AtomicOrdering::Relaxed);
+        assert!(born <= end, "{what}: a segment's {born} past the end {end}");
+    }
+}
+
+/// A snapshot taken the moment a state is published, before anything else
+/// its publisher does.
+#[test]
+fn a_snapshot_at_each_publish_ends_past_what_it_loads() {
+    let (dir, mut db) = fixture("snapshot-ends-publish", inline());
+    let r = std::rc::Rc::new(db.reader().unwrap());
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (h, n) = (r.clone(), seen.clone());
+    super::reader_enter::AFTER_PUBLISH.with(|b| {
+        *b.borrow_mut() = Some(Box::new(move || {
+            if n.get() > 0 {
+                ends_past_what_it_loads(&h, "at a publish");
+            }
+            h.release();
+            h.snapshot();
+            n.set(n.get() + 1);
+        }))
+    });
+    for round in 1..=4 {
+        fill(&mut db, round);
+        ends_past_what_it_loads(&r, "after a round");
+    }
+    super::reader_enter::AFTER_PUBLISH.with(|b| *b.borrow_mut() = None);
+    assert!(seen.get() >= 8, "premise: {} publishes", seen.get());
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A state published while a snapshot is being taken, right before it
+/// loads its state, is one the snapshot's end is past: the end read any
+/// earlier is short of it.
+#[test]
+fn a_state_published_as_a_snapshot_is_taken_is_held() {
+    let (dir, mut db) = fixture("snapshot-ends-between", inline());
+    fill(&mut db, 1);
+    let r = db.reader().unwrap();
+    let db = std::rc::Rc::new(std::cell::RefCell::new(db));
+    let d = db.clone();
+    super::reader_enter::BEFORE_LOAD
+        .with(|b| *b.borrow_mut() = Some(Box::new(move || fill(&mut d.borrow_mut(), 2))));
+    r.snapshot();
+    ends_past_what_it_loads(&r, "a snapshot");
+    sees(&r, 2);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An item a snapshot holds, in a list with one a read holds: the sweep
+/// that the remembered pin answers for the second leaves the first.
+#[test]
+fn a_sweep_answered_by_a_reads_pin_leaves_what_a_snapshot_holds() {
+    let rd = Readers::new(false);
+    let (s, o) = (rd.claim().unwrap(), rd.claim().unwrap());
+    rd.bump();
+    rd.pin(s);
+    rd.close_at(&rd.slots[s]);
+    let list = RetireList::new();
+    list.push(0, rd.bump(), 0);
+    assert_eq!(held(&list, &rd), 1, "the snapshot's");
+    rd.bump();
+    rd.pin(o);
+    list.push(REACHED_OPEN, rd.bump(), 1);
+    assert_eq!(held(&list, &rd), 2, "the snapshot's and the read's");
+    list.push(REACHED_OPEN, rd.bump(), 2);
+    assert_eq!(held(&list, &rd), 3, "answered by the read's pin");
+    rd.unpin(o);
+    assert_eq!(held(&list, &rd), 1, "the snapshot's");
+    rd.release(s);
+    assert_eq!(held(&list, &rd), 0);
+}
+
+/// A handle that held a snapshot and released it: its next reads' pins
+/// have no end, so that what a publish replaces under one waits for it.
+#[test]
+fn a_read_after_a_release_is_held_whole() {
+    let (dir, mut db) = fixture("snapshot-ends-after-release", inline());
+    fill(&mut db, 1);
+    let r = db.reader().unwrap();
+    r.snapshot();
+    r.release();
+    let end = r.own().upto.load(AtomicOrdering::SeqCst);
+    fill(&mut db, 2);
+    let db = std::cell::RefCell::new(db);
+    let mut n = 0;
+    let mut waits = 0;
+    r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {
+        if n == 10 {
+            let mut db = db.borrow_mut();
+            assert_eq!(db.retired_states(), 0, "premise: nothing waits");
+            fill(&mut db, 3);
+            waits = db.retired_states();
+        }
+        n += 1;
+    })
+    .unwrap();
+    assert!(waits > 0, "the state under the scan was freed (end {end})");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lists' lengths after a sweep of each: what somebody still reaches.
+fn waits(sh: &Shared) -> [usize; 5] {
+    for l in sh.quiet_lists() {
+        l.sweep_past(&sh.readers);
+    }
+    sh.quiet_lists().map(|l| l.len_quiet())
+}
+
+/// A store whose scans publish its forms, round 1 in it.
+fn published(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
+    let (dir, mut db) = fixture(name, opts);
+    fill(&mut db, 1);
+    sees(&db, 1);
+    db.put(&5u32.to_be_bytes(), &[1; 100]);
+    db.commit().unwrap();
+    sees(&db, 1);
+    (dir, db)
+}
+
+/// A scan of a snapshot holds nothing of the published forms while its
+/// callback runs: what the store replaces meanwhile is kept as beside a
+/// snapshot that reads nothing, and the scan answers its own state to its
+/// end, a scan inside it with it.
+#[test]
+fn a_snapshots_scan_keeps_no_more_than_the_snapshot() {
+    let mut kept = Vec::new();
+    for how in ["at rest", "a scan", "a scan with one inside"] {
+        let (dir, db) = published("snapshot-ends-scan-holds", inline());
+        let r = db.reader().unwrap();
+        r.snapshot();
+        let sh = db.shared.clone();
+        let db = std::cell::RefCell::new(db);
+        let mut most = [0; 5];
+        let mut rewrite = || {
+            for round in 2..8 {
+                let mut db = db.borrow_mut();
+                fill(&mut db, round);
+                sees(&db, round);
+                db.put(&5u32.to_be_bytes(), &[round; 100]);
+                db.commit().unwrap();
+                sees(&db, round);
+                for (m, w) in most.iter_mut().zip(waits(&sh)) {
+                    *m = (*m).max(w);
+                }
+            }
+        };
+        if how == "at rest" {
+            rewrite();
+        } else {
+            let (hit, takes) = (&r.own().hit, &r.own().takes);
+            let before = [hit, takes].map(|c| c.load(AtomicOrdering::Relaxed));
+            let mut n = 0;
+            r.scan(b"", usize::MAX, |_: &[u8], v: &[u8]| {
+                assert_eq!(v, [1; 100]);
+                if n == 10 {
+                    if how == "a scan with one inside" {
+                        sees(&r, 1);
+                    }
+                    rewrite();
+                }
+                n += 1;
+            })
+            .unwrap();
+            assert_eq!(n, 4000);
+            let after = [hit, takes].map(|c| c.load(AtomicOrdering::Relaxed));
+            assert!(
+                after[0] > before[0] && after[1] > before[1],
+                "premise: a scan of the published forms, {before:?} {after:?}"
+            );
+        }
+        assert!(most[0] > 0, "premise: the snapshot's own state waits");
+        kept.push(most);
+        sees(&r, 1);
+        r.release();
+        assert_eq!(waits(&sh), [0; 5]);
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert_eq!(kept[1], kept[0], "a scan beside a snapshot at rest");
+    assert_eq!(kept[2], kept[0], "a scan inside one");
+}
+
+/// A block a snapshot's scan took of the published ones is the handle's
+/// own from there: its next scan takes none, and after a release and more
+/// commits the handle reads them right.
+#[test]
+fn a_form_a_snapshot_took_serves_its_next_scans() {
+    let (dir, mut db) = published("snapshot-ends-took", inline());
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let takes = || r.own().takes.load(AtomicOrdering::Relaxed);
+    sees(&r, 1);
+    let first = takes();
+    assert!(first > 0, "premise: forms taken");
+    sees(&r, 1);
+    assert_eq!(takes(), first, "taken once");
+    r.release();
+    for i in 0..4000u32 {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+        if i % 100 == 99 {
+            db.commit().unwrap();
+            r.scan(b"", 200, |_: &[u8], _: &[u8]| {}).unwrap();
+        }
+    }
+    sees(&r, 2);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A handle that lets its snapshot go and takes another inside its own
+/// reads keeps, from the read's end, what one that does so between reads
+/// keeps.
+#[test]
+fn a_snapshot_taken_inside_a_read_keeps_what_one_between_reads_does() {
+    let mut kept = Vec::new();
+    for inside in [false, true] {
+        let (dir, mut db) = fixture("snapshot-ends-refresh", inline());
+        fill(&mut db, 1);
+        let sh = db.shared.clone();
+        let r = db.reader().unwrap();
+        r.snapshot();
+        let mut seen = Vec::new();
+        for round in 2..8 {
+            fill(&mut db, round);
+            let refresh = || {
+                r.release();
+                r.snapshot();
+            };
+            if inside {
+                let mut first = true;
+                r.scan(b"", 10, |_: &[u8], _: &[u8]| {
+                    if std::mem::take(&mut first) {
+                        refresh();
+                    }
+                })
+                .unwrap();
+            } else {
+                refresh();
+            }
+            // As the operation's end left them, with no sweep after it.
+            seen.push(sh.retired.len());
+            assert!(r.state().born <= r.upto.get());
+            sees(&r, round);
+        }
+        kept.push(seen);
+        r.release();
+        assert_eq!(waits(&sh), [0; 5]);
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert_eq!(kept[1], kept[0], "inside a read, and between two");
+    assert_eq!(kept[0].last(), Some(&0));
+}
+
+/// A look of a snapshot's handle is an ordinary read to the quiet sweep,
+/// which looks again while it stands and leaves nothing it held once it
+/// has ended, the handle looking again since or not.
+#[test]
+fn a_quiet_sweep_beside_a_snapshots_looks_leaves_nothing() {
+    let (dir, db) = published("snapshot-ends-quiet", inline());
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let sh = db.shared.clone();
+    let look = r.reach();
+    let i = r.look_slot.get().expect("a slot for the look");
+    retire_bumped(
+        &sh.readers,
+        &sh.retired_heads,
+        REACHED_OPEN,
+        HeadsBuf {
+            p: blocks::alloc(1 << 20, false, true).unwrap(),
+            len: 1 << 20,
+            of: u64::MAX,
+        },
+    );
+    assert_eq!(sh.sweep_quiet(false), QuietEnd::Floor, "a read in flight");
+    drop(look);
+    // Again, as a handle that scans and scans does.
+    let look = r.reach();
+    assert_eq!(r.look_slot.get(), Some(i), "one slot for them all");
+    assert_eq!(sh.sweep_quiet(false), QuietEnd::Sleep);
+    assert_eq!(sh.retired_heads.len(), 0, "left under a look begun since");
+    drop(look);
+    drop(r);
+    assert_eq!(sh.readers.slots[i].epoch.load(AtomicOrdering::SeqCst), 0);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot let go while an older one's handle looks at what is replaced
+/// in place leaves nothing: the look's pin is at the epoch as it stands,
+/// past what the later snapshot alone held, and its end sweeps nothing.
+#[test]
+fn a_release_beside_an_older_snapshots_look_leaves_nothing() {
+    let (dir, mut db) = fixture("snapshot-ends-beside", inline());
+    fill(&mut db, 1);
+    let (older, later) = (db.reader().unwrap(), db.reader().unwrap());
+    let sh = db.shared.clone();
+    older.snapshot();
+    fill(&mut db, 2);
+    later.snapshot();
+    fill(&mut db, 3);
+    sh.retired.sweep(&sh.readers);
+    assert_eq!(sh.retired.len(), 2, "premise: a state for each");
+    let look = older.reach();
+    later.release();
+    assert_eq!(sh.retired.len(), 1, "the later one's state left behind");
+    drop(look);
+    sees(&older, 1);
+    drop((older, later));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A state nothing holds but a snapshot gives up the tables it lists for
+/// the upkeep's look, and one an ordinary read holds keeps them until that
+/// read has ended.
+#[test]
+fn a_state_snapshots_alone_hold_gives_up_the_tables_before_it() {
+    let (dir, mut db) = fixture("snapshot-ends-replaced", inline());
+    fill(&mut db, 1);
+    let (r, o) = (db.reader().unwrap(), db.reader().unwrap());
+    let sh = db.shared.clone();
+    r.snapshot();
+    let held = r.held.load(AtomicOrdering::Relaxed);
+    // SAFETY: the snapshot's pin holds it.
+    let held = unsafe { &*held };
+    let table = std::sync::Arc::new(
+        MemTable::new(BlockShape {
+            index_populated: false,
+            seed: crate::db::test_seed(),
+            pool: None,
+            tables: None,
+        })
+        .unwrap(),
+    );
+    held.replaced().push(table.clone());
+    let slot = o.slot.unwrap();
+    sh.readers.pin(slot);
+    fill(&mut db, 2);
+    waits(&sh);
+    assert_eq!(std::sync::Arc::strong_count(&table), 2, "a read may look");
+    sh.readers.unpin(slot);
+    waits(&sh);
+    assert_eq!(std::sync::Arc::strong_count(&table), 1, "no snapshot does");
+    assert!(sh.retired.len() > 0, "premise: the state itself waits");
+    sees(&r, 1);
+    drop((r, o));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A form file and a copy of the heads given up and wanted again in a
+/// segment a snapshot holds: the one it keeps serves again, and there is
+/// never a second.
+#[test]
+fn what_a_snapshot_keeps_of_a_segment_serves_it_again() {
+    let (dir, mut db) = fixture(
+        "snapshot-ends-again",
+        Options {
+            zpages: ZPages::Always,
+            zpages_min_bytes: 0,
+            partition_bytes: Some(128 << 10),
+            ..inline()
+        },
+    );
+    fill(&mut db, 1);
+    db.zpages_settle().unwrap();
+    let sh = db.shared.clone();
+    let (seg, other) = {
+        let _op = db.op();
+        assert!(db.segs().len() > 1, "premise: two segments");
+        (db.segs()[0].clone(), db.segs()[1].clone())
+    };
+    let r = db.reader().unwrap();
+    assert!(z_take_cell(&sh, &seg, true), "premise: a form file");
+    assert!(!z_take_back(&sh, &seg), "freed, with nobody to keep it");
+    seg.z_declined.store(0, AtomicOrdering::Relaxed);
+    db.zpages_settle().unwrap();
+    r.snapshot();
+    let was = std::ptr::from_ref(seg.z.get().expect("premise: attached"));
+    assert!(seg.own_heads(&sh), "premise: the heads copied");
+    for _ in 0..5 {
+        assert!(z_take_cell(&sh, &seg, true));
+        assert!(heads_retire(&sh, &seg));
+        assert_eq!(sh.retired_z.len(), 1);
+        let made = other.own_heads(&sh);
+        assert!(made && sh.retired_heads.len() == 1, "another's copy");
+        assert!(heads_retire(&sh, &other));
+        assert!(z_take_back(&sh, &seg));
+        assert!(std::ptr::eq(was, seg.z.get().unwrap()));
+        assert!(seg.own_heads(&sh));
+        assert_eq!((sh.retired_z.len(), sh.retired_heads.len()), (0, 1));
+        sees(&r, 1);
+    }
+    // Another segment's is not taken, nor one out of service.
+    assert!(z_take_cell(&sh, &seg, true));
+    assert!(z_take_cell(&sh, &other, false));
+    assert!(!z_take_back(&sh, &other));
+    assert!(z_take_back(&sh, &seg));
+    seg.z.get().unwrap().fail(0);
+    assert!(z_take_cell(&sh, &seg, true));
+    assert!(!z_take_back(&sh, &seg));
+    seg.z_declined.store(0, AtomicOrdering::Relaxed);
+    db.zpages_settle().unwrap();
+    assert_eq!(sh.retired_z.len(), 2);
+    // One whose file is no longer the segment's is not taken either.
+    assert!(z_take_cell(&sh, &seg, false));
+    assert!(!z_take_back(&sh, &seg));
+    assert_eq!(sh.retired_z.len(), 3);
+    r.release();
+    assert_eq!(waits(&sh), [0; 5]);
+    drop((seg, other, r));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The live table a landing makes over one the writer handed is stamped
+/// as any other.
+#[test]
+fn a_landings_table_is_stamped() {
+    let (dir, mut db) = fixture(
+        "snapshot-ends-landing-table",
+        Options {
+            adaptive_shape: true,
+            seal_bytes: 1 << 40,
+            partition_bytes: Some(64 << 20),
+            ..Options::default()
+        },
+    );
+    for i in 0..4000u32 {
+        db.put(&(i * 7919 % 4000).to_be_bytes(), &[1; 100]);
+    }
+    db.commit().unwrap();
+    let before = db.seal_waits().landing_tables;
+    db.sync().unwrap();
+    crate::bytes::wait_for("the handed table's replacing", || db.tail_swaps() != (0, 0));
+    db.settle().unwrap();
+    assert_eq!(
+        db.seal_waits().landing_tables - before,
+        1,
+        "premise: the landing made the live table"
+    );
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let (born, end) = (r.state().mem.born, r.upto.get());
+    assert!(
+        born > 0 && born <= end,
+        "the landing's table {born} of {end}"
+    );
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A segment returned to the plain mapping (`Db::key_check_return`) is one
+/// no older snapshot reaches: what is replaced in it waits for none.
+#[test]
+fn a_returned_segment_is_stamped() {
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        publish_in_background: false,
+        zpages: ZPages::Always,
+        zpages_min_bytes: 0,
+        key_check: crate::KeyCheck::AtFirstRead,
+        ..Options::default()
+    };
+    let (dir, mut db) = fixture("snapshot-ends-returned", opts.clone());
+    fill(&mut db, 1);
+    db.zpages_settle().unwrap();
+    db.close().unwrap();
+    let mut db = Db::open(&dir, opts).unwrap();
+    let before = db.reader().unwrap();
+    before.snapshot();
+    let first = |db: &Db| {
+        let _op = db.op();
+        db.segs()[0].clone()
+    };
+    let old = first(&db);
+    db.settle().unwrap();
+    db.zpages_settle().unwrap();
+    let new = first(&db);
+    assert!(!std::sync::Arc::ptr_eq(&old, &new), "premise: returned");
+    let sh = db.shared.clone();
+    let born = new.born.load(AtomicOrdering::Relaxed);
+    let end = before.upto.get();
+    assert!(z_take_cell(&sh, &new, false), "premise: a form file");
+    let waits = sh.retired_z.len();
+    assert_eq!(
+        waits, 0,
+        "held by a snapshot that ends at {end}, before the segment, stamped {born}"
+    );
+    drop((old, new, before));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What commits and scans replace in place in the state a snapshot
+/// holds, while it is still the current one, is freed under it.
+#[test]
+fn what_is_replaced_in_a_snapshots_own_state_is_freed_under_it() {
+    let (dir, mut db) = fixture("snapshot-ends-own-state", inline());
+    fill(&mut db, 1);
+    sees(&db, 1);
+    db.put(&5u32.to_be_bytes(), &[1; 100]);
+    db.commit().unwrap();
+    sees(&db, 1);
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let own = db.shared.state.load(AtomicOrdering::Acquire);
+    let mut waits = Vec::new();
+    for i in 0..50u32 {
+        db.put(&(i * 7 + 1).to_be_bytes(), &[1; 100]);
+        db.commit().unwrap();
+        sees(&db, 1);
+        let w = db.retired_waiting();
+        waits.push(w.0 + w.1);
+    }
+    assert_eq!(
+        own,
+        db.shared.state.load(AtomicOrdering::Acquire),
+        "premise: the snapshot's own state is the current one"
+    );
+    assert!(*waits.last().unwrap() <= 4, "{waits:?}");
+    sees(&r, 1);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The index a table outgrows (`MemTable::reclaim`) waits for a snapshot
+/// that holds the table, and not for one taken before the table was.
+#[test]
+fn an_index_outgrown_waits_for_the_snapshots_that_hold_its_table() {
+    for holds in [false, true] {
+        let (dir, mut db) = fixture("snapshot-ends-index", inline());
+        let r = db.reader().unwrap();
+        if !holds {
+            r.snapshot();
+        }
+        fill(&mut db, 1);
+        // A key below the store's greatest, so that no run opens.
+        db.put(&5u32.to_be_bytes(), &[1; 100]);
+        db.commit().unwrap();
+        if holds {
+            r.snapshot();
+        }
+        let mut waits = 0;
+        let was = {
+            let _op = db.op();
+            db.mem().index().expect("a hashed table").slots.len()
+        };
+        for i in 0..40_000u32 {
+            db.put(&(i.wrapping_mul(2_654_435_761)).to_be_bytes(), &[1; 8]);
+            if i % 1000 == 999 {
+                db.commit().unwrap();
+                let mem = {
+                    let _op = db.op();
+                    db.mem().clone()
+                };
+                waits = waits.max(mem.retired.with(db.wkey.writing(), |l| l.len()));
+            }
+        }
+        let now = {
+            let _op = db.op();
+            db.mem().index().expect("a hashed table").slots.len()
+        };
+        assert!(
+            now >= was * 4,
+            "premise: the index grew twice, {was} to {now}"
+        );
+        if holds {
+            assert!(
+                waits >= 2,
+                "freed under the snapshot that holds it: {waits}"
+            );
+        } else {
+            // The last one outgrown, which the put that replaced it holds.
+            assert!(
+                waits <= 1,
+                "{waits} held by a snapshot older than the table"
+            );
+        }
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A census asked of a handle that holds a snapshot follows what a publish
+/// replaces in place, and leaves the snapshot's end where it was.
+#[test]
+fn a_census_of_a_snapshots_handle_leaves_its_end() {
+    let (dir, mut db) = fixture("snapshot-ends-census", inline());
+    fill(&mut db, 1);
+    sees(&db, 1);
+    db.put(&5u32.to_be_bytes(), &[1; 100]);
+    db.commit().unwrap();
+    sees(&db, 1);
+    let r = db.reader().unwrap();
+    r.snapshot();
+    let end = r.own().upto.load(AtomicOrdering::SeqCst);
+    assert!(!r.memory_census().is_empty());
+    assert_eq!(r.own().upto.load(AtomicOrdering::SeqCst), end);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A sweep under a snapshot's pin alone, the sweep fencing for the pins
+/// (`asym`): what it frees it frees on a look past its barrier, since a
+/// read's pin the look before it missed may hold it.
+#[test]
+fn a_sweep_under_a_snapshot_alone_fences_before_it_frees() {
+    let rd = Readers::new(true);
+    if !rd.asym {
+        return;
+    }
+    let s = rd.claim().unwrap();
+    rd.bump();
+    rd.pin(s);
+    rd.close_at(&rd.slots[s]);
+    let list = RetireList::new();
+    list.push(REACHED_OPEN, rd.bump(), 0);
+    let before = rd.barriers.load(AtomicOrdering::Relaxed);
+    assert_eq!(held(&list, &rd), 0, "past the snapshot's end");
+    assert!(
+        rd.barriers.load(AtomicOrdering::Relaxed) > before,
+        "freed on a look no barrier came before"
+    );
 }

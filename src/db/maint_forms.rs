@@ -103,7 +103,7 @@ impl Maint {
                 && left_raw
                 && !owned
                 && made < HEADS_A_LOOK
-                && seg.own_heads(self.shared.block_pool.as_deref().map(|p| &p.refusal))
+                && seg.own_heads(&self.shared)
             {
                 made += 1;
                 self.shared.heads_events[0].fetch_add(1, AtomicOrdering::Relaxed);
@@ -273,6 +273,10 @@ impl Maint {
                             &self.shared.z,
                         );
                     }
+                    // Published here, so no snapshot taken before holds
+                    // what is replaced in its own words (`Seg::born`).
+                    seg.born
+                        .store(self.shared.readers.birth(), AtomicOrdering::Relaxed);
                     segs[si] = std::sync::Arc::new(seg);
                     returned += 1;
                 }
@@ -2188,9 +2192,10 @@ impl Maint {
     }
 
     /// `seg`'s form file attached again from disk, the way back from a
-    /// release: the decline cleared first, and the attach as a buy makes it
-    /// (`z_attach_on_disk`), which
-    /// drops the raw pages where the options say. A file that does not
+    /// release: the decline cleared first, then the one the release took out
+    /// where a snapshot has kept it (`z_take_back`), or the attach as a buy
+    /// makes it (`z_attach_on_disk`), either of which drops the raw pages
+    /// where the options say. A file that does not
     /// attach is counted by the attach, and the partition is the builder's
     /// as any without a file is.
     pub(super) fn z_hot_back(&mut self, seg: std::sync::Arc<Seg>) {
@@ -2199,6 +2204,14 @@ impl Maint {
         };
         seg.z_declined.store(0, AtomicOrdering::Relaxed);
         self.z_hot_raw_seen.remove(&seg.lo);
+        if z_take_back(&self.shared, &seg) {
+            zfile::ZEvents::add(&self.shared.z.attached, 1);
+            zfile::ZEvents::add(&self.shared.z.hot_back, 1);
+            if z_drop_now(&self.opts, &self.shared) {
+                seg.drop_raw_pages(&self.dir, &self.shared.z);
+            }
+            return;
+        }
         if self.z_attach_on_disk(&seg, id, end, false, false) {
             zfile::ZEvents::add(&self.shared.z.hot_back, 1);
         }
@@ -5252,7 +5265,7 @@ impl Maint {
                         let stride = side.is_stride();
                         let old = target.z.replace(side);
                         if !old.is_null() {
-                            z_retire(&shared, &target, old);
+                            z_retire(&shared, &target, old, None);
                         }
                         ev.built(&built);
                         zfile::ZEvents::add(&ev.attached, 1);

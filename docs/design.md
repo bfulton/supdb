@@ -480,8 +480,8 @@ Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
 reader is pinned before the bump. Neither side waits for the other: a pin
-holds memory and nothing else, a snapshot's nothing published after it. The
-one exception is a store under a cipher, where the cache waits for readers
+holds memory and nothing else, and a snapshot's holds nothing published after
+it. The one exception is a store under a cipher, where the cache waits for readers
 before it frees plaintext it lent them.
 
 The pin and the publisher's sweep are each a store and then a load of the

@@ -900,17 +900,40 @@ pub(super) fn z_take_cell(shared: &Shared, seg: &Seg, drop: bool) -> bool {
         // the retire list frees it past every pinned reader.
         unsafe { &*p }.drop_cache();
     }
-    z_retire(shared, seg, p);
+    z_retire(shared, seg, p, drop.then(|| seg.blob.id()));
     true
 }
 
 /// `old`, which its caller has just taken or replaced in `seg`'s cell,
 /// retired: as published when the segment was, since the cell is a word a
-/// snapshot that holds the segment may read at any time.
-pub(super) fn z_retire(shared: &Shared, seg: &Seg, old: *mut zfile::ZFile) {
+/// snapshot that holds the segment may read at any time. `back` is
+/// `RetiredZ::back`.
+pub(super) fn z_retire(shared: &Shared, seg: &Seg, old: *mut zfile::ZFile, back: Option<u64>) {
     let born = seg.born.load(AtomicOrdering::Relaxed);
-    retire_in(&shared.readers, &shared.retired_z, born, RetiredZ(old));
+    let old = RetiredZ { z: old, back };
+    retire_in(&shared.readers, &shared.retired_z, born, old);
     shared.owe();
+}
+
+/// The form file a release took out of `seg`'s cell (`z_take_cell`) put in
+/// it again, where a snapshot has kept it since: whether one was. Attached
+/// from its name instead, each release and way back under one snapshot left
+/// it one more file open and mapped.
+pub(super) fn z_take_back(shared: &Shared, seg: &Seg) -> bool {
+    let id = seg.blob.id();
+    let waits = |r: &RetiredZ| {
+        // SAFETY: in the list's hands, which free it last.
+        r.back == Some(id) && !unsafe { &*r.z }.damaged()
+    };
+    let Some(old) = shared.retired_z.take_back(&shared.readers, waits) else {
+        return false;
+    };
+    let p = old.into_raw();
+    if seg.z.put_back(p) {
+        return true;
+    }
+    z_retire(shared, seg, p, Some(id));
+    false
 }
 
 /// `seg`'s copy of its heads given back, by `z_retire`'s rule, for a later
@@ -1173,7 +1196,8 @@ pub(super) struct Seg {
     /// the ratio `seal_threshold` is calibrated at.
     pub(super) data: u64,
     /// The epoch the segment was opened at, before any state named it,
-    /// where a landing says so (`Maint::count_install`), and zero where the
+    /// where a landing says so (`Maint::count_install`) or a return to the
+    /// plain mapping does (`Maint::key_check_return`), and zero where the
     /// store's open found it: what is replaced in its own words is retired
     /// as published then, since a snapshot may read those words at any time
     /// but reaches the segment only if it ends no earlier (`Slot::upto`).
