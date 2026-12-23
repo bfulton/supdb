@@ -353,7 +353,8 @@ impl Db {
     /// key space.
     /// The layout of `segs` (`State::layout`) as a publish over `cur`
     /// makes it: a partition keeps its predecessor's -- the one at the
-    /// same fences -- when it is that partition, or one a merge rewrote
+    /// same fences -- when it is that partition, or that one returned to the
+    /// plain mapping, which keeps its reader's identity, or one a merge rewrote
     /// over the same blocks; any other takes its own.
     pub(super) fn layout_of(
         cur: &State,
@@ -366,7 +367,7 @@ impl Db {
         segs.iter()
             .take_while(|s| s.level > 0)
             .map(|seg| match part_at(parts, &seg.lo, &seg.hi) {
-                Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
+                Some(q) if parts[q].blob.id() == seg.blob.id() => cur.layout[q],
                 Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
                 _ => seg.blob.id(),
             })
@@ -390,7 +391,7 @@ impl Db {
     /// open writes, renames and removes nothing for it. The count widened.
     #[cold]
     #[inline(never)]
-    pub(super) fn widen_below_fence(segs: &mut [Seg]) -> usize {
+    pub(super) fn widen_below_fence(segs: &mut [Seg]) -> Result<usize> {
         let parts: Vec<Fence> = segs
             .iter()
             .filter(|s| s.level > 0)
@@ -398,13 +399,14 @@ impl Db {
             .collect();
         let mut widened = 0;
         for s in segs.iter_mut().filter(|s| s.below_fence) {
-            let Some(first) = s.blob.0.key_at(0) else {
+            let Some(first) = s.first_key()? else {
                 continue;
             };
-            (s.lo, s.hi) = widened_fences(&parts, (&s.lo, &s.hi), first);
+            let widened_to = widened_fences(&parts, (&s.lo, &s.hi), first);
+            (s.lo, s.hi) = widened_to;
             widened += 1;
         }
-        widened
+        Ok(widened)
     }
 
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
@@ -472,6 +474,13 @@ impl Db {
             }
             matches!((a.raw().key_at(r), b.raw().key_at(r)), (Some(x), Some(y)) if x == y)
         })
+    }
+
+    /// Whether `b` holds the segments of `a`, each by its reader's identity
+    /// (`Blob::id`) and in its place: what is made of the one's records is
+    /// what is made of the other's.
+    pub(super) fn same_blobs(a: &[std::sync::Arc<Seg>], b: &[std::sync::Arc<Seg>]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.blob.id() == b.blob.id())
     }
 
     pub(super) fn store_bytes_of(dir: &Path, segs: &[std::sync::Arc<Seg>]) -> u64 {
@@ -583,7 +592,7 @@ impl Reader {
         if blocks < self.opts.scan_cache_ahead_min_blocks() {
             return;
         }
-        let gen = self.state().gen;
+        let gen = self.state().forms_gen;
         // Nothing to build: with no piece and no unsealed key every block
         // is clean, and the job would spawn a thread to find so -- 60 us
         // of the first scan over a store just flushed, a third of that
@@ -630,7 +639,7 @@ impl Reader {
         // what this handle has read would be left out: the scan that asks
         // for the builder has read the log since.
         debug_assert_ne!(self.fs().log_gen.get(), u64::MAX, "a mark nobody read");
-        if self.fs().log_gen.get() == gen {
+        if self.fs().log_gen.get() == self.state().gen {
             for i in from..self.fs().log_seen.get() {
                 let (id, _) = mem.log_at(i);
                 since.file(mem, id as u32);
@@ -707,7 +716,7 @@ impl Reader {
     pub(super) fn spend_ahead(&self) {
         let (_tx, rx) = std::sync::mpsc::channel();
         *self.fs().ahead.borrow_mut() = Some(Ahead {
-            gen: self.state().gen,
+            gen: self.state().forms_gen,
             handle: None,
             rx,
             stop: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(AHEAD_STOP)),

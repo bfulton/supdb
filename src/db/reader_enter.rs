@@ -1370,8 +1370,8 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: hold the state of generation `gen` at the commit `at`
-    /// names -- its watermark, log length and entry count -- named by the
+    /// PROTOTYPE: hold a state under the mark `gen` (`State::forms_gen`) at
+    /// the commit `at` names -- its watermark, log length and entry count -- named by the
     /// writer for its builder ahead, as `snapshot` holds the latest; false,
     /// and nothing held, when the state has moved on already.
     pub(super) fn pin_at(&self, at: &AtCommit) -> bool {
@@ -1383,7 +1383,7 @@ impl Reader {
         self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         // SAFETY: pinned above, so not freed under this handle.
-        if unsafe { &*p }.gen != gen {
+        if unsafe { &*p }.forms_gen != gen {
             self.shared.readers.unpin_at(self.own());
             return false;
         }

@@ -942,11 +942,11 @@ impl Reader {
                     break;
                 }
             };
-            // Every publish stops the builder before the state it built
-            // over changes, so a form of another generation cannot arrive
-            // here today; the check guards a path that publishes without
-            // one.
-            if built.gen != self.state().gen {
+            // A publish of the segment work's leaves the builder running,
+            // and the scan after it starts another (`scan_blocks`); a look
+            // between the two finds forms of partitions, pieces or tables
+            // that are no longer the state's.
+            if built.gen != self.state().forms_gen {
                 self.shared.forms_events[10].fetch_add(1, AtomicOrdering::Relaxed);
                 continue;
             }

@@ -6461,8 +6461,12 @@ fn same_segment(
 /// The cell a segment keeps its form file in: a pointer set from null by
 /// `install`, read by an acquire load, cleared by `take` -- whose caller
 /// retires what it took through the epoch, as a replaced state is -- and
-/// freed with the segment if it still holds anything. Not a `OnceLock`,
-/// whose initialiser takes a lock a reader could wait on.
+/// given up with the segment if it still holds anything. Not a `OnceLock`,
+/// whose initialiser takes a lock a reader could wait on. The form file is
+/// counted, one count a cell and one a taken pointer: a segment opened
+/// again over the same bytes holds the form file its predecessor holds
+/// (`share`), and the two states stand together until the last reader of
+/// the older has left.
 pub(super) struct ZCell {
     p: AtomicPtr<ZFile>,
 }
@@ -6481,10 +6485,31 @@ impl ZCell {
     #[inline]
     pub(super) fn get(&self) -> Option<&ZFile> {
         let p = self.p.load(Ordering::Acquire);
-        // SAFETY: set from `Box::into_raw` by `install`; cleared only by
-        // `take`, whose caller frees it past every pinned reader, and by
-        // `Drop`, which needs `&mut self`.
+        // SAFETY: set from `Arc::into_raw` by `install` and `share`; cleared
+        // only by `take`, whose caller gives its count up past every pinned
+        // reader, and by `Drop`, which needs `&mut self`.
         unsafe { p.as_ref() }
+    }
+
+    /// A second cell over the form file this one holds, with a count of its
+    /// own; empty where this one is. Called by the segment work's thread,
+    /// which is the one that takes: the count is taken of a file this cell
+    /// holds until the call has returned.
+    pub(super) fn share(&self) -> ZCell {
+        let p = self.p.load(Ordering::Acquire);
+        if !p.is_null() {
+            // SAFETY: from `Arc::into_raw`, and this cell's count stands for
+            // the call.
+            unsafe { std::sync::Arc::increment_strong_count(p.cast_const()) };
+        }
+        ZCell {
+            p: AtomicPtr::new(p),
+        }
+    }
+
+    /// `z` counted once, as a cell holds it.
+    fn counted(z: ZFile) -> *mut ZFile {
+        std::sync::Arc::into_raw(std::sync::Arc::new(z)).cast_mut()
     }
 
     /// The form file taken out of the cell, or null: the caller owns the
@@ -6499,12 +6524,12 @@ impl ZCell {
     /// reader that loaded the old pointer before the swap may still be
     /// walking it, and one after it finds `z`, never an empty cell.
     pub(super) fn replace(&self, z: ZFile) -> *mut ZFile {
-        self.p.swap(Box::into_raw(Box::new(z)), Ordering::AcqRel)
+        self.p.swap(ZCell::counted(z), Ordering::AcqRel)
     }
 
     /// `z` installed if the cell is empty; whether it was.
     pub(super) fn install(&self, z: ZFile) -> bool {
-        let p = Box::into_raw(Box::new(z));
+        let p = ZCell::counted(z);
         match self
             .p
             .compare_exchange(std::ptr::null_mut(), p, Ordering::AcqRel, Ordering::Acquire)
@@ -6512,7 +6537,7 @@ impl ZCell {
             Ok(_) => true,
             Err(_) => {
                 // SAFETY: ours, and the cell refused it.
-                drop(unsafe { Box::from_raw(p) });
+                drop(unsafe { std::sync::Arc::from_raw(p) });
                 false
             }
         }
@@ -6523,9 +6548,10 @@ impl Drop for ZCell {
     fn drop(&mut self) {
         let p = *self.p.get_mut();
         if !p.is_null() {
-            // SAFETY: from `Box::into_raw`, freed once, with no reader left:
-            // the segment that held the cell is being dropped.
-            drop(unsafe { Box::from_raw(p) });
+            // SAFETY: from `Arc::into_raw`, this cell's count given up once,
+            // with no reader left that came through it: the segment that
+            // held the cell is being dropped.
+            drop(unsafe { std::sync::Arc::from_raw(p) });
         }
     }
 }

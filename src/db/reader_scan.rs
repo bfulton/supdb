@@ -136,11 +136,11 @@ impl Reader {
         // that started it made four builds on the builder's core over
         // four passes at three hundred thousand keys that the eager
         // scan never made, twice what the lazy scans saved.
-        // A builder of another generation is none of this one's: a
+        // A builder over other sources is none of this state's: a
         // publish that leaves the builder running -- the segment work's,
         // or a freeze that leaves the upkeep away -- would otherwise keep
         // this state's one run from ever starting.
-        let gen = self.state().gen;
+        let gen = self.state().forms_gen;
         if self.opts.scan_cache_ahead()
             && self
                 .fs()

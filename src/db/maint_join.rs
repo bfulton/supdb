@@ -892,6 +892,11 @@ impl Maint {
                 &self.shared.store_checks,
             )?;
             self.count_install(&out);
+            // Of the partitions it was written from the output keeps no
+            // form file and nothing decided of one (`Seg::take_over`): it is
+            // another file, of other records, whose build is its own to
+            // make, decline or fail. What it may keep is the identity of
+            // the keys.
             // The key sequence of the partition this output rewrote, where
             // the merge wrote it no key that partition did not hold and it
             // holds as many: within one partition's fences every key a

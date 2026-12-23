@@ -3372,13 +3372,16 @@ fn a_frozen_tables_sixteen_byte_key_is_read_beside_an_open_run() {
 /// the store is refused, in words that name the segment, with every file of
 /// its directory as it was found; put back, the store opens as itself. The
 /// section is verified against its checksum row at every open of a store
-/// in the clear (`Blob::open_with`), and nothing else stands in for it: an
+/// in the clear that checks its keys there (`KeyCheck::AtOpen`), and nothing else stands in for it: an
 /// ordered index or a form file is rebuilt, a key section is not.
 #[test]
 fn a_flipped_byte_in_a_named_segments_key_section_refuses_the_open() {
     let d = scratch("key-section-damaged");
     // A store of files: the test cuts a segment by its name.
-    let opts = common::files(common::options());
+    let opts = Options {
+        key_check: supdb::KeyCheck::AtOpen,
+        ..common::files(common::options())
+    };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     let mut model = BTreeMap::new();
     for k in 0..3000u32 {
@@ -7945,10 +7948,14 @@ fn damaged_partition_store(name: &str) -> (std::path::PathBuf, Options) {
 fn an_open_verifies_the_key_sections_unless_told_not_to() {
     let (d, o) = damaged_partition_store("verify-at-open");
     assert_eq!(
-        o.key_check,
+        Options::default().key_check,
         supdb::KeyCheck::AtOpen,
         "the default checks at the open"
     );
+    let o = Options {
+        key_check: supdb::KeyCheck::AtOpen,
+        ..o
+    };
     let before = common::store_names(&d);
     let e = Db::open(&d, o.clone()).err().expect("the damage refused");
     assert!(
@@ -8116,6 +8123,42 @@ fn a_store_checked_at_first_read_refuses_an_open_whose_first_key_is_damaged() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The switch's count: a store built on `common::options()` opens with its segments on
+/// their checks exactly where the switch says, so that the `firstread`
+/// group's green over this binary is read after a count that its stores
+/// were checked as they are read. The group asks for this test by name
+/// (`scripts/check.sh firstread`).
+#[test]
+fn the_stores_here_are_checked_as_they_are_read_under_the_switch() {
+    let d = scratch("first-read-switch");
+    // The segment work run by the writer's calls alone, so that none is
+    // returned to the plain mapping before the count.
+    let o = Options {
+        publish_in_background: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.append(b"key", b"value");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let mut db = Db::open(&d, o).unwrap();
+    let on = common::first_read_switch();
+    assert_eq!(
+        db.segments_checked_as_read() > 0,
+        on,
+        "a store built on common::options() opens on its checks only under the switch"
+    );
+    db.settle().unwrap();
+    assert_eq!(
+        (db.segments_checked_as_read(), db.key_check_counts()[0] > 0),
+        (0, on),
+        "and is returned to the plain mapping"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store of a partition and level-0 pieces, closed: written under
 /// `AtFirstRead`, so that its pieces' indexes carry their facts, for the
 /// tests of a store reopened checked at first read.
@@ -8194,7 +8237,7 @@ fn the_route_stays_over_kept_damage_once_every_segment_is_returned() {
 /// Checked at first read (`KeyCheck::AtFirstRead`), a store's segments
 /// return to the plain mapping once every piece of each is verified: the
 /// segment work verifies the pieces no read touched (`Db::settle` waits for
-/// it), each segment is opened again on its file's mapping and published,
+/// it), a state with each segment on its file's plain mapping is published,
 /// and a handle -- the writer's and one claimed before the return alike --
 /// drops the route its reads ended through at its next read, so its reads
 /// are a store's that verified at its open. Every key reads as written
@@ -8263,20 +8306,14 @@ fn a_store_that_shares_its_live_table_returns_its_segments_to_the_plain_mapping(
     };
     let mut db = Db::open(&d, o).unwrap();
     assert!(db.shares(), "the premise: the store shares on demand");
-    // The segments the open left to their reads: those still checked and
-    // those the upkeep's turns have returned since, read with no return
-    // between, since a return a millisecond after the open is one of them.
-    let lazy = loop {
-        let returned = db.key_check_counts()[0];
-        let checked = db.segments_checked_as_read();
-        if db.key_check_counts()[0] == returned {
-            break checked + returned;
-        }
-    };
+    // Every segment is left to its reads by the open, and a return counts
+    // it a moment before it is seen, so the two are not added up here.
+    let (parts, pieces) = db.levels();
+    let lazy = (parts + pieces) as u64;
     assert!(lazy > 0);
     // The return made by the upkeep's own turns, not inside the settle.
     wait_for_with(
-        || db.key_check_counts()[0] >= lazy,
+        || db.key_check_counts()[0] >= lazy && db.segments_checked_as_read() == 0,
         || {
             format!(
                 "the upkeep's turns returned every segment: {} of {lazy}",
@@ -8616,6 +8653,55 @@ fn damage_met_before_the_return_keeps_the_segment_checked_and_its_reads_refused(
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The first digit of `key-<n>` changed where the store in `d`, closed,
+/// keeps it beside `value-<n>`, in its one segment; the digit there before
+/// is `0`, which a second call with `to` puts back.
+fn set_key_digit(d: &std::path::Path, n: &str, to: &[u8; 1]) {
+    set_key_byte(d, n, 4, to);
+}
+
+/// The byte `from` past the first of `key-<n>`, or before it, set to `to`
+/// where `set_key_digit` finds the key.
+fn set_key_byte(d: &std::path::Path, n: &str, from: i64, to: &[u8; 1]) {
+    use std::io::{Seek, Write};
+    let value = format!("value-{n}");
+    let mut changed = 0;
+    for name in common::store_names(d) {
+        let path = d.join(&name);
+        if name.starts_with("wal")
+            || name.starts_with("manifest")
+            || name == "LOCK"
+            || !path.is_file()
+        {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let Some(value) = bytes
+            .windows(value.len())
+            .position(|w| w == value.as_bytes())
+        else {
+            continue;
+        };
+        let near = value.saturating_sub(64);
+        let Some(at) = bytes[near..value]
+            .windows(9)
+            .rposition(|w| w.starts_with(b"key-") && w[5..] == n.as_bytes()[1..])
+        else {
+            continue;
+        };
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(std::io::SeekFrom::Start(((near + at) as i64 + from) as u64))
+            .unwrap();
+        f.write_all(to).unwrap();
+        changed += 1;
+    }
+    assert_eq!(changed, 1, "the piece's key found and changed");
+}
+
+fn change_shown_key(d: &std::path::Path, n: &str) {
+    set_key_digit(d, n, b"1");
+}
+
 /// A store whose one segment is a level-0 piece, written under
 /// `AtFirstRead` and dropped unclosed after its seal (a close flushes, and
 /// a flush would promote it): the next flush of a store reopened over it
@@ -8649,35 +8735,84 @@ fn lone_piece_store(name: &str, damage: bool) -> (std::path::PathBuf, Options) {
     assert_eq!(db.levels(), (0, 1), "premise: a seal leaves a piece");
     drop(db);
     if damage {
-        let mut damaged = 0;
-        for n in common::store_names(&d) {
-            if n.starts_with("wal") || n.starts_with("manifest") || n == "LOCK" {
-                continue;
-            }
-            let path = d.join(&n);
-            if !path.is_file() {
-                continue;
-            }
-            let bytes = std::fs::read(&path).unwrap();
-            let Some(value) = bytes.windows(11).position(|w| w == b"value-01501") else {
-                continue;
-            };
-            let near = &bytes[value.saturating_sub(64)..value];
-            if let Some(at) = near
-                .windows(9)
-                .rposition(|w| w == b"key-01501")
-                .map(|i| value.saturating_sub(64) + i)
-            {
-                use std::io::{Seek, Write};
-                let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-                f.seek(std::io::SeekFrom::Start(at as u64 + 4)).unwrap();
-                f.write_all(b"1").unwrap();
-                damaged += 1;
-            }
-        }
-        assert_eq!(damaged, 1, "the piece's key found and changed");
+        change_shown_key(&d, "01501");
     }
     (d, o)
+}
+
+/// Checked as it is read, an open reads each segment's last key, for the
+/// store's greatest: one that does not read refuses the store by its
+/// segment and its piece, as a first key does, and the store that reads
+/// whole again holds every key. Taken for a segment with no key, a put over
+/// a key the store holds went for an append, and a flush's promotion closed
+/// the partition's fence below keys it held.
+#[test]
+fn an_open_refuses_a_segment_whose_last_key_does_not_read() {
+    let (d, o) = lone_piece_store("first-read-last-key", false);
+    change_shown_key(&d, "02999");
+    let e = Db::open(&d, o.clone())
+        .err()
+        .expect("the open takes a store whose greatest key does not read");
+    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+    set_key_digit(&d, "02999", b"0");
+    let db = Db::open(&d, o).unwrap();
+    for k in 0..3000u32 {
+        assert_eq!(
+            read_vec(&db, format!("key-{k:05}").as_bytes()),
+            vec![format!("value-{k:05}").into_bytes()]
+        );
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Checked never, a last key whose record does not parse is refused as well,
+/// by the open, and by a flush of a store it was damaged under: no
+/// promotion is made of a segment whose greatest key is not known, and the
+/// store that reads whole again holds every key. Nothing is kept of such a
+/// damage, so nothing but the key's own answer stands before the promotion.
+#[test]
+fn a_last_key_that_does_not_parse_is_refused_with_no_checks() {
+    let (d, o) = lone_piece_store("never-last-key", false);
+    let o = Options {
+        key_check: supdb::KeyCheck::Never,
+        publish_in_background: false,
+        ..o
+    };
+    // The high byte of the record's count, which stands before the key.
+    let damage = || set_key_byte(&d, "02999", -1, &[0xff]);
+    let mend = || set_key_byte(&d, "02999", -1, &[0x80]);
+    let missing = "a rank the index does not have";
+    damage();
+    let e = Db::open(&d, o.clone())
+        .err()
+        .expect("the open takes a store whose greatest key does not parse");
+    assert!(e.to_string().contains(missing), "{e}");
+    mend();
+    let mut db = Db::open(&d, o.clone()).unwrap();
+    assert_eq!(db.levels(), (0, 1), "premise: a piece");
+    db.append(b"key-01500x", b"between");
+    db.commit().unwrap();
+    damage();
+    let e = db
+        .flush()
+        .expect_err("a flush over a last key that does not parse");
+    // The merge the range is left to refuses its input by the checks it
+    // makes of it.
+    assert!(e.to_string().contains("key index checksum mismatch"), "{e}");
+    assert_eq!(db.promotions().0, 0, "a promotion was decided");
+    mend();
+    drop(db);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(read_vec(&db, b"key-01500x"), vec![b"between".to_vec()]);
+    for k in 0..3000u32 {
+        assert_eq!(
+            read_vec(&db, format!("key-{k:05}").as_bytes()),
+            vec![format!("value-{k:05}").into_bytes()]
+        );
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A failed piece is the store's to answer, whatever becomes of the
@@ -8838,9 +8973,9 @@ fn a_return_whose_rank_fails_is_not_tried_again() {
 }
 
 /// Checked at first read, a partition's form file stands across the
-/// segment's return to the plain mapping: the returned segment, opened
-/// again with an empty cell, has its file attached before the settle that
-/// returned it ends, and its reads go to the form.
+/// segment's return to the plain mapping: the returned segment is the one
+/// the file was attached to, by its identity, and holds it with nothing
+/// attached again, and its reads go to the form.
 #[test]
 fn a_partitions_form_file_stands_across_its_return() {
     let (d, o) = lone_piece_store("first-read-return-form", false);
@@ -8864,8 +8999,7 @@ fn a_partitions_form_file_stands_across_its_return() {
         "premise: the segment returned"
     );
     let after = db.zpage_form_files();
-    assert_eq!(after.len(), 1, "the file attached across the return");
-    assert_ne!(after[0].1, before[0].1, "attached to the returned segment");
+    assert_eq!(after, before, "the same file of the same segment");
     let reads = db.zpage_counts().reads;
     for k in (0..3000u32).step_by(97) {
         assert_eq!(
@@ -12773,6 +12907,95 @@ fn a_builder_ahead_of_the_reader_fills_the_cache() {
     }
     db.commit().unwrap();
     m.check(&db, "writes settled into the second builder's forms");
+    std::hint::black_box(sink);
+}
+
+/// The forms a builder ahead has made stand across a return of the store's
+/// segments to the plain mapping (`KeyCheck::AtFirstRead`), which changes
+/// nothing a form is made of: a builder held with its first forms in hand
+/// at the scan that starts it, the segments returned while it runs, and the
+/// next scan installs every form and starts no builder of its own.
+#[test]
+fn a_builders_forms_stand_across_a_return() {
+    let d = scratch("ahead-return");
+    let opts = || Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(2 << 10),
+        l0_trigger: 64,
+        scan_block_cache: true,
+        scan_cache_ahead: true,
+        scan_cache_ahead_min_blocks: 0,
+        ahead_in_core_scans_div: 0,
+        zpages: supdb::ZPages::Off,
+        // Returned by the calls here and by no thread beside them.
+        publish_in_background: false,
+        key_check: supdb::db::KeyCheck::AtFirstRead,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    let mut m = ScanModel::default();
+    let key = |k: u32| format!("key-{k:05}");
+    for round in ["p", "r"] {
+        for k in (0..1200).step_by(3) {
+            m.append(&mut db, &key(k), round);
+        }
+        db.commit().unwrap();
+        if round == "p" {
+            db.flush().unwrap();
+            m.flushed();
+        } else {
+            db.seal().unwrap();
+        }
+    }
+    db.settle().unwrap();
+    let parts = db.levels().0;
+    assert!(
+        parts > 1 && db.levels().1 == parts,
+        "a piece over every range"
+    );
+    drop(db);
+    let db = &mut Db::open(&d, opts()).unwrap();
+    assert!(
+        db.segments_checked_as_read() > 0,
+        "premise: segments on their checks"
+    );
+    // Builders started, forms installed, and forms dropped as made of other
+    // sources than the state's (`Db::forms_events`).
+    let seen = |db: &Db| {
+        let e = db.forms_events();
+        (e[2], e[4], e[11])
+    };
+    let was = seen(db);
+    let mut sink = 0usize;
+    db.hold_ahead(true);
+    db.scan(key(0).as_bytes(), 3, kv(&mut |_k, v| sink += v.len()))
+        .unwrap();
+    assert_eq!(
+        seen(db),
+        (was.0 + 1, was.1, was.2),
+        "premise: a builder started, and none of its forms installed"
+    );
+    assert!(
+        db.segments_checked_as_read() > 0,
+        "premise: no segment returned yet"
+    );
+    db.hold_ahead(false);
+    db.settle().unwrap();
+    assert_eq!(
+        db.segments_checked_as_read(),
+        0,
+        "premise: every segment returned"
+    );
+    db.scan(key(0).as_bytes(), 3, kv(&mut |_k, v| sink += v.len()))
+        .unwrap();
+    let now = seen(db);
+    assert_eq!(now.2, was.2, "forms dropped over a return");
+    assert_eq!(now.0, was.0 + 1, "a second builder over the same sources");
+    assert!(
+        now.1 > was.1 && db.block_cache_size().0 >= parts,
+        "every partition's blocks built, the first scan's own beside the builder's: {now:?} from {was:?} over {parts}"
+    );
+    m.check(db, "the forms built before the return");
     std::hint::black_box(sink);
 }
 
@@ -30801,7 +31024,7 @@ fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
 #[test]
 fn a_reader_past_the_tables_first_slots_is_served_and_its_pin_holds() {
     let d = scratch("readers-past");
-    let mut db = Db::create(&d, Options::default()).unwrap();
+    let mut db = Db::create(&d, common::defaults()).unwrap();
     db.put(b"k", b"v1");
     db.commit().unwrap();
     // The first array's 256, the first chunk's 256, and three of the

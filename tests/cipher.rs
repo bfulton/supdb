@@ -41,7 +41,7 @@ fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
         memory_budget: Some(common::ROOM),
-        ..Options::default()
+        ..common::defaults()
     }
 }
 
@@ -7683,7 +7683,7 @@ fn a_log_of_the_old_form_past_the_bound_is_refused() {
     }
     let opts = || Options {
         encryption: Encryption::Cipher(StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7)),
-        ..Options::default()
+        ..common::defaults()
     };
     let m = std::fs::read(dir.join("supdb.cipher")).unwrap();
     assert_eq!(

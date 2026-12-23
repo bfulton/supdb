@@ -172,8 +172,9 @@ fn a_segment_the_open_cannot_map_is_that_failure_and_not_a_missing_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An open that refuses a segment's bytes answers the refusal's kind in
-/// the segment's words, with the refusal under them.
+/// An open that refuses a segment's bytes, its keys checked at the open,
+/// answers the refusal's kind in the segment's words, with the refusal under
+/// them.
 #[test]
 fn an_open_refusing_a_segment_carries_the_refusal() {
     let (dir, seg) = settled("refused");
@@ -182,7 +183,11 @@ fn an_open_refusing_a_segment_carries_the_refusal() {
     let at = bytes.len() / 2;
     bytes[at] ^= 0x5a;
     std::fs::write(&path, &bytes).unwrap();
-    let e = Db::open(&dir, plain())
+    let at_open = Options {
+        key_check: supdb::KeyCheck::AtOpen,
+        ..plain()
+    };
+    let e = Db::open(&dir, at_open)
         .err()
         .expect("the premise: the open refuses the byte");
     assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");

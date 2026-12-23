@@ -77,32 +77,18 @@ impl Reader {
     /// key, taken as a fence, must lie strictly above what came before it
     /// (the partition's last key, then the previous piece's last key) and
     /// inside the range. Returns each piece's fence boundary, or `None` when
-    /// something overlaps and a merge is what is needed.
+    /// something overlaps, or a piece's first or last key does not read, and
+    /// a merge is what is needed: it refuses a damaged input by its name.
     pub(super) fn promotion_chain(
         &self,
         range: &Fence,
         floor: Option<Vec<u8>>,
         pieces: &mut [usize],
     ) -> Option<Vec<Vec<u8>>> {
+        self.reads_pinned();
         if pieces.is_empty() {
             return None;
         }
-        let first_of = |si: usize| -> Option<Vec<u8>> {
-            let b = self.segs()[si].raw();
-            if b.keys() == 0 {
-                None
-            } else {
-                b.key_at(0).map(|k| k.to_vec())
-            }
-        };
-        let last_of = |si: usize| -> Option<Vec<u8>> {
-            let b = self.segs()[si].raw();
-            if b.keys() == 0 {
-                None
-            } else {
-                b.key_at(b.keys() - 1).map(|k| k.to_vec())
-            }
-        };
         // An empty piece has nothing to promote; leave it to the merge.
         if pieces.iter().any(|&si| self.segs()[si].blob.keys() == 0) {
             self.z_refused("promotion: an empty piece");
@@ -120,19 +106,39 @@ impl Reader {
             ));
             return None;
         }
-        pieces.sort_by_key(|&si| first_of(si));
-        let mut bounds = Vec::with_capacity(pieces.len());
-        let mut prev_last: Option<Vec<u8>> = floor;
+        // Each piece's first and last key where they lie, which the caller's
+        // pin holds, in the order of the first.
+        let mut ends = Vec::with_capacity(pieces.len());
         for &si in pieces.iter() {
-            let first = first_of(si)?;
+            let s = &self.segs()[si];
+            match (s.first_key(), s.last_key()) {
+                (Ok(Some(first)), Ok(last)) => ends.push((first, last, si)),
+                (first, last) => {
+                    self.z_refused(&format!(
+                        "promotion: an end of {} does not read: {:?} {:?}",
+                        s.name,
+                        first.err(),
+                        last.err()
+                    ));
+                    return None;
+                }
+            }
+        }
+        ends.sort_by_key(|&(first, ..)| first);
+        for (at, (_, _, si)) in pieces.iter_mut().zip(&ends) {
+            *at = *si;
+        }
+        let mut bounds = Vec::with_capacity(pieces.len());
+        let mut prev_last = floor.as_deref();
+        for (first, last, si) in ends {
             // Strictly above everything before it: the fence that opens
             // at the piece's first key above the last key before it.
-            if prev_last.as_ref().is_some_and(|pl| *pl >= first) {
+            if prev_last.is_some_and(|pl| pl >= first) {
                 self.z_refused(&format!(
                     "promotion: {} first {} not above {}",
                     self.segs()[si].name,
-                    String::from_utf8_lossy(&first),
-                    String::from_utf8_lossy(prev_last.as_deref().unwrap_or_default())
+                    String::from_utf8_lossy(first),
+                    String::from_utf8_lossy(prev_last.unwrap_or_default())
                 ));
                 return None;
             }
@@ -146,25 +152,25 @@ impl Reader {
             // (`tests/fences.rs`). So the fence is taken above whichever
             // of the two is higher, and a key that is the range's lower
             // fence, the empty key over the open one among them, has none.
-            let below: &[u8] = match &prev_last {
-                Some(pl) if pl.as_slice() > range.0.as_slice() => pl,
+            let below: &[u8] = match prev_last {
+                Some(pl) if pl > range.0.as_slice() => pl,
                 _ => &range.0,
             };
-            let b = match fence_above(below, &first) {
+            let b = match fence_above(below, first) {
                 Some(b) if range.1.as_ref().is_none_or(|h| b < h.as_slice()) => b.to_vec(),
                 Some(_) => {
                     self.z_refused(&format!(
                         "promotion: {} first {} outside the range",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(&first)
+                        String::from_utf8_lossy(first)
                     ));
                     return None;
                 }
-                None if first.as_slice() <= range.0.as_slice() => {
+                None if first <= range.0.as_slice() => {
                     self.z_refused(&format!(
                         "promotion: {} first {} outside the range",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(&first)
+                        String::from_utf8_lossy(first)
                     ));
                     return None;
                 }
@@ -172,13 +178,13 @@ impl Reader {
                     self.z_refused(&format!(
                         "promotion: {} first {} parts from the key before it past a fence's length",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(&first)
+                        String::from_utf8_lossy(first)
                     ));
                     return None;
                 }
             };
             bounds.push(b);
-            prev_last = last_of(si);
+            prev_last = last;
         }
         Some(bounds)
     }

@@ -1232,6 +1232,14 @@ pub(super) enum Promotion {
     NoLinks,
 }
 
+/// A promotion linked and not yet published (`Maint::link_promoted`).
+pub(super) struct Linked {
+    /// The live set with each promoted segment in its place.
+    pub(super) segs: Vec<std::sync::Arc<Seg>>,
+    /// Each segment replaced, and the one in its place.
+    pub(super) replaced: Vec<(std::sync::Arc<Seg>, std::sync::Arc<Seg>)>,
+}
+
 /// A merge, or a promotion, that failed and may be made yet: its inputs,
 /// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each

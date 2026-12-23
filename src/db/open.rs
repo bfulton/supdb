@@ -549,6 +549,7 @@ impl Db {
                 },
                 frozen: Vec::new(),
                 gen: 1,
+                forms_gen: 1,
                 lives: 0,
                 replaced: std::sync::Mutex::new(Vec::new()),
                 mean_key_bytes,
@@ -2438,6 +2439,11 @@ impl Db {
             #[cfg(not(feature = "testing"))]
             let _ = again;
         }
+        // The greatest key of each, which the store counts from: one that
+        // does not read refuses the open, whatever checks it was opened on.
+        for s in segs.iter_mut() {
+            s.learn_last()?;
+        }
         // A walk that found every partition clean is said in a slot, once,
         // at the first open after a slot that said nothing of them, so that
         // the next open walks none (`MANIFEST_CLEAN`).
@@ -2457,7 +2463,7 @@ impl Db {
         // the run's open checked it (`Seg::below_fence`): read and merged
         // from where its keys lie. Nothing is written for it here.
         let widened = if segs.iter().any(|s| s.below_fence) {
-            Db::widen_below_fence(&mut segs)
+            Db::widen_below_fence(&mut segs)?
         } else {
             0
         };
@@ -2465,9 +2471,10 @@ impl Db {
         let _ = widened;
         let mut segs: Vec<std::sync::Arc<Seg>> =
             segs.into_iter().map(std::sync::Arc::new).collect();
-        // Whether a segment's reader left pieces to its reads: its handles'
-        // reads then end where a piece's failure is answered (`ATTN_LAZY`).
-        let lazy_keys = segs.iter().any(|s| s.key_checks_pending());
+        // Whether a segment is read on its checks: its handles' reads then
+        // end where a piece's failure is answered, and the segment work's
+        // turns verify what is left and return it (`ATTN_LAZY`).
+        let lazy_keys = segs.iter().any(|s| s.on_key_checks());
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // A store reopened under `Always` attaches the form files it finds
@@ -2684,6 +2691,7 @@ impl Db {
             mem: tables[0].0.clone(),
             frozen: Vec::new(),
             gen: 1,
+            forms_gen: 1,
             lives: 0,
             replaced: std::sync::Mutex::new(Vec::new()),
             mean_key_bytes,

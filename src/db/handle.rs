@@ -260,8 +260,8 @@ pub struct Reader {
     /// store under `Auto` where the controller runs, `ATTN_PAGED` for a
     /// handle of a store under a cipher. Zero for a read under `Off` or
     /// `Always` in the clear, which pays one load and a branch for it.
-    /// A cell, since `ATTN_LAZY` goes once every segment's pieces are
-    /// verified (`Reader::lazy_end`), where the handle's reads return to
+    /// A cell, since `ATTN_LAZY` goes once every segment is
+    /// returned to the plain mapping (`Reader::lazy_end`), where the handle's reads return to
     /// the code of a store that verified at its open.
     pub(super) attn: std::cell::Cell<u8>,
 }
@@ -285,7 +285,7 @@ pub(super) fn attn_paged(attn: u8) -> bool {
 /// at the operation's start for the operations the window's stride
 /// stamps, cleared at its end (`zcensus_end`).
 pub(super) const ATTN_COUNTING: u8 = 4;
-/// A store whose open left pieces of its key sections to its reads
+/// A store whose open left a segment on the checks of its key section
 /// (`KeyCheck::AtFirstRead`), in both: its reads end through `end_slow`,
 /// as a store under a cipher's do, which answers a piece that failed its
 /// word as the damage it is (`Reader::lazy_end`). A store whose

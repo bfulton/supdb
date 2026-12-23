@@ -558,6 +558,11 @@ impl Maint {
         {
             return false;
         }
+        // Pieces of a key section to verify, or a segment to return
+        // (`key_check_step`).
+        if sh.attn_bits.load(AtomicOrdering::Acquire) & ATTN_LAZY != 0 && self.key_checks_owed() {
+            return false;
+        }
         if self.plan_unlooked() {
             return false;
         }
@@ -2492,6 +2497,12 @@ impl Maint {
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
         loop {
             let cur_p = self.shared.state.load(AtomicOrdering::Acquire);
+            // The library's own tests' hold: a publish that lands no table
+            // held between its load of the state and its use of it.
+            #[cfg(test)]
+            if landed.is_none() {
+                Db::kept_held(&self.shared, 1);
+            }
             // SAFETY: this handle is pinned for its operation, and a state
             // is freed only past every pinned slot.
             let cur = unsafe { &*cur_p };
@@ -2552,6 +2563,11 @@ impl Maint {
                 mem,
                 frozen,
                 gen: cur.gen + 1,
+                forms_gen: if landed.is_none() && Db::same_blobs(&cur.segs, &segs) {
+                    cur.forms_gen
+                } else {
+                    cur.gen + 1
+                },
                 lives: cur.lives + u64::from(swapped_live),
                 replaced: std::sync::Mutex::new(
                     cur.replaced_after(swapped_live.then_some(&cur.mem), from),
@@ -3095,13 +3111,15 @@ impl Maint {
                 rest.push(f);
                 continue;
             }
-            // The partition's last key, or nothing if it is empty.
-            let floor: Option<Vec<u8>> = {
-                let b = self.segs()[pi].raw();
-                if b.keys() == 0 {
-                    None
-                } else {
-                    b.key_at(b.keys() - 1).map(|k| k.to_vec())
+            // The partition's last key, or nothing if it is empty: one that
+            // does not read leaves the range to the merge, which refuses a
+            // damaged input by its name.
+            let floor: Option<Vec<u8>> = match self.segs()[pi].last_key() {
+                Ok(k) => k.map(<[u8]>::to_vec),
+                Err(e) => {
+                    self.z_refused(&format!("promotion: {e}"));
+                    rest.push(f);
+                    continue;
                 }
             };
             // Counted before the renames, which change the fences the
@@ -3296,8 +3314,9 @@ impl Maint {
         counted: (u64, u64),
     ) -> Result<Promotion> {
         let (mut linked, mut no_links) = (0, false);
-        let segs = match self.link_promoted(&named, &mut linked, &mut no_links) {
-            Ok(segs) => segs,
+        let Linked { segs, replaced } = match self.link_promoted(&named, &mut linked, &mut no_links)
+        {
+            Ok(made) => made,
             Err(e) => {
                 self.unlink_promoted(&named[..linked]);
                 if no_links {
@@ -3312,6 +3331,9 @@ impl Maint {
         SealCounts::add(&counts.promoted, counted.0);
         SealCounts::add(&counts.promoted_open, counted.1);
         self.publish_segs(segs);
+        for (old, new) in &replaced {
+            self.builds_follow(old, new);
+        }
         self.publish()?;
         let old_names: Vec<String> = named.into_iter().map(|(_, old, _)| old).collect();
         self.retire_segs(&old_names);
@@ -3355,14 +3377,17 @@ impl Maint {
     /// A promotion up to its publish: each segment linked under its new
     /// name and opened there, the links made durable, and the live set
     /// that has them. `linked` counts the names made, and `no_links` says
-    /// the error is a link's, refused for good.
+    /// the error is a link's, refused for good. The segments replaced are
+    /// left as they stood, whatever the outcome: what a promoted one takes
+    /// over it shares.
     pub(super) fn link_promoted(
         &mut self,
         named: &[(usize, String, String)],
         linked: &mut usize,
         no_links: &mut bool,
-    ) -> Result<Vec<std::sync::Arc<Seg>>> {
+    ) -> Result<Linked> {
         let mut segs = self.segs().to_vec();
+        let mut replaced = Vec::with_capacity(named.len());
         for (si, old, new) in named {
             let si = *si;
             if let vault::Linked::NoLinks(e) = self.link_name(old, new)? {
@@ -3424,11 +3449,35 @@ impl Maint {
                 _ if seg.lazy.as_deref().is_some_and(|l| l.unverified) => seg.lazy = None,
                 _ => {}
             }
-            segs[si] = std::sync::Arc::new(seg);
+            // A partition whose fence closes under the pieces promoted
+            // above it is the partition it was, over the same bytes and
+            // under the same form file's name: what the store decided of it
+            // and the form file that serves it are taken over
+            // (`Seg::take_over`). Dropped on purpose is what stands on its
+            // fences or its reader: the ranks and the bounds a piece keeps
+            // against the partitions, which no partition is asked for, and
+            // the identity of its key sequence, by which a cached block
+            // vouches for its keys' ranks, since the blocks are cut and the
+            // last one ends by the fences that have changed.
+            seg.take_over(&segs[si]);
+            // The open above read the ordered index whole, where the form
+            // file serving the partition had its pages dropped: owed again.
+            if seg.z.get().is_some() && z_drop_now(&self.opts, &self.shared) {
+                seg.z_drop_noted.store(true, AtomicOrdering::Release);
+            }
+            let seg = std::sync::Arc::new(seg);
+            replaced.push((std::mem::replace(&mut segs[si], seg.clone()), seg));
         }
+        // A promotion decided over a file that did not read is not named,
+        // as a merge's outputs are not (`compact_run`). A piece of keys
+        // that failed its check between a segment's first key and its last
+        // is no question of a promotion, which copies nothing: the reads
+        // answer it, before and after (`Reader::lazy_end`), and the merge
+        // that takes the segment.
+        vault::check(&self.dir)?;
         self.dir_sync()?;
         self.rank_before_publish(&segs)?;
-        Ok(segs)
+        Ok(Linked { segs, replaced })
     }
 
     /// A promotion's renames as names: each segment whose fences change,

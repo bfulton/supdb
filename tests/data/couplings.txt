@@ -29,9 +29,8 @@ src/bytes.rs	Bytes::<item>	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, p
 src/bytes.rs	Bytes::lend_at	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	Bytes::piecewise	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::<item>	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
-src/bytes.rs	MmapBytes::advise_default	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
+src/bytes.rs	MmapBytes::behind	paged	code	2	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::advise_dontneed	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
-src/bytes.rs	MmapBytes::advise_dontneed_range	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::advise_normal	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::advise_random	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::advise_willneed	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
@@ -46,7 +45,6 @@ src/bytes.rs	MmapBytes::piece_end	paged	code	1	stays	the seam: Paging, piecewise
 src/bytes.rs	MmapBytes::piecewise	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::piecewise	piecewise/ASK_PIECES	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::populate_read	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
-src/bytes.rs	MmapBytes::resident_at	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::resident_share	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	MmapBytes::slice_slow	paged	code	1	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
 src/bytes.rs	Own::<item>	paged	code	2	stays	the seam: Paging, piecewise and the paged mapping are R0's allowed vocabulary
@@ -310,6 +308,7 @@ src/db.rs	compact_job	MergeRest/NoRest	code	1	R4	the hold picks MergeRest: the l
 src/db.rs	compact_job	vault::hold	code	1	S1	vault::hold -> pin::hold; the MergeRest it picks falls at R4
 src/db.rs	compact_run	MergeRest/NoRest	code	1	R4	R: MergeRest
 src/db.rs	compact_run	vault::check	code	1	S1	vault::check -> pin::verify (R8)
+src/db.rs	Maint::link_promoted	vault::check	code	1	S1	as compact_run's: no promotion is named over a file that did not read
 src/db.rs	compact_run	vault::persist	code	1	S6	a merge output's envelope (the envelope arm goes at S6)
 src/db.rs	const AHEAD_REST	attn/rest word	code	1	stays	the builder-ahead stop word
 src/db.rs	const ATTN_PAGED	attn/rest word	code	1	stays	the handle bit (CLAUDE.md, the plain store price)
@@ -581,6 +580,9 @@ src/db/vault.rs	LogCipher::by_nonce_whole_each	log record	test	2	stays	the look 
 src/db/vault.rs	Vault::log_begin_v2	log record	test	2	stays	a test's seam: a log file begun in the sealed form with no link
 src/db/vault.rs	a_look_past_a_hole_finds_what_it_found_before_later_lives_appended	log record	test	5	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
 src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	cipher	test	4	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+src/db.rs	store_over	cipher	test	2	stays	a last key's read failed once under a cipher: the test names the store's cipher in its options
+src/db.rs	store_over	crypt	test	2	stays	a last key's read failed once under a cipher: the test names the store's cipher in its options
+src/db.rs	store_over	vault::tests	test	1	stays	a last key's read failed once under a cipher: the test names the store's cipher in its options
 src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
 src/db.rs	Maint::merged_set	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::unlink_promoted	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)

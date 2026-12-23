@@ -71,6 +71,10 @@
 #                     unset, and the slot is empty behind it;
 #   the stop's order  the answer swapped in before the flag is raised: a
 #                     commit takes the answer and reads the flag unset;
+#   the refusal       a failed piece's bit set before the damage is kept
+#                     (`flatindex::refuse_piece`), and the bit read with
+#                     nothing acquired (`flatindex::piece_refused`): a read
+#                     refused the piece finds no damage at its end;
 #   the telling       the fence before a fill's telling gone
 #                     (`pager::tell`): the fill reads the flag still set
 #                     while the evictor's look reads the count without it;
@@ -149,6 +153,7 @@ db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
+db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
 "
@@ -434,6 +439,24 @@ red stop-order src/db.rs db::loom_models::a_stop_beside_an_error_that_waits_is_h
     let over = slot.swap(answer(), AtomicOrdering::AcqRel);
     stopped.store(true, AtomicOrdering::Release);
     over
+EOF
+
+red refusal src/flatindex.rs db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage \
+  "a read of a refused piece found no damage" <<'EOF'
+    keep();
+    let _ = failed.compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+    bad.fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+=>
+    bad.fetch_or(1u64 << (p % 64), Ordering::AcqRel);
+    let _ = failed.compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
+    keep();
+EOF
+
+red refused src/flatindex.rs db::loom_models::a_read_a_failed_piece_refuses_finds_the_damage \
+  "a read of a refused piece found no damage" <<'EOF'
+    bad.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (p % 64)) != 0
+=>
+    bad.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << (p % 64)) != 0
 EOF
 
 red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \

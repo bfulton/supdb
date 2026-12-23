@@ -540,6 +540,7 @@ tests/data/couplings.txt	src/db.rs vault::tests test	22	35	tests of the encrypti
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	200	216	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/couplings.txt	src/db/vault.rs kind of form file test	10	12	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	62	72	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+tests/data/couplings.txt	src/db.rs vault::check code	2	3	a promotion asks whether every file of the store read before it is named, as a merge asks before its outputs are
 tests/data/door.txt	thread src/litmus.rs *	0	1	the wait of a round the litmus tests of both sides share yields its core, in one place where each had its own
 tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn checked	0	1	the line that was `verify_span`'s, whose place the function took: a checksum row shorter than the pieces the open counted in it
 tests/data/couplings.txt	src/db.rs vault::Link test	0	4	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
@@ -573,3 +574,7 @@ tests/data/couplings.txt	src/db.rs crypt test	54	57	a read inside another operat
 tests/data/couplings.txt	src/db.rs vault::tests test	38	39	a read inside another operation is counted by no window, in the clear and under a cipher (census_ops): the fixture names the store's cipher in its options
 tests/data/sleeps.txt	src/db.rs a_cursors_stamps_are_its_pages_and_not_its_callers	0	2	the caller's own time inside or between reads is what the census must leave out, and no count stands for time that passes
 tests/data/sleeps.txt	src/db.rs what_reads_waited_is_the_faulting_point_reads_own	0	1	the caller's own time inside or between reads is what the census must leave out, and no count stands for time that passes
+tests/data/cost-entries.txt	Reader::seals_at_landing_hold	0	1	a test seam (testing) that counts the seals waiting at the landing's hold, moved from Db, whose line is gone, so that a thread beside a writer closing a run at the hold reads it (tests/db.rs, a_durable_flush_is_answered_at_its_seals_readable_landing), at no key, entry, block or step of an operation
+tests/data/couplings.txt	src/db.rs cipher test	106	108	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs crypt test	57	59	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs vault::tests test	39	40	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options

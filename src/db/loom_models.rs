@@ -736,3 +736,27 @@ fn a_stop_beside_an_error_that_waits_is_heard() {
         assert!(over.is_null() || over == merges);
     });
 }
+
+/// A piece of a key section found damaged beside a read of it
+/// (`flatindex::refuse_piece`, `flatindex::piece_refused`, as
+/// `PieceChecks::verify` calls them): the read that finds the piece refused
+/// hashes nothing, answers as if the key were not there, and asks the store
+/// for its damage at its end (`Reader::lazy_end`), which stands by then.
+#[test]
+fn a_read_a_failed_piece_refuses_finds_the_damage() {
+    model(2, || {
+        let bad = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicU64::new(0));
+        let damage = Arc::new(AtomicBool::new(false));
+        let (b, d) = (bad.clone(), damage.clone());
+        let read = loom::thread::spawn(move || {
+            assert!(
+                !crate::flatindex::piece_refused(&*b, 3) || d.load(Relaxed),
+                "a read of a refused piece found no damage"
+            );
+        });
+        crate::flatindex::refuse_piece(&*bad, &*failed, 3, || damage.store(true, Relaxed));
+        read.join().unwrap();
+        assert_eq!(failed.load(Relaxed), 4);
+    });
+}

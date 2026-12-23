@@ -112,6 +112,12 @@ pub(super) struct State {
     /// are keyed by, so either is rebuilt when the segments or the
     /// memtables change under it.
     pub(super) gen: u64,
+    /// The generation of the last publish that changed what a block's form
+    /// is made of, the partitions, the pieces or the tables: every publish
+    /// but one of the segment work's over the segments that stood, by
+    /// identity and in their places, as a return to the plain mapping is
+    /// (`Maint::key_check_return`). What the builder ahead's forms are held to (`Ahead::gen`).
+    pub(super) forms_gen: u64,
     /// The live tables before `mem` over the store's life: bumped by
     /// every publish that replaces the live table -- a freeze, a switch,
     /// a landing that empties a handed one -- so the writer's upkeep can
@@ -343,7 +349,7 @@ impl State {
             if self.forms[q].len() != next.forms[p].len() {
                 continue;
             }
-            let rebased = !std::sync::Arc::ptr_eq(&self.segs[q], &next.segs[p]);
+            let rebased = self.segs[q].blob.id() != next.segs[p].blob.id();
             rebases += u64::from(rebased);
             for (b, slot) in self.forms[q].iter().enumerate() {
                 let ptr = slot.load(AtomicOrdering::Acquire);
@@ -686,11 +692,11 @@ pub(super) struct Shared {
     pub(super) store_checks: std::sync::Arc<crate::flatindex::StoreChecks>,
     /// The bits every handle's two bytes take at its constructor's end
     /// (`Reader::paged_bits`): `ATTN_PAGED` where the store is under a
-    /// cipher (`pager`), and `ATTN_LAZY` where its open left pieces of its
-    /// segments' key sections to their reads (`KeyCheck::AtFirstRead`),
-    /// whose reads then end through the slow end that answers a piece's
-    /// failure. Set at the open; `ATTN_LAZY` goes once no segment's
-    /// pieces are left to its reads (`Maint::key_check_step`), and a
+    /// cipher (`pager`), and `ATTN_LAZY` where its open left a segment on
+    /// the checks of its key section (`KeyCheck::AtFirstRead`), whose
+    /// reads then end through the slow end that answers a piece's
+    /// failure. Set at the open; `ATTN_LAZY` goes once every segment is
+    /// returned to the plain mapping (`Maint::key_check_step`), and a
     /// handle then drops it at its next slow end (`Reader::lazy_end`).
     pub(super) attn_bits: std::sync::atomic::AtomicU8,
     /// The partitions the open walked for a record with no value, the slot
@@ -728,7 +734,7 @@ pub(super) struct Shared {
     /// serve the partition (`Options::heads_owned`), each under the epoch
     /// its giving up bumped, freed past every pinned reader by the look
     /// that gives them up (`Maint::z_heads_look`), on a later turn.
-    pub(super) retired_heads: RetireList<HeadsBuf>,
+    pub(super) retired_heads: RetireList<std::sync::Arc<HeadsBuf>>,
     /// Copies of heads made, copies given up, and of the copies made
     /// those made for a grant of the records' place alone, the model
     /// saying the raw form does not fit.
@@ -848,9 +854,9 @@ pub(super) struct Shared {
     /// file they install at once (`Options::zpages_stride_trust_built`). Taken by that attach, and
     /// held to the live partitions' names as the codings' record is
     /// (`Maint::z_take_finish_codings`), since a file whose partition a
-    /// merge retired never reaches it. A later attach of the same file, a
-    /// promotion's or a way back from a release, checks its pages as any
-    /// re-attach of a file this process installed does.
+    /// merge retired never reaches it. A later attach of the same file, on
+    /// the way back from a release, checks its pages as any re-attach of a
+    /// file this process installed does.
     pub(super) z_left_seals: std::sync::Mutex<std::collections::HashMap<String, u32>>,
     /// A test's: the next form file build fails as a write error would.
     pub(super) fail_zbuild: std::sync::atomic::AtomicBool,
@@ -1817,16 +1823,17 @@ pub(super) struct RetiredForm(pub(super) *mut CanonicalForm);
 pub(super) struct RetiredSnap(pub(super) *const Snapshot);
 
 /// A form file taken out of its segment's cell (`zfile::ZCell::take`), as
-/// `RetiredForm`: dropping it frees the form file and its mapping, past every
-/// reader that could have loaded the pointer.
+/// `RetiredForm`: dropping it gives up the cell's count of the form file,
+/// past every reader that could have loaded the pointer, and frees it and
+/// its mapping where no other cell holds it (`zfile::ZCell::share`).
 pub(super) struct RetiredZ(pub(super) *mut zfile::ZFile);
 
 impl Drop for RetiredZ {
     fn drop(&mut self) {
-        // SAFETY: from `Box::into_raw` in `ZCell::install`, taken out of
-        // the cell once by `take`, and the sweep drops it past every pinned
-        // reader.
-        drop(unsafe { Box::from_raw(self.0) });
+        // SAFETY: from `Arc::into_raw` in `ZCell`, taken out of the cell
+        // with its count once by `take`, and the sweep drops it past every
+        // pinned reader.
+        drop(unsafe { std::sync::Arc::from_raw(self.0) });
     }
 }
 
@@ -1836,6 +1843,8 @@ impl Drop for RetiredZ {
 /// counted with the store's other mapped blocks. Dropping it frees the
 /// copy: with its segment, or through the retire list, past every reader
 /// that could have loaded its address, where the segment gave it up.
+/// Counted by whoever holds it, since a segment opened again over the same
+/// bytes reads the copy its predecessor reads (`Seg::returned`).
 pub(super) struct HeadsBuf {
     pub(super) p: *mut u8,
     pub(super) len: usize,

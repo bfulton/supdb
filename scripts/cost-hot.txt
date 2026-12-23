@@ -422,3 +422,26 @@ scan_at_probe::scans
 +work: supdb::db::Reader::file_log 4.44
 # A grant of the records' place is counted by the store, and given back.
 +land: supdb::db::Reader::hold_copies_look 0.0016
+# A segment's reader lies at the segment's start (`Seg::blob`), so that a read
+# through a form file adds no offset to reach it. The merge's walk, whose source
+# has not moved, keeps on its stack a byte it held in a register: one
+# instruction a key.
++merge: supdb::db::compact_run 1.01
+# A mapped file is counted, so that the plain reader that follows one read
+# through its checks is over the same mapping (`MmapBytes::plain`): the count
+# made once a file opened, and given up with the mapping once a file closed.
++land: supdb::bytes::MmapBytes::open_store 0.003
++land: alloc::sync::Arc::drop_slow (over the engine) 0.0031
+# No growth: the linker folds the guards' drops of several types into one, whose
+# 91 instructions over the run a type of the standard library named and a type
+# of the engine's now names.
++land: core::ptr::drop_glue (over the engine) 0.001
+# A state says at which of the store's sets of forms it was made
+# (`State::forms_gen`), which a publish of the same segments carries on and any
+# other moves: thirteen instructions a publish.
++land: supdb::db::Maint::publish_segs_with 0.0015
+# A promotion takes both ends of each piece once and orders the pieces by the
+# first, in itself, where calls took them at every compare. The two promotions
+# of the run cost 7,292 instructions with their calls where they cost 9,297.
++land: supdb::db::Reader::promotion_chain 0.0062
++land: core::slice::sort::shared::smallsort::insertion_sort_shift_left (over the engine) 0.001

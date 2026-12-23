@@ -129,26 +129,17 @@ impl Maint {
         }
     }
 
-    /// One turn of the second form's building (`Options::zpages`
-    /// `Always`), on this thread's loop: a finished build collected and
-    /// its form file installed, then the next build started, one at a time,
-    /// on a thread of its own at idle priority. Inside a settle of the
-    /// form (`MaintAsk::ZSettle`) every kind of build is due -- the first
-    /// of a partition that has none, the retry of one that failed once
-    /// its backoff has passed, the rebuild of a form file a check took out
-    /// of service; the loop's own turns build only for partitions with
-    /// none, and only under `Options::zpages_eager`.
     /// Under `KeyCheck::AtFirstRead`, a turn of the segment work's: up to
     /// `budget` pieces no read has touched verified, on the segments in
     /// order (`Blob::verify_key_pieces`), the kernel asked for their span
-    /// first where it is not resident; then
-    /// every segment whose pieces are all verified opened again on the
-    /// plain mapping and published, the old state freed past every pin as
-    /// any other (`publish_segs`), so that its reads take the code of a
-    /// store that verified at its open. A segment with a piece that failed
-    /// stays on its checks, which answer the damage. Once none is left,
-    /// the store's handles drop `ATTN_LAZY` (`Reader::lazy_end`). Whether
-    /// the turn verified or returned anything.
+    /// first where it is not resident; then every segment whose pieces are
+    /// all verified read on the plain mapping and published so
+    /// (`key_check_return`), the old state freed past every pin as any other
+    /// (`publish_segs`), so that its reads take the code of a store that
+    /// verified at its open. A segment with a piece that failed stays on its
+    /// checks, which answer the damage. Once none is left, the store's
+    /// handles drop `ATTN_LAZY` (`Reader::lazy_end`). Whether the turn
+    /// verified or returned anything.
     #[cold]
     #[inline(never)]
     pub(super) fn key_check_step(&mut self, budget: std::time::Duration) -> bool {
@@ -207,92 +198,77 @@ impl Maint {
         verified > 0 || returned
     }
 
-    /// The segments `ready`, every piece of each verified, opened again
-    /// on the plain mapping with what their open found (the Bloom and the
-    /// tombstone flags, a partition's record with no value) and published
-    /// in their places. A segment whose open fails keeps its checks for
+    /// Whether a turn of `key_check_step` has something to do: a segment on
+    /// its checks that is not on them for the open's life, or none left and
+    /// the store's route through them still up. A segment stays on its
+    /// checks for the open's life where a piece failed or its return was
+    /// refused, and the route of a store with damage stays up: neither is
+    /// work, and a store of nothing else sleeps.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn key_checks_owed(&self) -> bool {
+        let _op = self.op();
+        let mut on_checks = self
+            .segs()
+            .iter()
+            .filter_map(|s| s.lazy.as_ref())
+            .filter_map(|l| l.keys.as_ref().map(|checks| (l, checks)))
+            .peekable();
+        if on_checks.peek().is_none() {
+            return self.shared.store_checks.damage().is_none();
+        }
+        on_checks.any(|(l, checks)| {
+            checks.failed().is_none() && !l.no_return.load(AtomicOrdering::Relaxed)
+        })
+    }
+
+    /// The segments `ready`, every piece of each verified, each replaced by
+    /// itself read on the plain mapping (`Seg::returned`) and published in
+    /// its place. A segment that cannot be returned keeps its checks for
     /// the open's life (`SegLazy::no_return`), and so does every one of a
     /// return whose rank before the publish fails: a failure is kept, and
-    /// a return tried again at every turn reopens its segments each time
-    /// for a rank that fails again. Each is found in the list
-    /// as it stands now by its identity, never by the place it had when
-    /// it was verified, and one no longer in it is left to whatever
-    /// replaced it.
+    /// a return tried again at every turn asks each time for a rank that
+    /// fails again. Each is found in the list as it stands now by its
+    /// identity, never by the place it had when it was verified, and one no
+    /// longer in it is left to whatever replaced it. A build in flight is
+    /// the returned segment's from here on, so that what it finds of the
+    /// partition is noted where the next look reads it.
     pub(super) fn key_check_return(&mut self, ready: &[std::sync::Arc<Seg>]) -> bool {
-        let mut segs = {
-            let _op = self.op();
-            self.segs().to_vec()
-        };
-        let mut returned = 0u64;
+        self.key_check_return_as(ready, Seg::returned)
+    }
+
+    /// `key_check_return`, each segment made again by `again`: a segment on
+    /// its checks has a mapped file under it, which `Seg::returned` always
+    /// makes again, so one that cannot be is a test's to hand in.
+    pub(super) fn key_check_return_as(
+        &mut self,
+        ready: &[std::sync::Arc<Seg>],
+        again: impl Fn(&Seg) -> Option<Seg>,
+    ) -> bool {
+        // One operation from the list it reads to the publish: the loop's
+        // turn comes here in none, and the writer publishes beside it.
+        let _op = self.op();
+        let mut segs = self.segs().to_vec();
+        let mut returned = Vec::new();
         for r in ready {
             let Some(si) = segs.iter().position(|s| std::sync::Arc::ptr_eq(s, r)) else {
                 continue;
             };
-            let old = &segs[si];
-            let facts = old.bloom.clone().map(|b| {
-                (
-                    b,
-                    Tombs {
-                        any: old.tombs,
-                        bare: old.bare,
-                    },
-                )
-            });
-            match Seg::open_landed(
-                &self.dir,
-                &old.name,
-                self.advice_random(),
-                self.opts.read_advice != ReadAdvice::Normal,
-                self.opts.segment.checksums,
-                facts,
-            ) {
-                Ok(mut seg) => {
-                    seg.learned_from(old);
-                    seg.ord_rebuilt = old.ord_rebuilt;
-                    // The fences the open gave it and not its name's again:
-                    // a piece laid below its name's low fence was widened
-                    // to where its keys lie (`Db::widen_below_fence`), and
-                    // by the name's a read never asks it for the keys below.
-                    seg.lo = old.lo.clone();
-                    seg.hi = old.hi.clone();
-                    // The form file the old reader served is the same
-                    // file's, and is attached to the new one before it is
-                    // published: a cell left empty sends the partition's
-                    // reads to the raw form until something attaches the
-                    // file again, which under the controller is nothing
-                    // that the return asks for.
-                    if old.z.get().is_some() {
-                        Db::z_attach(
-                            &self.dir,
-                            &seg,
-                            Db::z_advise(&self.opts),
-                            self.opts.zpages_memo,
-                            self.opts.zpages_scan_prefetch,
-                            ZAttachLines {
-                                drop_raw: z_drop_now(&self.opts, &self.shared),
-                                time_decodes: self.opts.z_times_decodes(),
-                            },
-                            &self.opts.z_stride_attach(),
-                            &self.shared.z,
-                        );
-                    }
+            match again(r) {
+                Some(seg) => {
                     segs[si] = std::sync::Arc::new(seg);
-                    returned += 1;
+                    returned.push((r, segs[si].clone()));
                 }
-                Err(_) => {
-                    if let Some(l) = old.lazy.as_deref() {
+                None => {
+                    if let Some(l) = r.lazy.as_deref() {
                         l.no_return.store(true, AtomicOrdering::Relaxed);
                     }
                 }
             }
         }
-        if returned == 0 {
+        if returned.is_empty() {
             return false;
         }
-        // The rank reads the state (whether the store shares its live
-        // table) and the publish the one it replaces, which the upkeep
-        // reads inside an operation.
-        let _op = self.op();
         let ranked = !self
             .shared
             .fail_return_rank
@@ -306,13 +282,37 @@ impl Maint {
             }
             return false;
         }
-        // Before a reader can see it: whoever finds the segments returned
-        // finds them counted.
-        self.shared.key_returns[0].fetch_add(returned, AtomicOrdering::Relaxed);
+        // Counted before a reader can see it: whoever finds the segments
+        // returned finds them counted.
+        self.shared.key_returns[0].fetch_add(returned.len() as u64, AtomicOrdering::Relaxed);
         self.publish_segs(segs);
+        for (old, new) in &returned {
+            self.builds_follow(old, new);
+        }
         true
     }
 
+    /// A build or a warm in flight for `old` made one for `new`, which has
+    /// replaced it over the same bytes: what the job finds of the partition
+    /// -- a decline, a failure and its retry -- is noted on the segment the
+    /// next look reads.
+    pub(super) fn builds_follow(&mut self, old: &std::sync::Arc<Seg>, new: &std::sync::Arc<Seg>) {
+        for b in [&mut self.zbuild, &mut self.zahead].into_iter().flatten() {
+            if std::sync::Arc::ptr_eq(&b.seg, old) {
+                b.seg = new.clone();
+            }
+        }
+    }
+
+    /// One turn of the second form's building (`Options::zpages`
+    /// `Always`), on this thread's loop: a finished build collected and
+    /// its form file installed, then the next build started, one at a time,
+    /// on a thread of its own at idle priority. Inside a settle of the
+    /// form (`MaintAsk::ZSettle`) every kind of build is due -- the first
+    /// of a partition that has none, the retry of one that failed once
+    /// its backoff has passed, the rebuild of a form file a check took out
+    /// of service; the loop's own turns build only for partitions with
+    /// none, and only under `Options::zpages_eager`.
     pub(super) fn z_step(&mut self) {
         self.z_heads_look();
         self.z_refill_look();

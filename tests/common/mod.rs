@@ -165,7 +165,7 @@ pub fn options() -> supdb::Options {
         one_file: one_file_switch(),
         direct_puts: false,
         memory_budget: Some(ROOM),
-        ..supdb::Options::default()
+        ..defaults()
     };
     if !stride_switch() {
         return o;
@@ -198,6 +198,34 @@ pub fn machine_options() -> supdb::Options {
 pub fn one_file_switch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SUPDB_TEST_ONEFILE").is_ok_and(|v| v == "1"))
+}
+
+/// Whether the tests' stores leave their segments' key sections to be
+/// checked as they are read (`KeyCheck::AtFirstRead`):
+/// `SUPDB_TEST_FIRST_READ=1`, read once. The engine's default checks them
+/// at the open, so a run of the tests under the switch is the one run that
+/// opens every store of theirs through the checks and has its segment work
+/// return the segments to the plain mapping while the test reads. A test
+/// that is about when the check is made names it.
+pub fn first_read_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SUPDB_TEST_FIRST_READ").is_ok_and(|v| v == "1"))
+}
+
+/// The engine's defaults, and under the switch (`first_read_switch`) the
+/// key sections checked as they are read: what a test that builds its
+/// options on no other helper of this module builds on.
+#[allow(dead_code)]
+pub fn defaults() -> supdb::Options {
+    let d = supdb::Options::default();
+    supdb::Options {
+        key_check: if first_read_switch() {
+            supdb::KeyCheck::AtFirstRead
+        } else {
+            d.key_check
+        },
+        ..d
+    }
 }
 
 /// `o` as a store of files, whatever the switch says: for a test of the

@@ -39,7 +39,7 @@ fn base() -> Options {
         // A put here is a write to the log (`common::options`).
         direct_puts: false,
         memory_budget: Some(common::ROOM),
-        ..Options::default()
+        ..common::defaults()
     }
 }
 
@@ -55,6 +55,42 @@ fn the_stores_here_are_kept_in_one_file_under_the_switch() {
         db.stats().one.is_some(),
         common::one_file_switch(),
         "a store built on base() keeps a data file only under the switch"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The switch's count: a store built on `base()` opens with its segments on
+/// their checks exactly where the switch says, so that the `firstread`
+/// group's green over this binary is read after a count that its stores
+/// were checked as they are read. The group asks for this test by name
+/// (`scripts/check.sh firstread`).
+#[test]
+fn the_stores_here_are_checked_as_they_are_read_under_the_switch() {
+    let d = scratch("dur-base-first-read");
+    // The segment work run by the writer's calls alone, so that none is
+    // returned to the plain mapping before the count.
+    let o = Options {
+        publish_in_background: false,
+        ..base()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.append(b"key", b"value");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let mut db = Db::open(&d, o).unwrap();
+    let on = common::first_read_switch();
+    assert_eq!(
+        db.segments_checked_as_read() > 0,
+        on,
+        "a store built on base() opens on its checks only under the switch"
+    );
+    db.settle().unwrap();
+    assert_eq!(
+        (db.segments_checked_as_read(), db.key_check_counts()[0] > 0),
+        (0, on),
+        "and is returned to the plain mapping"
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -14129,7 +14165,7 @@ fn a_fallback_past_a_merges_landing_opens_a_store_in_one_file_with_every_key() {
         "onefile",
         Options {
             one_file: true,
-            ..Options::default()
+            ..common::defaults()
         },
     );
 }
@@ -19250,7 +19286,7 @@ fn a_value_that_holds_a_forged_batch_in_a_torn_commit_does_not_refuse_the_store(
     let d = scratch("dur-forged-torn");
     let opts = Options {
         direct_ingest: false,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut db = Db::create(&made(&d), opts.clone()).unwrap();
     for k in ["a", "b", "c"] {
@@ -19293,7 +19329,7 @@ fn a_last_lifes_value_that_holds_a_forged_batch_does_not_refuse_a_store_closed_c
         direct_ingest: false,
         seal_bytes: 64 << 10,
         seal_max_pct: 0,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut value = Vec::new();
     for id in 0..48 {
@@ -19357,7 +19393,7 @@ fn forged_anchors_in_a_torn_value_do_not_refuse_the_store() {
         let opts = Options {
             direct_ingest: false,
             sync,
-            ..Options::default()
+            ..common::defaults()
         };
         let mut db = Db::create(&made(&d), opts.clone()).unwrap();
         for k in ["a", "b", "c"] {
@@ -23373,7 +23409,7 @@ fn a_kept_slot_failure_with_no_frames(merge: bool) {
         // held landing would otherwise park the flush behind.
         partition_on_flush: false,
         flush_schedules: true,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
     assert!(
