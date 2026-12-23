@@ -344,6 +344,10 @@ scan_at_probe::scans
 +land: supdb::db::Maint::join_ranges 0.0119
 +land: supdb::db::Maint::start_compact 0.0007
 +land: supdb::db::Reader::merge_due_in 0.0045
+# A merge's start, two in the run: its options and its three boxes, which the
+# compiler leaves out of line of it.
++land: supdb::db::Maint::merge_opts 0.0016
++land: alloc::boxed::box_new_uninit 0.001
 # Once a segment: the path beside which a writer of its caller's puts the
 # blocks it holds past a bound, made and dropped, and once a piece, whether the
 # writer spreads its syncs, in either layout.
