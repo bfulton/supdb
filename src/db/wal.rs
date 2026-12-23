@@ -2505,6 +2505,8 @@ impl Wal {
     /// Under a cipher, the heads of the log files `ids`, as their headers say
     /// them and each on the device where the open has `synced` it, noted for
     /// the slots that come to need one of them (`vault::Vault::note_head`).
+    /// A file with nothing in it, its header lost or torn or another file's,
+    /// has no head: a slot that needs it says the next one's.
     ///
     /// With `seq`, a record of the one file given, its head is also the log's
     /// place where a table an open's replay filled ends, at `seq`: every
@@ -2528,8 +2530,12 @@ impl Wal {
         for &id in ids {
             let mut head = Vec::new();
             vault::open(Db::wal_path(dir, id))?
-                .take(WAL_SEALED_LEN as u64)
+                .take(WAL_LOST_SECTOR.max(WAL_SEALED_LEN) as u64)
                 .read_to_end(&mut head)?;
+            // Nothing in it, as the replay read it (`Wal::replay_view`).
+            if wal_head_lost(&head) {
+                continue;
+            }
             let Sealed::Open(enc, _) = Wal::sealed(&v, id, &head)? else {
                 continue;
             };
