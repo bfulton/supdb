@@ -389,11 +389,17 @@ pub(crate) fn fill<T: Default + Clone>(v: &mut Vec<T>, n: usize) -> Result<()> {
     Ok(())
 }
 
-/// `n` zeroes, by `fill`.
+/// `n` zeroes, by `fill` in a browser's module, whose memory ends at 4 GiB
+/// and which ends itself where it cannot grow. A process's own allocator
+/// has the pages zeroed already.
+#[inline]
 pub(crate) fn zeroes<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
-    let mut v = Vec::new();
-    fill(&mut v, n)?;
-    Ok(v)
+    if cfg!(target_family = "wasm") {
+        let mut v = Vec::new();
+        fill(&mut v, n)?;
+        return Ok(v);
+    }
+    Ok(vec![T::default(); n])
 }
 
 /// The error of a length there is no memory for.

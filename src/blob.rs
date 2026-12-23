@@ -1086,6 +1086,22 @@ struct Fetched {
     of: Option<(u64, u64)>,
 }
 
+impl Fetched {
+    /// The buffer back to the thread, after a read of `run` bytes out of it.
+    /// A read that failed over these bytes asks for them again: they may be
+    /// what failed it, and the source may answer right now.
+    #[cold]
+    #[inline(never)]
+    fn give_back(mut self, run: usize, failed: bool) {
+        if failed {
+            self.of = None;
+        }
+        if run <= SCRATCH_KEEPS {
+            SCRATCH.with(|s| s.raw.set(self));
+        }
+    }
+}
+
 /// The longest run whose read leaves its buffers with the thread. A run
 /// past it is most of what was fetched and decoded for it, so the buffers
 /// serve no other key, and kept they would hold the longest run each thread
@@ -2617,15 +2633,8 @@ impl<B: Bytes> Blob<B> {
             self.set_dec_at(held);
             r
         })();
-        if let Some(mut fetched) = fetched {
-            // A read that failed over these bytes asks for them again: they
-            // may be what failed it, and the source may answer right now.
-            if out.is_err() {
-                fetched.of = None;
-            }
-            if b - a <= SCRATCH_KEEPS {
-                SCRATCH.with(|s| s.raw.set(fetched));
-            }
+        if let Some(fetched) = fetched {
+            fetched.give_back(b - a, out.is_err());
         }
         out
     }
