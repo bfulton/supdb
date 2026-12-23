@@ -5046,8 +5046,11 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
         assert_eq!(turns(&db), (1, 0), "{what}: one fill begun");
         assert!(db.advice_random(), "{what}: the phase is as it was");
         assert!(advised(&dir, suffix).iter().all(|&r| !r), "{what}: filling");
-        // A scan's phase and back leaves a fill as it is.
+        // A scan's phase and back leaves a fill as it is, and asks for
+        // nothing it has.
+        let asked = db.zpage_counts().seg_advices;
         check_long_scan(&db);
+        assert_eq!(db.zpage_counts().seg_advices, asked, "{what}: a scan in it");
         assert!(!db.advice_random(), "{what}: a phase of scans");
         cold();
         far(23);
@@ -5237,6 +5240,12 @@ fn phase_changes(keys: usize, cache: bool, pieces: bool) -> PhaseChange {
     });
     let walked = near();
     assert!(!r.advice_random(), "premise: a long scan");
+    // The same scan again finds them so.
+    let again = asked(&mut || {
+        r.scan(&spaced_key(100), 1_300, common::kv(&mut |_, _| ()))
+            .unwrap();
+    });
+    assert_eq!((again, near()), (0, walked), "asked once a phase");
     let back = asked(&mut || point(&r));
     assert_eq!(near(), 0, "put back");
     let paged = asked(&mut || {
@@ -5250,6 +5259,26 @@ fn phase_changes(keys: usize, cache: bool, pieces: bool) -> PhaseChange {
     });
     point(&r);
     assert_eq!(near(), 0, "put back after the pages");
+    // A point read through another handle ends the phase under a scan,
+    // which leaves the segments it enters after as they are: nothing would
+    // put them back.
+    let other = db.reader().unwrap();
+    let mut n = 0;
+    r.scan(
+        &spaced_key(100),
+        1_300,
+        common::kv(&mut |_, _| {
+            if n == 0 {
+                assert!(near() >= 1, "premise: the scan's first segments");
+                point(&other);
+            }
+            n += 1;
+        }),
+    )
+    .unwrap();
+    assert!(n >= 1_300, "{n}");
+    assert_eq!(near(), 0, "a phase ended under the scan");
+    drop(other);
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
