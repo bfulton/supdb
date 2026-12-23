@@ -368,7 +368,7 @@ fn a_segment_writers_misuse_is_not_damage() {
     }
     let mut w = writer("open");
     w.begin(b"k").unwrap();
-    let e = w.finish(1).err().expect("a key still open");
+    let e = w.finish(1).expect_err("a key still open");
     assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

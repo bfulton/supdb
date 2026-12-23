@@ -524,3 +524,5 @@ tests/data/cost-entries.txt	Db::forget_forms_unretracted	0	1	a test seam of the 
 tests/data/couplings.txt	src/db.rs vault::plain_name code	0	1	the manifest parse holds each name to the door's plain-name test before it is joined to the store's directory, so a slot cannot name a file outside the store
 tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-file store's table of extents holds each name the same way before it is joined to the store's directory
 tests/data/door.txt	thread src/db/vault.rs *	1	2	a writer of a cipher store's marker tries the directory's lock for a bounded time, asleep between its tries, where it waited for good on whoever held it
+tests/data/door.txt	allow src/db.rs checkpoint_claim	0	1	a checkpoint's directory is claimed by one call, which makes it or takes over what a crash left there: the caller's destination, which is no store's file, by the system's own calls
+tests/data/unreached.txt	src/db.rs impl Db::fn zpages_settle	0	16	the lines Db::zpages_settle_with held, moved with its body into the one function that called it

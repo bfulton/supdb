@@ -1647,7 +1647,9 @@ pub(super) fn manifest_parse_with(
         Some(w) => u32::from_le_bytes(w.try_into().unwrap()),
         _ => 0,
     };
-    if [seq, covered, needs_log].iter().any(|&n| n >= NUMBER_END) {
+    // A log file with no number after it is none the store can have
+    // (`Db::log_refusal`).
+    if seq >= NUMBER_END || covered >= NUMBER_END {
         return Err(err("manifest holds a number no store counts to"));
     }
     // A store kept in one file: the table of its files' places, behind the

@@ -177,6 +177,7 @@ impl Db {
         self.wal.stray = true;
         std::mem::forget(self.r.shared.clone());
         std::mem::forget(self.direct.take());
+        #[cfg(feature = "cipher")]
         std::mem::forget(self.vault.take());
         let gone = MaintHome::Away(MaintAway {
             tx: None,
