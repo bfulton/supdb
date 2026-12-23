@@ -176,7 +176,7 @@ lists where each lies, and the log, the slots and the runs stay files.
 ## The segment
 
 A segment is this store's SSTable: an immutable sorted file with its own
-index. Its regions, each found by its place in the superblock:
+index. Its regions:
 
 - the **superblock**, the first 4,096 bytes, which says where every other
   region lies;
@@ -184,22 +184,18 @@ index. Its regions, each found by its place in the superblock:
   holding the key and either its values or where they lie; every n-th key
   copied out, to start a search; a directory of the records' offsets; the
   hash table; and a row of checksums;
-- the **blocks**, which hold the values too large for a record. A block
-  packs the runs of many keys and is checksummed by the chunk;
-- the **block table**, which says where each block lies.
-
-The key section follows the superblock and the blocks follow it, until the
-blocks outweigh the records as the file is written: the blocks, or the first
-of them, are then ahead of the key section, since the writer holds the
-smaller of the two in memory and streams the other.
+- the **blocks**, which hold the values too large for a record, and come
+  before the key section where they outweigh it. A block packs the runs of
+  many keys and is checksummed by the chunk;
+- the **block table**: where each block lies.
 
 The hash table has 8-byte slots, each a tag and the offset of the key's
 record, and is at most three-quarters full. A point read hashes the key,
 probes the table and compares the key in the record it lands on. A run of up
 to `Options::inline_bytes` (256) is in the record itself, so reading it
 touches no block. A key that is not there ends at an empty slot, so a
-partition needs no filter in front of it. The hash is keyed by a seed the
-segment carries, so keys cannot be chosen in advance to share a slot.
+partition needs no filter. The hash is keyed by a seed the segment
+carries, so keys cannot be chosen in advance to share a slot.
 
 The index is designed for data in memory, where the unit of transfer is a
 64-byte cache line and the scarce thing is dependent misses. A B-tree's
