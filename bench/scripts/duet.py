@@ -656,13 +656,14 @@ def perf(a, sample=run, pause=time.sleep):
         print("perf: a loss that was chosen is declared in bench/scripts/slower.txt, tabs between:")
         for test, q, (m, _) in slower:
             print(f"{test}\t{q}\t{percent(m)}\tWHY")
-    if not done:
+    # A test with a rate not settled had none; one slower is a verdict.
+    judged_all = len(done) - len({t for t, _, _ in unsettled})
+    if not judged_all and not slower:
         print("perf: judged nothing: no test had its verdict", file=sys.stderr)
         return 2
     if slower:
         return 1
     # Last, so that a green run is read by what it judged.
-    judged_all = len(done) - len({t for t, _, _ in unsettled})
     print(f"perf: green: {judged_all} of {len(tests)} tests had a verdict")
     return 0
 
@@ -1038,6 +1039,9 @@ def self_test():
         code, said = go(a, b, short, longest, sample=by_name)
         assert code == 0 and "not ruled out: supdb:scan:10000" in said, said
         assert said.rstrip().endswith("\nperf: green: 1 of 2 tests had a verdict"), said
+        # Where that is every test done, the run judged nothing.
+        code, said = go(a, b, short, sample=by_name)
+        assert code == 2 and "not ruled out: supdb:scan:10000" in said and "judged nothing" in said, said
         # A smaller size of a pass says nothing against a larger's being short,
         # and a larger size's length nothing of a smaller one's.
         small = "supdb:lag:10000"
