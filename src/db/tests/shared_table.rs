@@ -1354,9 +1354,9 @@ fn own_put_beside_a_claim(name: &str, scanned: bool) {
 /// a batch dropped before the look and answered then notwithstanding.
 #[test]
 fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
-    for staged in [true, false] {
+    for (run, staged) in [(false, true), (false, false), (true, true), (true, false)] {
         let dir = std::env::temp_dir().join(format!(
-            "supdb-next-look-failure-{staged}-{}",
+            "supdb-next-look-failure-{run}-{staged}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1366,15 +1366,18 @@ fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
                 share_on_write: true,
                 sync: crate::SyncPolicy::Explicit,
                 held_frames: false,
-                direct_ingest: false,
+                direct_ingest: run,
                 ..Default::default()
             },
         )
         .unwrap();
-        let r = db.reader().unwrap();
-        assert!(!r.put(b"handle", b"v").unwrap(), "refused, and counted");
         db.append(b"k", b"rolled back");
         db.rollback().unwrap();
+        db.append(b"j", b"committed");
+        db.commit().unwrap();
+        assert_eq!(db.direct.is_some(), run, "premise");
+        let r = db.reader().unwrap();
+        assert!(!r.put(b"handle", b"v").unwrap(), "refused, and counted");
         assert!(db.look_dropped, "premise: a drop before the look");
         if staged {
             db.append(b"k", b"x");
@@ -1388,6 +1391,71 @@ fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
         assert_eq!(db.count(b"k").unwrap(), 0);
         assert_eq!(db.commit().is_err(), !staged, "answered once");
         db.commit().unwrap();
+        drop(r);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// The same of a failure the store keeps, the seal queue's stop: the batch
+/// its look dropped, of a run or of the log, is that commit's to answer,
+/// and with nothing staged the commit has nothing to answer and is over.
+/// A batch no step dropped is answered as well.
+#[test]
+fn a_kept_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
+    for (run, staged) in [(true, true), (true, false), (false, true), (false, false)] {
+        let what = format!("run {run}, staged {staged}");
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-look-kept-{run}-{staged}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = crate::db::Db::create(
+            &dir,
+            crate::Options {
+                share_on_write: true,
+                sync: crate::SyncPolicy::Explicit,
+                held_frames: false,
+                direct_ingest: run,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.append(b"j", b"committed");
+        db.commit().unwrap();
+        assert_eq!(db.direct.is_some(), run, "{what}: premise");
+        let r = db.reader().unwrap();
+        assert!(!r.put(b"handle", b"v").unwrap(), "refused, and counted");
+        if staged {
+            db.append(b"k", b"x");
+        }
+        let e = std::io::Error::other("a seal's fsync");
+        db.shared.wedge(crate::db::KEPT_SEAL, &e);
+        let op = db.op();
+        let e = db.share_look().unwrap_err();
+        assert!(db.lost.is_some(), "{what}: premise: kept");
+        let got = db.share_look_failed(e);
+        assert_eq!(got.is_err(), staged, "{what}");
+        assert!(got.unwrap_or(true), "{what}: the commit is over");
+        if staged && !run {
+            // As a drop refused its fresh table leaves it.
+            let mem = db.r.mem();
+            mem.append(
+                db.wkey.writing(),
+                mem.hash(b"k"),
+                b"k",
+                b"x",
+                &db.r.shared.readers,
+            );
+            let e = db.answer_kept();
+            assert!(db.share_look_failed(e).is_err(), "{what}: staged still");
+        }
+        drop(op);
+        for _ in 0..2 {
+            db.commit().expect_err("the kept failure");
+        }
+        assert_eq!(db.count(b"j").unwrap(), 1, "{what}");
+        assert_eq!(db.count(b"k").unwrap(), 0, "{what}");
         drop(r);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();

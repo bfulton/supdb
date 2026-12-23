@@ -73,9 +73,8 @@ long it is, and it returns the number of keys it handed over.
   from then on, but by a scan of a handle under `Isolation::Dirty` that had
   scanned it while it was staged on an ordered run (`ROADMAP.md`), and
   whether a reopened store holds it is not known until it is reopened.
-- A failed sync of any of the store's files, a seal that fails, a write that
-  cannot be put back, and a log that cannot be made to say an ordered run
-  closed unsynced before it are kept: from then on the store refuses
+- A failed sync of any of the store's files, a seal that fails, and a
+  write that cannot be put back are kept: from then on the store refuses
   every commit, `sync`, `flush` and `settle`, in the failure's own words,
   until it is reopened, a commit before anything of its batch reaches the
   log. Reads go on, and the reopen replays every log no manifest covers.

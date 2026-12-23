@@ -216,6 +216,10 @@ impl Db {
             }
             return Ok(());
         }
+        debug_assert!(
+            !self.run_unsaid || !self.wal.staged(),
+            "a frame past a run the log does not say closed unsynced"
+        );
         self.wal.mark_commit();
         self.log_trim();
         if let Err(e) = self.wal.write() {
@@ -481,9 +485,12 @@ impl Db {
         }
         self.wal.drop_synced();
         // Every commit is covered but those of an open run whose file is
-        // their log, which its own sync counts down behind (`sync_run`).
-        let run = self.direct.as_ref().is_some_and(|d| d.unsynced);
-        if !run || self.r.mem().after & RUN_LOGGED != 0 {
+        // their log, and watched, which its own sync counts (`sync_run`).
+        let run = self
+            .direct
+            .as_ref()
+            .is_some_and(|d| d.unsynced && d.watch.is_some());
+        if !run {
             self.unsynced = 0;
         }
         Ok(())

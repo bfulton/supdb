@@ -1235,7 +1235,11 @@ impl Db {
     pub(super) fn leave_direct(&mut self) -> bool {
         // The hashed table the batch moves to, made before anything of the
         // run is taken: a block refused refuses the write that ended the
-        // run, the run open and its batch staged as they stand.
+        // run, the run open and its batch staged as they stand. The one
+        // writer's, which the batch is written as: a look that asked for a
+        // shared one and could not close the run (`share`) left the ask
+        // standing, and a handle that still writes makes it again.
+        self.share_next = false;
         let fresh = match self.fresh_table() {
             Ok(t) => std::sync::Arc::new(t),
             Err(e) => {
@@ -1278,9 +1282,8 @@ impl Db {
             .mem()
             .truncate_entries(self.wkey.writing(), committed);
         // The run is handed whatever the close answers, so a failure of it
-        // -- the next log file not marked as following a run left loose
-        // (`close_run`) -- is the store's lost durability, which every
-        // commit, sync and flush answers from here (`Db::lost`).
+        // is the store's lost durability, which every commit, sync and
+        // flush answers from here (`Db::lost`).
         if let Err(e) = self.close_direct_under(fresh) {
             let _ = self.keep_lost(e);
         }
@@ -1810,7 +1813,9 @@ impl Db {
             return Ok(());
         }
         if let Err(e) = self.share_look() {
-            self.share_look_failed(e)?;
+            if self.share_look_failed(e)? {
+                return Ok(());
+            }
         }
         let t = std::time::Instant::now();
         // Nothing lent while a shared table stands (`Reader::sharing`):
@@ -1979,7 +1984,9 @@ impl Db {
     pub(super) fn refuse_commit(&mut self, e: std::io::Error) -> std::io::Error {
         let e = self.answer_pending(e);
         self.pending_refusal = false;
-        self.fail_staged(e)
+        let e = self.fail_staged(e);
+        self.answer_unsaid();
+        e
     }
 
     /// A commit refused by a failure of the store's segment work that no
@@ -2022,19 +2029,26 @@ impl Db {
     /// changes the live table's kind, and a seal commits what is staged as
     /// a commit does. A failure before the batch was committed dropped it,
     /// and is this commit's answer; one after it, or with nothing staged,
-    /// is the next commit's (`Db::owe`), and this one goes on. A failure
-    /// the store keeps is this commit's answer, with what is staged
-    /// dropped.
+    /// is the next commit's (`Db::owe`), and this one goes on. Under a
+    /// failure the store keeps, a batch that could not be dropped is this
+    /// commit's to answer too; one the look committed is committed, which
+    /// is the answer, and the commit is over (`true`): the calls after it
+    /// answer what is kept.
     #[inline(never)]
-    pub(super) fn share_look_failed(&mut self, e: std::io::Error) -> Result<()> {
-        if self.lost.is_some() {
-            return Err(self.fail_staged(e));
-        }
+    pub(super) fn share_look_failed(&mut self, e: std::io::Error) -> Result<bool> {
         if std::mem::take(&mut self.look_dropped) {
             return Err(e);
         }
+        if self.lost.is_some() {
+            // Staged still where it could not be dropped (`rollback`).
+            let mem = self.mem();
+            if mem.shared.is_none() && mem.log_len() > mem.committed_log() {
+                return Err(e);
+            }
+            return Ok(true);
+        }
         self.owe(e);
-        Ok(())
+        Ok(false)
     }
 
     /// A staged batch dropped: counted, and said to the look at the
@@ -2124,6 +2138,11 @@ impl Db {
             d.committed = d.committed.min(n);
         }
         self.run_takes_no_write();
+        // Not where the batch went with its run (`unwrite_run_batch`), and
+        // a later step failed.
+        if mem.len() > n {
+            self.note_dropped();
+        }
         mem.truncate_entries(self.wkey.writing(), n);
         self.forget_cut_entries();
     }
@@ -2274,6 +2293,9 @@ impl Db {
         let pending = self.pending_err.take();
         let refusal = std::mem::take(&mut self.pending_refusal);
         let dropped = self.drop_staged();
+        if pending.is_some() {
+            self.answer_unsaid();
+        }
         if let Some(l) = &self.lost {
             let e = kept_copy(l);
             self.pending_err = Some(kept_copy(l));
@@ -2568,6 +2590,7 @@ impl Db {
         }
         if self.direct.is_some() {
             if self.lost.is_some() {
+                self.note_dropped();
                 self.run_takes_no_write();
                 self.r
                     .mem()
@@ -3497,11 +3520,39 @@ impl Db {
             )));
         }
         self.loose_runs.push(run);
-        // If the log cannot be made to say the run closed unsynced, the
-        // failure is kept, whoever closed the run: the frames after it
-        // would stand past a gap that no header owns, and an open after a
-        // power cut that took the run's end would refuse them.
-        self.wal_after_loose_run().map_err(|e| self.keep_lost(e))
+        self.say_loose_run();
+        Ok(())
+    }
+
+    /// `wal_after_loose_run`, a failure of it owed: no frame goes into the
+    /// log before its header says what it stands past, since an open after
+    /// a power cut that took the run's end would refuse a gap no header
+    /// owns. So the next call that commits anything answers the failure,
+    /// drops its batch, and makes the step again with nothing staged
+    /// (`answer_unsaid`), whoever closed the run. A write of the log that
+    /// could not be put back is kept already (`wal_write_failed`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn say_loose_run(&mut self) {
+        self.run_unsaid = false;
+        let Err(e) = self.wal_after_loose_run() else {
+            return;
+        };
+        if self.lost.is_some() {
+            return;
+        }
+        self.run_unsaid = true;
+        self.pending_err.get_or_insert(e);
+    }
+
+    /// The step a call owes the log (`say_loose_run`), made again by the
+    /// call that has answered its failure, behind the drop of what was
+    /// staged. One that fails again is the next call's to answer.
+    #[inline(never)]
+    pub(super) fn answer_unsaid(&mut self) {
+        if self.run_unsaid && self.lost.is_none() {
+            self.say_loose_run();
+        }
     }
 
     /// The log made to say that a run of ordered ingest closed before its

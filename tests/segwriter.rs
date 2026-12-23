@@ -644,6 +644,59 @@ fn a_writer_whose_put_failed_part_way_finishes_no_file() {
     }
 }
 
+/// A write refused at each place a caller can meet one, over the shapes a
+/// writer takes: a file whose finish answers `Ok` holds every key given to
+/// it, the one whose call failed included, or the finish is refused. With
+/// nothing refused it is `Ok`.
+#[test]
+fn a_finish_answers_ok_over_every_key_or_not_at_all() {
+    let dir = common::scratch("short-file");
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let (mut refused, mut whole) = (0, 0);
+    // A piece a write is made for at once, and one only a sync writes.
+    let shapes = [0, 256, 4096].map(|inline| [(inline, 4096), (inline, 1 << 20)]);
+    for (inline, piece) in shapes.into_iter().flatten() {
+        for sync_every in [0, 4096, 16384] {
+            for reserve in [0, 16384] {
+                for at in [0u32, 1, 7, 8, 40, u32::MAX] {
+                    let what = format!("{inline} {piece} {sync_every} {reserve} {at}");
+                    let o = SegmentOptions {
+                        write_piece: piece,
+                        sync_ahead: 0,
+                        block_size: 4096,
+                        ..opts()
+                    };
+                    let p = dir.join("s.sup");
+                    let mut w = SegmentWriter::create(&p, &o).unwrap();
+                    w.set_inline_max(inline);
+                    w.set_sync_every(sync_every);
+                    w.set_head_reserve(reserve);
+                    let mut failed = 0;
+                    for i in 0..60 {
+                        if i == at {
+                            w.fail_next_write();
+                        }
+                        failed += u32::from(w.put_one(&key(i), &[b'v'; 1000]).is_err());
+                    }
+                    assert!(failed <= 1, "{what}: one write is refused");
+                    match w.finish(1) {
+                        Err(e) => {
+                            assert!(at != u32::MAX, "{what}: {e}");
+                            refused += 1;
+                        }
+                        Ok(_) => {
+                            whole += 1;
+                            assert_eq!(open(&p).keys(), 60, "{what}: Ok over a short file");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused > 0 && whole > 0, "premise: {refused} and {whole}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An fdatasync of `set_sync_every`'s that failed is kept as `sync`'s own
 /// is: Linux answers it once, so a finish that synced again over the blocks
 /// it lost would answer `Ok`.
@@ -718,29 +771,43 @@ fn a_value_outside_a_key_is_refused_and_no_key_takes_it() {
     }
 }
 
-/// The head reserve and the markers are laid by from the first key on: one
+/// The inline limit, the head reserve and the markers are laid by from the
+/// first key on: one
 /// changed after it leaves the file's offsets another's, and the finish is
 /// refused. Set again to what it was, it changed nothing.
 #[test]
 fn a_setting_changed_after_the_first_key_refuses_the_finish() {
     let dir = common::scratch("late-setting");
-    let make = || {
+    let make = |inline: usize| {
         let mut w = SegmentWriter::create(&dir.join("s.sup"), &opts()).unwrap();
-        w.set_inline_max(256);
+        w.set_inline_max(inline);
         w.set_head_reserve(4096);
         w.put_one(b"k", b"v").unwrap();
         w
     };
     // As it was: nothing changed, and the file reads.
-    let mut w = make();
+    let mut w = make(256);
+    w.set_inline_max(256);
     w.set_head_reserve(4096);
     w.set_marks(false);
     w.finish(1).unwrap();
     assert_eq!(open(&dir.join("s.sup")).count(b"k").unwrap(), 1);
-    for late in ["reserve", "marks"] {
-        let mut w = make();
+    for (late, inline) in [
+        ("reserve", 256),
+        ("marks", 256),
+        ("inline", 0),
+        ("inline", 256),
+    ] {
+        let mut w = make(inline);
         match late {
             "reserve" => w.set_head_reserve(8192),
+            "inline" => {
+                w.set_inline_max(256 - inline);
+                for i in 0..1000 {
+                    w.put_one(format!("l{i:04}").as_bytes(), &[b'v'; 100])
+                        .unwrap();
+                }
+            }
             _ => w.set_marks(true),
         }
         let e = w.finish(1).expect_err(late);
