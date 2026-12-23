@@ -16,7 +16,7 @@ cd bench
 cargo build --release
 ./target/release/bench run --scale quick        # tens of minutes
 ./target/release/bench run --scale full         # hours, on a quiet machine
-sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux, cgroup v1
+sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
 ./target/release/bench figures --scale quick    # every figure, from runs/
