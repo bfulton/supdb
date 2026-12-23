@@ -1059,8 +1059,8 @@ size: a bar hides the knee, and the knee is the finding.
   under a cipher against the encrypted comparators and its own plain twin.
   `bench cells --beside ROW.json MINE.json` sets one row beside another
   machine's (`band`): by kind of measure, how many cells both hold, how many
-  are ahead on one and behind on the other, and the ratio by which their
-  factors moved.
+  are ahead on one and behind on the other, how many have another verdict,
+  and the ratio by which their factors moved.
 - The README's results are written by `bench readme --print` from the rows the
   README names, and `bench readme`, in the `figures` group, refuses a passage
   that is not what those rows count, and a figure or a comparator's name in
@@ -1074,8 +1074,10 @@ size: a bar hides the knee, and the knee is the finding.
   how far a cell moved between the machines that measured one commit (`band`),
   which the README's `band` comment names. A passage with no line is refused,
   and so is a percentage, a factor or a time in milliseconds anywhere in the
-  README outside every passage. A size the README claims under a limit is
-  claimed only as far as it would hold past what nine cells of ten move.
+  README outside every passage. How far behind a cell is is said as it was
+  measured, and every rate and latency behind by over ten times in a cell is
+  named, on mixed rounds too. The README says what the keys' shape changes
+  only of rows that one processor took over both shapes.
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a

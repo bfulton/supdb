@@ -117,6 +117,8 @@ pub struct Moved {
     pub cells: usize,
     /// The cells ahead on one machine and behind on the other.
     pub crossed: usize,
+    /// The cells whose verdict is another, a win gone level among them.
+    pub turned: usize,
     pub median: f64,
     pub p90: f64,
     pub most: f64,
@@ -133,6 +135,9 @@ pub fn moved(pairs: &[Pair], kind: Option<Kind>) -> Option<Moved> {
     (!of.is_empty()).then(|| Moved {
         cells: of.len(),
         crossed: of.iter().filter(|p| p.crossed()).count(),
+        turned: (of.iter())
+            .filter(|p| p.here.standing.verdict != p.there.standing.verdict)
+            .count(),
         median: by.median(),
         p90: by.quantile(0.9),
         most: by.max(),
@@ -155,14 +160,16 @@ pub fn share_moved(pairs: &[&Pair]) -> Option<usize> {
 /// Two rows' cells as `bench cells --beside` prints them: how far each kind
 /// moved, and with `list` every cell that crossed.
 pub fn render(pairs: &[Pair], list: bool) -> String {
-    let mut s = String::from("kind                  cells  crossed  moved: median    p90   most\n");
+    let mut s = String::from(
+        "kind                  cells  crossed  another verdict  moved: median    p90   most\n",
+    );
     let kinds = Kind::ALL.iter().map(|k| (k.words(), Some(*k)));
     for (words, kind) in kinds.chain([("All", None)]) {
         if let Some(m) = moved(pairs, kind) {
             let _ = writeln!(
                 s,
-                "{words:<20} {:>6}  {:>7}  {:>13.2}x {:>5.2}x {:>5.2}x",
-                m.cells, m.crossed, m.median, m.p90, m.most
+                "{words:<20} {:>6}  {:>7}  {:>15}  {:>13.2}x {:>5.2}x {:>5.2}x",
+                m.cells, m.crossed, m.turned, m.median, m.p90, m.most
             );
         }
     }
@@ -232,7 +239,12 @@ mod tests {
         assert!(!up.crossed());
         assert!(pair(q, (Won, 2.0), (Lost, 0.5)).crossed());
         assert!(pair(q, (MixedLoss, 0.9), (MixedWin, 1.1)).crossed());
-        assert!(!pair(q, (Won, 2.0), (Level, 1.0)).crossed());
+        let gone = pair(q, (Won, 2.0), (Level, 1.0));
+        assert!(!gone.crossed());
+        assert_eq!(
+            moved(&[gone, up], None).map(|m| (m.crossed, m.turned)),
+            Some((0, 1))
+        );
         assert!(!pair(q, (Lost, 0.5), (MixedLoss, 0.9)).crossed());
     }
 

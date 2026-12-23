@@ -109,7 +109,7 @@ How much of this is chance shows between two arms that do the same work: Supdb, 
 
 <!-- printed: the keys' shapes beside each other -->
 
-What the keys' shape changes is counted over the 1,934 cells that rows of both kinds hold at the same commits, which are not the commits of the rows above. Supdb wins:
+What the keys' shape changes is counted over the 1,934 cells that rows of both kinds hold at the same commits, which are not the commits of the rows above. For 1,736 of them the two rows were taken on different processors, which is in the difference too. Supdb wins:
 
 | Keys | RocksDB | LMDB | FASTER |
 |---|---|---|---|
@@ -154,18 +154,18 @@ The other 169 lost cells are of kinds it loses half of or fewer.
 
 <!-- printed: the cells lost under a memory limit -->
 
-Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. Of those cells 554 are at 3M keys, where the store fits under the limit and no point read or scan reads the device. These are the rates and latencies it loses under the limit, how many more on mixed rounds, and how far behind the farthest would still be on [another machine](#checking-a-claim):
+Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. Of those cells 554 are at 3M keys, where the store fits under the limit and no point read or scan reads the device. These are the rates and latencies it loses under the limit, how many more on mixed rounds, and the farthest behind, as Supdb's over the competitor's:
 
 | Under a memory limit | RocksDB | LMDB | FASTER |
 |---|---|---|---|
-| While one thread reads and another updates | 16 of 56 and 8 mixed, by over 10x | 6 of 28 and 5 mixed, by over 100x | 22 of 28 and 2 mixed, by over 10x |
-| In the shuffled load | none of 16 | none of 8 | 8 of 8, by over 2x |
-| In point reads | none of 32 | none of 16 | 3 of 16 |
-| With eight values a key | 0 of 24 and 1 mixed | 4 of 12 | not run |
-| In the mixes with adjacent hot keys, and D with uniform keys | none of 48 | none of 24 | 6 of 20 and 1 mixed |
-| In the ordered load | none of 16 | 2 of 8 | none of 8 |
-| In scans after a burst of updates | 1 of 56 and 1 mixed | 2 of 28 | 2 of 12 and 3 mixed |
-| In the mixes | none of 48 | 0 of 24 and 2 mixed | 9 of 20 and 1 mixed |
+| While one thread reads and another updates | 16 of 56 and 8 mixed, 0.033x | 6 of 28 and 5 mixed, 0.002x | 22 of 28 and 2 mixed, 0.016x |
+| In the shuffled load | none of 16 | none of 8 | 8 of 8, 0.16x |
+| In point reads | none of 32 | none of 16 | 3 of 16, 0.32x |
+| With eight values a key | 0 of 24 and 1 mixed, 0.67x | 4 of 12, 0.46x | not run |
+| In the mixes with adjacent hot keys, and D with uniform keys | none of 48 | none of 24 | 6 of 20 and 1 mixed, 0.49x |
+| In the ordered load | none of 16 | 2 of 8, 0.58x | none of 8 |
+| In scans after a burst of updates | 1 of 56 and 1 mixed, 0.76x | 2 of 28, 0.58x | 2 of 12 and 3 mixed, 0.58x |
+| In the mixes | none of 48 | 0 of 24 and 2 mixed, 0.86x | 9 of 20 and 1 mixed, 0.62x |
 
 <!-- /printed -->
 
@@ -259,53 +259,52 @@ Each line is a passage of the README's that claims a figure, the rows it is coun
 | The README's passage | Rows | Expect |
 |---|---|---|
 | [What it is worth](../README.md) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten; under a memory limit not known |
-| [Its rate over each competitor's](../README.md#results) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten; under a memory limit not known |
-| [The table of cells](../README.md#results) | A, B, C, D | 70 of 4,280 cells on the other side of level; under a memory limit not known |
+| [Its rate over each competitor's](../README.md#results) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten, an open after a crash within 3.03x; under a memory limit not known |
+| [The table of cells](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; under a memory limit not known |
 | [What a cell rests on](../README.md#results) | A, B, C, D | said of the rows alone |
-| [What it loses](../README.md#results) | A, B, C, D | 70 of 4,280 cells on the other side of level; under a memory limit not known |
-| [What the keys' shape changes](../README.md#results) | E, F, G, H, I, J, K, L | each share within 6 points |
+| [What it loses](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; under a memory limit not known |
 | [The caches beside each other](../README.md#results) | A, B, C, D | said of the rows alone |
 | [What a choice is worth](../README.md#how-it-chooses-a-layout) | A, B, C, D | a ratio within 1.55x in nine cells of ten; against the best arm, the median within 1.01x and the 90th percentile within 1.15x; under a memory limit not known |
 | [The first version's share](../README.md#how-a-change-is-accepted) | M | each share within 6 points |
 
-Each row is of the commit its name ends in. The time is of its timed passes alone, without what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks to find free.
+Each row is of the commit its name ends in. E, F, G, H, I, J, K and L are counted on this page alone, for the keys' shape. The time is of its timed passes alone, without what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks to find free.
 
 | | Row | Machine | Taken again by | Timed passes | Disk |
 |---|---|---|---|---|---|
-| A | [`20261219T134122Z-4c44eb6.json`](runs/full/20261219T134122Z-4c44eb6.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 1000000` | 2.3 h | 0.9 GB |
-| B | [`20261219T180759Z-4c44eb6.json`](runs/full/20261219T180759Z-4c44eb6.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --bottom 3000000 --top 3000000` | 4.9 h | 2.6 GB |
-| C | [`20261219T114529Z-31ad7f1.json`](runs/ooc/20261219T114529Z-31ad7f1.json) | Intel Xeon @ 2.80GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000` | 4.5 h | 3.6 GB |
-| D | [`20261219T163730Z-31ad7f1.json`](runs/ooc/20261219T163730Z-31ad7f1.json) | Intel Xeon @ 2.80GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000` | 3.8 h | 3.6 GB |
-| E | [`20261202T013032Z-5488cd3.json`](runs/full/20261202T013032Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --keys ids` | not recorded | 1.2 GB |
-| F | [`20261202T072813Z-5488cd3.json`](runs/ooc/20261202T072813Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000 --keys ids` | not recorded | 3.6 GB |
-| G | [`20261202T110956Z-5488cd3.json`](runs/ooc/20261202T110956Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --keys ids` | not recorded | 3.6 GB |
-| H | [`20261204T032744Z-acf1c2a.json`](runs/full/20261204T032744Z-acf1c2a.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --keys ids` | not recorded | 1.2 GB |
-| I | [`20261201T200633Z-5488cd3.json`](runs/full/20261201T200633Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000` | not recorded | 1.2 GB |
-| J | [`20261201T124253Z-5488cd3.json`](runs/ooc/20261201T124253Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000` | not recorded | 3.6 GB |
-| K | [`20261201T154958Z-5488cd3.json`](runs/ooc/20261201T154958Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000` | not recorded | 3.6 GB |
-| L | [`20261204T025838Z-acf1c2a.json`](runs/full/20261204T025838Z-acf1c2a.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000` | not recorded | 1.2 GB |
-| M | [`20261219T145815Z-f0e2f38.json`](runs/first-version/quick/20261219T145815Z-f0e2f38.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/v0.sh && target/release/bench run --scale quick --top 300000 --pass-limit 5 --arms faster,lmdb,lmdb-nosync,rocksdb-tuned,rocksdb-tuned-nosync,supdb,supdb-cache256,supdb-heldnoframes,supdb-ingest,supdb-noadvice,supdb-nocache,supdb-nosnap,supdb-nozpages,supdb-settle,supdb-v0,supdb-v0held` | 0.9 h | 0.4 GB |
+| A | [`20261219T134122Z-4c44eb6.json`](runs/full/20261219T134122Z-4c44eb6.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 1000000 --arms supdb,supdb-nozpages,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync,supdb-heldnoframes,faster` | 2.3 h | 0.9 GB |
+| B | [`20261219T180759Z-4c44eb6.json`](runs/full/20261219T180759Z-4c44eb6.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --bottom 3000000 --top 3000000 --arms supdb,supdb-nozpages,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync,supdb-heldnoframes,faster` | 4.9 h | 2.6 GB |
+| C | [`20261219T114529Z-31ad7f1.json`](runs/ooc/20261219T114529Z-31ad7f1.json) | Intel Xeon @ 2.80GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --arms supdb,supdb-nozpages,supdb-noadvice,supdb-nocache,rocksdb-tuned,faster,lmdb-nordahead,rocksdb-tuned-lz4,supdb-cache256tofit,supdb-heldpart` | 4.5 h | 3.6 GB |
+| D | [`20261219T163730Z-31ad7f1.json`](runs/ooc/20261219T163730Z-31ad7f1.json) | Intel Xeon @ 2.80GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000 --arms supdb,supdb-nozpages,supdb-noadvice,supdb-nocache,rocksdb-tuned,faster,lmdb-nordahead,rocksdb-tuned-lz4,supdb-cache256tofit,supdb-heldpart` | 3.8 h | 3.6 GB |
+| E | [`20261202T013032Z-5488cd3.json`](runs/full/20261202T013032Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --keys ids --arms supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync` | not recorded | 1.2 GB |
+| F | [`20261202T072813Z-5488cd3.json`](runs/ooc/20261202T072813Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000 --keys ids --arms supdb,supdb-nozpages,supdb-noadvice,supdb-nocache,rocksdb-tuned,faster,lmdb-nordahead,rocksdb-tuned-lz4,supdb-cache256tofit,supdb-heldpart` | not recorded | 3.6 GB |
+| G | [`20261202T110956Z-5488cd3.json`](runs/ooc/20261202T110956Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --keys ids --arms supdb,supdb-nozpages,supdb-noadvice,supdb-nocache,rocksdb-tuned,faster,lmdb-nordahead,rocksdb-tuned-lz4,supdb-cache256tofit,supdb-heldpart` | not recorded | 3.6 GB |
+| H | [`20261204T032744Z-acf1c2a.json`](runs/full/20261204T032744Z-acf1c2a.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --keys ids --arms supdb-heldnoframes,faster` | not recorded | 1.2 GB |
+| I | [`20261201T200633Z-5488cd3.json`](runs/full/20261201T200633Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --arms supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync` | not recorded | 1.2 GB |
+| J | [`20261201T124253Z-5488cd3.json`](runs/ooc/20261201T124253Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000 --arms supdb,supdb-nozpages,supdb-noadvice,supdb-nocache,rocksdb-tuned,faster,lmdb-nordahead,rocksdb-tuned-lz4,supdb-cache256tofit,supdb-heldpart` | not recorded | 3.6 GB |
+| K | [`20261201T154958Z-5488cd3.json`](runs/ooc/20261201T154958Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --arms supdb,supdb-nozpages,supdb-noadvice,supdb-nocache,rocksdb-tuned,faster,lmdb-nordahead,rocksdb-tuned-lz4,supdb-cache256tofit,supdb-heldpart` | not recorded | 3.6 GB |
+| L | [`20261204T025838Z-acf1c2a.json`](runs/full/20261204T025838Z-acf1c2a.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --arms supdb-heldnoframes,faster` | not recorded | 1.2 GB |
+| M | [`20261219T145815Z-f0e2f38.json`](runs/first-version/quick/20261219T145815Z-f0e2f38.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/v0.sh && target/release/bench run --scale quick --top 300000 --pass-limit 5 --arms supdb,supdb-nozpages,supdb-settle,supdb-nosnap,supdb-noadvice,supdb-nocache,supdb-cache256,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync,supdb-heldnoframes,faster,supdb-v0,supdb-v0held` | 0.9 h | 0.4 GB |
 
 <!-- /printed -->
 
 <!-- printed: what another machine gives -->
 
-8 commits were each measured on several machines, over stores of 10K to 300K keys and none under a memory limit. This is how far a cell's ratio, Supdb's over the competitor's, moved between two machines at one commit, and how many cells were ahead on one and behind on the other:
+8 commits were each measured on several machines, over stores of 10K to 300K keys and none under a memory limit. This is how far a cell's ratio, Supdb's over the competitor's, moved between two machines at one commit, how many cells were ahead on one and behind on the other, and how many had another verdict:
 
-| Between | Measure | Cells | Ahead and behind | Median | 90th percentile | Most |
-|---|---|---|---|---|---|---|
-| Linux on ARM and Linux on x86-64 | Rates | 3,424 | 43 | 1.16x | 1.55x | 6.8x |
-| Linux on ARM and Linux on x86-64 | Latencies | 104 | 9 | 1.39x | 2.68x | 8.7x |
-| Linux on ARM and Linux on x86-64 | Opens after a crash | 512 | 16 | 1.25x | 3.03x | 89x |
-| Linux on ARM and Linux on x86-64 | Bytes | 240 | 2 | 1.00x | 1.02x | 1.5x |
-| Linux on ARM and macOS on ARM | Rates | 2,976 | 147 | 1.38x | 2.21x | 7.3x |
-| Linux on ARM and macOS on ARM | Latencies | 104 | 5 | 1.59x | 5.46x | 16x |
-| Linux on ARM and macOS on ARM | Opens after a crash | 448 | 31 | 1.64x | 4.02x | 129x |
-| Linux on ARM and macOS on ARM | Bytes | 224 | 38 | 1.06x | 4.25x | 122x |
-| Linux on x86-64 and macOS on ARM | Rates | 3,392 | 183 | 1.37x | 2.18x | 11x |
-| Linux on x86-64 and macOS on ARM | Latencies | 104 | 9 | 1.39x | 3.18x | 16x |
-| Linux on x86-64 and macOS on ARM | Opens after a crash | 512 | 41 | 1.64x | 3.85x | 19x |
-| Linux on x86-64 and macOS on ARM | Bytes | 256 | 42 | 1.06x | 3.22x | 122x |
+| Between | Measure | Cells | Ahead and behind | Another verdict | Median | 90th percentile | Most |
+|---|---|---|---|---|---|---|---|
+| Linux on ARM and Linux on x86-64 | Rates | 3,424 | 43 | 257 | 1.16x | 1.55x | 6.8x |
+| Linux on ARM and Linux on x86-64 | Latencies | 104 | 9 | 25 | 1.39x | 2.68x | 8.7x |
+| Linux on ARM and Linux on x86-64 | Opens after a crash | 512 | 16 | 46 | 1.25x | 3.03x | 89x |
+| Linux on ARM and Linux on x86-64 | Bytes | 240 | 2 | 3 | 1.00x | 1.02x | 1.5x |
+| Linux on ARM and macOS on ARM | Rates | 2,976 | 147 | 463 | 1.38x | 2.21x | 7.3x |
+| Linux on ARM and macOS on ARM | Latencies | 104 | 5 | 27 | 1.59x | 5.46x | 16x |
+| Linux on ARM and macOS on ARM | Opens after a crash | 448 | 31 | 98 | 1.64x | 4.02x | 129x |
+| Linux on ARM and macOS on ARM | Bytes | 224 | 38 | 68 | 1.06x | 4.25x | 122x |
+| Linux on x86-64 and macOS on ARM | Rates | 3,392 | 183 | 588 | 1.37x | 2.18x | 11x |
+| Linux on x86-64 and macOS on ARM | Latencies | 104 | 9 | 28 | 1.39x | 3.18x | 16x |
+| Linux on x86-64 and macOS on ARM | Opens after a crash | 512 | 41 | 119 | 1.64x | 3.85x | 19x |
+| Linux on x86-64 and macOS on ARM | Bytes | 256 | 42 | 76 | 1.06x | 3.22x | 122x |
 
 <!-- /printed -->
 

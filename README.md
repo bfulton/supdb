@@ -6,7 +6,7 @@ Supdb is an embedded key-value storage engine for Rust: a log-structured merge-t
 
 <!-- printed: what it is worth -->
 
-In memory it answers point reads at 2.2x LMDB's rate, 8.7x RocksDB's and 1.2x FASTER's, and scans at 1.7x LMDB's and 16x RocksDB's. FASTER, which has no scans, is ahead of it in 3 of the 7 workloads [compared](#results). Once a store is about as large as its memory limit, the layout it picks reads at 15x the rate of the one it started with, and scans at 17x. It pays in stored bytes, in [bytes written](docs/design.md#amplification) under random writes, in reopen time and in code.
+In memory it answers point reads at 2.2x LMDB's rate, 8.7x RocksDB's and 1.2x FASTER's, and scans at 1.7x LMDB's and 16x RocksDB's. FASTER, which has no scans, is over 5% ahead of it on average in 3 of the 7 workloads [compared](#results). Once a store is about as large as its memory limit, the layout it picks reads at 15x the rate of the one it started with, and scans at 17x. It pays in stored bytes, in [bytes written](docs/design.md#amplification) under random writes, in reopen time and in code.
 
 <!-- /printed -->
 
@@ -112,12 +112,6 @@ These are the kinds of cell it loses more than half of, and the rates and latenc
 - To RocksDB, 146 of 1,236 cells: after a crash, open time from a cold cache (52x) and open time; while one thread reads and another updates, p99 commit latency, p99.9 commit latency (13x), p99 read latency (14x) and p99.9 read latency (30x); in the ordered load, stored bytes; under a held snapshot, growth of its files.
 - To LMDB, 128 of 932 cells: after a crash, open time (318x) and open time from a cold cache (297x); in the ordered load, stored bytes and bytes written; under a held snapshot, growth of its files; while one thread reads and another updates, p99 read latency (412x), p99.9 read latency (157x) and read rate (59x).
 - To FASTER, 124 of 446 cells: while one thread reads and another updates, p99 commit latency, p99 read latency, p99.9 read latency (37x), read rate, median read latency, p99.9 commit latency (63x) and bytes read; in the shuffled load, p99 commit latency and bytes read; in mix F, rate; in mix F with adjacent hot keys, rate.
-
-<!-- /printed -->
-
-<!-- printed: what the keys' shape changes -->
-
-Numbered keys favour Supdb, which can then place their values by arithmetic: over random ids it wins 76% against RocksDB, 67% against LMDB and 35% against FASTER, where numbered keys at the same commits give 78% against RocksDB, 74% against LMDB and 33% against FASTER.
 
 <!-- /printed -->
 
