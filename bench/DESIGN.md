@@ -1125,7 +1125,8 @@ bench/scripts/figures.sh`).
 
 The overview is the durable engines over the ladder, a panel a workload,
 from the newest full row that holds every rung for each of them, so that it
-is of one machine and one sitting. Its mixes are YCSB's own workloads
+is of one machine and one sitting. A size measured in a row of its own is not
+in it. Its mixes are YCSB's own workloads
 (`ycsb1-*`) where the row holds them whole, and the mixes drawn as YCSB draws
 (`mix100s-*`) where it does not, and its second line says what a commit holds:
 
@@ -1134,11 +1135,12 @@ is of one machine and one sitting. Its mixes are YCSB's own workloads
 One figure is drawn across rows rather than from one: a bounded point
 read against the store's records over its bound
 (`ooc-read-reads_per_s-by-ratio.svg`), x the ratio on a log axis and a
-curve per arm, from the rows of one machine and one shape of keys and
-values at the newest row's commit, a point at every rung of each row's
-bound (`figures::render_ratios`). A row's bound is its class, so the
-rungs of one row reach a ratio or two and the bounds of a set of rows
-reach the rest. The one below is drawn from the two rows of numbered keys
+mark per arm at every rung, from the rows of one class of machine and one
+shape of keys and values at the newest row's commit
+(`figures::render_ratios`). A line joins the rungs of one row and never two
+rows, which may be of two machines of the class: marks with no line between
+them are compared within a row alone. Where two rows hold a rung, the newer's
+is drawn. The one below is drawn from the two rows of numbered keys
 at the commit its caption names, under 1 GiB and 1.25 GiB, the store at 0.26 to 1.08 times
 its bound; no row of values that do not compress is banked, so no `-c0`
 figure is drawn beside it.
