@@ -344,7 +344,8 @@ impl Reader {
                 let mut room = false;
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     w.walks = w.walks.saturating_add(1);
-                    room = w.short && self.room_now();
+                    // A block's first walk is the turn its build asked at.
+                    room = w.short && w.walks > 1 && self.room_now();
                     recopy = w.covered && w.walks >= 2;
                     if hot_wide && self.wide_copy_pays(w, entries) {
                         recopy = true;
@@ -353,6 +354,10 @@ impl Reader {
                 }
                 if room {
                     self.unlist(pi, b, table);
+                    let ctx = BuildCtx {
+                        roomed: true,
+                        ..self.build_ctx()
+                    };
                     self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
                 if recopy {

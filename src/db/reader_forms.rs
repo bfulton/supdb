@@ -2113,6 +2113,7 @@ impl Reader {
             offs: Some(&self.fs().emit_offs),
             copy_dense: false,
             wide_copy: false,
+            roomed: false,
             fit: self.fits(),
         }
     }

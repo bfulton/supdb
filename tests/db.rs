@@ -20956,6 +20956,34 @@ fn handles_at_their_parts_of_the_cache_build_few_blocks_more() {
     );
 }
 
+/// A set of blocks a handle comes to once its part of the cache is full, and
+/// has walked in their sources already, is built one walk in eight, until
+/// scans of it walk its forms: asked of the turn after the one a block was
+/// given, no block once walked so was ever built.
+#[test]
+fn a_set_that_moves_over_blocks_walked_short_is_built() {
+    const BUDGET: usize = 1 << 19;
+    const SET: u64 = 40;
+    let db = overlaid("pool-moves", 40_000, BUDGET, true);
+    let other = db.reader().unwrap();
+    let h = db.reader().unwrap();
+    other.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    for from in ["key-010000", "key-020000", "key-030000"] {
+        let mut set = || h.scan(from.as_bytes(), SET as usize * 64, kv(&mut |_, _| {}));
+        set().unwrap();
+        let was = copied(&h).0;
+        for _ in 0..32 {
+            set().unwrap();
+        }
+        let built = copied(&h).0 - was;
+        assert!(
+            built >= SET / 2 && built <= 32 * (SET + 1) / 8,
+            "{from}: {built} built of a set of {SET}"
+        );
+    }
+}
+
 /// Handles claimed one after another, each filling its part before the next
 /// comes and idle from then on, hold twice the budget between them at the
 /// most, a block in hand each aside. What is left to the last is under a few

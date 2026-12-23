@@ -180,6 +180,10 @@ pub(super) struct BuildCtx<'s> {
     /// (`Options::forms_copy_hot_wide`), where the build would answer the
     /// wide form.
     pub(super) wide_copy: bool,
+    /// Whether the walk has asked for this build's room and been given it
+    /// (`Reader::room_now`): the build asks again of any other, and a second
+    /// ask of the same one is of the turn after the one it was given at.
+    pub(super) roomed: bool,
     /// See `Options::forms_to_fit`.
     pub(super) fit: bool,
 }
@@ -1442,7 +1446,7 @@ impl<'s> BuildCtx<'s> {
         if over == 0 && floor == 0 && table.added.get(b).is_none_or(|l| l.is_empty()) {
             return Ok(Cached::Clean);
         }
-        if self.rd.counted && self.rd.no_room() {
+        if self.rd.counted && !self.roomed && self.rd.no_room() {
             let mut wide = self.wide_form(table, b, false, true);
             if let Cached::Wide(w) = &mut wide {
                 w.short = true;
