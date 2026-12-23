@@ -486,6 +486,22 @@ impl Maint {
         self.awake(true);
     }
 
+    /// Whether a scan has come that the idle plan has not looked at and
+    /// will: under a stop it looks at none (`idle_plan`).
+    fn plan_unlooked(&self) -> bool {
+        self.opts.merge_plan_idle
+            && self.opts.merge_chains()
+            && self.opts.compact()
+            && !self.stopped()
+            && self.scan_life() != self.idle_life
+    }
+
+    /// Whether the seal queue is stopped, by this thread's word or by the
+    /// flag another raised it with (`Shared::wedge`).
+    fn stopped(&self) -> bool {
+        self.seals_stopped || self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+    }
+
     /// Whether nothing is in flight and nothing is owed: no seal, merge,
     /// build, warm, sample or rewarm, no landing or look the loop would
     /// make again at its next turn whatever happened meanwhile, and the
@@ -498,12 +514,15 @@ impl Maint {
     /// (`seal_phases_due` answers neither phase), every waiter on this
     /// thread reads the stop itself and is woken by its raise
     /// (`Shared::wedge`), and the writer's `join_seal` and `settle` answer
-    /// the stop themselves. A stopped store with its seal queued and
-    /// nothing else in flight or owed sleeps, and sweeps on its way
-    /// (`a_store_the_writer_stopped_sleeps_and_frees_a_held_state_at_the_holders_leave`);
-    /// a merge held at its landing by the stop, or a read's wake to shape
-    /// the stop leaves set, keeps it polling (ROADMAP, "A stopped store
-    /// that cannot sleep").
+    /// the stop themselves. Nor is a merge that has ended, whose landing
+    /// writes the manifest and is the close's to drop, nor what a read
+    /// asked for, a shape (`Shared::unshaped_wake`) or a plan
+    /// (`idle_plan`), which the stop leaves unanswered
+    /// (`seal_between_phases`). A stopped store with nothing else in flight
+    /// or owed sleeps, and sweeps on its way
+    /// (`a_store_the_writer_stopped_sleeps_and_frees_a_held_state_at_the_holders_leave`,
+    /// `a_stopped_store_sleeps_over_a_merge_it_may_not_land`,
+    /// `a_stopped_store_sleeps_past_the_reads_after_the_stop`).
     pub(super) fn idle_now(&mut self) -> bool {
         // A drain's owed scheduling (`flush_owed`) is owed to a merge in
         // flight, which the first term asks after: the last landing pays
@@ -511,9 +530,12 @@ impl Maint {
         debug_assert!(!self.flush_owed || !self.compacting.is_empty());
         // The writer's stop at a failed presync always leaves its seal
         // queued; the one-file clause below reads the same word.
-        let stopped = self.seals_stopped || self.shared.seal_wedged.load(AtomicOrdering::Acquire);
+        let stopped = self.stopped();
         if !((self.sealing.is_empty() || stopped)
-            && self.compacting.is_empty()
+            && self
+                .compacting
+                .iter()
+                .all(|m| stopped && m.ended.load(AtomicOrdering::Acquire))
             && self.zbuild.is_none()
             && self.zahead.is_none()
             && self.z_sampling.is_none()
@@ -525,7 +547,7 @@ impl Maint {
         }
         let sh = &self.shared;
         if sh.spare_run_first.load(AtomicOrdering::Acquire)
-            || sh.unshaped_wake.load(AtomicOrdering::Acquire)
+            || (!stopped && sh.unshaped_wake.load(AtomicOrdering::Acquire))
             || sh.z_redrop_owe.load(AtomicOrdering::Acquire)
             || sh.z_finish_live.load(AtomicOrdering::Acquire) != 0
             || sh.retired_heads.len() > 0
@@ -533,12 +555,7 @@ impl Maint {
         {
             return false;
         }
-        // A scan the idle plan has not looked at.
-        if self.opts.merge_plan_idle
-            && self.opts.merge_chains()
-            && self.opts.compact()
-            && self.scan_life() != self.idle_life
-        {
+        if self.plan_unlooked() {
             return false;
         }
         // The store kept in one file: a look owed, or its ride's wait.
@@ -594,11 +611,7 @@ impl Maint {
     /// where the idle plan has a scan it has not looked at, which the
     /// loop takes at its next turn.
     pub(super) fn fall_asleep(&mut self) -> Option<std::time::Duration> {
-        if self.opts.merge_plan_idle
-            && self.opts.merge_chains()
-            && self.opts.compact()
-            && self.scan_life() != self.idle_life
-        {
+        if self.plan_unlooked() {
             return None;
         }
         let clock = self.clock_due();

@@ -24,6 +24,21 @@ fn no_bytes_take_no_block_and_read_as_none() {
     assert!(a.census().1 > 0);
 }
 
+/// An arena at the end of what its offsets name refuses, by one key's bytes
+/// and by many keys', and what it holds reads.
+#[test]
+fn an_arena_past_its_offsets_refuses_and_reads_on() {
+    let a = SnapArena::default();
+    let held = a.append(b"held").unwrap();
+    let end = u32::MAX as usize - 8;
+    a.tail.store(end, AtomicOrdering::Relaxed);
+    assert!(a.append(b"past the end").is_err());
+    a.tail.store(end, AtomicOrdering::Relaxed);
+    assert!(a.reserve_bytes(9).is_err());
+    assert_eq!(a.census().1, a.cap(0) as u64, "no block made for either");
+    assert_eq!(a.slice(held, 4), b"held");
+}
+
 #[test]
 fn offsets_cross_blocks_and_two_threads_append_without_overlap() {
     let a = std::sync::Arc::new(SnapArena::with_capacity(100, true, None));

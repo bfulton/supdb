@@ -192,7 +192,7 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     shared_update) echo "20000|shared_copy::updates|shared_copy|20000 fixed random wide 1" ;;
     shared_update_mixed) echo "20000|shared_copy::updates|shared_copy|20000 mixed random wide 1" ;;
     # A handle's read-modify-write of a key the shared table holds whole,
-    # its closure run inside the hold of the key's lock, each kind a phase
+    # its closure run once the put is made, each kind a phase
     # of the same example and a probe: over a value of the length the key
     # holds, overwritten where it lies (MemTable::lean_overwrite); over one
     # of another length, which reads the key's one value and lays its own
