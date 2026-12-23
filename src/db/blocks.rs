@@ -465,11 +465,6 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
     unsafe { std::alloc::dealloc(p, layout) };
 }
 
-/// What a table's blocks cost while they are out, in the allocator's bytes:
-/// the table's own count, the store's count over every table it has made
-/// and not yet freed, and the table's top (`Options::room_top`), which is
-/// no bound on what a block may take: the table is sealed at the next
-/// commit, never refused a block.
 /// The ordering of a store-buffering pair's accesses (`Charge::add`,
 /// `Charge::set_mark`): sequentially consistent, or relaxed in the bare
 /// copy a litmus runs to show what the ordering is for.
@@ -482,6 +477,11 @@ const fn pair_order<const FENCED: bool>() -> Ordering {
     }
 }
 
+/// What a table's blocks cost while they are out, in the allocator's bytes:
+/// the table's own count, the store's count over every table it has made
+/// and not yet freed, and the table's top (`Options::room_top`), which is
+/// no bound on what a block may take: the table is sealed at the next
+/// commit, never refused a block.
 #[derive(Debug)]
 pub(crate) struct Charge {
     bytes: AtomicUsize,
@@ -533,7 +533,7 @@ impl Charge {
         self.store.fetch_add(len, Ordering::Relaxed);
         let now = self.bytes.fetch_add(len, pair_order::<FENCED>()) + len;
         if now >= self.mark.load(pair_order::<FENCED>()) {
-            self.full.store(true, Ordering::Relaxed);
+            self.full.store(true, Ordering::Release);
         }
     }
 
@@ -544,7 +544,6 @@ impl Charge {
     }
 
     /// The table's blocks' bytes out now.
-    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }
@@ -587,6 +586,36 @@ impl Charge {
         self.reserve.load(Ordering::Relaxed)
     }
 
+    /// Whether the table's blocks have come to its mark (`set_room`).
+    pub(crate) fn marked(&self) -> bool {
+        self.bytes() >= self.mark.load(Ordering::Relaxed)
+    }
+
+    /// The table marked full whatever its blocks take, for the commit that
+    /// takes the mark (`asked`) to look.
+    pub(crate) fn ask(&self) {
+        self.full.store(true, Ordering::Release);
+    }
+
+    /// The top of a table in use set again (`set_room`): the next commit
+    /// looks, since it may have come down over a doubling of the index it
+    /// held when the table last asked (`MemTable::note_doubling`).
+    pub(crate) fn moved(&self) {
+        if self.top() != usize::MAX {
+            self.ask();
+        }
+    }
+
+    /// The commit's own: the mark taken before it looks, so that an ask from
+    /// another thread stands for the look it was made after, or for the next;
+    /// and left where the table's blocks have come to it.
+    pub(crate) fn asked(&self) {
+        self.full.swap(false, Ordering::AcqRel);
+        if self.marked() {
+            self.ask();
+        }
+    }
+
     /// The mark set to `at`: full at once where the table's blocks are
     /// there already.
     fn set_mark(&self, at: usize) {
@@ -604,7 +633,7 @@ impl Charge {
         }
     }
 
-    /// Whether a block took the table to its mark.
+    /// Whether a block took the table to its mark, or a look was asked for.
     #[inline]
     pub(crate) fn full(&self) -> bool {
         self.full.load(Ordering::Relaxed)

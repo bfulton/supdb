@@ -3606,14 +3606,16 @@ impl Options {
         // no such history yet would hold more.
         let step = kept.stepped(held, landings);
         // No step measured yet: the others are supposed able to grow by
-        // what they hold, so a store whose tables are a small part of its
-        // room asks nothing until they are not.
+        // what they hold, an eighth of the limit at most, so a store whose
+        // tables are a small part of its room asks nothing until they are
+        // not, and one opened beside a large neighbour has a room.
         let back = match (self.memory_budget, step) {
             // A memory stated counts its owners by their own bytes, with what
             // those that fill are about to take (`StoreBytes::grant`), so
-            // nothing is left for a step to stand for.
-            (Some(_), _) => reserve,
-            (None, 0) => reserve.max(held),
+            // a step stands for nothing but the block the live table takes
+            // as it comes to its top.
+            (Some(_), _) => reserve.saturating_add(1 << ARENA_SHIFT),
+            (None, 0) => reserve.max(held.min(limit / 8)),
             (None, step) => reserve.max(step),
         };
         let room = limit

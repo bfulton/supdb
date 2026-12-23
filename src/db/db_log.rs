@@ -776,12 +776,9 @@ impl Db {
         e
     }
 
-    /// A failed write of the log: put back by `Wal::write`, for the commit
-    /// to drop its batch or, of batches the log held, for the next write
-    /// to make again; unless its bytes could not be cut back off the file,
-    /// which is kept (`Db::lost`).
     /// Whether the live table's blocks reached the top the room gives it
-    /// (`Options::room_top`), with `SEAL_CAP_FLOOR` or more of
+    /// (`Options::room_top`), or its index's next doubling would pass it
+    /// (`MemTable::doubling_passes_top`), with `SEAL_CAP_FLOOR` or more of
     /// records in it: a table's first blocks take more than a small room's
     /// top before a record is in them, and a seal a commit over a table
     /// that holds nothing is a pile of pieces nothing gains by.
@@ -793,7 +790,8 @@ impl Db {
     /// A commit's part is the load and the test of the one word a block
     /// or a reading sets (`blocks::Charge::full`), read of the table whose
     /// own flag it has just read; this is the rest, asked out of line of a
-    /// table at its top.
+    /// table at its top. One under the floor there stays marked: this call
+    /// a commit, and no reading, until the floor.
     #[cold]
     #[inline(never)]
     pub(super) fn room_floor(&self) -> bool {
@@ -804,12 +802,23 @@ impl Db {
         }
         // Marked on the way to its top (`blocks::Charge::set_room`): the
         // room read again, which moves the mark on or finds the top here.
-        if !mem.charge.spent() {
+        if !mem.charge.spent() && mem.charge.marked() {
             room_reread(&self.opts, &self.shared, mem, &self.state().segs);
         }
-        mem.charge.spent()
+        mem.charge.asked();
+        let due = mem.charge.spent() || mem.doubling_passes_top(|slots| slots / 16);
+        // Asked again for a seal that waits, and for a doubling further off:
+        // counted at the next commit, which reads nothing for it.
+        if due || mem.doubling_passes_top(|_| SLAB_BLOCK) {
+            mem.charge.ask();
+        }
+        due
     }
 
+    /// A failed write of the log: put back by `Wal::write`, for the commit
+    /// to drop its batch or, of batches the log held, for the next write
+    /// to make again; unless its bytes could not be cut back off the file,
+    /// which is kept (`Db::lost`).
     #[cold]
     #[inline(never)]
     pub(super) fn wal_write_failed(&mut self, e: std::io::Error) -> std::io::Error {

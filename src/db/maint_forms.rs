@@ -4607,7 +4607,7 @@ impl Maint {
             return;
         }
         self.limit_looked = Some(now);
-        let platform = self.shared.budget(&self.opts);
+        let platform = self.shared.own().budget(&self.opts, zfile::Usage::Read);
         self.limit_note(platform.as_ref());
     }
 
@@ -4617,7 +4617,7 @@ impl Maint {
     /// where the platform gives no budget.
     pub(super) fn z_model(&mut self, now: std::time::Duration) -> Option<zselect::Model> {
         let inject = self.opts.inject().cloned();
-        let platform = self.shared.budget(&self.opts);
+        let platform = self.shared.own().budget(&self.opts, zfile::Usage::Read);
         if let Some(b) = &platform {
             self.z_anon_note(b.anon);
         }

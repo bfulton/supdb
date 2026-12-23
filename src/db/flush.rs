@@ -2207,7 +2207,7 @@ impl Db {
     /// The memory a store whose owners hold `own` may have by a reading of
     /// the platform, the seam's where a test has set one: the limit less
     /// what others hold of it that the kernel cannot take back, the rest of
-    /// the process and the group's other processes. A neighbour with two
+    /// the process, the group's other processes and the kernel's own. A neighbour with two
     /// gigabytes of four leaves the store eighths of two, and not of four.
     /// Shared memory is not told apart from a cipher's plaintext, so a store
     /// under one leaves it out. A memory stated is the store's whole.
@@ -2228,7 +2228,11 @@ impl Db {
             Encryption::Cipher(_) => 0,
             _ => b.shmem.unwrap_or(0),
         };
-        let others = b.anon.saturating_add(shmem).saturating_sub(own);
+        let others = b
+            .anon
+            .saturating_add(shmem)
+            .saturating_add(b.kernel.unwrap_or(0))
+            .saturating_sub(own);
         Some(b.limit.saturating_sub(others))
     }
 

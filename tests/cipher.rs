@@ -2918,9 +2918,7 @@ fn a_stride_build_holds_its_cache_and_not_its_partition() {
 #[test]
 fn a_stated_memory_holds_every_owner_together() {
     let _quiet = one_at_a_time();
-    // Three tables of four blocks, four megabytes each, and their slabs come
-    // under what the full caches leave: a table's last block passes its part.
-    const STATED: u64 = 84 << 20;
+    const STATED: u64 = 80 << 20;
     const KEYS: u32 = 120_000;
     for cipher in [false, true] {
         let what = if cipher { "cipher" } else { "clear" };
