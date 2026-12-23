@@ -57,9 +57,20 @@ fn key(path: &Path) -> Result<Gcm> {
 /// a decryption wrote there before a chunk failed its check is verified
 /// plaintext of a file that did not verify whole.
 fn publish(out: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
-    let tmp = out.with_extension("tmp");
+    let mut name = out
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "OUT names no file"))?
+        .to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = out.with_file_name(name);
+    // Made new or refused, before the clean-up below can reach it: a file
+    // that stands under the name is somebody else's, the mapped input
+    // perhaps, and is neither cut short nor removed.
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     let done = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
         write(&mut f)?;
         f.sync_all()?;
         std::fs::rename(&tmp, out)
@@ -120,5 +131,63 @@ fn main() -> Result<()> {
             eprintln!("usage: crypt encrypt|decrypt KEYFILE IN OUT\n       crypt header IN");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> std::path::PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-crypt-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_file_beside_the_output_is_neither_cut_nor_removed() {
+        let d = dir("beside");
+        // The input of `encrypt KEY day.tmp day.sup`, and an output that
+        // ends in `.tmp` itself.
+        let (input, tmp_out) = (d.join("day.tmp"), d.join("x.tmp"));
+        std::fs::write(&input, b"the input").unwrap();
+        std::fs::write(&tmp_out, b"the file before").unwrap();
+        let out = d.join("day.sup");
+        publish(&out, |f| f.write_all(&std::fs::read(&input)?)).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"the input");
+        let failing = |f: &mut std::fs::File| {
+            f.write_all(b"half")?;
+            Err(Error::other("a chunk that fails"))
+        };
+        for o in [&out, &tmp_out] {
+            assert!(publish(o, failing).is_err());
+        }
+        assert_eq!(std::fs::read(&input).unwrap(), b"the input");
+        assert_eq!(std::fs::read(&out).unwrap(), b"the input");
+        assert_eq!(std::fs::read(&tmp_out).unwrap(), b"the file before");
+        assert_eq!(names(&d), ["day.sup", "day.tmp", "x.tmp"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_under_the_temporary_name_is_refused_and_stands() {
+        let d = dir("taken");
+        let taken = d.join(format!("day.sup.tmp-{}", std::process::id()));
+        std::fs::write(&taken, b"somebody else's").unwrap();
+        let e = publish(&d.join("day.sup"), |_| Ok(())).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"somebody else's");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
