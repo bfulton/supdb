@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// The room a seal asks for a piece of `share` of its table's bytes in
+/// `keys` keys, in a store kept in one file: a quarter over for what a
+/// segment adds and sixteen bytes a key of its index, and for its head and
+/// its tail as much as the piece again, two pages at the least and sixteen
+/// at the most. Sixteen whatever the piece, a table sealed into thousands
+/// of pieces of a page or two, whose writers all stand open until the
+/// seal's last, asked sixteen pages for each at once.
+fn piece_room(share: u64, keys: u64) -> u64 {
+    share + share / 4 + keys * 16 + share.clamp(8 << 10, 64 << 10)
+}
+
 impl Db {
     /// Freeze the memtable and hand the frozen table to a thread that writes it as one immutable segment in today's store
     /// format, in two phases. Readable: the segment's index and then the
@@ -878,8 +889,9 @@ impl Db {
             let mut files: Vec<(vault::File, vault::File)> = Vec::new();
             // In a store kept in one file each piece is given the room it
             // will fill, its share of the table's bytes by its keys with a
-            // quarter over for what a segment adds, so that a piece is not
-            // moved for outgrowing the room its first write took; what it
+            // quarter over for what a segment adds (`piece_room`), so that a
+            // piece is not moved for outgrowing the room its first write
+            // took; what it
             // does not fill goes back where its writer lets go. Nothing
             // asked of a store of files, nor of one under a cipher.
             let said = match vault::one_under(&dir) {
@@ -916,7 +928,7 @@ impl Db {
                     if said != 0 {
                         let keys = (at - start) as u64;
                         let share = said / order.len().max(1) as u64 * keys;
-                        vault::expect(tmp.as_path(), share + share / 4 + keys * 16 + (64 << 10));
+                        vault::expect(tmp.as_path(), piece_room(share, keys));
                     }
                     let t_recs = std::time::Instant::now();
                     // Every key of the piece one value inline and no
