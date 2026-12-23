@@ -108,10 +108,9 @@ for (const [bytes, opts] of [segment, bare].flatMap((b) =>
   r.close();
 }
 
-// A slot of the hash index with a bit past the thirty-second set in where it
-// says its record lies, under the section's own checksums: no record is
-// there, for a module whose words are 32 bits as for any reader.
-{
+// The segment with its key section changed by `change(view, at)`, the section
+// at `at`, and the section's row of checksums taken again over it.
+function forged(change) {
   const crc32c = (bytes) => {
     let c = ~0;
     for (const b of bytes) {
@@ -120,12 +119,12 @@ for (const [bytes, opts] of [segment, bare].flatMap((b) =>
     }
     return ~c >>> 0;
   };
-  const bytes = segment.slice();
+  const bytes = bare.slice();
   const view = new DataView(bytes.buffer);
   const word = (at) => Number(view.getBigUint64(at, true));
   const slot = word(24) ? 0 : 512;
   const [at, len] = [word(slot + 24), word(slot + 32)];
-  const [cap, hash, end, shift] = [64, 72, 160, 168].map((w) => word(at + w));
+  const [end, shift] = [160, 168].map((w) => word(at + w));
   // The row over the section, a word a piece of the file.
   const sums = (put) => {
     const piece = 2 ** shift;
@@ -137,16 +136,27 @@ for (const [bytes, opts] of [segment, bare].flatMap((b) =>
     assert.ok(end + 4 * n <= len);
   };
   sums((p, sum) => assert.equal(view.getUint32(p, true), sum, "the row is as the test takes it"));
-  let slots = 0;
-  for (let i = 0; i < cap; i++) {
-    const p = at + hash + 8 * i;
-    if (view.getBigUint64(p, true) === 0n) continue;
-    assert.equal(bytes[p + 4], 0);
-    bytes[p + 4] = 1;
-    slots += 1;
-  }
-  assert.equal(slots, memory.keys);
+  change(view, at);
   sums((p, sum) => view.setUint32(p, sum, true));
+  return bytes;
+}
+
+// A slot of the hash index with a bit past the thirty-second set in where it
+// says its record lies, under the section's own checksums: no record is
+// there, for a module whose words are 32 bits as for any reader.
+{
+  let slots = 0;
+  const bytes = forged((view, at) => {
+    const [cap, hash] = [64, 72].map((w) => Number(view.getBigUint64(at + w, true)));
+    for (let i = 0; i < cap; i++) {
+      const p = at + hash + 8 * i;
+      if (view.getBigUint64(p, true) === 0n) continue;
+      assert.equal(view.getUint8(p + 4), 0);
+      view.setUint8(p + 4, 1);
+      slots += 1;
+    }
+  });
+  assert.equal(slots, memory.keys);
   const r = await openMemory(wasm, bytes);
   for (const read of [
     () => r.count(LONG),
@@ -203,6 +213,119 @@ for (const [bytes, opts] of [segment, bare].flatMap((b) =>
       assert.throws(() => memory[f](bad), TypeError, `${f} of ${bad}`);
     }
     assert.throws(() => memory.planRanges([bad]), TypeError, `planRanges of ${bad}`);
+  }
+}
+
+// ---- a wrong answer, a generation and a full module ----------------------------
+
+// A range answered wrong once fails its read, and the read after it is
+// answered right.
+{
+  const right = segment.slice();
+  const bytes = segment.slice();
+  const r = await openCached(wasm, lastPlanOnly(bytes));
+  await r.ensure([LONG]);
+  const [[off, len]] = r.planRanges([LONG]);
+  for (let i = off; i < off + len; i++) bytes[i] ^= 0x5a;
+  for (let i = 0; i < 2; i++) {
+    assert.throws(
+      () => r.lookup(LONG),
+      (e) => e.kind === "Damaged",
+    );
+  }
+  bytes.set(right);
+  assert.deepEqual(r.lookup(LONG).map((v) => Buffer.from(v).toString("hex")), want);
+  r.close();
+}
+
+// A generation is the number its writer chose, in all its bits: one that a
+// number does not hold is an error that says it, and no failed call's.
+{
+  const forge = (generation) => forged((view, at) => view.setBigUint64(at + 8, generation, true));
+  for (const g of [0, 7, 2 ** 31, 2 ** 32 - 1, 2 ** 32, 1_790_000_000_000, Number.MAX_SAFE_INTEGER]) {
+    const b = forge(BigInt(g));
+    for (const r of [await openMemory(wasm, b), await openSparse(wasm, lastPlanOnly(b))]) {
+      assert.equal(r.generation, g);
+      r.close();
+      assert.throws(() => r.generation, /no open reader/);
+    }
+  }
+  for (const g of [2n ** 53n, 2n ** 64n - 1n]) {
+    const r = await openMemory(wasm, forge(g));
+    assert.throws(
+      () => r.generation,
+      (e) => e.kind === "Unsupported" && e.message.includes(`${g}`),
+    );
+  }
+}
+
+// A read from inside the host's answer to another, of the same reader: both
+// are answered, since the reader is in its place while it reads.
+{
+  let inner;
+  let r;
+  const cache = lastPlanOnly(segment);
+  const read = cache.readInto;
+  cache.readInto = function (off, dst) {
+    if (r && !inner) inner = [r.count(LONG), r.scanCounts("big:", 1)[0].count];
+    read.call(this, off, dst);
+  };
+  r = await openCached(wasm, cache);
+  await r.ensure([LONG]);
+  assert.deepEqual(r.lookup(LONG).map((v) => Buffer.from(v).toString("hex")), want);
+  assert.deepEqual(inner, [want.length, want.length]);
+  r.close();
+}
+
+// What the module has no memory for -- an answer, a block, an object's
+// sections, a key -- is an error of its call that says the length, and a
+// reader open in it answers on.
+{
+  // All the memory a module may have, taken: what is left free in it is in
+  // pieces shorter than `least`.
+  const least = 1024;
+  const fill = (e) => {
+    e.memory.grow(65536 - e.memory.buffer.byteLength / 65536);
+    const held = [];
+    for (let n = 1 << 16; n >= least; n /= 2) {
+      for (let p; (p = e.supdb_alloc(n) >>> 0) !== 0; ) held.push([p, n]);
+    }
+    return () => held.forEach(([p, n]) => e.supdb_free(p, n));
+  };
+  const full = (f, over) =>
+    assert.throws(f, (e) => {
+      assert.equal(e.kind, "Io", String(e));
+      const n = Number(/no memory for (\d+) bytes/.exec(e.message)?.[1]);
+      assert.ok(n >= over, String(e));
+      return true;
+    });
+  const total = want.reduce((n, v) => n + v.length / 2, 0);
+  assert.ok(total > 2 * least);
+  const cached = await openCached(wasm, lastPlanOnly(segment));
+  await cached.ensure([LONG]);
+  const sparse = await openSparse(wasm, lastPlanOnly(segment));
+  await sparse.ensureDict("", null);
+  for (const [r, reads] of [
+    // The answer, which the values are framed in; and the block.
+    [await openMemory(wasm, segment), [[(r) => r.lookup(LONG), 4 + total + 4 * want.length]]],
+    [cached, [[(r) => r.lookup(LONG), total]]],
+    [sparse, [[(r) => r.dictCounts("", null), least]]],
+  ]) {
+    const e = r.exports;
+    const free = fill(e);
+    for (let turn = 0; turn < 2; turn++) {
+      for (const [read, n] of reads) full(() => read(r), n);
+      full(() => r.mod.alloc(2 * least), 2 * least);
+      assert.equal(r.keys, memory.keys);
+      if (r === cached) {
+        assert.equal(r.count(LONG), want.length);
+        const h = e.supdb_open_host() >>> 0;
+        full(() => r.check(h, 0xffffffff), least);
+      }
+    }
+    free();
+    for (const [read] of reads) assert.ok(read(r).length > 0);
+    r.close();
   }
 }
 

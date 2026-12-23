@@ -1035,6 +1035,93 @@ for (const how of ["short", "offline", "refused", "full"]) {
   }
 }
 
+// An answer that is not of the bytes asked for is kept nowhere: one of a
+// range that starts elsewhere, and one short of the range asked, at a cache's
+// first request and at a later one.
+{
+  const ps = 1024;
+  const o = new Obj(0, 8 * ps, ps);
+  let shift = 0;
+  let cut = 0;
+  globalThis.fetch = async (url, init) => {
+    const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(new Headers(init.headers).get("range")).map(Number);
+    const at = a + shift;
+    const n = Math.min(b + 1, o.len) - a - cut;
+    return new Response(o.bytes(at, n), {
+      status: 206,
+      headers: { "content-range": `bytes ${at}-${at + n - 1}/${o.len}` },
+    });
+  };
+  const st = new Storage();
+  mount(st);
+  const c = await CachedBytes.open({ name: "obj", fetcher: httpRangeFetcher("h"), budgetBytes: 8 * ps, pageSize: ps });
+  for (const [how, words] of [
+    [() => (shift = ps), /unusable content-range for 5120\+2048: bytes 6144-/],
+    [() => (cut = 1), /asked 2048 bytes at 5120, got 2047/],
+  ]) {
+    how();
+    assert.match((await rejects(c.ensure([[5 * ps, 2 * ps]]), "Error")).message, words);
+    assert.ok(!c.slotOf.has(5) && !c.slotOf.has(6), `kept after ${words}`);
+    await assert.rejects(httpRangeFetcher("h")(0, 10).then((r) => assert.equal(r.bytes.length, 10)));
+    shift = cut = 0;
+  }
+  await c.ensure([[5 * ps, 2 * ps]]);
+  const got = new Uint8Array(2 * ps);
+  c.readInto(5 * ps, got);
+  same(got, o.bytes(5 * ps, 2 * ps), "the pages asked for again");
+}
+
+// An object replaced by another of its length is seen where its server names
+// a version, and by a fetcher that decrypts it too; a server that names none
+// changes nothing.
+{
+  const stored = new Uint8Array(readFileSync(new URL("../tests/data/crypt-v2.bin", import.meta.url)));
+  const key = await importKey(Uint8Array.from({ length: 32 }, (_, i) => i));
+  let etag;
+  globalThis.fetch = async (url, init) => {
+    const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(new Headers(init.headers).get("range")).map(Number);
+    const part = stored.subarray(a, b + 1);
+    const headers = { "content-range": `bytes ${a}-${a + part.length - 1}/${stored.length}` };
+    if (etag) headers.etag = etag;
+    return new Response(part, { status: 206, headers });
+  };
+  const decrypting = () => decryptingFetcher(httpRangeFetcher("h"), key, { context: "supdb record v2" });
+  for (const [what, make] of [
+    ["plain", () => httpRangeFetcher("h")],
+    ["encrypted", decrypting],
+  ]) {
+    for (const [first, then, stale] of [
+      ['"a"', '"b"', true],
+      ['"a"', 'W/"a"', true],
+      ['"a"', '"a"', false],
+      ['"a"', undefined, false],
+      [undefined, '"b"', false],
+      [undefined, undefined, false],
+    ]) {
+      const st = new Storage();
+      mount(st);
+      etag = first;
+      const c = await CachedBytes.open({ name: "obj", fetcher: make(), budgetBytes: 1024, pageSize: 256 });
+      etag = then;
+      if (stale) {
+        const e = await rejects(c.ensure([[1000, 100]]), "SupdbCacheStale");
+        assert.match(e.message, /version .*b"|version W/, what);
+        assert.equal(st.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
+      } else {
+        await c.ensure([[1000, 100]]);
+      }
+    }
+  }
+  // The fetcher then opens the new object, and says its version.
+  etag = '"a"';
+  const fetcher = decrypting();
+  assert.equal((await fetcher(0, 10)).version, '"a"');
+  etag = '"b"';
+  await rejects(fetcher(1000, 10), "SupdbCacheStale");
+  const r = await fetcher(1000, 10);
+  assert.deepEqual([r.version, r.bytes.length], ['"b"', 10]);
+}
+
 // An object of S3's by any name reaches the server as that name, under a
 // signature of the path the server received: against a server that decodes
 // the path, and makes the signature again from what came.

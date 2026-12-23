@@ -374,8 +374,36 @@ pub(crate) fn copy_out<B: Bytes + ?Sized>(
         return Err(short(off, len, src.len()));
     }
     scratch.clear();
-    scratch.resize(len, 0);
+    fill(scratch, len)?;
     src.read_at(off, scratch)
+}
+
+/// `v` grown to `n` of its elements, zeroed, or an error that names the
+/// length where the process has no room for them: a length out of a file
+/// may be more than an address space holds, as in a browser's module.
+pub(crate) fn fill<T: Default + Clone>(v: &mut Vec<T>, n: usize) -> Result<()> {
+    if v.try_reserve(n.saturating_sub(v.len())).is_err() {
+        return Err(no_room(n.saturating_mul(std::mem::size_of::<T>())));
+    }
+    v.resize(n, T::default());
+    Ok(())
+}
+
+/// `n` zeroes, by `fill`.
+pub(crate) fn zeroes<T: Default + Clone>(n: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    fill(&mut v, n)?;
+    Ok(v)
+}
+
+/// The error of a length there is no memory for.
+#[cold]
+#[inline(never)]
+pub(crate) fn no_room(bytes: usize) -> Error {
+    Error::new(
+        ErrorKind::OutOfMemory,
+        format!("no memory for {bytes} bytes at once"),
+    )
 }
 
 pub(crate) fn short(off: u64, want: usize, have: u64) -> Error {

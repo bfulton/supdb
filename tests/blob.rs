@@ -869,6 +869,68 @@ fn a_key_whose_record_does_not_read_is_damage_to_a_point_read() {
     }
 }
 
+/// A length damaged to more than its section holds ends the read by the
+/// piece, which asks for a longer window while a record does not parse: a
+/// window cut to the section is no longer than the last, and asked for again
+/// it would be asked for ever. Each key of a small section in turn, its
+/// key's length and its inline values'.
+#[test]
+fn a_length_past_its_section_ends_a_read_by_the_piece() {
+    let path = common::scratch("window-room").join("segment.supdb");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+    w.set_inline_max(256);
+    let want: Vec<Vec<u8>> = (0..20).map(|i| format!("key{i:04}").into_bytes()).collect();
+    for key in &want {
+        w.begin(key).unwrap();
+        w.value(b"one");
+        w.end().unwrap();
+    }
+    w.finish(1).expect("finish");
+    let raw = std::fs::read(&path).unwrap();
+    let key_off = Blob::open(VecBytes(raw.clone())).unwrap().index_offset() as usize;
+    let hdr = supdb::flatindex::Header::parse(&raw[key_off..]).expect("the header");
+    // A read that does not end holds a thread of its own.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reads = std::thread::spawn(move || {
+        for rank in 0..want.len() {
+            let dir = key_off + hdr.dir_off + rank * 4;
+            let rec = u32::from_le_bytes(raw[dir..dir + 4].try_into().unwrap()) as usize;
+            let at = key_off + hdr.recs_off + rec;
+            assert_eq!(raw[at..at + 2], 7u16.to_le_bytes());
+            let ext = (at + 4 + 7).next_multiple_of(8);
+            // The key's length; then each half word where the record says
+            // its run, one of which is the run's length.
+            for word in std::iter::once(at).chain((ext..ext + 16).step_by(2)) {
+                let mut bytes = raw.clone();
+                bytes[word..word + 2].copy_from_slice(&0xffffu16.to_le_bytes());
+                let opts = BlobOptions {
+                    verify_index: false,
+                    ..BlobOptions::default()
+                };
+                let blob = Blob::open_with(Piecewise::new(bytes, 512), opts).expect("open");
+                for key in &want {
+                    let _ = blob.read_all(key, |_| {});
+                }
+                let _ = blob.key_at(rank);
+                let refused = blob.exts_at_full(rank).is_none();
+                tx.send((word == at, refused)).unwrap();
+            }
+        }
+    });
+    let (mut keys, mut runs) = (0, 0);
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok((true, refused)) => keys += u32::from(refused),
+            Ok((false, refused)) => runs += u32::from(refused),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(e) => panic!("a read that does not end: {e}"),
+        }
+    }
+    reads.join().unwrap();
+    assert_eq!(keys, 20, "a key longer than the section");
+    assert!(runs >= 20, "a run longer than the section: {runs}");
+}
+
 /// A segment of sixty-four keys in which every third is a delete with no
 /// value after it (`SegmentWriter::end_with`) and every fifth that holds one
 /// carries the tombstone flag too, and the keys that hold a value, each with
@@ -2701,7 +2763,7 @@ impl KeyRead for Blob<Copying> {
     }
 }
 
-impl KeyRead for supdb::SparseBlob<VecBytes> {
+impl<B: Bytes + Send + Sync> KeyRead for supdb::SparseBlob<B> {
     fn name(&self) -> &'static str {
         "sparse"
     }
@@ -2725,6 +2787,18 @@ impl KeyRead for supdb::SparseBlob<VecBytes> {
             failed.is_none()
         })?;
         failed.map_or(Ok(()), Err)
+    }
+}
+
+impl KeyRead for Blob<Told> {
+    fn name(&self) -> &'static str {
+        "told"
+    }
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64> {
+        self.read_all(key, common::vf(f))
+    }
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()> {
+        self.scan(from, usize::MAX, common::kv(f)).map(|_| ())
     }
 }
 
@@ -2923,6 +2997,98 @@ fn stored_blocks(path: &Path, keys: &[(Vec<u8>, Vec<u8>)]) -> Vec<(usize, usize)
     blocks.into_iter().collect()
 }
 
+/// A source whose bytes are another's from one read to the next, as a
+/// cache's are that let a range go and fetched it again.
+struct Told(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Bytes for Told {
+    fn len(&self) -> u64 {
+        self.0.lock().unwrap().len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let end = off as usize + dst.len();
+        dst.copy_from_slice(&self.0.lock().unwrap()[off as usize..end]);
+        Ok(())
+    }
+}
+
+/// What a source that copies answers is checked each time it answers, and
+/// a wrong answer is not kept: a block read right once is refused where its
+/// bytes come back wrong, and read right once they come back right. Over
+/// blocks stored as they are and compressed, in chunks and as one stream,
+/// and over a walk of the sparse reader, whose records are read by range.
+#[test]
+fn an_answer_of_a_copying_source_is_checked_each_time_and_kept_only_right() {
+    for (shape, compress, chunk) in [
+        ("plain", false, None),
+        ("chunks", true, None),
+        ("stream", true, Some(64 << 10)),
+    ] {
+        let path = common::scratch(&format!("told-{shape}")).join("segment.supdb");
+        let want = build_chunks_of(&path, 60, compress, chunk);
+        let raw = std::fs::read(&path).unwrap();
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(raw.clone()));
+        let blob = Blob::open(Told(bytes.clone())).expect("open");
+        let sparse = supdb::SparseBlob::open(Told(bytes.clone())).expect("open sparse");
+        let (key, value) = &want[2];
+        let far = &want[50].0;
+        let plan = |k: &[u8]| blob.ranges_for(k).expect("plan");
+        assert!(plan(key)[0] != plan(far)[0], "{shape}: two blocks");
+        let (at, n) = plan(key)[0];
+        let mut wrongs = vec![raw.clone()];
+        for b in &mut wrongs[0][at as usize..(at + n) as usize] {
+            *b ^= 0x5a;
+        }
+        // One bit of the block's first bytes, among which a stream holds
+        // literals: it decodes, to other values.
+        if shape != "chunks" {
+            wrongs.extend((0..24).map(|i| {
+                let mut wrong = raw.clone();
+                wrong[at as usize + i] ^= 1;
+                wrong
+            }));
+        }
+        for (reader, r) in [("whole", &blob as &dyn KeyRead), ("sparse", &sparse)] {
+            let who = format!("{shape}, {reader}");
+            for (turn, wrong) in wrongs.iter().chain([&wrongs[0]]).enumerate() {
+                assert_eq!(r.get(key).expect(&who), [value.clone()], "{who} {turn}");
+                // Another block in the thread's buffers.
+                r.get(far).expect(&who);
+                *bytes.lock().unwrap() = wrong.clone();
+                for _ in 0..2 {
+                    let e = r.get(key).expect_err(&who);
+                    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{who}: {e}");
+                }
+                *bytes.lock().unwrap() = raw.clone();
+            }
+        }
+        // The records of the sparse reader: a digit of a key.
+        let keys = |sparse: &supdb::SparseBlob<Told>| {
+            let mut keys = Vec::new();
+            sparse
+                .dictionary_counts(b"", None, |k, _| {
+                    keys.push(k.to_vec());
+                    true
+                })
+                .map(|_| keys)
+        };
+        let whole: Vec<_> = want.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(keys(&sparse).unwrap(), whole);
+        let from = blob.index_offset() as usize;
+        let last = &want[59].0;
+        let at = from
+            + raw[from..]
+                .windows(last.len())
+                .position(|w| w == last.as_slice())
+                .expect("the last key's record");
+        bytes.lock().unwrap()[at + last.len() - 1] = b'z';
+        let e = keys(&sparse).expect_err("another key under the row of the first");
+        assert!(e.to_string().contains("checksum mismatch in piece"), "{e}");
+        *bytes.lock().unwrap() = raw;
+        assert_eq!(keys(&sparse).unwrap(), whole);
+    }
+}
+
 /// Each field of a block's chunk directory, damaged one at a time, fails
 /// the reads that reach it or leaves them right: never `Ok` with other
 /// bytes.
@@ -3052,17 +3218,41 @@ fn a_block_offset_at_the_end_of_its_word_is_refused() {
             "the last key's run begins in its block's first chunk, and its place is no sum"
         );
         let damaged = dir.join("damaged.supdb");
-        let mut refused = 0;
-        for at in places.iter().map(|&p| vec![p]).chain([places.clone()]) {
+        let (mut refused, mut unplanned) = (0, 0);
+        let ends = [u64::MAX - 100, raw.len() as u64 - 1];
+        for (at, end) in places
+            .iter()
+            .map(|&p| vec![p])
+            .chain([places.clone()])
+            .flat_map(|at| ends.map(|end| (at.clone(), end)))
+        {
             let mut bytes = raw.clone();
             for p in at {
-                bytes[p..p + 8].copy_from_slice(&(u64::MAX - 100).to_le_bytes());
+                bytes[p..p + 8].copy_from_slice(&end.to_le_bytes());
             }
             std::fs::write(&damaged, &bytes).unwrap();
             let Some(readers) = three_readers(&damaged) else {
                 refused += 1;
                 continue;
             };
+            // A plan names bytes of the file or says why it cannot.
+            let blob = Blob::open(VecBytes(bytes)).expect("as the readers opened");
+            let keys: Vec<&[u8]> = want.iter().map(|(k, _)| k.as_slice()).collect();
+            for plan in keys
+                .iter()
+                .map(|k| blob.ranges_for(k))
+                .chain([blob.ranges_for_many(&keys)])
+            {
+                match plan {
+                    Ok(ranges) => assert!(ranges
+                        .iter()
+                        .all(|&(off, n)| off.checked_add(n).unwrap() <= raw.len() as u64)),
+                    Err(e) => {
+                        assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
+                        unplanned += 1;
+                    }
+                }
+            }
             for r in readers.iter() {
                 for (i, (key, value)) in want.iter().enumerate() {
                     match r.get(key) {
@@ -3079,6 +3269,10 @@ fn a_block_offset_at_the_end_of_its_word_is_refused() {
         assert!(
             refused > 0,
             "compress {compress}: the damage reached no read"
+        );
+        assert!(
+            unplanned > 0,
+            "compress {compress}: the damage reached no plan"
         );
     }
 }

@@ -73,10 +73,8 @@ impl Bytes for Ensured {
     }
 }
 
-/// Every byte of `reads` lies inside `plan` (both merged). A checksummed
-/// index verifies each 16 KiB piece once per reader, so a walk reads
-/// exactly its plans the first time it touches a piece and less after; the
-/// contract a range-fetching host relies on is that it never reads more.
+/// Every byte of `reads` lies inside `plan` (both merged): the contract a
+/// range-fetching host relies on is that a reader never reads more.
 fn within(reads: &[(u64, u64)], plan: &[(u64, u64)]) -> bool {
     let plan = merged(plan);
     merged(reads)
@@ -262,8 +260,7 @@ fn check_shape(path: &Path, all: &[(Vec<u8>, Vec<Vec<u8>>)], shape: &str) {
         );
 
         // The plans: phase one reads nothing, phase two reads within phase
-        // one, and the walk reads within both -- exactly, the first time a
-        // piece is touched, and less once its checksum has been verified.
+        // one, and the walk reads both exactly.
         touched();
         let p1 = sparse.dictionary_plan(&lo, hi);
         assert!(
@@ -287,9 +284,10 @@ fn check_shape(path: &Path, all: &[(Vec<u8>, Vec<Vec<u8>>)], shape: &str) {
             .expect("walk");
         let both: Vec<(u64, u64)> = p1.iter().chain(p2.iter()).copied().collect();
         let tw = touched();
-        assert!(
-            within(&tw, &both),
-            "{label}: the walk must read within its two plans: {tw:?} vs {both:?}"
+        assert_eq!(
+            merged(&tw),
+            merged(&both),
+            "{label}: the walk must read its two plans"
         );
         assert_eq!(
             got, want,

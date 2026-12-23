@@ -205,7 +205,7 @@ const _: () = assert!(std::mem::align_of::<u64>() >= SECTION_ALIGN);
 /// type and asserted here.
 #[cfg(test)]
 pub(crate) fn as_in_file(bytes: &[u8]) -> Aligned {
-    let mut a = Aligned::zeroed(bytes.len());
+    let mut a = Aligned::zeroed(bytes.len()).unwrap();
     a.copy_from_slice(bytes);
     assert!(
         placed_as_in_file(&a, 0),
@@ -215,12 +215,13 @@ pub(crate) fn as_in_file(bytes: &[u8]) -> Aligned {
 }
 
 impl Aligned {
-    /// `len` zeroed bytes.
-    pub(crate) fn zeroed(len: usize) -> Aligned {
-        Aligned {
-            words: vec![0u64; len.div_ceil(8)],
+    /// `len` zeroed bytes, or an error where the process has no room for
+    /// them: the length is one out of a file.
+    pub(crate) fn zeroed(len: usize) -> std::io::Result<Aligned> {
+        Ok(Aligned {
+            words: crate::bytes::zeroes(len.div_ceil(8))?,
             len,
-        }
+        })
     }
 }
 

@@ -125,12 +125,36 @@ export class Module {
     return this.instance.exports.supdb_out_ptr() >>> 0;
   }
 
+  // `n` bytes of the module's memory, for `supdb_free` to take back.
+  alloc(n) {
+    const ptr = this.instance.exports.supdb_alloc(n) >>> 0;
+    if (ptr === 0) {
+      const err = new Error(`supdb: no memory for ${n} bytes at once`);
+      err.kind = "Io";
+      throw err;
+    }
+    return ptr;
+  }
+
+  // The generation of an open reader's object, a u64 its writer chose, as a
+  // number: one a number does not hold exactly is an error, and not a
+  // generation near it.
+  generation(handle) {
+    const e = this.instance.exports;
+    const v = BigInt.asUintN(64, e.supdb_generation(handle));
+    if (v <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(v);
+    if (e.supdb_error_len() >>> 0 !== 0) throw this.failure();
+    const err = new Error(`supdb: the object's generation, ${v}, is past what a number holds`);
+    err.kind = "Unsupported";
+    throw err;
+  }
+
   // Copy a key into wasm memory. Keys are short and there are a handful per
   // query, so a scratch allocation per call is not what this costs.
   withKey(key, f) {
     const bytes = keyBytes(this.enc, key);
     const e = this.instance.exports;
-    const ptr = e.supdb_alloc(bytes.length) >>> 0;
+    const ptr = this.alloc(bytes.length);
     try {
       this.mem.set(bytes, ptr);
       return f(ptr, bytes.length);
@@ -188,7 +212,7 @@ export class SupdbReader {
   }
 
   get generation() {
-    return this.check(this.exports.supdb_generation(this.handle), 0xffffffff);
+    return this.mod.generation(this.handle);
   }
 
   /// Every value of a key, in append order.
@@ -455,7 +479,7 @@ export async function openMemory(wasm, bytes) {
     supdb_host_read: unreachable,
   });
   const mod = new Module(instance, "memory");
-  const ptr = instance.exports.supdb_alloc(u8.length) >>> 0;
+  const ptr = mod.alloc(u8.length);
   new Uint8Array(instance.exports.memory.buffer).set(u8, ptr);
   // `>>> 0`, because the u32 handle arrives as a signed i32 and u32::MAX as
   // -1. This exact comparison was dead for as long as it compared raw, and a
@@ -586,7 +610,7 @@ export class SparseReader {
   }
 
   check(v, sentinel) {
-    const u = typeof v === "bigint" ? v : v >>> 0;
+    const u = typeof v === "bigint" ? BigInt.asUintN(64, v) : v >>> 0;
     if (u === sentinel) throw this.mod.failure();
     return u;
   }
@@ -600,7 +624,7 @@ export class SparseReader {
   }
 
   get generation() {
-    return this.check(this.exports.supdb_generation(this.handle), 0xffffffff);
+    return this.mod.generation(this.handle);
   }
 
   // Two keys in wasm memory at once. `hi === null` is "no upper bound",

@@ -105,11 +105,13 @@ A key is a string, taken as UTF-8, or a `Uint8Array`.
 | `ensureDictValues(lo, hi)` | a promise: their values can be read |
 | `dictReadConcat(key)` | `{ count, bytes }` for a key in an ensured range |
 
-Both have `keys`, `indexBytes`, `generation` and `close()`.
+Both have `keys`, `indexBytes`, `generation` and `close()`. A generation past
+2^53, which a number does not hold, is an error.
 
 A failure throws an `Error`. One of the module's has a `kind`, the library's
 (`supdb::ErrorKind`): `Damaged` for bytes that fail a check, `Refused` for a
-wrong call, `Io` for a read the source refused. The rest tell themselves
+wrong call, `Io` for a read the source refused or an answer longer than the
+module has memory for, after which the reader answers on. The rest tell themselves
 apart by `name`: `SupdbCacheMiss` is a read `ensure` did not cover,
 `SupdbCacheBudget` a plan larger than the cache, `SupdbCacheStale` an object
 replaced under it, and `SupdbEncrypted` an encrypted object that does not
@@ -190,7 +192,8 @@ request by CORS: `Access-Control-Allow-Origin` for the page,
 `Access-Control-Allow-Headers` for `range` and, with `s3.mjs`,
 `authorization` and the `x-amz-*` headers, and
 `Access-Control-Expose-Headers: Content-Range`, without which the page cannot
-read the object's length and the first fetch throws. For a bucket these are
+read the object's length and the first fetch throws. With `ETag` exposed too,
+a cache sees an object replaced by one of the same length. For a bucket these are
 its CORS rule's `AllowedOrigins`, `AllowedHeaders` and `ExposeHeaders`.
 
 A segment read over ranged HTTP, from a Web Worker:
@@ -257,12 +260,10 @@ that nothing before made resident.
 A segment's key index carries a checksum row: one CRC32C per piece, a piece
 being the section's intersection with one 16 KiB page of the file. The whole
 reader verifies every piece at open. The sparse reader fetches the row at
-open, rounds every plan out to pieces, and verifies a piece the first time a
-plan's bytes are used, so a damaged directory entry or record is an error,
-not a different answer, even over a partial fetch. A walk over a piece
-already verified reads less than it planned, so `tests/dict.rs` holds reads
-within plans rather than equal to them. A section that names no row is
-refused as damaged.
+open, rounds every plan out to pieces, and verifies a piece each time a plan's
+bytes are used, so a damaged directory entry or record is an error, not a
+different answer, even over a partial fetch. `tests/dict.rs` holds a walk's
+reads equal to its plans. A section that names no row is refused as damaged.
 
 A sparse reader's plans are a few kilobytes and its pages are where its
 bytes go, so the worker's `sparse` source takes a `pageSize`. At 16 KiB a

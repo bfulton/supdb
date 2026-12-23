@@ -63,10 +63,12 @@
 // string, which is escaped into the two files' names). The map
 // records the object's length, and every range answer's `total` is held to
 // it: an answer for an object of another length drops the cache and throws
-// `SupdbCacheStale`, before a byte of the answer is kept. A resumed cache
-// asks the server nothing until a page is missing, so an object replaced by
-// one of the same length under a reused name is not seen. Only inside a Web
-// Worker, like every sync access handle.
+// `SupdbCacheStale`, before a byte of the answer is kept, and so does one of
+// another version than the first answer to this cache named (its `ETag`).
+// The map does not record the version, and a resumed cache asks the server
+// nothing until a page is missing: an object replaced since the session
+// before by one of the same length, under a reused name, is not seen. Only
+// inside a Web Worker, like every sync access handle.
 
 const PAGE = 1 << 16;
 
@@ -106,14 +108,18 @@ export function writeWhole(handle, bytes, at) {
 }
 
 /// What a range request for `len` bytes at `off` was answered, as the
-/// fetcher's `{ bytes, total }`; `what` names the object in an error. A 416
+/// fetcher's `{ bytes, total, version }`; `what` names the object in an
+/// error. `version` is the answer's `ETag`, and null where the server sends
+/// none or, of another origin, does not name it in
+/// Access-Control-Expose-Headers. A 416
 /// that says the object's length is an answer of no bytes: the object ends
 /// before `off`, and it is the cache that knows whether it should.
 export async function rangeAnswer(res, off, len, what) {
   const range = res.headers.get("content-range");
+  const version = res.headers.get("etag");
   if (res.status === 416) {
     const end = /^bytes \*\/(\d+)$/.exec(range ?? "");
-    if (end) return { bytes: new Uint8Array(0), total: Number(end[1]) };
+    if (end) return { bytes: new Uint8Array(0), total: Number(end[1]), version };
   }
   if (res.status !== 206) {
     throw new Error(
@@ -131,15 +137,17 @@ export async function rangeAnswer(res, off, len, what) {
   if (!m || Number(m[1]) !== off) {
     throw new Error(`${what}: unusable content-range for ${off}+${len}: ${range}`);
   }
-  return { bytes: new Uint8Array(await res.arrayBuffer()), total: Number(m[3]) };
+  return { bytes: new Uint8Array(await res.arrayBuffer()), total: Number(m[3]), version };
 }
 
 /// Fetch one HTTP range and learn the object's total length from the answer.
 ///
 /// The fetcher contract every source of ranges implements (this one and
-/// `s3RangeFetcher`): `(offset, length) -> { bytes, total }`. `total` comes
-/// from Content-Range, so no separate HEAD request is needed and the cache
-/// can size itself from its very first fetch. A fetch that never settles
+/// `s3RangeFetcher`): `(offset, length) -> { bytes, total, version }`.
+/// `total` comes from Content-Range, so no separate HEAD request is needed
+/// and the cache can size itself from its very first fetch. `version` is a
+/// string that is another for another object, and may be left out: a cache
+/// holds the answers that have one to one. A fetch that never settles
 /// holds every later `ensure` of its cache, so a caller that wants a timeout
 /// has it in the fetcher.
 export function httpRangeFetcher(url, init = {}) {
@@ -328,6 +336,13 @@ export class CachedBytes {
     if (this.stale) throw this.stale;
     if (this.length !== undefined && r.total !== this.length) {
       throw this.drop(`its fetcher now answers for one of ${r.total}`);
+    }
+    // One of the same length, by the server's word.
+    if (r.version != null) {
+      this.version ??= r.version;
+      if (r.version !== this.version) {
+        throw this.drop(`its fetcher now answers for version ${r.version}, not ${this.version}`);
+      }
     }
     return r;
   }
