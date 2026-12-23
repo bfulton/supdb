@@ -12,15 +12,22 @@
 //!   whichever handle, and no newer than the last one that began before the
 //!   read ended. A snapshot stays where it was taken, and is taken as a
 //!   read is made. Nothing taken back by a rollback is seen outside
-//!   `Isolation::Dirty`, which reads each key somewhere between the last
-//!   commit and the batch being staged.
+//!   `Isolation::Dirty`, whose answer is of one moment between the last
+//!   commit and the batch being staged, as far as the batch had come.
 //! - A handle under `Isolation::Dirty` on the writer's own thread
 //!   (`a_dirty_handle_reads_the_batch_being_staged`): its scans are the
 //!   model's, staged writes and all.
 //! - Handles that write one live table beside the writer
 //!   (`handles_that_write_lose_nothing`): no update is lost under a
 //!   conditional write or a read-modify-write, no append is lost or handed
-//!   over twice, and a thread reads what it wrote, by key and by scan.
+//!   over twice, and a thread reads what it wrote, by key and by scan,
+//!   with a cursor of its own standing or a snapshot let go inside a scan,
+//!   and is refused once the store has ended.
+//! - Handles that read-modify-write one key at one moment
+//!   (`no_value_is_handed_to_two_read_modify_writes`): each value a key ever
+//!   held is handed to one of them or stands at the end, wherever the key's
+//!   older values lie, and no read beside them is of a state the key never
+//!   had.
 //!
 //! `SUPDB_HISTORY=FROM..TO` runs those seeds in place of the few the gate
 //! runs, and `SUPDB_HISTORY_SCALE=N` makes each history `N` times as long:
@@ -236,6 +243,8 @@ struct Clock {
     begun: AtomicU64,
     done: AtomicU64,
     seen: AtomicU64,
+    /// The threads that have made every kind of write the end asks of each.
+    wrote: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -324,20 +333,26 @@ fn ask(h: &History, r: &Reader, d: &mut Draw) -> Result<Answer, String> {
 }
 
 /// Reads through `r` until the writer is done, each answer held to the
-/// versions it may be of. How many it asked, or the first that is wrong.
+/// versions it may be of. How many it asked, and of how many of those the
+/// writer was between a commit's beginning and its return, or came to a
+/// newer one, before the read ended: more than one version was allowed, and
+/// a read of two of them is told from one of each. Or the first that is
+/// wrong.
 fn read_until_done(
     h: &History,
     clock: &Clock,
     r: Reader,
     iso: Isolation,
     mut d: Draw,
-) -> Result<u64, String> {
+) -> Result<(u64, u64), String> {
     let snapshots = iso == Isolation::Snapshot;
     if !snapshots {
         r.set_isolation(iso);
     }
     let mut asked = 0;
-    while !clock.stop.load(SeqCst) {
+    let mut open = 0;
+    // Once at the least: a thread may first run once the writer is done.
+    while asked == 0 || !clock.stop.load(SeqCst) {
         let mut from = clock.oldest();
         let mut to = 0;
         let mut of = None; // the version the snapshot turned out to be of
@@ -366,6 +381,7 @@ fn read_until_done(
                 r.read_all(&History::key(k, g), vf(&mut |v| raw.push(v.to_vec())))
                     .map_err(|e| format!("read_all: {e}"))?;
                 let to = newest(to);
+                open += u64::from(to > from);
                 let got: Vec<(u64, bool)> =
                     raw.iter().map(|v| h.read(v)).collect::<Result<_, _>>()?;
                 let may = of.map_or(from..=to, |v| v..=v);
@@ -385,6 +401,7 @@ fn read_until_done(
             }
             let mut a = ask(h, &r, &mut d)?;
             let to = newest(to);
+            open += u64::from(to > from);
             let what = format!("{iso:?}: {} of keys {:?} at {from}..={to}", a.what, a.span);
             // The version a read that reached the store's end says it is of.
             let version = a
@@ -392,13 +409,24 @@ fn read_until_done(
                 .then(|| a.got.pop_if(|x| x.0 == VERSION).map(|x| x.1));
             if iso == Isolation::Dirty {
                 let mut at = a.got.iter().peekable();
+                let mut have = Vec::new();
                 for k in a.span.clone() {
                     for g in 0..h.groups {
-                        let have = at.next_if(|x| x.0 == History::key(k, g)).map(|x| x.1);
-                        if !h.some_holds(&(from..=to), g, have) {
-                            return Err(format!("{what}: key {k} of group {g} reads {have:?}"));
+                        let v = at.next_if(|x| x.0 == History::key(k, g)).map(|x| x.1);
+                        if !h.some_holds(&(from..=to), g, v) {
+                            return Err(format!("{what}: key {k} of group {g} reads {v:?}"));
                         }
+                        have.push((g, v));
                     }
+                }
+                // And all of one moment: a version, some of its writes
+                // made and the rest still the version's before it.
+                let of_one = |n: u64| {
+                    let may = n.saturating_sub(1).max(from)..=n;
+                    have.iter().all(|&(g, v)| h.some_holds(&may, g, v))
+                };
+                if !(from..=to).any(of_one) {
+                    return Err(format!("{what}: of no one moment, {have:?}"));
                 }
                 if let Some(x) = at.next() {
                     return Err(format!(
@@ -443,7 +471,7 @@ fn read_until_done(
             r.release();
         }
     }
-    Ok(asked)
+    Ok((asked, open))
 }
 
 /// One history made by a writer of a store under `o`, and read by four
@@ -502,7 +530,7 @@ fn read_beside(name: &str, own: Range<u64>, o: impl Fn(&mut Draw) -> Options) {
             }
         }
         clock.stop.store(true, SeqCst);
-        let asked: Vec<u64> = readers
+        let asked: Vec<(u64, u64)> = readers
             .into_iter()
             .map(|r| {
                 r.join()
@@ -511,8 +539,8 @@ fn read_beside(name: &str, own: Range<u64>, o: impl Fn(&mut Draw) -> Options) {
             })
             .collect();
         assert!(
-            asked.iter().all(|&n| n > 0),
-            "seed {seed}: a handle never read: {asked:?}"
+            asked.iter().all(|&(n, _)| n > 0) && asked.iter().any(|&(_, open)| open > 0),
+            "seed {seed}: a handle never read, or none beside a commit: {asked:?}"
         );
         db.close().unwrap();
         let db = Db::open(&dir, o).unwrap();
@@ -792,10 +820,15 @@ fn write_until_done(
             }
         };
     }
+    let mut wrote = false;
     while !clock.stop.load(SeqCst) {
+        if !wrote && !did.chained.is_empty() && did.counted.iter().any(|&n| n > 0) {
+            wrote = true;
+            clock.wrote.fetch_add(1, SeqCst);
+        }
         let c = d.below(keys);
         let mine = format!("own-{t}-{:05}", d.below(own)).into_bytes();
-        match d.below(12) {
+        match d.below(14) {
             0 | 1 => loop {
                 // A counter by compare and swap: its number, then a tag no
                 // other write has, so no value stands twice.
@@ -868,6 +901,48 @@ fn write_until_done(
                 let v = vec![d.next() as u8; d.below(200) as usize];
                 until!(r.put(&mine, &v));
                 did.own.insert(mine, vec![v]);
+            }
+            // Writes made with a cursor of the handle's standing, over as
+            // many of the writer's freezes as they meet.
+            12 => {
+                let mut cursor = r.cursor(b"own-", 4);
+                cursor.next_value().map_err(|e| e.to_string())?;
+                for _ in 0..1 + d.below(4) {
+                    let v = vec![d.next() as u8; d.below(200) as usize];
+                    until!(r.append(&mine, &v));
+                    did.own.entry(mine.clone()).or_default().push(v);
+                }
+                if read(r, &mine) != did.own[&mine] {
+                    return Err("a write under a cursor does not read there".into());
+                }
+                drop(cursor);
+            }
+            // A put past a snapshot let go inside the scan it is made in.
+            13 if did.own.keys().next().is_some() => {
+                let v = vec![d.next() as u8; d.below(200) as usize];
+                let (mut put, mut full) = (None, 0);
+                r.snapshot();
+                let of = format!("own-{t}-").into_bytes();
+                r.scan_prefix(
+                    &of,
+                    1,
+                    kv(&mut |_, _| {
+                        r.release();
+                        let mut done = r.put(&mine, &v);
+                        while let Ok(false) = done {
+                            full += 1;
+                            std::thread::yield_now();
+                            done = r.put(&mine, &v);
+                        }
+                        put = Some(done);
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+                did.full += full;
+                match put {
+                    Some(Ok(_)) => did.own.insert(mine, vec![v]),
+                    other => return Err(format!("a put inside a scan: {other:?}")),
+                };
             }
             10 if d.one_in(1 + own / 50) => {
                 let mut got = Vec::new();
@@ -995,7 +1070,17 @@ fn write_beside(name: &str, own_seeds: Range<u64>, o: impl Fn(&mut Draw) -> Opti
             .collect();
         let mut m = Model::new();
         let mut wrong = None;
-        for _ in 0..3000 * scale() {
+        let mut past = None;
+        for n in 0.. {
+            // Past the rounds asked for, on until every thread has written:
+            // how many rounds that takes is the scheduler's.
+            if n >= 3000 * scale() {
+                let since = *past.get_or_insert_with(std::time::Instant::now);
+                let wrote = clock.wrote.load(SeqCst) == THREADS as u64;
+                if wrote || since.elapsed() > common::WAIT {
+                    break;
+                }
+            }
             if threads.iter().any(|t| t.is_finished()) {
                 break;
             }
@@ -1043,11 +1128,20 @@ fn write_beside(name: &str, own_seeds: Range<u64>, o: impl Fn(&mut Draw) -> Opti
         assert!(
             dids.iter()
                 .all(|d| !d.chained.is_empty() && d.counted.iter().any(|&n| n > 0)),
-            "seed {seed}: a thread that never wrote"
+            "seed {seed}: a thread that made no counted or no chained write"
         );
         hold(&db, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         db.sync().unwrap();
-        drop(db);
+        // What is written past the store's end is refused, and not lost.
+        let r = db.reader().unwrap();
+        if seed % 2 == 0 {
+            db.close().unwrap();
+        } else {
+            drop(db);
+        }
+        assert!(r.put(b"own-w-late", b"v").is_err(), "seed {seed}");
+        hold(&r, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}, ended: {e}"));
+        drop(r);
         let db = Db::open(&dir, o).unwrap();
         hold(&db, &dids, keys, &m).unwrap_or_else(|e| panic!("seed {seed}, reopened: {e}"));
         drop(db);
@@ -1073,4 +1167,126 @@ fn handles_that_ask_to_write_lose_nothing() {
         share_on_write: true,
         ..small(d)
     });
+}
+
+/// Three handles on three threads meet at each key and each makes one
+/// read-modify-write of it with a token of its own, while a fourth reads
+/// it and counts it: over a key with values below the live table, in a
+/// piece or in a partition, and one or more than a frame keeps in it. Every
+/// value the key ever held is handed over once or stands at the end; the
+/// values from before are handed over together, to one; and a read is of
+/// those whole or of one token.
+#[test]
+fn no_value_is_handed_to_two_read_modify_writes() {
+    const THREADS: usize = 3;
+    const KEYS: usize = 400;
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    for shape in 0..4 {
+        let (flushed, live) = (shape & 1 != 0, if shape & 2 != 0 { 12 } else { 1 });
+        let what = format!("flushed {flushed}, {live} live");
+        let dir = scratch("history-meet");
+        let o = Options {
+            sync: SyncPolicy::Explicit,
+            held_frames: false,
+            shared_writers: true,
+            scan_block_cache: false,
+            direct_ingest: false,
+            upkeep: Upkeep::Inline,
+            seal_bytes: 64 << 20,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, o).unwrap();
+        for i in 0..KEYS {
+            db.put(&key(i), b"base");
+        }
+        db.commit().unwrap();
+        if flushed {
+            db.flush().unwrap();
+        } else {
+            db.seal().unwrap();
+        }
+        let mut before = vec![b"base".to_vec()];
+        before.extend((0..live).map(|j| format!("appended-{j}").into_bytes()));
+        for i in 0..KEYS {
+            for v in &before[1..] {
+                db.append(&key(i), v);
+            }
+        }
+        db.commit().unwrap();
+        let met = std::sync::Barrier::new(THREADS + 1);
+        let (given, wrong) = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (r, met) = (db.reader().unwrap(), &met);
+                    s.spawn(move || {
+                        let mut given: Vec<Vec<Vec<u8>>> = Vec::new();
+                        for i in 0..KEYS {
+                            let mut got = Vec::new();
+                            met.wait();
+                            let made = r.rmw(
+                                &key(i),
+                                format!("token-{t}").as_bytes(),
+                                vf(&mut |v| got.push(v.to_vec())),
+                            );
+                            assert!(made.unwrap(), "a table with room");
+                            given.push(got);
+                        }
+                        given
+                    })
+                })
+                .collect();
+            let (r, met, before) = (db.reader().unwrap(), &met, &before);
+            let reader = s.spawn(move || {
+                let mut wrong = Vec::new();
+                let whole =
+                    |got: &[Vec<u8>]| got == before || got.len() == 1 && got[0].starts_with(b"tok");
+                for i in 0..KEYS {
+                    met.wait();
+                    for _ in 0..4 {
+                        let mut got = Vec::new();
+                        r.read_all(&key(i), vf(&mut |v| got.push(v.to_vec())))
+                            .unwrap();
+                        if !whole(&got) {
+                            wrong.push(format!("read_all of {i}: {} values", got.len()));
+                        }
+                        got.clear();
+                        r.scan(&key(i), 1, kv(&mut |_, v| got.push(v.to_vec())))
+                            .unwrap();
+                        if !whole(&got) {
+                            wrong.push(format!("scan of {i}: {} values", got.len()));
+                        }
+                        let n = r.count(&key(i)).unwrap() as usize;
+                        if n != 1 && n != before.len() {
+                            wrong.push(format!("count of {i}: {n}"));
+                        }
+                    }
+                }
+                wrong
+            });
+            let given: Vec<_> = writers.into_iter().map(|h| h.join().unwrap()).collect();
+            (given, reader.join().unwrap())
+        });
+        let mut twice = 0;
+        for i in 0..KEYS {
+            let mut all: Vec<Vec<u8>> = given.iter().flat_map(|g| g[i].clone()).collect();
+            db.read_all(&key(i), vf(&mut |v| all.push(v.to_vec())))
+                .unwrap();
+            let mut want = before.clone();
+            want.extend((0..THREADS).map(|t| format!("token-{t}").into_bytes()));
+            all.sort();
+            want.sort();
+            twice += usize::from(all != want);
+            let whole = given.iter().filter(|g| g[i] == before).count();
+            assert!(all != want || whole == 1, "{what}: key {i}, handed apart");
+        }
+        assert_eq!(twice, 0, "{what}: keys with a value given twice or lost");
+        assert!(
+            wrong.is_empty(),
+            "{what}: {} reads of no state the key had, the first {}",
+            wrong.len(),
+            wrong[0]
+        );
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -1,7 +1,7 @@
 //! `ranges_for` against what a read actually touches, byte for byte.
 //!
-//! R6 rests on one property: the ranges the planner reports for a key are
-//! exactly the ranges a subsequent read of that key asks the source for --
+//! A caching reader rests on one property: the ranges the planner reports
+//! for a key are exactly the ranges a subsequent read of that key asks the source for --
 //! not roughly, not a superset that happens to work. A plan that
 //! under-reports makes the caching byte source miss, which it is required to
 //! treat as corruption; a plan that over-reports quietly fetches bytes no

@@ -41,7 +41,10 @@
 //!   take the manifest that names it. A handle that outlives its store
 //!   maps extents the next open of the store knows nothing of, so an open
 //!   beside one, in this process or another, gives away nothing the data
-//!   file held at the open until that handle has gone (`Behind`).
+//!   file held when that handle's store closed until the handle has gone
+//!   (`Behind`). A child's copy of a handle, made by a `fork`, is not
+//!   counted: the room goes with the handle in the process that opened it,
+//!   whatever the child still reads.
 //! - **Nothing is freed.** The data file grows by reservation and never
 //!   shrinks; a store that has reached its size writes into blocks it has
 //!   written before.
@@ -57,7 +60,7 @@
 // store kept in one, opened, written, synced and mapped here.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use crate::bytes::MmapBytes;
+use crate::bytes::{store_open, MmapBytes};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Result};
@@ -446,8 +449,9 @@ struct Inner {
 
 /// The data file as an open found it beside a handle of an earlier open of
 /// the store: that handle's mappings are of extents nobody counts here, so
-/// no byte below the end the file had is given to a file until the handle
-/// has gone (`One::alone`).
+/// no byte below the end the file had for that open is given to a file until
+/// the handle has gone (`One::alone`). What later opens made the file longer
+/// by is no such handle's, and is given again.
 struct Behind {
     end: u64,
     /// The ranges below `end` that are free but for that.
@@ -591,8 +595,37 @@ pub(crate) struct One {
 impl Drop for One {
     fn drop(&mut self) {
         if self.pid == std::process::id() {
+            #[cfg(target_os = "linux")]
+            let _ = self
+                .file
+                .with(|f| byte_lock(f, libc::F_OFD_SETLK, &mut byte_range(libc::F_UNLCK, 0, 0)));
             let _ = self.file.with(|f| f.unlock());
         }
+    }
+}
+
+/// `len` bytes from `at` for a lock of kind `kind`, to the file's end and
+/// past it where `len` is nothing.
+#[cfg(target_os = "linux")]
+fn byte_range(kind: libc::c_int, at: u64, len: u64) -> libc::flock {
+    // SAFETY: integers, for which nothing is a value.
+    let mut l: libc::flock = unsafe { std::mem::zeroed() };
+    l.l_type = kind as libc::c_short;
+    l.l_whence = libc::SEEK_SET as libc::c_short;
+    l.l_start = at as libc::off_t;
+    l.l_len = len as libc::off_t;
+    l
+}
+
+/// `l` asked of the kernel for `f`'s description, never waited for.
+#[cfg(target_os = "linux")]
+fn byte_lock(f: &OsFile, ask: libc::c_int, l: &mut libc::flock) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a descriptor `f` keeps open, and a struct that stands for the
+    // call, which the kernel reads and may write.
+    match unsafe { libc::fcntl(f.as_raw_fd(), ask, l as *mut libc::flock) } {
+        -1 => Err(Error::last_os_error()),
+        _ => Ok(()),
     }
 }
 
@@ -642,17 +675,21 @@ impl One {
     /// nothing in it.
     pub(crate) fn create(dir: &Path) -> Result<Arc<One>> {
         let path = dir.join(NAME);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        let file = store_open(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true),
+            &path,
+        )?;
         file.write_all_at(&One::head_page(), 0)?;
         file.set_len(HEAD)?;
-        file.sync_all()?;
+        file.sync_all()
+            .map_err(|e| super::vault::wanted(e, super::vault::SYNCS))?;
         let one = One::over(dir, path, file, HEAD);
         one.alone();
+        one.range(HEAD)?;
         Ok(one)
     }
 
@@ -660,7 +697,7 @@ impl One {
     /// manifest's is taken (`adopt`).
     pub(crate) fn open(dir: &Path) -> Result<Arc<One>> {
         let path = dir.join(NAME);
-        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let file = store_open(OpenOptions::new().read(true).write(true), &path)?;
         let mut h = vec![0u8; 16];
         file.read_exact_at(&mut h, 0)
             .map_err(|_| bad(format!("{} is no supdb data file", path.display())))?;
@@ -670,7 +707,9 @@ impl One {
             return Err(bad(format!("{} is no supdb data file", path.display())));
         }
         let end = up(file.metadata()?.len().max(HEAD), GRAIN);
-        Ok(One::over(dir, path, file, end))
+        let one = One::over(dir, path, file, end);
+        one.range(end)?;
+        Ok(one)
     }
 
     fn over(dir: &Path, path: PathBuf, file: OsFile, end: u64) -> Arc<One> {
@@ -734,6 +773,56 @@ impl One {
                 Ok(f.try_lock_shared().is_ok() && alone)
             })
             .unwrap_or(false)
+    }
+
+    /// The table's claim on the data file below `to`, for a later open that
+    /// finds it standing (`ranged`): a shared lock of those bytes, of the
+    /// description its `flock` is of, and given up with it. A filesystem
+    /// with no such lock, or a process not let ask for one, has none for any
+    /// open of the store, which then keeps the whole file.
+    #[cfg(target_os = "linux")]
+    fn range(&self, to: u64) -> Result<()> {
+        let mut l = byte_range(libc::F_RDLCK, 0, to);
+        match self.file.with(|f| byte_lock(f, libc::F_OFD_SETLK, &mut l)) {
+            Err(e) if super::vault::not_here(&e) => Ok(()),
+            r => r,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn range(&self, _: u64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Where the bytes end that a standing table of another open may read,
+    /// by the claim each made (`range`); `end`, the whole file, where the
+    /// platform cannot say.
+    #[cfg(target_os = "linux")]
+    fn ranged(&self, end: u64) -> u64 {
+        let mut at = 0;
+        while at < end {
+            // A lock that would refuse a writer from `at` on, the first of
+            // them; each begins at the file's start, so the next is longer.
+            let mut l = byte_range(libc::F_WRLCK, at, 0);
+            let asked = self.file.with(|f| byte_lock(f, libc::F_OFD_GETLK, &mut l));
+            if asked.is_err() {
+                return end;
+            }
+            if l.l_type == libc::F_UNLCK as libc::c_short {
+                break;
+            }
+            if l.l_len == 0 {
+                return end;
+            }
+            at = (l.l_start + l.l_len) as u64;
+        }
+        match at {
+            0 => end,
+            _ => at.min(end),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn ranged(&self, end: u64) -> u64 {
+        end
     }
 
     pub(crate) fn counts(&self) -> OneCounts {
@@ -800,7 +889,13 @@ impl One {
             }
         }
         let at = up(s.end, align);
-        let more = ahead(s.end);
+        // Beside a handle of an earlier open, a step and no share of the
+        // file: what is reserved ahead now is kept from every later open if
+        // a handle outlives this one too.
+        let more = match s.behind {
+            Some(_) => 0,
+            None => ahead(s.end),
+        };
         let mut end = up(at + len + more, if more < BIG { STEP } else { BIG });
         #[cfg(test)]
         let ahead = if self.no_room_ahead.load(Ordering::Relaxed) {
@@ -865,8 +960,12 @@ impl One {
     /// The data file's blocks from `from` to `to` reserved and its length
     /// `to`: `fallocate` on Linux, which reserves and writes nothing, so a
     /// device with no room refuses here and not at a page's writeback; the
-    /// length alone elsewhere, and where the filesystem has no such call.
+    /// length alone elsewhere, and where the call is refused for any reason
+    /// but room or a device's failure: a filesystem or a filter of the
+    /// process's that has no such call says so in one of many ways, and a
+    /// store that took its writes is not refused for it.
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
+        self.range(to)?;
         if self.no_room.load(Ordering::Acquire) != 0 {
             return Err(Error::from_raw_os_error(libc::ENOSPC));
         }
@@ -911,9 +1010,9 @@ impl One {
             let Err(e) = done else {
                 return Ok(());
             };
-            if !matches!(
+            if matches!(
                 e.raw_os_error(),
-                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+                Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::EIO | libc::EINTR)
             ) {
                 return Err(e);
             }
@@ -1495,7 +1594,9 @@ impl One {
         }
         let mut at = 12;
         let count = u32::from_le_bytes(body.get(8..12).ok_or_else(torn)?.try_into().unwrap());
-        let mut rows = Vec::with_capacity(count as usize);
+        // A row is its name's length and the twenty bytes below at the
+        // least: a count past what the body holds sizes nothing.
+        let mut rows = Vec::with_capacity((count as usize).min(body.len() / 22));
         for _ in 0..count {
             let l = if wide {
                 let w = body.get(at..at + 4).ok_or_else(torn)?;
@@ -1555,10 +1656,15 @@ impl One {
         out
     }
 
+    /// Whether a section's head stands at the front of `buf`.
+    pub(crate) fn is_section(buf: &[u8]) -> bool {
+        buf.len() >= 16 && (&buf[..8] == SECTION || &buf[..8] == SECTION_WIDE)
+    }
+
     /// The bytes of a section at the front of `buf`, for a reader that
     /// finds it behind a manifest.
     pub(crate) fn section_len(buf: &[u8]) -> Option<usize> {
-        if buf.len() < 16 || (&buf[..8] != SECTION && &buf[..8] != SECTION_WIDE) {
+        if !One::is_section(buf) {
             return None;
         }
         let n = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
@@ -1621,8 +1727,14 @@ impl One {
         s.behind = None;
         s.space = space;
         if !self.alone() {
-            let kept = std::mem::take(&mut s.space);
-            s.behind = Some(Behind { end, kept });
+            let to = self.ranged(end);
+            let mut kept = Space::default();
+            for (at, n) in std::mem::take(&mut s.space).free {
+                let below = to.saturating_sub(at).min(n);
+                kept.give(at, below);
+                s.space.give(at + below, n - below);
+            }
+            s.behind = Some(Behind { end: to, kept });
         }
         s.waiting.clear();
         s.durable = seq;
@@ -1636,7 +1748,7 @@ impl One {
         let u = self.using(name)?;
         Some((|| {
             let h = ExtFile::over(u, false)?;
-            let out = OsFile::create(to)?;
+            let out = OsFile::create_new(to)?;
             let mut buf = vec![0u8; 1 << 20];
             let (mut at, len) = (0u64, h.len());
             while at < len {
@@ -1695,7 +1807,7 @@ impl Using {
         // through the table's one open, every mapping of the store shared
         // both, a merge's and a build's misses counted against the scans
         // of every other file, where a store of files has them a segment.
-        let own = OpenOptions::new().read(true).open(&hold.one.path)?;
+        let own = store_open(OpenOptions::new().read(true), &hold.one.path)?;
         // SAFETY: the contract `MmapBytes::open` takes: the bytes mapped
         // are not cut under the mapping. The extent is held by `hold` for
         // the mapping's life, and nothing is written over a file once it
@@ -1704,9 +1816,9 @@ impl Using {
             memmap2::MmapOptions::new()
                 .offset(loc.base)
                 .len(len)
-                .map(&own)?
+                .map(&own)
         };
-        Ok((m, hold, loc.base))
+        Ok((super::vault::mapped(m)?, hold, loc.base))
     }
 }
 
@@ -1788,10 +1900,7 @@ impl ExtFile {
     /// A handle over a use of a file: a description of the data file
     /// opened for it.
     fn over(u: Using, write: bool) -> Result<ExtFile> {
-        let os = OpenOptions::new()
-            .read(true)
-            .write(write)
-            .open(&u.one.path)?;
+        let os = store_open(OpenOptions::new().read(true).write(write), &u.one.path)?;
         if write {
             u.ext.writers.fetch_add(1, Ordering::AcqRel);
         }
@@ -2992,7 +3101,22 @@ mod tests {
         let one = One::create(&d).unwrap();
         let copy = one.file.with(|f| f.try_clone()).unwrap();
         assert!(!One::open(&d).unwrap().alone(), "the premise: it is held");
+        #[cfg(target_os = "linux")]
+        let claimed = || {
+            let f = OsFile::options()
+                .read(true)
+                .write(true)
+                .open(d.join(NAME))
+                .unwrap();
+            let mut l = byte_range(libc::F_WRLCK, 0, 0);
+            byte_lock(&f, libc::F_OFD_GETLK, &mut l).unwrap();
+            l.l_type != libc::F_UNLCK as libc::c_short
+        };
+        #[cfg(target_os = "linux")]
+        assert!(claimed(), "the premise: the table's claim stands");
         drop(one);
+        #[cfg(target_os = "linux")]
+        assert!(!claimed(), "the claim held by the child's copy");
         assert!(One::open(&d).unwrap().alone(), "held by the child's copy");
         drop(copy);
         let mut one = One::create(&d).unwrap();
@@ -3087,6 +3211,50 @@ mod tests {
         one.interrupt.store(true, Ordering::Relaxed);
         put(&one, "seal-1.tmp", &bytes(100_000, 1));
         assert!(!one.interrupt.load(Ordering::Relaxed), "the premise");
+    }
+
+    #[test]
+    fn a_forged_table_names_no_file_outside_the_store_and_no_place_outside_the_data() {
+        let d = scratch("forged-table");
+        let one = One::create(&d).unwrap();
+        let end = one.s().end;
+        let row = |name: &str, base: u64, len: u64| -> Row { (name.to_string(), base, len, 0) };
+        // The body under the checksum it asks for, as anyone with the
+        // directory can make it.
+        let section = |name: &str| {
+            let mut body = vec![0u8; 8];
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&HEAD.to_le_bytes());
+            body.extend_from_slice(&[0u8; 12]);
+            let mut out = SECTION_WIDE.to_vec();
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&One::section_crc(3, &body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        let long = format!("seg-1-{}.sup", "x".repeat(240));
+        for good in ["seg-1.sup", &long] {
+            let rows = One::parse(3, &section(good)).unwrap();
+            assert_eq!(rows[0].0, good);
+            one.adopt(3, &rows).unwrap();
+        }
+        for bad in ["../seg-1.sup", "a/b.sup", "/abs.sup", "..", ".", ""] {
+            assert!(One::parse(3, &section(bad)).is_err(), "{bad:?}");
+        }
+        for (base, len) in [
+            (HEAD, u64::MAX),
+            (HEAD, u64::MAX - GRAIN + 2),
+            (HEAD, end + 1),
+            (u64::MAX - GRAIN + 1, GRAIN),
+            (HEAD + 1, 0),
+            (0, 8),
+        ] {
+            let e = one.adopt(3, &[row("seg-1.sup", base, len)]);
+            assert!(e.is_err(), "a place at {base} of {len}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

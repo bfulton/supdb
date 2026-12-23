@@ -75,8 +75,10 @@ given. It needs a filesystem with the feature (ext4 or f2fs with `encrypt`
 on) and protects the device: file contents and names, not sizes, and not
 against whoever can read the files while the kernel holds the key
 (`supdb::dirkey::lock` gives it up, and nothing else does: not the store's
-close, nor a refused `create` or `open`). The `supdb::dirkey` module docs
-have the rest.
+close, nor a refused `create` or `open`): on a machine others use, close the
+directory to them as well
+([who can read a store's files](rust.md#who-can-read-a-stores-files)). The
+`supdb::dirkey` module docs have the rest.
 
 ### Under a cipher you supply
 
@@ -121,7 +123,12 @@ privilege. `open` refuses a store that
 is not under the cipher it was given, and a store under a cipher is refused
 where none is given. `supdb::cipher_key_id` reads back the `key_id` of a
 directory without the key, and `supdb::cipher_rewrap` hands a store from
-one of your keys to another by rewriting that one wrapped key. That is not
+one of your keys to another by rewriting that one wrapped key, beside an
+open store too; one v0.1.0 made and no later release has opened has to be
+closed first. The marker's writers take turns by a lock on the store's
+directory (`flock`), which whoever can read the directory can take too: a
+rewrap that finds it held for some seconds answers an error, with the
+marker as it was. That is not
 a revocation: the store's own key does not change, so whoever holds the old
 key and an earlier copy of the marker (a backup, a snapshot) can still read
 the store, what it writes later included.
@@ -137,10 +144,15 @@ cache follows the room: the memory the process may use, less what the
 process itself holds and a margin, read again as the store runs. What the
 store holds in plaintext is memory the kernel cannot take back, as it can
 take back a plain store's page cache, so the store gives way itself as the
-process grows. A size you set is held whatever the process does beside it,
+process grows. Where the store's memory is stated (`Options::memory_budget`),
+the cache is that less a margin, whatever the process holds. A size you set is held whatever the process does beside it,
 except while one read holds more than it: what a read is lent stays until
 the read ends or rests, and a key's values are read in one piece, so a key
-whose values outrun the cache holds it past its size for that read.
+whose values outrun the cache holds it past its size for that read. A scan,
+a range, a prefix or a cursor made outside any other read rests by the bytes
+of the records it passes, deleted ones among them: four mebibytes between
+two rests, or eight where its keys are so few that no key section is read to
+tell, and at the least one key.
 A file being written is in memory whole until it is sealed into the
 directory, so beside the cache the store holds what it has in flight, a
 seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`). The
@@ -184,27 +196,32 @@ directory made without the key does, each held by the test named
   slot, as after a torn write, and opens as the state it names, or is
   refused where the log no longer reaches back to it
   (`a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused`);
-- a byte changed in a log record: the `open` is refused where a page's
-  header names the commit, and otherwise -- the last commit synced -- the
-  log ends before that record, as at a torn write, and the store opens as
-  a state it acknowledged, or, under a mark past it, is refused
+  in the byte that says the slot's version it may read as a newer
+  release's store, and the `open` is refused for that;
+- a byte changed in a log record past what the newest slot covers: the
+  `open` is refused where a page's header names the commit, and otherwise
+  -- the last commit synced -- the log ends before that record, as at a
+  torn write, and the store opens as a state it acknowledged, or, under a
+  mark past it, is refused
   (`damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher`,
-  `a_changed_byte_is_refused_or_is_where_the_log_ends`);
+  `a_changed_byte_is_refused_or_is_where_the_log_ends`). The slot says the
+  place in the log where what it covers ends, and an `open` reads nothing
+  before it: a byte changed there changes no answer
+  (`a_sealed_log_with_a_covered_record_changed_opens_whole`);
 - a byte changed in a log file's header: the `open` is refused, the
   directory as found; a header the store wrote for another file, which a
   crash at a rotation leaves, reads as a log with nothing in it
   (`a_changed_byte_in_a_logs_header_is_refused`,
   `a_loose_log_chained_in_place_opens_either_side_of_the_write`);
 - a log file put back from a history the store left behind after a cut of
-  it, where a later log file holds records at the sequences it holds past
-  the manifest: the `open` is refused, the directory as found
-  (`a_retired_log_put_back_from_another_history_is_refused`);
-- a log file put back from such a history where nothing after it holds
-  its sequences: each log file's header holds the tag of the last record
-  sealed before it, bound to its key, and a slot names that of the log
-  file it hands on to, so the `open` is refused
+  it: the slot's place holds the tag of the last record it covers, every
+  record's tag covers the one before it, and each log file's header holds
+  the tag of the last record sealed before the file, so the `open` is
+  refused, the directory as found
   (`a_log_file_from_another_history_after_a_cut_is_refused`,
-  `a_log_file_from_another_history_behind_its_own_is_refused`);
+  `a_log_file_from_another_history_behind_its_own_is_refused`); one from
+  before the slot's place is not read
+  (`a_retired_log_put_back_from_another_history_is_not_read`);
 - with a mark you hold (below), another store under the same key put in
   this one's place, and the store taken back to a copy from before the
   mark, or its log cut at a record's end past it: the `open` is refused,
@@ -231,10 +248,12 @@ What is not detected:
   A log page's header names what was durable under a checksum anyone can
   compute, so rewriting one gains nothing such a cut does not;
 - with a mark, another history of the same store: a mark names a store and
-  a sequence, not which history reached it. Where the store is run on from
-  an earlier copy of itself, opened with no mark or with one older than the
-  newest sync, any copy of the history it left that stands past the mark
-  opens under it;
+  a sequence, not which history reached it. Where the store went on from an
+  earlier state of itself -- an older copy, or a crash or a cut that took
+  commits no sync had covered -- any copy of the history it left that stands
+  past the mark opens under it, whichever marks the opens between were
+  given. A mark taken after every sync, the newest kept, narrows that to the
+  copies past the newest sync, and does not close it;
 - a copy of a running process resumed twice from one snapshot of a
   virtual machine: on Linux 6.11 and later, whose vDSO gives each log
   record's nonce eight bytes of the kernel's generator, two copies repeat

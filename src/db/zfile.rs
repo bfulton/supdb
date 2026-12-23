@@ -149,6 +149,26 @@ pub(super) fn zpg_fields(seg: &str) -> Option<(u64, u64)> {
     Some((super::Db::name_id(seg)?, super::Db::name_end_seq(seg)?))
 }
 
+/// The segment named `seg` as a trace names it: by its form file's name,
+/// which is of its ids alone. A partition's own carries the first bytes of
+/// two of its keys, which a store under a cipher prints nowhere.
+#[cold]
+pub(super) fn trace_name(seg: &str) -> String {
+    zpg_fields(seg).map_or_else(|| "-".to_string(), |(id, end)| zpg_name(id, end))
+}
+
+#[cfg(test)]
+#[test]
+fn a_trace_names_a_partition_by_its_ids_alone() {
+    let name = "par-00000007-0000000000000009-736563-736564.sup";
+    assert!(name.contains("736563"), "premise: a fence in it: {name}");
+    let said = trace_name(name);
+    assert!(
+        said.contains("00000007") && !said.contains("736563"),
+        "{said}"
+    );
+}
+
 /// Whether the segments named `a` and `b` address one form file: the same
 /// two fields (`zpg_fields`), never the same name. Every check of a build
 /// in flight asks this, since a promotion re-opens a partition under a new
@@ -1419,6 +1439,23 @@ impl<'a> ZCursor<'a> {
                             .map_err(std::io::Error::from)
                     }
                 }
+            }
+        }
+    }
+
+    /// The bytes of the runs of the record at the position, by its extents;
+    /// none past the end, and for a record that does not parse.
+    pub(super) fn run_bytes(&mut self) -> Option<u64> {
+        self.resume();
+        match self.group {
+            Group::None => None,
+            Group::Page(_) | Group::Buf(_) | Group::Memo(..) => {
+                parse_record(self.group(), self.off).map(|(_, exts, ..)| super::run_bytes(&exts))
+            }
+            // The raw record's own extents, as the values of a run that
+            // lies in a block are the raw form's to read.
+            Group::Raw | Group::Coded(..) | Group::Stride(_) => {
+                (self.raw().exts_at(self.rank)).map(|(_, exts)| super::run_bytes(&exts))
             }
         }
     }

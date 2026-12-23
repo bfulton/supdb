@@ -4,10 +4,13 @@
 #   sh scripts/check.sh cover
 #   COVER_RELIST=1 sh scripts/check.sh cover   # and the list made again
 #   sh scripts/cover.sh report DIR [LIST]      # the report alone, over a run's DIR
+#   sh scripts/cover.sh failed LOG             # the tests a run's log says failed
+#   sh scripts/cover.sh empty LOG              # the binaries it says ran no test
 #
 # The test group's cargo lines (scripts/check.sh test: the library's unit
-# tests and the integration tests, then the fuzz's two bounded ranges),
-# built with rustc's coverage instrumentation into a target directory of
+# tests and the integration tests, then the fuzz's bounded ranges), every one
+# with the library's cipher (`--features cipher`), without which the cipher's
+# tests are no tests and its lines read unreached; built with rustc's coverage instrumentation into a target directory of
 # the group's own (target/cover, COVER_TARGET), so that the gate's build is
 # neither read nor disturbed; then the counts each process left are merged
 # (llvm-profdata) and read against every test binary (llvm-cov), and
@@ -37,11 +40,12 @@
 #      `cover: N lines unreached ...`)
 #   1  `cover: RED: ...`: lines unreached that the list does not hold
 #   1  `cover: did not run: ...`: a test failed, a binary cargo did not
-#      start, or the instrumented build did not build; the tools are
+#      start or that ran no test, or the instrumented build did not build; the tools are
 #      missing (2)
 #   1  `cover: could not read the profile: ...`: no counts were left, a
 #      process's counts do not merge, a binary left none, the counts are
-#      not those of the binaries read, or the report cannot place them in
+#      not those of the binaries read, a function the profile counts reads
+#      as never entered, or the report cannot place them in
 #      the tree
 set -eu
 cd "$(dirname "$0")/.."
@@ -133,8 +137,9 @@ report() {
   # One warning is the run's own: a function of the library that one
   # binary calls and another does not has counts in the first's profile
   # and a record of no counts in the second ("N functions have mismatched
-  # data"), and the line counts are the first's. With the build IDs held
-  # equal above it can be nothing else; any other word from llvm-cov fails.
+  # data"), and the line counts are the first's. That none was dropped is
+  # what the count of functions below holds; any other word from llvm-cov
+  # fails.
   if grep -qv '^warning: [0-9]* functions have mismatched data$' "$err"; then
     cat "$err"
     echo "cover: could not read the profile: llvm-cov warned of the counts"
@@ -142,9 +147,40 @@ report() {
   fi
   sed 's/^warning: /cover: llvm-cov: /' "$err"
   rm -f "$err"
+  "$bin/llvm-profdata" show --all-functions "$dir/cover.profdata" >"$dir/functions.txt" 2>&1 || {
+    tail -n 5 "$dir/functions.txt"
+    echo "cover: could not read the profile: llvm-profdata named no functions"
+    return 1
+  }
+  python3 scripts/cover.py --entered "$dir/functions.txt" "$dir/cover.lcov" || return 1
   # shellcheck disable=SC2086
   python3 scripts/cover.py ${COVER_RELIST:+--relist} . "$dir/cover.lcov" "$dir/unreached.txt" $held || return 1
 }
+
+# What a run's log says of each test that failed, in every binary of it: the
+# end of the log is of the last one alone.
+failed() {
+  awk '/^     Running / || /^   Doc-tests / { bin = $0 }
+    /^---- .* ----$/ { on = 1; if (bin != "") print bin; bin = "" }
+    /^failures:$/ || /^test result/ { on = 0 }
+    on && NF { print substr($0, 1, 2000) }' "$1"
+}
+
+if [ "${1:-}" = failed ]; then
+  failed "${2:?a run log}"
+  exit 0
+fi
+# The binaries of a run's log in which no test passed: one whose every test is
+# compiled out, or ignored, is green to cargo and reaches nothing.
+empty() {
+  awk '/^     Running / { if (bin != "") print bin; bin = $0 }
+    /^test result: .* [1-9][0-9]* passed;/ { bin = "" }
+    END { if (bin != "") print bin }' "$1"
+}
+if [ "${1:-}" = empty ]; then
+  empty "${2:?a run log}"
+  exit 0
+fi
 
 if [ "${1:-}" = report ]; then
   report "$2" "${3:-}"
@@ -199,7 +235,7 @@ profile="$target/raw/%m-%p.profraw"
 # The binaries the run is of, from cargo's own account of what it built.
 # The dependencies' build scripts are instrumented too and run here: their
 # counts go where nothing reads them.
-LLVM_PROFILE_FILE="$target/build-raw/%m-%p.profraw" cargo test --profile checked --no-run --message-format=json >"$target/build.json" || {
+LLVM_PROFILE_FILE="$target/build-raw/%m-%p.profraw" cargo test --profile checked --features cipher --no-run --message-format=json >"$target/build.json" || {
   echo "cover: did not run: the instrumented tests did not build"
   exit 1
 }
@@ -233,7 +269,8 @@ nobj=$(wc -l <"$target/objects.txt")
 run() {
   echo "cover: $*"
   LLVM_PROFILE_FILE="$profile" "$@" >"$target/run.log" 2>&1 || {
-    tail -n 60 "$target/run.log"
+    failed "$target/run.log"
+    tail -n 20 "$target/run.log"
     echo "cover: did not run: a test failed (above; $target/run.log)"
     exit 1
   }
@@ -243,24 +280,35 @@ run() {
 # A range of the fuzz, held to having run: libtest answers 0 to a name no
 # test has.
 range() {
-  run env "$@" cargo test --profile checked --test fuzz fuzz_range -- --exact --color never
+  run env "$@" cargo test --profile checked --features cipher --test fuzz fuzz_range -- --exact --color never
   grep -q "^test fuzz_range \.\.\. ok" "$target/run.log" || {
     echo "cover: did not run: the fuzz has no fuzz_range"
     exit 1
   }
 }
 # shellcheck disable=SC2086
-run cargo test --profile checked --no-fail-fast $targets -- --color never
-# Every binary of the list ran: cargo names each as it starts it, and a
-# binary's tests may all be ignored ones (tests/alloc_peaks.rs).
+run cargo test --profile checked --features cipher --no-fail-fast $targets -- --color never
+# Every binary of the list ran, as cargo names each it starts, and every one
+# ran a test.
 ran=$(grep -c "^     Running " "$target/run.log" || true)
 [ "$ran" -eq "$nobj" ] || {
   echo "cover: did not run: cargo built $nobj test binaries and ran $ran"
   exit 1
 }
+none=$(empty "$target/run.log")
+[ -z "$none" ] || {
+  echo "$none"
+  echo "cover: did not run: no test of the binaries above passed"
+  exit 1
+}
+# The test group's ranges (scripts/check.sh, `fuzz_ranges`; tests/source.rs
+# holds the two alike).
 range ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24
 range ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
   ZFUZZ_FROM=0 ZFUZZ_TO=24
+range ZFUZZ_CIPHER=1 ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+  ZFUZZ_SYNCVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
+range ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
 
 # The red inputs first: a report that has not failed where it must has
 # earned no verdict on the run.

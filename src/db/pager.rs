@@ -694,6 +694,9 @@ pub(crate) struct Pager {
     /// caller holds, which may outlive it. The evictor is stopped by the
     /// last to go (`leave`).
     users: AtomicUsize,
+    /// The forks in this process's line when the cache was made
+    /// (`forked::forks_now`).
+    forks: u64,
     /// The process the evictor runs in: a child it forked has a copy of the
     /// cache and no such thread (`leave`).
     pid: u32,
@@ -783,6 +786,7 @@ impl Pager {
             refused: Mutex::new(None),
             users: AtomicUsize::new(1),
             pid: std::process::id(),
+            forks: super::forked::forks_now(),
             tid: AtomicI64::new(0),
             counts: Counts::default(),
         });
@@ -1081,12 +1085,20 @@ impl Pager {
         self.users.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Whether anyone reads through the cache.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn used(&self) -> bool {
+        self.users.load(Ordering::Acquire) > 0
+    }
+
     /// The store closed, or a caller's handle dropped: where it is the last
     /// to read through the cache, the evictor is stopped and joined. A
     /// handle that outlives its store reads within the budget as it did.
-    /// Called with the leaver's share of the store still held, so that the
-    /// evictor, which takes one for a moment (`PagerGrace`), is never the
-    /// last to let go of it. In a child the process forked there is no
+    /// A handle calls it with its share of the store still held, so that the
+    /// evictor, which takes one for a moment (`PagerGrace`), is not the last
+    /// to let go of it. The store's own call comes after its share has gone
+    /// (`vault::Held`), and the evictor may be the last then: it lets go
+    /// before it is joined here. In a child the process forked there is no
     /// evictor to stop, and its locks are as the fork found them.
     pub(crate) fn leave(&self) {
         if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -1123,11 +1135,22 @@ impl Pager {
         self.poisoned.store(true, Ordering::SeqCst);
     }
 
-    /// The failure a read met, if one has.
+    /// Whether this process is a child forked from the one the cache is of.
+    /// The two share the memory files the plaintext is in and nothing that
+    /// says what lies there: a chunk one of them gave back or filled, the
+    /// other still held to be as it was, and a child's fill of a unit the
+    /// parent had since given to nothing wrote over what the parent read.
+    #[inline(always)]
+    fn is_forked(&self) -> bool {
+        self.forks != super::forked::forks_now()
+    }
+
+    /// The failure a read met, if one has, and the refusal of every read in
+    /// a child the process forked (`is_forked`).
     #[cfg(feature = "cipher")]
     #[inline]
     pub(crate) fn check(&self) -> Result<()> {
-        if !self.poisoned.load(Ordering::Relaxed) {
+        if !self.poisoned.load(Ordering::Relaxed) && !self.is_forked() {
             return Ok(());
         }
         self.failed()
@@ -1136,6 +1159,14 @@ impl Pager {
     #[cfg(feature = "cipher")]
     #[cold]
     fn failed(&self) -> Result<()> {
+        if self.is_forked() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "refused: this store is under a cipher and was opened by the process this one \
+                 was forked from: a child reads it by an open of its own, once its parent has \
+                 closed it",
+            ));
+        }
         let what = lock(&self.poison).clone().unwrap_or_default();
         Err(Error::new(
             ErrorKind::InvalidData,
@@ -1535,10 +1566,10 @@ impl Back {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
         super::vault::door("opens an envelope");
-        let file = File::open(path)?;
+        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
-        let map = unsafe { memmap2::Mmap::map(&file)? };
+        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })?;
         Back::over(map, path, 0, None, aead, context)
     }
 
@@ -1805,7 +1836,10 @@ pub(crate) fn memfile() -> Result<File> {
     // owned by nothing else.
     let fd = unsafe { libc::memfd_create(c"supdb".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
-        return Err(Error::last_os_error());
+        return Err(super::vault::wanted(
+            Error::last_os_error(),
+            "memory files (memfd_create) for what it holds decrypted",
+        ));
     }
     // SAFETY: a descriptor just made and owned here.
     Ok(unsafe { File::from_raw_fd(fd) })
@@ -2380,7 +2414,7 @@ impl Paged {
             for s in &self.state[lo..hi] {
                 match s.load(Ordering::Relaxed) {
                     HOT => {
-                        let _ = s.compare_exchange(HOT, COLD, Ordering::SeqCst, Ordering::SeqCst);
+                        unread(s);
                         present = true;
                     }
                     COLD => present = true,
@@ -2503,6 +2537,9 @@ impl Paging for Paged {
             "{}: read with nothing pinned: the evictor would not wait for this thread",
             self.label
         );
+        if self.pager.is_forked() {
+            return false;
+        }
         // A chunk's length is a constant, so the divide is a multiply the
         // compiler writes. The loads are sequentially consistent, against
         // the pin before them and the evictor's mark: a chunk seen `HOT`
@@ -2538,7 +2575,7 @@ impl Paging for Paged {
 
     #[inline]
     fn piece_from(&self, off: u64) -> usize {
-        if off >= self.len {
+        if off >= self.len || self.pager.is_forked() {
             return 0;
         }
         let c = (off / CHUNK as u64) as usize;
@@ -3839,10 +3876,11 @@ impl Drop for PlainBuf {
 
 /// The mapping of `cap` bytes at `at` grown to `to`, its first `len` bytes
 /// kept: its pages moved where the kernel can (`mremap`), and elsewhere
-/// copied into a new mapping and the old one given back.
+/// copied into a new mapping and the old one given back, as under the
+/// thread sanitizer (`blocks::regrow`).
 #[cfg(feature = "cipher")]
 fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(supdb_tsan)))]
     {
         // SAFETY: a mapping of `cap` bytes this module made, moved whole.
         let p = unsafe { libc::mremap(at.cast(), cap, to, libc::MREMAP_MAYMOVE) };
@@ -3855,7 +3893,7 @@ fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
         let _ = len;
         p.cast()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(supdb_tsan))))]
     {
         let p = plain_map(to);
         // SAFETY: `len` bytes written at `at`, into a fresh mapping of
@@ -4057,8 +4095,9 @@ fn held_past<const FENCED: bool>(at: &AtomicU64, era: u64) -> bool {
 
 /// A dying chunk lent again by the reader that took its unit back
 /// (`Paged::slow`): the chunk said lent, then the unit read again, and
-/// where the evictor has marked it since, the chunk put back to dying.
-/// Against the evictor's mark (`evicting`, then `dying`), the
+/// where the evictor has marked it since, the chunk put back to dying,
+/// out of either state it may be lent in: a drop asked for between the two
+/// leaves it `COLD` (`Paged::drop_units`). Against the evictor's mark (`evicting`, then `dying`), the
 /// store-buffering shape: either the reader reads the unit marked, or the
 /// mark reads the chunk lent and marks it dying again.
 #[cfg(feature = "cipher")]
@@ -4066,8 +4105,19 @@ fn held_past<const FENCED: bool>(at: &AtomicU64, era: u64) -> bool {
 fn lend_rescued<const FENCED: bool>(state: &AtomicU8, unit: &AtomicU8) {
     let o = pair_order::<FENCED>();
     if state.compare_exchange(DYING, HOT, o, o).is_ok() && unit.load(o) != LIVE {
-        let _ = state.compare_exchange(HOT, DYING, o, o);
+        while let was @ (HOT | COLD) = state.load(o) {
+            if state.compare_exchange(was, DYING, o, o).is_ok() {
+                break;
+            }
+        }
     }
+}
+
+/// A chunk marked unread, by a drop asked for (`Paged::drop_units`).
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn unread(state: &AtomicU8) {
+    let _ = state.compare_exchange(HOT, COLD, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// The evictor's mark of a unit (`Paged::mark`): true where it was `LIVE`
@@ -4379,6 +4429,40 @@ mod tests {
             "the chunks counted as streamed"
         );
         assert_eq!(pager.counts().fills, 0, "and not as the cache's fills");
+        assert!(pager.check().is_ok());
+    }
+
+    /// A child the process forked is lent nothing of a file, by either way a
+    /// reader asks, a chunk that was there at the fork included, and its
+    /// parent is lent it as before.
+    #[test]
+    fn a_forked_child_is_lent_nothing() {
+        use crate::bytes::Bytes;
+        let dir = scratch("forked");
+        let bytes = plain(4 * CHUNK, 6);
+        envelope(&dir.join("e"), &bytes, 2);
+        // As a store does before its cache is made.
+        super::super::forked::forks().unwrap();
+        let pager = Pager::new(u64::MAX);
+        let m = crate::bytes::MmapBytes::paged(sparse(&pager, &dir.join("e"), 2));
+        let _in = pager.hold();
+        assert!(m.slice_at(0, 1).is_some() && m.piece_at(0).is_some());
+        // SAFETY: the child asks of its copies and leaves by `_exit`.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let lent = u8::from(m.slice_at(0, 1).is_some())
+                | u8::from(m.slice_at(CHUNK as u64, 1).is_some())
+                | u8::from(m.piece_at(0).is_some()) << 1
+                | u8::from(pager.check().is_ok()) << 2;
+            // SAFETY: as above.
+            unsafe { libc::_exit(i32::from(lent)) };
+        }
+        assert!(child > 0, "no child");
+        let mut status = 0;
+        // SAFETY: a wait for the child just made.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0, "lent, by the bits of its status");
+        assert_eq!(m.slice_at(0, bytes.len()).unwrap(), &bytes[..]);
         assert!(pager.check().is_ok());
     }
 
@@ -6158,49 +6242,24 @@ mod tests {
     mod pairs {
         use super::super::{
             around_then_back, back_then_around, clear_told, dying, era_moved, evicting, held_past,
-            lend_rescued, stand_at, tell, Flag, DYING, EVICTING, HOT, LIVE,
+            lend_rescued, stand_at, tell, unread, Flag, COLD, DYING, EVICTING, HOT, LIVE,
         };
+        use crate::litmus;
         use std::sync::atomic::{
             AtomicBool, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, Release},
         };
         use std::sync::{Arc, OnceLock};
 
-        /// `at` waited for until it reads `v`: spun, then yielded.
+        /// `at` waited for until it reads `v`.
         fn wait(at: &AtomicU64, v: u64) {
-            let mut spins = 0u32;
-            while at.load(Acquire) != v {
-                if spins < 256 {
-                    spins += 1;
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::yield_now();
-                }
-            }
+            litmus::until(|| at.load(Acquire) == v);
         }
 
         fn delay(n: u64) {
             for k in 0..n {
                 std::hint::black_box(k);
             }
-        }
-
-        /// These tests' spinning one at a time, as the engine's litmus
-        /// tests are (`db::spin_alone`, which the wall keeps this module
-        /// from naming): two at once on a box of four cores leave a round's
-        /// threads descheduled a quantum at a time.
-        fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
-            static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            ALONE.lock().unwrap_or_else(|p| p.into_inner())
-        }
-
-        /// A litmus's rounds and misses on the process's standard error,
-        /// past the test harness's capture, as the engine's are
-        /// (`db::litmus_line`, which the wall keeps this module from
-        /// naming): read from the hosted logs.
-        fn litmus_line(line: &str) {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr().lock(), "litmus {line}");
         }
 
         /// A round's delay for a side: 0 to 15 turns, from the round and
@@ -6330,30 +6389,30 @@ mod tests {
 
         #[test]
         fn a_fills_telling_and_the_evictors_look_never_miss_each_other() {
-            let _alone = spin_alone();
-            let missed = telling::<true>(2_000_000);
-            litmus_line(&format!("cache telling: 2000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = telling::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache telling: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a telling and a look that missed each other");
         }
 
         /// Without the fence the processors show the pair's outcome: the
         /// evictor's clear is a release store and its look a relaxed load,
-        /// which x86-64 and aarch64 both let pass the store. Rounds of a
-        /// million until one shows it, twenty at most. Under qemu-user,
-        /// which orders the guest's accesses its own way, the outcome is
-        /// not asked for (`supdb_emulated`).
+        /// which x86-64 and aarch64 both let pass the store. Rounds until
+        /// some show it, twenty million at most (`litmus::missed_of`). Under
+        /// qemu-user, which orders the guest's accesses its own way, and under
+        /// the cover group's instrumentation the outcome is not asked for
+        /// (`supdb_emulated`, `supdb_cover`).
         #[test]
         fn a_fills_telling_and_a_look_without_the_fence_can_miss_each_other() {
-            let _alone = spin_alone();
-            let (mut ran, mut missed) = (0, 0);
-            while missed == 0 && ran < 20_000_000 {
-                missed += telling::<false>(1_000_000);
-                ran += 1_000_000;
-            }
-            litmus_line(&format!(
+            let _alone = litmus::alone();
+            let (ran, missed) = litmus::missed_of(20_000_000, telling::<false>);
+            litmus::line(&format!(
                 "cache telling bare: {ran} rounds, {missed} missed"
             ));
-            #[cfg(not(supdb_emulated))]
+            #[cfg(not(any(supdb_emulated, supdb_cover)))]
             assert!(missed > 0, "the processors never showed the pair's outcome");
         }
 
@@ -6367,9 +6426,12 @@ mod tests {
         /// advice_reads_the_other`, `scripts/loom.sh`'s red input `set`).
         #[test]
         fn an_envelopes_set_and_an_advice_never_miss_each_other() {
-            let _alone = spin_alone();
-            let missed = advice::<true>(1_000_000);
-            litmus_line(&format!("cache advice: 1000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = advice::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache advice: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a set and an advice that missed each other");
         }
 
@@ -6443,8 +6505,10 @@ mod tests {
         }
 
         /// The rounds of `n` that left a chunk lent in a unit the evictor
-        /// marked: `lend_rescued` against `evicting` and `dying`, the chunk
-        /// dying and its unit taken back at each round's start.
+        /// marked: `lend_rescued` against `evicting` and `dying` and then a
+        /// drop's `unread`, the chunk dying and its unit taken back at each
+        /// round's start. Marked unread it is lent all the same: the next
+        /// reader takes it on its own state's word (`Paged::slow`).
         fn rescues<const FENCED: bool>(n: u64) -> u64 {
             let w = Arc::new((AtomicU8::new(DYING), AtomicU8::new(LIVE)));
             let (ws, wa, wb, wj) = (w.clone(), w.clone(), w.clone(), w.clone());
@@ -6458,44 +6522,52 @@ mod tests {
                     lend_rescued::<FENCED>(&wa.0, &wa.1);
                     0
                 },
-                move |_| u64::from(evicting::<FENCED>(&wb.1) && dying::<FENCED>(&wb.0)),
-                move |_, _, _| wj.0.load(Acquire) == HOT && wj.1.load(Acquire) == EVICTING,
+                move |_| {
+                    let marked = evicting::<FENCED>(&wb.1) && dying::<FENCED>(&wb.0);
+                    unread(&wb.0);
+                    u64::from(marked)
+                },
+                move |_, _, _| {
+                    matches!(wj.0.load(Acquire), HOT | COLD) && wj.1.load(Acquire) == EVICTING
+                },
             )
         }
 
         #[test]
         fn a_holds_stand_and_the_evictors_move_never_miss_each_other() {
-            let _alone = spin_alone();
-            let missed = eras::<true>(1_000_000);
-            litmus_line(&format!("cache era: 1000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = eras::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache era: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a hold stood at an era the evictor moved past");
         }
 
         /// Relaxed, the hold's store of its era is a plain store, which its
-        /// read of the era again may pass on x86-64 and aarch64 both, so
-        /// the processors show the evictor reading the hold empty while the
-        /// hold stands at the era before the move. Rounds of a million until
-        /// one shows it, twenty at most; under qemu-user and the cover
-        /// group's instrumentation the outcome is not asked for
+        /// read of the era again may pass on x86-64 and aarch64 both, so the
+        /// processors show the evictor reading the hold empty while the hold
+        /// stands at the era before the move. Rounds until some show it,
+        /// twenty million at most (`litmus::missed_of`); under qemu-user and
+        /// the cover group's instrumentation the outcome is not asked for
         /// (`supdb_emulated`, `supdb_cover`).
         #[test]
         fn a_holds_stand_and_the_evictors_move_relaxed_can_miss_each_other() {
-            let _alone = spin_alone();
-            let (mut ran, mut missed) = (0, 0);
-            while missed == 0 && ran < 20_000_000 {
-                missed += eras::<false>(1_000_000);
-                ran += 1_000_000;
-            }
-            litmus_line(&format!("cache era bare: {ran} rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let (ran, missed) = litmus::missed_of(20_000_000, eras::<false>);
+            litmus::line(&format!("cache era bare: {ran} rounds, {missed} missed"));
             #[cfg(not(any(supdb_emulated, supdb_cover)))]
             assert!(missed > 0, "the processors never showed the pair's outcome");
         }
 
         #[test]
         fn a_rescue_and_a_mark_never_leave_a_chunk_lent_in_a_marked_unit() {
-            let _alone = spin_alone();
-            let missed = rescues::<true>(1_000_000);
-            litmus_line(&format!("cache rescue: 1000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = rescues::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache rescue: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a chunk left lent in a unit the evictor marked");
         }
 
@@ -6504,18 +6576,22 @@ mod tests {
         /// cannot show, and nothing is asked there. On aarch64 a relaxed
         /// compare-and-swap is followed by no barrier, and the load after it
         /// passes its store: hosted ARM Linux showed 729,864 rounds of a
-        /// million. Rounds of a million until one shows it, twenty at most;
-        /// under qemu-user and the cover group's instrumentation the outcome
-        /// is not asked for (`supdb_emulated`, `supdb_cover`).
+        /// million. Rounds until some show it, twenty million at most, and on
+        /// x86-64 `litmus::ROUNDS` (`litmus::missed_of`); under qemu-user and the cover group's
+        /// instrumentation the outcome is not asked for (`supdb_emulated`,
+        /// `supdb_cover`).
         #[test]
         fn a_rescue_and_a_mark_relaxed_can_leave_a_chunk_lent_in_a_marked_unit() {
-            let _alone = spin_alone();
-            let (mut ran, mut missed) = (0, 0);
-            while missed == 0 && ran < 20_000_000 {
-                missed += rescues::<false>(1_000_000);
-                ran += 1_000_000;
-            }
-            litmus_line(&format!(
+            let _alone = litmus::alone();
+            let (ran, missed) = litmus::missed_of(
+                if cfg!(target_arch = "x86_64") {
+                    litmus::ROUNDS
+                } else {
+                    20_000_000
+                },
+                rescues::<false>,
+            );
+            litmus::line(&format!(
                 "cache rescue bare: {ran} rounds, {missed} missed{}",
                 if cfg!(target_arch = "x86_64") {
                     " (x86-64 cannot show it: its read-modify-writes are full barriers)"

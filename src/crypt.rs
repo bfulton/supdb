@@ -1254,11 +1254,14 @@ struct Kept {
     /// saves.
     known: [AtomicU64; KNOWN],
     /// For the tests: chunk states looked at by a borrow, chunks claimed for
-    /// a fill, and the look at the bound before a claim switched off.
+    /// a fill, the bytes of pages asked for ahead, and the look at the bound
+    /// before a claim switched off.
     #[cfg(test)]
     walked: AtomicU64,
     #[cfg(test)]
     claims: AtomicU64,
+    #[cfg(all(test, target_os = "linux"))]
+    asked: AtomicU64,
     #[cfg(test)]
     no_look: std::sync::atomic::AtomicBool,
 }
@@ -1390,6 +1393,8 @@ impl Kept {
             walked: AtomicU64::new(0),
             #[cfg(test)]
             claims: AtomicU64::new(0),
+            #[cfg(all(test, target_os = "linux"))]
+            asked: AtomicU64::new(0),
             #[cfg(test)]
             no_look: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1441,6 +1446,8 @@ impl Kept {
         if from < to {
             let page = crate::bytes::os_page_size();
             let (a, b) = (from as usize / page * page, to as usize);
+            #[cfg(all(test, target_os = "linux"))]
+            self.asked.fetch_add((b - a) as u64, Ordering::Relaxed);
             // SAFETY: a range inside this mapping, which lives as long as
             // `self`. The advice faults the pages in as a write would and
             // writes nothing: a chunk already kept reads the same after.
@@ -2850,6 +2857,10 @@ mod tests {
         let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &ReadOptions::default())
             .unwrap();
         assert_eq!(e.slice_at(4096, 300_000).unwrap(), &p[4096..304_096]);
+        // Counted where it is asked for: the kernel holds a page the same
+        // whether it was asked for or faulted in by the chunk's own write.
+        let asked = e.kept.as_ref().unwrap().asked.load(Ordering::Relaxed);
+        assert!(asked >= 300_000, "a long range is asked for whole");
         assert_eq!(e.slice_at(0, p.len()).unwrap(), &p[..]);
         assert_eq!(e.kept_bytes(), p.len() as u64);
     }

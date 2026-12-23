@@ -51,7 +51,8 @@ pub struct MachineInfo {
     pub smt_on: bool,
     pub pmu_available: bool,
     pub aslr_disabled: bool,
-    /// `none` on bare metal; otherwise the hypervisor as the host names it
+    /// `none` on bare metal, `unknown` where an ARM host says nothing
+    /// either way; otherwise the hypervisor as the host names it
     /// -- `kvm`, `firecracker`, `vmware` -- or `hypervisor` when it says only
     /// that there is one. A noisy VM is a class like any other.
     pub virtualised: String,
@@ -74,11 +75,44 @@ pub struct MachineInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_cache: Option<String>,
     /// The block device's name (`vda`), from the same lookup. A row from
-    /// a RAM-backed one is never written (`env::ram_backed_device`): the
+    /// a RAM-backed one is never written (`env::ram_backed`): the
     /// device is in every out-of-core rate, and one that is not the
     /// machine's is for the counts alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// The filesystem the stores are on and its mount's options, as the
+    /// kernel lists them (`ext4 rw,relatime`), since what a sync costs is
+    /// the filesystem's as much as the device's. Recorded and no part of
+    /// the class; none in a row from before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<String>,
+}
+
+/// What a commit of the row's workloads holds: the puts of a load's, the
+/// updates of a mix's (`mix100-*`, `mix100s-*` and `threads-*`), whose reads
+/// are not in it, and the operations of YCSB's own (`ycsb1-*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commits {
+    pub load: u64,
+    pub mix: u64,
+    pub ycsb: u64,
+}
+
+/// What every row from before the field was run with, and holds no `ycsb1`.
+impl Default for Commits {
+    fn default() -> Commits {
+        Commits {
+            load: 1_000,
+            mix: 100,
+            ycsb: 1,
+        }
+    }
+}
+
+impl Commits {
+    fn is_default(&self) -> bool {
+        *self == Commits::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -301,6 +335,15 @@ pub struct Row {
     /// the file where there is none, every row before the field among them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<(String, String)>,
+    /// What a commit holds, by workload (`Commits`): absent from the file
+    /// where it is what every row before the field was run with.
+    #[serde(default, skip_serializing_if = "Commits::is_default")]
+    pub commits: Commits,
+    /// Whether each arm's rep ran in a process of its own
+    /// (`run::Plan::fresh_process`): none in a row from before the field,
+    /// which ran as its scale does by default (`Row::own_process`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fresh_process: Option<bool>,
 }
 
 fn default_value_size() -> usize {
@@ -320,6 +363,14 @@ fn is_default_compress(c: &f64) -> bool {
 }
 
 impl Row {
+    /// Whether each arm's rep ran in a process of its own: as recorded, and
+    /// in a row from before the record as the plan's default was, which is
+    /// so under a memory limit and in no other.
+    pub fn own_process(&self) -> bool {
+        self.fresh_process
+            .unwrap_or(self.machine.mem_limit_bytes.is_some())
+    }
+
     /// `<utc>-<sha7>.json`.
     pub fn file_name(&self) -> String {
         let sha7: String = self.sha.chars().take(7).collect();
@@ -551,6 +602,7 @@ mod tests {
                 rotational: Some(true),
                 write_cache: Some("write back".into()),
                 device: Some("vda".into()),
+                filesystem: Some("ext4 rw,relatime".into()),
             },
             killed: vec![],
             cold_refused: vec![],
@@ -562,6 +614,8 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: "rustflags: -Ctarget-cpu=x86-64-v3".into(),
             left_out: Vec::new(),
+            commits: Default::default(),
+            fresh_process: None,
             measurements: vec![Measurement {
                 workload: "read".into(),
                 arm: "supdb".into(),
@@ -707,6 +761,35 @@ mod tests {
         row.build = "rustflags: -Ctarget-cpu=x86-64-v3".into();
         let back: Row = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
         assert_eq!(back.build, row.build);
+    }
+
+    /// What a commit holds and what filesystem it was made on are read off
+    /// a row from before the fields as what it was run with and as nothing
+    /// known, leave its bytes as they were, and are kept by a row that has
+    /// them.
+    #[test]
+    fn a_rows_commits_and_filesystem_are_kept_and_an_older_rows_are_what_it_ran() {
+        let mut row = Row::read(&first_banked_row()).unwrap();
+        let of = |c: Commits| (c.load, c.mix, c.ycsb);
+        assert_eq!(of(row.commits), (1_000, 100, 1));
+        assert_eq!(row.machine.filesystem, None);
+        assert_eq!((row.fresh_process, row.own_process()), (None, false));
+        let mut bounded = row.clone();
+        bounded.machine.mem_limit_bytes = Some(1 << 30);
+        assert!(bounded.own_process());
+        bounded.fresh_process = Some(false);
+        assert!(!bounded.own_process());
+        let text = serde_json::to_string(&row).unwrap();
+        for field in ["commits\"", "filesystem", "fresh_process"] {
+            assert!(!text.contains(field), "{field}");
+        }
+        let class = row.class();
+        row.commits.mix = 1;
+        row.machine.filesystem = Some("ext4 rw,relatime".into());
+        let back: Row = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        assert_eq!(of(back.commits), (1_000, 1, 1));
+        assert_eq!(back.machine.filesystem, row.machine.filesystem);
+        assert_eq!(back.class(), class);
     }
 
     /// A bound is a class of its own, in exact mebibytes, and two bounds

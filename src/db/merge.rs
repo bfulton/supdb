@@ -1049,8 +1049,8 @@ impl Drop for Unlent {
 /// a time (`Reader::rest_keys`).
 pub(super) const SCAN_REST: usize = 1024;
 
-/// The bytes of records a scan reads between two rests, as near as their
-/// mean says (`Reader::rest_keys`).
+/// The bytes of records a scan passes between two rests, at the most
+/// (`Reader::rest_keys`), but for one key's own.
 pub(super) const SCAN_REST_BYTES: u64 = 4 << 20;
 
 /// The keys of the first page of a scan with an end (`Reader::scan_below`).

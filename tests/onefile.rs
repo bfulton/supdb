@@ -337,6 +337,70 @@ fn a_handle_past_its_store_reads_what_it_held_in(small: fn(bool) -> Options, tag
     assert_eq!(dump(&Db::open(&d, small(true)).unwrap()), model);
 }
 
+/// A store opened again and again beside one handle of its first open keeps
+/// for that handle what it can read and no more: what the opens between made
+/// the file longer by is used again, on Linux: elsewhere no lock says which
+/// bytes the handle may read, the whole file is kept for it, and what each
+/// open writes goes past the end. Not from the first open on: the room an
+/// open gives back is split among the files of the next, and the file grows
+/// by a step now and then until the pieces fit, which a form with more files
+/// takes more opens for. So the last hundred opens are held to no growth, of
+/// the file and of what is kept for the handle.
+#[test]
+fn a_store_reopened_beside_a_handle_does_not_grow_at_each_open() {
+    let d = scratch("beside");
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, small(true)).unwrap();
+    load(&mut db, &mut model, 20_000, "old");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let held = db.reader().unwrap();
+    held.snapshot();
+    let old = model.clone();
+    let first = db.stats().one.unwrap().end;
+    drop(db);
+    let (mut ends, mut kept) = (Vec::new(), Vec::new());
+    for round in 0..200 {
+        let mut db = Db::open(&d, small(true)).unwrap();
+        let (key, v) = (b"one".to_vec(), format!("{round}").into_bytes());
+        db.put(&key, &v);
+        model.insert(key, v);
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let c = db.stats().one.unwrap();
+        assert!(
+            c.waiting > 0,
+            "the premise: room kept for the handle: {c:?}"
+        );
+        ends.push(c.end);
+        kept.push(c.waiting);
+    }
+    // Beside it a step is reserved ahead, and no share of the file.
+    assert!(
+        ends[0] - first < first / 8,
+        "a share of the file reserved ahead: {first} to {ends:?}"
+    );
+    // The first open beside it writes past what the handle may read, once,
+    // and the opens after it into that.
+    #[cfg(target_os = "linux")]
+    assert!(
+        ends[199] <= ends[99] && kept[199] <= kept[99],
+        "the file goes on growing from {first}: {ends:?}, or what is kept: {kept:?}"
+    );
+    let mut seen = BTreeMap::new();
+    held.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| {
+            seen.insert(k.to_vec(), v.to_vec());
+        }),
+    )
+    .unwrap();
+    assert_eq!(seen, old, "a handle read room written over");
+    assert_eq!(dump(&Db::open(&d, small(true)).unwrap()), model);
+}
+
 #[test]
 fn a_store_killed_at_a_landing_reads_every_commit() {
     a_store_killed_at_a_landing_reads_every_commit_in(small, "");

@@ -14,8 +14,10 @@
 //! db.append(b"user:42", b"opened report");
 //! db.commit()?; // durable when this returns
 //!
-//! db.read_all(b"user:42", |value| println!("{value:?}"))?;
-//! db.scan_prefix(b"user:", 100, |key, value| println!("{key:?} {value:?}"))?;
+//! db.read_all(b"user:42", |value| println!("{}", String::from_utf8_lossy(value)))?;
+//! db.scan_prefix(b"user:", 100, |key, value| {
+//!     println!("{} {}", String::from_utf8_lossy(key), String::from_utf8_lossy(value))
+//! })?;
 //! db.close()?;
 //! # Ok(())
 //! # }
@@ -125,6 +127,10 @@ mod format;
 // The engine's alone, which wasm does not compile.
 #[cfg(not(target_family = "wasm"))]
 mod sync;
+
+/// What the litmus tests on both sides of the wall share.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod litmus;
 
 /// Blocks: the unit a segment's values are packed and checksummed in. On
 /// wasm its writer half (`BlockBuilder`, `compress`, the chunk writer and
