@@ -72,15 +72,18 @@ commit named with it, which `git fetch origin
 - **The durable ordered load at small sizes.** LMDB leads it on average at
   10,000 to 30,000 keys and at 300,000, by up to a fifth. Part is the
   [drain](bench/DESIGN.md#acceptable-losses). Done when it reads level.
-- **The turn to scans, and to reads, on a pass that is short.** Past memory
-  the first pass of a new shape pays for the store's change of form while it
-  runs: at four times the bound the one-thread scan pass trails every
-  comparator, and so does the p99 of the first read pass. Done when both are
-  level at their first pass, with the passes after them no slower.
-- **Point reads of values that do not compress, beside LMDB.** At four times
-  the bound the compact form is then no smaller than LMDB's file, and LMDB
-  leads the uniform reads by about a tenth. Done when every uniform read at
-  `--compress 0` is level with `lmdb-nordahead`.
+- **The first read pass past memory beside the load's builds.** At four times
+  the bound the first pass of reads runs while the store finishes the form
+  builds its load left. Its p99 is behind RocksDB's at either value and LMDB's
+  at the suite's, and its one-thread rate behind LMDB's there
+  ([measured](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound)).
+  Candidates: builds paced by what the foreground's faults leave of the device,
+  and builds finished as the load writes. Done when the pass's rate and p99
+  are level or ahead of every comparator, with the load and the passes after
+  it no slower.
+- **The scrambled E mix under a bound.** At ten million keys under 1.25 GiB
+  LMDB leads it by a fifth; under 1 GiB Supdb leads it by three times. Done
+  when it reads ahead under both.
 - **The pass after a full rewrite under a bound.** LMDB leads it at ten
   million numbered keys under both bounds, and at three million ids by two and
   a half to three and a half times. The rows at `5488cd3` read the first
