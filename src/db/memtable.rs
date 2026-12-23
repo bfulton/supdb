@@ -1091,69 +1091,40 @@ pub(super) struct KeyCells<'t> {
 }
 
 /// The value a write replaced where it lay, copied out under the key's
-/// lock ahead of it: on the caller's frame up to `LEAN_COPY` bytes, and
-/// past that in a block of its own, made before the lock is taken
-/// (`Replaced::by`).
+/// lock ahead of it, on the caller's frame: up to `LEAN_COPY` bytes, and a
+/// read-modify-write writes over none longer.
 pub(super) struct Replaced {
     pub(super) frame: [std::mem::MaybeUninit<u8>; LEAN_COPY],
-    pub(super) long: Vec<u8>,
     pub(super) len: usize,
 }
 
 impl Replaced {
-    /// Room for the value a write of `value` replaces, which is written
-    /// over only by one of its own length: nothing is allocated under a
-    /// key's lock, where a refused block would end the process with the
-    /// lock held and a granted one keeps the key's readers waiting.
     #[inline(always)]
-    pub(super) fn by(value: &[u8]) -> Replaced {
+    pub(super) fn new() -> Replaced {
         Replaced {
             frame: [std::mem::MaybeUninit::uninit(); LEAN_COPY],
-            long: Replaced::room(value),
             len: 0,
         }
-    }
-
-    /// The block a value past the frame is kept in.
-    #[inline(always)]
-    pub(super) fn room(value: &[u8]) -> Vec<u8> {
-        if value.len() > LEAN_COPY {
-            return Vec::with_capacity(value.len());
-        }
-        Vec::new()
     }
 
     /// The `len` bytes at `src` kept.
     ///
     /// # Safety
-    /// They lie in one live allocation and nothing writes them meanwhile:
-    /// the caller holds the lock their writers take.
+    /// They are `LEAN_COPY` at most, lie in one live allocation, and
+    /// nothing writes them meanwhile: the caller holds the lock their
+    /// writers take.
     #[inline(always)]
     pub(super) unsafe fn keep(&mut self, src: *const u8, len: usize) {
+        debug_assert!(len <= LEAN_COPY, "a longer value is put beside the old one");
         self.len = len;
-        if len > LEAN_COPY {
-            // SAFETY: the caller's.
-            return self.keep_long(unsafe { std::slice::from_raw_parts(src, len) });
-        }
         // A plain copy: a reader beside it only reads.
-        // SAFETY: the caller's, and the frame's buffer holds `len`.
+        // SAFETY: the caller's, and the frame holds `LEAN_COPY`.
         unsafe { src.copy_to_nonoverlapping(self.frame.as_mut_ptr() as *mut u8, len) };
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn keep_long(&mut self, v: &[u8]) {
-        debug_assert!(self.long.capacity() >= v.len(), "made ahead of the lock");
-        self.long.clear();
-        self.long.extend_from_slice(v);
     }
 
     /// The bytes kept.
     #[inline(always)]
     pub(super) fn bytes(&self) -> &[u8] {
-        if self.len > LEAN_COPY {
-            return &self.long;
-        }
         // SAFETY: `keep` wrote the first `len`.
         unsafe { std::slice::from_raw_parts(self.frame.as_ptr() as *const u8, self.len) }
     }
@@ -1168,8 +1139,6 @@ pub(super) struct OldValues<'t> {
     pub(super) live: [std::mem::MaybeUninit<&'t [u8]>; LIVE_SMALL],
     pub(super) n: usize,
     pub(super) over: Option<Replaced>,
-    /// `Replaced::room`, until `over` takes it.
-    pub(super) room: Vec<u8>,
 }
 
 impl<'t> OldValues<'t> {
@@ -1178,7 +1147,6 @@ impl<'t> OldValues<'t> {
             live: [std::mem::MaybeUninit::uninit(); LIVE_SMALL],
             n: 0,
             over: None,
-            room: Vec::new(),
         }
     }
 
@@ -7017,9 +6985,6 @@ impl MemTable {
         let Some((id, e)) = self.probe_entry(hash, key) else {
             return SharedRmw::Spread;
         };
-        if self.rewrites {
-            old.room = Replaced::room(value);
-        }
         let c = self.key_cells(st, id, e);
         let v = shared_lock(c.lock);
         // Read again under the lock: the probe's view of the chain may be a
@@ -7037,12 +7002,15 @@ impl MemTable {
             return SharedRmw::Spread;
         };
         old.n = n;
-        if self.rewrites && n == 1 && self.overwrites(head, value) {
+        // A value past `LEAN_COPY` is put beside the old one, below, which
+        // its closure is then given where it lies: nothing of a caller's
+        // length is copied or allocated under the lock.
+        let short = value.len() <= LEAN_COPY;
+        if self.rewrites && short && n == 1 && self.overwrites(head, value) {
             // Copied out ahead of the bytes that go over it, under the lock
             // no writer of this key can take.
             let v0 = self.vals.chunk(head as usize).value();
-            let over = old.over.insert(Replaced::by(b""));
-            over.long = std::mem::take(&mut old.room);
+            let over = old.over.insert(Replaced::new());
             // SAFETY: the value's bytes, which no writer of the key can
             // change while this one holds its lock.
             unsafe { over.keep(v0.as_ptr(), v0.len()) };
@@ -7330,8 +7298,8 @@ impl MemTable {
     /// the in-place put (`rewrite_in_place`) and read-modify-write
     /// (`rmw_shared`) of the layered path, through the record's address.
     /// `Absent`, nothing read or written, where the table has no record of
-    /// the key, and `Other` for any other key, shape or table, whose write
-    /// the layered path makes.
+    /// the key, and `Other` for any other key, shape or table, and for a
+    /// value to keep past `LEAN_COPY`, whose write the layered path makes.
     #[inline(always)]
     pub(super) fn lean_overwrite(
         &self,
@@ -7369,8 +7337,12 @@ impl MemTable {
             return LeanWrite::Other;
         }
         if let Some(old) = old {
-            // SAFETY: the value's bytes, which no writer of the key can
-            // change while this one holds its lock.
+            if len > LEAN_COPY {
+                shared_unlock(lock, v);
+                return LeanWrite::Other;
+            }
+            // SAFETY: the value's bytes, `LEAN_COPY` at most, which no
+            // writer of the key can change while this one holds its lock.
             unsafe { old.keep(at, len) };
         }
         seq_write_begin();

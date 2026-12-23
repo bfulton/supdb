@@ -2250,8 +2250,10 @@ impl Reader {
     /// stripe (`MemTable::write_shared_if`), or still nothing, at the slot
     /// the key would take (`cond_insert`). The sources below the table
     /// change in no pin, so the condition is of every value read. Read and put
-    /// again where another writer's write of the key came between, and `f`
-    /// handed the values of the read the put was made over, once it is.
+    /// again where another writer's write of the key came between. The
+    /// values of the read the put was made over, the older ones and then the
+    /// table's, for the caller to hand on once the write is in flight no
+    /// longer; none where the table is full.
     pub(super) fn rmw_spread(
         &self,
         st: &State,
@@ -2259,15 +2261,12 @@ impl Reader {
         value: &[u8],
         mut lacks: bool,
         mut pre: Option<Fell>,
-        in_flight: WriteInFlight<'_>,
-        f: &mut dyn FnMut(&[u8]),
-    ) -> Result<bool> {
+    ) -> Result<Option<(ChainCopy, ChainCopy)>> {
         let mem = &st.mem;
         let hash = mem.hash(key);
         let w = SharedWrite::Put(value);
         let rd = Some(&self.shared.readers);
-        let (mut vals, mut ends) = (Vec::new(), Vec::new());
-        let mut live = ChainCopy::default();
+        let (mut below, mut live) = (ChainCopy::default(), ChainCopy::default());
         loop {
             let held = if std::mem::take(&mut lacks) {
                 None
@@ -2276,10 +2275,10 @@ impl Reader {
                     .map(|(_, e)| mem.copy_chain(e, &mut live))
             };
             if held == Some(true) {
-                vals.clear();
-                ends.clear();
+                below.bytes.clear();
+                below.ends.clear();
             } else {
-                self.read_values(st, key, pre.take(), &mut vals, &mut ends)?;
+                self.read_values(st, key, pre.take(), &mut below.bytes, &mut below.ends)?;
             }
             if self.shared.cond_hold.load(AtomicOrdering::Relaxed) & HOLD_RMW_READ != 0 {
                 self.hold_cond(HOLD_RMW_READ);
@@ -2293,22 +2292,13 @@ impl Reader {
             drop(l);
             match done {
                 Some(CondWrite::Applied) => break,
-                Some(CondWrite::Full) => return mem.refused_or(CondWrite::Full).map(|_| false),
+                Some(CondWrite::Full) => return mem.refused_or(CondWrite::Full).map(|_| None),
                 Some(CondWrite::Refused) => self.cond_again.set(self.cond_again.get() + 1),
                 // Counted where the slot was lost.
                 None => {}
             }
         }
-        // The write is made: `f` runs with nothing held, and may ask the
-        // writer for a freeze.
-        drop(in_flight);
-        let mut start = 0;
-        for &end in &ends {
-            f(&vals[start..end]);
-            start = end;
-        }
-        live.values().for_each(f);
-        Ok(true)
+        Ok(Some((below, live)))
     }
 
     /// A test's: the wait of `Reader::hold_cond_inserts` and
@@ -2609,9 +2599,9 @@ impl Reader {
     /// `f` is called once the put is made, with nothing held, as a read's
     /// callback is: it may read and write the store, the key's own included,
     /// through this handle or any other, ask the writer for a commit, a
-    /// flush or a close, and wait for a thread that does. A read of the key
-    /// it makes sees the put, or what was written over it since. A panic out
-    /// of `f` passes through, and the put stands.
+    /// flush or a close, and wait for a thread that does. A read it makes
+    /// through this handle is of the one state its operation holds, this put
+    /// in it. A panic out of `f` passes through, and the put stands.
     pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> crate::Result<bool> {
         // As `put` refuses a key or a value past its limit.
         write_fits(key, value)?;
@@ -2639,7 +2629,7 @@ impl Reader {
             // for ahead of the probe where the last read fell below the
             // table.
             let pre = self.fall_ask(st, key);
-            let mut old = Replaced::by(value);
+            let mut old = Replaced::new();
             match mem.lean_overwrite(&mut l, hash, key, value, Some(&mut old)) {
                 LeanWrite::Done => {
                     self.lean_ops.set(self.lean_ops.get() + 1);
@@ -2680,8 +2670,12 @@ impl Reader {
             }
         }
         drop(l);
-        self.rmw_spread(st, key, value, lacks, ask, w, &mut f)
-            .map_err(crate::Error::from)
+        let Some((below, live)) = self.rmw_spread(st, key, value, lacks, ask)? else {
+            return Ok(false);
+        };
+        drop(w);
+        below.values().chain(live.values()).for_each(f);
+        Ok(true)
     }
 
     /// A handle's write to the shared live table begun: in flight to a

@@ -7662,6 +7662,7 @@ const RECORD_READS: &[&str] = &[
     "read_lone",
     "read_placed",
     "read_layers",
+    "read_shared_sources",
     "read_sources",
     "scan_in",
     "count_in",
@@ -7915,8 +7916,8 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
             "Reader::read_all leaves its end to read_all_in, which no longer says `return self.read_all_paged(`",
         ),
         (
-            "    fn read_sources<F: FnMut(&[u8])>(",
-            "    fn read_the_sources<F: FnMut(&[u8])>(",
+            "    fn read_sources<F: FnMut(&[u8]), const BELOW: bool>(",
+            "    fn read_the_sources<F: FnMut(&[u8]), const BELOW: bool>(",
             "read_sources: 0 fns of this name",
         ),
     ];
