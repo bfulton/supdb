@@ -3134,7 +3134,10 @@ impl Reader {
                 // walks, and a pass that converted every dense form of a
                 // burst ran ten to fifteen milliseconds, which the
                 // writer's next freeze or scan waited out
-                // (`Options::forms_convert_yield`).
+                // (`Options::forms_convert_yield`). Not one whose block a
+                // fill found damaged: the form reads none of the block's
+                // records, so a scan makes it again after each conversion
+                // that failed on them.
                 let dense = matches!(
                     table.slots[b].as_deref(),
                     Some(Cached::Sparse(sb)) if sb.ents.len() >= self.convert_from()
@@ -3142,7 +3145,7 @@ impl Reader {
                             || (table.reads[b] >= self.opts.forms_convert_reads
                                 && !self.burst_pass()
                                 && self.shared.zgate.is_raw()))
-                );
+                ) && !table.is_unbuildable(b);
                 if dense {
                     // The writer's wait yields; a posted commit does not.
                     let state = self.shared.upkeep.state.load(AtomicOrdering::Acquire);
