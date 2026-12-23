@@ -61,19 +61,21 @@ const SEAM: &[&str] = &["src/bytes.rs", "src/db/onefile.rs"];
 /// The crate's error vocabulary, which both sides name as they name std's
 /// `io::Error`: the error every public function answers with, its kinds,
 /// its `Result`, and the module that holds them, whose constructors the
-/// encryption side calls to mark a kind (`error::marked`). A path to one of
-/// these items counts on neither side. A list of the items, not a pattern:
-/// any other path from either side is judged as it was.
+/// encryption side calls to mark a kind (`error::marked`); and what the
+/// litmus tests of both sides share (`litmus`). A path to one of these items
+/// counts on neither side. A list of the items, not a pattern: any other
+/// path from either side is judged as it was.
 const NEUTRAL: &[&str] = &[
     "crate::Error",
     "crate::ErrorKind",
     "crate::Result",
     "crate::error",
+    "crate::litmus",
 ];
 
-/// The files of that vocabulary, held the other way: they name nothing of
+/// The files of those items, held the other way: they name nothing of
 /// either side, so that neither reaches the other through them.
-const NEUTRAL_FILES: &[&str] = &["src/error.rs"];
+const NEUTRAL_FILES: &[&str] = &["src/error.rs", "src/litmus.rs"];
 
 /// `NEUTRAL` as module paths, for the walk of a path (`paths_out`).
 fn neutral_paths() -> Vec<Vec<String>> {
@@ -89,7 +91,7 @@ fn neutral_paths() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The paths out of a file of the error vocabulary: every path from
+/// The paths out of a file neither side owns: every path from
 /// `crate` or `super` that leaves it, each a hit at its first word.
 fn neutral_paths_out(file: &str, s: &[char]) -> Vec<usize> {
     let mut hits = Vec::new();
@@ -1480,7 +1482,7 @@ fn measure(src: &BTreeMap<String, String>) -> Result<(BTreeMap<Key, usize>, Vec<
         let (flat, line_flat) = joined(&lines, true);
         for at in neutral_paths_out(f, &flat) {
             errs.push(format!(
-                "{f}:{}: the error vocabulary names an item of the crate's outside it",
+                "{f}:{}: a file on neither side names an item of the crate's outside it",
                 line_flat[at] + 1
             ));
         }
@@ -9105,19 +9107,21 @@ fn a_kind_the_map_has_no_arm_for_is_found() {
     );
 }
 
-/// The error vocabulary names nothing of either side: a path to the
-/// cipher's module planted in `error.rs` is refused.
+/// A file on neither side names nothing of either: a path to the cipher's
+/// module planted in one is refused.
 #[test]
-fn the_error_vocabulary_naming_a_side_fails() {
+fn a_file_on_neither_side_naming_a_side_fails() {
     let listed = couplings(&root());
-    let src = edited("src/error.rs", |t| {
-        format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
-    });
-    let e = check(&src, &listed).expect_err("a path to the cipher from the error module");
-    assert!(
-        e.contains("src/error.rs:") && e.contains("names an item of the crate's outside it"),
-        "{e}"
-    );
+    for f in NEUTRAL_FILES {
+        let src = edited(f, |t| {
+            format!("{t}\npub(crate) fn probe() -> usize {{ crate::crypt::NONCE }}\n")
+        });
+        let e = check(&src, &listed).expect_err("a path to the cipher from a file on no side");
+        assert!(
+            e.contains(&format!("{f}:")) && e.contains("names an item of the crate's outside it"),
+            "{e}"
+        );
+    }
 }
 
 /// The error vocabulary is named by the encryption side as std's is, and
@@ -9497,7 +9501,6 @@ const THREADS: &[(&str, &str)] = &[
     // Holds the cache weakly, and joined where the cache is dropped.
     ("src/db/pager.rs", "Pager::make"),
     // The tests' seams, each joined by the test that asks for it.
-    ("src/db.rs", "Db::release_seal_landing_after"),
     ("src/db.rs", "Db::release_seal_landing_once_taken"),
     ("src/db.rs", "Db::release_seal_durable_after"),
     ("src/db.rs", "Db::look_after_a_landing"),

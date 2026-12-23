@@ -31,11 +31,16 @@ use common::{kv, scratch, seg_names, vf};
 /// durability is a sync of the data file through its segment's own handle
 /// there (`vault::File::ride`, `One::sync`). A test about the files a store
 /// of files keeps in its directory names that store (`common::files`).
+///
+/// The memory is stated, room for every table a test freezes: sized by a
+/// machine with little of it, the writer waited for room in the frozen list
+/// behind landings the test itself held, and never came back.
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
         // A put here is a write to the log (`common::options`).
         direct_puts: false,
+        memory_budget: Some(8 << 30),
         ..Options::default()
     }
 }
@@ -13966,6 +13971,10 @@ fn a_fallback_past_a_merges_landing(tag: &str, base: Options) {
     let opts = Options {
         direct_ingest: false,
         seal_bytes: 256 << 10,
+        // The landing's slot is the last one written: a form file a store in
+        // one file keeps is listed by a slot of its own, after which the
+        // older slot is the landing's.
+        zpages: supdb::ZPages::Off,
         ..base
     };
     let k12 = |k: u32| format!("key-{k:012}").into_bytes();

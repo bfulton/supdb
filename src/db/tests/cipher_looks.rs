@@ -1412,7 +1412,10 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
 /// would let the cache give their page back. A rest is the slot's
 /// `page` moved to the epoch as it stands (`Readers::page_pin`), which
 /// is what the cache's evictor reads; the epoch is moved between the
-/// pin and each look so that a rest shows.
+/// pin and each look so that a rest shows. A bounds walk's rest is held
+/// to the same. A handle that holds a snapshot and one beside whose read a
+/// cursor stands rest as any other: the read is as much the only one that
+/// was lent anything.
 #[test]
 fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     let dir = std::env::temp_dir().join(format!(
@@ -1429,27 +1432,213 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     assert_eq!(h.looks, LOOKS_READER_RESTS);
     assert_eq!(h.fs().abandoned.get(), REST_HERE);
     let readers = &db.shared.readers;
-    for (r, slot, who) in [
-        (&h, h.slot.unwrap(), "a handle"),
-        (&db.r, db.r.pin_slot.unwrap(), "the writer in a read"),
+    let look = |r: &Reader| assert!(!r.abandon_asked(), "a look gives nothing up");
+    let bound = |r: &Reader| r.bounds_rest();
+    let held = db.reader().unwrap();
+    held.snapshot();
+    let beside = db.reader().unwrap();
+    let stands = beside.cursor(b"", 10);
+    let (own, theirs) = (db.r.pin_slot.unwrap(), h.slot.unwrap());
+    let (snap, by) = (held.slot.unwrap(), beside.slot.unwrap());
+    for (r, slot, who, rest) in [
+        (&h, theirs, "a handle", &look as &dyn Fn(&Reader)),
+        (&db.r, own, "the writer in a read", &look),
+        (&held, snap, "a snapshot's handle", &look),
+        (&beside, by, "a handle with a cursor", &look),
+        (&h, theirs, "a handle's bounds", &bound),
+        (&db.r, own, "the writer's bounds in a read", &bound),
+        (&held, snap, "a snapshot's bounds", &bound),
+        (&beside, by, "the bounds of a handle with a cursor", &bound),
     ] {
         let page = || readers.slots[slot].page.load(AtomicOrdering::SeqCst);
         let outer = r.entered();
+        r.zcensus_begin(false);
         let epoch = readers.bump();
         assert!(page() < epoch, "{who}: nothing has rested yet");
         {
             let inner = r.entered();
-            assert!(!r.abandon_asked(), "{who}: a look gives nothing up");
+            rest(r);
             assert!(page() < epoch, "{who}: a look inside a nested read rested");
             drop(inner);
         }
-        assert!(!r.abandon_asked());
+        rest(r);
         assert_eq!(page(), epoch, "{who}: a look in the outermost read rests");
         drop(outer);
     }
-    drop(h);
+    // The upkeep thread's pass has no caller to be lent anything, and rests
+    // at whatever depth its bounds are walked, as its looks do.
+    let u = db.r.understudy();
+    let page = || {
+        readers.slots[u.pin_slot.unwrap()]
+            .page
+            .load(AtomicOrdering::SeqCst)
+    };
+    let (outer, inner) = (u.entered(), u.entered());
+    let epoch = readers.bump();
+    assert!(page() < epoch, "a pass: nothing has rested yet");
+    u.bounds_rest();
+    assert_eq!(page(), epoch, "a pass's bounds rest");
+    drop((inner, outer));
+    drop(u);
+    // A cursor's walk of a page is a call as a read is: alone it rests, and
+    // the slot holds nothing once it ends; in a read's callback it leaves
+    // what the read is lent.
+    let page = || readers.slots[by].page.load(AtomicOrdering::SeqCst);
+    for rest in [&look as &dyn Fn(&Reader), &bound] {
+        assert_eq!(page(), u64::MAX, "premise: a cursor alone holds nothing");
+        let walk = PageHold::of(&beside);
+        assert_ne!(page(), u64::MAX, "a walk holds what it reads");
+        let epoch = readers.bump();
+        rest(&beside);
+        assert_eq!(page(), epoch, "a look in a cursor's walk rests");
+        drop(walk);
+        assert_eq!(page(), u64::MAX, "the walk's end leaves the cursor");
+        let read = beside.entered();
+        let walk = PageHold::of(&beside);
+        let epoch = readers.bump();
+        rest(&beside);
+        assert!(page() < epoch, "a walk inside a read rested");
+        drop(walk);
+        assert!(page() < epoch, "and its end is not the read's");
+        drop(read);
+    }
+    drop(stands);
+    drop((h, held, beside));
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The walk of a table's bounds holds a rest's worth of the store and no
+/// more, whatever it passes, under the pin of the writer's operation as a
+/// landing makes it: the keys of the partition at its blocks' starts, the
+/// keys of a piece that tie with one, and of the heads between two starts a
+/// stride. What it answers is where each block's first key falls in the piece.
+#[test]
+fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
+    const KEYS: u32 = 400_000;
+    // A piece whose keys are their heads and tie the partition's, so that
+    // the walk reads the partition's alone; and one head for them all, with
+    // keys of two lengths, so that a step reads each of the piece's it
+    // passes.
+    type KeyOf = fn(u32) -> Vec<u8>;
+    let shapes: [(&str, KeyOf); 2] = [
+        ("heads", |i| {
+            let pad = (i as usize + 1) % 2 * 100;
+            format!("{:08}{:.>pad$}", i.div_ceil(2) * 200, "").into_bytes()
+        }),
+        ("tied", |i| {
+            let pad = 90 + i as usize % 2;
+            let run = i / (2 * KEYS - 2);
+            format!("{run}{:->10}{i:07}{:.>pad$}", "", "").into_bytes()
+        }),
+    ];
+    for (what, key) in shapes {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-cipher-bounds-{what}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let o = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(7).cache_bytes(4 << 20)),
+            seal_bytes: 256 << 20,
+            partition_bytes: Some(256 << 20),
+            l0_trigger: 100,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, o.clone()).unwrap();
+        for i in 0..KEYS {
+            db.put(&key(2 * i), &[7; 100]);
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        for i in 0..KEYS {
+            db.put(&key(2 * i + 1), b"between");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        drop(db);
+        let db = Db::open(&dir, o).unwrap();
+        // The indexes' top levels read, which their first seek reads the
+        // heads whole for, and the heads given back.
+        let segs = {
+            let _op = db.op();
+            db.segs().iter().for_each(|s| s.ord.top_now());
+            db.segs().to_vec()
+        };
+        let pager = db.shared.pager.as_ref().unwrap();
+        crate::bytes::wait_for("the cache emptied", || {
+            for s in &segs {
+                s.ord.advise_dontneed();
+                s.raw().advise_dontneed();
+            }
+            pager.held() == 0
+        });
+        let _op = db.op();
+        assert_eq!(
+            segs.iter().map(|s| s.level > 0).collect::<Vec<_>>(),
+            [true, false],
+            "{what}: premise: a piece over a partition"
+        );
+        let (seg, p) = (&segs[0], &segs[1]);
+        let held = |of: &str| {
+            let peak = pager.counts().peak;
+            assert!(peak < 10 << 20, "{what}: {of} held {peak} bytes");
+            let _ = db.r.build_rest();
+            pager.restart_peak();
+        };
+        let _ = db.r.build_rest();
+        pager.restart_peak();
+        let before = pager.counts().fills;
+        let last = key(2 * KEYS - 4);
+        assert_eq!(
+            advance_piece(p, 0, &last, &db.r),
+            p.blob.keys() - 2,
+            "{what}"
+        );
+        if what == "heads" {
+            let read = pager.counts().fills - before;
+            assert!(read > 0, "premise: a step reads heads that were not here");
+            assert!(read < 100, "a step over every key read {read} chunks");
+        }
+        held("a step");
+        let walks = AtomicU64::new(0);
+        bound_pieces_of(&segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
+        assert_eq!(walks.load(AtomicOrdering::Relaxed), 1, "{what}");
+        let at = p.bounds.get(seg.blob.id()).unwrap();
+        for (b, &i) in at.iter().enumerate().skip(1).take(seg.blocks() - 1) {
+            assert_eq!(i as usize, b * CACHE_BLOCK, "{what}: block {b}");
+        }
+        held("the walk");
+        drop(_op);
+        drop(segs);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The bounds a scan walks for a build rest, so the scan's cursor over the
+/// partition is put down first, in a store under a cipher, and stays where it
+/// stands once they are walked.
+#[test]
+fn a_scans_cursor_is_put_down_before_the_bounds_its_build_walks() {
+    let mut db = store_of_keys("put-down", 5_000);
+    db.put(&rest_key(9), b"over");
+    db.commit().unwrap();
+    db.scan(&rest_key(0), 1, |_, _| {}).unwrap();
+    let _op = db.op();
+    let seg = &db.segs()[0];
+    let keys = db.r.fs().scan_keys.borrow();
+    let unsealed = &keys.as_ref().expect("the scan's snapshot").1;
+    let table = db.r.make_table(seg, &[], unsealed).unwrap();
+    let mut pr = PartReader::new(&db.r, seg);
+    pr.at = 7;
+    db.r.snap_ahead(&mut pr, &table, seg, unsealed).unwrap();
+    assert_eq!(pr.at, usize::MAX, "put down");
+    assert!(table.snap_at.get().is_some(), "and the bounds walked");
+    pr.at = 7;
+    db.r.snap_ahead(&mut pr, &table, seg, unsealed).unwrap();
+    assert_eq!(pr.at, 7, "nothing walked, and it stands");
 }
 
 /// A settled store of `n` keys under a cipher.
@@ -1477,6 +1666,37 @@ fn rest_key(i: u32) -> Vec<u8> {
     format!("rest{i:08}").into_bytes()
 }
 
+/// What `Db` answers through `&self` can be asked while a cursor of the
+/// store stands, whose slot says it holds nothing: each look begins as a
+/// read does (`Db::look`), holds for its length, and leaves the cursor as
+/// it was.
+#[cfg(feature = "testing")]
+#[test]
+fn a_look_through_the_store_beside_a_cursor_of_it_begins_as_a_read() {
+    let db = store_of_keys("look-beside-cursor", 3 * SCAN_REST as u32);
+    let mut c = db.cursor(b"", usize::MAX);
+    c.next_value().unwrap().unwrap();
+    assert_eq!(held_from(&db.r), None, "premise: the cursor rests");
+    type Look = fn(&Db);
+    let looks: [(&str, Look); 6] = [
+        ("segments", |db| assert!(db.segments() > 0)),
+        ("ranges", |db| drop(db.partition_ranges())),
+        ("names", |db| drop(db.piece_names())),
+        ("frozen", |db| assert_eq!(db.frozen_tables(), 0)),
+        ("sharing", |db| assert!(!db.sharing())),
+        ("ordered", |db| assert!(!db.live_ordered())),
+    ];
+    for (name, look) in looks {
+        look(&db);
+        assert_eq!(held_from(&db.r), None, "{name}: the cursor rests on");
+    }
+    let mut left = 1;
+    while c.next_value().unwrap().is_some() {
+        left += 1;
+    }
+    assert_eq!(left, 3 * SCAN_REST);
+}
+
 /// A scan of a store whose every value lies in line reads no record to
 /// size its walk: a segment says by its count of blocks that it holds none
 /// out of line. Asked of its file's length, a segment with an index of its
@@ -1495,4 +1715,226 @@ fn a_scan_of_values_in_line_reads_no_record_to_be_sized() {
         assert_eq!(seen, n);
     }
     assert_eq!(looks(), before, "records read to size the scans");
+}
+
+/// What `r`'s slot says of what it holds of the store's files
+/// (`Slot::page`): `None` where it says it holds nothing.
+fn held_from(r: &Reader) -> Option<u64> {
+    match r.own().page.load(AtomicOrdering::SeqCst) {
+        u64::MAX => None,
+        at => Some(at),
+    }
+}
+
+/// A cursor advanced to its next page, run to its end or dropped inside
+/// another read's callback, on the same handle, leaves what the slot says
+/// to that read: from where the read began it holds what it was lent. Said
+/// again from the cursor's step, with the epoch moved on by a pass of the
+/// cache's evictor, the slot let the pass free what the read still walked;
+/// and said to hold nothing at the read's end, with no cursor left to say
+/// otherwise, it left every later read of the handle unprotected.
+#[test]
+fn a_cursors_step_inside_a_reads_callback_leaves_the_slots_word_to_the_read() {
+    let n = 3 * SCAN_REST as u32;
+    let db = store_of_keys("cursor-in-callback", n);
+    type Step = fn(&mut Option<Cursor<'_>>);
+    let steps: [(&str, Step, bool); 3] = [
+        (
+            "advanced",
+            |c| {
+                let c = c.as_mut().unwrap();
+                for _ in 0..SCAN_REST {
+                    c.next_value().unwrap().unwrap();
+                }
+            },
+            true,
+        ),
+        (
+            "run to its end",
+            |c| while c.as_mut().unwrap().next_value().unwrap().is_some() {},
+            false,
+        ),
+        ("dropped", |c| drop(c.take()), false),
+    ];
+    for (name, step, stands) in steps {
+        for point in [false, true] {
+            let r = db.reader().unwrap();
+            let mut c = Some(r.cursor(b"", usize::MAX));
+            c.as_mut().unwrap().next_value().unwrap().unwrap();
+            assert_eq!(held_from(&r), None, "premise: the cursor rests");
+            let mut calls = 0;
+            let mut see = || {
+                calls += 1;
+                let from = held_from(&r);
+                assert!(from.is_some(), "{name}: the read holds what it is lent");
+                r.shared.readers.epoch.fetch_add(1, AtomicOrdering::SeqCst);
+                step(&mut c);
+                assert_eq!(held_from(&r), from, "{name}: the read's word moved");
+            };
+            if point {
+                r.read_all(&rest_key(1), |_| see()).unwrap();
+            } else {
+                r.scan(b"", 1, |_, _| see()).unwrap();
+            }
+            assert_eq!(calls, 1);
+            assert_eq!(held_from(&r).is_none(), stands, "{name}: after the read");
+            r.read_all(&rest_key(2), |_| {
+                assert!(held_from(&r).is_some(), "{name}: a later read holds");
+            })
+            .unwrap();
+            drop(c);
+            r.read_all(&rest_key(2), |_| assert!(held_from(&r).is_some()))
+                .unwrap();
+        }
+    }
+}
+
+/// A handle in whose operations nothing but cursors is in progress says it
+/// holds nothing: from a cursor's making, after its last page, with one of
+/// two cursors ended, and under a snapshot, whose cursors rest as any
+/// handle's do.
+#[test]
+fn a_handle_with_cursors_alone_in_progress_says_it_holds_nothing() {
+    let db = store_of_keys("cursors-alone", 3 * SCAN_REST as u32);
+    for snap in [false, true] {
+        let r = db.reader().unwrap();
+        if snap {
+            r.snapshot();
+        }
+        let mut short = r.cursor(b"", 10);
+        assert_eq!(held_from(&r), None, "snapshot {snap}: made, nothing read");
+        short.next_value().unwrap().unwrap();
+        assert_eq!(held_from(&r), None, "snapshot {snap}: at its last page");
+        let mut long = r.cursor(b"", usize::MAX);
+        for _ in 0..=SCAN_REST {
+            long.next_value().unwrap().unwrap();
+        }
+        assert_eq!(held_from(&r), None, "snapshot {snap}: two at rest");
+        drop(short);
+        assert_eq!(held_from(&r), None, "snapshot {snap}: one of two dropped");
+        r.scan(b"", 1, |_, _| {
+            assert!(held_from(&r).is_some(), "snapshot {snap}: a read holds");
+        })
+        .unwrap();
+        assert_eq!(held_from(&r), None, "snapshot {snap}: the read ended");
+        while long.next_value().unwrap().is_some() {}
+        assert_eq!(held_from(&r).is_none(), snap, "snapshot {snap}: none left");
+        drop(long);
+        r.release();
+        r.read_all(&rest_key(1), |_| assert!(held_from(&r).is_some()))
+            .unwrap();
+    }
+}
+
+/// The writer's operations hold what they read beside a cursor of the
+/// store's own handle that is still in progress after its caller forgot it
+/// (`std::mem::forget`), each from its own start, so that the cache gives
+/// back what was read before; and a look through `&` holds beside one that
+/// stands.
+#[test]
+fn a_writers_operation_beside_a_cursor_of_the_stores_holds_what_it_reads() {
+    let mut db = store_of_keys("cursor-writer", 3 * SCAN_REST as u32);
+    let mut c = db.cursor(b"", usize::MAX);
+    c.next_value().unwrap().unwrap();
+    assert_eq!(held_from(&db.r), None, "premise: at rest");
+    {
+        let _look = db.look();
+        assert!(held_from(&db.r).is_some(), "beside one that stands");
+    }
+    assert_eq!(held_from(&db.r), None, "the look ended");
+    std::mem::forget(c);
+    {
+        let _op = db.op();
+        assert!(held_from(&db.r).is_some(), "beside one forgotten");
+    }
+    let epoch = db.shared.readers.bump();
+    {
+        let _op = db.op();
+        assert_eq!(held_from(&db.r), Some(epoch), "the next from its own start");
+    }
+    db.put(b"after", b"it");
+    db.commit().unwrap();
+    db.read_all(b"after", |_| assert!(held_from(&db.r).is_some()))
+        .unwrap();
+}
+
+/// Any number of cursors standing is no operation of the writer's
+/// (`WRITER_OP`): a scan inside another read's callback, whose settle looks
+/// up from its work, leaves the slot's word to the read whose callback it is.
+#[test]
+fn cursors_past_a_16_bit_count_are_no_writers_operation() {
+    let mut db = store_of_keys("cursors-many", 200);
+    let r = db.reader().unwrap();
+    let cursors: Vec<_> = (0..1 << 16).map(|_| r.cursor(b"", 0)).collect();
+    for i in 0..200 {
+        db.put(&rest_key(i), b"again");
+    }
+    db.commit().unwrap();
+    let mut calls = 0;
+    r.read_all(&rest_key(1), |_| {
+        calls += 1;
+        let from = held_from(&r);
+        r.shared.readers.epoch.fetch_add(1, AtomicOrdering::SeqCst);
+        r.scan(b"", 10, |_, _| {
+            let _ = r.abandon_slow();
+        })
+        .unwrap();
+        assert_eq!(held_from(&r), from, "the read's word moved");
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    drop(cursors);
+}
+
+/// The call that first answers `None` ends the cursor's read, whether the
+/// store's last page was a whole one or not: the handle is unpinned, and
+/// what the read's end would answer is answered.
+#[test]
+fn a_cursors_first_none_ends_its_read_after_a_whole_last_page() {
+    for n in [SCAN_REST - 1, SCAN_REST, SCAN_REST + 1, 2 * SCAN_REST] {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-cursor-none-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Db::create(&dir, Options::default()).unwrap();
+        for i in 0..n as u32 {
+            db.put(&rest_key(i), b"v");
+        }
+        db.commit().unwrap();
+        let r = db.reader().unwrap();
+        let mut c = r.cursor(b"", usize::MAX);
+        let mut seen = 0;
+        while c.next_value().unwrap().is_some() {
+            seen += 1;
+        }
+        assert_eq!(seen, n);
+        assert_eq!(r.depth.get(), 0, "{n} keys: the read ended at the `None`");
+        assert!(c.next_value().unwrap().is_none());
+    }
+}
+
+/// A handle past the cursors it may hold refuses one more by a panic that
+/// leaves it as it was, and does not count it into the writer's operations.
+#[test]
+fn a_cursor_past_the_most_a_handle_holds_is_refused() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-cursors-most-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::create(&dir, Options::default()).unwrap();
+    let r = db.reader().unwrap();
+    let first = r.cursor(b"", 1);
+    // As so many made and forgotten leave the handle.
+    let (depth, cursors) = (r.depth.get(), r.cursors.get());
+    r.depth.set(CURSORS_MOST - 1);
+    r.cursors.set(CURSORS_MOST - 1);
+    let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.cursor(b"", 1);
+    }));
+    let said = past.expect_err("one more is refused");
+    let said = said.downcast_ref::<String>().unwrap();
+    assert!(said.contains("cursors at the most"), "{said}");
+    assert_eq!(r.depth.get(), CURSORS_MOST - 1);
+    assert_eq!(r.cursors.get(), CURSORS_MOST - 1);
+    r.depth.set(depth);
+    r.cursors.set(cursors);
+    drop(first);
+    assert_eq!(r.depth.get(), 0);
 }

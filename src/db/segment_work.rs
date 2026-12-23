@@ -455,7 +455,7 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u8) {
 }
 
 /// A test's: a seal thread counted as waiting at a hold of
-/// `SEAL_HOLD_LANDING` for as long as it is (`Db::seals_at_landing_hold`).
+/// `SEAL_HOLD_LANDING` for as long as it is (`Reader::seals_at_landing_hold`).
 #[cfg(feature = "testing")]
 pub(super) struct AtLandingHold<'a>(pub(super) &'a Shared);
 
@@ -1064,7 +1064,7 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
 pub(super) struct SyncHelper {
     pub(super) jobs: Option<std::sync::mpsc::Sender<SyncJob>>,
     pub(super) done: std::sync::mpsc::Receiver<std::io::Result<()>>,
-    pub(super) thread: Option<SyncThread>,
+    pub(super) thread: Option<HelperThread>,
     /// Where the system refused the thread: the directory it would have
     /// synced and the end its outcomes are sent by, each sync made by the
     /// caller as it hands it over, behind the seal's fsync instead of
@@ -1072,8 +1072,8 @@ pub(super) struct SyncHelper {
     pub(super) refused: Option<SyncHere>,
 }
 
-/// The thread of a `SyncHelper`.
-type SyncThread = std::thread::JoinHandle<()>;
+/// The helper's thread, whose answers go by its channel.
+type HelperThread = std::thread::JoinHandle<()>;
 
 /// What `SyncHelper::refused` holds.
 type SyncHere = (
@@ -1102,7 +1102,7 @@ impl SyncHelper {
     /// `spawn`, the thread asked for by `ask`, which a test refuses.
     pub(super) fn spawn_by(
         dir: vault::HeldDir,
-        ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<SyncThread>,
+        ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<HelperThread>,
     ) -> SyncHelper {
         let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
         let (tx, done) = std::sync::mpsc::channel();
@@ -1343,6 +1343,10 @@ pub(super) struct Maint {
     /// the model oracle as "wal sequence gap: a durable record is missing"
     /// on the reopen after a merge. A durability bound may only ever rise.
     pub(super) covered_seq: u64,
+    /// The sequence the last slot written covers up to: what may retire once
+    /// it is durable (`Maint::retire_covered`), where `covered_seq` can
+    /// already stand past it.
+    pub(super) slot_covers: u64,
     /// The sequence of the last manifest written, every publish one past
     /// it; the open reads it from the manifest it took and hands it here
     /// with the manifests it wrote itself counted.

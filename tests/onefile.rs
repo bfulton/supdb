@@ -339,7 +339,9 @@ fn a_handle_past_its_store_reads_what_it_held_in(small: fn(bool) -> Options, tag
 
 /// A store opened again and again beside one handle of its first open keeps
 /// for that handle what it can read and no more: what the opens between made
-/// the file longer by is used again.
+/// the file longer by is used again, on Linux: elsewhere no lock says which
+/// bytes the handle may read, the whole file is kept for it, and what each
+/// open writes goes past the end.
 #[test]
 fn a_store_reopened_beside_a_handle_does_not_grow_at_each_open() {
     let d = scratch("beside");
@@ -376,6 +378,7 @@ fn a_store_reopened_beside_a_handle_does_not_grow_at_each_open() {
     );
     // The first open beside it writes past what the handle may read, once,
     // and the opens after it into that.
+    #[cfg(target_os = "linux")]
     assert!(
         ends[29] <= ends[2],
         "the file goes on growing from {first}: {ends:?}"

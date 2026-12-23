@@ -3,6 +3,46 @@
 
 use super::*;
 
+/// `cut_ranges` over a seal's table: `mem` in `order`, or `stream`, the
+/// copy of it the seal writes from. A function of its own, handed what the
+/// seal's walk of the keys reads: a closure over it in the seal's body kept
+/// it in memory for the walk of every table, cut or not (`cost`, `merge`).
+#[cold]
+#[inline(never)]
+fn cut_table(
+    ranges: Vec<Fence>,
+    mem: &MemTable,
+    stream: Option<&Snapshot>,
+    order: &[u32],
+    inline_max: usize,
+    cap: usize,
+    numbered: usize,
+) -> Result<Vec<Fence>> {
+    let key_at = |at: usize| match stream {
+        Some(s) => s.key_of(&s.ents[at]),
+        None => mem.key_of(mem.entry(order[at] as usize)),
+    };
+    // A key's record at the most: its writes', or a run's that goes to a
+    // block.
+    let most = record_past_key(inline_max);
+    let mut offs = Vec::new();
+    let mut record = |at: usize| {
+        let (writes, bytes) = match stream {
+            Some(s) => {
+                let (n, v) = s.arena.run(s.ents[at].frun);
+                (n as usize, v.len())
+            }
+            None => {
+                mem.live_offs_into(mem.entry(order[at] as usize), &mut offs, SEE_ALL);
+                let bytes = offs.iter().map(|&o| mem.value_at(o).len()).sum();
+                (offs.len(), bytes)
+            }
+        };
+        key_at(at).len() + (RECORD_OVERHEAD * writes.max(1) + bytes).min(most)
+    };
+    cut_ranges(ranges, order.len(), cap, numbered, &key_at, &mut record)
+}
+
 /// `ranges` with each cut ahead of a key whose record could take its
 /// piece's key section past `cap`, as a merge cuts its output
 /// (`Emitter::cut`): a batch committed whole is one table, whatever its
@@ -189,7 +229,7 @@ impl Db {
             self.wal.seq += 1;
             self.unframed_to = self.wal.seq;
         }
-        self.seal_table(frozen)
+        self.seal_table(frozen, self.wal.seq)
     }
 
     /// Whether a handle alive has written since the store last found the
@@ -668,8 +708,34 @@ impl Db {
     /// process's usual limit of 1,024.
     const SEAL_FILES_HELD: usize = 64;
 
+    /// An open's: `table`, the live one, which holds what the replay met
+    /// below sequence `end` and no more, frozen under `next`, the table the
+    /// replay went on in, and handed to its seal, once the frozen list has
+    /// room for it as a commit's freeze waits for it (`land_seal`). A failure
+    /// is the open's, with every log file where it was.
+    #[cold]
     #[inline(never)]
-    pub(super) fn seal_table(&mut self, table: std::sync::Arc<MemTable>) -> Result<()> {
+    pub(super) fn seal_replayed(
+        &mut self,
+        table: std::sync::Arc<MemTable>,
+        end: u64,
+        next: std::sync::Arc<MemTable>,
+    ) -> Result<()> {
+        let _op = self.op();
+        self.land_seal()?;
+        let frozen = self.freeze_table_under(&table, next);
+        debug_assert!(frozen, "the open's one thread writes, and has the room");
+        self.seal_table(table, end)
+    }
+
+    /// `table`, frozen, written out by a thread of its own as the segments
+    /// that hold what was written below sequence `end_seq`.
+    #[inline(never)]
+    pub(super) fn seal_table(
+        &mut self,
+        table: std::sync::Arc<MemTable>,
+        end_seq: u64,
+    ) -> Result<()> {
         // The file this seal retires, when it rotates one; otherwise the
         // seal ends at the live file's sequence and the files a size
         // rotation closed since the last seal retire with it. The new
@@ -723,7 +789,6 @@ impl Db {
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
         let ord_durable = self.opts.ord_durable;
-        let end_seq = self.wal.seq;
         self.wal.note_place();
         let limit = self.partition_limit();
         let mem = table.clone();
@@ -941,31 +1006,14 @@ impl Db {
             let ranges = if !cut {
                 ranges
             } else {
-                // A key's record at the most: its writes', or a run's that
-                // goes to a block.
-                let most = record_past_key(inline_max);
-                let mut offs = Vec::new();
-                let mut record = |at: usize| {
-                    let (writes, bytes) = match stream {
-                        Some(s) => {
-                            let (n, v) = s.arena.run(s.ents[at].frun);
-                            (n as usize, v.len())
-                        }
-                        None => {
-                            mem.live_offs_into(mem.entry(order[at] as usize), &mut offs, SEE_ALL);
-                            let bytes = offs.iter().map(|&o| mem.value_at(o).len()).sum();
-                            (offs.len(), bytes)
-                        }
-                    };
-                    key_at(at).len() + (RECORD_OVERHEAD * writes.max(1) + bytes).min(most)
-                };
-                cut_ranges(
+                cut_table(
                     ranges,
-                    order.len(),
+                    mem,
+                    snap.as_deref(),
+                    &order,
+                    inline_max,
                     recs_cap,
                     numbered,
-                    &key_at,
-                    &mut record,
                 )?
             };
             let mut names = Vec::new();
@@ -1398,7 +1446,7 @@ impl Db {
             // behind it, and the writer's next write froze it into a slot
             // no landing would retire, so every `land_seal` after waited
             // on a seal that did not exist.
-            self.seal_table(table.clone())?;
+            self.seal_table(table.clone(), self.wal.seq)?;
         }
         self.mem_handed = Some(table);
         self.mem_bytes = 0;
@@ -2335,7 +2383,6 @@ impl Db {
             t.piece_ranks = piece_ranks;
             t.snap_at = std::cell::OnceCell::new();
             t.snap_span = (0, 0);
-            t.fsnap_at = Default::default();
             t.fsnap_span = Default::default();
             t.snap_gen = u64::MAX;
             t.reads.fill(0);
@@ -2727,7 +2774,7 @@ impl Db {
     /// maintained them moves it to the commit's own position, one that
     /// did not leaves it where it was.
     pub fn forms_position(&self) -> usize {
-        let _op = self.op();
+        let _op = self.look();
         match self.state().forms_at.load(AtomicOrdering::Acquire) {
             FORMS_AT_NONE => usize::MAX,
             at => at,

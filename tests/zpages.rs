@@ -4165,14 +4165,8 @@ fn at_the_census_the_controller_copies_heads_only_where_the_model_says_the_store
 #[cfg(target_os = "linux")]
 #[test]
 fn the_injected_clock_waits_for_a_sample_on_its_thread() {
-    let (dir, db, model, _inject) = auto_store_with(
-        "sample-in-flight",
-        1 << 40,
-        1_000_000.0,
-        FAULT_40US,
-        |_| {},
-        |db| db.hold_zpage_thread(supdb::db::ZThread::Sample, true, std::time::Duration::ZERO),
-    );
+    let (dir, db, model, _inject) =
+        auto_store_sampling_held("sample-in-flight", std::time::Duration::ZERO);
     let parts = db.zpage_counts().partitions;
     common::wait_for("the sample at its hold", || {
         db.zpage_thread_held(supdb::db::ZThread::Sample)
@@ -4240,20 +4234,8 @@ fn the_injected_clock_waits_for_a_sample_on_its_thread() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sample_held_at_a_crash_ends_and_says_so() {
-    let (dir, db, _model, _inject) = auto_store_with(
-        "sample-held-crash",
-        1 << 40,
-        1_000_000.0,
-        FAULT_40US,
-        |_| {},
-        |db| {
-            db.hold_zpage_thread(
-                supdb::db::ZThread::Sample,
-                true,
-                std::time::Duration::from_millis(50),
-            )
-        },
-    );
+    let (dir, db, _model, _inject) =
+        auto_store_sampling_held("sample-held-crash", std::time::Duration::from_millis(50));
     common::wait_for("the sample at its hold", || {
         db.zpage_thread_held(supdb::db::ZThread::Sample)
     });
@@ -4268,6 +4250,28 @@ fn a_sample_held_at_a_crash_ends_and_says_so() {
         "the crash returned past the thread's end, nothing sampled: {c:?}"
     );
     drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store dropped with a sample held on its thread closes: the drop lifts
+/// the hold, as it lifts a test's others, and joins the thread. A test that
+/// failed under the hold waited in its own drop for good.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_dropped_with_a_sample_held_closes() {
+    let (dir, db, _model, _inject) =
+        auto_store_sampling_held("sample-held-drop", std::time::Duration::ZERO);
+    common::wait_for("the sample at its hold", || {
+        db.zpage_thread_held(supdb::db::ZThread::Sample)
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let closing = std::thread::spawn(move || {
+        drop(db);
+        tx.send(()).expect("the test waits");
+    });
+    rx.recv_timeout(common::WAIT)
+        .expect("the drop waited for the sample it holds");
+    closing.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7707,6 +7711,36 @@ fn auto_store_with(
         extra,
         prep,
         |db| ordered_load(db, 20_000, 0x4A9),
+    )
+}
+
+/// `auto_store_with` with room for every byte in a group that refaults, the
+/// store's samples held on their thread from the first, each to end `for_`
+/// after its hold is lifted. The group refaults only once the hold is set:
+/// refaulting from the store's making, it had the first sample begin before
+/// a test thread that lost its core there set the hold.
+#[cfg(target_os = "linux")]
+fn auto_store_sampling_held(
+    name: &str,
+    for_: std::time::Duration,
+) -> (PathBuf, Db, Model, std::sync::Arc<supdb::ZInject>) {
+    let inject = std::cell::OnceCell::new();
+    auto_store_with(
+        name,
+        1 << 40,
+        0.0,
+        FAULT_40US,
+        |o| drop(inject.set(o.zpages_inject.clone().expect("the store's inject"))),
+        |db| {
+            assert_eq!(
+                db.zpage_counts().samples,
+                0,
+                "premise: none before the hold"
+            );
+            db.hold_zpage_thread(supdb::db::ZThread::Sample, true, for_);
+            let inject: &std::sync::Arc<supdb::ZInject> = inject.get().expect("the inject");
+            inject.set_refault_rate(1_000_000.0);
+        },
     )
 }
 

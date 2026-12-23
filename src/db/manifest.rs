@@ -343,6 +343,12 @@ pub(super) fn check_options(opts: &Options) -> Result<()> {
              manifest_pending off",
         ));
     }
+    if opts.shared_table_bytes >= u32::MAX as usize {
+        return Err(unsupported(&format!(
+            "shared_table_bytes {} is past the four gigabytes a shared table names its records in",
+            opts.shared_table_bytes
+        )));
+    }
     if opts.shared_writers
         && (!matches!(opts.sync, SyncPolicy::Explicit)
             || opts.held_frames
@@ -838,8 +844,8 @@ pub(super) fn put_back(
     }
 }
 
-/// `dir` removed and its parent synced, by `synced`, where `dir` is empty, and left where
-/// it is not: a name in it is another's, made since.
+/// `dir` removed and its parent synced, by `synced`, where `dir` is empty,
+/// and left where it is not: a name in it is another's, made since.
 fn remove_empty(dir: &Path, synced: impl Fn(&Path) -> Result<()>) -> Result<()> {
     match vault::remove_dir(dir) {
         Ok(()) => synced(parent_of(dir)),
@@ -1510,6 +1516,16 @@ pub(super) fn manifest_image(
             if let Some(places) = &places {
                 out.extend_from_slice(places);
             }
+            // The place the slot says is in no log file that it retires, but
+            // for one said exactly: the very end of a file, which the files
+            // after it hold no record past.
+            debug_assert!(
+                v.place_for(covered_seq)
+                    .is_none_or(|p| p.id >= needs_log || p.exact),
+                "a slot that needs wal-{needs_log:08} on says the log's place at {covered_seq} \
+                 as {:?}",
+                v.place_for(covered_seq)
+            );
             v.seal_manifest(seq, &out, &files, covered_seq)
         }
         // A store kept in one file: its own format version, and behind

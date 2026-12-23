@@ -51,10 +51,11 @@
 #            ranges
 #   modes    the tests of each other shape a store is kept in, once: under
 #            a cipher, with the stride form forced and in one file, and a
-#            range of the fuzz in each, and the library's unit tests on the
-#            build with its cipher, some of which only that build has. The
-#            stride, onefile and cipher groups run everything in each, after
-#            a merge
+#            range of the fuzz in each, a store's lives with the calls its
+#            filesystem or kernel may refuse refused, and the library's
+#            unit tests on the build with its cipher, some of which only
+#            that build has. The stride, onefile and cipher groups run
+#            everything in each, after a merge
 #   stride   on the library built with its cipher (`cipher`), where with
 #            onefile the tests of a store under a cipher run, each group
 #            held to having run three of tests/cipher.rs's by name: the
@@ -538,7 +539,7 @@ for g in $groups; do
     modes)
       say "modes"
       cargo test --profile checked --features cipher --no-fail-fast \
-        --test cipher --test cipher_fds --test crypt --test dirkey
+        --test cipher --test cipher_fds --test crypt --test dirkey --test refused
       # The library's own tests, those only its cipher's build has among
       # them, less what the unit group leaves out as well.
       # shellcheck disable=SC2086

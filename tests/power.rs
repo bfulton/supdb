@@ -1448,13 +1448,17 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
         }
     };
     let (d, c) = (scratch("cp-life"), scratch("cp-life-of"));
-    let _ = std::fs::remove_dir_all(&c);
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    commits(&mut db, 0, 2);
-    db.checkpoint(&c).unwrap();
-    drop(db);
-    let found = files_of(&c);
-    assert!(!found.iter().any(|(n, _)| n.starts_with("wal-")));
+    let checkpointed = |opts: &Options| {
+        clear(&d);
+        let _ = std::fs::remove_dir_all(&c);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        commits(&mut db, 0, 2);
+        db.checkpoint(&c).unwrap();
+        drop(db);
+        let found = files_of(&c);
+        assert!(!found.iter().any(|(n, _)| n.starts_with("wal-")));
+        found
+    };
     let life = |s: &cutfs::Session, opts: &Options| {
         let mut db = Db::open(&d, opts.clone()).unwrap();
         commits(&mut db, 2, 4);
@@ -1465,16 +1469,16 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
     };
     // A slot written before its segments are synced (`manifest_pending`)
     // comes before the directory's sync for their names: one for the
-    // log's comes first.
+    // log's comes first. In a store of files, the one such a slot is of.
     {
-        lay(&d, &found);
-        let s = cutfs::watch(&[&d]);
-        let pending = Options {
+        let pending = common::files(Options {
             manifest_pending: true,
             direct_puts: false,
             run_spare: false,
             ..opts.clone()
-        };
+        });
+        lay(&d, &checkpointed(&pending));
+        let s = cutfs::watch(&[&d]);
         life(&s, &pending);
         let root = std::fs::canonicalize(&d).unwrap();
         let trail = s.trail();
@@ -1493,6 +1497,7 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
             "the slot says a log stands whose name is behind no barrier: {trail:#?}"
         );
     }
+    let found = checkpointed(&opts);
     lay(&d, &found);
     let s = cutfs::watch(&[&d]);
     life(&s, &opts);
@@ -2119,6 +2124,19 @@ fn every_failed_beside(
     park: Option<fn(&str, &Path) -> bool>,
     loose: bool,
 ) -> (u64, u64) {
+    every_failed_as(name, opts, n, libc::EIO, hits, park, loose)
+}
+
+/// `every_failed_beside`, each failure answered as `errno`.
+fn every_failed_as(
+    name: &str,
+    opts: Options,
+    n: usize,
+    errno: i32,
+    hits: fn(&str, &Path) -> bool,
+    park: Option<fn(&str, &Path) -> bool>,
+    loose: bool,
+) -> (u64, u64) {
     let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let by_failure = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut owed = 0;
@@ -2128,9 +2146,10 @@ fn every_failed_beside(
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     // How many of the calls a whole history makes, three times: a number
     // the store's other threads can move (a loose run's sync is skipped
-    // where its landing came first). Every call up to the fewest is failed
-    // in every iteration; one past it may not be reached in a history that
-    // made fewer, and is printed.
+    // where its landing came first), so three histories bound no fourth. A
+    // call may not be reached in a history that made fewer, and is printed;
+    // the first is made by every history, and with the runs left loose each
+    // is.
     let mut counts = Vec::new();
     for _ in 0..3 {
         seen.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -2202,7 +2221,7 @@ fn every_failed_beside(
                         left -= 1;
                         if left == 0 {
                             made.store(true, std::sync::atomic::Ordering::Release);
-                            return Some(libc::EIO);
+                            return Some(errno);
                         }
                     }
                     None
@@ -2214,10 +2233,10 @@ fn every_failed_beside(
             // iteration's is what it added.
             answered += u64::from(s.faults() > faults);
             if !made_here.load(std::sync::atomic::Ordering::Acquire) {
-                if k <= least {
+                if loose || k == 1 {
                     fails.push(format!(
                         "{name}, failure {k}, {mode:?}: the {k}th call was never made, \
-                         where every whole history made {least} or more"
+                         where whole histories made {counts:?}"
                     ));
                 } else {
                     missed.push((k, mode));
@@ -2246,7 +2265,7 @@ fn every_failed_beside(
     assert!(fails.is_empty(), "{}", fails.join("\n\n"));
     if !missed.is_empty() {
         eprintln!(
-            "{name}: whole histories made {counts:?} of the calls; failures past the fewest not reached: {missed:?}"
+            "{name}: whole histories made {counts:?} of the calls; failures not reached: {missed:?}"
         );
     }
     assert_eq!(
@@ -3894,6 +3913,117 @@ fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
     every_failed("fail-dir", common::files(base()), 24, |w, p| {
         w == "fsync" && p.is_dir()
     });
+}
+
+/// A device out of space at each write in turn of a seal's segments, and of
+/// a manifest slot, of a store of separate files: kept, as a failed sync of
+/// theirs is, and nothing a call promised is lost.
+#[test]
+fn a_full_device_at_a_write_of_a_seal_or_a_slot_is_kept() {
+    let full = |name, hits| {
+        every_failed_as(
+            name,
+            common::files(base()),
+            24,
+            libc::ENOSPC,
+            hits,
+            None,
+            false,
+        )
+    };
+    full("full-seal", |w, p| {
+        writes_to(w)
+            && !on_a_merge()
+            && ["seal-", "pcs-", "seg-", "ord-"]
+                .iter()
+                .any(|n| named(p, n))
+    });
+    full("full-slot", |w, p| writes_to(w) && named(p, "manifest"));
+}
+
+/// Whether the call writes a file's bytes, the layer's own steps aside.
+fn writes_to(w: &str) -> bool {
+    w.contains("write") && w != "writeback"
+}
+
+/// Whether this is a merge's thread: a seal's writes an index of the same
+/// name.
+fn on_a_merge() -> bool {
+    std::thread::current().name() == Some("supdb-merge")
+}
+
+/// A device out of space at each write in turn of a merge's outputs, a
+/// partition's or its index's: every commit goes on, the merge is made again
+/// once there is room, by a flush that answers `Ok`, and a power cut after
+/// it leaves every commit.
+#[test]
+fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
+    const COMMITS: usize = 24;
+    let opts = common::files(base());
+    let d = scratch("full-merge");
+    let s = cutfs::watch(&[&d]);
+    let (mut met, mut answered) = (0, 0);
+    for k in 1.. {
+        clear(&d);
+        s.restore(Mode::Drop);
+        let faults = s.faults();
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut left = k;
+        s.fault(Box::new(move |w, p| {
+            let out = named(p, "par-") || named(p, "ord-");
+            if left == 0 || !out || !writes_to(w) || !on_a_merge() {
+                return None;
+            }
+            left -= 1;
+            (left == 0).then_some(libc::ENOSPC)
+        }));
+        let mut full = 0;
+        let mut told = |what: &str, r: supdb::Result<()>| {
+            if let Err(e) = r {
+                assert_eq!(
+                    e.raw_os_error(),
+                    Some(libc::ENOSPC),
+                    "write {k}, {what}: {e}"
+                );
+                full += 1;
+            }
+        };
+        for c in 0..COMMITS {
+            write(&mut db, c);
+            db.commit()
+                .unwrap_or_else(|e| panic!("write {k}: commit {c}: {e}"));
+            match c % 7 {
+                3 => told("a seal", db.seal()),
+                5 => told("a flush", db.flush()),
+                _ => (),
+            }
+        }
+        told("a flush", db.flush());
+        let hit = s.faults() - faults;
+        assert!(hit <= 1, "write {k}: one write refused, and {hit} were");
+        assert_eq!(
+            full, hit,
+            "write {k}: refused, and answered this many times"
+        );
+        db.flush()
+            .unwrap_or_else(|e| panic!("write {k}: a flush with room again: {e}"));
+        db.settle().unwrap();
+        assert_eq!(db.levels().1, 0, "write {k}: every piece merged");
+        s.cut_now();
+        drop(db);
+        s.restore(Mode::Drop);
+        holds_a_prefix(&d, &opts, COMMITS, COMMITS).unwrap_or_else(|e| panic!("write {k}: {e}"));
+        met += hit;
+        answered += full;
+        // The history that makes fewer such writes than `k`.
+        if hit == 0 {
+            break;
+        }
+    }
+    eprintln!("full-merge: {met} writes refused, {answered} answered by a call");
+    assert!(met > 3, "premise: a merge's writes were refused: {met}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A seal over more partitions than it holds files open for syncs the
@@ -7431,6 +7561,122 @@ fn a_checkpoints_copy_whose_sync_fails_is_answered_and_leaves_nothing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A checkpoint that returned is durable under its name: on the layer's
+/// trail its slot is written and synced under the temp name, that
+/// directory is synced behind it, renamed, and the parent synced behind
+/// the rename, last of everything. And a cut at every step of it, dropped
+/// and torn, finds the name absent or the checkpoint whole, and whole once
+/// the call has returned.
+#[test]
+fn a_checkpoint_cut_at_every_step_is_absent_or_whole_and_whole_once_it_returned() {
+    for (form, opts) in [("files", common::files(base())), ("one", one(base()))] {
+        let root = scratch(&format!("ckpt-cut-{form}"));
+        let store = root.join("store");
+        let dest = root.join("ckpt");
+        let mut db = Db::create(&store, opts.clone()).unwrap();
+        for i in 0..60 {
+            db.append(&key(i), &val(i));
+            db.commit().unwrap();
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        // And the form files the settled partitions get, which a checkpoint
+        // links as it does the store's others.
+        db.zpages_settle().unwrap();
+        let want: Vec<Vec<Vec<u8>>> = (0..37).map(|k| read_vec(&db, &key(k))).collect();
+        assert_eq!(want.iter().flatten().count(), 60, "premise: every value");
+        let real = std::fs::canonicalize(&root).unwrap();
+        let (tmp, named) = (real.join("ckpt.checkpoint-tmp"), real.join("ckpt"));
+
+        // The checkpoint's own steps: what the store's threads do beside it
+        // falls under the root too, and moves no cut.
+        let own = {
+            let (tmp, named, real) = (tmp.clone(), named.clone(), real.clone());
+            move |_: &str, p: &Path| p.starts_with(&tmp) || p.starts_with(&named) || p == real
+        };
+        let s = cutfs::watch(&[&root]);
+        s.count_only(Box::new(own.clone()));
+        db.checkpoint(&dest).unwrap();
+        let total = s.steps();
+        let whole_trail = s.trail();
+        let beside: Vec<&String> = whole_trail.iter().filter(|l| l.starts_with('-')).collect();
+        if !beside.is_empty() {
+            eprintln!("{form}: calls of the store at rest beside its checkpoint: {beside:#?}");
+        }
+        let steps: Vec<(String, PathBuf)> = whole_trail
+            .iter()
+            .filter(|l| l.starts_with('s'))
+            .map(|l| {
+                let mut w = l.splitn(4, ' ').skip(2);
+                (w.next().unwrap().into(), w.next().unwrap().into())
+            })
+            .collect();
+        let mut from = 0;
+        for (what, p) in [
+            ("write", tmp.join("manifest")),
+            ("fdatasync", tmp.join("manifest")),
+            ("fsync", tmp.clone()),
+            ("rename", named.clone()),
+            ("fsync", real.clone()),
+        ] {
+            let at = steps[from..]
+                .iter()
+                .position(|(w, q)| w.ends_with(what) && *q == p)
+                .unwrap_or_else(|| panic!("{form}: no {what} of {p:?} past {from}: {steps:?}"));
+            from += at + 1;
+        }
+        assert!(
+            !steps[from..]
+                .iter()
+                .any(|(_, p)| p.starts_with(&tmp) || p.starts_with(&named)),
+            "{form}: the checkpoint did something after its parent's sync: {steps:?}"
+        );
+        drop(s);
+
+        let whole = |ck: &Path| -> bool {
+            let ck = Db::open(ck, opts.clone())
+                .unwrap_or_else(|e| panic!("{form}: the checkpoint does not open: {e}"));
+            (0..37).map(|k| read_vec(&ck, &key(k))).collect::<Vec<_>>() == want
+        };
+        let mut absent = 0;
+        for at in 1..=total + 1 {
+            for mode in [Mode::Drop, Mode::Tear(at * 131), Mode::Tear(at * 131 + 1)] {
+                std::fs::remove_dir_all(&dest).unwrap();
+                sync_dir(&root);
+                // The store stays open beside the state laid, which is
+                // read under a name of its own.
+                let s = cutfs::watch(&[&root]);
+                s.count_only(Box::new(own.clone()));
+                s.cut_at(at);
+                db.checkpoint(&dest).unwrap();
+                let returned = !s.taken();
+                assert_eq!(
+                    returned,
+                    at > total,
+                    "{form}: {total} steps, cut at {at}; the first checkpoint's {whole_trail:#?}, \
+                     this one's {:#?}",
+                    s.trail()
+                );
+                s.cut_now();
+                let laid = scratch(&format!("ckpt-laid-{form}"));
+                s.restore_into(mode, &laid);
+                drop(s);
+                let ck = laid.join("ckpt");
+                if ck.exists() {
+                    assert!(whole(&ck), "{form}: cut before step {at}, {mode:?}");
+                } else {
+                    assert!(!returned, "{form}: {mode:?}: gone after its return");
+                    absent += 1;
+                }
+                let _ = std::fs::remove_dir_all(&laid);
+            }
+        }
+        assert!(absent > 0, "{form}: premise: a cut before the name");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// A checkpoint that fails, at its manifest or at its rename, leaves
 /// nothing under either name, and the next one to the same place is made.
 #[test]
@@ -7549,101 +7795,6 @@ fn a_checkpoint_that_cannot_be_taken_back_says_it_stands() {
     assert_eq!(read_vec(&ck, b"k"), [b"v".to_vec()]);
     drop(ck);
     let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A checkpoint that returned is durable under its name: on the layer's
-/// trail its slot is written and synced under the temp name, that
-/// directory is synced behind it, renamed, and the parent synced behind
-/// the rename, last of everything. And a cut at every step of it, dropped
-/// and torn, finds the name absent or the checkpoint whole, and whole once
-/// the call has returned.
-#[test]
-fn a_checkpoint_cut_at_every_step_is_absent_or_whole_and_whole_once_it_returned() {
-    for (form, opts) in [("files", common::files(base())), ("one", one(base()))] {
-        let root = scratch(&format!("ckpt-cut-{form}"));
-        let store = root.join("store");
-        let dest = root.join("ckpt");
-        let mut db = Db::create(&store, opts.clone()).unwrap();
-        for i in 0..60 {
-            db.append(&key(i), &val(i));
-            db.commit().unwrap();
-        }
-        db.flush().unwrap();
-        db.settle().unwrap();
-        let want: Vec<Vec<Vec<u8>>> = (0..37).map(|k| read_vec(&db, &key(k))).collect();
-        assert_eq!(want.iter().flatten().count(), 60, "premise: every value");
-        let real = std::fs::canonicalize(&root).unwrap();
-        let (tmp, named) = (real.join("ckpt.checkpoint-tmp"), real.join("ckpt"));
-
-        let s = cutfs::watch(&[&root]);
-        db.checkpoint(&dest).unwrap();
-        let total = s.steps();
-        let steps: Vec<(String, PathBuf)> = s
-            .trail()
-            .iter()
-            .filter(|l| l.starts_with('s'))
-            .map(|l| {
-                let mut w = l.splitn(4, ' ').skip(2);
-                (w.next().unwrap().into(), w.next().unwrap().into())
-            })
-            .collect();
-        let mut from = 0;
-        for (what, p) in [
-            ("write", tmp.join("manifest")),
-            ("fdatasync", tmp.join("manifest")),
-            ("fsync", tmp.clone()),
-            ("rename", named.clone()),
-            ("fsync", real.clone()),
-        ] {
-            let at = steps[from..]
-                .iter()
-                .position(|(w, q)| w.ends_with(what) && *q == p)
-                .unwrap_or_else(|| panic!("{form}: no {what} of {p:?} past {from}: {steps:?}"));
-            from += at + 1;
-        }
-        assert!(
-            !steps[from..]
-                .iter()
-                .any(|(_, p)| p.starts_with(&tmp) || p.starts_with(&named)),
-            "{form}: the checkpoint did something after its parent's sync: {steps:?}"
-        );
-        drop(s);
-
-        let whole = |ck: &Path| -> bool {
-            let ck = Db::open(ck, opts.clone())
-                .unwrap_or_else(|e| panic!("{form}: the checkpoint does not open: {e}"));
-            (0..37).map(|k| read_vec(&ck, &key(k))).collect::<Vec<_>>() == want
-        };
-        let mut absent = 0;
-        for at in 1..=total + 1 {
-            for mode in [Mode::Drop, Mode::Tear(at * 131), Mode::Tear(at * 131 + 1)] {
-                std::fs::remove_dir_all(&dest).unwrap();
-                sync_dir(&root);
-                // The store stays open beside the state laid, which is
-                // read under a name of its own.
-                let s = cutfs::watch(&[&root]);
-                s.cut_at(at);
-                db.checkpoint(&dest).unwrap();
-                let returned = !s.taken();
-                assert_eq!(returned, at > total, "{form}: {total} steps, cut at {at}");
-                s.cut_now();
-                let laid = scratch(&format!("ckpt-laid-{form}"));
-                s.restore_into(mode, &laid);
-                drop(s);
-                let ck = laid.join("ckpt");
-                if ck.exists() {
-                    assert!(whole(&ck), "{form}: cut before step {at}, {mode:?}");
-                } else {
-                    assert!(!returned, "{form}: {mode:?}: gone after its return");
-                    absent += 1;
-                }
-                let _ = std::fs::remove_dir_all(&laid);
-            }
-        }
-        assert!(absent > 0, "{form}: premise: a cut before the name");
-        drop(db);
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }
 
 /// Two parties sync a run's file -- the writer, for a commit its policy

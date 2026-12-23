@@ -212,6 +212,138 @@ fn a_cut_pass_leaves_a_frozen_tables_writes_owed_with_nothing_new_to_read() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The bounds a landing leaves (`TableBounds::keep_last`): the last bases',
+/// at the front and none past them, and nothing to keep where the snapshot
+/// has more bases than were walked.
+#[test]
+fn a_landing_moves_the_bases_bounds_it_keeps_to_the_front() {
+    let run = |n: u32| {
+        std::sync::Arc::new(SnapBounds {
+            at: vec![0, n],
+            cuts: Box::new([]),
+            ready: Box::new([]),
+        })
+    };
+    let of = |ns: &[u32]| {
+        let mut bases: [Option<std::sync::Arc<SnapBounds>>; MAX_FROZEN] = Default::default();
+        for (b, &n) in bases.iter_mut().zip(ns) {
+            *b = Some(run(n));
+        }
+        TableBounds {
+            live: run(0),
+            bases,
+        }
+    };
+    let left = |t: &TableBounds| -> Vec<Option<usize>> {
+        t.bases
+            .iter()
+            .map(|b| b.as_ref().map(|b| b.over(0)))
+            .collect()
+    };
+    let mut t = of(&[1, 2]);
+    assert!(t.keep_last(1));
+    let mut want = vec![None; MAX_FROZEN];
+    want[0] = Some(2);
+    assert_eq!(left(&t), want);
+    assert!(!t.keep_last(2), "a snapshot of more bases");
+    assert!(t.keep_last(0));
+    assert_eq!(left(&t), vec![None; MAX_FROZEN]);
+}
+
+/// A store of one partition with its tables made and called complete, and a
+/// handle to publish for.
+fn whole_tables(name: &str) -> (std::path::PathBuf, Db, Reader) {
+    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..1000 {
+        db.put(format!("k{k:05}").as_bytes(), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    scan_and_commit(&mut db);
+    (d, db, h)
+}
+
+/// A scan and the commit after it, whose pass fills.
+fn scan_and_commit(db: &mut Db) {
+    db.scan(b"", 1, |_: &[u8], _: &[u8]| ()).unwrap();
+    db.put(b"k00500", b"new");
+    db.commit().unwrap();
+    assert!(db.forms_tables_complete(), "the premise: a whole fill");
+}
+
+/// A block marked and then clean -- a merge folded what was over it -- is not
+/// marked in the state a freeze makes, where a handle takes it as clean.
+#[test]
+fn a_freeze_forgets_the_blocks_that_were_marked() {
+    let (d, mut db, h) = whole_tables("unmarked");
+    {
+        let _in = db.r.entered();
+        let tables = db.r.fs().tables.borrow();
+        let mut held = tables[0].borrow_mut();
+        let t = held.as_mut().unwrap();
+        // The last block, which neither the scan nor the write below meets.
+        let last = 999 / CACHE_BLOCK;
+        assert!(last > 500 / CACHE_BLOCK, "the premise: not the write's");
+        assert!(t.slots[last].is_none(), "the premise: a clean block");
+        t.marked[last] = true;
+    }
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    scan_and_commit(&mut db);
+    assert!(h.canonical_forms().3);
+    assert_eq!(h.published_kind(b"k00999"), None);
+    db.hold_seal_landing(false);
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The checks on an empty slot fire on what they are for: a block whose keys
+/// a complete table's state publishes nothing for (`check_empty_slots`), and
+/// a block called clean by a table without its bounds
+/// (`BlockTable::overlaid`). Both are a checked build's alone.
+#[cfg(debug_assertions)]
+#[test]
+fn an_empty_slot_over_keys_fails_the_check() {
+    let (d, db, h) = whole_tables("unvouched");
+    let caught = |f: &dyn Fn()| -> String {
+        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+        match e.downcast::<String>() {
+            Ok(s) => *s,
+            Err(e) => (*e.downcast::<&str>().unwrap()).to_string(),
+        }
+    };
+    let _in = db.r.entered();
+    let st = db.r.state();
+    db.r.check_published(st, 0);
+    let slot = &st.forms[0][500 / CACHE_BLOCK];
+    let was = slot.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
+    assert!(!was.is_null(), "the premise: the block's form");
+    let said = caught(&|| db.r.check_published(st, 0));
+    slot.store(was, AtomicOrdering::Release);
+    assert!(said.contains("nothing published"), "{said}");
+    {
+        let tables = db.r.fs().tables.borrow();
+        let mut held = tables[0].borrow_mut();
+        let t = held.as_mut().unwrap();
+        t.snap_at = std::cell::OnceCell::new();
+        let t = &*t;
+        let said = caught(&|| assert!(!t.overlaid(0)));
+        assert!(said.contains("without the bounds"), "{said}");
+    }
+    drop(_in);
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `BuildCtx::copy_from_deltas`'s: the copy it is about to return.
 pub(super) fn copied_from_deltas(fit: bool, blk: &CachedBlock) {
     let slack = (blk.keys.capacity() - blk.keys.len())
