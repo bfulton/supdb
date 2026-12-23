@@ -24934,7 +24934,7 @@ fn a_scan_inside_a_scans_callback_moves_no_forms() {
         db.put(&key(k), b"1");
     }
     db.commit().unwrap();
-    let value = |k: u32| if k % 16 == 0 { b"1" } else { b"0" };
+    let value = |k: u32| if k.is_multiple_of(16) { b"1" } else { b"0" };
     let scan = |start: u32, n: u32, inside: &mut dyn FnMut()| {
         let mut at = start;
         let mut walk = |k: &[u8], v: &[u8]| {
