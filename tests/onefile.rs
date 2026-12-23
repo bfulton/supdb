@@ -1468,6 +1468,8 @@ fn a_place_holding_another_partitions_keys_is_refused_past_a_torn_slot() {
     // Sealed by the flush alone, so that one merge makes the partitions.
     let with = |key_check: KeyCheck| Options {
         key_check,
+        // The emptied partition stands.
+        join_partitions: false,
         seal_bytes: 8 << 20,
         ..small(false)
     };

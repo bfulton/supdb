@@ -185,6 +185,7 @@ src/db.rs	Hold::<item>	impl of a seam or encryption type	code	1	R4	impl MergeRes
 src/db.rs	Hold::<item>	pager	code	1	R4	impl MergeRest for &pager::Hold
 src/db.rs	Hold::open_input	vault::stream	code	1	stays	the hold opens a merge's input beside the store's cache where the merge asks it to (MergeRest::open_input, Options::merge_streams_inputs): a plain store's NoRest maps it
 src/db.rs	Maint::answer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::link_over_former	vault::one_name	code	1	stays	a link refused for a file at its name asks whether a live segment's name is that one in the directory, before it takes the file for one whose unlink failed
 src/db.rs	Maint::promotion_names	vault::one_name	code	1	stays	a promotion asks whether a segment's new name and its old one are one name in the directory, two past what a directory takes whose short forms collide, before it links anything
 src/db.rs	LifeJob::on_thread	vault::Counted	code	1	stays	a counted thread's count is held on the thread with the door's guard beside it, the type the door hands back for it
 src/db.rs	LifeJob::on_thread	vault::counted	code	1	stays	a thread a crash waits for says so to the door at its start, which asks every thread of the store's at a file for it
