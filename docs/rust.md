@@ -145,6 +145,13 @@ would cost every read: a copy of the bytes in place of the mapping, or a
 handler of the process's signals, which are the host's and not a
 library's to take.
 
+A store grows by adding partitions of `Options::partition_bytes`, 64 MiB by
+default. Each takes two of the process's memory mappings, and a third while it
+has a second layout, so Linux's default of 65,530 a process
+(`vm.max_map_count`) is reached between one and two TiB. Past it a `flush` or
+a `close` answers an error, and nothing committed is lost. Raise the setting,
+or the partitions' size, before that.
+
 ## Errors
 
 Every call answers with `supdb::Error`, whose `kind()` is what a program

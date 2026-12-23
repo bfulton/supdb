@@ -632,6 +632,10 @@ commit named with it, which `git fetch origin
 
 ### Performance past memory
 
+- **One mapping a segment.** A segment's ordered index is a file and a mapping
+  of its own, so a store meets the kernel's limit on mappings at half the
+  segments it could hold. Done when a segment and its index take one mapping, or
+  a store of 65,000 segments takes writes.
 - **The writer's reads in the census.** No arm differs from the default in
   `zpages_writer_census` alone. Done when one does and the A and F mixes are
   priced with it.

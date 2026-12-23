@@ -61,7 +61,7 @@ It departs from a textbook LSM-tree in five ways, each known from elsewhere.
 
 What this engine adds to them is choosing its partitions' layout while it runs,
 from the faults it measures, keeping the original beside the second layout, and
-pricing the switch by [ski rental](https://doi.org/10.1007/BF01762111). The
+pricing the switch by [ski rental](https://arxiv.org/abs/2002.05808). The
 nearest work is in [Related systems](#related-systems).
 
 The store pays in bytes on disk and in code. Every quantity the design is
@@ -123,14 +123,18 @@ takes a returned commit under `Explicit` only.
 **Limits.** A key is at most 65,535 bytes (`MAX_KEY_LEN`), and a value is a
 little under 4 GiB (`MAX_VALUE_LEN`); a longer one is refused at the write.
 One segment's index records are bounded at 4 GiB (`flatindex::MAX_RECS`),
-and a merge cuts its output below that. The store as a whole has no fixed
-size limit: it grows by adding partitions. The browser's reader refuses an
+and a merge cuts its output below that. The browser's reader refuses an
 object of 4 GiB or more. One process has a store open at a time.
+
+The store grows by adding partitions. Each takes two of the process's memory
+mappings, and a third while it has a second layout, so Linux's default of
+65,530 a process (`vm.max_map_count`) is reached between one and two TiB. Past
+it a `flush` or a `close` answers an error, and nothing committed is lost.
+Raise the setting, or `Options::partition_bytes`, before that.
 
 **Platforms.** The engine runs on little-endian Unix. The checks run it on
 Linux on x86-64 and arm64, and on macOS on arm64. Choosing a layout at run
-time, and both ways of encrypting a live store, need Linux. The reader alone
-also builds for `wasm32`.
+time, and both ways of encrypting a live store, need Linux.
 
 ## A store on disk
 
@@ -632,10 +636,7 @@ A magic moves only when an older reader would misread the file.
 Nearest to choosing one at run time:
 
 - [H2O](https://doi.org/10.1145/2588555.2610502) (Alagiannis et al., SIGMOD
-  2014) picks row, column and column-group layouts from the queries it sees;
-  [Proteus](https://doi.org/10.1145/3514221.3517834) (Abebe et al., SIGMOD
-  2022) does so in a distributed database for mixed workloads. A form holds the
-  same whole records.
+  2014) picks row, column and column-group layouts from the queries it sees.
 - [Adaptive Hybrid Indexes](https://doi.org/10.1145/3514221.3526121) (Anneser
   et al., SIGMOD 2022) choose compact or fast encodings within one index, from
   sampled accesses. A form is chosen from faults, and leaves the original.
@@ -650,8 +651,6 @@ fences. [REMIX](https://www.usenix.org/conference/fast21/presentation/zhong)
 block cache keeps merged copies of what scans read.
 
 ## The source by file
-
-The browser reader is under `web/` and the suite under `bench/`.
 
 | file | what it holds |
 |---|---|
