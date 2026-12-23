@@ -1527,6 +1527,15 @@ fn rd_usize(b: &[u8], at: usize) -> Option<usize> {
     usize::try_from(rd_u64(b, at)?).ok()
 }
 
+/// Where in the record region the record a hash slot names lies: the word
+/// under its tag's eight bits. `None` where it does not fit the target's
+/// `usize`, which is a place in no section: cut to 32 bits on wasm32, a
+/// damaged slot named its record still.
+#[inline(always)]
+fn slot_rec(packed: u64) -> Option<usize> {
+    usize::try_from(packed & 0x00ff_ffff_ffff_ffff).ok()
+}
+
 /// What the writer needs to know before it can lay the section out.
 pub struct Plan {
     pub hash_cap: usize,
@@ -3154,8 +3163,8 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
-                if let Some((k, exts, tail, _)) = recs.record(off) {
+                if let Some((k, exts, tail, _)) = slot_rec(packed).and_then(|off| recs.record(off))
+                {
                     if k == key {
                         return Some(match exts {
                             Exts::One(e) => f(std::slice::from_ref(&e), tail),
@@ -3207,7 +3216,7 @@ impl FlatIndex {
                 return Some(None);
             }
             if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
+                let off = slot_rec(packed)?;
                 self.ask_record(recs, off);
                 let c = compact_fixed_tomb_at(recs, off)?;
                 if key_eq(c.key, key) {
@@ -3266,8 +3275,8 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
-                if let Some((k, exts, tail)) = self.record_full(sec, off) {
+                let rec = slot_rec(packed).and_then(|off| self.record_full(sec, off));
+                if let Some((k, exts, tail)) = rec {
                     if k == key {
                         return Some((exts, tail));
                     }
@@ -3447,7 +3456,7 @@ impl FlatIndex {
         recs.record(off).map(|(k, e, t, _)| (k, e, t))
     }
 
-    /// Where in the section a key's hash slot lives, if the key is present.    /// Where in the section a key's hash slot lives, if the key is present.
+    /// Where in the section a key's hash slot lives, if the key is present.
     ///
     /// The one thing an incremental update needs: the address of the word to
     /// store into. Returns the slot's byte offset within the section.
@@ -3463,8 +3472,7 @@ impl FlatIndex {
                 return None;
             }
             if packed >> 56 == tag {
-                let off = (packed & 0x00ff_ffff_ffff_ffff) as usize;
-                if let Some((k, _)) = self.record(sec, off) {
+                if let Some((k, _)) = slot_rec(packed).and_then(|off| self.record(sec, off)) {
                     if k == key {
                         return Some(self.hash.0 + at);
                     }
@@ -4648,7 +4656,7 @@ impl MappedBlocks {
         if rd_u32(sec, 0)? != BLK_MAGIC || rd_u32(sec, 4)? as usize != BLK_ENTRY {
             return None;
         }
-        let n = rd_u64(sec, 8)? as usize;
+        let n = rd_usize(sec, 8)?;
         let bytes = sec.get(BLK_HEADER..BLK_HEADER.checked_add(n.checked_mul(BLK_ENTRY)?)?)?;
         if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<BlockRec>()) {
             return None;
@@ -4665,7 +4673,7 @@ impl MappedBlocks {
         if sec.u32_at(0)? != BLK_MAGIC || sec.u32_at(4)? as usize != BLK_ENTRY {
             return None;
         }
-        let n = sec.u64_at(8)? as usize;
+        let n = usize::try_from(sec.u64_at(8)?).ok()?;
         let end = BLK_HEADER.checked_add(n.checked_mul(BLK_ENTRY)?)?;
         (end <= sec.size()).then_some(MappedBlocks { off: BLK_HEADER, n })
     }

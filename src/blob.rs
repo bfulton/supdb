@@ -2276,11 +2276,12 @@ impl<B: Bytes> Blob<B> {
         Ok(v)
     }
 
-    fn plan_key(&self, key: &[u8], out: &mut Vec<(u64, u64)>) -> Result<()> {
-        let Some(exts) = self.lookup(key) else {
-            return Ok(());
-        };
-        self.plan_exts(&exts, out)
+    fn plan_key(&self, key: &[u8], out: &mut Vec<(u64, u64)>) -> crate::Result<()> {
+        self.with_key(key, &mut |exts, _| {
+            self.plan_exts(exts, out)?;
+            Ok(0)
+        })?;
+        Ok(())
     }
 
     /// The data ranges these extents reach: every block a non-inline one
@@ -2697,6 +2698,22 @@ impl<B: Bytes> Blob<B> {
 
     // ------------------------------------------------------------ the API --
 
+    /// What `f` answers over a key's extents and its record's tail, `None`
+    /// for a key that is not there, and damage where the key's record does
+    /// not read. One function for the calls no store's read path makes, and
+    /// not one a caller, whose copies of the probe the browser's module
+    /// would carry.
+    fn with_key(&self, key: &[u8], f: &mut OverExts<'_>) -> crate::Result<Option<u64>> {
+        indexed!(
+            self,
+            |sec, idx| idx.with_lookup_or(sec, key, idx.key_hash().hash(key), f, || {
+                Some(unread_record())
+            }),
+            None
+        )
+        .transpose()
+    }
+
     /// Visit every value of a key, in append order. Returns how many.
     ///
     /// Note the return: the number of *values*. `store::Reader::read_all`
@@ -2897,19 +2914,32 @@ impl<B: Bytes> Blob<B> {
     /// bytes; anything else falls back to decoding both lists, so the
     /// answer is right either way and only the speed differs.
     pub fn intersect_fixed(&self, a: &[u8], b: &[u8], width: usize) -> crate::Result<u64> {
-        let (Some((ea, ta)), Some((eb, tb))) = (self.lookup_full(a), self.lookup_full(b)) else {
-            return Ok(0);
-        };
+        let both = self.with_key(a, &mut |ea, ta| {
+            let n = self.with_key(b, &mut |eb, tb| {
+                self.intersect_exts((ea, ta), (eb, tb), width)
+            })?;
+            Ok(n.unwrap_or(0))
+        })?;
+        Ok(both.unwrap_or(0))
+    }
+
+    /// `intersect_fixed` over the two keys' extents and tails.
+    fn intersect_exts(
+        &self,
+        (ea, ta): (&[Ext], &[u8]),
+        (eb, tb): (&[Ext], &[u8]),
+        width: usize,
+    ) -> crate::Result<u64> {
         let (ra, rb) = match (
             width,
-            self.fixed_runs(&ea, ta, width)?,
-            self.fixed_runs(&eb, tb, width)?,
+            self.fixed_runs(ea, ta, width)?,
+            self.fixed_runs(eb, tb, width)?,
         ) {
             (w, Some(ra), Some(rb)) if w > 0 => (ra, rb),
             _ => {
                 let (mut va, mut vb) = (Vec::new(), Vec::new());
-                self.read_exts(&ea, ta, |v| va.push(v.to_vec()))?;
-                self.read_exts(&eb, tb, |v| vb.push(v.to_vec()))?;
+                self.read_exts(ea, ta, |v| va.push(v.to_vec()))?;
+                self.read_exts(eb, tb, |v| vb.push(v.to_vec()))?;
                 let (mut i, mut j, mut n) = (0, 0, 0u64);
                 while i < va.len() && j < vb.len() {
                     match va[i].cmp(&vb[j]) {
@@ -3023,19 +3053,19 @@ impl<B: Bytes> Blob<B> {
     /// does not skip the cache lines it sits in. The count moved into the
     /// extent record with format v5, for four bytes an extent.
     pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
-        let Some(exts) = self.lookup(key) else {
-            return Ok(0);
-        };
-        Ok(exts.iter().map(|e| u64::from(e.records())).sum())
+        let n = self.with_key(key, &mut |exts, _| Ok(values_in(exts)))?;
+        Ok(n.unwrap_or(0))
     }
 
     /// `count` for a key whose index hash (`Blob::key_hash`) the
     /// caller has taken.
     pub fn count_hashed(&self, key: &[u8], h: u64) -> crate::Result<u64> {
-        let Some(exts) = self.lookup_hashed(key, h) else {
-            return Ok(0);
+        let Some((sec, idx)) = self.flat() else {
+            return self.count(key);
         };
-        Ok(exts.iter().map(|e| u64::from(e.records())).sum())
+        let count = |exts: &[Ext], _: &[u8]| Ok(values_in(exts));
+        idx.with_lookup_or(sec, key, h, count, || Some(unread_record()))
+            .unwrap_or(Ok(0))
     }
 
     /// Stored bytes under a key: value payload *plus* the varint length
@@ -3054,6 +3084,9 @@ impl<B: Bytes> Blob<B> {
     /// prefix too, and conflating the two is how `value_bytes` was wrong in
     /// the first version of this file -- one value of three bytes measured
     /// four. `tests/blob.rs` caught it.
+    ///
+    /// Zero for a key that is not there, and for one whose record does not
+    /// read, which `count` and `read_all` answer as damage.
     pub fn stored_bytes(&self, key: &[u8]) -> u64 {
         self.lookup(key)
             .map(|exts| exts.iter().map(|e| e.len as u64).sum())
@@ -3069,11 +3102,15 @@ impl<B: Bytes> Blob<B> {
     /// one with as many values.
     pub fn count_fixed(&self, key: &[u8], width: u32) -> Option<u64> {
         let stride = width as u64 + varint_len(width as u64);
-        match self.lookup(key) {
-            Some(exts) => fixed_count(&exts, stride, width as u64),
-            // A key that is not there holds no values, which is a count.
-            None => Some(0),
-        }
+        // A key that is not there holds no values, which is a count.
+        let mut n = Some(0);
+        self.with_key(key, &mut |exts, _| {
+            n = fixed_count(exts, stride, width as u64);
+            Ok(0)
+        })
+        // Its record does not read, which `count` answers as damage.
+        .ok()?;
+        n
     }
 
     /// Walk the dictionary in key order from `from`, with each key's value
@@ -3995,11 +4032,19 @@ fn round_to_pieces(v: &mut [(u64, u64)], sec_off: u64, hdr: &flatindex::Header) 
     }
 }
 
-/// What a point read answers at a slot of its key's tag whose record does
-/// not read: the key may be the one there.
+/// What `Blob::with_key` asks over a key's extents and its record's tail.
+type OverExts<'f> = dyn FnMut(&[Ext], &[u8]) -> crate::Result<u64> + 'f;
+
+/// The values the extents of one record hold.
+fn values_in(exts: &[Ext]) -> u64 {
+    exts.iter().map(|e| u64::from(e.records())).sum()
+}
+
+/// What a call that names a key answers at a slot of its key's tag whose
+/// record does not read: the key may be the one there.
 #[cold]
 #[inline(never)]
-fn unread_record() -> crate::Result<u64> {
+fn unread_record<R>() -> crate::Result<R> {
     Err(corrupt("a key's record does not read").into())
 }
 

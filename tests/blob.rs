@@ -51,6 +51,11 @@ fn build_opts(
 ) -> Vec<(Vec<u8>, Vec<Vec<u8>>)> {
     let opts = SegmentOptions {
         compact_records: compact,
+        // Pinned, so that which keys' probes cross which slots is the same
+        // at every run: a slot whose record does not read is damage to every
+        // key of its tag that comes to it, and a drawn seed made that a
+        // second key's now and then.
+        seed: Some(supdb::flatindex::Seed::from_words([1, 2])),
         ..SegmentOptions::default()
     };
     let mut w = SegmentWriter::create(path, &opts).expect("create");
@@ -766,9 +771,10 @@ fn a_rank_whose_record_does_not_read_is_damage_and_not_no_values() {
     read(&piece, &want, rank);
 }
 
-/// A key whose record the index names and no read parses is damage to a
-/// point read, and not a key that is not there: over a section whole and by
-/// the piece, in both forms of a record. The keys beside it read.
+/// A key whose record the index names and no read parses is damage to every
+/// call that names the key and can say so, and not a key that is not there:
+/// over a section whole and by the piece, in both forms of a record. The
+/// keys beside it read.
 #[test]
 fn a_key_whose_record_does_not_read_is_damage_to_a_point_read() {
     for compact in [false, true] {
@@ -813,7 +819,48 @@ fn a_key_whose_record_does_not_read_is_damage_to_a_point_read() {
                         }
                     }
                 }
+                let n = values.len() as u64;
+                let other: &[u8] = &want[0].0;
+                let answers = [
+                    ("count", blob.count(key), n),
+                    ("count_hashed", blob.count_hashed(key, h), n),
+                    ("intersect", blob.intersect_fixed(key, key, 4), n),
+                    (
+                        "intersect",
+                        blob.intersect_fixed(key, other, 4),
+                        u64::from(r == 0),
+                    ),
+                    (
+                        "intersect",
+                        blob.intersect_fixed(other, key, 4),
+                        u64::from(r == 0),
+                    ),
+                    // Beside a key that is not there, no other is read.
+                    ("intersect", blob.intersect_fixed(b"none", key, 4), 0),
+                ];
+                let last = answers.len() - 1;
+                for (i, (call, answer, n)) in answers.into_iter().enumerate() {
+                    match answer {
+                        Ok(got) => assert!((r != rank || i == last) && got == n, "{call} {r}"),
+                        Err(e) => {
+                            assert!(r == rank && i != last, "{call} of rank {r}: {e}");
+                            assert!(e.to_string().contains("does not read"), "{call}: {e}");
+                        }
+                    }
+                }
+                assert_eq!(blob.ranges_for(key).is_err(), r == rank, "a plan of {r}");
+                assert_eq!(blob.ranges_for_many(&[other, key]).is_err(), r == rank);
+                // No width it could say, and no error it has: no answer.
+                let fixed = blob.count_fixed(key, 5);
+                assert!(
+                    fixed.is_none_or(|got| r != rank && got == n),
+                    "{r}: {fixed:?}"
+                );
+                assert_eq!(blob.stored_bytes(key) == 0, r == rank);
             }
+            assert_eq!(blob.count_fixed(b"none", 5), Some(0));
+            assert_eq!(blob.count(b"none").expect("no key"), 0);
+            assert_eq!(blob.ranges_for(b"none").expect("no key"), []);
         }
         let whole = Blob::open_with(VecBytes(bytes.clone()), opts).expect("open whole");
         read(&whole, &want, rank);
@@ -2681,12 +2728,26 @@ impl KeyRead for supdb::SparseBlob<VecBytes> {
     }
 }
 
-/// The three readers over one file.
-fn three_readers(path: &Path) -> Option<[Box<dyn KeyRead>; 3]> {
+impl KeyRead for Blob<Piecewise> {
+    fn name(&self) -> &'static str {
+        "by the piece"
+    }
+    fn values(&self, key: &[u8], f: &mut dyn FnMut(&[u8])) -> supdb::Result<u64> {
+        self.read_all(key, common::vf(f))
+    }
+    fn walk(&self, from: &[u8], f: &mut dyn FnMut(&[u8], &[u8])) -> supdb::Result<()> {
+        self.scan(from, usize::MAX, common::kv(f)).map(|_| ())
+    }
+}
+
+/// The three readers over one file, and the first again over a source that
+/// lends its sections by the piece, as a store's under a cipher does.
+fn three_readers(path: &Path) -> Option<[Box<dyn KeyRead>; 4]> {
     let raw = std::fs::read(path).unwrap();
     Some([
         Box::new(Blob::open(unsafe { MmapBytes::open(path) }.expect("map")).ok()?),
         Box::new(Blob::open(Copying(raw.clone())).ok()?),
+        Box::new(Blob::open(Piecewise::new(raw.clone(), 4096)).ok()?),
         Box::new(supdb::SparseBlob::open(VecBytes(raw)).ok()?),
     ])
 }
@@ -3262,6 +3323,8 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
     };
     let check = |bytes: &[u8], what: &str| check_of(&want, bytes, what);
     assert_eq!(check(&raw, "as written"), 0);
+    // How many readers each key is read through.
+    const KINDS: usize = 4;
 
     // The two lengths that made stored bytes a value.
     let block = u64_at(entry(0));
@@ -3276,14 +3339,22 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
         bytes[entry(0) + 12..entry(0) + 16].copy_from_slice(&len.to_le_bytes());
         assert_eq!(
             check(&bytes, &format!("a length of {len}")),
-            12,
+            4 * KINDS,
             "the block's four keys, through each reader"
         );
     }
+    // An entry an earlier build wrote says nothing of itself (`ENTRY_SUM`).
+    // Its chunked block with the length it is stored in is no plain one.
+    let mut bytes = raw.clone();
+    bytes[entry(0) + 24] &= !8;
+    assert_ne!(bytes, raw, "premise: the entry has its checksum's flag");
+    assert_eq!(check(&bytes, "an earlier build's entry"), 0);
+    bytes[entry(0) + 12..entry(0) + 16].copy_from_slice(&stored.to_le_bytes());
+    assert_eq!(check(&bytes, "an earlier build's, damaged"), 4 * KINDS);
     // A length that made a plain block the stream it holds.
     let mut bytes = raw.clone();
     bytes[entry(4) + 12..entry(4) + 16].copy_from_slice(&(text.len() as u32).to_le_bytes());
-    assert_eq!(check(&bytes, "a plain block's length"), 3);
+    assert_eq!(check(&bytes, "a plain block's length"), KINDS);
     for i in 0..5 {
         // The reserve word (bytes 16 to 20) says nothing to a reader.
         for bit in (0..32 * 8).filter(|b| !(128..160).contains(b)) {
@@ -3304,7 +3375,7 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
     let len = u32_at(&raw, entry(2) + 12) as usize;
     let decoded = lz4_flex::block::decompress(stored, len).expect("it decodes");
     assert_eq!(decoded.len(), len);
-    assert_eq!(check(&bytes, "a byte of a stream"), 3);
+    assert_eq!(check(&bytes, "a byte of a stream"), KINDS);
 
     // A stream whose block's length is one bit from its stored length: with
     // that bit changed the entry is a plain block's, and the block's own

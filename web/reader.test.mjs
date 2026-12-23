@@ -108,6 +108,58 @@ for (const [bytes, opts] of [segment, bare].flatMap((b) =>
   r.close();
 }
 
+// A slot of the hash index with a bit past the thirty-second set in where it
+// says its record lies, under the section's own checksums: no record is
+// there, for a module whose words are 32 bits as for any reader.
+{
+  const crc32c = (bytes) => {
+    let c = ~0;
+    for (const b of bytes) {
+      c ^= b;
+      for (let i = 0; i < 8; i++) c = (c >>> 1) ^ (c & 1 ? 0x82f63b78 : 0);
+    }
+    return ~c >>> 0;
+  };
+  const bytes = segment.slice();
+  const view = new DataView(bytes.buffer);
+  const word = (at) => Number(view.getBigUint64(at, true));
+  const slot = word(24) ? 0 : 512;
+  const [at, len] = [word(slot + 24), word(slot + 32)];
+  const [cap, hash, end, shift] = [64, 72, 160, 168].map((w) => word(at + w));
+  // The row over the section, a word a piece of the file.
+  const sums = (put) => {
+    const piece = 2 ** shift;
+    let n = 0;
+    for (let a = at; a < at + end; a = Math.min((Math.floor(a / piece) + 1) * piece, at + end)) {
+      const b = Math.min((Math.floor(a / piece) + 1) * piece, at + end);
+      put(at + end + 4 * n++, crc32c(bytes.subarray(a, b)));
+    }
+    assert.ok(end + 4 * n <= len);
+  };
+  sums((p, sum) => assert.equal(view.getUint32(p, true), sum, "the row is as the test takes it"));
+  let slots = 0;
+  for (let i = 0; i < cap; i++) {
+    const p = at + hash + 8 * i;
+    if (view.getBigUint64(p, true) === 0n) continue;
+    assert.equal(bytes[p + 4], 0);
+    bytes[p + 4] = 1;
+    slots += 1;
+  }
+  assert.equal(slots, memory.keys);
+  sums((p, sum) => view.setUint32(p, sum, true));
+  const r = await openMemory(wasm, bytes);
+  for (const read of [
+    () => r.count(LONG),
+    () => r.lookup(LONG),
+    () => r.readConcat(LONG),
+    () => r.planRanges([LONG]),
+  ]) {
+    assert.throws(read, (e) => e.kind === "Damaged" && /does not read/.test(e.message), `${read}`);
+  }
+  assert.equal(r.countFixed(LONG, 4), null);
+  r.close();
+}
+
 // A file in OPFS cut under its reader: the short read is told too.
 {
   let cut = false;
