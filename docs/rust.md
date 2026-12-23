@@ -147,7 +147,12 @@ back while the read is under way.
   file cut short or its end zeroed, reads as the end as well: the open answers
   `Ok` without those commits, acknowledged ones among them, since nothing left on
   the disk says they were there.
-- All of this holds for the log and for the file an ordered load writes.
+- Both hold for the log and for the file an ordered load writes.
+- The manifest's second slot is there for a slot torn by a crash, and is no second
+  copy against damage. Where the newer slot is damaged later, the open takes the
+  older one while every segment and log file it needs still stands. Once a merge
+  has folded one of those segments away, or the store has retired one of those
+  log files, the open is refused, with the directory as found.
 - A store's data blocks and key index are checksummed: a damaged key index fails
   the open, and a damaged block fails the read that reaches it.
 

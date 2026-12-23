@@ -217,7 +217,7 @@ found. `tests/cipher.rs` and the `vault` module's tests hold each row.
 | a byte of a form file | the form goes out of service, and reads go to the segment |
 | an index, or another segment, put under a segment's name | its first chunk fails its check |
 | a segment put under its index's name | the check fails, and the index is made again |
-| a byte of the newer manifest slot | the `open` takes the older slot, as after a torn write, or is refused where the log no longer reaches back to it |
+| a byte of the newer manifest slot | the `open` takes the older slot, as after a torn write, or is refused where [a file it needs is gone](rust.md#damage) |
 | a slot's version byte, raised | the `open` is refused, as of a newer release's store |
 | a byte of a log record the newest slot covers | nothing: the slot says the place in the log where what it covers ends, and the `open` reads nothing before it |
 | a byte of a log record past that, which a page's header names as durable | the `open` is refused |
