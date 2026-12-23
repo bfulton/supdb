@@ -578,13 +578,13 @@ def perf(a, sample=run, pause=time.sleep):
         print(f"{word:11} {test}  second sitting, {time.time() - at:.0f} s: {cells or 'level'}", flush=True)
 
     for n, test in enumerate(tests):
-        # The last test that may fit is run on, whatever its first run said.
+        # A test is passed over for one that may fit, and never for none.
         others = lambda: any(lengths.fits(t) for t in tests[n + 1 :])
         while owed and time.time() - owed[0][0] >= a.gap:
             sit_again()
         if over():
             break
-        if not lengths.fits(test):
+        if not lengths.fits(test) and others():
             passed.append(test)
             continue
         at = time.time()
@@ -659,7 +659,12 @@ def perf(a, sample=run, pause=time.sleep):
     if not done:
         print("perf: judged nothing: no test had its verdict", file=sys.stderr)
         return 2
-    return 1 if slower else 0
+    if slower:
+        return 1
+    # Last, so that a green run is read by what it judged.
+    judged_all = len(done) - len({t for t, _, _ in unsettled})
+    print(f"perf: green: {judged_all} of {len(tests)} tests had a verdict")
+    return 0
 
 
 def collect(a):
@@ -1020,6 +1025,19 @@ def self_test():
         # Where nothing that waits may fit, the one begun is run on.
         code, said, over, ran = timed([longest, wide], 300, lasts)
         assert code == 2 and not over and ran == {longest: 6} and "judged nothing" in said, (said, ran)
+        # Nor is the last test turned away by a smaller size's length: it may be
+        # quicker, and nothing else waits for the clock.
+        lasts = lambda arm, name, size: 50 if size == "100000" else 1
+        code, said, over, ran = timed([longest, short, wide], 300, lasts)
+        assert code == 0 and over == [longest] and ran[wide] == first, (said, ran)
+        # A green run's last line is how many tests had a verdict, of all: one
+        # passed over had none, nor one a rate of which did not settle.
+        assert said.rstrip().endswith("\nperf: green: 2 of 3 tests had a verdict"), said
+        wild = lambda *_: {"scan ops_per_s": [rng.gauss(0.0, 0.5)]}
+        by_name = lambda bins, test, cpu, i: wild() if ":scan:" in test else level()
+        code, said = go(a, b, short, longest, sample=by_name)
+        assert code == 0 and "not ruled out: supdb:scan:10000" in said, said
+        assert said.rstrip().endswith("\nperf: green: 1 of 2 tests had a verdict"), said
         # A smaller size of a pass says nothing against a larger's being short,
         # and a larger size's length nothing of a smaller one's.
         small = "supdb:lag:10000"
