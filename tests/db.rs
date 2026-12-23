@@ -26319,6 +26319,65 @@ fn a_landing_leaves_its_pieces_bounds_where_no_table_stands_to_read_them() {
     }
 }
 
+/// A read of several walks under `Isolation::Dirty` keeps every key
+/// committed before it began, where the last write before it was a put made
+/// in place (`Options::put_in_place`) over the oldest value of the live
+/// table and its callback writes to the store.
+#[test]
+fn a_dirty_read_after_a_put_in_place_keeps_the_keys_put_before_it() {
+    const N: u32 = 3000;
+    let key = |i: u32| format!("k{i:05}").into_bytes();
+    let d = scratch("put-in-place-dirty");
+    let mut db = Db::create(
+        &d,
+        Options {
+            sync: supdb::SyncPolicy::Explicit,
+            put_in_place: true,
+            upkeep: supdb::Upkeep::Inline,
+            scan_block_cache: false,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    for i in 0..N {
+        db.put(&key(i), b"first");
+    }
+    db.commit().unwrap();
+    let before = db.puts_in_place();
+    db.put(&key(0), b"again");
+    db.commit().unwrap();
+    assert_eq!(db.puts_in_place(), before + 1, "the premise: in place");
+    let r = db.reader().unwrap();
+    r.set_isolation(supdb::Isolation::Dirty);
+    for what in ["range", "prefix", "cursor"] {
+        let mut n = 0;
+        let mut see = |k: &[u8], v: &[u8]| {
+            assert_eq!(k, key(n), "{what}");
+            assert_eq!(v, if n == 0 { b"again" } else { b"first" }, "{what}");
+            if n == 0 {
+                db.put(format!("z{what}").as_bytes(), b"later");
+            }
+            n += 1;
+        };
+        match what {
+            "range" => r.scan_range(b"k", b"l", usize::MAX, kv(&mut see)).map(drop),
+            "prefix" => r.scan_prefix(b"k", usize::MAX, kv(&mut see)).map(drop),
+            _ => {
+                let mut c = r.cursor(b"k", N as usize);
+                while let Some((k, v)) = c.next_value().unwrap() {
+                    see(k, v);
+                }
+                Ok(())
+            }
+        }
+        .unwrap();
+        assert_eq!(n, N, "{what}: every key committed before it");
+    }
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store whose puts overwrite in place (`Options::put_in_place`) answers
 /// the last put of every key, by point read and by scan, while its puts
 /// overwrite and append in turn, across the seals its writes make and a

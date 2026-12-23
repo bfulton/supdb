@@ -4932,19 +4932,27 @@ impl MemTable {
     /// The log's length, the entries and the watermark as they stand, for a
     /// reader no commit bounds (`Reader::since`): `staged_at` for one that is
     /// not the writer, whose arena's tail is its own, so the watermark is
-    /// taken past the newest chunk of the last entry the log names. An entry
+    /// taken past the newest chunk of the last entry the log names, and no
+    /// lower than the last commit's: a put made in place
+    /// (`Options::put_in_place`) is the log's last entry over a chunk that
+    /// may be the table's oldest, and is made only where all that stands
+    /// is committed before a handle reads. An entry
     /// written meanwhile may be in one of the three and not in another, and
     /// shows no value.
     #[cold]
     #[inline(never)]
     pub(super) fn written_at(&self) -> (usize, usize, u64) {
+        // Before the log, so that a commit made between the two is of entries
+        // the log's length may leave out and never the reverse.
+        let (_, _, committed) = self.committed_at();
         let log = self.log_end(usize::MAX);
         let wm = if self.stream || self.shared.is_some() {
             SEE_ALL
         } else if log == 0 {
             0
         } else {
-            MemTable::head(self.entry(self.log_at(log - 1).0)) + 1
+            let last = MemTable::head(self.entry(self.log_at(log - 1).0)) + 1;
+            last.max(committed)
         };
         (log, self.len_written(), wm)
     }
