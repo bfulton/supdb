@@ -1484,8 +1484,8 @@ pub(super) struct Maint {
     /// meets the range answers.
     pub(super) unasked: bool,
     /// A flush or a settle waits for the merges joined now: one that fails
-    /// for want of room is its answer. Joined by anything else, such a merge is
-    /// made again after a while (`failing`) and nobody is told: the commit
+    /// for want of room is its answer. Joined by anything else, such a merge
+    /// is made again after a while (`failing`) and nobody is told: the commit
     /// that would hear of it has lost nothing and can do nothing about it.
     pub(super) waited_for: bool,
     /// Whether every merge joined in this turn of `collect` was one of

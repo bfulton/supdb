@@ -22,10 +22,13 @@ pub(super) fn merge_refusal_named(
 
 /// The system's code where `e` says there was no room for what was asked, on
 /// the device, in a quota or in memory: a failure that may pass by itself.
+/// A failed sync is kept whatever its code, and is none.
 #[cold]
 #[inline(never)]
 pub(super) fn no_room(e: &std::io::Error) -> Option<i32> {
-    crate::error::raw_code(e).filter(|c| [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM].contains(c))
+    crate::error::raw_code(e)
+        .filter(|c| [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM].contains(c))
+        .filter(|_| !vault::is_sync_failure(e))
 }
 
 /// Whether `e` is a writer's refusal of a key section past its limit.

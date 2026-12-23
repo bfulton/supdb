@@ -2052,9 +2052,10 @@ impl Db {
     ///   that is due to be merged, and nothing else due, refuses one commit
     ///   for each seal that lands.
     /// - By no commit, and only by the `settle` or the `flush` that waits
-    ///   for it: a merge that failed for want of room, which the store makes
-    ///   again by itself (`Stats::merges_put_off`); and any merge that
-    ///   opening the store began, or that followed from it.
+    ///   for it: a merge that failed for want of room, which a later
+    ///   seal, scan, `flush` or `settle` makes again
+    ///   (`Stats::merges_put_off`); and any merge that opening the store
+    ///   began, or that followed from it.
     ///
     /// The block cache is upkeep a commit does too, and a failure of that is
     /// no commit's: the read that needs the bytes answers it.

@@ -3555,14 +3555,20 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A store that leaves its merges to the background, every write of a merge's
-/// outputs refused with `code`, and the first call of its commits that
+/// A write of a merge's outputs, a partition's or its index's.
+fn an_output(w: &str, p: &std::path::Path) -> bool {
+    writes_to(w) && (named(p, "par-") || named(p, "ord-"))
+}
+
+/// A store that leaves its merges to the background, each of a merge's calls
+/// that `hits` names refused with `code`, and the first call of its commits that
 /// answers: `None` once a merge was refused and `COMMITS` more were taken.
 /// With it the merges put off since that first refusal, and the seconds.
 fn refused_for_long(
     d: &std::path::Path,
     s: &cutfs::Session,
     code: i32,
+    hits: impl Fn(&str, &std::path::Path) -> bool + Send + 'static,
     publish_in_background: bool,
 ) -> (Db, Option<supdb::Error>, u64, u64) {
     const COMMITS: usize = 400;
@@ -3573,8 +3579,7 @@ fn refused_for_long(
     };
     let mut db = Db::create(d, opts).unwrap();
     s.fault(Box::new(move |w, p| {
-        let out = named(p, "par-") || named(p, "ord-");
-        (out && writes_to(w) && on_a_merge()).then_some(code)
+        (on_a_merge() && hits(w, p)).then_some(code)
     }));
     let faults = s.faults();
     let began = std::time::Instant::now();
@@ -3607,7 +3612,7 @@ fn a_device_that_stays_full_to_the_merges_is_not_asked_at_every_commit() {
     for code in [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM] {
         let d = scratch(&format!("full-for-long-{code}"));
         let s = cutfs::watch(&[&d]);
-        let (mut db, told, put_off, secs) = refused_for_long(&d, &s, code, true);
+        let (mut db, told, put_off, secs) = refused_for_long(&d, &s, code, an_output, true);
         assert!(told.is_none(), "{code}: a commit answered {told:?}");
         eprintln!("full-for-long {code}: {put_off} merges put off, {secs} s");
         assert!(put_off > 0, "{code}: a refused merge is counted");
@@ -3632,7 +3637,7 @@ fn a_device_that_stays_full_to_the_merges_is_not_asked_at_every_commit() {
 fn a_settle_answers_the_merge_it_waits_for_that_found_no_room() {
     let d = scratch("full-settle");
     let s = cutfs::watch(&[&d]);
-    let (mut db, told, _, _) = refused_for_long(&d, &s, libc::ENOSPC, false);
+    let (mut db, told, _, _) = refused_for_long(&d, &s, libc::ENOSPC, an_output, false);
     assert!(told.is_none(), "a commit answered {told:?}");
     db.flush().unwrap();
     let e = db.settle().expect_err("no room, and pieces to merge");
@@ -3646,13 +3651,31 @@ fn a_settle_answers_the_merge_it_waits_for_that_found_no_room() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A merge's sync that finds no room, as where a filesystem allocates late,
+/// is a failed sync, which the store keeps, and no merge put off.
+#[test]
+fn a_merges_sync_that_finds_no_room_is_kept_and_not_put_off() {
+    let d = scratch("full-sync");
+    let s = cutfs::watch(&[&d]);
+    let sync = |w: &str, _: &std::path::Path| w.contains("sync");
+    let (mut db, told, _, _) = refused_for_long(&d, &s, libc::ENOSPC, sync, true);
+    let e = told.expect("a commit answers it");
+    assert!(e.to_string().contains("until it is reopened"), "{e}");
+    let stats = db.stats();
+    assert_eq!((stats.merges_put_off, stats.merge_put_off_for), (0, None));
+    db.commit().expect_err("kept, and answered again");
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A merge's write that fails for anything but room is the next commit's to
 /// tell, and no merge put off.
 #[test]
 fn a_merges_failed_write_is_told_to_a_commit() {
     let d = scratch("merge-eio");
     let s = cutfs::watch(&[&d]);
-    let (db, told, _, _) = refused_for_long(&d, &s, libc::EIO, true);
+    let (db, told, _, _) = refused_for_long(&d, &s, libc::EIO, an_output, true);
     let e = told.expect("a commit answers it");
     assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
     let stats = db.stats();

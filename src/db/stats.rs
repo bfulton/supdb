@@ -623,9 +623,11 @@ pub struct Stats {
     /// The bytes of those merges' inputs.
     pub merge_in_flight_bytes: u64,
     /// Merges that failed for want of room, on the device, in a quota or in
-    /// memory, over the store's life. Nothing is lost by one: the store
-    /// makes it again after a while, and tells a `settle` or a `flush` that
-    /// waited for it and no other call. A program that calls neither learns
+    /// memory, over the store's life. Nothing is lost by one: it is
+    /// made again at a `flush` or a `settle`, or, once a while has passed,
+    /// when a seal or a merge lands or a scan asks, and is told to a
+    /// `settle` or a `flush` that waited for it and to no other call. A
+    /// failed sync is none of these: the store keeps it. A program that calls neither learns
     /// of a full device from this count, or from the next seal or sync the
     /// device refuses, and not from a commit.
     pub merges_put_off: u64,
