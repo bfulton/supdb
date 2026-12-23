@@ -1870,12 +1870,11 @@ pub(super) fn write_reads_closed(closed: &crate::sync::AtomicBool) -> bool {
 }
 
 /// A handle's write of a shared table in flight, from before its pin to
-/// its end, an unwind's included, in its slot's word (`WriteCount`). The
-/// drop leaves the word as the start found it: a write begun inside a
-/// read-modify-write's closure, through its handle, ends inside it.
+/// its end, an unwind's included, in its slot's word (`WriteCount`). No
+/// write of a handle's begins inside another: a read-modify-write's closure
+/// runs once its write has ended.
 pub(super) struct WriteInFlight<'a> {
     word: &'a crate::sync::AtomicBool,
-    was: bool,
 }
 
 /// A handle's write begins: its word set, and then the caller pins and
@@ -1889,9 +1888,12 @@ pub(super) struct WriteInFlight<'a> {
 #[inline(always)]
 pub(super) fn write_begins(word: &crate::sync::AtomicBool) -> WriteInFlight<'_> {
     // The handle's own word: no other thread writes it.
-    let was = word.load(AtomicOrdering::Relaxed);
+    debug_assert!(
+        !word.load(AtomicOrdering::Relaxed),
+        "a write begun inside another of its handle's"
+    );
     word.store(true, AtomicOrdering::Release);
-    WriteInFlight { word, was }
+    WriteInFlight { word }
 }
 
 /// The order a write made inside an operation of its handle's puts between
@@ -1906,7 +1908,7 @@ impl Drop for WriteInFlight<'_> {
     fn drop(&mut self) {
         // A release: what the write stored is seen by a freeze that finds
         // it out.
-        self.word.store(self.was, AtomicOrdering::Release);
+        self.word.store(false, AtomicOrdering::Release);
     }
 }
 

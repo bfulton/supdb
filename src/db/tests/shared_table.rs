@@ -99,19 +99,6 @@ pub(super) fn lean_copied() {
 }
 
 thread_local! {
-    /// A test's: this thread's closures leave their stripe's mark
-    /// standing past their return (`stripe_unmark`), as a change that
-    /// moved a write ahead of the clear would, for the guard at each
-    /// write under the hold (`stripe_writes`) to refuse.
-    static CLEAR_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// A test's seam in `stripe_unmark`; see `CLEAR_LATE`.
-pub(super) fn clear_late() -> bool {
-    CLEAR_LATE.with(|c| c.get())
-}
-
-thread_local! {
     /// A test's: run once by this thread's next shared insert between
     /// claiming its slot and making room for what it lays down
     /// (`MemTable::insert_shared`), for another writer's writes past a
@@ -367,211 +354,36 @@ fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -
     }
 }
 
-/// A write a read-modify-write's closure makes under the hold it runs
-/// inside is refused, and a read there is served the chain as it lies.
-/// In a table that does not rewrite, the stripe a key's entry number
-/// names (`SHARED_STRIPES`) is shared: the key the closure is given and
-/// a key whose number is a stripe's count on are both written under it,
-/// and both writes are refused, kept for the caller's answer with the
-/// words a test holds (`stripe_refusal`); neither key is written; the
-/// reads of both, which take no stripe there, read what they held. In a
-/// table of records each key has its record's lock: the closure's key's
-/// write is refused, and its reads, the lean one and the layered copy,
-/// which wait on the lock, are served the values the closure is given,
-/// on the lean path and on the layered. With the match taken out of the
-/// odd word's branches, each waits for good, and `ends` fails it.
-#[test]
-fn a_closures_write_under_its_own_hold_is_refused_and_its_read_served() {
-    use std::io::ErrorKind;
-    ends("a non-record table's closure", || {
-        let m: &'static MemTable = Box::leak(Box::new(table(16 << 20)));
-        assert!(!m.records && !m.rewrites, "the table this case is for");
-        let mut l = TableLocal::default();
-        let (a, b) = (key(0), key(super::SHARED_STRIPES as u64));
-        for i in 0..=super::SHARED_STRIPES as u64 {
-            let k = key(i);
-            assert!(m
-                .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&k))
-                .unwrap());
-        }
-        let st = m.shared.as_deref().unwrap();
-        let lock = |k: &[u8]| {
-            let (id, e) = m.probe_entry(m.hash(k), k).unwrap();
-            m.key_cells(st, id, e).lock as *const _
-        };
-        assert_eq!(lock(&a), lock(&b), "premise: one stripe for both keys");
-        assert_ne!(lock(&a), lock(&key(1)), "and another for the next");
-        let mut seen = Vec::new();
-        let done = m.rmw_shared(&mut l, None, m.hash(&a), &a, b"second", &mut |old| {
-            let mut wl = TableLocal::default();
-            for k in [a, b] {
-                let w = SharedWrite::Put(b"inside");
-                assert!(!m.write_shared(&mut wl, None, m.hash(&k), &k, w).unwrap());
-                let e = super::stripe_refusal().expect("the refusal kept");
-                assert_eq!(e.kind(), ErrorKind::Deadlock);
-                assert_eq!(e.to_string(), super::STRIPE_HELD);
-                assert!(super::stripe_refusal().is_none(), "answered once");
-            }
-            // Another stripe's key is written beside the hold.
-            let c = key(1);
-            assert!(m
-                .write_shared(&mut wl, None, m.hash(&c), &c, SharedWrite::Put(b"c"))
-                .unwrap());
-            seen.push((old.to_vec(), head_value(m, &a), head_value(m, &b)));
-        });
-        assert!(matches!(done, SharedRmw::Whole(true)));
+/// A layered read-modify-write (`MemTable::rmw_shared`) and the values it
+/// gives.
+fn rmw(m: &MemTable, l: &mut TableLocal, k: &[u8], v: &[u8]) -> (SharedRmw, Vec<Vec<u8>>) {
+    let (mut old, mut got) = (super::OldValues::new(), Vec::new());
+    let done = m.rmw_shared(l, None, m.hash(k), k, v, &mut old);
+    if matches!(done, SharedRmw::Whole(true)) {
         assert_eq!(
-            seen,
-            vec![(a.to_vec(), Some(Some(a.to_vec())), Some(Some(b.to_vec())))]
+            rmw_lock(m, k) & 1,
+            0,
+            "the key free as its values are given"
         );
-        assert_eq!(head_value(m, &a), Some(Some(b"second".to_vec())));
-        assert_eq!(head_value(m, &b), Some(Some(b.to_vec())), "not written");
-        assert_eq!(head_value(m, &key(1)), Some(Some(b"c".to_vec())));
-    });
-    for layered in [false, true] {
-        ends("a table of records' closure", move || {
-            let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
-            assert!(m.records && m.rewrites, "the table this case is for");
-            let mut l = TableLocal::default();
-            let (a, c) = (key(0), key(1));
-            for k in [a, c] {
-                let w = SharedWrite::Put(&[1u8; 100]);
-                assert!(m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap());
-            }
-            let mut seen = Vec::new();
-            let mut give = |old: &[u8]| {
-                assert_eq!(lock_of(m, &a) & 1, 1, "premise: inside the hold");
-                let mut wl = TableLocal::default();
-                let w = SharedWrite::Put(&[3u8; 100]);
-                assert!(!m.write_shared(&mut wl, None, m.hash(&a), &a, w).unwrap());
-                assert_eq!(
-                    super::stripe_refusal().map(|e| e.kind()),
-                    Some(ErrorKind::Deadlock)
-                );
-                assert_eq!(
-                    m.lean_overwrite(&mut wl, m.hash(&a), &a, &[3u8; 100], None),
-                    LeanWrite::Other
-                );
-                assert!(super::stripe_refusal().is_some(), "the lean put's too");
-                let w = SharedWrite::Put(&[4u8; 100]);
-                assert!(m.write_shared(&mut wl, None, m.hash(&c), &c, w).unwrap());
-                seen.push((old.to_vec(), lean(m, &a), copied(m, &a)));
-            };
-            let h = m.hash(&a);
-            let done = if layered {
-                matches!(
-                    m.rmw_shared(&mut l, None, h, &a, &[2u8; 100], &mut give),
-                    SharedRmw::Whole(true)
-                )
-            } else {
-                m.lean_overwrite(&mut l, h, &a, &[2u8; 100], Some(&mut give)) == LeanWrite::Done
-            };
-            assert!(done, "layered {layered}");
-            let given = vec![vec![1u8; 100]];
-            assert_eq!(
-                seen,
-                vec![(
-                    given[0].clone(),
-                    ("done", given.clone()),
-                    Some((given, true))
-                )],
-                "layered {layered}"
-            );
-            assert_eq!(lean(m, &a), ("done", vec![vec![2u8; 100]]));
-            assert_eq!(lean(m, &c), ("done", vec![vec![4u8; 100]]));
-        });
+        old.give(&mut |v| got.push(v.to_vec()));
     }
+    (done, got)
 }
 
-/// The guard at every write under a hold (`stripe_writes`): with the
-/// closure's mark left standing past its return, as a change that moved
-/// a write ahead of the clear would leave it (`CLEAR_LATE`), the write
-/// is refused before a byte of it, on the layered path of both tables
-/// and on the lean one.
-#[test]
-fn a_write_under_a_mark_left_standing_is_refused_by_its_guard() {
-    for (records, lean_path) in [(false, false), (true, false), (true, true)] {
-        let m = if records {
-            rewriting(1 << 20)
-        } else {
-            table(1 << 20)
-        };
-        let mut l = TableLocal::default();
-        let k = key(9);
-        assert!(m
-            .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
-            .unwrap());
-        CLEAR_LATE.with(|c| c.set(true));
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let h = m.hash(&k);
-            if lean_path {
-                m.lean_overwrite(&mut l, h, &k, &[2u8; 100], Some(&mut |_| ()));
-            } else {
-                m.rmw_shared(&mut l, None, h, &k, &[2u8; 100], &mut |_| ());
-            }
-        }));
-        CLEAR_LATE.with(|c| c.set(false));
-        super::stripe_unmark();
-        let p = caught.expect_err("the guard fired");
-        let said = p
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default();
-        assert!(
-            said.contains("a write under a stripe while a closure's mark still names it"),
-            "records {records} lean {lean_path}: {said}"
-        );
-    }
-}
-
-/// A closure that panics inside the layered read-modify-write of a
-/// table that does not rewrite, past the chunk laid for the put and
-/// before the head moves to it: the key's stripe is given back as it
-/// was taken and the head stays, and the same call with a closure that
-/// returns is made.
-#[test]
-fn a_closure_that_panics_inside_a_layered_rmw_gives_the_stripe_back() {
-    let m = table(1 << 20);
-    assert!(!m.rewrites, "the table this path is for");
-    let mut l = TableLocal::default();
-    let k = key(7);
-    let h = m.hash(&k);
-    assert!(m
-        .write_shared(&mut l, None, h, &k, SharedWrite::Put(b"first"))
-        .unwrap());
-    let st = m.shared.as_deref().unwrap();
-    let (id, e) = m.probe_entry(h, &k).unwrap();
-    let lock = m.key_cells(st, id, e).lock;
-    let before = lock.load(Acquire);
-    assert_eq!(before & 1, 0);
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        m.rmw_shared(&mut l, None, h, &k, b"second", &mut |old| {
-            assert_eq!(old, b"first");
-            std::panic::panic_any("the closure's")
-        });
-    }));
-    assert_eq!(
-        caught.unwrap_err().downcast_ref::<&str>().copied(),
-        Some("the closure's")
-    );
-    assert_eq!(lock.load(Acquire), before, "the stripe as it was taken");
-    assert_eq!(head_value(&m, &k), Some(Some(b"first".to_vec())));
-    let mut got = Vec::new();
-    let done = m.rmw_shared(&mut l, None, h, &k, b"second", &mut |old| {
-        got.push(old.to_vec())
-    });
-    assert!(matches!(done, SharedRmw::Whole(true)));
-    assert_eq!(got, vec![b"first".to_vec()]);
-    assert_eq!(head_value(&m, &k), Some(Some(b"second".to_vec())));
+/// The word of the lock `k`'s writers take, in either table.
+fn rmw_lock(m: &MemTable, k: &[u8]) -> u32 {
+    let (id, e) = m.probe_entry(m.hash(k), k).expect("the key is there");
+    m.key_cells(m.shared.as_deref().unwrap(), id, e)
+        .lock
+        .load(Acquire)
 }
 
 /// The layered read-modify-write gives a key's values oldest first and
 /// each once, however many its chain holds over its tombstone: none,
 /// one, and every count up to what the read keeps beside its lock
 /// (`LIVE_SMALL`). In both tables: one that rewrites in place, whose
-/// closure runs before the put is tried where the value lies, and one
-/// that does not, whose closure runs past the chunk laid for the put.
+/// value a put of its length goes over, and one that does not. The values
+/// are given once the key's lock is free.
 /// One value more than the read keeps is no whole read (`Spread`),
 /// with nothing given and nothing put.
 #[test]
@@ -625,10 +437,7 @@ fn a_layered_rmw_gives_every_value_once_and_oldest_first() {
                     .unwrap());
             }
             assert_eq!(held(&k), vals, "premise: {n} values over a tombstone");
-            let mut got = Vec::new();
-            let done = m.rmw_shared(&mut l, None, h, &k, b"the put", &mut |old| {
-                got.push(old.to_vec())
-            });
+            let (done, got) = rmw(&m, &mut l, &k, b"the put");
             if n > LIVE_SMALL {
                 assert!(matches!(done, SharedRmw::Spread), "{n} values read whole");
                 assert!(got.is_empty(), "{n} values: given {}", got.len());
@@ -640,17 +449,20 @@ fn a_layered_rmw_gives_every_value_once_and_oldest_first() {
             assert_eq!(held(&k), vec![b"the put".to_vec()], "{n} values");
         }
         // And one value of the put's length, which a table that
-        // rewrites overwrites where it lies, after the closure.
-        let k = key(1);
-        let before = l.rewrites;
-        let mut got = Vec::new();
-        let done = m.rmw_shared(&mut l, None, m.hash(&k), &k, b"PUT two", &mut |old| {
-            got.push(old.to_vec())
-        });
-        assert!(matches!(done, SharedRmw::Whole(true)));
-        assert_eq!(got, vec![b"the put".to_vec()]);
-        assert_eq!(held(&k), vec![b"PUT two".to_vec()]);
-        assert_eq!(l.rewrites - before, u64::from(rewrites), "in place");
+        // rewrites overwrites where it lies: short, and past what the
+        // copy keeps on the frame.
+        for len in [7, LEAN_COPY, LEAN_COPY + 1] {
+            let k = key(1);
+            let (first, second) = (vec![1u8; len], vec![2u8; len]);
+            let w = SharedWrite::Put(&first);
+            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap());
+            let before = l.rewrites;
+            let (done, got) = rmw(&m, &mut l, &k, &second);
+            assert!(matches!(done, SharedRmw::Whole(true)));
+            assert_eq!(got, vec![first], "{len} bytes");
+            assert_eq!(held(&k), vec![second], "{len} bytes");
+            assert_eq!(l.rewrites - before, u64::from(rewrites), "in place");
+        }
     }
 }
 
@@ -2089,16 +1901,12 @@ fn a_lean_read_whose_copy_meets_an_overwrite_reads_again() {
 }
 
 /// A read-modify-write that overwrites where the value lies holds the
-/// record's lock from its closure's return to its own release, on the
-/// lean path and on the layered: parked inside the lock, past the
-/// closure and before the bytes (`MemTable::hold_rewrite`), it has the
-/// word odd, and leaves it two on once it is let go. The guard an
-/// unwind out of the closure drops (`Unwound`) is forgotten where the
-/// closure returns: one that outlived the return gave the lock back,
-/// as taken, before the bytes were written, to any reader or writer of
-/// the key.
+/// record's lock from its copy of the old value to its own release, on the
+/// lean path and on the layered: parked inside the lock, past the copy and
+/// before the bytes (`MemTable::hold_rewrite`), it has the word odd, and
+/// leaves it two on once it is let go.
 #[test]
-fn an_rmw_that_overwrites_holds_its_lock_from_its_closure_to_its_write() {
+fn an_rmw_that_overwrites_holds_its_lock_from_its_read_to_its_write() {
     use std::sync::atomic::Ordering::AcqRel;
     for layered in [false, true] {
         let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
@@ -2112,18 +1920,14 @@ fn an_rmw_that_overwrites_holds_its_lock_from_its_closure_to_its_write() {
         m.rewrite_hold.fetch_or(1, AcqRel);
         let writer = std::thread::spawn(move || {
             let mut l = TableLocal::default();
-            let mut given = Vec::new();
-            let mut give = |v: &[u8]| given.push(v.to_vec());
-            let h = m.hash(&k);
-            let done = if layered {
-                matches!(
-                    m.rmw_shared(&mut l, None, h, &k, &[2u8; 100], &mut give),
-                    SharedRmw::Whole(true)
-                )
-            } else {
-                m.lean_overwrite(&mut l, h, &k, &[2u8; 100], Some(&mut give)) == LeanWrite::Done
-            };
-            (done, given, l.rewrites)
+            if layered {
+                let (done, given) = rmw(m, &mut l, &k, &[2u8; 100]);
+                return (matches!(done, SharedRmw::Whole(true)), given, l.rewrites);
+            }
+            let mut old = super::Replaced::new();
+            let done = m.lean_overwrite(&mut l, m.hash(&k), &k, &[2u8; 100], Some(&mut old));
+            let given = vec![old.bytes().to_vec()];
+            (done == LeanWrite::Done, given, l.rewrites)
         });
         let t = std::time::Instant::now();
         while m.rewrite_hold.load(Acquire) & 2 == 0 && t.elapsed().as_secs() < 60 {
@@ -2173,17 +1977,12 @@ fn a_lean_overwrite_writes_its_length_where_it_lies_and_leaves_the_rest() {
     let head = |k: &[u8]| MemTable::head(m.probe_entry(m.hash(k), k).unwrap().1);
     let (h1, used, lock1) = (head(&k1), m.vals.shared_used(), lock_of(&m, &k1));
     let rewrites = l.rewrites;
-    let mut old = Vec::new();
-    let mut give = |v: &[u8]| old.push(v.to_vec());
+    let mut old = super::Replaced::new();
     assert_eq!(
-        m.lean_overwrite(&mut l, m.hash(&k1), &k1, &[2u8; 100], Some(&mut give)),
+        m.lean_overwrite(&mut l, m.hash(&k1), &k1, &[2u8; 100], Some(&mut old)),
         LeanWrite::Done
     );
-    assert_eq!(
-        old,
-        vec![vec![1u8; 100]],
-        "the value it replaced, given once"
-    );
+    assert_eq!(old.bytes(), [1u8; 100], "the value it replaced");
     assert_eq!((head(&k1), m.vals.shared_used()), (h1, used));
     assert_eq!(lock_of(&m, &k1), lock1 + 2);
     assert_eq!(l.rewrites, rewrites + 1);
@@ -2194,13 +1993,12 @@ fn a_lean_overwrite_writes_its_length_where_it_lies_and_leaves_the_rest() {
             .lean_find(m.hash(k), k, false)
             .unwrap()
             .map(|_| lock_of(m, k));
-        let mut given = 0;
-        let mut count = |_: &[u8]| given += 1;
+        let mut old = super::Replaced::new();
         assert_ne!(
-            m.lean_overwrite(l, m.hash(k), k, v, Some(&mut count)),
+            m.lean_overwrite(l, m.hash(k), k, v, Some(&mut old)),
             LeanWrite::Done
         );
-        assert_eq!(given, 0, "nothing read");
+        assert!(old.bytes().is_empty(), "nothing read");
         if let Some(lock) = lock {
             assert_eq!(lock_of(m, k), lock, "the lock as it was");
         }

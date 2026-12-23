@@ -2124,7 +2124,7 @@ impl Reader {
         }
         // The handle's table-local state taken out of its cell for the
         // write, since the read below the table reads through this handle.
-        let mut l = std::mem::take(&mut *self.held_local()?);
+        let mut l = std::mem::take(&mut *self.shared_local.borrow_mut());
         let r = self.cond_shared(&mut l, st, key, expect, w);
         *self.shared_local.borrow_mut() = l;
         r
@@ -2154,15 +2154,8 @@ impl Reader {
         let (mut vals, mut ends) = (Vec::new(), Vec::new());
         loop {
             let i = match mem.write_shared_if(l, rd, hash, key, w, expect) {
-                // Full, or refused under this thread's own hold, or full
-                // for a block refused (`MemTable::refused_or`).
-                SharedIf::Done(CondWrite::Full) => {
-                    return match stripe_refusal() {
-                        Some(e) => Err(e),
-                        None => mem.refused_or(CondWrite::Full),
-                    };
-                }
-                SharedIf::Done(done) => return Ok(done),
+                // Full may be for a block refused.
+                SharedIf::Done(done) => return mem.refused_or(done),
                 SharedIf::Vacant(i) => i,
             };
             self.read_values(st, key, (true, None), &mut vals, &mut ends)?;
@@ -2533,7 +2526,7 @@ impl Reader {
                 .fetch_add(1, AtomicOrdering::AcqRel);
             std::thread::sleep(std::time::Duration::from_micros(hold));
         }
-        let mut l = self.held_local()?;
+        let mut l = self.shared_local.borrow_mut();
         let hash = mem.hash(key);
         if let SharedWrite::Put(value) = w {
             if mem.records && mem.lean_overwrite(&mut l, hash, key, value, None) == LeanWrite::Done
@@ -2542,34 +2535,7 @@ impl Reader {
                 return Ok(true);
             }
         }
-        let done = mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w);
-        if let Ok(true) = done {
-            return Ok(true);
-        }
-        Self::shared_not_written(done)
-    }
-
-    /// A handle's write the table did not take: full for a block refused
-    /// answers the refusal, not a commit and a write again
-    /// (`MemTable::full_answer`); full under this thread's own hold answers
-    /// the hold's refusal (`not_written`); full else is `false`. Out of
-    /// line, so the write that lands tests one answer.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn shared_not_written(done: Result<bool>) -> Result<bool> {
-        done?;
-        not_written()
-    }
-
-    /// This handle's table-local state for a write, or the refusal of a
-    /// write a read-modify-write's closure makes through the handle the
-    /// read-modify-write holds it for (`RMW_HANDLE_HELD`): the borrow the
-    /// write takes anyway, its failure answered rather than a panic.
-    #[inline(always)]
-    pub(super) fn held_local(&self) -> Result<std::cell::RefMut<'_, TableLocal>> {
-        self.shared_local
-            .try_borrow_mut()
-            .map_err(|_| rmw_handle_refusal())
+        mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w)
     }
 
     /// Under `Options::shared_writers`: `key`'s values given to `f`,
@@ -2578,30 +2544,22 @@ impl Reader {
     /// live table holds the whole of what the key reads -- an entry whose
     /// chain a tombstone ends, which every put leaves -- the two are one
     /// probe and one hold of the key's stripe (`MemTable::rmw_shared`), as
-    /// FASTER's `Rmw` is one operation; `f` runs inside the hold. A read
-    /// `f` makes of the store is served, the key's own included, which
-    /// reads the values `f` is given; a write `f` makes of a key under the
-    /// hold -- the key, or in a table that does not rewrite another key on
-    /// its stripe -- is refused with `ErrorKind::Refused`, through any
-    /// handle, and the writer's own is answered by its next commit; and any
-    /// write through this handle is refused the same way while `f` runs.
-    /// Another thread's read or write of the key waits for the hold, and so
-    /// does the writer's `commit`, `flush` or `sync` where it freezes the
-    /// live table: asked by `f` itself it is refused the same way, and `f`
-    /// waits for no other thread that asks it.
-    /// Otherwise the read is made and then the put on
-    /// condition that the key's newest value is still the one read, as
-    /// `put_if` puts, both again where another writer's write of the key
-    /// came between, and `f` is given the values of the read the put was
-    /// made over. A panic out of `f` passes through and leaves the key
-    /// free: nothing is put where `f` ran inside the hold, and the put
-    /// stands where `f` was given the values after it. The condition is
-    /// `put_if`'s and no more: a write between
-    /// the two that leaves the newest value equal to the one read, the same
-    /// value put or appended again, is not seen, and `f` was then given
-    /// the values as they stood before it. `false` where the live table is
-    /// full, as `put` answers, nothing written, and what `f` was given then
-    /// no read of the key's.
+    /// FASTER's `Rmw` is one operation. Otherwise the read is made and then
+    /// the put on condition that the key's newest value is still the one
+    /// read, as `put_if` puts, both again where another writer's write of
+    /// the key came between, and the values are those of the read the put
+    /// was made over. The condition is `put_if`'s and no more: a write
+    /// between the two that leaves the newest value equal to the one read,
+    /// the same value put or appended again, is not seen, and `f` is then
+    /// given the values as they stood before it. `false` where the live
+    /// table is full, as `put` answers, nothing written and `f` not called.
+    ///
+    /// `f` is called once the put is made, with nothing held, as a read's
+    /// callback is: it may read and write the store, the key's own included,
+    /// through this handle or any other, ask the writer for a commit, a
+    /// flush or a close, and wait for a thread that does. A read of the key
+    /// it makes sees the put, or what was written over it since. A panic out
+    /// of `f` passes through, and the put stands.
     pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> crate::Result<bool> {
         // As `put` refuses a key or a value past its limit.
         write_fits(key, value)?;
@@ -2618,7 +2576,7 @@ impl Reader {
             return self.no_table().map_err(crate::Error::from);
         }
         let hash = mem.hash(key);
-        let mut l = self.held_local()?;
+        let mut l = self.shared_local.borrow_mut();
         // The read past the table's: the general one, unless the lean
         // probe found no record of the key.
         let mut hint = (false, None);
@@ -2629,10 +2587,13 @@ impl Reader {
             // for ahead of the probe where the last read fell below the
             // table.
             let pre = self.fall_ask(st, key);
-            match mem.lean_overwrite(&mut l, hash, key, value, Some(&mut f)) {
+            let mut old = Replaced::new();
+            match mem.lean_overwrite(&mut l, hash, key, value, Some(&mut old)) {
                 LeanWrite::Done => {
                     self.lean_ops.set(self.lean_ops.get() + 1);
                     self.lean_fell.set(false);
+                    drop((l, w));
+                    f(old.bytes());
                     return Ok(true);
                 }
                 LeanWrite::Absent => {
@@ -2645,14 +2606,16 @@ impl Reader {
         }
         if !hint.0 {
             let rd = Some(&self.shared.readers);
-            match mem.rmw_shared(&mut l, rd, hash, key, value, &mut f) {
-                SharedRmw::Whole(true) => return Ok(true),
-                // Full, or refused under this thread's own hold.
+            let mut old = OldValues::new();
+            match mem.rmw_shared(&mut l, rd, hash, key, value, &mut old) {
+                SharedRmw::Whole(true) => {
+                    drop((l, w));
+                    old.give(&mut f);
+                    return Ok(true);
+                }
+                // Full, or full for a block refused.
                 SharedRmw::Whole(false) => {
-                    return match stripe_refusal() {
-                        Some(e) => Err(crate::Error::from(e)),
-                        None => Ok(false),
-                    };
+                    return mem.full_answer().map_err(crate::Error::from);
                 }
                 SharedRmw::Spread => {}
             }

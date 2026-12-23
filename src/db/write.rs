@@ -1646,12 +1646,9 @@ impl Db {
                 self.shared_local = l;
                 return;
             }
-            // Refused under this thread's own hold: answered by the next
-            // commit, as a write past its limit is, and not asked again of
-            // a fresh table, which the hold would refuse for good. Full for
-            // a block refused: the batch's refusal, not a seal and a write
-            // again into a table that would meet it too.
-            if let Some(e) = stripe_refusal().or_else(|| self.mem().shared_refusal()) {
+            // Full for a block refused: the batch's refusal, not a seal and
+            // a write again into a table that would meet it too.
+            if let Some(e) = self.mem().shared_refusal() {
                 self.shared_local = l;
                 return self.refuse_write(e);
             }

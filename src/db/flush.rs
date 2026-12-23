@@ -1755,15 +1755,8 @@ impl Db {
     ///
     /// The fresh table is made first: a block the kernel or the allocator
     /// will not give is the error, with nothing frozen.
-    ///
-    /// Asked from inside a read-modify-write's closure that holds a key of
-    /// the live table, on the closure's thread, it is refused, with nothing
-    /// frozen: the wait would be for the write it is asked inside.
     #[inline(never)]
     pub(super) fn freeze(&mut self) -> Result<std::sync::Arc<MemTable>> {
-        if self.mem().shared.is_some() {
-            self.mem().freeze_goes()?;
-        }
         let fresh = std::sync::Arc::new(self.fresh_table()?);
         Ok(self.freeze_under(fresh))
     }

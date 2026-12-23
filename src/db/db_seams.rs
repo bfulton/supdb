@@ -2774,9 +2774,6 @@ impl Db {
             // the writer's own included.
             let _op = self.op();
             self.commit_staged()?;
-            if self.mem().shared.is_some() {
-                self.mem().freeze_goes()?;
-            }
             self.end_writes();
             // The handles' writes in flight are waited out of the live
             // table, so that what one answered is in what the flush seals.

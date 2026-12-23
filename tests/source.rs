@@ -6697,7 +6697,7 @@ const RACY_SITES: &[(&str, &str)] = &[
     ("MemTable::lean_read", "racy_copy_out"),
     ("MemTable::copy_chain", "copy_racy_into"),
     ("MemTable::lean_overwrite", "racy_copy_in"),
-    ("MemTable::rewrite_in_place", "overwrite_racy"),
+    ("MemTable::rewrite_at", "overwrite_racy"),
 ];
 
 /// The plain copies: of a slice, into a vector, a chunk's value lent as a
@@ -6901,8 +6901,8 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
             "MemTable::lean_read",
         ),
         (
-            "unsafe { racy_copy_in(value.as_ptr(), old as *mut u8, len) }",
-            "unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), old as *mut u8, len) }",
+            "unsafe { racy_copy_in(value.as_ptr(), at as *mut u8, len) }",
+            "unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), at as *mut u8, len) }",
             "MemTable::lean_overwrite",
         ),
         (
@@ -6913,7 +6913,7 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
         (
             "self.vals.overwrite_racy(head as usize, value);",
             "self.vals.fill(head as usize + CHUNK_HDR, value.len(), |b| b.copy_from_slice(value));",
-            "MemTable::rewrite_in_place",
+            "MemTable::rewrite_at",
         ),
     ];
     for (from, to, scope) in swaps {
@@ -8243,11 +8243,11 @@ fn every_io_kind_the_library_names_has_its_arm_in_the_map() {
 #[test]
 fn a_kind_the_map_has_no_arm_for_is_found() {
     let mut src = sources(&root());
-    let map = src["src/error.rs"].replace("K::Deadlock", "K::Other");
+    let map = src["src/error.rs"].replace("K::InvalidInput", "K::Other");
     src.insert("src/error.rs".to_string(), map);
     let (named, arms) = io_kinds_named(&src);
     assert!(
-        named.iter().any(|(_, _, k)| k == "Deadlock") && !arms.contains("Deadlock"),
+        named.iter().any(|(_, _, k)| k == "InvalidInput") && !arms.contains("InvalidInput"),
         "the planted gap is found"
     );
 }
