@@ -55,7 +55,9 @@
 #      names no commit exits 2 and names it, before anything is made, as it
 #      does where COST_TARGET, COST_HEAD_TARGET or COST_BASE_TARGET is set,
 #      a target the build's fixed paths have no room for, and where another
-#      count holds the build's lock.
+#      count holds the build's lock; and the group's halves, `cost-red` and
+#      `cost-count`, exit non-zero where their own script fails, the count's
+#      saying where its red input runs.
 #   V. the job over a scratch copy whose suite's `supdb_get` reads a value's
 #      length and not the value, and over one whose sink is `#[inline(never)]`:
 #      exit 2 before anything is built, the suite's per-operation code
@@ -111,22 +113,23 @@
 #      with the flag scripts/cost.sh links its probes with
 #      (`cost.sh --probe-link`), valgrind reads and counts. The same program
 #      off that page, with RELRO, is read: the layout is the cause.
-# S, B, T and C count the point read alone, U the scan, K the ordered load
-# and Q the shared table, and all seven build in the count's own target, at its fixed path
-# (scripts/cost.sh), which keeps RocksDB built from one run to the next.
-# Everything else is made under COST_RED_DIR (default
+# S, B, W, T and C count the point read alone, U the scan, K the ordered load
+# and Q the shared table, and all eight build in the count's own target, at
+# its fixed path (scripts/cost.sh), which keeps RocksDB built from one run to
+# the next. Everything else is made under COST_RED_DIR (default
 # $TMPDIR/supdb-cost-red-PID) and removed at the end, pass or fail.
-# COST_RED_STEPS (default `A G R V S B U K T C Q`) runs the steps it names, in the order
-# named, and each step's checks are the ones above whichever runs. The last
-# line is `cost-red: ok` or names the step that went wrong; exit 0 or 1.
+# COST_RED_STEPS (default every step, in the order of STEPS below) runs the
+# steps it names, in the order named, as the machines of
+# .github/workflows/cost.yml share them, and each step's checks are the ones
+# above whichever runs. The last line is `cost-red: ok` or names the step
+# that went wrong; exit 0 or 1.
 #
 # COST_RED_ANCHORS=1 makes every step's edit of the tree as it stands and
 # builds nothing: each edit's text found once, the job not run, in the time
 # a copy of the tree takes. The `lint` group runs it, since the whole job
-# runs only where CI runs it, on a pull request: two edits of db.rs named
-# text a change and a merge had replaced, and the group read red at a pull
-# request's first run, two days after the first of them, where the gate had
-# passed every day.
+# runs only where CI runs it, after a merge: two edits of db.rs named text a
+# change and a merge had replaced, and the group read red two days after the
+# first of them, where the gate had passed every day.
 set -eu
 ROOT=$(git rev-parse --show-toplevel)
 R=${COST_RED_DIR:-${TMPDIR:-/tmp}/supdb-cost-red-$$}
@@ -734,6 +737,21 @@ flock -n /tmp/supdb-cost/lock env -u COST_TARGET -u COST_HEAD_TARGET -u COST_BAS
 shown G5
 [ "$st" = 2 ] && grep -q 'another count holds /tmp/supdb-cost/lock' "$R/G5.log" && [ ! -e "$R/g5" ] ||
     fail "G: cost.sh exited $st beside a count that holds the build's lock"
+# The group's halves, a job's each in CI, where their own script fails.
+st=0
+env -u COST_RED_DIR -u COST_DIR COST_RED_STEPS=no_such_step \
+    sh "$ROOT/scripts/check.sh" cost-red >"$R/G6.log" 2>&1 || st=$?
+shown G6
+[ "$st" != 0 ] && grep -q 'cost-red: no step no_such_step' "$R/G6.log" ||
+    fail "G: the group's red half exited $st where cost-red.sh failed"
+st=0
+env -u COST_RED_DIR -u COST_DIR COST_PROBES=no_such_probe \
+    sh "$ROOT/scripts/check.sh" cost-count >"$R/G7.log" 2>&1 || st=$?
+shown G7
+[ "$st" != 0 ] && grep -q 'cost: no probe no_such_probe' "$R/G7.log" ||
+    fail "G: the group's count exited $st where cost.sh failed"
+grep -q '^cost: the red input is not run here: it is the group cost-red' "$R/G7.log" ||
+    fail "G: the group's count did not say where its red input runs"
 echo "cost-red: G ok"
 }
 
@@ -950,11 +968,14 @@ echo "cost-red: R ok (padding $fit)"
 rm -rf "$r"
 }
 
+# Every step, the quick ones first. tests/source.rs holds this list to the
+# steps above, and the legs of .github/workflows/cost.yml to both.
+STEPS="A G R V S B W U K T C Q"
 # The steps with no edit of the tree have nothing to anchor.
-anchored && default="V B W U K T C Q" || default="A G R V S B W U K T C Q"
+anchored && default="V B W U K T C Q" || default=$STEPS
 for step in ${COST_RED_STEPS:-$default}; do
-    case $step in
-    A | G | R | V | S | B | W | U | K | T | C | Q) "step_$step" ;;
+    case " $STEPS " in
+    *" $step "*) "step_$step" ;;
     *) fail "no step $step" ;;
     esac
 done
