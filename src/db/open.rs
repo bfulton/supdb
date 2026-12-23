@@ -227,9 +227,7 @@ impl Db {
         // barrier leaves one the next finds standing, and each missing one
         // above it, which this makes.
         let mut fresh: Vec<&Path> = vec![dir];
-        while let Some(p) = Some(parent_of(fresh[fresh.len() - 1])).filter(|p| !vault::exists(p)) {
-            fresh.push(p);
-        }
+        fresh.extend(dir.ancestors().skip(1).take_while(|p| !vault::exists(p)));
         // Whether the creation makes the directory itself, which a refusal
         // then takes back (`put_back`).
         let made_dir = std::cell::Cell::new(false);
