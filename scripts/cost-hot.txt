@@ -367,7 +367,7 @@ scan_at_probe::scans
 # A segment's reader lies at the segment's start (`Seg::blob`), so that a read
 # through a form file adds no offset to reach it. The merge's walk, whose source
 # has not moved, keeps on its stack a byte it held in a register: one
-# instruction a key, where the whole merge costs less.
+# instruction a key.
 +merge: supdb::db::compact_run 1.01
 # A mapped file is counted, so that the plain reader that follows one read
 # through its checks is over the same mapping (`MmapBytes::plain`): the count
