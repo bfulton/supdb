@@ -524,3 +524,4 @@ tests/data/cost-entries.txt	Db::forget_forms_unretracted	0	1	a test seam of the 
 tests/data/couplings.txt	src/db.rs vault::plain_name code	0	1	the manifest parse holds each name to the door's plain-name test before it is joined to the store's directory, so a slot cannot name a file outside the store
 tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-file store's table of extents holds each name the same way before it is joined to the store's directory
 tests/data/couplings.txt	src/not_lent.rs crypt code	0	1	the path of docs/encryption.md, whose examples are doctests: a file name, and no item of the encryption side
+tests/data/cost-entries.txt	Db::hold_ahead	0	1	a test seam (testing) that keeps a builder ahead waiting with the forms it has built in hand (tests/settle.rs, src/db/tests/race_held.rs), at no key, entry, block or step of an operation
