@@ -2047,9 +2047,11 @@ fn a_failed_seal_drops_no_held_batch_it_would_have_covered() {
     for k in &keys {
         held_commit(&mut db, k).unwrap();
     }
-    db.hold_seal_durable(true);
+    db.hold_seal_sync(true);
     db.seal().unwrap();
-    wait_for("the seal's publish", || db.levels().1 == 1);
+    wait_for("the seal before its fsync", || {
+        db.seals_at_landing_hold() > 0
+    });
     let piece = seg_names(&d)
         .into_iter()
         .find(|n| !before.contains(n))
@@ -2062,7 +2064,7 @@ fn a_failed_seal_drops_no_held_batch_it_would_have_covered() {
     let held = db.wal_held();
     assert!(held.held > 0 && held.dropped == 0, "the premise: {held:?}");
     db.fail_next_seal_sync();
-    db.hold_seal_durable(false);
+    db.hold_seal_sync(false);
     wait_for("the seal's end", || !db.in_flight().0);
     assert!(
         !db.seal_sync_fault_pending(),
@@ -2137,9 +2139,11 @@ fn a_seal_failed_on_the_segment_works_turn_is_kept_from_the_first_commit_after_i
         for k in &keys {
             held_commit(&mut db, k).unwrap();
         }
-        db.hold_seal_durable(true);
+        db.hold_seal_sync(true);
         db.seal().unwrap();
-        wait_for("the seal's publish", || db.levels().1 == 1);
+        wait_for("the seal before its fsync", || {
+            db.seals_at_landing_hold() > 0
+        });
         let piece = seg_names(&d)
             .into_iter()
             .find(|n| !before.contains(n))
@@ -2148,7 +2152,7 @@ fn a_seal_failed_on_the_segment_works_turn_is_kept_from_the_first_commit_after_i
         held_commit(&mut db, "before").expect("a commit before the seal's failure");
         db.hold_failed_seal_collect(true);
         db.fail_next_seal_sync();
-        db.hold_seal_durable(false);
+        db.hold_seal_sync(false);
         wait_for("the seal counted out, the turn held after it", || {
             !db.in_flight().0
         });
@@ -7841,15 +7845,14 @@ fn a_drop_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A seal whose step that makes its data durable fails after its readable
-/// landing has published segments whose bytes may not be on the device.
-/// The store writes no manifest that names them or covers their sequence
-/// from there -- the merge held behind the seal lands no slot -- so a
-/// power cut that loses the unsynced bytes leaves a store whose log still
-/// holds the acknowledged writes. The failure is the seal's own and is
-/// not tried again: the queue stops.
+/// A seal whose step that makes its data durable fails has segments in
+/// place whose bytes may not be on the device. No reader is given them and
+/// no manifest names them or covers their sequence, a merge's landed
+/// beside the seal among them, so a power cut that loses the unsynced
+/// bytes leaves a store whose log still holds the acknowledged writes. The
+/// failure is the seal's own and is not tried again: the queue stops.
 #[test]
-fn a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest() {
+fn a_seal_whose_data_fsync_failed_is_published_to_nobody_and_named_by_no_manifest() {
     let d = scratch("dur-ss-datasync");
     let mut model = SsModel::new();
     // A store of files: it cuts the seal's piece by its name.
@@ -7860,23 +7863,24 @@ fn a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest() {
     let pieces_before = seg_names(&d);
     let covered_before = ss_newest(&d).unwrap().1;
 
-    // The third piece, held between its phases: published, not durable.
-    db.hold_seal_durable(true);
+    // The third piece, in place under its name, not synced and so not
+    // published.
+    db.hold_seal_sync(true);
     ss_third(&mut db, &mut model);
     db.seal().unwrap();
-    wait_for("the third piece's publish", || db.levels() == (1, 3));
+    wait_for("the third piece before its fsync", || {
+        db.seals_at_landing_hold() > 0
+    });
+    assert_eq!(db.levels(), (1, 2), "published before its fsync");
     let third = ss_new_piece(&d, &pieces_before);
     assert!(ss_end_seq(&third) > covered_before, "the premise");
-    // The merge let go inside the window: it finishes and is held behind
-    // the seal, so it lands after the seal's failure and not before it.
+    // The merge let go inside the window: its manifest covers its inputs
+    // and nothing of the piece.
     assert!(db.in_flight().1, "the merge, held, is in flight");
     db.hold_merge_landing(false);
-    wait_for("a merge held for the seal", || {
-        db.seal_waits().held_landings > 0
-    });
 
     db.fail_next_seal_sync();
-    db.hold_seal_durable(false);
+    db.hold_seal_sync(false);
     wait_for("the seal's end", || !db.in_flight().0);
     assert!(
         !db.seal_sync_fault_pending(),
@@ -7914,8 +7918,8 @@ fn a_seal_whose_data_fsync_failed_after_its_publish_is_named_by_no_manifest() {
     }
     assert!(
         wedged,
-        "a seal that failed after its readable landing stops the queue, \
-         and is not tried again"
+        "a seal that failed at its fsync stops the queue, and is not \
+         tried again"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -7952,17 +7956,16 @@ fn a_later_seal_names_no_seal_whose_fsync_failed_and_retires_none_of_its_log() {
     let before = seg_names(&d);
     assert!(!before.is_empty(), "the first batch sealed");
 
-    db.hold_seal_durable(true);
+    db.hold_seal_sync(true);
     batch(&mut db, &mut model, 10_000);
     db.seal().unwrap();
-    wait_for("the second seal's publish", || {
-        let (p, l0) = db.levels();
-        seg_names(&d).len() > before.len() && p + l0 > before.len()
+    wait_for("the second seal before its fsync", || {
+        db.seals_at_landing_hold() > 0
     });
     let failed = ss_new_piece(&d, &before);
     let logs = ss_logs(&d);
     db.fail_next_seal_sync();
-    db.hold_seal_durable(false);
+    db.hold_seal_sync(false);
     wait_for("the failed seal's end", || !db.in_flight().0);
 
     // A commit answers the seal's failure, and the one after it refuses
@@ -8012,10 +8015,9 @@ fn a_later_seal_names_no_seal_whose_fsync_failed_and_retires_none_of_its_log() {
 
 /// Under a cipher a segment is made durable by its envelope, written by
 /// its seal (`vault::persist`), and a manifest writes the envelope of any
-/// segment it names that has none: a seal whose envelope failed after its
-/// readable landing would be made durable, and named, by the next
-/// manifest's own write. No manifest is written from the failure on, so
-/// none writes the envelope late.
+/// segment it names that has none: a seal whose envelope failed would be
+/// made durable, and named, by the next manifest's own write, were it
+/// published. It is not, so none writes the envelope late.
 #[cfg(target_os = "linux")]
 #[test]
 #[cfg(feature = "cipher")]
@@ -8027,18 +8029,17 @@ fn a_seal_whose_envelope_failed_under_a_cipher_is_made_durable_by_no_manifest() 
     });
     assert_eq!(db.levels(), (1, 2));
     let late_before = db.cipher_counts().unwrap().late;
-    db.hold_seal_durable(true);
+    db.hold_seal_sync(true);
     ss_third(&mut db, &mut model);
     db.seal().unwrap();
-    wait_for("the third piece's publish", || db.levels() == (1, 3));
-    // The merge let go inside the window, to finish under the seal's hold.
+    wait_for("the third piece before its envelope", || {
+        db.seals_at_landing_hold() > 0
+    });
+    // The merge let go inside the window.
     assert!(db.in_flight().1, "the merge, held, is in flight");
     db.hold_merge_landing(false);
-    wait_for("a merge held for the seal", || {
-        db.seal_waits().held_landings > 0
-    });
     db.fail_next_seal_sync();
-    db.hold_seal_durable(false);
+    db.hold_seal_sync(false);
     wait_for("the seal's end", || !db.in_flight().0);
     assert!(!db.seal_sync_fault_pending(), "the case was reached");
     ss_merge_landed_or_held(&db);
@@ -8300,18 +8301,19 @@ fn a_flush_after_a_failed_presync_is_not_ok_whichever_way_its_seal_lands() {
     ss_failed_presync("pending", false, true);
 }
 
-/// A direct run closed -- by `Db::seal`, or by a flush -- whose seal fails at the step that makes its segment
-/// durable, after its readable landing: under `Always` every commit of the
-/// run synced its records, so the reopen recovers them from the run's
-/// temp name, which nothing retires; and no later landing names the
+/// A direct run closed -- by `Db::seal`, or by a flush -- whose seal fails
+/// at the step that makes its segment durable: under `Always` every commit
+/// of the run synced its records, so the reopen recovers them from the
+/// run's temp name, which nothing retires; and no later landing names the
 /// run's segment, whose trailer no fsync covered. `strict` closes a
-/// flush's run on the seal thread and answers the drain behind its
-/// durable landing (`Options::close_readable_inline` and
-/// `drain_answers_readable` off), so the flush answers the failure; as
-/// shipped the drain is answered at the readable landing, every write it
-/// covers durable before it, and the failure is the next commit's. Either
-/// way the failure is kept from then on (`Db::lost`): a write after it is
-/// refused, and every commit, `sync` and `flush` answers it.
+/// flush's run on the seal thread and answers the drain behind its durable
+/// landing (`Options::close_readable_inline` and `drain_answers_readable`
+/// off), whose failure the flush answers; as shipped the writer closes it
+/// and the drain is answered with the segment written, its fsync still to
+/// come: held there, the flush answers `Ok`, which the records' own syncs
+/// earned, and the failure behind it is the next call's. It is kept from
+/// then on (`Db::lost`): a write after it is refused, and every commit,
+/// `sync` and `flush` answers it.
 fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
     eprintln!("ss_run_close_fails: {tag}");
     let d = scratch(&format!("dur-ss-runclose-{tag}"));
@@ -8332,91 +8334,41 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool) {
     let ino = run_ino(&db, &d);
     let synced = db.run_synced_bytes().expect("a run is open");
     db.fail_next_seal_sync();
-    db.hold_seal_durable(true);
     let cause = "a test failed this seal's fsync";
-    if by_flush {
-        // The seal's fsync is let go once its segment is published, and
-        // where the drain is answered early, once the flush has answered
-        // too: let go at the publish alone, the fsync could fail before
-        // the flush's last look for the segment work's error, and the
-        // flush answered the failure that the commit after it is to.
-        // Should an early flush not answer within the bound, the fsync is
-        // let go all the same and the case fails at the drain's count
-        // rather than hanging.
-        //
-        // Strict, the publish is left to the flush's own ask of the
-        // segment work, the poll held from the readable landing
-        // (`Db::hold_readable_landing`): the writer asks once its sync of
-        // the run's records has returned (`Db::close_run`'s presync,
-        // through its watch on the run's file), so the seal's fsync fails
-        // after that sync and never beside it. A watch hears of a failed
-        // sync of its file whoever made it: let go at a publish the poll
-        // made, the fsync could fail before the presync returned, and the
-        // flush answered the presync's hearing of the failure, in the
-        // watch's words, whether or not its drain waited for the durable
-        // landing.
-        if strict {
-            db.hold_readable_landing(true);
-        }
-        let h = db.reader().unwrap();
-        let flushed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let answered = flushed.clone();
-        let lifter = std::thread::spawn(move || {
-            wait_for("the run's segment published", || h.levels() != (0, 0));
-            // Bounded and silent (tests/data/sleeps.txt): a flush that
-            // waits on the held fsync is let go past the bound, to fail by
-            // the assertion on what this returns; a panic here would leave
-            // it parked for good.
-            let t = std::time::Instant::now();
-            let mut bounded = false;
-            while !strict && !answered.load(std::sync::atomic::Ordering::Acquire) {
-                if t.elapsed() > std::time::Duration::from_secs(60) {
-                    bounded = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            h.hold_seal_durable_from_handle(false);
-            h.hold_readable_landing_from_handle(false);
-            bounded
+    let early = by_flush && !strict;
+    if early {
+        db.hold_seal_sync(true);
+        db.flush()
+            .unwrap_or_else(|e| panic!("{tag}: the flush waited for its segment's fsync: {e}"));
+        assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
+        db.hold_seal_sync(false);
+        wait_for("the failed seal's end", || {
+            db.seals_wedged() && !db.in_flight().0
         });
-        let r = db.flush();
-        flushed.store(true, std::sync::atomic::Ordering::Release);
-        match r {
-            Ok(()) if !strict => {}
-            Ok(()) => panic!("{tag}: the flush answered Ok over its seal's failure"),
-            Err(e) if strict => assert!(
-                e.to_string().contains(cause),
-                "{tag}: the flush answers its seal's failure: {e}"
-            ),
-            Err(e) => panic!(
-                "{tag}: the flush answered with its seal's fsync held, which fails only \
-                 after the flush has answered: {e}"
-            ),
-        }
+    } else if by_flush {
+        let e = db
+            .flush()
+            .err()
+            .unwrap_or_else(|| panic!("{tag}: the flush answered Ok over its seal's failure"));
         assert!(
-            !lifter.join().unwrap(),
-            "{tag}: the flush waited on the seal's held fsync"
+            e.to_string().contains(cause),
+            "{tag}: the flush answers its seal's failure: {e}"
         );
-        if !strict {
-            assert_eq!(
-                db.seal_waits().drains_early,
-                1,
-                "{tag}: the drain was answered at its readable landing"
-            );
-            wait_for("the failed seal's end", || !db.in_flight().0);
-        }
+        assert_eq!(
+            db.seal_waits().drains_early,
+            0,
+            "{tag}: a drain answered at a landing that never came"
+        );
     } else {
         db.seal().unwrap();
-        wait_for("the run's segment published", || db.levels() != (0, 0));
-        db.hold_seal_durable(false);
         wait_for("the failed seal's end", || !db.in_flight().0);
     }
+    assert_eq!(db.levels(), (0, 0), "{tag}: the run's segment published");
     assert!(!db.seal_sync_fault_pending(), "{tag}: the case was reached");
     // The segment work's error, left for the writer where the work met
     // the failure on its own, answered by a commit first; then a write
     // below the run's keys, through the log, refused whole.
-    if !by_flush || !strict {
+    if !by_flush || early {
         let e = ss_commit_answer(&mut db);
         ss_wedged(Err(e), cause, &format!("{tag}: a commit after the failure"));
     }
@@ -8515,7 +8467,7 @@ enum SyHashed {
     Landing,
     /// The directory's fsync of its names at the readable landing.
     Dir,
-    /// The fsync of its data, after its readable landing.
+    /// The fsync of its data, before its readable landing.
     Data,
     /// The envelope of its segment under a cipher.
     Envelope,
@@ -9083,15 +9035,15 @@ fn a_loose_run_behind_a_refused_spill_is_owed_and_behind_a_stray_one_kept() {
     }
 }
 
-/// A synced run's drain answered at its seal's readable landing, with the
-/// directory's fsync of the run's names left to the durable landing
-/// (`dir_owed`), which fails there: the queue stops with that failure as
+/// A synced run's drain answered once its segment is written, and the
+/// directory's fsync of the run's names, which the segment work makes
+/// behind the answer, fails: the queue stops with that failure as
 /// its cause, and it is kept (`Db::lost`): every commit, `sync`, `flush`
 /// and `settle` answers it in its own words, a `sync` whose every commit
 /// was synced before the run closed among them, and the reopen holds
 /// every commit acknowledged before it.
 #[test]
-fn a_sync_after_a_seals_owed_directory_fsync_failed_answers_it() {
+fn a_sync_after_an_answered_seals_directory_fsync_failed_answers_it() {
     let d = scratch("dur-sy-dirowed");
     let opts = base();
     assert!(opts.close_readable_inline && opts.drain_answers_readable);
@@ -9108,22 +9060,21 @@ fn a_sync_after_a_seals_owed_directory_fsync_failed_answers_it() {
             db.commit().unwrap();
         }
     }
-    db.hold_seal_durable(true);
-    let release = db.release_seal_durable_after(std::time::Duration::from_secs(30));
+    // The loop leaves the seal to the flush's ask (`SealJob::early_hint`),
+    // so the directory's fsync comes after the answer.
+    db.hold_seal_sync(true);
+    db.fail_next_seal_dir_sync();
     db.flush().unwrap();
     assert_eq!(
         db.seal_waits().drains_early,
         1,
         "the drain was answered early"
     );
-    db.fail_next_seal_dir_sync();
-    db.hold_seal_durable(false);
-    drop(release);
+    db.hold_seal_sync(false);
     wait_for("the failed seal's stop", || {
         db.seals_wedged() && !db.in_flight().0
     });
     assert!(!db.seal_sync_fault_pending(), "the case was reached");
-    assert_eq!(db.seal_waits().dir_owed_syncs, 0, "the owed fsync failed");
     let cause = "a test failed this seal's directory fsync";
     ss_wedged(Err(ss_commit_answer(&mut db)), cause, "a commit");
     ss_wedged(db.sync(), cause, "the sync after the failure");
@@ -9257,11 +9208,11 @@ fn sy_barrier_then_seal(pending: bool) {
 
 /// Under `Options::manifest_pending` the slot naming a seal's segments
 /// pending is written at its readable landing, and the close writes a
-/// slot naming them durable. A seal whose fsync failed after its readable
-/// landing is not durable, and the pending slot is the only truth about
-/// it: the close (the drop, which `Db::close` also ends in) writes no slot
-/// naming it durable, since that slot's covered sequence skips the log
-/// frames that are the commits' only durable copy. With the segment work
+/// slot naming them durable. A seal whose fsync failed has no readable
+/// landing and so no pending slot, and the close (the drop, which
+/// `Db::close` also ends in) writes no slot naming it, since that slot's
+/// covered sequence skips the log frames that are the commits' only
+/// durable copy. With the segment work
 /// on its own thread the failure may be landed before the close or joined
 /// by it; `inline` runs the segment work on the writer's thread, where
 /// nothing lands it but the close's own join (`Maint::stop`).
@@ -9281,32 +9232,30 @@ fn ss_pending_close(tag: &str, inline: bool) {
         ss_put(&mut db, &mut model, &ss_key(k), "v");
     }
     db.commit().unwrap();
-    // The seal held between its phases: its segments renamed into place
-    // and published, the pending slot naming them written, the fsync not
-    // paid. Inline, a commit is what lands the readable phase.
-    db.hold_seal_durable(true);
+    // The seal held with its segment in place, the fsync not paid.
+    db.hold_seal_sync(true);
     db.seal().unwrap();
-    wait_for("the piece's publish and its pending slot", || {
-        if inline {
-            db.commit().unwrap();
-        }
-        db.levels().1 == 1 && ss_newest(&d).is_some_and(|(_, _, n)| n.iter().any(|(_, p)| *p))
+    wait_for("the seal before its fsync", || {
+        db.seals_at_landing_hold() > 0
     });
-    let names = ss_newest(&d).unwrap().2;
-    assert_eq!(
-        names.len(),
-        1,
-        "{tag}: the slot names the seal's piece: {names:?}"
+    let pieces = seg_names(&d);
+    assert_eq!(pieces.len(), 1, "{tag}: the seal's piece: {pieces:?}");
+    let piece = pieces[0].clone();
+    if inline {
+        db.commit().unwrap();
+    }
+    assert!(
+        ss_newest(&d).is_none_or(|(_, _, n)| n.is_empty()),
+        "{tag}: a slot names a segment not synced"
     );
-    let piece = names[0].0.clone();
     // The fsync the hold keeps from starting fails once the drop lifts the
     // hold, and the close writes its slot after.
     db.fail_next_seal_sync();
     drop(db);
-    let names = ss_newest(&d).unwrap().2;
+    let names = ss_names(&d);
     assert!(
-        !names.iter().any(|(n, p)| n == &piece && !p),
-        "{tag}: the close named durable a segment whose fsync failed: {names:?}"
+        !names.contains(&piece),
+        "{tag}: a slot names a segment whose fsync failed: {names:?}"
     );
     // The power cut: the segment's writeback failed, and its bytes on the
     // device are whatever the failure left.
@@ -10232,9 +10181,11 @@ fn a_store_keeps_the_first_of_two_failures() {
         ss_put(&mut db, &mut model, &ss_key(k), "v");
     }
     db.commit().unwrap();
-    db.hold_seal_durable(true);
+    db.hold_seal_sync(true);
     db.seal().unwrap();
-    wait_for("the seal's publish", || db.levels().1 == 1);
+    wait_for("the seal before its fsync", || {
+        db.seals_at_landing_hold() > 0
+    });
     let first = "injected: the log's fdatasync failed";
     db.fail_next_wal_sync();
     // Below the greatest key, so the log and not a run takes it.
@@ -10242,7 +10193,7 @@ fn a_store_keeps_the_first_of_two_failures() {
     ss_put(&mut db, &mut refused, &ss_between(1500, 1), "lost");
     kept_for(db.commit(), first, "the commit whose sync failed");
     db.fail_next_seal_sync();
-    db.hold_seal_durable(false);
+    db.hold_seal_sync(false);
     wait_for("the seal's failure", || db.seals_wedged());
     let second = "a test failed this seal's fsync";
     for (what, r) in [
@@ -10288,12 +10239,14 @@ fn a_seal_failure_behind_a_waiting_error_is_kept() {
     db.commit().unwrap();
     // The seal handed and held before its fsync, then the error left
     // waiting, then the fsync failed.
-    db.hold_seal_durable(true);
+    db.hold_seal_sync(true);
     db.seal().unwrap();
-    wait_for("the seal's publish", || db.levels().1 == 1);
+    wait_for("the seal before its fsync", || {
+        db.seals_at_landing_hold() > 0
+    });
     db.put_segment_work_err("a test's error of the segment work");
     db.fail_next_seal_sync();
-    db.hold_seal_durable(false);
+    db.hold_seal_sync(false);
     wait_for("the seal's failure", || {
         db.seals_wedged() && !db.in_flight().0
     });

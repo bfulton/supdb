@@ -761,9 +761,10 @@ pub(super) struct Shared {
     /// segment work's, woken at each build's end.
     pub(super) z_finish_wakers: Wakers<8>,
     /// Who waits for the front seal's next phase (`Maint::join_seal`,
-    /// `Maint::drain_readable`): the thread holding the segment work,
+    /// `Maint::drain_early`): the thread holding the segment work,
     /// the writer's inline or its own. Woken where the seal's segments
-    /// are named and at its thread's end (`SealReadable`).
+    /// are in place, where they are synced and at its thread's end
+    /// (`SealReadable`).
     pub(super) seal_wakers: Wakers<2>,
     /// Who waits for room in the frozen list or for its handed table's
     /// landing (`Db::land_seal`, `Db::take_fresh_mem`): the writer, woken
@@ -1114,9 +1115,9 @@ pub(super) struct Shared {
     /// queue, landed in the order they were handed -- a seal's WAL retires
     /// only after its own manifest, and the manifest's covered sequence is
     /// a maximum -- each in two phases: its segments published to readers
-    /// once its thread has them in place (`Maint::land_readable`), and the
-    /// manifest once their fsyncs are paid (`Maint::land_durable`), where
-    /// the seal is counted out. The writer waits for room in the frozen
+    /// once its thread has them in place and synced
+    /// (`Maint::land_readable`), and the manifest once the thread has
+    /// returned (`Maint::land_durable`), where the seal is counted out. The writer waits for room in the frozen
     /// list before its next freeze, not on this: a table a `sync` handed
     /// without a freeze (`Db::hand_tail`) is a seal in flight that holds
     /// no place in the list.
@@ -1138,17 +1139,19 @@ pub(super) struct Shared {
     /// A test's: bits under which a seal thread waits, so a test can hold
     /// the store at a point of the seal and ask what it sees there.
     /// `SEAL_HOLD_LANDING` holds it before its segments are renamed into
-    /// place, the frozen table still what reads see; `SEAL_HOLD_DURABLE`
-    /// between its two phases, the segments published and their fsyncs
-    /// not yet paid (`Db::hold_seal_landing`, `Db::hold_seal_durable`).
-    pub(super) seal_hold: std::sync::atomic::AtomicU8,
+    /// place, the frozen table still what reads see; `SEAL_HOLD_SYNC` once
+    /// they are in place and before their syncs; `SEAL_HOLD_DURABLE`
+    /// between its two phases, the segments published and no manifest
+    /// naming them (`Db::hold_seal_landing`, `Db::hold_seal_sync`,
+    /// `Db::hold_seal_durable`).
+    pub(super) seal_hold: std::sync::atomic::AtomicU16,
     /// A test's: the instant a hold of `SEAL_HOLD_LANDING` lifts itself,
     /// where one was set with a bound (`Db::hold_seal_landing_until`), and
     /// whether one did (`Db::seal_landing_hold_expired`).
     #[cfg(feature = "testing")]
     pub(super) seal_landing_bound: std::sync::Mutex<(Option<std::time::Instant>, bool)>,
     /// A test's: the seal threads waiting at a hold of `SEAL_HOLD_LANDING`
-    /// (`Reader::seals_at_landing_hold`).
+    /// or `SEAL_HOLD_SYNC` (`Reader::seals_at_landing_hold`).
     #[cfg(feature = "testing")]
     pub(super) seals_at_landing: AtomicUsize,
     /// A test's: the clock of `Maint::failing` stopped while set: a range
@@ -1182,7 +1185,7 @@ pub(super) struct Shared {
     pub(super) ahead_hold: std::sync::atomic::AtomicBool,
     /// The segment work's failure is kept (`Shared::wedge`): a seal
     /// failed -- its landing, or the step that makes its segments durable,
-    /// before its readable landing or after it, or the presync of a
+    /// which comes before it, or the presync of a
     /// closing run's records -- or a manifest slot's write or fdatasync, or
     /// any other sync or barrier of the store's files (`vault::SyncFailed`).
     /// No seal lands from here until the store is reopened, and the
@@ -1201,6 +1204,14 @@ pub(super) struct Shared {
     /// replays every WAL the manifest does not cover and sweeps the
     /// segments it does not name.
     pub(super) seal_wedged: crate::sync::AtomicBool,
+    /// A drain was answered with its seal's segments in place and their
+    /// readable landing still to come (`Maint::drain_early`): set by the
+    /// segment work before the answer, and cleared by it at that landing. A
+    /// look at the store's segments waits for the landing or for the
+    /// queue's stop, after which none comes (`await_owed_landing`).
+    pub(super) landing_owed: std::sync::atomic::AtomicBool,
+    /// Who waits for it.
+    pub(super) owed_wakers: Wakers<2>,
     /// Why the queue stopped: the first failure's kind, and what failed and
     /// why in its own words, which the store's answer carries
     /// (`Shared::kept_err`).
@@ -1242,7 +1253,7 @@ pub(super) struct Shared {
     /// over or failing its check (`Db::slot_fell_back`).
     #[cfg(feature = "testing")]
     pub(super) slot_fell_back: bool,
-    /// A test's: the next seal's directory fsync at its readable landing
+    /// A test's: the next seal's directory fsync for its names
     /// fails, as a device error would (`Db::fail_next_seal_dir_sync`).
     pub(super) fail_seal_dir_sync: std::sync::atomic::AtomicBool,
     /// A test's: a seal thread's next step that makes a segment durable --
@@ -2417,6 +2428,7 @@ impl Shared {
         self.z_finish_wakers.set_floor(floor);
         self.seal_wakers.set_floor(floor);
         self.room_wakers.set_floor(floor);
+        self.owed_wakers.set_floor(floor);
         self.merge_wakers.set_floor(floor);
         self.z_job_wakers.set_floor(floor);
     }
@@ -2456,6 +2468,45 @@ impl Shared {
         // for a seal's names.
         self.room_wakers.wake();
         self.seal_wakers.wake();
+        self.owed_wakers.wake();
+    }
+
+    /// The landing a drain left owed made, or never to come: the store
+    /// crashed (`Db::crash`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn landing_paid(&self) {
+        self.landing_owed.store(false, AtomicOrdering::Release);
+        self.owed_wakers.wake();
+    }
+
+    /// The landing a drain left owed (`landing_owed`) waited for, by what
+    /// reports the store's segments: a program that looks at them after a
+    /// flush finds the flush's, where the flush was answered some
+    /// milliseconds before a reader could be given them. Called before the
+    /// look is pinned, and not at all inside a read (`Reader::await_landing`).
+    #[inline]
+    pub(super) fn await_owed_landing(&self) {
+        if self.landing_owed.load(AtomicOrdering::Acquire) {
+            self.owed_landing_wait();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn owed_landing_wait(&self) {
+        let w = self.owed_wakers.enter();
+        loop {
+            w.arm();
+            // A stopped queue's landing never comes, and what is owed is
+            // left said: the wait reads the stop.
+            if !self.landing_owed.load(AtomicOrdering::Acquire)
+                || self.seal_wedged.load(AtomicOrdering::Acquire)
+            {
+                return;
+            }
+            w.park();
+        }
     }
 
     /// What waits for a reader to leave that a sweep at an operation's end

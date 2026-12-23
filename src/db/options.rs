@@ -306,6 +306,11 @@ pub struct Options {
     /// one such table that falls in it, so under a small budget the cost of
     /// writing a store grows faster than the store. It sizes what the store
     /// keeps and is no ceiling on what the process takes.
+    ///
+    /// Under a cipher the segments a seal writes stand in memory until their
+    /// envelopes are written, over the cache's bound where it is smaller
+    /// than they are: after a flush answered before that (`Db::flush`) for a
+    /// moment longer than the call.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
@@ -2115,12 +2120,12 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub drain_names_partition: bool,
-    /// An arm: a seal's manifest riding its
-    /// fsync. At the seal's readable landing the segment work writes the
+    /// An arm: a seal's manifest written at
+    /// its readable landing. There the segment work writes the
     /// slot naming the seal's segments as PENDING, first thing, and hands
     /// its fdatasync and the directory's fsync to a thread kept for it, so
-    /// that they would share the journal commit the seal thread's fsync
-    /// forces beside them, and the durable landing writes nothing. The open
+    /// that they run beside the publish, and the durable landing writes
+    /// nothing. The segments' own fsyncs have returned by then. The open
     /// takes a pending name only once the segment reads back whole -- its
     /// key section's checksum row and every block's checksum, so never
     /// without block checksums (`SegmentOptions::checksums`), where it falls
@@ -2132,33 +2137,33 @@ pub struct Options {
     /// the newest slot's pending names are in doubt. The open and the close
     /// write a slot with every name durable, the open once it has fsynced
     /// the pending segments it read back, their ordered indexes under
-    /// `ord_durable`, and the directory. On this machine the shape
-    /// bought nothing: a thread woken from idle reaches its first syscall
-    /// about a millisecond on, past the seal's fsync it was to overlap,
-    /// spawned or parked alike, and three shapes read the drain at ten
-    /// thousand keys within a few percent either way. Off, the default: the
-    /// slot written after the seal's fsync returns, one round trip behind
-    /// it. On, `supdb-manifestpending` and `supdb-ingestmanifestpending`.
+    /// `ord_durable`, and the directory. Off, the default: the slot written
+    /// at the durable landing. On, `supdb-manifestpending` and
+    /// `supdb-ingestmanifestpending`.
     #[doc(hidden)]
     pub manifest_pending: bool,
     /// A flush whose writes were all durable before it -- every commit
     /// synced, by `SyncPolicy::Always`, so that nothing is owed a sync
     /// (`Db::owes_sync`) and the drain's own run of ordered ingest, if it
     /// closed one, has every commit synced and its name behind a barrier
-    /// -- is answered once its seal's segments are published, and the
-    /// rest of the seal's landing follows in the segment work's loop: the
-    /// directory's fsync of the segments' names, the seal's fsyncs, its
-    /// manifest slot and the retirement of the log and the temp name it
-    /// covers. Its durability never rested on them: a run of ordered
-    /// ingest synced its records and markers at every commit and keeps its
-    /// temp name until a slot names its segment, so an open after a crash
-    /// finishes the run again from it, and a memtable's frames were synced
-    /// in the log, which retires only behind that slot and replays where it
-    /// was not. What the strict drain waited for after the publish was the
-    /// directory's fsync at the readable landing, which waits on the
-    /// journal commit the seal's own fsync forces, and then the join: at
-    /// ten thousand keys 1.1 to 1.8 ms of the shuffled load's drain of 5.6
-    /// and 0.5 of the ordered load's 1.9, with the fsync done inside it.
+    /// -- is answered once its seal's segments are written, and the rest
+    /// follows behind the answer: the segments' syncs, on the seal's
+    /// thread, their opens and the directory's fsync of their names beside
+    /// those in the segment work's loop, and then the landings. The
+    /// segments take over from the table once their syncs have returned,
+    /// so a reader is given bytes from memory or from a file whose sync
+    /// answered `Ok`; what reports the store's segments waits for that
+    /// moment (`Shared::await_owed_landing`). The flush's durability never
+    /// rested on them: a run of ordered ingest synced its records and
+    /// markers at every commit and keeps its temp name until a slot names
+    /// its segment, so an open after a crash finishes the run again from
+    /// it, and a memtable's frames were synced in the log, which retires
+    /// only behind that slot and replays where it was not. A sync that
+    /// fails behind the answer is kept and told as every kept failure is
+    /// (`Db::lost`). Answered behind the segments' sync instead, the loads
+    /// of ten thousand to a hundred thousand keys, which end in a flush,
+    /// waited for the device to take the whole segment once more than
+    /// they had to.
     /// Only where the segment work has a thread of its own (inline, nothing
     /// would land the seal until the writer's next operation), where the
     /// drain's seal is the one in flight and leaves no level-0 piece and no
@@ -2196,14 +2201,14 @@ pub struct Options {
     #[doc(hidden)]
     pub drain_syncs_beside: bool,
     /// A drain's close of a direct run whose every commit is synced runs
-    /// on the writer up to the segment being readable -- the trailer, the
-    /// ordered index, the link, the readable signal -- with the seal's
-    /// thread spawned before it starts and left the fsyncs alone. The
+    /// on the writer up to the segment being in place -- the trailer, the
+    /// ordered index, the link -- with the seal's thread spawned before it
+    /// starts and left the fsyncs and the readable signal alone. The
     /// writer waits for the drain anyway, the run owes no records' sync to
     /// work beside, and the seal thread spawned at the hand-over cost the
     /// close its spawn and its first turn ahead of the finish, 120 µs of a
     /// 1.2 ms drain at ten thousand keys. Its readable signal
-    /// comes before the flush's ask for the drain, so the seal carries the
+    /// may come before the flush's ask for the drain, so the seal carries the
     /// ask's early answer as a hint and the loop leaves its readable
     /// landing to the ask (`SealJob::early_hint`). The drain is answered
     /// 0.12 ms sooner at ten thousand keys, and the ordered load reads

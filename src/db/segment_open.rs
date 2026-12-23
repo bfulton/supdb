@@ -443,7 +443,7 @@ impl Seg {
         // apart (`pager::Back::open`), so it is given the default here
         // (`Bytes::advise_default`, nothing for a mapped file), as
         // `Db::advise` gives it every segment at a switch, and kept for
-        // the envelope where a seal's segment lands readable before it
+        // the envelope where a seal's segment is opened before it
         // has one (`pager::Paged::advise`). Left random, a segment
         // landed in a phase of long scans was read a page a fault where
         // the plain store's was read a window a fault, until the next

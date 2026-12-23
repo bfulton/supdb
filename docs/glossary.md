@@ -232,7 +232,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 - **landing.** Installing the output of a seal or a merge in the state. A
   seal lands twice: *readable*, when its segments are published, and
   *durable*, when their syncs have returned and a manifest names them. Seals
-  land in the order they were handed (`Maint::land_front_readable`,
+  land in the order they were handed (`Maint::step_front`,
   `Db::land_seal`).
 - **the segment work.** The background thread that changes the set of
   segments: landings, merges, promotions, manifests (`Maint`).

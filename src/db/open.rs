@@ -749,7 +749,7 @@ impl Db {
                 in_merge: AtomicUsize::new(0),
                 in_merge_bytes: AtomicU64::new(0),
                 forms_short: std::sync::atomic::AtomicBool::new(false),
-                seal_hold: std::sync::atomic::AtomicU8::new(0),
+                seal_hold: std::sync::atomic::AtomicU16::new(0),
                 #[cfg(feature = "testing")]
                 seal_landing_bound: std::sync::Mutex::new((None, false)),
                 #[cfg(feature = "testing")]
@@ -765,6 +765,8 @@ impl Db {
                 #[cfg(feature = "testing")]
                 ahead_hold: std::sync::atomic::AtomicBool::new(false),
                 seal_wedged: crate::sync::AtomicBool::new(false),
+                landing_owed: std::sync::atomic::AtomicBool::new(false),
+                owed_wakers: Wakers::new(),
                 wedge_cause: std::sync::Mutex::new(None),
                 fail_landing: std::sync::atomic::AtomicBool::new(false),
                 presync_seam: std::sync::atomic::AtomicU8::new(0),
@@ -1019,6 +1021,7 @@ impl Db {
                 vault: held,
                 one,
                 hand_early: false,
+                drain_early: false,
                 drain_first: false,
                 lock: lock.take().expect("the creation's lock, taken above"),
             };
@@ -1256,8 +1259,9 @@ impl Db {
         // one from birth; a store without one is refused
         // (`Db::no_slot_refusal`).
         // The newest valid slot whose pending segments -- named at their
-        // seal's readable landing, before their fsync returned
-        // (`Options::manifest_pending`) -- read back whole; a slot whose do
+        // seal's readable landing (`Options::manifest_pending`), which in
+        // a store of an earlier release came before their fsync returned
+        // -- read back whole; a slot whose do
         // not is the crash window's, and the slot before it is the store,
         // with the WAL holding the writes since it retires only at the
         // durable landing. A store from before the flags, any slot of
@@ -2806,7 +2810,7 @@ impl Db {
             in_merge: AtomicUsize::new(0),
             in_merge_bytes: AtomicU64::new(0),
             forms_short: std::sync::atomic::AtomicBool::new(false),
-            seal_hold: std::sync::atomic::AtomicU8::new(0),
+            seal_hold: std::sync::atomic::AtomicU16::new(0),
             #[cfg(feature = "testing")]
             seal_landing_bound: std::sync::Mutex::new((None, false)),
             #[cfg(feature = "testing")]
@@ -2826,6 +2830,8 @@ impl Db {
             #[cfg(feature = "testing")]
             ahead_hold: std::sync::atomic::AtomicBool::new(false),
             seal_wedged: crate::sync::AtomicBool::new(false),
+            landing_owed: std::sync::atomic::AtomicBool::new(false),
+            owed_wakers: Wakers::new(),
             wedge_cause: std::sync::Mutex::new(None),
             fail_landing: std::sync::atomic::AtomicBool::new(false),
             presync_seam: std::sync::atomic::AtomicU8::new(0),
@@ -3079,6 +3085,7 @@ impl Db {
             vault: held,
             one,
             hand_early: false,
+            drain_early: false,
             drain_first: false,
             lock,
         };

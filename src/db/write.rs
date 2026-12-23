@@ -3712,23 +3712,24 @@ impl Db {
         let keys = table.clone();
         if inline_readable {
             // The seal registered and its thread spawned first, waiting
-            // for the files to sync; the close up to the readable signal on
+            // for the files to sync; the close up to the link on
             // this thread, which waits for the drain anyway
             // (`Options::close_readable_inline`). The run's commits are
             // synced, so it owes no records' sync, and the seal's fsync
             // covers the trailer. The holds a test sets are taken where
             // the seal thread took them: the landing's before the finish,
-            // the durable one before the fsyncs.
+            // the durable one past the readable signal.
             let wals = std::mem::take(&mut self.closed_wals);
-            type Synced = Result<(vault::File, vault::File, Vec<String>)>;
+            type Fact = Option<(BlockedBloom, Tombs)>;
+            type Synced = Result<(vault::File, vault::File, Vec<String>, Fact)>;
             let (tx, rx) = std::sync::mpsc::sync_channel::<Synced>(1);
             let job = {
                 let shared = shared.clone();
-                move |_: &SealReadable| -> Result<Vec<String>> {
-                    let (seg, ordf, names) = rx.recv().map_err(|_| {
+                move |readable: &SealReadable| -> Result<Vec<String>> {
+                    let (seg, ordf, names, fact) = rx.recv().map_err(|_| {
                         std::io::Error::other("the writer's close of the run went away")
                     })??;
-                    seal_hold_wait(&shared, SEAL_HOLD_DURABLE);
+                    seal_placed(&shared, readable, &names, vec![fact]);
                     if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
                         && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
                     {
@@ -3743,16 +3744,17 @@ impl Db {
                     if ord_durable {
                         ordf.sync_all()?;
                     }
+                    // To readers once synced, as a seal's job gives its
+                    // pieces.
+                    seal_readable(&shared, readable);
                     Ok(names)
                 }
             };
             // The early answer the flush will ask for, as it asks it: the
             // run's own close owes nothing (`drain_run`, kept for a run
             // owed a sync, is clear for this one).
-            self.hand_early = self.opts.drain_answers_readable
-                && matches!(self.maint, MaintHome::Away(_))
-                && !self.owes_sync();
-            let readable = self.hand_seal(job, table, wals, Some(retiring), false)?;
+            self.hand_early = self.drain_early && !self.owes_sync();
+            self.hand_seal(job, table, wals, Some(retiring), false)?;
             self.shared.drain_steps.stamp(1);
             let closed = (|| -> Synced {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
@@ -3790,12 +3792,9 @@ impl Db {
                 shared.drain_steps.stamp(4);
                 Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);
-                let names = vec![name];
-                let _ = readable.facts.set(vec![fact]);
-                readable.signal(&shared, names.clone());
                 shared.drain_steps.stamp(6);
                 SealCounts::add(&shared.seal_counts.closes_inline, 1);
-                Ok((seg, ordf, names))
+                Ok((seg, ordf, vec![name], fact))
             })();
             // The seal thread takes the error as its answer where the
             // close failed, as it took the finish's own.
@@ -3839,7 +3838,7 @@ impl Db {
             }
         };
         // The rest, on the seal thread: the ordered index, the link, the
-        // readable signal and the fsyncs.
+        // fsyncs and the readable signal.
         let after = {
             let shared = shared.clone();
             move |readable: &SealReadable, done: Result<DirectFinished>| -> Result<Vec<String>> {
@@ -3857,16 +3856,14 @@ impl Db {
                 shared.drain_steps.stamp(4);
                 Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);
-                // Phase R, then the fsyncs, as a seal's job orders them; the
-                // link is this job's rename. A copy in the link's place is
-                // synced already, and the run's own file is synced below
-                // either way.
                 let names = vec![name];
-                seal_readable(&shared, readable, &names, vec![fact]);
                 shared.drain_steps.stamp(6);
+                seal_placed(&shared, readable, &names, vec![fact]);
                 // Under a cipher the run's file is a memory file and the
                 // syncs below are of nothing: what makes the segment
                 // durable is its envelope, written here, as a seal's is.
+                // A copy in the link's place is synced already, and the run's
+                // own file is synced below either way.
                 if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
                     && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
                 {
@@ -3880,9 +3877,11 @@ impl Db {
                 if ord_durable {
                     ordf.sync_all()?;
                 }
-                // The directory's entry is made durable by the segment work,
-                // at the readable landing, before the WAL retires;
-                // a sync here as well was one more device round trip a drain
+                // To readers once synced, as a seal's job gives its pieces.
+                seal_readable(&shared, readable);
+                // The directory's entry is made durable by the segment work
+                // beside the syncs above, before the WAL retires; a sync
+                // here as well was one more device round trip a drain
                 // waited for.
                 Ok(names)
             }

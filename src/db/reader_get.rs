@@ -345,6 +345,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_ranked(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         let (mut ranked, mut n) = (0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
@@ -363,6 +364,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_with_ranks(&self) -> (usize, usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         let (mut ranked, mut bounded, mut n) = (0, 0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
@@ -449,6 +451,7 @@ impl Reader {
     /// nothing anywhere said so -- the only symptom was a scan that lost 12%
     /// out of core. A check needs to be able to ask.
     pub fn ords_advised(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         (
             self.segs().iter().filter(|s| s.ord.advised()).count(),
@@ -471,6 +474,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpages_advised(&self) -> (usize, usize) {
+        self.await_landing();
         let _entered = self.entered();
         let (mut advised, mut total) = (0, 0);
         for z in self.segs().iter().filter_map(|s| s.z.get()) {
@@ -502,6 +506,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_touches(&self) -> u64 {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -523,6 +528,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_raw_heat(&self) -> Vec<(Vec<u8>, u64)> {
+        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -543,6 +549,7 @@ impl Reader {
     /// partitions the reads go to, which allocates and pins the state for
     /// its walk, so it is read between passes and not inside one.
     pub fn zpage_heat(&self) -> Vec<ZHeat> {
+        self.await_landing();
         let _entered = self.entered();
         let mut out = Vec::new();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
@@ -580,6 +587,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_bounds(&self) -> Vec<(usize, usize, Vec<u32>)> {
+        self.await_landing();
         let _entered = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
@@ -595,6 +603,7 @@ impl Reader {
     }
 
     pub fn zpage_counts(&self) -> ZCounts {
+        self.await_landing();
         let _entered = self.entered();
         let rd = &self.shared.readers;
         let ev = &self.shared.z;
@@ -3266,6 +3275,18 @@ impl Reader {
             .chain(self.frozen())
             .map(|m| page_of(m.key_bytes() + m.value_bytes(), m.len()))
             .fold(page_of(self.state().mean_key_bytes, 1), usize::min)
+    }
+
+    /// `Shared::await_owed_landing` for a look by this handle, unless the
+    /// look is made inside a read of the handle's own -- its callback, or
+    /// while a cursor of it stands. Such a look is of the state the read
+    /// holds, which the landing does not change: a wait would keep the
+    /// read's pin, and what the pin holds, for nothing.
+    #[inline]
+    pub(super) fn await_landing(&self) {
+        if self.depth.get() == 0 {
+            self.shared.await_owed_landing();
+        }
     }
 
     /// `wait` run with nothing of the store's files lent to this handle's

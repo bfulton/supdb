@@ -24244,8 +24244,8 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
         let asker = db.reader().unwrap();
         db.hold_seal_durable(true);
         asker.hold_drain_ask(wide);
-        // The ask let go once the segment is published under the held
-        // fsyncs, the flush held at it.
+        // The ask let go once the segment is published under the hold, the
+        // flush held at it.
         let opener = std::thread::spawn(move || {
             if !wide {
                 return true;
@@ -24259,7 +24259,7 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
             asker.release_drain_ask();
             held
         });
-        // The seal's fsyncs held until a handle has seen the segment
+        // The seal's end held until a handle has seen the segment
         // published, and let go then from the handle's thread: published
         // under the hold, or never, which ends the wait at its own bound.
         // Where the flush answers early, the hold stands until it has: let
@@ -24302,18 +24302,18 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
              seal was held"
         );
         if background && early {
-            // Answered at the seal's readable landing with its fsyncs held,
+            // Answered at the seal's readable landing with its end held,
             // which a handle's thread lets go once the answer has come.
             assert!(
                 !answered_after_lift,
-                "the early flush waited for the held fsyncs"
+                "the early flush waited for the seal's held end"
             );
             assert_eq!(db.seal_waits().drains_early, 1);
         } else {
             assert!(
                 answered_after_lift,
-                "background {background}, early {early}: the flush answered before the held \
-                 fsyncs were let go"
+                "background {background}, early {early}: the flush answered before the \
+                 seal's held end was let go"
             );
             assert_eq!(db.seal_waits().drains_early, 0);
         }
@@ -25041,21 +25041,19 @@ fn the_lean_direct_run_writes_the_walks_bytes() {
 }
 
 /// A drain's close of a direct run whose every commit is synced runs on the
-/// writer up to the readable signal (`Options::close_readable_inline`): it
-/// makes no records' sync, since none is owed, so a sync set to fail is
-/// never asked and the flush answers; the drain is answered at the seal's
-/// readable landing, with the directory's fsync of its name left to the
-/// durable landing every time -- the readable signal comes before the
-/// flush's ask, and the loop leaves the landing to the ask
-/// (`SealJob::early_hint`), where landed first it paid that fsync there;
-/// and every key reads back through a handle and after a reopen. The seal
+/// writer up to the segment being in place (`Options::close_readable_inline`):
+/// it makes no records' sync, since none is owed, so a sync set to fail is
+/// never asked and the flush answers; the drain is answered early every
+/// time -- the segment is in place before the flush's ask, and the loop
+/// leaves the seal's phases to the ask (`SealJob::early_hint`); and every
+/// key reads back through a handle and after a reopen. The seal
 /// is held between its phases across the flush: a seal thread whose fsync
 /// ends before the segment work reads the flush's ask is landed whole by
 /// the loop, and the drain answered the strict way, which a loaded host
 /// made once in twelve stores. A store whose run closes with commits
 /// unsynced, and the option off, close on the seal thread as before.
 #[test]
-fn a_synced_runs_drain_closes_on_the_writer_and_defers_its_directory_sync() {
+fn a_synced_runs_drain_closes_on_the_writer_and_waits_for_no_sync() {
     let keys = drain_keys(true, 3000);
     for i in 0..12 {
         let d = scratch(&format!("closeinline-{i}"));
@@ -25080,11 +25078,6 @@ fn a_synced_runs_drain_closes_on_the_writer_and_defers_its_directory_sync() {
         drain_check(&r, &keys, "after the flush");
         drop(r);
         db.settle().unwrap();
-        let w = db.seal_waits();
-        assert_eq!(
-            w.dir_owed_syncs, 1,
-            "store {i}: the readable landing left the directory's fsync: {w:?}"
-        );
         assert!(direct_temps(&d).is_empty(), "{:?}", direct_temps(&d));
         drop(db);
         let db = Db::open(&d, opts).unwrap();
@@ -28220,7 +28213,7 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
         db.flush().unwrap();
         assert!(
             t.elapsed() < std::time::Duration::from_secs(15),
-            "ordered {ordered}: the flush waited for its seal's fsync ({:?})",
+            "ordered {ordered}: the flush waited for its seal's end ({:?})",
             t.elapsed()
         );
         let w = db.seal_waits();
@@ -28255,13 +28248,12 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
         drop(db);
 
         // Landed by the loop, with nothing held between the phases: the
-        // slot that names the seal written behind the directory's fsync
-        // the readable landing owed. The seal is held before it writes until
-        // the flush waits on it, so that the flush's ask is at the segment
-        // work before the seal is readable and the loop cannot land it
-        // readable first, which syncs the directory there: the shuffled
-        // load's ask waits in the join of the seal, and the ordered one's
-        // run is closed by the flush, which waits at the hold itself.
+        // slot that names the seal written behind the directory's fsync.
+        // The seal is held before it writes until the flush waits on it, so
+        // that the flush's ask is at the segment work before the segments
+        // are in place: the shuffled load's ask waits in the join of the
+        // seal, and the ordered one's run is closed by the flush, which
+        // waits at the hold itself.
         let d2 = scratch(&format!("drain-readable-loop-{ordered}"));
         let mut db = Db::create(&d2, opts.clone()).unwrap();
         drain_load(&mut db, &keys);
@@ -28301,16 +28293,134 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
         );
         db.settle().unwrap();
         let w = db.seal_waits();
-        assert_eq!(
-            (w.drains_early, w.dir_owed_syncs),
-            (1, 1),
-            "ordered {ordered}: {w:?}"
-        );
+        assert_eq!(w.drains_early, 1, "ordered {ordered}: {w:?}");
         assert!(direct_temps(&d2).is_empty());
         drop(db);
         let db = Db::open(&d2, opts).unwrap();
         assert_eq!((db.segments(), db.unsealed_keys()), (1, 0));
         drain_check(&db, &keys, "after the settle and the reopen");
+    }
+}
+
+/// What `Db::flush` says of a copy of the directory as it stood at one
+/// instant: made with the flush answered and its segment's sync held, so
+/// that nothing is named or retired under it, it opens with every key.
+#[test]
+fn a_copy_of_the_directory_after_an_answered_flush_opens_with_every_key() {
+    for ordered in [true, false] {
+        for one_file in [false, true] {
+            let tag = format!("ordered {ordered}, one file {one_file}");
+            let d = scratch(&format!("drain-copy-{ordered}-{one_file}"));
+            let copy = scratch(&format!("drain-copy-{ordered}-{one_file}-to"));
+            let opts = Options {
+                one_file,
+                ..common::options()
+            };
+            let keys = drain_keys(ordered, 3000);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            drain_load(&mut db, &keys);
+            db.hold_seal_sync(true);
+            db.flush().unwrap();
+            assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
+            assert!(db.in_flight().0, "{tag}: the seal waits at its sync");
+            copy_store(&d, &copy);
+            db.hold_seal_sync(false);
+            let at = Db::open(&copy, opts).unwrap();
+            drain_check(&at, &keys, &tag);
+            db.close().unwrap();
+        }
+    }
+}
+
+/// A flush whose writes were all durable before it is answered with its
+/// seal's segments written and none of them synced
+/// (`Maint::drain_early`), and what readers are given stays the table until
+/// the syncs have returned. Held there (`Db::hold_seal_sync`): the flush
+/// returns, every key reads right, and a call that reports the store's
+/// segments, made from another thread, waits. Let go, that call answers
+/// with the segment and not the table. And a store crashed in the window
+/// opens with every key: the segment, which no sync covered, torn in half.
+#[test]
+fn a_durable_flush_is_answered_before_its_segments_sync() {
+    for ordered in [true, false] {
+        for crash in [false, true] {
+            let tag = format!("ordered {ordered}, crash {crash}");
+            let d = scratch(&format!("drain-in-place-{ordered}-{crash}"));
+            // No form files, and a store of files, as
+            // `a_crash_after_a_flush_answered_at_readable_keeps_every_commit`
+            // has them.
+            let opts = Options {
+                zpages: supdb::ZPages::Off,
+                ..common::files(common::options())
+            };
+            assert!(opts.drain_answers_readable, "the engine's default");
+            let keys = drain_keys(ordered, 3000);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            drain_load(&mut db, &keys);
+            let synced: Vec<(PathBuf, u64)> = direct_temps(&d)
+                .into_iter()
+                .map(|p| {
+                    let n = std::fs::metadata(&p).unwrap().len();
+                    (p, n)
+                })
+                .collect();
+            assert_eq!(synced.len(), usize::from(ordered), "{tag}: a run");
+            db.hold_seal_sync(true);
+            db.flush().unwrap();
+            assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
+            assert!(db.in_flight().0, "{tag}: the seal waits at its sync");
+            let r = db.reader().unwrap();
+            drain_check(&r, &keys, "after the flush");
+            if crash {
+                db.crash();
+                // A handle that outlives the store waits for no landing.
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || tx.send(r.levels()));
+                let at = rx.recv_timeout(std::time::Duration::from_secs(60));
+                assert_eq!(at, Ok((0, 0)), "{tag}: a look past the crash");
+                for (p, n) in &synced {
+                    let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+                    f.set_len(*n).unwrap();
+                }
+                if !ordered {
+                    let names = common::seg_names(&d);
+                    assert!(!names.is_empty(), "{tag}: no segment to tear");
+                    for name in names {
+                        let p = d.join(&name);
+                        let n = std::fs::metadata(&p).unwrap().len();
+                        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+                        f.set_len(n / 2).unwrap();
+                    }
+                }
+                let db = Db::open(&d, opts).unwrap();
+                drain_check(&db, &keys, "after the crash");
+                continue;
+            }
+            let (look, answer) = (db.reader().unwrap(), std::sync::mpsc::channel());
+            let looker = std::thread::spawn(move || {
+                let at = (look.levels(), look.unsealed_keys());
+                let _ = answer.0.send(at);
+            });
+            // Parked in its wait: a segment given to readers while its
+            // sync is held would answer it with none.
+            wait_for("the look at the levels to wait", || {
+                r.wake_counts().owed.0 > 0
+            });
+            assert!(
+                answer.1.try_recv().is_err(),
+                "{tag}: the look answered over a segment behind no sync"
+            );
+            db.hold_seal_sync(false);
+            let at = answer.1.recv_timeout(std::time::Duration::from_secs(60));
+            assert_eq!(at, Ok(((1, 0), 0)), "{tag}: the look at the landing");
+            looker.join().unwrap();
+            drain_check(&r, &keys, "after the landing");
+            drop(r);
+            drop(db);
+            let db = Db::open(&d, opts).unwrap();
+            assert_eq!((db.segments(), db.unsealed_keys()), (1, 0), "{tag}");
+            drain_check(&db, &keys, "after the reopen");
+        }
     }
 }
 

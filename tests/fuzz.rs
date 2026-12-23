@@ -750,7 +750,7 @@ impl More {
             settle_late: r.chance(15),
             budget: r
                 .chance(25)
-                .then(|| [1 << 20, 64 << 20, 1 << 30][r.below(3)]),
+                .then(|| [16 << 20, 64 << 20, 1 << 30][r.below(3)]),
             low_io: r.chance(15),
             sync_every: if r.chance(15) { 4 << 10 } else { 0 },
             advice: r

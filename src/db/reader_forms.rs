@@ -1929,6 +1929,7 @@ impl Reader {
     /// whether the block is held as a copy too, the entries reads have
     /// taken from it since it was written, and the cheap form's shape.
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
+        self.await_landing();
         let _e = self.entered();
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
@@ -1959,6 +1960,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forget_form_unretracted(&self, key: &[u8]) -> bool {
+        self.await_landing();
         let _e = self.entered();
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
@@ -1988,6 +1990,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn published_kind(&self, key: &[u8]) -> Option<&'static str> {
+        self.await_landing();
         let _e = self.entered();
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
@@ -3175,10 +3178,7 @@ impl Reader {
                         let hi = ((b + 1) * CACHE_BLOCK).min(seg.blob.keys());
                         let copied = match ctx.copy_from_deltas(src, lo..hi, sb) {
                             Ok(copied) => copied,
-                            Err(e) if self.block_not_made(table, b, &e) => {
-                                whole = false;
-                                continue;
-                            }
+                            Err(e) if self.block_not_made(table, b, &e) => continue,
                             Err(_) => return false,
                         };
                         // Held to a copy built from the sources, whatever
@@ -3209,10 +3209,7 @@ impl Reader {
                             // its sources' to walk.
                             None => match ctx.materialize(src, None, table, b, unsealed) {
                                 Ok(form) => form,
-                                Err(e) if self.block_not_made(table, b, &e) => {
-                                    whole = false;
-                                    continue;
-                                }
+                                Err(e) if self.block_not_made(table, b, &e) => continue,
                                 Err(_) => return false,
                             },
                         }
@@ -3241,20 +3238,15 @@ impl Reader {
                         .convert_total_ns
                         .fetch_add(t_total.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
                     continue;
-                } else if table.slots[b].is_some() || !table.overlaid(b) {
-                    continue;
-                } else if table.is_unbuildable(b) {
-                    whole = false;
+                } else if table.slots[b].is_some() || !table.overlaid(b) || table.is_unbuildable(b)
+                {
                     continue;
                 }
                 self.shared.forms_events[6].fetch_add(1, AtomicOrdering::Relaxed);
                 let t_build = std::time::Instant::now();
                 let built = match ctx.materialize(src, None, table, b, unsealed) {
                     Ok(form) => self.share_form(form),
-                    Err(e) if self.block_not_made(table, b, &e) => {
-                        whole = false;
-                        continue;
-                    }
+                    Err(e) if self.block_not_made(table, b, &e) => continue,
                     Err(_) => return false,
                 };
                 stamp.build_ns += t_build.elapsed().as_nanos() as u64;
@@ -3263,6 +3255,9 @@ impl Reader {
                 table.slots[b] = Some(built);
                 self.list_built_bytes(pi, b, table, bytes);
             }
+            // A block passed by above is on the table's list of the damaged
+            // (`block_not_made`): asked once a table, and not at each block.
+            whole &= table.unbuildable.is_empty();
         }
         whole
     }

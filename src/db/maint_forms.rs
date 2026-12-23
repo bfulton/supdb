@@ -1910,7 +1910,7 @@ impl Maint {
         // attached -- a settle that came while the loop built the partition
         // a drain had just landed asked every page of the records back, in
         // a test of the drop three runs in forty once a durable flush was
-        // answered at its seal's readable landing, and none before.
+        // answered ahead of its seal's durable landing, and none before.
         let building: Vec<&str> = [self.zbuild.as_ref(), self.zahead.as_ref()]
             .into_iter()
             .flatten()

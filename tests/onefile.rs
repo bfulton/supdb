@@ -624,24 +624,18 @@ fn kill(db: Db, d: &Path) -> PathBuf {
 }
 
 #[test]
-fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names() {
-    a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(small, "");
+fn a_seal_cut_before_its_sync_leaves_room_nobody_names() {
+    a_seal_cut_before_its_sync_leaves_room_nobody_names_in(small, "");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[cfg(feature = "cipher")]
-fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_under_a_cipher() {
-    a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
-        sealed_small,
-        "sealed-",
-    );
+fn a_seal_cut_before_its_sync_leaves_room_nobody_names_under_a_cipher() {
+    a_seal_cut_before_its_sync_leaves_room_nobody_names_in(sealed_small, "sealed-");
 }
 
-fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
-    small: fn(bool) -> Options,
-    tag: &str,
-) {
+fn a_seal_cut_before_its_sync_leaves_room_nobody_names_in(small: fn(bool) -> Options, tag: &str) {
     let root = scratch(&format!("{tag}unsynced"));
     let (d, whole, cut) = (root.join("store"), root.join("whole"), root.join("cut"));
     std::fs::create_dir_all(&d).unwrap();
@@ -657,20 +651,19 @@ fn a_seal_cut_between_its_landing_and_its_sync_leaves_room_nobody_names_in(
     db.zpages_settle().unwrap();
     let before = db.stats().one.unwrap();
     let len_before = std::fs::metadata(d.join("store.one")).unwrap().len();
-    // A seal's segments in place and read from, their sync not begun: the
+    // A seal's segments in place, their sync not begun: the
     // manifest on the device names nothing of them, and the log holds
     // their writes.
-    db.hold_seal_durable(true);
-    let segs = db.segments();
+    db.hold_seal_sync(true);
     load(&mut db, &mut model, 2000, "b");
-    wait_past("the seal's readable landing", segs as u64, || {
-        db.segments() as u64
+    wait_for("the seal before its sync", || {
+        db.seals_at_landing_hold() > 0
     });
     assert_eq!(dump(&db), model);
     let paused = db.pause_segment_work();
     copy_files(&d, &whole);
     drop(paused);
-    db.hold_seal_durable(false);
+    db.hold_seal_sync(false);
     db.flush().unwrap();
     db.settle().unwrap();
     assert_eq!(dump(&db), model);
@@ -1711,19 +1704,19 @@ fn a_seal_whose_data_file_sync_fails_is_named_by_no_manifest_in(
     db.settle().unwrap();
     db.zpages_settle().unwrap();
     let named = common::store_names(&d);
-    // The seal's segments in the data file and published, their sync not
+    // The seal's segments in the data file and read by nobody, their sync not
     // begun; then the sync, failed. No merge starts meanwhile, whose
     // output's sync would take the failure first.
     db.hold_merge_start(true);
-    db.hold_seal_durable(true);
-    let segs = db.segments();
+    db.hold_seal_sync(true);
     load(&mut db, &mut model, 2000, "b");
-    // The seal's table frozen and its segment on its way: in the data file
-    // and published in the clear, a memory file until its envelope is
-    // written at its durable step under a cipher.
-    wait_past("the seal's freeze", segs as u64, || db.segments() as u64);
+    // Under a cipher a memory file until its envelope is written, which is
+    // the step held.
+    wait_for("the seal before its sync", || {
+        db.seals_at_landing_hold() > 0
+    });
     db.fail_next_one_sync(true);
-    db.hold_seal_durable(false);
+    db.hold_seal_sync(false);
     // The seals queued behind the failed one never land, so the seal
     // queue stopping is what ends the window, not their landings.
     wait_for("the queue's stop", || db.seals_wedged());
