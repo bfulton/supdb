@@ -22,10 +22,10 @@
 //! memory.
 
 use super::{
-    asleep_seen, close_to_writes, look_lives, look_stands, publish_over, raise_asleep,
-    release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock,
-    shared_release, sweep_quiet_lists, write_reads_closed, QuietEnd, QuietList, Readers,
-    RetireList,
+    asleep_seen, close_to_writes, look_lives, look_stands, publish_over, put_where_empty,
+    raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
+    seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists, take_waiting,
+    write_reads_closed, QuietEnd, QuietList, Readers, RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -606,5 +606,38 @@ fn a_look_beside_a_publish_trims_what_it_read() {
             read == swapped_in || seen == 2,
             "a look and a publish that missed each other"
         );
+    });
+}
+
+/// The segment work's stop beside an error that waits (`stop_over`,
+/// `put_where_empty`, `take_waiting`, as `Shared::wedge`,
+/// `Shared::put_maint_err` and a commit make them): a merge's error lies in
+/// the slot as the stop is raised, and a commit beside the stop takes what
+/// it finds there and, having taken an error, reads the flag (`Db::heard`).
+/// Either that commit keeps the failure, or the stop's answer is left for
+/// the next one.
+#[test]
+fn a_stop_beside_an_error_that_waits_is_heard() {
+    model(2, || {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(AtomicPtr::new(std::ptr::null_mut::<u8>()));
+        // The two errors: addresses told apart and never read.
+        let merges = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        let stops = std::ptr::NonNull::<u64>::dangling().as_ptr().cast::<u8>();
+        assert!(put_where_empty(&slot, merges));
+        let (f, s) = (stopped.clone(), slot.clone());
+        let commit = loom::thread::spawn(move || {
+            let took = take_waiting(&s);
+            assert!(took == merges || took == stops, "a commit found no error");
+            f.load(Acquire)
+        });
+        let over = stop_over(&stopped, &slot, || stops);
+        let kept = commit.join().unwrap();
+        let left = take_waiting(&slot);
+        assert!(
+            kept || left == stops,
+            "a stopped queue that no commit hears of"
+        );
+        assert!(over.is_null() || over == merges);
     });
 }

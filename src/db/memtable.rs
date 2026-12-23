@@ -1140,11 +1140,17 @@ pub(super) const HOLD_DRAIN_ASK: u8 = 32;
 pub(super) const DRAIN_ASK_HELD: u8 = 64;
 
 /// A test's: the wait of the holds `Shared::cond_hold` keeps
-/// (`Reader::hold_cond`, `Db::hold_own_seal`), while any of `bits` is set,
-/// a millisecond between its looks.
+/// (`Reader::hold_cond`, `Db::hold_own_seal`), while any of `bits` is set.
 #[cold]
 pub(super) fn cond_hold_wait(h: &std::sync::atomic::AtomicU8, bits: u8) {
-    while h.load(AtomicOrdering::Acquire) & bits != 0 {
+    hold_wait(|| h.load(AtomicOrdering::Acquire) & bits != 0);
+}
+
+/// A test's: the wait at a hold, a millisecond between its looks at
+/// whether it still `holds`.
+#[cold]
+pub(super) fn hold_wait(holds: impl Fn() -> bool) {
+    while holds() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
@@ -4586,15 +4592,20 @@ impl MemTable {
     /// (`len_written`), past the bound: that is the table's length as the
     /// operation began, which stops below the first entry not yet written,
     /// and the handle's own writes may stand above it.
+    #[inline(always)]
     pub(super) fn log_end(&self, bound: usize) -> usize {
+        // The one writer's hashed table in one test, as `log_len` asks it.
+        if !(self.log_range || self.shared.is_some()) {
+            return self.log.len().min(bound);
+        }
         // An ordered table is answered first, as `len` answers it: it is
         // never shared, and it is the table a load of keys in order reads.
-        if self.log_range {
-            return self.len().min(bound);
+        if self.slim_entries {
+            return self.slim.len().min(bound);
         }
         match self.shared.as_deref() {
             Some(st) => self.len_claimed(st),
-            None => self.log.len().min(bound),
+            None => self.entries.len().min(bound),
         }
     }
 

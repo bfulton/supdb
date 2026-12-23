@@ -3008,7 +3008,9 @@ impl Wal {
             // What follows the file is the last record the walk kept, which
             // the open cuts the file back to and the writer appends after: the
             // tag the writer sealed last, in a file a later one was begun
-            // after.
+            // after. A file it kept nothing of leaves what came before it,
+            // whatever its header says: one of v0.1.0's holds no link. Its
+            // own link stands where the walk began here.
             let kept = opened
                 .ends
                 .iter()
@@ -3025,7 +3027,13 @@ impl Wal {
                 Some(end) => Some(on(buf.tag_before(end as usize))),
                 None if mismatched => follows,
                 None if placed.is_some() => Some(on(tag)),
-                None => enc.link().map(on),
+                None => match follows {
+                    Some(w) => Some(After {
+                        linked: w.linked || enc.link().is_some(),
+                        ..on(w.link)
+                    }),
+                    None => enc.link().map(on),
+                },
             };
             let valid = kept.unwrap_or(start as u64);
             Ok((next, file_end(valid), ended))

@@ -12,8 +12,7 @@
 //! (`VecBytes`), so that the open reads no page from the device and takes
 //! no fault on a mapping. Each round opens it with the key section's
 //! verification and without it (`BlobOptions::verify_index`), and sums the
-//! section's bytes a word at a time, which is what one core reads of
-//! memory; the best round of each is printed, and the verification's rate
+//! file's bytes a word at a time, which is what one core reads of memory; the best round of each is printed, and the verification's rate
 //! is the section's bytes over the difference of the two opens.
 
 use std::time::{Duration, Instant};

@@ -315,7 +315,7 @@ impl Db {
             forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
-            forms_at: AtomicUsize::new(usize::MAX),
+            forms_at: AtomicUsize::new(FORMS_AT_NONE),
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
@@ -1921,7 +1921,7 @@ impl Db {
             forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
-            forms_at: AtomicUsize::new(usize::MAX),
+            forms_at: AtomicUsize::new(FORMS_AT_NONE),
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
@@ -2221,7 +2221,7 @@ impl Db {
                 forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(cur.reader_scans.load(AtomicOrdering::Relaxed)),
-                forms_at: AtomicUsize::new(usize::MAX),
+                forms_at: AtomicUsize::new(FORMS_AT_NONE),
                 forms_complete: std::sync::atomic::AtomicBool::new(false),
                 scans: AtomicU64::new(0),
                 forms_bytes: AtomicUsize::new(0),
@@ -2587,7 +2587,10 @@ impl Db {
     /// did not leaves it where it was.
     pub fn forms_position(&self) -> usize {
         let _op = self.op();
-        self.state().forms_at.load(AtomicOrdering::Acquire)
+        match self.state().forms_at.load(AtomicOrdering::Acquire) {
+            FORMS_AT_NONE => usize::MAX,
+            at => at,
+        }
     }
 
     /// A test's: the slots the reader table has made, its first array's
