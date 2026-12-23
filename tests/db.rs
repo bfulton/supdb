@@ -27675,6 +27675,106 @@ fn a_store_asleep_with_a_state_held_frees_it_at_the_holders_drop() {
         // bound on a leak. A release that swept nothing is neither.
         assert!(
             db.retired_found_taken() > taken,
+/// The pieces `a_stopped_store` seals, of the same keys, so that none is
+/// taken into a partition by a link.
+const STOPPED_PIECES: usize = 3;
+
+/// A store of `STOPPED_PIECES` pieces whose segment work a failed landing
+/// has stopped, and a handle over it: with `merging`, the pieces' merge held
+/// in flight before its landing (`Db::hold_merge_landing`).
+fn a_stopped_store(name: &str, opts: Options, merging: bool) -> (PathBuf, Db, Reader) {
+    let d = scratch(name);
+    let mut db = Db::create(&d, opts).unwrap();
+    db.hold_merge_landing(merging);
+    let piece = |db: &mut Db| {
+        for i in 0..2_000u32 {
+            db.put(&i.to_be_bytes(), b"value");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    };
+    for n in 1..=STOPPED_PIECES {
+        piece(&mut db);
+        wait_for("the piece's landing", || {
+            !db.in_flight().0 && db.levels().1 == n
+        });
+    }
+    wait_for("the merge of the pieces", || {
+        db.stats().merges_in_flight == usize::from(merging)
+    });
+    db.fail_next_landing();
+    piece(&mut db);
+    wait_for("the stop", || db.seals_wedged());
+    let h = db.reader().unwrap();
+    (d, db, h)
+}
+
+/// The segment work's loop falls asleep past `was`.
+fn sleeps_past(h: &Reader, was: supdb::db::IdleWakes, what: &str) {
+    wait_for(what, || {
+        let c = idle(h);
+        c.sleeps + c.clock_sleeps > was.sleeps + was.clock_sleeps
+    });
+}
+
+/// A merge that ends in a stopped store may not land, since its landing
+/// writes the manifest: it waits there for the close, and is nothing in
+/// flight to the loop, which sleeps.
+#[test]
+fn a_stopped_store_sleeps_over_a_merge_it_may_not_land() {
+    let opts = Options {
+        l0_trigger: STOPPED_PIECES,
+        merge_plan_idle: false,
+        publish_in_background: true,
+        ..common::options()
+    };
+    let (d, db, h) = a_stopped_store("stopped-merge", opts, true);
+    let was = idle(&h);
+    db.hold_merge_landing(false);
+    sleeps_past(&h, was, "a sleep over the merge that ended");
+    assert_eq!(
+        db.stats().merges_in_flight,
+        1,
+        "premise: the merge has not landed"
+    );
+    assert_eq!(db.levels().1, STOPPED_PIECES, "nor retired a piece");
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a read asks of a stopped store's segment work -- the first
+/// partitioning (`Options::adaptive_shape`), the plan a scan is owed
+/// (`Options::merge_plan_idle`) -- the stop leaves undone, and the loop
+/// sleeps past it.
+#[test]
+fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
+    for (what, shape, plan) in [("shape", true, false), ("plan", false, true)] {
+        let opts = Options {
+            l0_trigger: 1000,
+            adaptive_shape: shape,
+            merge_plan_idle: plan,
+            merge_chains: plan,
+            publish_in_background: true,
+            ..common::options()
+        };
+        let (d, db, h) = a_stopped_store(&format!("stopped-{what}"), opts, false);
+        for _ in 0..3 {
+            let mut n = 0;
+            h.scan(b"", 100, kv(&mut |_, _| n += 1)).unwrap();
+            assert_eq!(n, 100, "{what}");
+            assert_eq!(
+                db.levels(),
+                (0, STOPPED_PIECES),
+                "{what}: premise, pieces and no partition for the scan to ask about"
+            );
+            let was = idle(&h);
+            sleeps_past(&h, was, "a sleep past a scan after the stop");
+        }
+        drop((h, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
             "the drop swept what it held: {left} left with no sweep holding the list"
         );
         wait_for("the sweep that held the list", || db.retired_states() == 0);
