@@ -1,10 +1,9 @@
 // The browser library: a supdb reader over a byte source, in JavaScript.
 //
-// There is no binding generator here. The wasm module exports eleven C
-// functions that pass integers and byte ranges, and this file is the whole
-// glue for them -- about two hundred lines against the descriptor sections,
-// shims and reflection a generator would add to something the size budget
-// is explicitly about. `web/build.sh` measures what ships.
+// There is no binding generator here. The wasm module exports C functions
+// that pass integers and byte ranges, and this file is the whole glue for
+// them, without the descriptor sections, shims and reflection a generator
+// would add to something the size budget is explicitly about. `web/build.sh` measures what ships.
 //
 // Three byte sources, one API:
 //
@@ -443,16 +442,16 @@ export function hostImports(length, readInto, memory, onError) {
   };
 }
 
+/// `wasm` is the module's bytes, as an `ArrayBuffer` or a `Uint8Array`, a
+/// compiled `WebAssembly.Module`, or the `Response` that carries it.
 async function instantiate(wasm, host) {
   const imports = { env: host };
-  const src =
+  const got =
     wasm instanceof Response
       ? await WebAssembly.instantiateStreaming(wasm, imports)
-      : await WebAssembly.instantiate(
-          wasm instanceof ArrayBuffer ? wasm : wasm.buffer,
-          imports,
-        );
-  return src.instance;
+      : await WebAssembly.instantiate(wasm, imports);
+  // Of a compiled module the platform answers the instance itself.
+  return got instanceof WebAssembly.Instance ? got : got.instance;
 }
 
 /// Open over an object already in this realm's memory.

@@ -34,6 +34,26 @@ for (const file of readdirSync(store).filter((f) => f.endsWith(".sup"))) {
 }
 assert.ok(segment, `no segment of ${store} holds ${LONG} in a block`);
 
+// The module as a page may hold it: its bytes whole, a view of a part of a
+// longer buffer, at its start and past it, and compiled.
+{
+  const big = new Uint8Array(wasm.length + 48);
+  big.set(wasm, 16);
+  const front = new Uint8Array(wasm.length + 48);
+  front.set(wasm, 0);
+  for (const [what, m] of [
+    ["an ArrayBuffer", new Uint8Array(wasm).buffer],
+    ["a view past the start", big.subarray(16, 16 + wasm.length)],
+    ["a view at the start", front.subarray(0, wasm.length)],
+    ["a compiled module", await WebAssembly.compile(wasm)],
+    ["a Response", new Response(wasm, { headers: { "content-type": "application/wasm" } })],
+  ]) {
+    const r = await openMemory(m, segment);
+    assert.ok(r.count(LONG) > 0, what);
+    r.close();
+  }
+}
+
 // A cache that holds what its last plan named and nothing else: what a full
 // one may come to, since it evicts whatever a plan does not name.
 function lastPlanOnly(bytes) {
