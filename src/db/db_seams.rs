@@ -226,6 +226,9 @@ impl Reader {
         // a half instructions a key of the writer's round, in a function
         // no line of it runs (the same count's `work` at `e002b04`).
         let rests = self.shared.pager.is_some();
+        if let (true, Some(p)) = (counted, self.shared.pager.as_ref()) {
+            p.enter();
+        }
         let tables_off = counted && self.tables_refused();
         if counted && !tables_off {
             self.shared

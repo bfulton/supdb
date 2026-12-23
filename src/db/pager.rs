@@ -587,6 +587,12 @@ impl NoPager {
     pub(crate) fn hold(&self) -> Hold {
         match *self {}
     }
+    pub(crate) fn enter(&self) {
+        match *self {}
+    }
+    pub(crate) fn leave(&self) {
+        match *self {}
+    }
     #[cfg(feature = "cipher")]
     pub(crate) fn stop(&self) {
         match *self {}
@@ -653,6 +659,13 @@ pub(crate) struct Pager {
     woken: Condvar,
     stop: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The system's refusal to make the evictor's thread, until the store
+    /// that would have it asks (`started`).
+    refused: Mutex<Option<Error>>,
+    /// Who reads through the cache: the open store, and each handle its
+    /// caller holds, which may outlive it. The evictor is stopped by the
+    /// last to go (`leave`).
+    users: AtomicUsize,
     /// The evictor's thread id, from its first look; 0 before it, and off
     /// Linux.
     tid: AtomicI64,
@@ -736,20 +749,31 @@ impl Pager {
             woken: Condvar::new(),
             stop: AtomicBool::new(false),
             thread: Mutex::new(None),
+            refused: Mutex::new(None),
+            users: AtomicUsize::new(1),
             tid: AtomicI64::new(0),
             counts: Counts::default(),
         });
         p.set_budget(limit);
         let weak = Arc::downgrade(&p);
-        let t = std::thread::Builder::new()
-            .name("supdb-pager".into())
-            .spawn(move || Pager::run(weak));
-        // A thread the system will not make is a cache that gives nothing
-        // back, which is the store held in memory: said where it is asked.
-        if let Ok(t) = t {
-            *lock(&p.thread) = Some(t);
+        let builder = std::thread::Builder::new().name("supdb-pager".into());
+        #[cfg(test)]
+        let builder = match REFUSE_EVICTOR.take() {
+            true => builder.stack_size(usize::MAX / 4),
+            false => builder,
+        };
+        match builder.spawn(move || Pager::run(weak)) {
+            Ok(t) => *lock(&p.thread) = Some(t),
+            Err(e) => *lock(&p.refused) = Some(e),
         }
         p
+    }
+
+    /// The error the system refused the evictor's thread with, if it did: a
+    /// cache that gives nothing back is the store held in memory, which no
+    /// store is opened over.
+    pub(crate) fn started(&self) -> Result<()> {
+        lock(&self.refused).take().map_or(Ok(()), Err)
     }
 
     /// The budget and the two lines past it. A fixed budget's lines are
@@ -1000,13 +1024,38 @@ impl Pager {
         self.era.load(Ordering::SeqCst)
     }
 
+    /// A test's: whether the evictor has been stopped and joined.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn ended(&self) -> bool {
+        self.stopped() && lock(&self.thread).is_none()
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn freed_era(&self) -> u64 {
         self.freed_era.load(Ordering::Relaxed)
     }
 
-    /// The evictor stopped and joined: for the store's close. What the
-    /// cache holds stays lent until its files go.
+    /// One more reader through the cache: a caller's handle, made from the
+    /// store or from another handle, so while one user stands.
+    pub(crate) fn enter(&self) {
+        self.users.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The store closed, or a caller's handle dropped: where it is the last
+    /// to read through the cache, the evictor is stopped and joined. A
+    /// handle that outlives its store reads within the budget as it did.
+    /// Called with the leaver's share of the store still held, so that the
+    /// evictor, which takes one for a moment (`PagerGrace`), is never the
+    /// last to let go of it.
+    pub(crate) fn leave(&self) {
+        if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.stop();
+            self.set_grace(None);
+        }
+    }
+
+    /// The evictor stopped and joined. What the cache holds stays lent until
+    /// its files go.
     #[cfg(feature = "cipher")]
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -1130,7 +1179,7 @@ impl Pager {
     /// to be so no longer, or for a breath.
     #[cfg(feature = "cipher")]
     pub(crate) fn breathe_swamped(&self) {
-        if !self.swamped() {
+        if !self.swamped() || self.stopped() {
             return;
         }
         Counts::bump(&self.counts.breaths);
@@ -1160,7 +1209,7 @@ impl Pager {
     /// wait ends as well where `leave` says so, looked at between naps.
     #[cfg(feature = "cipher")]
     pub(crate) fn breathe_unless(&self, leave: impl Fn() -> bool) {
-        if !self.crowded() {
+        if !self.crowded() || self.stopped() {
             return;
         }
         Counts::bump(&self.counts.breaths);
@@ -1169,6 +1218,12 @@ impl Pager {
             self.nudge();
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+
+    /// Whether the evictor is gone, or going: a store left as a crash
+    /// leaves it (`vault::crash`). Nobody waits for it to give back.
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
     }
 
     // -- the evictor ---------------------------------------------------
@@ -2053,6 +2108,7 @@ impl Paged {
                     {
                         continue;
                     }
+                    let claim = Claim(state);
                     #[cfg(test)]
                     stand_there(&self.pause_claim);
                     // A fill must not land in pages on their way out: the
@@ -2061,20 +2117,20 @@ impl Paged {
                     // waits in turn for no chunk of the unit to be `BUSY`
                     // before it lets the pages go.
                     if !self.rescue(unit) {
-                        state.store(EMPTY, Ordering::SeqCst);
+                        drop(claim);
                         self.gone(unit);
                         continue;
                     }
                     match self.fill(c) {
                         Ok(()) => {
                             self.present.fetch_add(1, Ordering::Relaxed);
-                            state.store(COLD, Ordering::SeqCst);
+                            claim.filled();
                             Counts::bump(&self.pager.counts.fills);
                             self.pager.add(self.chunk_len(c) as u64);
                             return true;
                         }
                         Err(e) => {
-                            state.store(EMPTY, Ordering::SeqCst);
+                            drop(claim);
                             if !self.regenerable {
                                 self.pager.poison(&e.to_string());
                             }
@@ -2288,6 +2344,28 @@ impl Paged {
             }
         }
         bytes
+    }
+}
+
+/// A chunk this thread moved to `BUSY` to fill: empty again unless the fill
+/// ends well, one ended by a panic of the caller's cipher included, which
+/// every later reader of the chunk and the evictor would wait on for ever.
+#[cfg(feature = "cipher")]
+struct Claim<'a>(&'a AtomicU8);
+
+#[cfg(feature = "cipher")]
+impl Claim<'_> {
+    /// The chunk's plaintext is in its place.
+    fn filled(self) {
+        self.0.store(COLD, Ordering::SeqCst);
+        std::mem::forget(self);
+    }
+}
+
+#[cfg(feature = "cipher")]
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.store(EMPTY, Ordering::SeqCst);
     }
 }
 
@@ -3942,6 +4020,13 @@ fn taken_back(s: &AtomicU8) -> u8 {
     was
 }
 
+#[cfg(all(test, feature = "cipher"))]
+thread_local! {
+    /// A test's: the next cache this thread makes asks for an evictor whose
+    /// stack no system has the room for.
+    pub(crate) static REFUSE_EVICTOR: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A test's: the thread that comes here while `seam` is asked for (1)
 /// stands here (2) until the test lets it go (0).
 #[cfg(all(test, feature = "cipher"))]
@@ -5439,6 +5524,89 @@ mod tests {
         assert_eq!(pager.counts().fills, fills + 1, "one chunk, one fill");
         assert_eq!(p.present_chunks(), 1);
         assert_eq!(pager.held(), CHUNK as u64);
+        drop(h);
+        drop(p);
+        pager.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nobody waits for an evictor that is gone: past both lines of a cache
+    /// whose evictor was stopped, a read and the store's own work go on at
+    /// once.
+    #[test]
+    fn a_cache_with_no_evictor_is_not_waited_for() {
+        let dir = scratch("nobody");
+        let bytes = plain(16 * 1024 * 1024, 5);
+        envelope(&dir.join("e"), &bytes, 33);
+        let pager = Pager::new(0);
+        let p = sparse(&pager, &dir.join("e"), 33);
+        pager.stop();
+        let _h = pager.hold();
+        for c in 0..p.state.len() {
+            assert!(p.ensure((c * CHUNK) as u64, 1));
+        }
+        assert!(pager.swamped() && pager.crowded(), "the premise");
+        pager.breathe_swamped();
+        pager.breathe();
+        assert_eq!(pager.counts().breaths, 0);
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Toy`, panicking at a decryption while it is told to.
+    struct Trips(Toy, Arc<AtomicBool>);
+
+    impl Aead for Trips {
+        fn encrypt(&self, nonce: &[u8; NONCE], aad: &[u8], buf: &mut [u8]) -> [u8; TAG] {
+            self.0.encrypt(nonce, aad, buf)
+        }
+        fn decrypt(
+            &self,
+            nonce: &[u8; NONCE],
+            aad: &[u8],
+            buf: &mut [u8],
+            tag: &[u8; TAG],
+        ) -> bool {
+            let ok = self.0.decrypt(nonce, aad, buf, tag);
+            assert!(!self.1.load(Ordering::SeqCst), "a caller's cipher trips");
+            ok
+        }
+    }
+
+    /// A caller's cipher that panics leaves its chunk to the next reader:
+    /// the panic is its caller's, the chunk is empty and counted nowhere,
+    /// the next reader fills it, and the evictor, which waits for a chunk
+    /// being filled, has none to wait for.
+    #[test]
+    fn a_cipher_that_panics_leaves_its_chunk_to_the_next_reader() {
+        let dir = scratch("trips");
+        let bytes = plain(4 * 1024 * 1024, 9);
+        envelope(&dir.join("e"), &bytes, 27);
+        // The marks are the test's, as above.
+        let pager = Pager::new(1 << 40);
+        let trip = Arc::new(AtomicBool::new(false));
+        let aead = secret_aead(|| Trips(Toy(27), trip.clone())).unwrap();
+        let back = Back::open(&dir.join("e"), aead, b"").unwrap();
+        let p = Paged::sparse(&pager, back, "a file").unwrap();
+        let h = pager.hold();
+        assert!(p.ensure(0, 100));
+        trip.store(true, Ordering::SeqCst);
+        let panicked =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.ensure(CHUNK as u64, 100)));
+        trip.store(false, Ordering::SeqCst);
+        assert!(panicked.is_err(), "the premise: the cipher panicked");
+        // Asserted before anything reads the chunk or marks its unit, either
+        // of which would wait for ever for a chunk left `BUSY`.
+        assert_eq!(p.state[1].load(Ordering::SeqCst), EMPTY);
+        assert_eq!((p.present_chunks(), pager.held()), (1, CHUNK as u64));
+        assert!(pager.check().is_ok(), "a panic is no damage");
+        assert_eq!(
+            read(&p, CHUNK as u64, 100).as_deref(),
+            Some(&bytes[CHUNK..CHUNK + 100])
+        );
+        assert_eq!(pager.held(), 2 * CHUNK as u64);
+        wait_for("the unit marked", || p.mark(0) > 0);
+        assert_eq!(p.free(0), 2 * CHUNK as u64);
         drop(h);
         drop(p);
         pager.stop();

@@ -2027,6 +2027,10 @@ impl Drop for Reader {
                 .store(false, AtomicOrdering::SeqCst);
             self.shared.readers.release(slot);
         }
+        // Behind the slot, which the evictor may be waiting for.
+        if let (true, Some(p)) = (self.counted, self.shared.pager.as_ref()) {
+            p.leave();
+        }
     }
 }
 

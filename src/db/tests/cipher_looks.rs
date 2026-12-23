@@ -317,6 +317,123 @@ fn a_close_that_joins_a_merge_holds_nothing_of_the_cache() {
     }
 }
 
+/// A handle that outlives its store reads within the cache's budget as it
+/// did while the store was open: the evictor runs until the last handle
+/// goes, and is joined there; and at the store's own drop where there is
+/// no handle. The store is ten times its cache and more, read whole through
+/// each handle in turn behind the drop.
+#[test]
+fn a_handle_past_its_store_reads_within_the_caches_budget() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-past-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache: u64 = 2 << 20;
+    let opts = || Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(21).cache_bytes(cache)),
+        seal_bytes: 256 << 10,
+        partition_bytes: Some(1 << 20),
+        ..Options::default()
+    };
+    let n = 30_000u32;
+    let key = |i: u32| format!("k{i:08}").into_bytes();
+    let val = |i: u32| {
+        let mut v = format!("value {i:08} ").into_bytes();
+        v.resize(1024, b'v');
+        v
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for i in 0..n {
+        db.append(&key(i), &val(i));
+        if i % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let handles = [db.reader().unwrap(), db.reader().unwrap()];
+    let p = db.shared.pager.clone().expect("a store under a cipher");
+    drop(db);
+    for (h, r) in handles.into_iter().enumerate() {
+        assert!(!p.ended(), "handle {h}: the evictor ended before it");
+        crate::bytes::wait_for("the cache under its budget", || p.held() <= p.budget());
+        p.restart_peak();
+        let before = p.counts();
+        for i in 0..n {
+            let mut got = Vec::new();
+            r.read_all(&key(i), |v| got.push(v.to_vec())).unwrap();
+            assert_eq!(got, [val(i)], "handle {h}: key {i}");
+        }
+        let c = p.counts();
+        let read = (c.fills - before.fills) * pager::CHUNK as u64;
+        assert!(read > 10 * cache, "handle {h}: the premise: {c:?}");
+        // The line a read waits at, and what one reader reads between two
+        // waits.
+        assert!(
+            c.peak < cache + (8 << 20),
+            "handle {h}: the cache held {} over a budget of {cache}: {c:?}",
+            c.peak
+        );
+        drop(r);
+    }
+    assert!(p.ended(), "the last handle left the evictor running");
+    drop(p);
+
+    let db = Db::open(&dir, opts()).unwrap();
+    drop(db.reader().unwrap());
+    let p = db.shared.pager.clone().expect("a store under a cipher");
+    assert!(!p.ended(), "a handle's end is not the store's");
+    drop(db);
+    assert!(p.ended(), "the store's drop left the evictor running");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store whose cache the system gives no thread to give back with is
+/// refused with the system's answer and nothing written, made or opened: it
+/// would hold in memory all it read.
+#[test]
+fn a_store_whose_evictor_is_refused_is_refused() {
+    let dir =
+        std::env::temp_dir().join(format!("supdb-next-cipher-refused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let opts = || Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(22)),
+        ..Options::default()
+    };
+    let names = || {
+        let mut v: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != "LOCK")
+            .collect();
+        v.sort();
+        v
+    };
+    pager::REFUSE_EVICTOR.set(true);
+    let e = Db::create(&dir, opts())
+        .err()
+        .expect("made with no evictor");
+    assert!(!pager::REFUSE_EVICTOR.get(), "the premise: the seam fired");
+    assert_eq!(e.kind(), crate::ErrorKind::Io, "{e}");
+    assert!(names().is_empty(), "{:?}", names());
+    let mut db = Db::create(&dir, opts()).unwrap();
+    db.put(b"k", b"v");
+    db.close().unwrap();
+    let before = names();
+    pager::REFUSE_EVICTOR.set(true);
+    let e = Db::open(&dir, opts())
+        .err()
+        .expect("opened with no evictor");
+    assert_eq!(e.kind(), crate::ErrorKind::Io, "{e}");
+    assert_eq!(names(), before);
+    let db = Db::open(&dir, opts()).unwrap();
+    let mut got = 0;
+    db.read_all(b"k", |_| got += 1).unwrap();
+    assert_eq!(got, 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Under a cipher a seal or a run's landing publishes its segment
 /// before it writes the segment's envelope, and a flush can be answered
 /// in between, so a form file built at the landing can come to write

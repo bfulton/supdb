@@ -2506,7 +2506,9 @@ pub(crate) fn piece_standing_bytes(held: Option<&Held>, one_file: bool) -> u64 {
 }
 
 /// A store under a cipher held open: the registration its engine's file
-/// operations find it by, given up at the drop.
+/// operations find it by, given up at the drop, and the store's use of its
+/// cache, whose evictor runs on for as long as a caller's handle reads
+/// through it (`Pager::leave`).
 pub(crate) struct Held(VaultArc);
 
 impl Held {
@@ -2523,8 +2525,7 @@ impl Held {
 #[cfg(feature = "cipher")]
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.pager.stop();
-        self.0.pager.set_grace(None);
+        self.0.pager.leave();
         let mut reg = door_lock(&REGISTRY, "the door's stores under a cipher");
         if let Some(i) = reg.iter().position(|v| Arc::ptr_eq(v, &self.0)) {
             reg.swap_remove(i);
@@ -2627,6 +2628,7 @@ impl Vault {
                         coming.clone(),
                     ))),
                 };
+                pager.started()?;
                 pager.merge_beside(cipher.beside);
                 pager.drops_keep(cipher.drops_keep);
                 pager
@@ -2774,8 +2776,9 @@ impl Vault {
         // The caller's wrap first: a cipher that cannot answer makes no
         // store, and the directory is left empty.
         let bytes = marker_bytes(cipher, &store_id, 0, &key, "could not wrap the store's key")?;
+        let v = Vault::new(real, key, store_id, None, cipher)?;
         write_marker(real, &bytes)?;
-        Vault::new(real, key, store_id, None, cipher)?.register()
+        v.register()
     }
 
     /// The store in `real` opened under `cipher`: the marker read, and the
