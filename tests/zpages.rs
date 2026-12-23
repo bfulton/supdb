@@ -171,7 +171,7 @@ fn the_images_of_partitions_the_engine_wrote_are_the_streamed_records() {
                 order.swap(i, rng.below(i + 1));
             }
         }
-        let mut db = Db::create(&dir, Options::default()).unwrap();
+        let mut db = Db::create(&dir, common::defaults()).unwrap();
         for chunk in order.chunks(500) {
             for &i in chunk {
                 let v: Vec<u8> = (0..100).map(|_| (rng.next() >> 24) as u8).collect();
@@ -255,7 +255,7 @@ fn forced(extra: impl FnOnce(&mut Options)) -> Options {
         zpages_min_bytes: 0,
         scan_block_cache: false,
         one_file: common::one_file_switch(),
-        ..Options::default()
+        ..common::defaults()
     });
     extra(&mut o);
     o
@@ -412,7 +412,7 @@ fn oracle_opts(z: bool, inline: bool, raw_tails: bool) -> Options {
             Options::default().inline_bytes
         },
         l0_trigger: 2,
-        ..Options::default()
+        ..common::defaults()
     };
     // The `z` store asks for the stride form under the stride switch, as
     // `forced` does; the store it is compared with is the raw form's.
@@ -1537,7 +1537,7 @@ fn the_default_floor_declines_a_small_partition_and_says_how_much() {
         &dir,
         Options {
             zpages: ZPages::Always,
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -1605,7 +1605,7 @@ fn a_partition_with_a_run_in_a_block_is_declined_and_read_raw() {
 fn off() -> Options {
     Options {
         zpages: ZPages::Off,
-        ..Options::default()
+        ..common::defaults()
     }
 }
 
@@ -3150,7 +3150,7 @@ fn a_scan_asks_for_the_raw_records_it_is_about_to_walk_only_out_of_core() {
             partition_bytes: Some(160 << 10),
             scan_block_cache: true,
             commit_forms: false,
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -3228,7 +3228,7 @@ fn a_settle_asks_for_the_heads_its_resolves_will_seek_only_out_of_core() {
             scan_block_cache: true,
             upkeep: supdb::Upkeep::Inline,
             publish_in_background: false,
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -3325,7 +3325,7 @@ fn a_raw_partitions_heads_are_held_in_memory_out_of_core() {
                 partition_bytes: Some(160 << 10),
                 scan_block_cache: true,
                 heads_owned: owned,
-                ..Options::default()
+                ..common::defaults()
             },
         )
         .unwrap();
@@ -3647,7 +3647,7 @@ fn under_the_forms_gate_a_declined_partitions_heads_are_copied_and_a_waiting_one
             zpages: ZPages::Always,
             partition_bytes: Some(160 << 10),
             scan_block_cache: true,
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -5130,7 +5130,7 @@ fn a_refused_file_of_a_partition_the_build_declines_does_not_stay_to_be_met_agai
         zpages: ZPages::Always,
         zpages_eager: false,
         scan_block_cache: false,
-        ..Options::default()
+        ..common::defaults()
     };
     let mut db = Db::open(&copy, floor).unwrap();
     let c = db.zpage_counts();
@@ -6994,7 +6994,7 @@ fn an_eager_auto_store_buys_the_form_before_any_read() {
                 zpages_inject: Some(inject.clone()),
                 // The eager entry's build, not an attach of builds ahead.
                 zpages_land_pct: 0,
-                ..Options::default()
+                ..common::defaults()
             },
         )
         .unwrap();
@@ -7092,7 +7092,7 @@ fn the_selector_builds_the_raw_tails_where_that_form_fits_the_fill_share_and_the
                 zpages_min_bytes: 0,
                 zpages_build_eager: true,
                 zpages_inject: Some(inject.clone()),
-                ..Options::default()
+                ..common::defaults()
             },
         )
         .unwrap();
@@ -7207,7 +7207,7 @@ fn an_eager_auto_store_waits_for_the_segment_work_in_flight() {
             zpages_min_bytes: 0,
             zpages_build_eager: true,
             zpages_inject: Some(inject.clone()),
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -7302,7 +7302,7 @@ fn the_models_populations_are_the_hash_region_and_the_record_region() {
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -7347,7 +7347,7 @@ fn the_land_look_reads_the_budget_once_a_period_at_rest_and_at_once_after_a_land
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -7446,7 +7446,7 @@ fn a_store_whose_hash_and_records_fit_the_budget_is_fits() {
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -7499,7 +7499,7 @@ fn an_auto_store_that_fits_builds_nothing() {
                 zpages: mode,
                 zpages_min_bytes: 0,
                 zpages_inject: Some(inject.clone()),
-                ..Options::default()
+                ..common::defaults()
             },
         )
         .unwrap();
@@ -7565,7 +7565,7 @@ fn auto_degrades_where_it_cannot_run() {
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             publish_in_background: false,
-            ..Options::default()
+            ..common::defaults()
         };
         let mut db = Db::create(&dir, o).unwrap();
         let model = ordered_load(&mut db, 3000, 0x1B);
@@ -7604,7 +7604,7 @@ fn the_model_moves_the_rung_between_fits_and_suspect_on_the_injected_budget() {
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -7780,7 +7780,7 @@ fn auto_store_loaded(
         // (`common::one_file_switch`): the controller's looks, builds,
         // attaches and drops over files that are extents of it.
         one_file: common::one_file_switch(),
-        ..Options::default()
+        ..common::defaults()
     };
     extra(&mut opts);
     let mut db = Db::create(&dir, opts).unwrap();
@@ -9365,7 +9365,7 @@ fn form_files_on_disk_are_dormant_under_auto_and_attached_when_the_form_is_wante
             zpages: ZPages::Auto,
             zpages_min_bytes: 0,
             zpages_inject: Some(inject.clone()),
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -9430,7 +9430,7 @@ fn the_controller_leaves_a_store_under_a_cipher_raw_where_it_is_told_to() {
                 common::Gcm::new(&[0x5a; 32]),
                 common::Gcm::new,
             )),
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -9489,7 +9489,7 @@ fn a_form_build_under_a_cipher_says_what_its_file_is_to_hold() {
                 Options {
                     encryption: cipher(),
                     partition_bytes: Some(400 << 10),
-                    ..Options::default()
+                    ..common::defaults()
                 },
             )
             .unwrap();
@@ -9690,7 +9690,7 @@ fn form_files_an_earlier_open_left_under_a_cipher_are_dormant_and_then_attached(
             zpages_inject: Some(inject.clone()),
             encryption: cipher(),
             zpages_under_cipher: true,
-            ..Options::default()
+            ..common::defaults()
         },
     )
     .unwrap();
@@ -15210,7 +15210,7 @@ fn a_settles_raw_rewarm_under_a_cipher_asks_for_the_envelopes_and_decrypts_nothi
                 common::Gcm::new(&[0x5c; 32]),
                 common::Gcm::new,
             )),
-            ..Options::default()
+            ..common::defaults()
         };
         let mut db = Db::create(&dir, opts()).unwrap();
         let model = ordered_load(&mut db, 20_000, 0x4A9);
@@ -17559,7 +17559,7 @@ fn stride_oracle(name: &str, cache: bool, cipher: Option<u64>) {
         seal_bytes: 8 << 10,
         partition_bytes: Some(4 << 10),
         l0_trigger: 2,
-        ..Options::default()
+        ..common::defaults()
     };
     let (dz, dr) = (
         scratch(&format!("{name}-z")),
@@ -18113,14 +18113,13 @@ fn a_kept_stride_files_check_is_of_the_copy_a_pages_first_touch_reads() {
 /// A promotion while stride files stand: a run appended above the store's
 /// greatest key and flushed is a piece the flush promotes by link -- the
 /// last partition closed at the piece's first key and opened again under
-/// its new name with an empty cell, the piece made a partition of its own.
-/// A promotion keeps the two fields a form file is named by, so the closed
-/// partition's stride file is the one under its name, attached as a file
-/// found on disk: the same inode, and its pages checked again at their
-/// first touch, where the files that stand installed, their pages verified
-/// by the reads before the promotion, are checked nowhere again. The one
-/// build is the new partition's, a build that kept its pages and so checked
-/// at their first touch as well; every other file stands as it stood. Every
+/// its new name, the piece made a partition of its own. A promotion keeps
+/// the two fields a form file is named by, so the closed partition's stride
+/// file is the one under its name: the same inode, and the same form file
+/// in memory (`Seg::take_over`), its pages, verified by the reads before the
+/// promotion, checked nowhere again, as every other partition's are not. The
+/// one build is the new partition's, a build that kept its pages and so
+/// checked at their first touch; every other file stands as it stood. Every
 /// partition a stride file, none refused, and the reads through the
 /// writer, a handle and a reopen the model's. The oracle's store writes
 /// inside its range and never promotes after its load
@@ -18163,18 +18162,6 @@ fn a_promotion_keeps_the_stride_file_of_the_partition_it_closes() {
         pages_of(&mut before.keys()),
         "the load's files are builds that kept their pages: each page checked at its first touch"
     );
-    // The last partition's file, the one the promotion will close: the
-    // file whose run starts at the greatest key, and its value pages.
-    let closed_pages = before
-        .keys()
-        .map(|f| {
-            let (t, v) = stride_of(f);
-            let mut buf = [0u8; supdb::db::zpages::STRIDE_KEY_MAX];
-            (t.codec.render(t.codec.base(), &mut buf).to_vec(), v as u64)
-        })
-        .max()
-        .map(|(_, v)| v)
-        .unwrap();
     let (promoted, builds) = (db.promotions().0, loaded.stride_builds);
     // The run above the greatest key, one width: a run the form holds.
     let mut rng = Rng(0x9A0F);
@@ -18220,17 +18207,16 @@ fn a_promotion_keeps_the_stride_file_of_the_partition_it_closes() {
         );
     }
     assert_eq!(after.len(), before.len() + pieces as usize, "{after:?}");
-    // The reads after the promotion: the closed partition's file attached
-    // as found, so every page its keys' reads touch is checked, once; the
-    // new partition's a build that kept its pages, checked so too; the rest
-    // verified by the reads before and checked nowhere again.
+    // The reads after the promotion: the new partition's file is a build
+    // that kept its pages, each checked at its first touch; the rest, the
+    // closed partition's among them, were verified by the reads before.
     let new_pages = pages_of(&mut after.keys().filter(|f| !before.contains_key(*f)));
     check(&db, &model, &keys, "promoted, writer");
     let c = db.zpage_counts();
     assert_eq!(
         c.stride_page_checks - loaded_checks,
-        closed_pages + new_pages,
-        "the closed partition's pages and the new partition's checked, and nobody else's: {c:?}"
+        new_pages,
+        "the new partition's pages checked, and nobody else's: {c:?}"
     );
     assert_eq!((c.fallbacks, c.damaged, c.bad_pages), (0, 0, 0), "{c:?}");
     let r = db.reader().unwrap();
@@ -23383,7 +23369,7 @@ fn a_big_endian_keyed_partition_is_a_stride_file_and_agrees_with_the_raw_form_ev
             scan_block_cache: cache,
             partition_bytes: Some(160 << 10),
             inline_bytes: 1 << 16,
-            ..Options::default()
+            ..common::defaults()
         };
         let mut z = Db::create(&dz, opts(true)).unwrap();
         let mut raw = Db::create(&dr, opts(false)).unwrap();
