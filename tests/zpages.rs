@@ -10645,11 +10645,21 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
             // the segment work starts no other; with two slots an output
             // waits for one, and its merge with it. In a build that runs
             // slower a merge was still at work after the ticks below.
+            // Between two merges that land one after the other none is in
+            // flight either, so with a slot for every output each
+            // partition's build is waited for at its hold too.
             let waits = builders == 2;
-            let far = || (db.seal_waits().merges, db.stats().merges_in_flight >= 1);
+            let far = || {
+                let c = db.zpage_counts();
+                (
+                    db.seal_waits().merges,
+                    db.stats().merges_in_flight >= 1,
+                    c.finish_live,
+                )
+            };
             common::wait_for("the merges as far as the builds' hold lets them", || {
                 let at = far();
-                at.0 > landed && at.1 == waits && {
+                at.0 > landed && at.1 == waits && (waits || at.2 >= partitions) && {
                     wait_steps(&db, 1);
                     far() == at
                 }
