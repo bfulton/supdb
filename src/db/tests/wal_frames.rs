@@ -889,7 +889,7 @@ fn a_holding_log_spills_at_its_cap_and_at_its_drop() {
         3,
         "the drop wrote what was held"
     );
-    let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false, 0, None, 0).unwrap();
+    let mut w = Wal::open_append(&path, None, 7, seq, WAL_CHAINED, false, 0, None, 0).unwrap();
     w.set_hold(16 << 20, true);
     w.append(b"d", b"4");
     w.mark_commit();
@@ -1010,6 +1010,13 @@ fn a_log_says_where_what_no_sync_covered_begins() {
             // The same bytes as another file's: a life before this one's.
             std::fs::write(Db::wal_path(&dir, 9), &whole).unwrap();
             assert_eq!(from(&[7, 9]), [want, 0], "another file's pages");
+            // Room made ahead, and a life before's pages in it: no more in
+            // doubt for them.
+            let mut roomy = whole.clone();
+            roomy.resize(whole.len().next_multiple_of(PAGE) + 3 * PAGE, 0);
+            roomy.extend_from_slice(&whole);
+            std::fs::write(&file, &roomy).unwrap();
+            assert_eq!(from(&[7]), [want], "{len}: room made ahead");
             // Pages lost and out of the cache, each alone and all after it:
             // never a place past the first in doubt.
             let pages = whole.len().div_ceil(PAGE);

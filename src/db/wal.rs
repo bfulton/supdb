@@ -1571,9 +1571,14 @@ impl Wal {
     /// own end where the slot's place is, the covered records before it lost
     /// with an unsynced tail: the file, its headers whole, goes on at the
     /// place, behind zeroes no walk reads.
+    ///
+    /// `held` is the description the open has had of the file from before
+    /// it gave the file's pages back (`Db::drop_pages`), which the log's
+    /// syncs go through from here; none for a file it did not find.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_append(
         path: &Path,
+        held: Option<vault::File>,
         id: u64,
         seq: u64,
         kind: u8,
@@ -1588,7 +1593,7 @@ impl Wal {
         // off the file are written over where the cut put the cursor
         // (`Wal::put_back`): an append-mode write goes to the file's end
         // whatever the cursor says.
-        let mut file = vault::open_append(path)?;
+        let mut file = held.map_or_else(|| vault::open_append(path), Ok)?;
         let mut written = file.len()?;
         // The file replay accepted, if it is sealed: its key from its header,
         // and the records from here under nonces this open draws. One that
@@ -2572,8 +2577,14 @@ impl Wal {
             self.batch_at, self.held_from,
             "a log synced with batches held and not written"
         );
-        self.file.plain().sync_data_at(&self.path, self.written)?;
-        self.synced = self.written;
+        let to = self.written;
+        self.file.plain().sync_data_at(&self.path, to)?;
+        // What `durable` names below is in every byte up to here, and an
+        // open takes the pages from the first that names it as all that was
+        // written since (`doubted`): a write beside the sync would lay the
+        // word before it in a page the sync did not cover.
+        debug_assert_eq!(to, self.written, "nothing written beside a log's sync");
+        self.synced = to;
         #[cfg(feature = "cipher")]
         {
             self.head_synced = true;
@@ -3326,10 +3337,13 @@ impl Wal {
     /// record of its syncs (`Db::open_synced_files`), and `traced` the
     /// same by each file's id with its length, for a test's trace
     /// (`Db::trace_wal_syncs`). A sync that fails fails the open, in
-    /// words that name the file.
+    /// words that name the file. Each is synced through the description
+    /// `heard` has of it from before its pages were given back
+    /// (`Db::drop_pages`).
     pub(super) fn sync_replayed(
         dir: &Path,
         ids: &[u64],
+        heard: &[(u64, vault::File)],
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
         traced: &mut Vec<(u64, u64)>,
@@ -3340,17 +3354,24 @@ impl Wal {
                 continue;
             }
             let path = Db::wal_path(dir, id);
-            vault::open(&path)
-                .and_then(|f| f.sync_data_at(&path))
-                .map_err(|e| {
-                    vault::reworded(
-                        &e,
-                        format!(
-                            "the open could not make durable wal-{id:08}, whose commits it \
+            debug_assert!(
+                heard.iter().any(|(i, _)| *i == id),
+                "wal-{id:08} held open from before its pages were given back"
+            );
+            let held = heard.iter().find(|(i, _)| *i == id).map(|(_, f)| f);
+            held.map_or_else(
+                || vault::open(&path).and_then(|f| f.sync_data_at(&path)),
+                |f| f.sync_data_at(&path),
+            )
+            .map_err(|e| {
+                vault::reworded(
+                    &e,
+                    format!(
+                        "the open could not make durable wal-{id:08}, whose commits it \
                              read back: {e}"
-                        ),
-                    )
-                })?;
+                    ),
+                )
+            })?;
             done.push(id);
             synced.push(format!("wal-{id:08}"));
             traced.push((id, vault::len(&path)?));

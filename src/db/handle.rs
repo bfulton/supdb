@@ -1085,8 +1085,9 @@ pub struct Db {
     /// The description each loose file of this process's was written
     /// through, kept to its sync (`sync_wal`): a writeback error recorded
     /// on the file is told once to the descriptions open then, and one
-    /// opened after the last of them closed may be told nothing. Files a
-    /// previous process left (the open's) have none, and are opened.
+    /// opened after the last of them closed may be told nothing. Of a file
+    /// a previous process left it is the one the open has had from before
+    /// it gave the file's pages back (`Db::drop_pages`).
     pub(super) loose_wal_files: Vec<(PathBuf, vault::File)>,
     /// The runs of ordered ingest that closed with commits no sync had
     /// covered (`LooseRun`), oldest first: synced by the first sync by

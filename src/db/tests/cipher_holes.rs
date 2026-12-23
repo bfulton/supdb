@@ -1201,7 +1201,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
     };
     // After a file of this layout, by the walk of one.
     let path = held.dir().join("wal-00000003");
-    let mut w = Wal::open_append(&path, 3, 10, WAL_CHAINED, false, 0, None, 0).unwrap();
+    let mut w = Wal::open_append(&path, None, 3, 10, WAL_CHAINED, false, 0, None, 0).unwrap();
     w.append(b"k", b"v");
     w.mark_commit();
     w.write().unwrap();
@@ -1242,7 +1242,8 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             short: false,
             gone: None,
         };
-        let mut w = Wal::open_append(&path, 6, 10, WAL_CHAINED, false, 0, Some(after), 0).unwrap();
+        let mut w =
+            Wal::open_append(&path, None, 6, 10, WAL_CHAINED, false, 0, Some(after), 0).unwrap();
         w.append(b"k", b"v");
         w.mark_commit();
         w.write().unwrap();

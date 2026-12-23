@@ -964,7 +964,11 @@ fn lose(sid: usize, fd: c_int, e: i32) {
 /// or a writeback error no description has been told of where `fd` was
 /// opened after it (`WbRecord`), told once.
 fn owed_error(s: &mut Sess, fd: c_int, id: Id, what: &str) -> Option<i32> {
-    if let Some(i) = s.owed.iter().position(|&(o, x, _)| o == fd && x == id) {
+    if let Some(i) = s
+        .owed
+        .iter()
+        .position(|&(o, x, _)| x == id && (o == fd || same_description(o, fd)))
+    {
         let (_, _, e) = s.owed.remove(i);
         // Told once to the description: its dups are told by this report
         // too.
@@ -1493,15 +1497,41 @@ fn move_dir(s: &mut Sess, from: &Path, to: &Path) {
 /// # Safety
 /// libc's `close`. Where a writeback error is recorded on the file and this
 /// is its last description, the record goes with it (`WbFault`, line 4). What
-/// the descriptor was owed goes with it wherever anything is watched: the
+/// the descriptor was owed goes with it wherever anything is watched, or to
+/// a descriptor left of the same description, a `dup` made since: the
 /// next file opened is given its number, and is owed nothing.
 #[no_mangle]
 pub unsafe extern "C" fn close(fd: c_int) -> c_int {
     if ACTIVE.load(Ordering::Acquire) != 0 {
         enter(|| {
-            for s in state().sessions.iter_mut().flatten() {
+            let mut st = state();
+            let owed = |s: &Sess| {
+                s.owed.iter().any(|&(o, _, _)| o == fd)
+                    || s.wb.values().any(|r| r.open_at.contains(&fd))
+            };
+            let dup = if st.sessions.iter().flatten().any(owed) {
+                std::fs::read_dir("/proc/self/fd")
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str()?.parse::<c_int>().ok())
+                    .find(|&o| o != fd && same_description(o, fd))
+            } else {
+                None
+            };
+            for s in st.sessions.iter_mut().flatten() {
+                for at in 0..s.owed.len() {
+                    if let ((o, id, e), Some(d)) = (s.owed[at], dup) {
+                        if o == fd && !s.owed.iter().any(|&(o, x, _)| o == d && x == id) {
+                            s.owed.push((d, id, e));
+                        }
+                    }
+                }
                 s.owed.retain(|&(o, _, _)| o != fd);
                 for r in s.wb.values_mut() {
+                    if r.open_at.contains(&fd) {
+                        r.open_at.extend(dup);
+                    }
                     r.open_at.retain(|&o| o != fd);
                 }
             }

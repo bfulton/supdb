@@ -1263,7 +1263,6 @@ impl Db {
         // The files whose pages the kernel keeps are read as they are, and
         // copied once the open has decided (`kept`, below).
         let mut kept = Db::drop_slots(dir)?;
-        let slots_kept = !kept.is_empty();
         let (mut slots, mut slot_files) = manifest_read_all(dir)?;
         let read = |slots: &[Manifest]| -> Vec<(usize, u64)> {
             slots.iter().map(|m| (m.slot, m.seq)).collect()
@@ -1288,10 +1287,11 @@ impl Db {
         // A pending name read back whole has had its key section verified
         // by that read, which the open's own check does not do again
         // (`pending_read`).
+        let mut heard_pending: Vec<(String, vault::File)> = Vec::new();
         let (skipped, pending_read) = match slots.first() {
             Some(m) if !m.pending.is_empty() => {
                 let decided = kept.len();
-                match Db::pending_whole(dir, &opts, &m.pending, &mut kept)? {
+                match Db::pending_whole(dir, &opts, &m.pending, &mut kept, &mut heard_pending)? {
                     true => (false, m.pending.clone()),
                     false => {
                         // Swept below, not copied.
@@ -1334,11 +1334,21 @@ impl Db {
                     .is_some_and(|f| f.len().is_ok_and(|n| n > 0)));
         // What the log says a sync covered counts what a slot on the device
         // did (`Wal::name_covered`), whose segments hold it and not the
-        // log's frames: taken where the slot that covers it is this open's,
-        // and of a store this release has written alone.
-        let said =
-            !slot_fell_back && !slots_kept && !upgrade && slot_files.iter().all(Option::is_some);
-        Db::drop_pages(dir, said.then_some(manifest.covered), &mut kept)?;
+        // log's frames: taken where the slot that covers it is this open's.
+        // Not of a store of a format before this one's (`upgrade`), whose
+        // open named durable what it had read and not synced. The format is
+        // all that is asked: a store in this one's written by a build
+        // between two releases, whose open gave no pages back, is taken at
+        // the word its log has.
+        //
+        // A slot whose pages the kernel keeps is taken as it is read: a
+        // publish the device may not hold covers no less than the slot
+        // before it, so a page that names more than it was still written
+        // behind a sync of the log, and the slot is copied before anything
+        // rests on it (`Db::copy_held`).
+        let said = !slot_fell_back && !upgrade && slot_files.iter().all(Option::is_some);
+        let mut heard: Vec<(u64, vault::File)> = Vec::new();
+        Db::drop_pages(dir, said.then_some(manifest.covered), &mut kept, &mut heard)?;
         // Both slots made durable as the page cache holds them before
         // anything below unlinks a file the slot read does not name or
         // writes over the other slot: a process kill leaves the page cache
@@ -1629,13 +1639,20 @@ impl Db {
         // holds what the device does, which a failed writeback made another.
         if !kept.is_empty() && Db::copy_held(dir, &kept)? {
             if read(&manifest_read_all(dir)?.0) != slots_read
-                || !Db::pending_whole(dir, &opts, &pending, &mut Vec::new())?
+                || !Db::pending_whole(dir, &opts, &pending, &mut Vec::new(), &mut heard_pending)?
             {
                 return Err(crate::Error::from(err(
                     "refused: what the manifest's slots name read otherwise once the files the \
                      kernel keeps in memory were copied; the copies stand in their places, \
                      and nothing was removed",
                 )));
+            }
+            // A copy stands in the file's place, durable: opened anew.
+            for (id, f) in &mut heard {
+                let path = Db::wal_path(dir, *id);
+                if kept.iter().any(|n| path.ends_with(n)) {
+                    *f = vault::open_append(&path)?;
+                }
             }
             walked = walk(acts)?;
         }
@@ -1651,6 +1668,7 @@ impl Db {
         Wal::sync_replayed(
             dir,
             &replays,
+            &heard,
             &mut log_synced,
             &mut open_synced,
             &mut wal_opened,
@@ -1739,7 +1757,7 @@ impl Db {
             // pending segment's envelope was written and synced before the
             // slot naming it was (`manifest_image`).
             if !pending.is_empty() && held.is_none() {
-                Db::sync_pending(dir, &opts, &pending, &mut open_synced)?;
+                Db::sync_pending(dir, &opts, &pending, &heard_pending, &mut open_synced)?;
                 vault::sync_dir(dir)?;
                 open_synced.push(".".into());
             }
@@ -1915,6 +1933,7 @@ impl Db {
             Wal::sync_replayed(
                 dir,
                 &chain,
+                &heard,
                 &mut log_synced,
                 &mut open_synced,
                 &mut wal_opened,
@@ -2296,6 +2315,7 @@ impl Db {
             Wal::sync_replayed(
                 dir,
                 &replayed,
+                &heard,
                 &mut log_synced,
                 &mut open_synced,
                 &mut wal_opened,
@@ -2586,6 +2606,17 @@ impl Db {
             .collect();
         let wal_id = wal_ids.last().copied().unwrap_or(0);
         let wal_path = Db::wal_path(dir, wal_id);
+        let live_file = heard
+            .iter()
+            .position(|(id, _)| *id == wal_id)
+            .map(|i| heard.swap_remove(i).1);
+        // Of the files before it, those the first sync by policy is to
+        // cover keep theirs until then.
+        let loose_wal_files: Vec<(PathBuf, vault::File)> = heard
+            .into_iter()
+            .map(|(id, f)| (Db::wal_path(dir, id), f))
+            .filter(|(p, _)| loose_wals.contains(p))
+            .collect();
         // A batch that never committed is cut off before anything is
         // appended behind it: left in place, its records would sit in front
         // of the next batch's commit frame and be adopted by it.
@@ -2604,7 +2635,10 @@ impl Db {
         let keep_tail = 0u8;
         if let Ok(len) = vault::len(&wal_path) {
             if len > valid_len && keep_tail == 0 {
-                let f = vault::open_write(&wal_path)?;
+                let f = match &live_file {
+                    Some(f) => f,
+                    None => &vault::open_write(&wal_path)?,
+                };
                 f.set_len(valid_len)?;
                 wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
                 cut = true;
@@ -2668,7 +2702,7 @@ impl Db {
             named.max(sealed)
         };
         let mut wal = Wal::open_append(
-            &wal_path, wal_id, from, kind, settled, known, after, valid_len,
+            &wal_path, live_file, wal_id, from, kind, settled, known, after, valid_len,
         )?;
         // So does a live file that holds a header alone: one just made, as
         // in a checkpoint, which holds no log, or one a killed process had
@@ -3122,7 +3156,7 @@ impl Db {
             wal_id,
             closed_wals: Vec::new(),
             loose_wals,
-            loose_wal_files: Vec::new(),
+            loose_wal_files,
             loose_runs: Vec::new(),
             drain_run: None,
             mem_bytes,

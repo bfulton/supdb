@@ -266,6 +266,7 @@ impl Db {
         dir: &Path,
         opts: &Options,
         pending: &[String],
+        heard: &[(String, vault::File)],
         synced: &mut Vec<String>,
     ) -> Result<()> {
         for name in pending {
@@ -279,7 +280,8 @@ impl Db {
                         "a test failed the open's fsync of the pending {f}"
                     )));
                 }
-                vault::sync_file(dir.join(&f))?;
+                let held = heard.iter().find(|(n, _)| *n == f).map(|(_, f)| f);
+                vault::sync_file(dir.join(&f), held)?;
                 synced.push(f);
             }
         }
@@ -661,7 +663,18 @@ impl Db {
     /// covers where they are, and of each file of the log and each run only
     /// what no returned sync covered goes, with the first bytes, which are
     /// written again in place.
-    pub(super) fn drop_pages(dir: &Path, said: Option<u64>, kept: &mut Vec<String>) -> Result<()> {
+    ///
+    /// Each file of the log is opened before its pages go and handed back in
+    /// `heard` with its id, for every sync this life makes of it: a
+    /// writeback error is told once to each description open when the
+    /// kernel recorded it, and one opened after another party was told
+    /// answers `Ok` over what the open read and that failure lost.
+    pub(super) fn drop_pages(
+        dir: &Path,
+        said: Option<u64>,
+        kept: &mut Vec<String>,
+        heard: &mut Vec<(u64, vault::File)>,
+    ) -> Result<()> {
         let clear = vault::under(dir).is_none();
         let names = vault::names(dir)?;
         let logs = Db::log_ids(&{
@@ -680,6 +693,9 @@ impl Db {
             }
             let (head, from) = if let Some(id) = Db::log_id(name) {
                 let i = logs.binary_search(&id);
+                let f =
+                    vault::open_append(dir.join(on_disk)).map_err(|e| not_taken(on_disk, &e))?;
+                heard.push((id, f));
                 (WAL_PAGE, i.map_or(0, |i| doubted[i]))
             } else if Db::run_id(name).is_some() {
                 let from = match said.is_some() && name == on_disk {
@@ -770,8 +786,19 @@ impl Db {
         opts: &Options,
         names: &[String],
         kept: &mut Vec<String>,
+        heard: &mut Vec<(String, vault::File)>,
     ) -> Result<bool> {
         let mut whole = true;
+        // Opened before their pages go, for the open's sync of each
+        // (`sync_pending`), as the log's files are (`drop_pages`).
+        heard.clear();
+        for name in names {
+            match vault::open(dir.join(name)) {
+                Ok(f) => heard.push((name.clone(), f)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(not_taken(name, &e)),
+            }
+        }
         // Not their ordered indexes, which an open makes again from the
         // segments' keys where they do not check out.
         for name in names {

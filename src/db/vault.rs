@@ -7705,13 +7705,17 @@ pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
     }
 }
 
-/// A file's bytes made durable: an fsync of the file, opened for it. The
-/// open's, for a pending segment it adopts and that segment's ordered
+/// A file's bytes made durable: an fsync of the file through `held`, a
+/// description its caller had of it, or opened for it. The open's, for a pending segment it adopts and that segment's ordered
 /// index, before the slot that names them durable.
-pub(crate) fn sync_file(path: impl AsRef<Path>) -> Result<()> {
+pub(crate) fn sync_file(path: impl AsRef<Path>, held: Option<&File>) -> Result<()> {
     door("syncs a file");
     let path = path.as_ref();
-    open(path)?.sync_all().map_err(sync_failed)?;
+    match held {
+        Some(f) => f.sync_all(),
+        None => open(path)?.sync_all(),
+    }
+    .map_err(sync_failed)?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_file", path);
     }
@@ -10933,7 +10937,7 @@ mod sync_marks {
         marked(f.plain().sync_data(), "Plain::sync_data");
         marked(f.plain().sync_data_at(none, 0), "Plain::sync_data_at");
         marked(sync_slot(&f, none, None), "sync_slot");
-        marked(sync_file(none), "sync_file");
+        marked(sync_file(none, None), "sync_file");
         marked(sync_dir(none), "sync_dir");
         marked(watch(none).unwrap().sync_data(), "Watch::sync_data");
         marked(hold_dir(none).unwrap().sync(), "HeldDir::sync");

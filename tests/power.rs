@@ -2664,12 +2664,20 @@ fn a_held_log_is_copied_with_no_step_that_loses_a_commit() {
         // Its steps, and that a copy of the log is among them.
         let (d, s) = make("count");
         let from = s.steps();
-        let db = Db::open(&d, opts.clone()).unwrap();
+        let mut db = Db::open(&d, opts.clone()).unwrap();
         let steps = s.steps() - from;
-        drop(db);
         let trail = s.trail().join("\n");
         assert!(trail.contains("held.tmp"), "{form}: premise: {trail}");
+        // And the log it goes on in is the copy, not the file it was made of.
+        db.put(&key(20), &[7; 100]);
+        db.commit().unwrap();
+        s.cut_now();
+        drop(db);
+        s.restore(Mode::Drop);
         drop(s);
+        let db = Db::open(&d, opts.clone()).unwrap();
+        assert_eq!(read_vec(&db, &key(20)), [[7; 100]], "{form}: after a copy");
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
         for n in 1..=steps {
             for mode in [Mode::Drop, Mode::Tear(n), Mode::Tear(n + 1000)] {
@@ -3157,6 +3165,250 @@ fn a_log_of_several_files_is_asked_back_from_its_last_sync() {
         }
     }
     assert!(parts > 0, "premise: a file asked back in part");
+}
+
+/// Log files a killed process left whose pages the kernel loses after an
+/// open has given them back, another party told of it: a sync of the store's that answers `Ok`, the
+/// open's or the one after, covers what the open read of it, and one that
+/// cannot says so. The loss comes once the open has returned, or inside it,
+/// at its first sync.
+#[test]
+fn a_loss_told_to_another_party_past_an_opens_drop_is_told_to_the_store_too() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let mut answers = [0; 3];
+    for (form, o) in forms() {
+        for policy in [SyncPolicy::EveryN(1 << 30), SyncPolicy::Always] {
+            for (lost, inside) in [
+                ("older", false),
+                ("live", false),
+                ("older", true),
+                ("live", true),
+                ("all", true),
+                ("torn", true),
+            ] {
+                let tag = format!("{form} {policy:?} {lost} inside {inside}");
+                let d = scratch("told-elsewhere");
+                let opts = Options {
+                    sync: SyncPolicy::EveryN(1 << 30),
+                    direct_ingest: false,
+                    direct_puts: false,
+                    seal_bytes: 24 << 10,
+                    ..o.clone()
+                };
+                let s = std::sync::Arc::new(cutfs::watch(&[&d]));
+                let mut db = Db::create(&d, opts.clone()).unwrap();
+                db.hold_seal_landing(true);
+                let k = |i: usize| format!("k{:06}", 999_999 - i).into_bytes();
+                for i in 0..60 {
+                    db.put(&k(i), &[i as u8; 700]);
+                    db.commit().unwrap();
+                }
+                db.crash();
+                let mut logs: Vec<String> = names(&d)
+                    .into_iter()
+                    .filter(|n| n.starts_with("wal-") && !n.ends_with(".guard"))
+                    .collect();
+                logs.sort();
+                assert!(logs.len() > 1, "{tag}: premise: {logs:?}");
+                match lost {
+                    "older" => drop(logs.pop()),
+                    "live" | "torn" => drop(logs.drain(..logs.len() - 1)),
+                    _ => {}
+                }
+                // A tail behind the last commit, which the open cuts.
+                if lost == "torn" {
+                    let mut f = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(d.join(&logs[0]))
+                        .unwrap();
+                    std::io::Write::write_all(&mut f, &[7; 40]).unwrap();
+                }
+                // Another party's sync, told the failure.
+                let mine = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let party = mine.clone();
+                s.fault(Box::new(move |w: &str, p: &Path| {
+                    (party.load(SeqCst) && w == "fdatasync" && named(p, "wal-"))
+                        .then_some(libc::EIO)
+                }));
+                let told = std::sync::Arc::new(AtomicU32::new(0));
+                let (heard, dir) = (told.clone(), d.clone());
+                let tell = move || {
+                    mine.store(true, SeqCst);
+                    for l in &logs {
+                        let f = std::fs::File::open(dir.join(l)).unwrap();
+                        heard.fetch_add(u32::from(f.sync_data().is_err()), SeqCst);
+                    }
+                    mine.store(false, SeqCst);
+                };
+                if inside {
+                    let (tell, once) = (tell.clone(), AtomicU32::new(0));
+                    s.before_sync(std::sync::Arc::new(move |_: &str, p: &Path| {
+                        if named(p, "manifest") && once.fetch_add(1, SeqCst) == 0 {
+                            tell();
+                        }
+                    }));
+                }
+                let again = Options {
+                    sync: policy,
+                    ..opts.clone()
+                };
+                let opened = inside && policy == SyncPolicy::Always;
+                let ok = match Db::open(&d, again.clone()) {
+                    Err(e) => {
+                        assert!(inside, "{tag}: {e}");
+                        answers[0] += 1;
+                        false
+                    }
+                    Ok(mut db) => {
+                        db.hold_seal_landing(true);
+                        if !inside {
+                            tell();
+                        }
+                        // Under `Always` the open's own answer says that
+                        // what it read is durable; under the other a sync's
+                        // after it does.
+                        let r = if opened {
+                            Ok(())
+                        } else {
+                            for i in 60..64 {
+                                db.put(&k(i), &[i as u8; 700]);
+                            }
+                            db.commit().and_then(|()| db.sync())
+                        };
+                        answers[if r.is_ok() { 1 } else { 2 }] += 1;
+                        db.crash();
+                        r.is_ok()
+                    }
+                };
+                assert!(told.load(SeqCst) > 0, "{tag}: premise: somebody is told");
+                if ok {
+                    s.cut_now();
+                    s.restore(cutfs::Mode::Drop);
+                    let db = Db::open(&d, again)
+                        .unwrap_or_else(|e| panic!("{tag}: the sync answered Ok: {e}"));
+                    for i in 0..if opened { 60 } else { 64 } {
+                        let there = read_vec(&db, &k(i)) == [[i as u8; 700]];
+                        assert!(there, "{tag}: the sync answered Ok, and {i} is lost");
+                    }
+                }
+                drop(s);
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+    assert!(answers[0] > 0 && answers[2] > 0, "premise: {answers:?}");
+}
+
+/// So of a segment the newest slot names pending
+/// (`Options::manifest_pending`): an open that read it whole and names it
+/// durable has synced it through a description older than the loss, and
+/// fails where another party was told of one.
+#[test]
+fn a_pending_segments_loss_told_to_another_party_fails_the_open() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+    use std::sync::Arc;
+    let segs = |d: &Path| -> Vec<String> {
+        let seg = |n: &String| n.starts_with("seg-") && !n.ends_with(".tmp");
+        names(d).into_iter().filter(seg).collect()
+    };
+    for loss in [false, true] {
+        let d = scratch("told-pending");
+        let opts = common::files(Options {
+            manifest_pending: true,
+            seal_bytes: 1 << 20,
+            direct_ingest: false,
+            direct_puts: false,
+            ..every(u32::MAX)
+        });
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in (0..200).rev() {
+            db.put(format!("k{i:03}").as_bytes(), &[i as u8; 100]);
+        }
+        db.commit().unwrap();
+        db.hold_seal_durable(true);
+        db.seal().unwrap();
+        common::wait_for("the pending slot", || {
+            let slots = ["manifest", "manifest.alt"].map(|n| std::fs::read(d.join(n)).unwrap());
+            let named = |b: &[u8], n: &str| b.windows(n.len()).any(|w| w == n.as_bytes());
+            segs(&d).iter().any(|n| slots.iter().any(|b| named(b, n)))
+        });
+        db.crash();
+        // The mapping of a store this process crashed outlives it, and keeps
+        // the file's pages, where a killed process's goes with it: the
+        // segment and its ordered index laid anew, for the open to give back
+        // and not to copy.
+        for n in names(&d).into_iter().filter(|n| n.contains("-0000")) {
+            if n.starts_with("wal-") {
+                continue;
+            }
+            let (p, new) = (d.join(&n), d.join("laid-anew"));
+            std::fs::write(&new, std::fs::read(&p).unwrap()).unwrap();
+            std::fs::rename(&new, &p).unwrap();
+        }
+        let mine = Arc::new(AtomicBool::new(false));
+        let party = mine.clone();
+        s.fault(Box::new(move |_: &str, p: &Path| {
+            (party.load(SeqCst) && named(p, "seg-")).then_some(libc::EIO)
+        }));
+        let told = Arc::new(AtomicU32::new(0));
+        let (heard, dir, once) = (told.clone(), d.clone(), AtomicU32::new(0));
+        s.before_sync(Arc::new(move |_: &str, p: &Path| {
+            if loss && named(p, "manifest") && once.fetch_add(1, SeqCst) == 0 {
+                mine.store(true, SeqCst);
+                for n in segs(&dir) {
+                    let r = std::fs::File::open(dir.join(n)).unwrap().sync_all();
+                    heard.fetch_add(u32::from(r.is_err()), SeqCst);
+                }
+                mine.store(false, SeqCst);
+            }
+        }));
+        let opened = Db::open(&d, opts);
+        assert_eq!(told.load(SeqCst) > 0, loss, "premise: somebody is told");
+        match opened {
+            Ok(db) => {
+                assert!(!loss, "opened over a pending segment that is lost");
+                assert_eq!(db.pending_checks().0, 1, "premise: a segment pending");
+            }
+            Err(e) => {
+                assert!(loss, "{e}");
+                let copied = s.trail().iter().any(|t| t.contains("held.tmp"));
+                assert!(!copied, "premise: the segment synced, and no file copied");
+            }
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The layer's own rule for a `dup`: it is the description it was made of,
+/// so it hears what that one is owed, beside it or once it is closed, and
+/// hears it once.
+#[test]
+fn a_dup_made_after_a_failed_sync_is_owed_what_its_description_is() {
+    for closed in [false, true] {
+        let d = scratch("owed-dup");
+        std::fs::create_dir_all(&d).unwrap();
+        let s = cutfs::watch(&[&d]);
+        let f = std::fs::File::create(d.join("file")).unwrap();
+        std::io::Write::write_all(&mut &f, b"bytes").unwrap();
+        s.fault(Box::new(|w: &str, _: &Path| {
+            (w == "fdatasync").then_some(libc::EIO)
+        }));
+        let other = std::fs::File::open(d.join("file")).unwrap();
+        other.sync_data().expect_err("the fault");
+        s.fault(Box::new(|_, _| None));
+        let dup = f.try_clone().unwrap();
+        let first = (!closed).then_some(f);
+        dup.sync_data()
+            .expect_err("owed the error, as its description is");
+        dup.sync_data().expect("told once");
+        if let Some(f) = first {
+            f.sync_data().expect("told by its dup");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// Frames of the live log a slot covers and no sync of the log did, lost by
