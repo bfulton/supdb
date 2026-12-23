@@ -14,7 +14,9 @@ held to one of:
   slash must be;
 - an item path (`A::B`): each segment is defined in the Rust source, and a
   segment after a module's name in that module's file, after a type's name
-  in a file that defines the type. A leading `supdb::` is the crate;
+  in a file that defines the type. A leading `supdb::` is the crate. The
+  last segment is not public behind the `testing` feature alone, which the
+  crate as shipped does not have;
 - one identifier with a capital or an underscore in it: a whole word of the
   tracked source;
 - anything else (a file's name, a command, an expression): each stretch of
@@ -43,6 +45,10 @@ IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 ITEM = re.compile(rf"^{IDENT}(::{IDENT})+(\(\))?$")
 ONE = re.compile(rf"^{IDENT}(\(\))?$")
 HOLE = re.compile(r"<[^>]*>|\*|…|\.\.\.")
+# A public item, with whatever attributes stand on it; and the attribute
+# that leaves it out of the crate as shipped.
+PUBLIC = r"((?:^[ \t]*#\[[^\n]*\]\n)*)^[ \t]*pub\s+(?:unsafe\s+)?(?:(?:fn|struct|enum|trait|const|static|type|mod|union)\s+{n}\b|{n}\s*:)"
+SEAM = re.compile(r"#\[cfg\((?!not\b).*feature = \"testing\"")
 PATHLIKE = re.compile(r"^[\w./-]*(/|\.(rs|md|sh|py|txt|toml|yml|mjs|json))[\w./-]*$")
 
 
@@ -88,7 +94,12 @@ class Source:
                 return f"`{seg}` is defined in no file of {where}"
             # What follows a module is in its file; what follows a type is
             # in a file that defines the type or has an impl of it.
-            scope = mods if mods else [p for p in self.rust if p in here or impls.search(self.rust[p])]
+            within, scope = scope, mods if mods else [p for p in self.rust if p in here or impls.search(self.rust[p])]
+        # The last segment, in the files it was looked for in.
+        attrs = [m for p in within if p.startswith("src/")
+                 for m in re.findall(PUBLIC.replace("{n}", re.escape(segs[-1])), self.rust[p], re.M)]
+        if len(segs) > 1 and attrs and all(SEAM.search(a) for a in attrs):
+            return f"`{segs[-1]}` is public behind the `testing` feature alone"
         return None
 
     def holds(self, span):
@@ -169,6 +180,9 @@ def red():
     src = Source(
         {
             "src/lib.rs": "pub mod alpha;\npub struct Outer {\n    pub field: u32,\n}\n",
+            "src/seam.rs": "pub struct Opts {\n    #[cfg(feature = \"testing\")]\n    #[doc(hidden)]\n    pub hidden: bool,\n"
+            "    #[cfg(not(feature = \"testing\"))]\n    pub shipped: bool,\n    #[doc(hidden)]\n    pub plain: bool,\n"
+            "    #[cfg(feature = \"testing\")]\n    pub twice: bool,\n}\nimpl Opts {\n    fn hidden(&self) {}\n    pub fn twice(&self) {}\n}\n",
             "src/alpha.rs": "pub struct Inner;\nimpl Inner {\n    pub fn go(&self) {}\n}\npub const LIMIT_BYTES: usize = 1;\n"
             "pub enum Kind {\n    First,\n    Second(u8),\n}\n",
             "bench/gamma.rs": "impl Inner {\n    fn far(&self) {}\n}\n",
@@ -176,9 +190,10 @@ def red():
         }
     )
     green = ["src/alpha.rs", "src", "Outer::field", "alpha::Inner", "Inner::go", "Inner::far", "supdb::alpha::Kind", "Kind::Second",
-             "LIMIT_BYTES", "ALPHA_SWITCH", "Inner", "seg-<n>.sup", "ls seg-1.sup"]
+             "LIMIT_BYTES", "ALPHA_SWITCH", "Inner", "seg-<n>.sup", "ls seg-1.sup",
+             "Opts::shipped", "Opts::plain", "Opts::twice"]
     refused = ["alpha.rs", "Outer::far", "lib/alpha.rs", "src/beta.rs", "Outer::gone", "alpha::Outer", "Inner::field", "Gone", "LIMIT_BITS", "par-<n>.sup",
-               "beta::Inner", "Kind::Third"]
+               "beta::Inner", "Kind::Third", "Opts::hidden"]
     for span in green:
         if src.holds(span):
             print(f"named red: `{span}` refused: {src.holds(span)}", file=sys.stderr)
@@ -187,11 +202,11 @@ def red():
         if not src.holds(span):
             print(f"named red: `{span}` let through", file=sys.stderr)
             return 1
-    table = "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs` | a |\n"
+    table = "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs`, `src/seam.rs` | a |\n"
     cases = [
         ("a file under src/ the table leaves out", table, 1),
         ("a table of every file", table + "| `src/alpha.rs` | b |\n", 0),
-        ("two files in a row", "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs`, `src/alpha.rs` | a |\n", 0),
+        ("two files in a row", "## The source by file\n\n| file | what |\n|---|---|\n| `src/lib.rs`, `src/alpha.rs`, `src/seam.rs` | a |\n", 0),
         ("a file named twice", table + "| `src/alpha.rs` | b |\n| `src/alpha.rs` | c |\n", 1),
         ("a file that is gone", table + "| `src/alpha.rs` | b |\n| `src/beta.rs` | c |\n", 1),
         ("no table", "## Another section\n", 1),

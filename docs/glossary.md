@@ -151,7 +151,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   into new partitions, for the ranges that are due (`MergePlan`,
   `Merging`).
 - **promotion.** A trivial move: a piece whose keys all lie above its
-  partition's last key becomes a partition by rename (`Options::promote`).
+  partition's last key becomes a partition by rename
+  (`Maint::promote_ranges`).
 - **bare.** Of a record: holding no value. A partition holds none
   (`Seg::bare`).
 - **job.** One unit of background work: a merge, or a form file's build
@@ -179,7 +180,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   (`Db::rotate_wal`).
 - **recycle, spare.** A retired log file is kept as a *spare* and written
   over as a later log file, so a commit's sync finds its blocks already
-  allocated (`Options::recycle_wal`, `Options::wal_ahead_bytes`).
+  allocated (`Options::wal_ahead_bytes`).
 - **loose, chained.** A log file is *chained* when everything before it was
   synced as it began, and *loose* when it was not. The kind byte after its
   magic says which, and so what a gap at its start means (`WAL_LOOSE`,
@@ -331,7 +332,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
   (`ZSelect::dwell`).
 - **hot raw.** With the compact form serving, the partitions whose reads
   cost the most served from the raw form, within the memory budget
-  (`Options::zpages_hot_raw`).
+  (`zselect::Budget`).
 - **memo.** A handle's cache of decoded groups (`ZMemo`).
 - **sparse.** (1) The stride form for keys with gaps, off by default
   (`zpages::StrideSparse`). (2) A reader that fetches only the ranges a read

@@ -4,7 +4,7 @@ How supdb works and why it is built this way. [The glossary](glossary.md)
 defines its words and opens with
 [a table](glossary.md#the-standard-terms) from the standard terms of the
 literature to the ones used here. [The file layout](layout.md) gives every
-file to the byte. [`docs/measurements.md`](measurements.md) holds the
+file of a store in the clear to the byte. [`docs/measurements.md`](measurements.md) holds the
 measurements behind the decisions, each as the command that reproduces it
 at a commit, [`bench/DESIGN.md`](../bench/DESIGN.md) says how a quantity is
 measured, and [`ROADMAP.md`](../ROADMAP.md) holds what is open.
@@ -59,8 +59,8 @@ It departs from a textbook LSM-tree in five ways:
   order, for scans.
 - **Ascending keys are not rewritten.** Keys above every key in the store,
   with values small enough for the index, are appended straight to a
-  segment, whose file then becomes a partition by rename: no log write, no
-  flush and no compaction.
+  segment, whose file then becomes a partition by rename: in a store in the
+  clear, no log write, no flush and no compaction.
 - **A partition can have a second physical layout.** The engine builds a
   compressed layout, or a plain array of values, beside a partition's own
   file where what it measures of the workload says that is faster, and
@@ -72,16 +72,13 @@ It departs from a textbook LSM-tree in five ways:
   immutable version of the store. It takes no lock and touches no reference
   count.
 
-The problem all of this serves is reading. A point read and an ordered scan
-should cost as little as the hardware allows, from a mapped file on a server
-and from a browser that fetches byte ranges of the same file out of object
-storage. No one layout is fastest for every workload: data that fits in
+All of this serves reading, from a mapped file on a server and from a browser
+that fetches byte ranges of the same file. No one layout is fastest for every workload: data that fits in
 memory wants no decoding, data far larger than memory wants fewer pages
 touched, and keys that are consecutive numbers want no search.
 
-The store pays in bytes on disk and in code. Segments are not compressed by
-default, a second layout is a second copy, and each layout must be held
-correct beside the others. Every quantity the design is willing to lose is
+The store pays in bytes on disk and in code: segments are not compressed by
+default, and a second layout is a second copy. Every quantity the design is willing to lose is
 in [`bench/DESIGN.md`](../bench/DESIGN.md#acceptable-losses), with what the
 loss buys.
 
@@ -129,9 +126,6 @@ Linux on x86-64 and arm64, and on macOS on arm64. Choosing a layout at run
 time, and both ways of encrypting a live store, need Linux. The reader alone
 also builds for `wasm32`.
 
-A sorted data set that is written once needs no engine: `SegmentWriter`
-writes one segment, which the same readers read.
-
 ## A store on disk
 
 A store is a manifest and a log. Every other file is a segment the manifest
@@ -151,8 +145,9 @@ names, or is made from one and can be made again.
 | `cov-*`, `wal-<id>.aside`, `<name>.guard`, `dir-lost` | left by a recovery; each is in the glossary |
 
 The manifest names the live segments and the log sequence they cover. The
-log, or a run of ordered ingest, holds every commit past that sequence. A segment the manifest does not
-name is left over from an interrupted flush or merge, and the open removes
+log, or a run of ordered ingest, holds every commit past that sequence that
+has been written out ([Writing](#writing) says which wait). A segment the
+manifest does not name is left over from an interrupted flush or merge, and the open removes
 it. An ordered index and a form file are functions of their segment: no
 manifest names them, each is checked against its segment where it is opened,
 and each is made again or set aside where it is missing or fails its check.
@@ -189,13 +184,11 @@ touches no block. A key that is not there ends at an empty slot, so a
 partition needs no filter in front of it. The hash is keyed by a seed the
 segment carries, so keys cannot be chosen in advance to share a slot.
 
-The index is designed for data in memory, where the unit of transfer is a
-64-byte cache line and the scarce thing is dependent misses. A B-tree's
-fanout buys little there, and its cheap point inserts are never needed,
-since a segment is written whole from sorted input. Fields have fixed
-widths, because decoding a variable-length code costs time on the path where
-latency is the cost. The price is file size, and a little-endian format,
-which the open checks.
+The index is designed for data in memory, where what costs is a dependent
+cache miss. A B-tree's cheap point inserts are never needed, since a segment
+is written whole from sorted input. Fields have fixed widths, so nothing is
+decoded; the price is file size, and a little-endian format, which the open
+checks.
 
 The key section's checksums, which cover the values stored inline, are
 verified once: at open by default, or piece by piece at the first read that
@@ -210,11 +203,6 @@ publishing can carry copies of its small regions near the front
 (`SegmentWriter::set_head_reserve`), so that it opens in one round trip.
 
 ## Writing
-
-A commit does the least a durable commit can, an append and one sync.
-Making the data fast to read is done afterwards on other threads. The cost
-is read work on recent data, which is in memory tables and overlapping
-level-0 files until a merge has placed it.
 
 A commit appends its batch to the log as frames, ends it with a commit
 frame, and, where the policy syncs, makes one `fdatasync`. Each record takes
@@ -241,7 +229,7 @@ go on while seals run. At most three frozen tables stand at once
 
 The log is rotated by size, not by a seal. A log file is retired once a
 durable manifest covers every record in it, and is kept to be written over
-as a later one (`Options::recycle_wal`).
+as a later one.
 
 A **run of ordered ingest** is the path for keys that arrive above the
 store's greatest key with an inline value. They are already in their final
@@ -249,7 +237,9 @@ order, so a commit appends them to a segment open for append and syncs that
 file, and the log is not written. The keys wait in an ordered table in
 memory for reads and scans. When the run closes, its file joins level 0 as
 it is. The store detects such keys itself. Other engines call this direct or
-bulk ingestion; here each commit of it is durable on its own.
+bulk ingestion; here each commit of it is durable on its own. Under a cipher
+the file being written is in memory, so the batch goes through the log as any
+commit's does, and the run saves the sort and the merge.
 
 Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
@@ -272,9 +262,8 @@ range that has a piece.
 Pieces may overlap, so a read considers each piece over its key, newest
 first. Each has a blocked Bloom filter held in memory, of 10 bits a key and
 4 probes in one 64-byte block, so a piece without the key usually costs one
-cache line. Partitions carry no filter: any structure that is consulted on
-every lookup and grows with the number of keys pays a miss of its own, and
-the fences have already said which file to read.
+cache line. Partitions carry no filter: it would cost a miss of its own, and the fences
+have already said which file to read.
 
 Where pieces lie wholly above their partition's last key, as an ascending
 load's do, they become partitions by rename. This is **promotion**, the
@@ -334,30 +323,31 @@ from the raw form, and it takes at most one from the compact form.
 
 | `D` | `T` | rule |
 |---|---|---|
+| 0, nothing partitioned yet | 32 MiB | `Options::seal_bytes` |
 | up to about 230 MiB | 14% of `D`, and at least 1 MiB | `Options::seal_max_pct`, 10% of the estimated file size, 1.4 `D` |
 | to about 370 MiB | 32 MiB | `Options::seal_bytes` |
 | above that | 8.75% of `D` | the estimated file size over 4 × `Options::l0_trigger` |
 
-Take new keys drawn uniformly, and merges that keep up. A merge then takes
-four pieces beside each partition it rewrites, and writes both:
+This is a model, not yet set beside a measured load. Take new keys drawn
+uniformly, and merges that keep up: each takes four pieces beside a partition
+and writes both.
 
 ```text
  bytes merged per new byte   = 1 + D / (4 T)      2.8 to 3.9 for D over 8 MiB
  bytes written per new byte  = 1 (log) + 1 (seal) + 1 + D / (4 T)     4.8 to 5.9
 ```
 
-These are key and value bytes, before the format's own overhead. Were `T`
-fixed, the factor would grow with the store. A leveled LSM-tree bounds it by
-adding levels; this one bounds it by growing the memtable, and so keeps the
-one level a read has to probe. Keys that take the run of ordered ingest are
-written once: the file a commit appends to is the file the partition keeps.
+These leave out the format's own overhead. A leveled
+LSM-tree bounds the factor by adding levels; this one bounds it by growing
+the memtable, and so keeps the one level a read has to probe. Keys that take the run of ordered ingest are
+written once in a store in the clear: the file a commit appends to is the
+file the partition keeps.
 
 The table stops growing when its records reach a quarter of the index's
 limit, 1 GiB (`MemTable::recs_bound`), and under a memory limit it is also
 sealed at its share of the room (`Options::room_top`). Past either point `T`
-stands still and the factor grows with the store. What the growing table
-costs is memory, and a log whose length, and so whose replay after a crash,
-follows the store's size.
+stands still and the factor grows with the store. The growing table costs
+memory, and a log whose replay after a crash grows with the store.
 
 **Space.** A partition takes about 1.4 times its key and value bytes in the
 suite's shape (`DATA_PER_FILE`), most of the rest being the index. To that
@@ -368,10 +358,10 @@ copy.
 
 **A held snapshot** keeps every file, table and version that was retired
 after it was taken, until it is released. Rewriting the store under a
-snapshot therefore keeps the old store as well, in memory for what was in
-tables and on disk for what was in files. The writer never waits for it.
+snapshot therefore keeps the old store as well. The writer never waits for
+it.
 
-These are derived from the code. What the suite measures of them is
+What the suite measures of these is
 `device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
 `bytes_on_disk_per_byte` and `held_disk_bytes_per_byte`
 ([`bench/DESIGN.md`](../bench/DESIGN.md)).
@@ -379,10 +369,8 @@ These are derived from the code. What the suite measures of them is
 ## Forms
 
 A **form** is a physical layout of a partition's records. The segment is the
-**raw form**. Every read path can use it, and it is the right one while the
-store fits in memory. A second form holds the same records in another
-layout, is built from the segment, and can be dropped and built again. Two
-are built:
+**raw form**. A second form holds the same records in another layout, is
+built from the segment, and can be dropped and built again. Two are built:
 
 - The **compact form** compresses records in groups of about two kilobytes
   with [LZ4](https://github.com/lz4/lz4) and packs the groups into
@@ -399,13 +387,11 @@ are built:
   variant for numbers with gaps is off by default
   (`Options::zpages_stride_sparse`).
 
-Two layouts that are both read need the memory of both, so a store that fits
-in memory with either alone can stop fitting. The layout is therefore chosen
-for the workload and not for the operation: one store-level word, the gate,
-says whether reads go to the raw form or to the form files. Within that, a
+Two layouts that are both read need the memory of both. The layout is
+therefore chosen for the workload and not for the operation: one store-level
+word, the gate, says whether reads go to the raw form or to the form files. Within that, a
 partition's form file is compact or stride, and where memory is left over
-the partitions whose reads cost the most are served raw
-(`Options::zpages_hot_raw`).
+the partitions whose reads cost the most are served raw.
 
 A form file carries the identity of its segment, and every page's checksum
 is mixed with it. A page is checked before its first decode, since LZ4
@@ -453,11 +439,10 @@ read must save to pay for its decode.
    1.5 times the break-even again.
 
 Two switches are at least a minute apart, and at least ten times the last
-build's length. Files are kept for a time after a switch back, so that a
-return does not pay for the build again. A build may also start ahead, as
+build's length. Files are kept for a time after a switch back. A build may also start ahead, as
 partitions land, once the raw form's pages pass half of `B`
 (`Options::zpages_land_pct`). Its files are not read until the form is
-bought, and since they are built, the predicted saving alone can buy it. A store well inside its memory builds nothing.
+bought, and since they are built, the predicted saving alone can buy it.
 
 A build writes the stride form in place of the compact one where the keys
 and values qualify and the values alone fit in `B`. After that each
@@ -477,26 +462,23 @@ Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
 reader is pinned before the bump. Neither side waits for the other: a pin
-holds memory and nothing else. The one exception is a store under a cipher,
-where the cache waits for readers before it frees plaintext it lent them.
+holds memory and nothing else. Under a cipher alone, the cache waits for readers
+before it frees plaintext it lent them.
 
 The pin and the publisher's sweep are each a store and then a load of the
 other side's word, the store-buffering shape, ordered by sequentially
-consistent accesses. The engine's own code for the pins, the publish and a
-shared table's stripes is written against `src/sync.rs`, which under
-`cfg(loom)` is the atomics of [loom](https://github.com/tokio-rs/loom), a
-model checker, and the models in `src/db/loom_models.rs` explore every
-interleaving their bounds admit (`sh scripts/check.sh loom`).
+consistent accesses. The code for the pins, the publish and a shared table's stripes is
+checked under [loom](https://github.com/tokio-rs/loom), a model checker, by
+the models in `src/db/loom_models.rs` (`sh scripts/check.sh loom`).
 
 The threads of a store:
 
-- the **writer**, the caller's own thread, which holds the `Db`;
+- the **writer**, the caller's own, which holds the `Db`;
 - **seal threads**, one a seal in flight;
 - the **segment work**, which installs seals in order, starts merges, each
   on a thread of its own, and writes manifests;
-- the **upkeep thread**, which keeps the block cache current. That work is
-  the writer's, lent: one atomic word says who holds it, and the writer
-  never takes a lock the upkeep thread holds;
+- the **upkeep thread**, which keeps the block cache current. One atomic
+  word says whether it or the writer holds that work;
 - the **manifest thread**, which syncs the slots;
 - a segment writer's **helper**, which syncs a file in slices as it is
   written;
@@ -510,7 +492,7 @@ Crash safety is an order of steps, chosen so that a crash between any two
 leaves a state the open understands.
 
 - **A commit** is a log append and one sync, or in a run of ordered ingest
-  an append and a sync of the run's file. The batch is durable whole, or its
+  in the clear an append and a sync of the run's file. The batch is durable whole, or its
   frames fail their check and replay stops before it.
 - **A seal** writes its segment under a temporary name, renames it,
   publishes it to readers, syncs it, and only then is a manifest written
@@ -525,8 +507,7 @@ leaves a state the open understands.
 
 An open takes the lock, takes the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
-anything. Where the slot cannot be the store, it refuses and leaves every
-file as found. Then it removes what the manifest does not name, and replays
+anything. Where the slot cannot be the store, it refuses. Then it removes what the manifest does not name, and replays
 the log and the runs of ordered ingest as one history past the manifest's
 sequence. Under `SyncPolicy::Always` it makes what it replayed durable
 before it returns.
@@ -534,32 +515,36 @@ before it returns.
 A commit that returns `Err` has committed none of its batch, unless what
 failed is a sync, after which it is not known what the device holds. A
 failure of that kind is kept, never retried. Linux reports a writeback error
-once and marks the pages clean, so a second sync would answer `Ok` over
-bytes the device never took. A failed sync, a seal that fails, and a write
+once, so a second sync would answer `Ok` over bytes the device never took. A failed sync, a seal that fails, and a write
 that cannot be put back are all kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
 first failure until the store is reopened. Reads go on.
 
-The tests hold the store to this by cutting its history. A file layer under
-the whole test binary (`tests/cutfs`) keeps only what a sync covered, drops
-or tears the rest by 512-byte sector, and fails a sync as Linux does.
-`tests/power.rs` cuts a store at every step under each sync policy and holds
-each reopen to a prefix of what was committed that holds every promised
-commit. `tests/kill.rs` kills a child that commits without end and finds
-every acknowledged batch.
+Two syncs are made after a failure, and neither trusts the one that failed.
+Where the directory's sync for a new log file's or run's name fails, the file
+is given a second name, a **guard**, and the directory is synced again: that
+sync covers the new entry, and an open that finds the guard alone restores
+the name. And a manifest slot written before the failure, of segments then
+durable, is synced once and never written again.
+
+The tests cut the store's history. A file layer under the test binary
+(`tests/cutfs`) keeps only what a sync covered, drops or tears the rest by
+512-byte sector, and fails a sync as Linux does. `tests/power.rs` cuts a
+store at every step under each sync policy and holds each reopen to a prefix
+of the commits that has every promised one. `tests/kill.rs` kills a child
+that commits without end and finds every acknowledged batch.
 
 One case is given up for speed: damage among the commits of the last sync
-before a crash reads as a torn tail, since nothing durable names them yet.
-Naming them would cost a second sync a commit. `bench/DESIGN.md` states it
-as an acceptable loss.
+before a crash reads as a torn tail, since nothing durable names them yet
+([acceptable losses](../bench/DESIGN.md#acceptable-losses)).
 
 ## Memory
 
 Segments are read through mappings, so their bytes are the kernel's page
 cache, shared between processes and taken back under pressure. The process
-itself holds the unsealed tables, the block cache, the pieces' filters, the
-parts of the form files kept resident, a scan's sorted view of the unsealed
-keys, and what seals and merges have in flight. The tables are bounded by
+holds the unsealed tables and a sorted view of them for scans, the block
+cache, the pieces' filters, the resident parts of the form files, and what
+seals and merges have in flight. The tables are bounded by
 the seal threshold and the number of seals in flight. Frozen tables and the
 block cache each have a budget of their own, by default an eighth of memory
 (`Options::frozen_bytes`, `Options::scan_cache_bytes`).
@@ -586,9 +571,8 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
   a page that the device returns wrong later, with no error, is not caught.
   An I/O error under a mapped read, or a file cut short by another process,
   arrives as `SIGBUS` and ends the process. The store installs no signal
-  handler, which would be the host program's to do;
-  [the Rust guide](rust.md#a-stores-files) states the contract, and
-  `ROADMAP.md` holds the open work.
+  handler, which would be the host program's to do
+  ([the Rust guide](rust.md#a-stores-files) states the contract).
 - **Performance out of core.** The kernel evicts pages on few threads, and
   unmapping a page interrupts the other cores to clear their TLBs. The store
   pays both when it is larger than memory. It lowers the rate: the compact
@@ -597,8 +581,8 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
   pooled instead of unmapped (`src/db/blocks.rs`). The suite does not
   measure this cost on machines of many cores.
 
-What the mapping buys is a hit with no lookup in a buffer pool, no pin on a
-buffer and no copy, and an index that is read without being loaded. A store
+What the mapping buys is a hit with no buffer-pool lookup, no pin and no
+copy. A store
 under its own cipher keeps its plaintext in a cache of its own and evicts it
 itself (`src/db/pager.rs`). It decrypts from a mapping of the encrypted
 file, so a stall and a `SIGBUS` are the same there, while a wrong byte fails
@@ -617,14 +601,16 @@ There are three ways to keep data under a key:
 - **A live store, by the kernel** (`Encryption::Kernel`). Linux encrypts the
   store's directory. The page cache holds plaintext, so no read path
   changes. It does not authenticate.
-- **A live store, by the store** (`Encryption::Cipher`). Every file is an
-  envelope under a key of its own, protected by the caller's key
-  (`crypt::KeyWrap`), and file names are sealed too. The store decrypts a
+- **A live store, by the store** (`Encryption::Cipher`). Every segment,
+  ordered index and form file is an envelope under a key of its own, and its
+  name is a token. The log and the manifest's slots are sealed too, in
+  layouts of their own, and keep their names. The caller's key protects the
+  store's (`crypt::KeyWrap`). The store decrypts a
   chunk into its own cache where it is first read. A caller that keeps the
   store's mark (`CipherMark`) and hands it back to the open has a store
   taken back to an earlier copy refused.
 
-Two rules keep the third apart from the rest. The **door**: every file,
+Two rules keep the third apart. The **door**: every file,
 mapping, advice, sync and `/proc` read in the library goes through seven
 modules, which a lint holds. The **wall**: no module of the forms names the
 encryption, and none of the encryption names a form.
@@ -635,9 +621,9 @@ does not.
 
 The read path is `blob`, `flatindex`, `block` and `bytes`, and it compiles
 to wasm with no engine in it. It is synchronous, because a lookup returns a
-borrow into the index and a borrow cannot be held across an `await`. The
-waiting is done in JavaScript: a page cache over ranged HTTP fetches the
-ranges a read will touch, and the read then runs with no miss.
+borrow into the index and a borrow cannot be held across an `await`. JavaScript
+waits instead: a page cache over ranged HTTP fetches the ranges a read will
+touch, and the read then runs with no miss.
 [`web/README.md`](../web/README.md) describes the reader.
 
 ## Formats and versions
@@ -649,8 +635,7 @@ open also reads versions 2 and 3, the same two kinds, and rewrites their
 slots at the current version. It refuses any other before it changes
 anything, with an error that names both versions.
 
-A magic moves when an older reader would misread the file, and not when that
-reader would refuse it anyway or skip what is new.
+A magic moves only when an older reader would misread the file.
 
 ## How it is held
 
@@ -669,24 +654,39 @@ reader would refuse it anyway or skip what is new.
   ([`bench/ARMS.md`](../bench/ARMS.md)). An engine default changes only once
   the suite has read it better.
 
-## References
+## Related systems
 
-The index's cost model and the choices beside it draw on these:
+[The README](../README.md#prior-work) covers engines that adapt their layout.
+Nearest among log-structured and hybrid-log systems:
 
-- Aggarwal & Vitter, [*The Input/Output Complexity of Sorting and Related
-  Problems*](https://dl.acm.org/doi/10.1145/48529.48535), CACM 1988.
-- Brodal & Fagerberg, [*Lower Bounds for External Memory
-  Dictionaries*](https://dl.acm.org/doi/10.5555/644108.644201), SODA 2003.
-- Athanassoulis et al., [*Designing Access Methods: The RUM
-  Conjecture*](https://openproceedings.org/2016/conf/edbt/paper-12.pdf),
-  EDBT 2016.
-- Pătrașcu & Thorup, [*Time-Space Trade-Offs for Predecessor
-  Search*](https://dl.acm.org/doi/10.1145/1132516.1132551), STOC 2006.
-- Fredman, Komlós & Szemerédi, [*Storing a Sparse Table with O(1) Worst
-  Case Access Time*](https://dl.acm.org/doi/10.1145/828.1884), JACM 1984.
-- Crotty, Leis & Pavlo, [*Are You Sure You Want to Use MMAP in Your
-  Database Management System?*](https://www.cidrdb.org/cidr2022/papers/p13-crotty.pdf),
-  CIDR 2022.
+- [SILT](https://www.sigops.org/s/conferences/sosp/2011/current/2011-Cascais/01-lim-online.pdf)
+  (Lim et al., SOSP 2011) moves entries through three stores, a log, a hash
+  table and a sorted store, as they age. A form here is a second copy, chosen
+  by what reads cost and not by age, and can be dropped.
+- [REMIX](https://www.usenix.org/conference/fast21/presentation/zhong) (Zhong
+  et al., FAST 2021) keeps a sorted view across table files, so that a scan
+  compares no keys. The block cache serves the same end with merged copies in
+  memory, of the stretches scans read.
+- [Monkey](https://stratos.seas.harvard.edu/publications/monkey-optimal-navigable-key-value-store) (Dayan et al., SIGMOD
+  2017) gives a tree's largest level fewer filter bits a key. Here it has
+  none, and the hash table ends a miss.
+- [Dostoevsky](https://doi.org/10.1145/3183713.3196927) (Dayan & Idreos,
+  SIGMOD 2018) merges eagerly only at the largest level. Level 0 and level 1
+  are that shape with two levels.
+- [bLSM](https://doi.org/10.1145/2213836.2213862) (Sears & Ramakrishnan,
+  SIGMOD 2012) paces writers by the progress of merges. Here a writer waits
+  only where frozen tables, or under a memory limit pieces, pass their
+  bound.
+- [PebblesDB](https://doi.org/10.1145/3132747.3132765) (Raju et al., SOSP
+  2017) divides each level by guards, between which files may overlap. Pieces
+  overlap in the same way between fences, but partitions do not.
+- [F2](https://arxiv.org/abs/2305.01516) (Kanellis et al., PVLDB 2025)
+  gives FASTER separate tiers for hot and cold records. Supdb does not
+  separate records by heat.
+
+On `mmap`: Crotty, Leis & Pavlo, [*Are You Sure You Want to Use MMAP in Your
+Database Management System?*](https://www.cidrdb.org/cidr2022/papers/p13-crotty.pdf),
+CIDR 2022.
 
 ## The source by file
 
