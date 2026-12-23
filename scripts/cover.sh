@@ -4,6 +4,7 @@
 #   sh scripts/check.sh cover
 #   COVER_RELIST=1 sh scripts/check.sh cover   # and the list made again
 #   sh scripts/cover.sh report DIR [LIST]      # the report alone, over a run's DIR
+#   sh scripts/cover.sh failed LOG             # the tests a run's log says failed
 #
 # The test group's cargo lines (scripts/check.sh test: the library's unit
 # tests and the integration tests, then the fuzz's two bounded ranges),
@@ -146,6 +147,20 @@ report() {
   python3 scripts/cover.py ${COVER_RELIST:+--relist} . "$dir/cover.lcov" "$dir/unreached.txt" $held || return 1
 }
 
+# What a run's log says of each test that failed, in every binary of it: the
+# end of the log is of the last one alone.
+failed() {
+  awk '/^     Running / { bin = $0 }
+    /^---- .* ----$/ { on = 1; if (bin != "") print bin; bin = "" }
+    /^failures:$/ || /^test result/ { on = 0 }
+    on { print substr($0, 1, 2000) }' "$1"
+}
+
+if [ "${1:-}" = failed ]; then
+  failed "${2:?a run log}"
+  exit 0
+fi
+
 if [ "${1:-}" = report ]; then
   report "$2" "${3:-}"
   exit $?
@@ -233,7 +248,8 @@ nobj=$(wc -l <"$target/objects.txt")
 run() {
   echo "cover: $*"
   LLVM_PROFILE_FILE="$profile" "$@" >"$target/run.log" 2>&1 || {
-    tail -n 60 "$target/run.log"
+    failed "$target/run.log"
+    tail -n 20 "$target/run.log"
     echo "cover: did not run: a test failed (above; $target/run.log)"
     exit 1
   }

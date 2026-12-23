@@ -219,12 +219,9 @@ impl Reader {
     /// Will this scan walk enough contiguous bytes for readahead to pay?
     ///
     /// The span is the limit times what a key costs on disk, taken from the
-    /// segments themselves rather than assumed: `index_bytes / keys` over the
-    /// live set. That is the whole section per key -- records, directory and
-    /// hash -- where a scan walks only the records, so it reads high by about
-    /// a quarter on the shape measured. It does not need to be tight. The
-    /// crossing it is compared against is flat for a factor of three either
-    /// side, and a quarter is well inside that.
+    /// segments themselves rather than assumed (`Db::mean_key_bytes_of`). It
+    /// does not need to be tight: the crossing it is compared against is flat
+    /// for a factor of three either side.
     pub(super) fn scan_wants_readahead(&self, limit: usize) -> bool {
         let mean = self.state().mean_key_bytes;
         if mean == 0 {
@@ -1909,9 +1906,12 @@ impl Reader {
         let fr_ix = 1 + l0.len();
         let mut probed = Probed::default();
         if !mem_empty {
-            let got = mem.get_with(hash, key, self.len_bound.get());
+            let got = mem
+                .get_with(hash, key, self.len_bound.get())
+                .map(|e| mem.look(e));
+            let masked = got.as_ref().is_some_and(|l| mem.look_tomb(l, self.wm()));
             probed.mem = Some(got);
-            if got.is_some_and(|e| mem.has_tomb(e, self.wm())) {
+            if masked {
                 return (fr_ix + st.frozen.len(), probed);
             }
         }
@@ -2038,7 +2038,7 @@ impl Reader {
         if st.mem.records {
             return self.read_shared_records(st, key, f);
         }
-        self.read_below(st, key, false, None, f)
+        self.read_below::<F, false>(st, key, false, None, f)
     }
 
     /// The read of `key` where the live table is a shared table of
@@ -2067,7 +2067,7 @@ impl Reader {
             }
             LeanRead::General => self.lean_fell.set(false),
         }
-        self.read_below(st, key, live_absent, pre, f)
+        self.read_below::<F, true>(st, key, live_absent, pre, f)
     }
 
     /// A point read's bookkeeping at its start: the advice, the note of a
@@ -2105,11 +2105,23 @@ impl Reader {
     }
 
     /// The point read of `key` below the lean probe of a shared table:
-    /// with `live_absent`, the probe found no record of the key there, and
-    /// `pre` is its word and partition where they were taken ahead
-    /// (`fall_ask`).
+    /// with `live_absent`, the live table is left out, the probe having
+    /// found no record of the key there or the caller having taken what it
+    /// holds, and `pre` is the key's word and partition where they were
+    /// taken ahead (`fall_ask`).
+    ///
+    /// A read over a shared table (`SHARED`) takes what the table holds of
+    /// its key once, whole and before it hands out any older value, and is
+    /// of that moment: a write of the key made since, by another thread or
+    /// by the read's own callback, is seen by none of it. `read_lone` and
+    /// `read_placed` read the chain once themselves; the general read asks
+    /// each source for a tombstone and then again for its values, so the
+    /// chain is copied ahead of it. A count takes the chain's head once
+    /// (`count_in`), and a scan copies each key's chain ahead of the older
+    /// sources' values (`emit_unsealed`, `scan_merged`); the block cache
+    /// stands down while a table is shared (`Reader::cache_on`).
     #[inline(always)]
-    pub(super) fn read_below<F: FnMut(&[u8])>(
+    pub(super) fn read_below<F: FnMut(&[u8]), const SHARED: bool>(
         &self,
         st: &State,
         key: &[u8],
@@ -2123,10 +2135,39 @@ impl Reader {
         if let Some(n) = self.read_placed(st, key, live_absent, pre, &mut f) {
             return n;
         }
+        if SHARED {
+            return self.read_shared_sources(st, key, live_absent, f);
+        }
         if let Some(n) = self.read_layers(st, key, &mut f) {
             return n;
         }
-        self.read_sources(st, key, f)
+        self.read_sources::<F, false>(st, key, f)
+    }
+
+    /// `read_sources` over a shared live table: what the table holds of the
+    /// key copied first, unless `live_absent` leaves the table out, and
+    /// handed out last; the older sources in between, where no tombstone in
+    /// the copy ends the key there.
+    pub(super) fn read_shared_sources<F: FnMut(&[u8])>(
+        &self,
+        st: &State,
+        key: &[u8],
+        live_absent: bool,
+        mut f: F,
+    ) -> Result<u64> {
+        let mut live = ChainCopy::default();
+        let whole = !live_absent
+            && st
+                .mem
+                .probe_entry(st.mem.hash(key), key)
+                .filter(|&(i, _)| i < self.len_bound.get())
+                .is_some_and(|(_, e)| st.mem.copy_chain(e, &mut live));
+        let mut n = live.len() as u64;
+        if !whole {
+            n += self.read_sources::<_, true>(st, key, &mut f)?;
+        }
+        live.values().for_each(f);
+        Ok(n)
     }
 
     /// The key's word in the partition `seg`, which the read placed for
@@ -2617,16 +2658,17 @@ impl Reader {
     /// partition, the pieces over its range, the frozen tables and the
     /// live one, from the newest tombstone on. Never inlined: beside the
     /// single-source read its frame, eight hundred bytes and six saved
-    /// registers, was every read's.
+    /// registers, was every read's. With `BELOW` the live table is left
+    /// out, its caller having taken what it holds of the key.
     #[inline(never)]
-    pub(super) fn read_sources<F: FnMut(&[u8])>(
+    pub(super) fn read_sources<F: FnMut(&[u8]), const BELOW: bool>(
         &self,
         st: &State,
         key: &[u8],
         mut f: F,
     ) -> Result<u64> {
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = mem.is_empty();
+        let mem_empty = BELOW || mem.is_empty();
         // The key's word once under the live table's seed (`KeyWord`),
         // and under its own by each other source, a fold of two multiplies
         // for the suite's keys: each source hashing the key itself by FNV, a byte at a time and a multiply a
@@ -2660,7 +2702,7 @@ impl Reader {
         // ask was 44 instructions a read of the read pass for nothing.
         // Without them D read 0.90-0.95x and the scrambled D 0.95-0.97x at
         // three hundred thousand keys.
-        let tombs = st.has_tombstones();
+        let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -2766,12 +2808,13 @@ impl Reader {
         if mem_ix >= start && !mem_empty {
             let got = match probed.mem {
                 Some(got) => got,
-                None => mem.get_with(hash, key, self.len_bound.get()),
+                None => mem
+                    .get_with(hash, key, self.len_bound.get())
+                    .map(|e| mem.look(e)),
             };
-            if let Some(e) = got {
-                let (mut offs, mut copy) = (Vec::new(), ChainCopy::default());
+            if let Some(l) = got {
                 let mut k = 0u64;
-                mem.live_values(e, self.wm(), &mut offs, &mut copy, |v| {
+                mem.look_values(&l, self.wm(), &mut Vec::new(), |v| {
                     k += 1;
                     f(v)
                 });
@@ -3036,6 +3079,10 @@ impl Reader {
         while seen < limit {
             let want = (limit - seen).min(page);
             let (mut ended, mut first, mut kept) = (false, true, 0usize);
+            // The advice is judged by the walk so far and this page: the
+            // page alone never reaches the span readahead is asked from,
+            // and the limit says nothing of a range that ends sooner.
+            let span = seen.saturating_add(want);
             let mut see = |k: &[u8], v: &[u8]| {
                 if ended {
                     return;
@@ -3054,7 +3101,7 @@ impl Reader {
             };
             let n = match since.filter(|&s| self.written_since(s)) {
                 Some(s) => self.scan_since(&next, want, s, false, &mut see)?,
-                None => self.scan_body::<_, false>(&next, want, want, see)?,
+                None => self.scan_body::<_, false>(&next, want, span, see)?,
             };
             seen += kept;
             if ended || n < want {
@@ -3099,8 +3146,14 @@ impl Reader {
             while let Some(at) = next {
                 let left = limit - seen;
                 let (mut ended, mut first, mut kept) = (false, true, 0usize);
-                let (_, on) =
-                    self.scan_walk(&at, (left.min(page), left), left, since, |k, v| {
+                let most = left.min(page);
+                // Advised by the walk so far and this page, as `scan_below`.
+                let (_, on) = self.scan_walk(
+                    &at,
+                    (most, most, left),
+                    seen.saturating_add(most),
+                    since,
+                    |k, v| {
                         if ended {
                             return;
                         }
@@ -3115,7 +3168,8 @@ impl Reader {
                             last.extend_from_slice(k);
                         }
                         f(k, v)
-                    })?;
+                    },
+                )?;
                 seen += kept;
                 next = on.filter(|k| !ended && within(&k[..k.len() - 1]));
                 if next.is_some() && slot.is_some() {
@@ -3184,11 +3238,23 @@ impl Reader {
             entered: Some(entered),
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
-            span: limit,
             since: self.since(),
+            walked: 0,
+            page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,
         }
+    }
+
+    /// The keys a cursor's first page takes, by the most a key takes in any
+    /// source: the segments' mean (`Db::mean_key_bytes_of`) and each
+    /// table's.
+    fn cursor_page(&self) -> usize {
+        [self.mem()]
+            .into_iter()
+            .chain(self.frozen())
+            .map(|m| page_of(m.key_bytes() + m.value_bytes(), m.len()))
+            .fold(page_of(self.state().mean_key_bytes, 1), usize::min)
     }
 
     /// `wait` run with nothing of the store's files lent to this handle's
@@ -3485,8 +3551,8 @@ impl Reader {
     }
 
     /// One walk of a scan under a cipher, from `at` over at most `most` keys
-    /// of the `left` it has to go, and no more bytes than a rest allows
-    /// (`rest_keys`): the keys it handed over, and where the next walk
+    /// of the `left` it has to go, and no more bytes than a rest allows,
+    /// asked of `rest` keys (`rest_keys`): the keys it handed over, and where the next walk
     /// starts, the least key above the last this one passed, or `None` where
     /// it reached the store's end or the scan's limit. Every walk of a scan
     /// of `span` keys is advised by that and not by its own few.
@@ -3496,12 +3562,12 @@ impl Reader {
     pub(super) fn scan_walk<F: FnMut(&[u8], &[u8])>(
         &self,
         at: &[u8],
-        (most, left): (usize, usize),
+        (most, rest, left): (usize, usize, usize),
         span: usize,
         since: Option<Begun>,
         mut f: F,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        let fits = self.rest_keys(at, most);
+        let fits = self.rest_keys(at, rest).map(|n| n.min(most));
         let want = fits.unwrap_or(most.min(SCAN_REST));
         let mut last: Vec<u8> = Vec::new();
         // Whether another walk may follow, which starts from the last key of
@@ -3563,7 +3629,7 @@ impl Reader {
         loop {
             let at = next.as_deref().unwrap_or(from);
             let left = limit - seen;
-            let (n, on) = self.scan_walk(at, (left, left), limit, since, &mut f)?;
+            let (n, on) = self.scan_walk(at, (left, left, left), limit, since, &mut f)?;
             seen += n;
             if on.is_none() {
                 return Ok(seen);
@@ -3964,8 +4030,15 @@ impl Reader {
         // (`Options::upkeep_yields`): the caller settles each step before
         // it reads the next, and asks between them whether the writer
         // wants its upkeep back. A step is not a short pass.
+        // Nor is any of it read before what the frozen tables left is
+        // settled (`settle_pending_more`).
         if self.understudy && self.opts.upkeep_yields {
-            n = n.min(seen.saturating_add(UPKEEP_YIELD_ENTRIES));
+            let step = if self.fs().pending_frozen.borrow().is_empty() {
+                UPKEEP_YIELD_ENTRIES
+            } else {
+                0
+            };
+            n = n.min(seen.saturating_add(step));
         }
         if seen == n {
             return moved;

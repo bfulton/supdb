@@ -369,6 +369,10 @@ pub struct StoreCipher {
     beside: bool,
     drops_keep: bool,
     room: Option<Arc<RoomFn>>,
+    /// The room of a store whose memory its caller stated
+    /// (`Options::stated_room`), which the cache is sized by in the
+    /// platform's place (`within`).
+    stated: Option<u64>,
 }
 
 /// A room handed to a store in place of the platform's
@@ -402,7 +406,16 @@ impl StoreCipher {
             beside: false,
             drops_keep: false,
             room: None,
+            stated: None,
         }
+    }
+
+    /// The cipher of a store whose stated memory leaves it this room
+    /// (`Options::stated_room`), or whose memory is not stated.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn within(mut self, stated: Option<u64>) -> StoreCipher {
+        self.stated = stated;
+        self
     }
 
     /// The plaintext of its files the store may hold in memory, in bytes:
@@ -415,7 +428,9 @@ impl StoreCipher {
     /// group's limit or the machine's) less what the process itself
     /// holds, less a margin, read again as the store runs, shared between
     /// the stores of the process that follow it, and sixty-four mebibytes
-    /// at least. Plaintext the store holds is memory the kernel cannot
+    /// at least; or, where the store's memory is stated
+    /// (`Options::memory_budget`), that less a margin, whatever the
+    /// process holds. Plaintext the store holds is memory the kernel cannot
     /// take back, where a store in the clear's page cache gives way to
     /// whatever the process allocates, so the store gives way itself: its
     /// cache shrinks as the process grows and grows as it shrinks. A size
@@ -535,6 +550,7 @@ impl Clone for StoreCipher {
             beside: self.beside,
             drops_keep: self.drops_keep,
             room: self.room.clone(),
+            stated: self.stated,
         }
     }
 }
@@ -1873,40 +1889,53 @@ impl Coming {
     }
 }
 
-/// The room a store's cache follows where its cipher names no size: the
-/// platform's, or the one a test handed it (`StoreCipher::cache_room`),
+/// The room a store's cache follows where its cipher names no size (`Of`),
 /// less what the store's writers have said is coming (`Coming`).
 #[cfg(feature = "cipher")]
-struct PlatformRoom(Option<Arc<RoomFn>>, Arc<Coming>);
+struct PlatformRoom(Of, Arc<Coming>);
+
+/// What a store's room is read from.
+#[cfg(feature = "cipher")]
+enum Of {
+    /// The platform.
+    Platform,
+    /// The memory its caller stated (`Options::stated_room`): this
+    /// store's alone, and nothing the process holds is charged to it.
+    Stated(u64),
+    /// What a test handed it (`StoreCipher::cache_room`).
+    Test(Arc<RoomFn>),
+}
 
 #[cfg(feature = "cipher")]
 impl super::pager::Room for PlatformRoom {
     fn read(&self, held: u64) -> Option<u64> {
         let room = match &self.0 {
-            Some(room) => room(held)?,
-            None => PlatformRoom::platform(held)?,
+            Of::Test(room) => room(held)?,
+            Of::Stated(room) => *room,
+            Of::Platform => PlatformRoom::platform(held)?,
         };
         // Less what this store's own writers have said is coming: each
         // store's off its own share.
         Some(room.saturating_sub(self.1.bytes()))
     }
     fn floor(&self) -> u64 {
-        match self.0 {
-            Some(_) => 0,
-            None => ROOM_FLOOR,
+        match &self.0 {
+            Of::Test(_) => 0,
+            Of::Stated(room) => ROOM_FLOOR.min(*room),
+            Of::Platform => ROOM_FLOOR,
         }
     }
     /// What the cache gives way to at once: this store's announcements,
     /// and beside the platform's room the buffers the process has mapped
-    /// -- none of those with a room a test gives, since they are every
+    /// -- none of those with a room stated or a test's, since they are every
     /// store's in the process, and beside a room that is one store's alone
     /// they took its budget to nothing whenever another test mapped a
     /// table.
     fn claimed(&self) -> u64 {
         let said = self.1.said.load(Ordering::Relaxed);
-        match self.0 {
-            Some(_) => said,
-            None => super::zfile::buffers_mapped().saturating_add(said),
+        match &self.0 {
+            Of::Test(_) | Of::Stated(_) => said,
+            Of::Platform => super::zfile::buffers_mapped().saturating_add(said),
         }
     }
 }
@@ -2698,12 +2727,16 @@ impl Vault {
             #[cfg(test)]
             fail_form: std::sync::atomic::AtomicU8::new(0),
             mapped: Mutex::new(Vec::new()),
-            follows: cipher.cache.is_none() && cipher.room.is_none(),
+            follows: cipher.cache.is_none() && cipher.room.is_none() && cipher.stated.is_none(),
             pager: {
                 let pager = match cipher.cache {
                     Some(bytes) => Pager::new(bytes),
                     None => Pager::following(Box::new(PlatformRoom(
-                        cipher.room.clone(),
+                        match (&cipher.room, cipher.stated) {
+                            (Some(room), _) => Of::Test(room.clone()),
+                            (None, Some(bytes)) => Of::Stated(bytes),
+                            (None, None) => Of::Platform,
+                        },
                         coming.clone(),
                     ))),
                 };
@@ -8627,7 +8660,7 @@ pub(crate) mod tests {
         let coming = Arc::new(Coming::default());
         let mem = Arc::new(Descriptor::new(memfile().unwrap()));
         let fixed: Arc<RoomFn> = Arc::new(|_| Some(1 << 30));
-        let room = PlatformRoom(Some(fixed), coming.clone());
+        let room = PlatformRoom(Of::Test(fixed), coming.clone());
         assert_eq!(room.claimed(), 0);
         assert_eq!(room.read(0), Some(1 << 30));
         coming.expect(&mem, 5 << 20);
@@ -8636,8 +8669,8 @@ pub(crate) mod tests {
         // Beside the platform's room: over a room with nothing announced
         // by exactly what was, read where the buffers stood still.
         let (plat, bare) = (
-            PlatformRoom(None, coming.clone()),
-            PlatformRoom(None, Arc::default()),
+            PlatformRoom(Of::Platform, coming.clone()),
+            PlatformRoom(Of::Platform, Arc::default()),
         );
         let over = loop {
             let before = bare.claimed();

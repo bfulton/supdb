@@ -117,7 +117,7 @@ A number in a name of a log, a spare, a run or a `cov-` range is written with ex
 | `spare-<id>` | `spare-{id:08}` | A log file kept for reuse. Never replayed; the open removes it. | directory |
 | `seg-<id>-<end>.sup` | `seg-{id:08}-{end:016}.sup` | A segment of level 0 that holds the writes below sequence `end`. | extent |
 | `par-<id>-<end>-<lo>-<hi>.sup` | `par-{id:08}-{end:016}-{hex lo}-{hex hi}.sup` | A partition: a segment that holds keys in `[lo, hi)`. An empty `hi` means no upper bound. | extent |
-| `pcs-<id>-<end>-<lo>-<hi>.sup` | as `par-` | A piece: a segment of level 0 cut on the partitions' fences. | extent (a run's piece: directory) |
+| `pcs-<id>-<end>-<lo>-<hi>.sup` | as `par-` | A piece: a segment of level 0 cut on the partitions' fences, or at the key section's limit. | extent (a run's piece: directory) |
 | `ord-<id>-<end>.oidx` | `ord-{id:08}-{end:016}.oidx` | The ordered index of the segment with the same `id` and `end` (section 8). | extent |
 | `zpg-<id>-<end>.zpg` | `zpg-{id:08}-{end:016}.zpg` | The form file of the segment with the same `id` and `end` (section 9). | extent |
 | `direct-<id>.tmp` | `direct-{id:08}.tmp` | A run of ordered ingest (section 7). An empty file of this name is the next run's spare. | directory |

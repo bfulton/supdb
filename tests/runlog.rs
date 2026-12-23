@@ -2014,8 +2014,11 @@ fn a_run_copied_under_another_runs_name_is_refused_by_name() {
 /// states a writer reaches with nothing in its lists and something
 /// unsynced all the same: frames a reopen replayed, which a killed writer
 /// left in the page cache, and a run a failed drain closed. A run begun
-/// over either says nothing, and a crash that takes the unsynced tail
-/// before it takes the run with it and no more: the store opens.
+/// over the first says nothing, and a crash that takes the unsynced tail
+/// before it takes the run with it and no more: the store opens. Over the
+/// second none begins, since the failure is kept and every commit after it
+/// refused, and a crash that takes the closed run's tail opens to a prefix
+/// of what stood before it.
 #[test]
 fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
     // Frames replayed at a reopen, never synced; a seal; a run.
@@ -2051,7 +2054,7 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 
-    // A drain that fails at its landing, its run unsynced; a run after it.
+    // A drain that fails at its landing, its run unsynced.
     let d = scratch("unchained-drain");
     let mut db = Db::create(&d, buffered()).unwrap();
     ordered_batch(&mut db, 0);
@@ -2064,7 +2067,27 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
         (None, 1),
         "the run a failed drain closed is nobody's to sync"
     );
+    let begun = begun_runs(&d);
+    assert_eq!(begun.len(), 1, "premise: one run stands: {begun:?}");
+    db.append(&key(2 * BATCH), &VALUE);
+    db.commit()
+        .expect_err("a commit after a failed drain answered Ok");
+    assert_eq!(begun_runs(&d), begun, "a run begun over a failed drain");
     db.crash();
+    // The run's unsynced tail lost: its last batch in part.
+    let run = d.join(&begun[0]);
+    let len = std::fs::metadata(&run).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&run)
+        .unwrap()
+        .set_len(len - (64 << 10))
+        .unwrap();
+    let db = Db::open(&d, inline(buffered())).unwrap();
+    assert!(holds(&db, 0), "the batch before the cut");
+    assert!(!holds(&db, 1), "the cut took the second batch's end");
+    assert!(values(&db, &key(2 * BATCH)).is_empty(), "a refused commit");
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
