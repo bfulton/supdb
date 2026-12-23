@@ -662,12 +662,16 @@ fn a_checkpoint_of_a_store_whose_flush_is_answered_early_has_every_key() {
                 };
                 let (beside, _) = dirs(&format!("{tag}-flush"));
                 let mut db = appended(&beside, opts(), step);
-                db.flush().unwrap();
                 // A run with a commit no sync covered yet is owed one, and
-                // its drain is whole in any case.
+                // its drain is whole in any case. Held before its sync
+                // where the drain is answered early: a seal that ended
+                // before the drain asked leaves nothing to answer early.
                 let early = matches!(sync, Always) || step != 1;
+                db.hold_seal_sync(early);
+                db.flush().unwrap();
                 let answered = db.seal_waits().drains_early;
                 assert_eq!(answered, u64::from(early), "{tag}: premise");
+                db.hold_seal_sync(false);
                 let dest = root_of(&beside).join("checkpoint");
                 let after = db.checkpoint(&dest);
                 assert!(after.is_ok(), "{tag}: after a flush: {after:?}");
