@@ -476,6 +476,29 @@ fn a_kept_list_keeps_no_end_from_the_census() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A handle that keeps a list looks at nothing as its operations start,
+/// under the packed form alone as under the raw one: the list is its end's.
+#[test]
+fn a_kept_list_is_no_look_at_a_start() {
+    for zpages in [ZPages::Always, ZPages::Off] {
+        let dir = scratch("kept-start");
+        let opts = Options {
+            zpages,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        let rd = db.reader().unwrap();
+        assert_eq!(rd.scan(b"", usize::MAX, |_, _| {}).unwrap(), 1);
+        assert_ne!(rd.attn.get() & ATTN_LISTS, 0, "premise: a list");
+        assert!(!rd.looks_at_start(), "{zpages:?}");
+        drop(rd);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Reads by a handle of the settled `db` that keeps a list, one of them
 /// counted by the census: what each end leaves the next to compare with,
 /// which is no state where `looks` says that every end has more to look at.
@@ -509,6 +532,8 @@ pub(super) fn ends_beside_a_list(db: &mut Db, sealed: &[u8], looks: bool) {
     assert_eq!(db.r.attn_open.get() & ATTN_COUNTING, 0, "the writer's");
     db.shared.zgate.store(zselect::GATE_RAW);
     assert_eq!(rd.count(b"unsealed").unwrap(), 1);
+    assert_ne!(rd.attn_open.get() & ATTN_LISTS, 0, "premise: a list");
+    assert_eq!(rd.looks_at_start(), looks, "a start under the raw gate");
 }
 
 /// A cursor is an operation in progress: a read beside it ends inside it and

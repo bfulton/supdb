@@ -254,7 +254,8 @@ pub struct Reader {
     /// a bit each, decided once: `ATTN_CENSUS` for a counted handle of a
     /// store under `Auto` where the controller runs, `ATTN_PAGED` for a
     /// handle of a store under a cipher. Zero for a read under `Off` or
-    /// `Always` in the clear, which pays one load and a branch for it.
+    /// `Always` in the clear, which pays one load and a branch for it, but
+    /// for `ATTN_LISTS`, which no start looks at (`Reader::looks_at_start`).
     /// A cell, since `ATTN_LAZY` goes once every segment's pieces are
     /// verified (`Reader::lazy_end`), where the handle's reads return to
     /// the code of a store that verified at its open.

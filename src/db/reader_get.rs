@@ -2020,10 +2020,7 @@ impl Reader {
         if !PAGED {
             self.advise(true);
             self.note_read(false);
-            if self.attn.get() != 0
-                && (self.attn_open.get() & !ATTN_LISTS != 0
-                    || self.shared.zgate.word() != ZGATE_RAW)
-            {
+            if self.looks_at_start() {
                 // SAFETY: a read of a field of `self`, which is borrowed;
                 // volatile only so that it is a load of its own (above).
                 if unsafe { std::ptr::read_volatile(self.attn.as_ptr()) } & (ATTN_PAGED | ATTN_LAZY)
