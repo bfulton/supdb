@@ -26,6 +26,8 @@ fn store(d: &Path) -> Db {
         // A builder ahead over a store of any size.
         scan_cache_ahead_min_blocks: 0,
         ahead_in_core_scans_div: 0,
+        // Room for the seals a test makes behind a merge it holds.
+        memory_budget: Some(table_ends::ROOM),
         ..Options::default()
     };
     let mut db = Db::create(d, opts).unwrap();
