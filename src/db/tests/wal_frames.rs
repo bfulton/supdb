@@ -666,6 +666,46 @@ fn a_holding_log_writes_what_it_was_not_told_was_covered() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// The word a log's last page holds of what a slot covers
+/// (`Wal::name_covered`), its write failed part way: the frames stand, the
+/// log is not marked as one a failed write is left on, and the header is
+/// laid whole again by the next call or by the next write into the page,
+/// whichever comes, the last naming what was durable before.
+#[test]
+fn a_word_of_what_is_covered_that_fails_is_laid_again() {
+    let commit = |w: &mut Wal, k: &str| {
+        w.append(k.as_bytes(), b"v");
+        w.mark_commit();
+        w.write().unwrap();
+        w.spill().unwrap();
+        w.sync().unwrap();
+        w.durable = w.seq;
+    };
+    for again in [true, false] {
+        let (path, mut w) = held_log(&format!("wal-word-{again}"));
+        let named = |w: &Wal| wal_pages_durable(&std::fs::read(&w.path).unwrap(), 7, Some(HEAD));
+        const HEAD: usize = WAL_MAGIC.len();
+        commit(&mut w, "a");
+        commit(&mut w, "b");
+        let (before, covered) = (named(&w), w.seq + 5);
+        assert!(before > 0, "premise: the page names the first commit");
+        w.fail_next = Some(5);
+        assert!(w.name_covered(covered).is_err());
+        assert_eq!(named(&w), 0, "premise: the header was part written");
+        assert!(!w.stray && w.durable < covered);
+        assert_eq!(replayed(&path, 0).unwrap(), ["a=v", "b=v"]);
+        if again {
+            w.name_covered(covered).unwrap();
+            assert_eq!((named(&w), w.durable), (covered, covered));
+        }
+        commit(&mut w, "c");
+        assert!(named(&w) >= if again { covered } else { before });
+        assert_eq!(replayed(&path, 0).unwrap(), ["a=v", "b=v", "c=v"]);
+        drop(w);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
 /// A holding log spills once it holds more than its cap, at the commit
 /// that crosses it and with that commit's batch; and what it holds as
 /// it is dropped goes to its file, where a log left as a crash leaves

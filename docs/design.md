@@ -647,7 +647,7 @@ records one format version for the store: 4 for a store of files
 (`STORE_FORMAT`) and 5 for one kept in one file (`STORE_FORMAT_ONE`). An
 open also reads versions 2 and 3, the same two kinds, and rewrites their
 slots at the current version. It refuses any other before it changes
-anything, by an error naming both versions.
+anything, naming both versions.
 
 A magic moves when an older reader would misread the file, and not when that
 reader would refuse it anyway or skip what is new.

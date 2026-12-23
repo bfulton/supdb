@@ -12201,7 +12201,9 @@ fn a_run_an_open_took_is_not_lost_when_that_opens_slot_is_damaged() {
 fn oo_sealed_behind(db: &mut Db, d: &Path, n: u32, v: u8, model: &mut SsModel) {
     let covered = || {
         let newest = std::fs::read(&oo_by_age(d)[0]).unwrap();
-        common::plain_slot(&newest).map_or(0, |m| m.covered)
+        // A sealed slot tells its own sequence alone.
+        let sealed = || oo_seq(&newest).unwrap_or(0);
+        common::plain_slot(&newest).map_or_else(sealed, |m| m.covered)
     };
     let was = covered();
     for i in 0..n {
@@ -12225,17 +12227,31 @@ fn oo_sealed_behind(db: &mut Db, d: &Path, n: u32, v: u8, model: &mut SsModel) {
 /// such word: its drain leaves both slots covering what it promised, or
 /// the slot before naming a file the drain retired, so the open that passes
 /// the newest over holds every key or refuses.
+///
+/// In the clear and under a cipher, whose log's pages carry the word in the
+/// clear too. The write of the word that fails is that `sync`'s error and
+/// no later one's: nothing the log holds was changed, and the next `sync`
+/// writes it.
 #[test]
 fn what_a_sync_promised_of_a_held_log_is_not_lost_when_the_newest_slot_is_damaged() {
     const N: u32 = 20_000;
-    for (tag, loaded, flush, quiet) in [
+    for case in [
         ("held-new", false, false, true),
         ("held-over", true, false, true),
         ("held-flush-new", false, true, true),
         ("held-flush", true, true, true),
         ("held-flush-shaped-new", false, true, false),
         ("held-flush-shaped", true, true, false),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| {
+        std::iter::once(("clear", base()))
+            .chain(cipher_arm())
+            .map(move |arm| (case, arm))
+    }) {
+        let ((tag, loaded, flush, quiet), (arm, base)) = case;
+        let sealed = arm != "clear";
+        let tag = &format!("{tag}-{arm}");
         let d = scratch(&format!("oo-{tag}"));
         let c = scratch(&format!("oo-{tag}-kill"));
         let opts = Options {
@@ -12246,7 +12262,7 @@ fn what_a_sync_promised_of_a_held_log_is_not_lost_when_the_newest_slot_is_damage
             // Nothing renames what the slot before names.
             promote: !quiet,
             flush_schedules: !quiet,
-            ..common::files(base())
+            ..common::files(base)
         };
         let mut db = Db::create(&d, opts.clone()).unwrap();
         let mut model = BTreeMap::new();
@@ -12264,7 +12280,10 @@ fn what_a_sync_promised_of_a_held_log_is_not_lost_when_the_newest_slot_is_damage
             db.flush().unwrap();
         } else {
             oo_sealed_behind(&mut db, &d, N, b'b', &mut model);
-            db.sync().unwrap();
+            db.fail_next_wal_write(5);
+            let e = db.sync().unwrap_err();
+            assert!(e.to_string().contains("log's write failed"), "{tag}: {e}");
+            db.sync().expect("a failure of the word alone is not kept");
         }
         copy_live(&db, &d, &c);
         if flush {
@@ -12284,15 +12303,17 @@ fn what_a_sync_promised_of_a_held_log_is_not_lost_when_the_newest_slot_is_damage
         assert!(dropped >= 100 * u64::from(N), "{tag}: premise: {dropped}");
         drop(db);
         let [newest, older] = oo_by_age(&c);
-        let (cov_new, _) = oo_names(&std::fs::read(&newest).unwrap());
-        let (cov_old, old_names) = oo_names(&std::fs::read(&older).unwrap());
-        assert!(
-            cov_old < cov_new
-                && old_names.is_empty() != loaded
-                && old_names.iter().all(|(n, _)| c.join(n).exists()),
-            "{tag}: premise: the slot before covers less, its files in place: \
-             {old_names:?} at {cov_old} beside {cov_new}"
-        );
+        if !sealed {
+            let (cov_new, _) = oo_names(&std::fs::read(&newest).unwrap());
+            let (cov_old, old_names) = oo_names(&std::fs::read(&older).unwrap());
+            assert!(
+                cov_old < cov_new
+                    && old_names.is_empty() != loaded
+                    && old_names.iter().all(|(n, _)| c.join(n).exists()),
+                "{tag}: premise: the slot before covers less, its files in place: \
+                 {old_names:?} at {cov_old} beside {cov_new}"
+            );
+        }
         let saved = std::fs::read(&newest).unwrap();
         oo_damage(&newest);
         oo_refused(&c, &opts, "was on the device", tag);

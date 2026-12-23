@@ -2341,6 +2341,11 @@ impl Wal {
     /// alone, over itself, as a write that rides lays it (`Wal::ride`), and
     /// behind no sync of its own: it is written once the slot is durable,
     /// and a power cut that takes it back leaves one that names less.
+    ///
+    /// A write that fails changes nothing the log holds but the header,
+    /// which it may leave part written and so naming nothing: the error is
+    /// the call's alone and not kept, the next call lays the header again,
+    /// and so does the next write into the page.
     #[cold]
     #[inline(never)]
     pub(super) fn name_covered(&mut self, covered: u64) -> Result<()> {
@@ -2348,7 +2353,15 @@ impl Wal {
             let page = (self.written - 1) / WAL_PAGE;
             let h = wal_page_header(self.id, page, covered);
             let from = wal_page_from(page * WAL_PAGE, self.head);
-            self.file.write_all_at(&h, from)?;
+            let r = if self.fail_next.is_some() {
+                Err(self.fail_injected(from, &h, 0))
+            } else {
+                self.file.write_all_at(&h, from)
+            };
+            if let Err(e) = r {
+                self.named = (u64::MAX, 0);
+                return Err(e);
+            }
             if !self.written.is_multiple_of(WAL_PAGE) {
                 self.tail[..WAL_PAGE_HEAD].copy_from_slice(&h);
                 self.named = (page, covered);
