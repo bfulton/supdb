@@ -7663,12 +7663,14 @@ pub(crate) mod tests {
     /// the one that fails.
     static FAIL_AFTER_UNGUARD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-    /// A test's: a store's directory whose next segment envelope waits,
-    /// just before it is written, until the test lets it go; whether one
-    /// has got there; and whether it has been let go. One store at a time.
+    /// A test's: the directories of the stores whose next segment envelope
+    /// waits, just before it is written, until the test lets it go, each
+    /// with whether one has got there. By directory, for the tests that
+    /// gate a store beside one another: with one place for them all, the
+    /// second to gate let the first one's envelope go.
     #[cfg(feature = "cipher")]
-    static PERSIST_GATE: std::sync::Mutex<Option<(PathBuf, bool, bool)>> =
-        std::sync::Mutex::new(None);
+    static PERSIST_GATE: std::sync::Mutex<std::collections::BTreeMap<PathBuf, bool>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
     #[cfg(feature = "cipher")]
     static PERSIST_GATE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -7697,16 +7699,12 @@ pub(crate) mod tests {
     #[cfg(feature = "cipher")]
     pub(crate) fn persist_gate(real: &Path) {
         let mut g = PERSIST_GATE.lock().unwrap_or_else(|e| e.into_inner());
-        let shut =
-            |g: &Option<(PathBuf, bool, bool)>| g.as_ref().is_some_and(|g| g.0 == real && !g.2);
-        if !shut(&g) {
+        let Some(reached) = g.get_mut(real) else {
             return;
-        }
-        if let Some(g) = g.as_mut() {
-            g.1 = true;
-        }
+        };
+        *reached = true;
         PERSIST_GATE_MOVED.notify_all();
-        while shut(&g) {
+        while g.contains_key(real) {
             g = PERSIST_GATE_MOVED
                 .wait(g)
                 .unwrap_or_else(|e| e.into_inner());
@@ -7722,8 +7720,11 @@ pub(crate) mod tests {
     /// have failed.
     #[cfg(feature = "cipher")]
     pub(crate) fn gate_persists(real: &Path) -> PersistGate {
-        *PERSIST_GATE.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((real.to_path_buf(), false, false));
+        let was = PERSIST_GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(real.to_path_buf(), false);
+        assert_eq!(was, None, "one gate of a store at a time");
         PersistGate(real.to_path_buf())
     }
 
@@ -7743,18 +7744,41 @@ pub(crate) mod tests {
         PERSIST_GATE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|g| g.0 == real && g.1)
+            .get(real)
+            .is_some_and(|&reached| reached)
     }
 
     /// The gate opened for good: the waiting envelope and every one after.
     #[cfg(feature = "cipher")]
     fn open_persist_gate(real: &Path) {
-        let mut g = PERSIST_GATE.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_some_and(|g| g.0 == real) {
-            *g = None;
-        }
+        PERSIST_GATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(real);
         PERSIST_GATE_MOVED.notify_all();
+    }
+
+    /// Two stores gated beside one another are each let go by its own guard:
+    /// an envelope of the first waits with the second gated after it, and
+    /// goes with the second's gate still shut.
+    #[cfg(feature = "cipher")]
+    #[test]
+    fn a_store_gated_beside_another_keeps_its_gate() {
+        let (one, other) = (Path::new("/gated/one"), Path::new("/gated/other"));
+        let first = gate_persists(one);
+        let second = gate_persists(other);
+        let through = std::thread::spawn(move || persist_gate(one));
+        crate::bytes::wait_for("the envelope at its gate, or past it", || {
+            persist_gate_reached(one) || through.is_finished()
+        });
+        assert!(persist_gate_reached(one), "let go by the other's gate");
+        assert!(!persist_gate_reached(other));
+        drop(first);
+        through.join().unwrap();
+        let through = std::thread::spawn(move || persist_gate(other));
+        crate::bytes::wait_for("the other's at its own", || persist_gate_reached(other));
+        drop(second);
+        through.join().unwrap();
     }
 
     pub(crate) fn fails_after_unguard(path: &Path) -> bool {
