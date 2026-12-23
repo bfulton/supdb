@@ -1336,20 +1336,17 @@ impl Db {
         let mut r = self.understudy();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let flag = stop.clone();
-        let live = self.shared.life.job();
-        let spawned = std::thread::Builder::new()
-            .name("supdb-upkeep".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                #[cfg(feature = "testing")]
-                ON_UPKEEP.with(|t| t.set(true));
-                r.keep_upkeep(&flag);
-                // Ended by the tests' crash: nothing of the understudy's
-                // freed, as nothing of the store's is.
-                if r.shared.life.dead() {
-                    std::mem::forget(r);
-                }
-            });
+        let builder = thread_named("supdb-upkeep");
+        let spawned = self.shared.life.thread(builder, move || {
+            #[cfg(feature = "testing")]
+            ON_UPKEEP.with(|t| t.set(true));
+            r.keep_upkeep(&flag);
+            // Ended by the tests' crash: nothing of the understudy's
+            // freed, as nothing of the store's is.
+            if r.shared.life.dead() {
+                std::mem::forget(r);
+            }
+        });
         if let Ok(handle) = spawned {
             self.upkeeper = Some(Upkeeper {
                 handle: Some(handle),

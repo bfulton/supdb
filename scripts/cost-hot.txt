@@ -212,8 +212,8 @@ supdb::db::MemTable::copy_chain
 # with the lean overwrite and the layered path (`MemTable::rmw_shared`)
 # inlined into it where a binary has one such closure, as the probe's and
 # the suite's have, and with them the loop that gives a key's values to
-# the closure under the guard an unwind drops (`give_held`); the put's
-# chunk is laid by the second line.
+# the closure once the put is made (`OldValues::give`); the put's chunk is
+# laid by the second line.
 supdb::db::Reader::rmw
 supdb::db::MemTable::chunks_shared
 # The writer (load_durable, load_buffered, work, merge): a commit, its log,
@@ -287,3 +287,27 @@ scan_at_probe::scans
 # Out of line, once a landed piece: what hands the helper thread the writer's
 # row stands in it, and so not in the write of a piece.
 +seal: supdb::db::AlignedWriter::landed 0.0038
+# A handle's write says it is in flight in a word of its slot, which a
+# freeze waits on in place of its pin (`WriteInFlight`): the load and the
+# store at its start and the store at its end, in `Reader::write_shared`
+# and `Reader::rmw`, +2.0 and +5.0 an operation, +6.0 where a value's
+# length changes and +6.9 where the key's chain was appended to, each bound
+# with what the lines above give the function.
+# `TableLocal`'s ranges for reuse are kept to the lengths a writer writes
+# (`ready_queue`, `reuse_more`, and in `chunks_shared` the walk of the first
+# lengths): +0.53 and below. In all, shared_update reads 7.0 fewer an
+# operation, shared_rmw 4.0, shared_rmw_resized 30.3 and
+# shared_rmw_appended 1.5; `Db::seal_table` asks whether a table's records
+# pass one segment's keys (`cut_ranges`), 36 a seal (`sh scripts/cost.sh
+# 1a5ddff shared_update shared_update_mixed shared_rmw shared_rmw_resized
+# shared_rmw_appended land` at 262acc0e).
+~shared_update,shared_update_mixed: supdb::db::Reader::write_shared 2.01
+~shared_rmw: supdb::db::Reader::rmw 6.01
+~shared_rmw_resized: supdb::db::Reader::rmw 7.01
+~shared_rmw_appended: supdb::db::Reader::rmw 9.2
+~shared_rmw_resized: supdb::db::MemTable::chunks_shared 0.54
+~shared_rmw_resized: supdb::db::TableLocal::reuse_more 0.14
+~shared_rmw_resized: supdb::db::ready_queue 0.005
+~shared_rmw_resized: alloc::collections::vec_deque::VecDeque::grow 0.005
+~shared_rmw_resized: alloc::raw_vec::RawVec::grow_one (over the engine) 0.0075
+~land: supdb::db::Db::seal_table 0.005

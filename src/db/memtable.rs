@@ -1071,6 +1071,18 @@ impl ChainCopy {
     }
 }
 
+/// What a conditional write asks of the key its shared table holds
+/// (`MemTable::write_shared_if`).
+#[derive(Clone, Copy)]
+pub(super) enum Expect<'a> {
+    /// That its newest value is this one, or that it has none.
+    Newest(Option<&'a [u8]>),
+    /// That the table holds of it what a copy of its chain says
+    /// (`MemTable::copy_chain`: the values, and whether a tombstone ends
+    /// them), or no record at all.
+    Live(Option<(&'a ChainCopy, bool)>),
+}
+
 /// The words a writer changes one key's chain through (`MemTable::key_cells`).
 pub(super) struct KeyCells<'t> {
     pub(super) lock: &'t AtomicU32,
@@ -1078,9 +1090,78 @@ pub(super) struct KeyCells<'t> {
     pub(super) count: &'t AtomicU32,
 }
 
-/// What a lean overwrite gives the value it replaces to
-/// (`MemTable::lean_overwrite`): a read-modify-write's reader.
-pub(super) type GiveOld<'a> = &'a mut dyn FnMut(&[u8]);
+/// The value a write replaced where it lay, copied out under the key's
+/// lock ahead of it, on the caller's frame: up to `LEAN_COPY` bytes, and a
+/// read-modify-write writes over none longer.
+pub(super) struct Replaced {
+    pub(super) frame: [std::mem::MaybeUninit<u8>; LEAN_COPY],
+    pub(super) len: usize,
+}
+
+impl Replaced {
+    #[inline(always)]
+    pub(super) fn new() -> Replaced {
+        Replaced {
+            frame: [std::mem::MaybeUninit::uninit(); LEAN_COPY],
+            len: 0,
+        }
+    }
+
+    /// The `len` bytes at `src` kept.
+    ///
+    /// # Safety
+    /// They are `LEAN_COPY` at most, lie in one live allocation, and
+    /// nothing writes them meanwhile: the caller holds the lock their
+    /// writers take.
+    #[inline(always)]
+    pub(super) unsafe fn keep(&mut self, src: *const u8, len: usize) {
+        debug_assert!(len <= LEAN_COPY, "a longer value is put beside the old one");
+        self.len = len;
+        // A plain copy: a reader beside it only reads.
+        // SAFETY: the caller's, and the frame holds `LEAN_COPY`.
+        unsafe { src.copy_to_nonoverlapping(self.frame.as_mut_ptr() as *mut u8, len) };
+    }
+
+    /// The bytes kept.
+    #[inline(always)]
+    pub(super) fn bytes(&self) -> &[u8] {
+        // SAFETY: `keep` wrote the first `len`.
+        unsafe { std::slice::from_raw_parts(self.frame.as_ptr() as *const u8, self.len) }
+    }
+}
+
+/// What a key held where a read-modify-write put over it
+/// (`MemTable::rmw_shared`), for its closure once the key's lock is given
+/// back: the values where they lie, newest first, which the put's head no
+/// longer names and no write changes, whole under the caller's pin; or the
+/// one value the put was written over, copied.
+pub(super) struct OldValues<'t> {
+    pub(super) live: [std::mem::MaybeUninit<&'t [u8]>; LIVE_SMALL],
+    pub(super) n: usize,
+    pub(super) over: Option<Replaced>,
+}
+
+impl<'t> OldValues<'t> {
+    pub(super) fn new() -> OldValues<'t> {
+        OldValues {
+            live: [std::mem::MaybeUninit::uninit(); LIVE_SMALL],
+            n: 0,
+            over: None,
+        }
+    }
+
+    /// The values to `f`, oldest first.
+    #[inline(always)]
+    pub(super) fn give(&self, f: &mut dyn FnMut(&[u8])) {
+        if let Some(v) = &self.over {
+            return f(v.bytes());
+        }
+        for v in self.live[..self.n].iter().rev() {
+            // SAFETY: the first `n` are written (`live_small_locked`).
+            f(unsafe { v.assume_init() });
+        }
+    }
+}
 
 /// A shared record's chain as the lean path reads it (`MemTable::lean_chain`).
 pub(super) enum LeanChain {
@@ -6713,12 +6794,12 @@ impl MemTable {
         }
     }
 
-    /// Shared, on condition (`Reader::put_if`): `w` over `key` where its
-    /// newest value is `expect`. Where the table holds the key, checked and
+    /// Shared, on condition (`Reader::put_if`, `Reader::rmw`): `w` over
+    /// `key` where it holds what `expect` says. Where the table holds the key, checked and
     /// written under the key's stripe (`chain_shared_if`). Where it does
     /// not, the slot the key would take is answered (`SharedIf::Vacant`)
-    /// for the caller to read the key's newest value below the table and,
-    /// where it is `expect`, to lay the write down at that slot
+    /// for the caller to read the key's values below the table and, where
+    /// they are what it asks, to lay the write down at that slot
     /// (`insert_shared_if`), which a writer that takes the slot first
     /// refuses.
     pub(super) fn write_shared_if(
@@ -6728,7 +6809,7 @@ impl MemTable {
         hash: u64,
         key: &[u8],
         w: SharedWrite<'_>,
-        expect: Option<&[u8]>,
+        expect: Expect<'_>,
     ) -> SharedIf {
         let st = self.shared.as_deref().expect("a shared table's");
         if l.uid != st.uid {
@@ -6806,17 +6887,13 @@ impl MemTable {
         w: SharedWrite<'_>,
     ) -> std::io::Result<bool> {
         let c = self.key_cells(st, id, e);
-        // Refused under this thread's own hold, answered as a full table
-        // is and the refusal kept (`stripe_refusal`).
-        let Some(v) = shared_lock(c.lock) else {
-            return Ok(false);
-        };
+        let v = shared_lock(c.lock);
         self.chain_write_locked(st, l, rd, &c, v, w)
     }
 
     /// `chain_shared` on condition: under the entry's stripe, `w` laid down
-    /// only where the key's newest value is `expect` -- the value at the
-    /// head of its chain, or none where a tombstone heads it -- the check
+    /// only where the chain is what `expect` says -- its newest value the one
+    /// at its head, or none where a tombstone heads it -- the check
     /// and the write in the one hold, so that no write of the key comes
     /// between them.
     #[allow(clippy::too_many_arguments)]
@@ -6828,13 +6905,10 @@ impl MemTable {
         id: usize,
         e: Entry<'_>,
         w: SharedWrite<'_>,
-        expect: Option<&[u8]>,
+        expect: Expect<'_>,
     ) -> CondWrite {
         let c = self.key_cells(st, id, e);
-        // As `chain_shared` answers its own hold.
-        let Some(v) = shared_lock(c.lock) else {
-            return CondWrite::Full;
-        };
+        let v = shared_lock(c.lock);
         let head = match c.head.load(AtomicOrdering::Acquire) {
             0 => NO_CHUNK,
             h => h - 1,
@@ -6844,10 +6918,17 @@ impl MemTable {
         // at its head is the key's newest write, and under the lock no
         // write of the key is in flight.
         debug_assert!(head != NO_CHUNK, "a published entry has a chain");
-        let newest = (head != NO_CHUNK)
-            .then(|| self.vals.chunk(head as usize))
-            .and_then(|ch| (ch.len != TOMB_LEN).then(|| ch.value()));
-        if newest != expect {
+        let met = match expect {
+            Expect::Newest(newest) => {
+                newest
+                    == (head != NO_CHUNK)
+                        .then(|| self.vals.chunk(head as usize))
+                        .and_then(|ch| (ch.len != TOMB_LEN).then(|| ch.value()))
+            }
+            Expect::Live(None) => false,
+            Expect::Live(Some((live, tomb))) => self.chain_is(head, live, tomb),
+        };
+        if !met {
             shared_unlock(c.lock, v);
             return CondWrite::Refused;
         }
@@ -6861,6 +6942,24 @@ impl MemTable {
         } else {
             CondWrite::Full
         }
+    }
+
+    /// Whether the chain from `head` is what `live` copied of it, its values
+    /// and whether a tombstone ends them, under the record's lock.
+    fn chain_is(&self, head: u64, live: &ChainCopy, tomb: bool) -> bool {
+        let mut at = head;
+        for v in live.values().rev() {
+            if at == NO_CHUNK {
+                return false;
+            }
+            let c = self.vals.chunk(at as usize);
+            if c.len == TOMB_LEN || c.value() != v {
+                return false;
+            }
+            at = c.prev;
+        }
+        let ends = at == NO_CHUNK;
+        ends != tomb && (ends || self.vals.chunk(at as usize).len == TOMB_LEN)
     }
 
     /// `chain_shared` past the stripe's lock, which this releases: `v` the
@@ -6934,20 +7033,20 @@ impl MemTable {
 
     /// Shared: `key`'s values read and `value` put over them in one probe
     /// and one hold of the entry's stripe, where the live chain holds a
-    /// tombstone and so the whole of what the key reads: `f` is given the
-    /// values after the tombstone, oldest first, inside the hold, and must
-    /// not write the store. `Whole(false)` where the table is full;
+    /// tombstone and so the whole of what the key reads: the values after
+    /// the tombstone are left in `old`, for the caller's closure once the
+    /// stripe is given back. `Whole(false)` where the table is full;
     /// `Spread` where the key has no entry here or a chain no tombstone
     /// ends, whose read takes older sources too, and nothing is read or
     /// written.
-    pub(super) fn rmw_shared(
-        &self,
+    pub(super) fn rmw_shared<'t>(
+        &'t self,
         l: &mut TableLocal,
         rd: Option<&Readers>,
         hash: u64,
         key: &[u8],
         value: &[u8],
-        f: &mut dyn FnMut(&[u8]),
+        old: &mut OldValues<'t>,
     ) -> SharedRmw {
         let st = self.shared.as_deref().expect("a shared table's");
         if l.uid != st.uid {
@@ -6961,10 +7060,7 @@ impl MemTable {
             return SharedRmw::Spread;
         };
         let c = self.key_cells(st, id, e);
-        // As `chain_shared` answers its own hold.
-        let Some(v) = shared_lock(c.lock) else {
-            return SharedRmw::Whole(false);
-        };
+        let v = shared_lock(c.lock);
         // Read again under the lock: the probe's view of the chain may be a
         // writer's older one.
         let e = if self.records {
@@ -6973,27 +7069,29 @@ impl MemTable {
             self.entry(id)
         };
         let head = MemTable::head(e);
-        let mut live = [std::mem::MaybeUninit::<&[u8]>::uninit(); LIVE_SMALL];
         // Under the key's lock no write of the key is in flight, so the
         // chain's bytes are read as they lie.
-        let Some((mut n, true)) = self.live_small_locked(e, SEE_ALL, &mut live) else {
+        let Some((n, true)) = self.live_small_locked(e, SEE_ALL, &mut old.live) else {
             shared_unlock(c.lock, v);
             return SharedRmw::Spread;
         };
-        if self.rewrites && !self.closed.load(AtomicOrdering::SeqCst) {
-            // The old value read out first, under the lock no writer of
-            // this key can take, then overwritten where it lies.
-            // SAFETY: the first `n` are written.
-            unsafe { give_held(c.lock, v, &live[..n], f) };
-            stripe_writes(c.lock);
-            if self.rewrite_in_place(head, value) {
-                shared_release(c.lock, v);
-                l.rewrites += 1;
-                return SharedRmw::Whole(true);
-            }
-            // Not a chain one put made, or another length: laid down as a
-            // put is, the values already given.
-            n = 0;
+        old.n = n;
+        // A value past `LEAN_COPY` is put beside the old one, below, which
+        // its closure is then given where it lies: nothing of a caller's
+        // length is copied or allocated under the lock.
+        let short = value.len() <= LEAN_COPY;
+        if self.rewrites && short && n == 1 && self.overwrites(head, value) {
+            // Copied out ahead of the bytes that go over it, under the lock
+            // no writer of this key can take.
+            let v0 = self.vals.chunk(head as usize).value();
+            let over = old.over.insert(Replaced::new());
+            // SAFETY: the value's bytes, which no writer of the key can
+            // change while this one holds its lock.
+            unsafe { over.keep(v0.as_ptr(), v0.len()) };
+            self.rewrite_at(head, value);
+            shared_release(c.lock, v);
+            l.rewrites += 1;
+            return SharedRmw::Whole(true);
         }
         let w = SharedWrite::Put(value);
         let drops = st.recycles;
@@ -7002,12 +7100,9 @@ impl MemTable {
             shared_unlock(c.lock, v);
             return SharedRmw::Whole(false);
         };
-        // The old values are read before the head moves off them; the
-        // bytes stay where they are past it, under this thread's pin. An
-        // unwind here leaves the chunk laid and no head on it.
-        // SAFETY: the first `n` are written.
-        unsafe { give_held(c.lock, v, &live[..n], f) };
-        stripe_writes(c.lock);
+        // The old values stay where they are past the head's move, which no
+        // write reaches again, and under this thread's pin no range of them
+        // is reused (`TableLocal`).
         c.head.store(chunk + 1, AtomicOrdering::Release);
         c.count.store(1, AtomicOrdering::Relaxed);
         shared_release(c.lock, v);
@@ -7038,6 +7133,18 @@ impl MemTable {
     /// bytes, and the caller's even store after. False, nothing written,
     /// where any of that does not hold.
     pub(super) fn rewrite_in_place(&self, head: u64, value: &[u8]) -> bool {
+        if !self.overwrites(head, value) {
+            return false;
+        }
+        self.rewrite_at(head, value);
+        true
+    }
+
+    /// Whether `rewrite_in_place` may write `value` over the value at
+    /// `head`: read under the key's lock, which the caller holds to the
+    /// write's end.
+    #[inline(always)]
+    pub(super) fn overwrites(&self, head: u64, value: &[u8]) -> bool {
         // The closed flag is read after the lock is taken, sequentially
         // consistent beside the freeze's store of it and its bump: a writer
         // that reads it open pinned before the freeze's bump, so the freeze
@@ -7050,15 +7157,17 @@ impl MemTable {
             return false;
         }
         let t = self.vals.chunk(c.prev as usize);
-        if t.len != TOMB_LEN || t.prev != NO_CHUNK {
-            return false;
-        }
+        t.len == TOMB_LEN && t.prev == NO_CHUNK
+    }
+
+    /// `value` over the value at `head`, which `overwrites` allowed.
+    #[inline(always)]
+    pub(super) fn rewrite_at(&self, head: u64, value: &[u8]) {
         seq_write_begin();
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
             self.hold_rewrite();
         }
         self.vals.overwrite_racy(head as usize, value);
-        true
     }
 
     /// Shared records, the lean path: the record
@@ -7259,12 +7368,12 @@ impl MemTable {
 
     /// Shared records, lean: `value` written over `key`'s value where the
     /// table rewrites and the key's chain is one put's of `value`'s length,
-    /// under the record's lock, with `f` given the value it replaces first:
+    /// under the record's lock, the value it replaces kept in `old` first:
     /// the in-place put (`rewrite_in_place`) and read-modify-write
     /// (`rmw_shared`) of the layered path, through the record's address.
     /// `Absent`, nothing read or written, where the table has no record of
-    /// the key, and `Other` for any other key, shape or table, whose write
-    /// the layered path makes.
+    /// the key, and `Other` for any other key, shape or table, and for a
+    /// value to keep past `LEAN_COPY`, whose write the layered path makes.
     #[inline(always)]
     pub(super) fn lean_overwrite(
         &self,
@@ -7272,7 +7381,7 @@ impl MemTable {
         hash: u64,
         key: &[u8],
         value: &[u8],
-        f: Option<GiveOld<'_>>,
+        old: Option<&mut Replaced>,
     ) -> LeanWrite {
         if !self.rewrites {
             return LeanWrite::Other;
@@ -7283,9 +7392,7 @@ impl MemTable {
             Err(()) => return LeanWrite::Other,
         };
         let (lock, head) = self.lean_words(r, p);
-        let Some(v) = shared_lock(lock) else {
-            return LeanWrite::Other;
-        };
+        let v = shared_lock(lock);
         // Read after the lock is taken, as `rewrite_in_place` reads it.
         if self.closed.load(AtomicOrdering::SeqCst) {
             shared_unlock(lock, v);
@@ -7295,7 +7402,7 @@ impl MemTable {
             0 => NO_CHUNK,
             h => h - 1,
         };
-        let LeanChain::One(old, len, true) = self.lean_chain(at) else {
+        let LeanChain::One(at, len, true) = self.lean_chain(at) else {
             shared_unlock(lock, v);
             return LeanWrite::Other;
         };
@@ -7303,15 +7410,15 @@ impl MemTable {
             shared_unlock(lock, v);
             return LeanWrite::Other;
         }
-        if let Some(f) = f {
-            let back = Unwound(lock, v, stripe_mark(lock));
-            // SAFETY: the value's bytes, which no writer of the key can
-            // change while this one holds its lock.
-            f(unsafe { std::slice::from_raw_parts(old, len) });
-            stripe_unmark(back.2);
-            std::mem::forget(back);
+        if let Some(old) = old {
+            if len > LEAN_COPY {
+                shared_unlock(lock, v);
+                return LeanWrite::Other;
+            }
+            // SAFETY: the value's bytes, `LEAN_COPY` at most, which no
+            // writer of the key can change while this one holds its lock.
+            unsafe { old.keep(at, len) };
         }
-        stripe_writes(lock);
         seq_write_begin();
         if self.rewrite_hold.load(AtomicOrdering::Acquire) & 1 != 0 {
             self.hold_rewrite();
@@ -7320,7 +7427,7 @@ impl MemTable {
         // length to the room), this writer's under the record's lock;
         // readers copy them by atomic loads (`racy_copy_out`) between two
         // readings of it.
-        unsafe { racy_copy_in(value.as_ptr(), old as *mut u8, len) };
+        unsafe { racy_copy_in(value.as_ptr(), at as *mut u8, len) };
         shared_release(lock, v);
         l.rewrites += 1;
         LeanWrite::Done
@@ -7715,45 +7822,6 @@ impl MemTable {
         r.as_ref().map(|(k, m)| std::io::Error::new(*k, m.clone()))
     }
 
-    /// Shared: whether this thread may freeze the table: not from inside a
-    /// read-modify-write's closure that holds a key of it (`STRIPE_MARK`),
-    /// a write in flight that only the closure's return ends.
-    pub(super) fn freeze_goes(&self) -> Result<()> {
-        if !stripes_held(|word| self.holds_word(word)) {
-            return Ok(());
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Deadlock,
-            FREEZE_HELD,
-        ))
-    }
-
-    /// Whether `e` is `freeze_goes`' refusal, of the call that asked inside
-    /// the closure and of no other.
-    pub(super) fn is_freeze_held(e: &std::io::Error) -> bool {
-        e.kind() == std::io::ErrorKind::Deadlock && e.to_string() == FREEZE_HELD
-    }
-
-    /// Shared: whether the lock word at `addr` is one of this table's: a
-    /// stripe's, or one in a record.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn holds_word(&self, addr: usize) -> bool {
-        let of = |start: usize, len: usize| addr.wrapping_sub(start) < len;
-        self.shared
-            .as_deref()
-            .is_some_and(|st| of(st.vers.as_ptr() as usize, std::mem::size_of_val(&*st.vers)))
-            || self
-                .vals
-                .blocks
-                .iter()
-                .zip(self.vals.caps.iter())
-                .any(|(p, cap)| {
-                    let p = p.load(AtomicOrdering::Acquire);
-                    !p.is_null() && of(p as usize, cap.load(AtomicOrdering::Acquire))
-                })
-    }
-
     /// Shared: the slab's length moved over every entry written below the
     /// first one not yet written, by whichever writer gets there.
     ///
@@ -7828,219 +7896,23 @@ thread_local! {
     pub(super) static ADVANCE_BARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A stripe held across a caller's closure (`shared_lock`'s word, the
-/// even word it took and the mark that stood before, `stripe_mark`):
-/// dropped by an unwind out of the closure, it gives
-/// the stripe back as taken, so that a closure that panics leaves its key
-/// unwritten and free, and not held for good against every writer and
-/// reader of it. Forgotten where the closure returns, it is no instruction.
-pub(super) struct Unwound<'a>(pub(super) &'a AtomicU32, pub(super) u32, pub(super) usize);
-
-impl Drop for Unwound<'_> {
-    #[cold]
-    fn drop(&mut self) {
-        stripe_unmark(self.2);
-        shared_unlock(self.0, self.1);
-    }
-}
-
-thread_local! {
-    /// The stripe word this thread holds across a caller's closure
-    /// (`give_held`, `MemTable::lean_overwrite`), by its address; zero
-    /// outside one. Set just before the closure is called and cleared
-    /// just after it returns or unwinds, before anything is written under
-    /// the hold, so that while it names a word the chain under it is the
-    /// one the closure is given, whole.
-    pub(super) static STRIPE_MARK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The marks `STRIPE_MARK` stands over: the words of the
-    /// read-modify-writes this thread's one runs inside the closures of,
-    /// the outermost first, each held until its own closure returns.
-    pub(super) static STRIPE_OUTER: std::cell::RefCell<Vec<usize>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-    /// A write this thread asked under its own hold, refused by
-    /// `shared_lock` and not yet answered (`stripe_refusal`).
-    pub(super) static STRIPE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The words a write a read-modify-write's closure makes under the hold
-/// the closure runs inside is refused by: a write of the key, or of
-/// another key on its stripe, would wait for that hold for good.
-pub(crate) const STRIPE_HELD: &str = "the closure wrote a key whose stripe it holds";
-
-/// The words a write through the handle a read-modify-write's closure
-/// runs inside is refused by, whatever its key: the handle's table-local
-/// state is the rmw's for as long as the closure runs.
-pub(crate) const RMW_HANDLE_HELD: &str =
-    "the closure wrote through the handle whose read-modify-write it runs in";
-
-/// This thread holds `lock` across a closure from here (`STRIPE_MARK`): the
-/// mark that stood before, of the closure this hold is taken inside, for
-/// `stripe_unmark`.
-#[inline(always)]
-pub(super) fn stripe_mark(lock: &AtomicU32) -> usize {
-    let outer = STRIPE_MARK.with(|m| m.replace(word_addr(lock)));
-    if outer != 0 {
-        stripe_nests(outer);
-    }
-    outer
-}
-
-/// `stripe_mark` inside another hold's closure, whose word `outer` stays
-/// held beside this one's.
-#[cold]
-#[inline(never)]
-fn stripe_nests(outer: usize) {
-    STRIPE_OUTER.with(|o| o.borrow_mut().push(outer));
-}
-
-/// `stripe_unmark` of a hold inside another's closure.
-#[cold]
-#[inline(never)]
-fn stripe_unnests() {
-    STRIPE_OUTER.with(|o| o.borrow_mut().pop());
-}
-
-/// The closure has returned: the mark is `outer` again, as `stripe_mark`
-/// found it.
-#[inline(always)]
-pub(super) fn stripe_unmark(outer: usize) {
-    #[cfg(test)]
-    if shared_table::clear_late() {
-        return;
-    }
-    STRIPE_MARK.with(|m| m.set(outer));
-    if outer != 0 {
-        stripe_unnests();
-    }
-}
-
-/// Whether `lock` is a word this thread holds across a closure: asked
-/// only where the word reads odd, which nothing but a held word does, so
-/// that no read or write that finds its word free pays for the question.
-#[cold]
-#[inline(never)]
-pub(super) fn stripe_marked<W>(lock: &W) -> bool {
-    stripes_held(|word| word == word_addr(lock))
-}
-
-/// Whether `is` answers for a word this thread holds across a closure, the
-/// one marked or one it stands over (`STRIPE_OUTER`).
-pub(super) fn stripes_held(is: impl Fn(usize) -> bool) -> bool {
-    let mark = STRIPE_MARK.with(|m| m.get());
-    mark != 0 && (is(mark) || STRIPE_OUTER.with(|o| o.borrow().iter().any(|&w| is(w))))
-}
-
-/// A stripe word's address, as `STRIPE_MARK` names it.
-#[inline(always)]
-pub(super) fn word_addr<W>(lock: &W) -> usize {
-    lock as *const W as usize
-}
-
-/// Before a write under the hold of `lock`: the mark no longer names it,
-/// so a read the closure made was of the chain as it stood.
-#[inline(always)]
-pub(super) fn stripe_writes<W>(lock: &W) {
-    debug_assert!(
-        STRIPE_MARK.with(|m| m.get()) != word_addr(lock),
-        "a write under a stripe while a closure's mark still names it"
-    );
-}
-
-/// The words a freeze asked from inside a read-modify-write's closure, on
-/// the closure's thread, is refused by (`MemTable::freeze_goes`).
-pub(crate) const FREEZE_HELD: &str =
-    "the closure asked the writer to freeze the table whose key it holds";
-
-/// The refusal of a write through the handle a read-modify-write's
-/// closure runs inside (`RMW_HANDLE_HELD`).
-#[cold]
-#[inline(never)]
-pub(super) fn rmw_handle_refusal() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Deadlock, RMW_HANDLE_HELD)
-}
-
-/// A shared write that did not land: the stripe's refusal of a write
-/// under a read-modify-write's hold where there is one, else `false`, a
-/// full table's answer. Out of line, so that a write that lands returns
-/// `Ok(true)` with nothing of either on its path.
-#[cold]
-#[inline(never)]
-pub(super) fn not_written() -> Result<bool> {
-    match stripe_refusal() {
-        Some(e) => Err(e),
-        None => Ok(false),
-    }
-}
-
-/// The refusal a write under this thread's own hold left
-/// (`STRIPE_REFUSED`), taken: asked only where a write answered as a full
-/// table answers.
-#[cold]
-#[inline(never)]
-pub(super) fn stripe_refusal() -> Option<std::io::Error> {
-    STRIPE_REFUSED
-        .with(|r| r.replace(false))
-        .then(|| std::io::Error::new(std::io::ErrorKind::Deadlock, STRIPE_HELD))
-}
-
-/// A key's values `live`, newest first, given to `f` oldest first inside
-/// the hold of the stripe `lock`, taken at `v`, which an unwind out of `f`
-/// gives back (`Unwound`). The loop counts the values' bytes down to none
-/// and tests at its foot: the loop the compiler made of a `for` over the
-/// values in reverse before there was a guard to unwind to. With one it
-/// leaves that `for` with its test at the head and its closure's two words
-/// in memory, and a loop over an index with a pointer kept beside the
-/// index (`scripts/cost.sh`'s `shared_rmw_resized` and
-/// `shared_rmw_appended`).
-///
-/// # Safety
-/// Every element of `live` is written.
-#[inline(always)]
-pub(super) unsafe fn give_held(
-    lock: &AtomicU32,
-    v: u32,
-    live: &[std::mem::MaybeUninit<&[u8]>],
-    f: &mut dyn FnMut(&[u8]),
-) {
-    const EACH: usize = std::mem::size_of::<std::mem::MaybeUninit<&[u8]>>();
-    let back = Unwound(lock, v, stripe_mark(lock));
-    let first = live.as_ptr();
-    let mut left = std::mem::size_of_val(live);
-    if left != 0 {
-        loop {
-            // SAFETY: an element of `live` ends `left` bytes into it, and
-            // it is written, as the caller says.
-            f(unsafe { first.byte_add(left - EACH).read().assume_init() });
-            left -= EACH;
-            if left == 0 {
-                break;
-            }
-        }
-    }
-    stripe_unmark(back.2);
-    std::mem::forget(back);
-}
-
 /// A shared table's stripe taken from even to odd, waiting while another
 /// writer holds it; the even word it held, for the release: `v` stored back
-/// where nothing changed, `v + 2` past a change, each a release. None, and
-/// the refusal kept for the caller's answer (`stripe_refusal`), where this
-/// thread holds the stripe itself across a closure (`STRIPE_MARK`): the
-/// wait would be for good.
+/// where nothing changed, `v + 2` past a change, each a release. Between the
+/// two nothing of a caller's runs and nothing is waited for but the kernel's
+/// memory, so that every wait here and in `seq_begin` ends: a closure run
+/// under a stripe could ask for that stripe, or for one whose holder asks
+/// for this one.
 #[inline(always)]
-pub(super) fn shared_lock<W: crate::sync::LockWord>(lock: &W) -> Option<u32> {
+pub(super) fn shared_lock<W: crate::sync::LockWord>(lock: &W) -> u32 {
     loop {
         let v = lock.load(AtomicOrdering::Relaxed);
-        if v & 1 == 0 {
-            if lock
+        if v & 1 == 0
+            && lock
                 .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
                 .is_ok()
-            {
-                return Some(v);
-            }
-        } else if stripe_marked(lock) {
-            STRIPE_REFUSED.with(|r| r.set(true));
-            return None;
+        {
+            return v;
         }
         crate::sync::spin_loop();
     }
@@ -8078,10 +7950,7 @@ pub(super) fn seq_write_begin() {
 pub(super) fn seq_begin<W: crate::sync::LockWord>(lock: &W) -> u32 {
     loop {
         let v = lock.load(AtomicOrdering::Acquire);
-        // A word this thread holds across a read-modify-write's closure is
-        // read as it lies: nothing is written under it until the closure
-        // returns (`STRIPE_MARK`), and the wait would be for good.
-        if v & 1 == 0 || stripe_marked(lock) {
+        if v & 1 == 0 {
             return v;
         }
         stripe_waited();

@@ -463,7 +463,7 @@ impl Stripe {
     /// in two relaxed stores (`racy_copy_in`'s), the release past the
     /// change.
     fn rewrite(&self, to: u64) {
-        let v = shared_lock(&self.lock).expect("a hold no closure of this thread holds");
+        let v = shared_lock(&self.lock);
         self.held.with_mut(|n| unsafe { *n += 1 });
         seq_write_begin();
         self.lo.store(to, Relaxed);

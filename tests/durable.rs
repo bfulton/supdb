@@ -4768,6 +4768,47 @@ fn a_drain_answered_before_its_slots_sync_keeps_the_log_file_the_slot_covers() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `r` is a failure whose words hold `words`.
+fn kept_words(r: supdb::Result<()>, words: &str, what: &str) {
+    let e = r.expect_err(what).to_string();
+    assert!(e.contains(words), "{what}: {e}");
+}
+
+/// The wait for forced forms answers a failure the store keeps under every
+/// form option, whether the writer has heard it or not, and is `Ok` before.
+#[test]
+fn a_wait_for_forced_forms_answers_the_kept_failure_under_every_option() {
+    use supdb::ZPages;
+    for (n, zpages) in [ZPages::Off, ZPages::Auto, ZPages::Always]
+        .into_iter()
+        .enumerate()
+    {
+        for heard in [true, false] {
+            let what = format!("{zpages:?}, heard: {heard}");
+            let d = scratch(&format!("dur-forced-kept-{n}-{heard}"));
+            let opts = Options { zpages, ..base() };
+            let mut db = Db::create(&d, opts).unwrap();
+            put_batch(&mut db, 'a', 100);
+            db.zpages_settle().unwrap();
+            db.put(b"b", b"b");
+            if heard {
+                db.fail_next_wal_sync();
+                db.commit().expect_err(&what);
+            } else {
+                db.commit().unwrap();
+                db.fail_next_landing();
+                db.seal().unwrap();
+                wait_for("the failed landing", || db.seals_wedged());
+            }
+            for _ in 0..2 {
+                kept_words(db.zpages_settle(), "until it is reopened", &what);
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// A buffered store whose log rotated by size with frames no sync had
 /// covered, killed: two log files, the closed one loose, the live one's
 /// header saying so, both read back by the open out of the page cache.

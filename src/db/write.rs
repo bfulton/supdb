@@ -1661,12 +1661,9 @@ impl Db {
                 self.shared_local = l;
                 return;
             }
-            // Refused under this thread's own hold: answered by the next
-            // commit, as a write past its limit is, and not asked again of
-            // a fresh table, which the hold would refuse for good. Full for
-            // a block refused: the batch's refusal, not a seal and a write
-            // again into a table that would meet it too.
-            if let Some(e) = stripe_refusal().or_else(|| self.mem().shared_refusal()) {
+            // Full for a block refused: the batch's refusal, not a seal and
+            // a write again into a table that would meet it too.
+            if let Some(e) = self.mem().shared_refusal() {
                 self.shared_local = l;
                 return self.refuse_write(e);
             }
@@ -2006,15 +2003,9 @@ impl Db {
     }
 
     /// `owe` for a commit's own tail: the failure kept, and the commit's
-    /// answer, which is `Ok`. A freeze refused inside a read-modify-write's
-    /// closure is this commit's own to answer: a shared table stages
-    /// nothing, so nothing of a batch is told as failed, one who commits
-    /// until a write lands ends here, and the next commit has no part in it.
+    /// answer, which is `Ok`.
     #[inline(never)]
     pub(super) fn owed(&mut self, e: std::io::Error) -> Result<()> {
-        if MemTable::is_freeze_held(&e) {
-            return Err(e);
-        }
         self.owe(e);
         Ok(())
     }
@@ -2030,9 +2021,7 @@ impl Db {
     /// answer what is kept.
     #[inline(never)]
     pub(super) fn share_look_failed(&mut self, e: std::io::Error) -> Result<bool> {
-        // Or a freeze refused inside a read-modify-write's closure, as at
-        // the commit's tail (`owed`).
-        if std::mem::take(&mut self.look_dropped) || MemTable::is_freeze_held(&e) {
+        if std::mem::take(&mut self.look_dropped) {
             return Err(e);
         }
         if self.lost.is_some() {
@@ -2084,11 +2073,12 @@ impl Db {
     /// failure, that one or the one the commit met (the run's failed
     /// fdatasync, the log's under a cipher), the run's file and its writer
     /// are left as they stand, and the batch is cut out of the table
-    /// (`cut_run_at_mark`): read by no read of the writer's and by no
-    /// point read of a handle's, and written by no later call. A handle
-    /// under `Isolation::Dirty` that scanned the batch while it was staged
-    /// scans it still, its snapshot its own (`ROADMAP.md`). What a
-    /// reopened store holds of it is the device's to say.
+    /// (`cut_run_at_mark`): read by no read begun after, the writer's or a
+    /// handle's, and written by no later call. A handle under
+    /// `Isolation::Dirty` that scanned the batch while it was staged finds
+    /// the table's log shorter than it read it, and drops its snapshot
+    /// (`Reader::log_behind`). What a reopened store holds of it is the
+    /// device's to say.
     #[cold]
     #[inline(never)]
     pub(super) fn run_commit_failed(&mut self, e: std::io::Error) -> std::io::Error {

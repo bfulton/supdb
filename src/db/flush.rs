@@ -318,9 +318,7 @@ impl Db {
             return Ok(());
         }
         self.share_rent = self.share_rent.saturating_add(work);
-        // Not from inside a read-modify-write's closure that holds a key of
-        // the table: its handle writes, and the freeze would be refused.
-        if self.share_rent >= self.mem().len() as u64 && self.mem().freeze_goes().is_ok() {
+        if self.share_rent >= self.mem().len() as u64 {
             self.unshare()?;
         }
         Ok(())
@@ -1812,15 +1810,8 @@ impl Db {
     ///
     /// The fresh table is made first: a block the kernel or the allocator
     /// will not give is the error, with nothing frozen.
-    ///
-    /// Asked from inside a read-modify-write's closure that holds a key of
-    /// the live table, on the closure's thread, it is refused, with nothing
-    /// frozen: the wait would be for the write it is asked inside.
     #[inline(never)]
     pub(super) fn freeze(&mut self) -> Result<std::sync::Arc<MemTable>> {
-        if self.mem().shared.is_some() {
-            self.mem().freeze_goes()?;
-        }
         let fresh = std::sync::Arc::new(self.fresh_table()?);
         Ok(self.freeze_under(fresh))
     }
@@ -2016,8 +2007,8 @@ impl Db {
     /// one, closed here, or the one writer's. The flag is stored before
     /// the table is closed, for a write that reads it closed to read. A
     /// write that read it open is not waited for: a close waits for it in
-    /// its flush's freeze (`close_shared`), and a drop or a crash, which keeps nothing of it,
-    /// does not.
+    /// its flush's freeze (`close_shared`), and a drop or a crash, which
+    /// keeps nothing of it, does not.
     pub(super) fn end_writes(&self) {
         self.shared.ended.store(true, AtomicOrdering::SeqCst);
         let mem = self.mem();
@@ -2463,27 +2454,6 @@ impl Db {
         r.may_write_shared()?;
         self.commit()?;
         Ok(r)
-    }
-
-    /// `Reader::reader`, the writer's: under `Options::put_in_place`
-    /// refused while the live table holds a write no commit has covered,
-    /// since a put may have overwritten a committed value there, and a
-    /// handle under `Latest` or `Snapshot` would read the overwrite as
-    /// committed. A put overwrites nothing while a handle is live
-    /// (`Db::put_pinned`), so what a handle claimed after a commit reads
-    /// was committed, and stays as it read it.
-    pub fn reader(&self) -> crate::Result<Reader> {
-        if self.opts.put_in_place {
-            let _e = self.entered();
-            let mem = self.mem();
-            if !mem.ordered && mem.log_len() > mem.committed_at().0 {
-                return Err(crate::Error::from(misuse(
-                    "put_in_place: a handle is claimed with nothing staged, since a \
-                     staged put may have overwritten a committed value; commit first",
-                )));
-            }
-        }
-        self.r.reader()
     }
 
     /// Scan snapshots built over this store's life. Sharing

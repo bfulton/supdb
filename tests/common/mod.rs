@@ -5,6 +5,12 @@
 //! that and nothing else.
 #![allow(dead_code)]
 
+// The library's own unit tests have these two as well.
+#[path = "../../src/db/tests/beside.rs"]
+pub mod beside;
+#[path = "../../src/db/tests/panics.rs"]
+pub mod panics;
+
 /// A scratch directory of the caller's own, emptied and made:
 /// `$TMPDIR/supdb-next-<name>.<n>-<pid>`, where `n` counts the asks of the
 /// process, so no two asks share one, whatever names they give, and no two

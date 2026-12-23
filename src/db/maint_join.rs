@@ -413,11 +413,7 @@ impl Maint {
             shared: self.shared.clone(),
         };
         let held = self.shared.clone();
-        let live = self.shared.life.job();
-        // Named, so that the door knows the thread for the store's
-        // (`vault::counted`).
         let thread: MergeThread = Box::new(move || {
-            let _live = live.on_thread();
             // Dropped after the job's return or through its unwind.
             let _end = end;
             // A test's hold before the merge reads anything

@@ -384,10 +384,10 @@ fn a_layered_rmw_over_a_recycling_table_retires_the_chain_it_replaced() {
         "premise: the first put replaced nothing"
     );
     let mut given = Vec::new();
-    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, b"second, longer", &mut |v| {
-        given.push(v.to_vec())
-    });
+    let mut old = super::OldValues::new();
+    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, b"second, longer", &mut old);
     assert!(matches!(done, SharedRmw::Whole(true)));
+    old.give(&mut |v| given.push(v.to_vec()));
     assert_eq!(given, vec![b"first".to_vec()]);
     assert_eq!(
         l.retired.len(),
@@ -428,17 +428,10 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
     let rd = Readers::new(false);
     let mut l = TableLocal::default();
     let absent = b"a key never written".to_vec();
-    let mut given = Vec::new();
-    let done = m.rmw_shared(
-        &mut l,
-        Some(&rd),
-        m.hash(&absent),
-        &absent,
-        b"v",
-        &mut |v| given.push(v.to_vec()),
-    );
+    let mut old = super::OldValues::new();
+    let done = m.rmw_shared(&mut l, Some(&rd), m.hash(&absent), &absent, b"v", &mut old);
     assert!(matches!(done, SharedRmw::Spread), "the key the table lacks");
-    assert!(given.is_empty(), "nothing read for it");
+    assert_eq!(old.n, 0, "nothing read for it");
     // A key with a value, then the table filled until it refuses.
     let k = b"the key".to_vec();
     let h = m.hash(&k);
@@ -462,10 +455,8 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
         filled > 0,
         "premise: the table took writes before it filled"
     );
-    let mut given = Vec::new();
-    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &big, &mut |v| {
-        given.push(v.to_vec())
-    });
+    let mut old = super::OldValues::new();
+    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &big, &mut old);
     assert!(
         matches!(done, SharedRmw::Whole(false)),
         "a full table refuses the new value"

@@ -1534,9 +1534,10 @@ impl Reader {
 
     /// Whether any source can end a key's older values. False for a store
     /// nothing was ever deleted from, which lets every read skip the
-    /// newest-first pass tombstones require.
+    /// newest-first pass tombstones require. True over a shared table,
+    /// where a handle's put may lay one while the scan that asks runs.
     pub(super) fn has_tombstones(&self) -> bool {
-        self.state().has_tombstones()
+        self.state().has_tombstones() || self.mem().records
     }
 
     /// The fences a range merge should rewrite now, or `None` when the store

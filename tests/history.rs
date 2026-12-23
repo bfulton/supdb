@@ -5,13 +5,15 @@
 //! states it may be of. Nothing here knows how the engine answers, so a
 //! wrong answer is found whatever path gave it.
 //!
-//! - One writer and handles that read (`read_beside`): a commit is seen
-//!   whole or not at all; an answer is of a commit no older than the last
-//!   one that returned before the read began and no newer than the last one
-//!   that began before it ended; a handle never reads backwards; a snapshot
-//!   stays where it was taken; nothing taken back by a rollback is seen
-//!   outside `Isolation::Dirty`, whose answer is of one moment between the
-//!   last commit and the batch being staged, as far as the batch had come.
+//! - One writer and handles that read (`read_beside`): commits and reads
+//!   are linearizable. A commit is seen whole or not at all; an answer is
+//!   of a commit no older than the last one that returned before the read
+//!   began, or than one a read that ended before it was of, through
+//!   whichever handle, and no newer than the last one that began before the
+//!   read ended. A snapshot stays where it was taken, and is taken as a
+//!   read is made. Nothing taken back by a rollback is seen outside
+//!   `Isolation::Dirty`, whose answer is of one moment between the last
+//!   commit and the batch being staged, as far as the batch had come.
 //! - A handle under `Isolation::Dirty` on the writer's own thread
 //!   (`a_dirty_handle_reads_the_batch_being_staged`): its scans are the
 //!   model's, staged writes and all.
@@ -21,6 +23,11 @@
 //!   over twice, and a thread reads what it wrote, by key and by scan,
 //!   with a cursor of its own standing or a snapshot let go inside a scan,
 //!   and is refused once the store has ended.
+//! - Handles that read-modify-write one key at one moment
+//!   (`no_value_is_handed_to_two_read_modify_writes`): each value a key ever
+//!   held is handed to one of them or stands at the end, wherever the key's
+//!   older values lie, and no read beside them is of a state the key never
+//!   had.
 //!
 //! `SUPDB_HISTORY=FROM..TO` runs those seeds in place of the few the gate
 //! runs, and `SUPDB_HISTORY_SCALE=N` makes each history `N` times as long:
@@ -227,13 +234,29 @@ impl History {
 }
 
 /// How far the writer has come: the newest version it may have begun to
-/// stage, to commit, and the newest whose commit has returned.
+/// stage, to commit, and the newest whose commit has returned. And the
+/// newest version a read or a snapshot that has ended is known to have been
+/// of, through whichever handle: one that begins after it is of no older.
 #[derive(Default)]
 struct Clock {
     staged: AtomicU64,
     begun: AtomicU64,
     done: AtomicU64,
+    seen: AtomicU64,
     stop: AtomicBool,
+}
+
+impl Clock {
+    /// The oldest version a read that begins now may be of.
+    fn oldest(&self) -> u64 {
+        let seen = self.seen.load(SeqCst);
+        self.done.load(SeqCst).max(seen)
+    }
+
+    /// A read that has ended was of `v`, or of a newer version.
+    fn read(&self, v: u64) {
+        self.seen.fetch_max(v, SeqCst);
+    }
 }
 
 /// One read through a handle: the keys it covers, each key's one value.
@@ -321,10 +344,8 @@ fn read_until_done(
         r.set_isolation(iso);
     }
     let mut asked = 0;
-    // The newest version this handle is known to have read.
-    let mut seen = 0;
     while !clock.stop.load(SeqCst) {
-        let mut from = clock.done.load(SeqCst).max(seen);
+        let mut from = clock.oldest();
         let mut to = 0;
         let mut of = None; // the version the snapshot turned out to be of
         let mut rounds = 1;
@@ -335,7 +356,7 @@ fn read_until_done(
         }
         for _ in 0..rounds {
             if !snapshots {
-                from = clock.done.load(SeqCst).max(seen);
+                from = clock.oldest();
             }
             asked += 1;
             let newest = |to: u64| match iso {
@@ -364,8 +385,8 @@ fn read_until_done(
                         "{iso:?}: read_all of group {g} at {may:?} answers {got:?}"
                     ));
                 }
-                if iso == Isolation::Latest {
-                    seen = seen.max(one.unwrap_or(0));
+                if iso != Isolation::Dirty {
+                    clock.read(one.unwrap_or(0));
                 }
                 continue;
             }
@@ -424,10 +445,9 @@ fn read_until_done(
                     if let Some(p) = h.parts(v, &a.span, &a.got) {
                         return Err(format!("{what}: {p}"));
                     }
+                    clock.read(v);
                     if snapshots {
                         of = Some(v);
-                    } else {
-                        seen = v;
                     }
                 }
                 None if (from..=to).any(|v| h.parts(v, &a.span, &a.got).is_none()) => {}
@@ -1122,4 +1142,126 @@ fn handles_that_ask_to_write_lose_nothing() {
         share_on_write: true,
         ..small(d)
     });
+}
+
+/// Three handles on three threads meet at each key and each makes one
+/// read-modify-write of it with a token of its own, while a fourth reads
+/// it and counts it: over a key with values below the live table, in a
+/// piece or in a partition, and one or more than a frame keeps in it. Every
+/// value the key ever held is handed over once or stands at the end; the
+/// values from before are handed over together, to one; and a read is of
+/// those whole or of one token.
+#[test]
+fn no_value_is_handed_to_two_read_modify_writes() {
+    const THREADS: usize = 3;
+    const KEYS: usize = 400;
+    let key = |i: usize| format!("k{i:04}").into_bytes();
+    for shape in 0..4 {
+        let (flushed, live) = (shape & 1 != 0, if shape & 2 != 0 { 12 } else { 1 });
+        let what = format!("flushed {flushed}, {live} live");
+        let dir = scratch("history-meet");
+        let o = Options {
+            sync: SyncPolicy::Explicit,
+            held_frames: false,
+            shared_writers: true,
+            scan_block_cache: false,
+            direct_ingest: false,
+            upkeep: Upkeep::Inline,
+            seal_bytes: 64 << 20,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, o).unwrap();
+        for i in 0..KEYS {
+            db.put(&key(i), b"base");
+        }
+        db.commit().unwrap();
+        if flushed {
+            db.flush().unwrap();
+        } else {
+            db.seal().unwrap();
+        }
+        let mut before = vec![b"base".to_vec()];
+        before.extend((0..live).map(|j| format!("appended-{j}").into_bytes()));
+        for i in 0..KEYS {
+            for v in &before[1..] {
+                db.append(&key(i), v);
+            }
+        }
+        db.commit().unwrap();
+        let met = std::sync::Barrier::new(THREADS + 1);
+        let (given, wrong) = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (r, met) = (db.reader().unwrap(), &met);
+                    s.spawn(move || {
+                        let mut given: Vec<Vec<Vec<u8>>> = Vec::new();
+                        for i in 0..KEYS {
+                            let mut got = Vec::new();
+                            met.wait();
+                            let made = r.rmw(
+                                &key(i),
+                                format!("token-{t}").as_bytes(),
+                                vf(&mut |v| got.push(v.to_vec())),
+                            );
+                            assert!(made.unwrap(), "a table with room");
+                            given.push(got);
+                        }
+                        given
+                    })
+                })
+                .collect();
+            let (r, met, before) = (db.reader().unwrap(), &met, &before);
+            let reader = s.spawn(move || {
+                let mut wrong = Vec::new();
+                let whole =
+                    |got: &[Vec<u8>]| got == before || got.len() == 1 && got[0].starts_with(b"tok");
+                for i in 0..KEYS {
+                    met.wait();
+                    for _ in 0..4 {
+                        let mut got = Vec::new();
+                        r.read_all(&key(i), vf(&mut |v| got.push(v.to_vec())))
+                            .unwrap();
+                        if !whole(&got) {
+                            wrong.push(format!("read_all of {i}: {} values", got.len()));
+                        }
+                        got.clear();
+                        r.scan(&key(i), 1, kv(&mut |_, v| got.push(v.to_vec())))
+                            .unwrap();
+                        if !whole(&got) {
+                            wrong.push(format!("scan of {i}: {} values", got.len()));
+                        }
+                        let n = r.count(&key(i)).unwrap() as usize;
+                        if n != 1 && n != before.len() {
+                            wrong.push(format!("count of {i}: {n}"));
+                        }
+                    }
+                }
+                wrong
+            });
+            let given: Vec<_> = writers.into_iter().map(|h| h.join().unwrap()).collect();
+            (given, reader.join().unwrap())
+        });
+        let mut twice = 0;
+        for i in 0..KEYS {
+            let mut all: Vec<Vec<u8>> = given.iter().flat_map(|g| g[i].clone()).collect();
+            db.read_all(&key(i), vf(&mut |v| all.push(v.to_vec())))
+                .unwrap();
+            let mut want = before.clone();
+            want.extend((0..THREADS).map(|t| format!("token-{t}").into_bytes()));
+            all.sort();
+            want.sort();
+            twice += usize::from(all != want);
+            let whole = given.iter().filter(|g| g[i] == before).count();
+            assert!(all != want || whole == 1, "{what}: key {i}, handed apart");
+        }
+        assert_eq!(twice, 0, "{what}: keys with a value given twice or lost");
+        assert!(
+            wrong.is_empty(),
+            "{what}: {} reads of no state the key had, the first {}",
+            wrong.len(),
+            wrong[0]
+        );
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

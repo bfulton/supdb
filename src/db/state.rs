@@ -758,7 +758,7 @@ pub(super) struct Shared {
     #[cfg(test)]
     pub(super) fail_finish_spawn: std::sync::atomic::AtomicBool,
     /// A test's: which of the store's next threads the system refuses, a
-    /// bit each (`REFUSE_SEAL`, `REFUSE_MERGE`, `REFUSE_AHEAD`), taken by
+    /// bit each (`REFUSE_SEAL` and those after it), taken by
     /// the spawn it refuses (`Shared::store_thread`).
     #[cfg(test)]
     pub(super) refuse_threads: std::sync::atomic::AtomicU8,
@@ -784,6 +784,13 @@ pub(super) struct Shared {
     /// set: what the thread still holds past its word is then read.
     #[cfg(test)]
     pub(super) finish_end_pause: std::sync::atomic::AtomicBool,
+    /// A test's: a builder ahead passes this before it builds anything, also
+    /// as the store goes, which `ahead_hold` holds no builder through.
+    #[cfg(test)]
+    pub(super) ahead_gate: std::sync::Arc<std::sync::Mutex<()>>,
+    /// A test's: the trim's thread passes this as it ends.
+    #[cfg(test)]
+    pub(super) trim_gate: std::sync::Arc<std::sync::Mutex<()>>,
     /// The outputs those builds are of, by the name each had at its finish,
     /// from its slot taken to its thread's end: an output being built at
     /// its finish is a build in flight -- not built ahead again, and in
@@ -1456,20 +1463,17 @@ pub(super) fn raw_rewarm_ask(
             // mapped the store's file after the store had gone.
             Some(d) => {
                 let p = p.clone();
-                let live = shared.life.job();
                 let life = shared.life.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("supdb-zask-late".into())
-                    .spawn(move || {
-                        let _live = live.on_thread();
-                        std::thread::sleep(d);
-                        if life.dead() {
-                            return;
-                        }
-                        if let Ok(m) = vault::map(&p) {
-                            let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
-                        }
-                    });
+                let builder = thread_named("supdb-zask-late");
+                let spawned = shared.life.thread(builder, move || {
+                    std::thread::sleep(d);
+                    if life.dead() {
+                        return;
+                    }
+                    if let Ok(m) = vault::map(&p) {
+                        let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
+                    }
+                });
                 if let Ok(h) = spawned {
                     shared
                         .z_finish_threads
@@ -1671,6 +1675,8 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
         }
         std::thread::park();
     }
+    #[cfg(test)]
+    drop(shared.trim_gate.lock());
 }
 
 /// The trim thread in flight: its handle and the flag that stops it.
@@ -1702,9 +1708,7 @@ pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
     let stride = opts.forms_trim_bytes;
-    let spawned = std::thread::Builder::new()
-        .name("supdb-trim".into())
-        .spawn(move || trim_loop(&held, &flag, stride));
+    let spawned = thread_named("supdb-trim").spawn(move || trim_loop(&held, &flag, stride));
     if let Ok(handle) = spawned {
         let _ = shared.trim_thread.set(handle.thread().clone());
         slot.trimmer = Some(Trimmer {
@@ -2191,6 +2195,15 @@ impl Drop for Shared {
 pub(super) const REFUSE_SEAL: u8 = 1;
 pub(super) const REFUSE_MERGE: u8 = 2;
 pub(super) const REFUSE_AHEAD: u8 = 4;
+/// The segment work's own thread, made as the store is (`Db::go_away`):
+/// asked for ahead of the store by `REFUSE_AT_MAKING`.
+pub(super) const REFUSE_MAINT: u8 = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// The threads refused to the stores this thread makes from here on.
+    pub(super) static REFUSE_AT_MAKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 /// Where a test has a thread of the store's panic (`Shared::panics`): the
 /// upkeep's pass as it starts, and at the settle of the live table's
@@ -2401,7 +2414,7 @@ impl Shared {
     /// address space holds, so that the kernel refuses it as it does past a
     /// limit on threads or out of memory.
     pub(super) fn store_thread(&self, name: &str, bit: u8) -> std::thread::Builder {
-        let builder = std::thread::Builder::new().name(name.into());
+        let builder = thread_named(name);
         #[cfg(test)]
         if self.refuse_threads.fetch_and(!bit, AtomicOrdering::AcqRel) & bit != 0 {
             return builder.stack_size(1 << 50);
