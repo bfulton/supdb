@@ -82,6 +82,10 @@ pub(super) struct Lend {
     /// Commits that held for their pass, and the nanoseconds they held.
     pub(super) holds: AtomicU64,
     pub(super) hold_ns: AtomicU64,
+    /// A test's: the waits counted are the test's alone
+    /// (`Db::add_upkeep_wait`).
+    #[cfg(feature = "testing")]
+    pub(super) holds_told: std::sync::atomic::AtomicBool,
     /// For a measurement: the nanoseconds the thread spent in its passes,
     /// which over the writes it filed is what the upkeep costs a write.
     pub(super) busy_ns: AtomicU64,
@@ -744,6 +748,17 @@ pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
 pub(super) type ThreadPanic = Box<dyn std::any::Any + Send>;
 
 impl Lend {
+    /// What the writer waited for the upkeep since `t`, for the balance of
+    /// what unscanned forms cost (`Unscanned`).
+    pub(super) fn say_held(&self, t: std::time::Instant) {
+        #[cfg(feature = "testing")]
+        if self.holds_told.load(AtomicOrdering::Relaxed) {
+            return;
+        }
+        self.hold_ns
+            .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+    }
+
     /// `fs` handed over, to be brought to `to`.
     pub(super) fn lend(&self, fs: FormsState, to: UpkeepTo) {
         debug_assert_eq!(
@@ -1842,10 +1857,7 @@ impl Db {
                 // is (`Unscanned`).
                 let t = std::time::Instant::now();
                 self.maintain_forms();
-                self.shared
-                    .upkeep
-                    .hold_ns
-                    .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+                self.shared.upkeep.say_held(t);
                 self.r.filing.set(false);
                 self.r.force_due.set(false);
                 false
@@ -1907,8 +1919,7 @@ impl Db {
                 .unlent(|| std::thread::park_timeout(std::time::Duration::from_millis(1)));
         }
         lend.holds.fetch_add(1, AtomicOrdering::Relaxed);
-        lend.hold_ns
-            .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        lend.say_held(t);
     }
 
     /// Wait for the thread to bring the lent upkeep to the last commit
@@ -1932,8 +1943,7 @@ impl Db {
                 .unlent(|| std::thread::park_timeout(std::time::Duration::from_millis(1)));
         }
         lend.holds.fetch_add(1, AtomicOrdering::Relaxed);
-        lend.hold_ns
-            .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+        lend.say_held(t);
     }
 
     /// The upkeep home, once the thread has brought it to the last commit
@@ -2595,10 +2605,15 @@ impl Db {
     }
 
     /// A test's: the writer has waited `ns` nanoseconds more for the
-    /// upkeep thread, as its holds count (`Db::hold_within`).
+    /// upkeep thread, as its holds count (`Db::hold_within`), and from here
+    /// its own waits, which the machine's load sets, are not counted.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn add_upkeep_wait(&self, ns: u64) {
+        self.shared
+            .upkeep
+            .holds_told
+            .store(true, AtomicOrdering::Relaxed);
         self.shared
             .upkeep
             .hold_ns

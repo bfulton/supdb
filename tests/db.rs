@@ -1452,6 +1452,9 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
             },
         )
         .unwrap();
+        // The waits are this test's alone: a rebuild costs a millisecond
+        // or so, which a busy machine's own waits come to.
+        db.add_upkeep_wait(0);
         type Model = BTreeMap<Vec<u8>, Vec<u8>>;
         let mut model = Model::new();
         let keys = 20_000u32;
@@ -10349,14 +10352,23 @@ fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
 /// free only once that read has ended, and the trim is asked for then: with
 /// a snapshot held across the giving up nothing is asked, the bytes counted
 /// as waiting, and its release asks. Asked at the giving up,
-/// the trim looks at memory not free yet, and nothing asks again.
+/// the trim looks at memory not free yet, and nothing asks again. However
+/// the pin goes: the snapshot released, released inside a callback or under
+/// a standing cursor, dropped with its handle, or a cursor's own with no
+/// snapshot, which the store's threads look at again until it has gone.
 #[test]
 fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
+    for end in ["release", "callback", "cursor", "drop", "plain cursor"] {
+        given_up_under_a_pin(end);
+    }
+}
+
+fn given_up_under_a_pin(end: &str) {
     if !Db::trim_supported() {
         return;
     }
     let _trims = trim_lock();
-    let d = scratch("trim-after-pin");
+    let d = scratch(&format!("trim-after-{}", end.replace(' ', "-")));
     let mut db = Db::create(
         &d,
         Options {
@@ -10384,7 +10396,16 @@ fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
     db.commit().unwrap();
     db.settle().unwrap();
     assert!(db.block_cache_bytes() > 0, "forms are kept");
-    held.snapshot();
+    let watch = db.reader().unwrap();
+    let mut cursor = None;
+    if end != "plain cursor" {
+        held.snapshot();
+    }
+    if end.ends_with("cursor") {
+        let mut c = held.cursor(b"", usize::MAX);
+        assert!(c.next_value().unwrap().is_some());
+        cursor = Some(c);
+    }
     let begun = db.forms_trims_begun();
     db.add_upkeep_wait(3_600_000_000_000);
     assert_eq!(db.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
@@ -10399,17 +10420,35 @@ fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
     );
     // The store at rest, its threads asleep on the snapshot: the release
     // asks itself, or nobody does.
-    let c = idle(&held);
-    wait_for("the store asleep on the snapshot", || {
-        let n = idle(&held);
-        n.sleeps + n.clock_sleeps > c.sleeps + c.clock_sleeps
-    });
-    held.release();
-    assert_eq!(db.forms_waiting_trim(), 0, "the release asked");
+    if end != "plain cursor" {
+        let c = idle(&watch);
+        wait_for("the store asleep on the snapshot", || {
+            let n = idle(&watch);
+            n.sleeps + n.clock_sleeps > c.sleeps + c.clock_sleeps
+        });
+    }
+    match end {
+        "release" => held.release(),
+        "callback" => {
+            held.scan(b"", 1, kv(&mut |_, _| held.release())).unwrap();
+        }
+        "cursor" => held.release(),
+        _ => {}
+    }
+    if end.ends_with("cursor") {
+        assert!(db.forms_waiting_trim() > 0, "{end}: the cursor stands");
+    }
+    drop(cursor);
+    if end == "drop" {
+        drop(held);
+    }
+    if end != "plain cursor" {
+        assert_eq!(db.forms_waiting_trim(), 0, "{end}: the release asked");
+    }
     wait_past("the trim the freed forms asked for", begun, || {
         db.forms_trims_begun()
     });
-    assert_eq!(db.forms_waiting_trim(), 0, "asked once");
+    assert_eq!(db.forms_waiting_trim(), 0, "{end}: asked once");
 }
 
 /// Forms given up by a pass whose state a landing has replaced: the
