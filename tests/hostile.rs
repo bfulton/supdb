@@ -553,6 +553,249 @@ fn a_forged_log_or_table_past_the_object_is_refused_by_plan_and_open() {
     }
 }
 
+/// Block `i`'s row, its offset in the file (`docs/layout.md`, 6.12).
+fn block_row(b: &[u8], i: usize) -> usize {
+    u64::from_le_bytes(b[48..56].try_into().unwrap()) as usize + 16 + i * 32
+}
+
+fn blocks_of(b: &[u8]) -> usize {
+    let at = block_row(b, 0) - 8;
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize
+}
+
+/// Block `i` said to lie at `off`, its checksums those of the bytes there.
+fn forge_block_at(b: &mut [u8], i: usize, off: usize) {
+    let (at, n) = (block_row(b, i), blocks_of(b));
+    let stored = u32::from_le_bytes(b[at + 8..at + 12].try_into().unwrap()) as usize;
+    b[at..at + 8].copy_from_slice(&(off as u64).to_le_bytes());
+    let crc = |b: &[u8]| common::crc32c_from(0, b).to_le_bytes();
+    let sum = crc(&b[off..off + stored]);
+    b[at + 20..at + 24].copy_from_slice(&sum);
+    let row = block_row(b, 0) + n * 32 + i * 64;
+    if b[at + 24] & 4 != 0 {
+        for (j, from) in (0..stored).step_by(4096).enumerate() {
+            let sum = crc(&b[off + from..off + stored.min(from + 4096)]);
+            b[row + j * 4..row + j * 4 + 4].copy_from_slice(&sum);
+        }
+    } else if b[at + 24] & 8 != 0 {
+        let sum = crc(&b[at..at + 32]);
+        b[row..row + 4].copy_from_slice(&sum);
+    }
+}
+
+/// A block and the key section that take the same bytes, each under checksums
+/// that hold, are two readings of one file: refused, by the open that
+/// verifies or by the plan. A row damaged to the same place, whose checksums
+/// do not hold there, costs its own block and not the file. The four orders a
+/// writer leaves open: the section alone, blocks behind it, ahead of it, and
+/// on both sides.
+#[test]
+fn a_block_over_the_key_section_is_refused_and_every_order_of_them_opens() {
+    let dir = common::scratch("hostile-orders");
+    let mut all = shapes();
+    // The section alone, and one whose blocks outgrew its records before its
+    // records outgrew them.
+    for long in [0usize, 100] {
+        let path = dir.join(format!("segment-{long}.supdb"));
+        let opts = SegmentOptions {
+            block_size: 512,
+            ..SegmentOptions::default()
+        };
+        let mut w = SegmentWriter::create(&path, &opts).unwrap();
+        w.set_inline_max(64);
+        w.hold_the_smaller();
+        let mut m = Model::new();
+        for i in 0..200 + 100 * long {
+            let k = format!("key-{i:06}").into_bytes();
+            let v = vec![b'v'; if i % 10_000 < long { 3000 } else { 60 }];
+            w.begin(&k).unwrap();
+            w.value(&v);
+            w.end().unwrap();
+            m.insert(k, vec![v]);
+        }
+        w.finish(1).unwrap();
+        all.push((std::fs::read(&path).unwrap(), m));
+    }
+    let mut orders = std::collections::BTreeSet::new();
+    for (i, (good, m)) in all.iter().enumerate() {
+        let (ko, _) = key_section(good);
+        let len = u64::from_le_bytes(good[32..40].try_into().unwrap()) as usize;
+        let n = blocks_of(good);
+        let place = |b: usize| {
+            let at = block_row(good, b);
+            u64::from_le_bytes(good[at..at + 8].try_into().unwrap()) as usize
+        };
+        orders.insert(((0..n).any(|b| place(b) < ko), (0..n).any(|b| place(b) > ko)));
+        for (reader, v, _) in every_reader(good, m) {
+            assert_eq!(v, Verdict::Answered, "shape {i}: {reader}");
+        }
+        for b in [0, n / 2, n.saturating_sub(1)]
+            .into_iter()
+            .take(3 * n.min(1))
+        {
+            let stored = {
+                let at = block_row(good, b);
+                u32::from_le_bytes(good[at + 8..at + 12].try_into().unwrap()) as usize
+            };
+            // Inside the section, and over its first byte and its last.
+            for off in [
+                ko + 256,
+                ko - stored.min(ko) + 1,
+                ko + len - stored.min(len),
+            ] {
+                // Not where it takes the table too, which holds the
+                // checksums of what it takes.
+                let table = block_row(good, 0) - 16;
+                if off + stored > good.len() || off < table + 16 + n * 96 && off + stored > table {
+                    continue;
+                }
+                let mut forged = good.clone();
+                forge_block_at(&mut forged, b, off);
+                hold(
+                    &format!("overlap shape{i} block {b} at {off}"),
+                    i,
+                    &forged,
+                    m,
+                    true,
+                );
+            }
+            if i == 4 {
+                // With no checksum to ask, the row is all there is.
+                continue;
+            }
+            let mut damaged = good.clone();
+            let at = block_row(good, b);
+            damaged[at..at + 8].copy_from_slice(&(ko as u64 + 256).to_le_bytes());
+            let whole = Blob::open(SliceBytes(&damaged)).expect("one block's damage");
+            assert!(SparseBlob::open(SliceBytes(&damaged)).is_ok());
+            let refused = m.keys().filter(|k| whole.ranges_for(k).is_err()).count();
+            assert!(
+                (1..m.len()).contains(&refused),
+                "shape {i} block {b}: {refused} plans refused"
+            );
+            hold(&format!("moved shape{i} block {b}"), i, &damaged, m, false);
+        }
+        // The section said to run on over the blocks behind it.
+        if i != 4 && (0..n).any(|b| place(b) >= ko + len) {
+            let mut forged = good.clone();
+            let first = (0..n).map(place).filter(|&p| p >= ko + len).min().unwrap();
+            for word in [4, 5] {
+                set_super(&mut forged, word, (first + 1 - ko) as u64);
+            }
+            forge_super(&mut forged);
+            for (reader, v, _) in every_reader(&forged, m) {
+                assert_eq!(v, Verdict::Refused, "shape {i}, a longer section: {reader}");
+            }
+        }
+    }
+    assert_eq!(orders.len(), 4, "the premise, every order: {orders:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A superblock extension whose copy of the key section's header is another
+/// one, under a checksum that holds: a reader that opens by the copy answered
+/// an empty dictionary, or a part of one, where the reader that opens by the
+/// section handed out every key. Every reader refuses it: the whole one at
+/// its open, however it checks the keys, and the sparse one by its own walk of
+/// the dictionary.
+#[test]
+fn an_extension_that_is_no_copy_of_the_header_is_refused() {
+    for (i, (good, m)) in shapes().iter().enumerate() {
+        let word =
+            |b: &[u8], w: usize| u64::from_le_bytes(b[1024 + w * 8..][..8].try_into().unwrap());
+        let nkeys = word(good, 20 + 7);
+        assert_eq!(nkeys as usize, m.len(), "the premise, the copy's key count");
+        for n in [0, 1, nkeys - 1] {
+            for places_too in [false, true] {
+                let mut b = good.clone();
+                forge_ext_header(&mut b, |h| h[56..64].copy_from_slice(&n.to_le_bytes()));
+                if places_too {
+                    forge_ext_word(&mut b, 5, n * 4);
+                }
+                hold_refused(&b, m, &format!("shape {i}: {n} keys, {places_too}"));
+            }
+        }
+        for w in 2..10 {
+            let mut b = good.clone();
+            let v = word(&b, w);
+            forge_ext_word(&mut b, w, v + 8);
+            hold_refused(&b, m, &format!("shape {i}: word {w}"));
+        }
+    }
+}
+
+/// The copies a head reserve holds of the fence, the row and the directory,
+/// each a byte off and under a checksum made again: a reader over the file
+/// answers by the section and one by its ranges by the copies, so an open that
+/// has both refuses the file.
+#[test]
+fn a_head_reserves_copy_that_is_not_the_sections_is_refused() {
+    let path = common::scratch("hostile-reserve").join("segment.supdb");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+    w.set_head_reserve(64 << 10);
+    let mut m = Model::new();
+    for i in 0..400 {
+        let k = format!("key-{i:04}").into_bytes();
+        w.begin(&k).unwrap();
+        w.value(b"value");
+        w.end().unwrap();
+        m.insert(k, vec![b"value".to_vec()]);
+    }
+    w.finish(1).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    for (reader, v, _) in every_reader(&good, &m) {
+        assert_eq!(v, Verdict::Answered, "{reader}");
+    }
+    let word =
+        |w: usize| u64::from_le_bytes(good[1024 + w * 8..][..8].try_into().unwrap()) as usize;
+    // Each copy's place, its length and the word of its checksum: the row's
+    // is its own.
+    for (name, at, len, sum) in [
+        ("fence", word(12), word(13), Some(14)),
+        ("row", word(15), word(9), None),
+        ("directory", word(16), word(5), Some(17)),
+    ] {
+        assert!(at >= 4096 && len > 0, "the premise, a copy of the {name}");
+        for i in [0, len - 1] {
+            let mut b = good.clone();
+            b[at + i] ^= 1;
+            if let Some(w) = sum {
+                let crc = common::crc32c_from(0, &b[at..at + len]);
+                forge_ext_word(&mut b, w, crc.into());
+            }
+            let e = Blob::open(SliceBytes(&b)).err().expect(name);
+            assert_eq!(e.kind(), ErrorKind::Damaged, "{name}: {e}");
+            assert!(e.to_string().contains("copies"), "{name}: {e}");
+        }
+    }
+}
+
+/// Every reader refuses `b` at its open or errs over its whole dictionary, and
+/// the opens of every kind of a whole reader refuse it.
+fn hold_refused(b: &[u8], m: &Model, what: &str) {
+    for (reader, v, _) in every_reader(b, m) {
+        if reader.starts_with("Blob") {
+            assert_eq!(v, Verdict::Refused, "{what}: {reader}");
+        }
+    }
+    let path = common::scratch_name("hostile-lazy");
+    std::fs::write(&path, b).unwrap();
+    let src = unsafe { MmapBytes::open(&path) }.unwrap();
+    let _ = std::fs::remove_file(&path);
+    let lazy = Blob::open_checked_as_read(src, supdb::BlobOptions::default());
+    assert!(lazy.is_err(), "{what}: checked as it is read");
+    for resident_directory in [false, true] {
+        let o = supdb::BlobOptions {
+            resident_directory,
+            ..Default::default()
+        };
+        if let Ok(s) = SparseBlob::open_with(SliceBytes(b), o) {
+            let r = s.dictionary_counts(b"", None, |_, _| true);
+            assert_eq!(r.unwrap_err().kind(), ErrorKind::Damaged, "{what}");
+        }
+    }
+}
+
 /// A slot that holds under supdb's magic of another version is a file of
 /// another release, said as one: it is not damaged. Under its old checksum
 /// it is damage, and so is a magic that is not supdb's.
@@ -599,7 +842,7 @@ fn a_segment_of_another_version_is_unsupported_and_not_damaged() {
 /// goes by the window, and every other range answers what the whole reader
 /// does.
 #[test]
-fn a_range_past_its_first_keys_by_a_forged_fence_is_refused() {
+fn a_range_short_of_a_key_by_a_forged_fence_is_refused() {
     let dir = common::scratch("hostile-fence");
     let path = dir.join("segment.supdb");
     let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
@@ -610,7 +853,7 @@ fn a_range_past_its_first_keys_by_a_forged_fence_is_refused() {
         w.end().unwrap();
     }
     w.finish(1).unwrap();
-    let mut b = std::fs::read(&path).unwrap();
+    let b = std::fs::read(&path).unwrap();
     let (ko, _) = key_section(&b);
     let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
     let (offs, n, stride) = (word(&b, ko + 120), word(&b, ko + 128), word(&b, ko + 136));
@@ -622,41 +865,52 @@ fn a_range_past_its_first_keys_by_a_forged_fence_is_refused() {
         key(48),
         "the premise, the fence's fourth key"
     );
-    b[at..at + 8].copy_from_slice(&key(33));
-    forge_row(&mut b);
-    let whole = Blob::open(SliceBytes(&b)).unwrap();
-    let sparse = SparseBlob::open(SliceBytes(&b)).unwrap();
-    let mut refused = 0;
-    for lo in 0..120 {
-        for hi in [Some(lo + 1), Some(lo + 20), None] {
-            let hi = hi.filter(|&h| h < 120);
-            let mut want = Vec::new();
-            whole
-                .scan_counts(&key(lo), usize::MAX, |k, n| {
-                    if hi.is_some_and(|h| k >= &key(h)[..]) {
-                        return false;
-                    }
-                    want.push((k.to_vec(), n));
+    let sound = b;
+    // Named below its rank's key, 48, the fence moves a window past the
+    // first keys of a range; named above it, short of the last.
+    for (named, refusals) in [(33, 45), (63, 30)] {
+        let mut b = sound.clone();
+        b[at..at + 8].copy_from_slice(&key(named));
+        forge_row(&mut b);
+        let whole = Blob::open(SliceBytes(&b)).unwrap();
+        let sparse = SparseBlob::open(SliceBytes(&b)).unwrap();
+        let mut refused = 0;
+        for lo in 0..120 {
+            for hi in [Some(lo + 1), Some(lo + 20), None] {
+                let hi = hi.filter(|&h| h < 120);
+                let mut want = Vec::new();
+                whole
+                    .scan_counts(&key(lo), usize::MAX, |k, n| {
+                        if hi.is_some_and(|h| k >= &key(h)[..]) {
+                            return false;
+                        }
+                        want.push((k.to_vec(), n));
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(want.len(), hi.unwrap_or(120) - lo, "the whole reader");
+                let mut got = Vec::new();
+                let end = hi.map(key);
+                match sparse.dictionary_counts(&key(lo), end.as_deref(), |k, n| {
+                    got.push((k.to_vec(), n));
                     true
-                })
-                .unwrap();
-            assert_eq!(want.len(), hi.unwrap_or(120) - lo, "the whole reader");
-            let mut got = Vec::new();
-            let end = hi.map(key);
-            match sparse.dictionary_counts(&key(lo), end.as_deref(), |k, n| {
-                got.push((k.to_vec(), n));
-                true
-            }) {
-                Ok(_) => assert_eq!(got, want, "{lo}..{hi:?}"),
-                Err(e) => {
-                    assert_eq!(e.kind(), ErrorKind::Damaged, "{e}");
-                    assert!((34..=48).contains(&lo), "{lo}..{hi:?} refused");
-                    refused += 1;
+                }) {
+                    Ok(_) => assert_eq!(got, want, "{lo}..{hi:?}"),
+                    Err(e) => {
+                        assert_eq!(e.kind(), ErrorKind::Damaged, "{e}");
+                        assert!(got.is_empty(), "{lo}..{hi:?} refused past a key");
+                        assert!(
+                            (named + 1..=48).contains(&lo)
+                                || hi.is_some_and(|h| (49..=named).contains(&h)),
+                            "{lo}..{hi:?} refused"
+                        );
+                        refused += 1;
+                    }
                 }
             }
         }
+        assert_eq!(refused, refusals, "fence at {named}");
     }
-    assert_eq!(refused, 45);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

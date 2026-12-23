@@ -804,6 +804,8 @@ class Segment:
             need(unc <= 255 * stored, "%s: block %d uncompressed > 255 * stored" % (name, i))
             raw = d[off:off + stored]
             need(len(raw) == stored, "%s: block %d runs past the file" % (name, i))
+            need(not stored or off + stored <= self.key_off or off >= self.key_off + self.key_stored,
+                 "%s: block %d lies over the key section" % (name, i))
             row = d[bo + 16 + 32 * nb + 64 * i:bo + 16 + 32 * nb + 64 * (i + 1)]
             need(not flags & 4 or not flags & 10, "%s: block %d flags 0x%02x" % (name, i, flags))
             if flags & 8 and not self.no_block_sums:

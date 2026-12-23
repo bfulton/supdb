@@ -375,15 +375,17 @@ function forged(change, of = bare) {
 // sections, a key -- is an error of its call that says the length, and a
 // reader open in it answers on.
 {
-  // All the memory a module may have, taken: what is left free in it is in
-  // pieces shorter than `least`.
+  // All the memory a module may have, taken, but for pieces shorter than
+  // `least`: two of them left for certain, which the words of an error need.
   const least = 1024;
   const fill = (e) => {
     e.memory.grow(65536 - e.memory.buffer.byteLength / 65536);
+    const words = [0, 1].map(() => e.supdb_alloc(least / 2) >>> 0);
     const held = [];
     for (let n = 1 << 16; n >= least; n /= 2) {
       for (let p; (p = e.supdb_alloc(n) >>> 0) !== 0; ) held.push([p, n]);
     }
+    words.forEach((p) => e.supdb_free(p, least / 2));
     return () => held.forEach(([p, n]) => e.supdb_free(p, n));
   };
   const full = (f, over) =>
