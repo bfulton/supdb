@@ -297,9 +297,16 @@ mix A of the second family. At the end of each it records two quantities.
 
 An engine that maps its files is answered for by the second, and one that
 reads them into a cache of its own by the first, so they are read together.
-In memory the group's limit is the machine's memory. A host that lets the run
-make no group has no cell of the page cache. Both are recorded beside the
-bytes on disk, and neither is a cell or judged by the gate.
+The README's table gives each engine the two of one arm in one row, the pair
+with the greatest sum, at the largest store in memory and under each limit.
+Both are recorded beside the bytes on disk, and neither is a cell or judged by
+the gate.
+
+In memory the group's limit is the machine's memory. The run makes it for its
+memory passes and removes it at its end. A run has no cell of the page cache
+where the host lets it make no group, where its passes share its own group,
+whose page cache is every arm's, and where under cgroup v2 it asked for no
+bound and other processes are in its group, since it moves none.
 
 ### Lag, snapshots and tails
 
@@ -650,7 +657,8 @@ ladder cannot pass.
 - **It is checked.** Each pass records what its group held at its start and
   the least room any limited group above it had (`bound-start`), and the run
   names a pass that began with less than its bound. `scripts/room.sh` drops
-  the page cache first to make that room.
+  the page cache first to make that room. Under cgroup v1 a run refuses to
+  start beside the group of another that is alive.
 - **It is the row's class.** A bounded row is read against rows of its bound
   alone, and lives under `runs/ooc/`.
 - **A pass the kernel kills is a cell of the row**, named by the phase it fell
@@ -1023,7 +1031,9 @@ none of whose engine cells has a band is *not judged*, and `bench gate` exits
 pass killed under its bound fails whatever its cells read, but for a kill in the
 `memory` pass, which is named and fails nothing. So does a row that
 lacks an engine cell all ten hold, unless the change that takes it away names
-it in `gate::TAKEN_AWAY`.
+it in `gate::TAKEN_AWAY`. A memory cell is not missed where a kill of that
+arm's `memory` pass left none of them at the rung, nor one of the page cache
+where the row reads it of no arm.
 
 **The machine is judged first**, since a class does not pin the host a guest
 lands on. Three controls withhold a verdict, and none fails a row:

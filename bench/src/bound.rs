@@ -36,6 +36,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 /// A v1 limit at or over this is no limit: the kernel writes "unlimited"
@@ -234,6 +235,18 @@ pub fn parse_events_max(text: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// What a run wants its passes' groups for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    /// The limit it was asked to measure under. A run that cannot have it
+    /// as asked refuses.
+    Limit,
+    /// The page cache a group is charged with, by a run that asked for no
+    /// bound (`memory::CacheGroup`). It disturbs nothing for it: it runs
+    /// beside another run's group, and moves no process but its own.
+    Count,
+}
+
 /// How a run's passes are bounded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mode {
@@ -349,6 +362,17 @@ fn remove_tree(group: &Path) -> io::Result<()> {
     std::fs::remove_dir(group)
 }
 
+/// Whether there is a process `pid`: any answer but that there is none, one
+/// that it is another user's included.
+fn alive(pid: NonZeroU32) -> bool {
+    let Ok(pid) = i32::try_from(pid.get()) else {
+        return false;
+    };
+    // SAFETY: signal 0 sends nothing and asks whether the process exists.
+    let there = unsafe { libc::kill(pid, 0) } == 0;
+    there || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 /// Keeps the pass's group from swapping, where the kernel has a say of it
 /// (the run's group beside it holds the same files): v2's
 /// `memory.swap.max` at nothing, and v1's `memory.swappiness` at zero,
@@ -396,7 +420,7 @@ impl Bound {
     /// removed here, so that a limit the kernel will not take refuses
     /// before anything is measured. The error names the file and the errno
     /// of whichever step refused.
-    pub fn enter(limit: u64) -> io::Result<Bound> {
+    pub fn enter(limit: u64, want: Want) -> io::Result<Bound> {
         let cgroup = Path::new("/proc/self/cgroup");
         let text = read_from(cgroup)?;
         let mounts = Path::new("/proc/mounts");
@@ -408,7 +432,7 @@ impl Bound {
                         mounts.display()
                     ))
                 })?;
-                Bound::create_at(&root, &own, limit, std::process::id())?
+                Bound::create_at(&root, &own, limit, std::process::id(), want)?
             }
             None => {
                 let own = parse_unified_path(&text).ok_or_else(|| {
@@ -420,28 +444,67 @@ impl Bound {
                 let root = parse_unified_mount(&read_from(mounts)?).ok_or_else(|| {
                     io::Error::other(format!("no cgroup2 mount in {}", mounts.display()))
                 })?;
-                let group = root.join(own.trim_start_matches('/'));
-                let max = read_from(&group.join("memory.max"))?;
-                if max.trim() == "max" {
-                    Bound::delegate_at(&root, &own, limit)?
-                } else {
-                    Bound::attach_at(&root, &own, limit)?
-                }
+                Bound::unified_at(&root, &own, limit, std::process::id(), want)?
             }
         };
         drop(b.pass(0)?);
         Ok(b)
     }
 
+    /// `enter` under v2, for the process `pid` in the group `own` under the
+    /// unified mount at `root`: delegated where the group has no limit
+    /// (`delegate_at`), and shared where it has one (`attach_at`). A run that
+    /// only counts is given neither a shared group, whose count is no pass's,
+    /// nor one with another process in it, which the first would move.
+    pub fn unified_at(
+        root: &Path,
+        own: &str,
+        limit: u64,
+        pid: u32,
+        want: Want,
+    ) -> io::Result<Bound> {
+        let group = root.join(own.trim_start_matches('/'));
+        let max = read_from(&group.join("memory.max"))?;
+        let unlimited = max.trim() == "max";
+        if want == Want::Count {
+            let why = if unlimited {
+                let text = read_from(&group.join("cgroup.procs"))?;
+                let others: Vec<&str> = text
+                    .split_whitespace()
+                    .filter(|p| *p != pid.to_string())
+                    .collect();
+                (!others.is_empty())
+                    .then(|| format!("holds other processes ({})", others.join(", ")))
+            } else {
+                Some("has a limit in its memory.max, which its passes would share".into())
+            };
+            if let Some(why) = why {
+                return Err(io::Error::other(format!("{} {why}", group.display())));
+            }
+        }
+        if unlimited {
+            Bound::delegate_at(root, own, limit)
+        } else {
+            Bound::attach_at(root, own, limit)
+        }
+    }
+
     /// `enter` under v1, against a controller mounted at `root`, for a
     /// process in the group `own` under it: the run's group made under
     /// `own`, with no limit of its own and no process in it. Groups of
-    /// earlier runs that died are removed with the pass groups under them;
-    /// one that still has a process in it is a run that has not died, and
-    /// two timing runs may not share a machine, so it is reported rather
-    /// than measured beside. A test drives this against a directory of
-    /// plain files.
-    pub fn create_at(root: &Path, own: &str, limit: u64, pid: u32) -> io::Result<Bound> {
+    /// earlier runs that died are removed with the pass groups under them.
+    /// The group of a run that is alive never is, whether a pass is in it or
+    /// not. Two timing runs may not share a machine, so a bounded run reports
+    /// a live run's group, or a dead one's with a process still in it, rather
+    /// than measure beside it; one that only counts leaves both alone. A test
+    /// drives this against a directory of plain files.
+    pub fn create_at(
+        root: &Path,
+        own: &str,
+        limit: u64,
+        pid: u32,
+        want: Want,
+    ) -> io::Result<Bound> {
         let parent = root.join(own.trim_start_matches('/'));
         if !parent.is_dir() {
             return Err(io::Error::new(
@@ -454,10 +517,27 @@ impl Bound {
             for e in rd.flatten() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                if !name.starts_with(PREFIX) || name == mine || !e.path().is_dir() {
+                let Some(Ok(of)) = name.strip_prefix(PREFIX).map(str::parse::<NonZeroU32>) else {
+                    continue;
+                };
+                if name == mine || !e.path().is_dir() {
                     continue;
                 }
+                if alive(of) {
+                    if want == Want::Count {
+                        continue;
+                    }
+                    return Err(io::Error::other(format!(
+                        "{} is the group of process {of}, which is alive, and two timing runs may \
+                         not share a machine (if that process is no run, rmdir the group and those \
+                         under it)",
+                        e.path().display()
+                    )));
+                }
                 if let Err(err) = remove_tree(&e.path()) {
+                    if want == Want::Count {
+                        continue;
+                    }
                     return Err(err_at(
                         &e.path(),
                         "a stale group refuses removal (tasks still in it?):",
@@ -1193,18 +1273,16 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
         std::fs::create_dir_all(&parent).unwrap();
         // A stale sibling with an empty pass group in it, which a run that
         // died leaves, goes with it.
-        std::fs::create_dir_all(parent.join("supdb-bench-1/pass-4")).unwrap();
+        let stale = parent.join(format!("supdb-bench-{NOBODY}"));
+        std::fs::create_dir_all(stale.join("pass-4")).unwrap();
         let pid = std::process::id();
         let limit = 1u64 << 30;
-        let b = Bound::create_at(&root, own, limit, pid).unwrap();
+        let b = Bound::create_at(&root, own, limit, pid, Want::Limit).unwrap();
         let group = parent.join(format!("supdb-bench-{pid}"));
         assert_eq!(b.group(), group);
         assert!(b.is_owned());
         assert_eq!(b.mode(), Mode::PerPass);
-        assert!(
-            !parent.join("supdb-bench-1").exists(),
-            "the stale sibling went"
-        );
+        assert!(!stale.exists(), "the stale sibling went");
         assert!(
             !group.join("cgroup.procs").exists() && !group.join("memory.limit_in_bytes").exists(),
             "no process and no limit in the run's group"
@@ -1264,7 +1342,7 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
         let _ = std::fs::remove_dir_all(&root);
         let parent = root.join("g");
         std::fs::create_dir_all(&parent).unwrap();
-        let b = Bound::create_at(&root, "/g", 1 << 30, std::process::id()).unwrap();
+        let b = Bound::create_at(&root, "/g", 1 << 30, std::process::id(), Want::Limit).unwrap();
         let p = b.pass(5).unwrap();
         // The kernel's file, which a plain directory has to be given.
         std::fs::write(p.group().join("cgroup.procs"), "").unwrap();
@@ -1299,30 +1377,106 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
             std::env::temp_dir().join(format!("supdb-bench-bound-none-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let err = Bound::create_at(&root, "/not/here", 1 << 30, std::process::id())
+        let err = Bound::create_at(&root, "/not/here", 1 << 30, std::process::id(), Want::Limit)
             .err()
             .expect("refused");
         assert!(err.to_string().contains("not/here"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A stale sibling that will not go -- a file in it stands for a
-    /// process a cgroup directory would refuse its removal for -- is a run
-    /// still alive, reported and not measured beside.
+    /// A process id no kernel gives out, for a run that is gone.
+    const NOBODY: u32 = i32::MAX as u32;
+
+    /// The group of a run that is alive is not removed, though it is empty,
+    /// as one is between two passes. A run that asked for a limit refuses
+    /// beside it, by name, and one that only counts goes on.
+    #[test]
+    fn a_live_runs_group_is_never_swept() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-bound-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let parent = root.join("g");
+        // The host's first process, which outlives every test.
+        let live = parent.join("supdb-bench-1");
+        std::fs::create_dir_all(&live).unwrap();
+        let dead = parent.join(format!("supdb-bench-{NOBODY}"));
+        let enter = |want| Bound::create_at(&root, "/g", 1 << 30, std::process::id(), want);
+
+        std::fs::create_dir(&dead).unwrap();
+        let b = enter(Want::Count).unwrap();
+        assert!(live.is_dir(), "a run that counts swept a live run's group");
+        assert!(!dead.exists(), "and left a dead one's");
+        drop(b);
+        // What a dead run's pass still holds costs a count nothing.
+        std::fs::create_dir(&dead).unwrap();
+        std::fs::write(dead.join("tasks"), "77\n").unwrap();
+        drop(enter(Want::Count).unwrap());
+        std::fs::remove_dir_all(&dead).unwrap();
+
+        let said = enter(Want::Limit).err().expect("refused").to_string();
+        assert!(live.is_dir(), "a bounded run swept a live run's group");
+        assert!(
+            said.contains("supdb-bench-1") && said.contains("alive"),
+            "{said}"
+        );
+        assert!(!parent
+            .join(format!("supdb-bench-{}", std::process::id()))
+            .exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Under v2 a run that asked for no bound takes the group it stands in
+    /// apart only where it is alone there, and shares none that is limited:
+    /// it moves nobody and makes nothing. A bounded run is handed its group,
+    /// with the wrapper that started it.
+    #[test]
+    fn a_v2_run_that_only_counts_moves_no_process_but_its_own() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-bound-v2c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let group = root.join("g");
+        std::fs::create_dir_all(&group).unwrap();
+        let limit = 1u64 << 30;
+        let set = |name: &str, text: &str| std::fs::write(group.join(name), text).unwrap();
+        let enter = |want| Bound::unified_at(&root, "/g", limit, 4242, want);
+
+        set("memory.max", "max\n");
+        set("cgroup.procs", "77\n4242\n");
+        let said = enter(Want::Count).err().expect("moved 77").to_string();
+        assert!(said.contains("77") && !said.contains("4242"), "{said}");
+        assert!(!group.join("harness").exists());
+        assert!(!group.join("cgroup.subtree_control").exists());
+
+        set("memory.max", &limit.to_string());
+        let said = enter(Want::Count).err().expect("shared").to_string();
+        assert!(said.contains("memory.max"), "{said}");
+        assert_eq!(enter(Want::Limit).unwrap().mode(), Mode::Shared);
+
+        set("memory.max", "max\n");
+        set("cgroup.procs", "4242\n");
+        assert_eq!(enter(Want::Count).unwrap().mode(), Mode::PerPass);
+        set("cgroup.procs", "77\n4242\n");
+        assert_eq!(enter(Want::Limit).unwrap().mode(), Mode::PerPass);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A dead run's group that will not go -- a file in it stands for a
+    /// process a cgroup directory would refuse its removal for -- holds a
+    /// pass that outlived it, reported and not measured beside.
     #[test]
     fn a_stale_sibling_with_contents_is_reported_not_removed() {
         let root =
             std::env::temp_dir().join(format!("supdb-bench-bound-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let parent = root.join("g");
-        let stale = parent.join("supdb-bench-2");
+        let stale = parent.join(format!("supdb-bench-{NOBODY}"));
         std::fs::create_dir_all(stale.join("pass-1")).unwrap();
         std::fs::write(stale.join("pass-1/tasks"), "77\n").unwrap();
-        let err = Bound::create_at(&root, "/g", 1 << 30, std::process::id())
+        let err = Bound::create_at(&root, "/g", 1 << 30, std::process::id(), Want::Limit)
             .err()
             .expect("refused");
         let text = err.to_string();
-        assert!(text.contains("supdb-bench-2"), "{text}");
+        assert!(text.contains(&format!("supdb-bench-{NOBODY}")), "{text}");
         assert!(text.contains("stale"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }

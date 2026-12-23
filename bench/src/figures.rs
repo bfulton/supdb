@@ -1804,17 +1804,21 @@ fn message(
         "held_disk_bytes_per_byte" => "file growth under the hold per byte".to_string(),
         "held_memory_bytes_per_byte" => "anonymous growth under the hold per byte".to_string(),
         q if crate::gate::is_memory(q) => {
+            // The page cache is read as a phase ends, and across the mix
+            // (`memory`).
             let (what, point) = q.split_once("_bytes_").unwrap_or((q, ""));
-            let what = match what {
-                "cache" => "page cache of its files",
-                _ => "anonymous bytes at their peak",
+            let what = match (what, point) {
+                ("cache", "mix") => "page cache of its files at its most across",
+                ("cache", _) => "page cache of its files after",
+                _ => "anonymous bytes at their peak across",
             };
-            match point {
-                "load" => format!("{what} across the load"),
-                "read" => format!("{what} across the point reads"),
-                "scan" => format!("{what} across the scans"),
-                _ => format!("{what} across mix A"),
-            }
+            let phase = match point {
+                "load" => "the load",
+                "read" => "the point reads",
+                "scan" => "the scans",
+                _ => "mix A",
+            };
+            format!("{what} {phase}")
         }
         q => match (
             q.strip_prefix(READ_AMPLIFICATION),
@@ -2067,6 +2071,25 @@ mod tests {
         use crate::engines::{ARMS, OOC_ARMS};
         for arm in ARMS.iter().chain(OOC_ARMS.iter()) {
             assert_ne!(pretty(arm), "?", "{arm} has no name in a legend");
+        }
+    }
+
+    /// A figure of what is held says the moment it was read at: the peak
+    /// across a phase, the page cache as one ends, and its most across the
+    /// mix.
+    #[test]
+    fn a_figure_of_memory_names_the_moment_it_was_read_at() {
+        for (quantity, words) in [
+            ("anon_peak_bytes_load", "at their peak across the load"),
+            ("anon_peak_bytes_mix", "at their peak across mix A"),
+            ("cache_bytes_load", "page cache of its files after the load"),
+            ("cache_bytes_read", "of its files after the point reads"),
+            ("cache_bytes_scan", "of its files after the scans"),
+            ("cache_bytes_mix", "of its files at its most across mix A"),
+        ] {
+            let g = Guarantee::Durable;
+            let (_, said) = message(crate::memory::WORKLOAD, g, quantity, &[], 10_000, true);
+            assert!(said.contains(words), "{quantity}: {said}");
         }
     }
 

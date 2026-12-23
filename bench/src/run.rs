@@ -2604,6 +2604,7 @@ pub fn run(
         }
     }
 
+    let unbounded = memory::CacheGroup::default();
     let mut banked = true;
     for &size in &rungs {
         // Refuse a rung that cannot fit before starting it, rather than
@@ -2687,7 +2688,7 @@ pub fn run(
                     )?))
                 };
                 let _ = std::fs::remove_dir_all(&dir);
-                let outcome = with_memory(outcome, arm, &dir, size, rep, map_gb, plan)?;
+                let outcome = with_memory(outcome, arm, &dir, size, rep, plan, &unbounded)?;
                 match outcome {
                     PassOutcome::Killed(k) => {
                         log(&format!(
@@ -5336,8 +5337,8 @@ fn with_memory(
     dir: &Path,
     size: u64,
     rep: usize,
-    map_gb: usize,
     plan: &Plan,
+    unbounded: &memory::CacheGroup,
 ) -> Result<PassOutcome, String> {
     let PassOutcome::Done(mut one) = outcome else {
         return Ok(outcome);
@@ -5345,7 +5346,8 @@ fn with_memory(
     // The warmup's would be a pass of no cell: each has a process of its own
     // and is warmed by none.
     if plan.passes.memory && rep > 0 {
-        one.memory = memory::in_child(arm, dir, size, rep, map_gb, plan)?;
+        let map_gb = lmdb_map_gb(size, plan.keys.key_len() + plan.value_size);
+        one.memory = memory::in_child(arm, dir, size, rep, map_gb, plan, unbounded)?;
         let mark = PhaseTrace::take(dir);
         if one.memory.is_none() {
             one.memory_kill = Some(Kill {
@@ -8031,6 +8033,7 @@ pub fn ab(
     let _ = std::fs::create_dir_all(&root);
     let mut pairs: std::collections::BTreeMap<String, Vec<(f64, f64)>> = Default::default();
     let mut killed: Vec<Kill> = Vec::new();
+    let unbounded = memory::CacheGroup::default();
     let t0 = Instant::now();
     // Rep zero is the warmup, as it is for a row, and as for a row there
     // is none with each pass in a process of its own (`first_rep`).
@@ -8057,7 +8060,7 @@ pub fn ab(
                 )?))
             };
             let _ = std::fs::remove_dir_all(&dir);
-            let outcome = with_memory(outcome, arm, &dir, size, rep, map_gb, plan)?;
+            let outcome = with_memory(outcome, arm, &dir, size, rep, plan, &unbounded)?;
             let one = match outcome {
                 PassOutcome::Done(one) => one,
                 PassOutcome::Killed(k) => {

@@ -13,14 +13,16 @@
 //! them into a cache of its own is by the first, so neither is read alone.
 //!
 //! In memory the group has the machine's memory for its limit, which
-//! bounds nothing. A host that lets the run make no group has no cell of
-//! the page cache.
+//! bounds nothing. A run on a host that lets it make no group has no cell of
+//! the page cache, nor has one whose passes share the group it is in, which
+//! is charged with every file the run read.
 
-use crate::bound::{Bound, PassGroup};
+use crate::bound::{Bound, Mode, PassGroup, Want};
 use crate::engines::{self, Batch, Engine};
 use crate::run::{self, Plan};
 use crate::workload::{KeyDist, KeyGen, Payload};
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -58,20 +60,29 @@ impl Memory {
     }
 }
 
-/// The group a pass in memory reads its page cache from: made once, its
-/// limit the machine's memory, none where the host refuses one.
-fn unbounded() -> Option<&'static Bound> {
-    static GROUP: std::sync::OnceLock<Option<Bound>> = std::sync::OnceLock::new();
-    GROUP
-        .get_or_init(|| {
-            let total = crate::env::capture().mem_total_kb * 1024;
-            Bound::enter(total >> 20 << 20)
-                .map_err(|e| eprintln!("memory: no page cache is read: {e}"))
-                .ok()
-        })
-        .as_ref()
-        // A group shared with the run is charged with every arm's files.
-        .filter(|b| b.mode() == crate::bound::Mode::PerPass)
+/// The group a run with no bound reads its passes' page cache from: made at
+/// the first pass that asks, its limit the machine's memory, none where the
+/// host refuses one, and removed at the drop, with the run that holds it.
+#[derive(Default)]
+pub struct CacheGroup(OnceCell<Option<Bound>>);
+
+impl CacheGroup {
+    fn get(&self) -> Option<&Bound> {
+        self.0
+            .get_or_init(|| {
+                let total = crate::env::capture().mem_total_kb * 1024;
+                Bound::enter(total >> 20 << 20, Want::Count)
+                    .map_err(|e| eprintln!("memory: no page cache is read: {e}"))
+                    .ok()
+            })
+            .as_ref()
+    }
+}
+
+/// The group a pass's page cache is read from: its own, and none where it
+/// shares the run's, which is charged with every arm's files.
+fn read_from(group: &PassGroup) -> Option<Bound> {
+    Some(group.bound()).filter(|b| b.mode() == Mode::PerPass)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -95,11 +106,12 @@ pub fn in_child(
     rep: usize,
     map_gb: usize,
     plan: &Plan,
+    unbounded: &CacheGroup,
 ) -> Result<Option<Memory>, String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     // Past every number a run's own passes take.
     let n = (1 << 40) + SEQ.fetch_add(1, Ordering::Relaxed);
-    let group: Option<PassGroup> = match plan.bound.as_ref().or_else(|| unbounded()) {
+    let group: Option<PassGroup> = match plan.bound.as_ref().or_else(|| unbounded.get()) {
         Some(b) => Some(b.pass(n).map_err(|e| format!("{WORKLOAD}'s group: {e}"))?),
         None => None,
     };
@@ -115,7 +127,7 @@ pub fn in_child(
         rep,
         map_gb,
         plan,
-        group: group.as_ref().map(PassGroup::bound),
+        group: group.as_ref().and_then(read_from),
         out: PathBuf::from(format!("{}.memory.json", dir.display())),
     };
     let text = serde_json::to_vec(&spec).map_err(|e| e.to_string())?;
@@ -220,7 +232,10 @@ fn pass(spec: &Spec) -> Result<Memory, String> {
                 cache: if point == "mix" { cache_peak } else { now },
             };
             out.lock().unwrap_or_else(|e| e.into_inner()).0.push(held);
-            trace.mark(format!("{WORKLOAD}_{point}"), spec.group.as_ref());
+            trace.mark(
+                format!("{WORKLOAD}_{point}"),
+                spec.group.as_ref().or(spec.plan.bound.as_ref()),
+            );
         });
         done.store(true, Ordering::Relaxed);
         watcher.thread().unpark();
@@ -342,6 +357,22 @@ mod tests {
             ("anon_peak_bytes_mix", 9.0),
         ];
         assert_eq!(m.quantities(), want.map(|(q, x)| (q.to_string(), x)));
+    }
+
+    /// A group the run is in too is charged with every file the run read,
+    /// so its page cache is no arm's; a group of the pass's own is read.
+    #[test]
+    fn a_group_shared_with_the_run_is_no_passs_page_cache() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("g")).unwrap();
+        std::fs::write(root.join("g/memory.max"), "4096\n").unwrap();
+        let of = |b: Bound| read_from(&b.pass(1).unwrap()).map(|b| b.mode());
+        assert_eq!(of(Bound::attach_at(&root, "/g", 4096).unwrap()), None);
+        std::fs::write(root.join("g/cgroup.procs"), "").unwrap();
+        let own = Bound::delegate_at(&root, "/g", 4096).unwrap();
+        assert_eq!(of(own), Some(Mode::PerPass));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
