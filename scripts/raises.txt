@@ -579,3 +579,4 @@ tests/data/couplings.txt	src/db/pager.rs path out of the encryption modules code
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix code	3	4	the temp name a file whose pages an open cannot give back is copied through
 tests/data/couplings.txt	src/db/vault.rs passes( code	27	28	a link of two names of one store is made where both are the directory's own or both the vault's
 tests/data/couplings.txt	src/db/vault.rs path out of the encryption modules code	4	7	the marker is written over under the store's lock (StoreLock)
+tests/data/door.txt	thread src/litmus.rs *	0	1	the wait of a round the litmus tests of both sides share yields its core, in one place where each had its own

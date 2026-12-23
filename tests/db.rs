@@ -1938,6 +1938,7 @@ fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
             m.append(&mut db, &key(k), "old");
         }
         db.commit().unwrap();
+        wait_for("the pass at its hold", || db.upkeep_holding());
         db.seal().unwrap();
         for &k in keys.iter().rev().take(1000) {
             m.delete(&mut db, &key(k));
@@ -2007,9 +2008,9 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
         m.append(&mut db, &key(k), "old");
     }
     db.commit().unwrap();
-    // It has this commit's post and not the next one's, whose pass is over
-    // the live table.
-    wait_for("a pass at its hold", || db.upkeep_holding());
+    // The thread has this commit's hand-over, and not the next one's, before
+    // the table it is about is frozen.
+    wait_for("the pass at its hold", || db.upkeep_holding());
     db.seal().unwrap();
     for &k in keys.iter().rev().take(1000) {
         m.delete(&mut db, &key(k));
@@ -29278,7 +29279,9 @@ fn a_stopped_store_sleeps_over_a_merge_it_may_not_land() {
 /// What a read asks of a stopped store's segment work -- the first
 /// partitioning (`Options::adaptive_shape`), the plan a scan is owed
 /// (`Options::merge_plan_idle`) -- the stop leaves undone, and the loop
-/// sleeps past it.
+/// sleeps past it. The loop is asleep before each scan and asleep again
+/// after it, once it has come out of as many sleeps as the scan took it
+/// from: its sleeps are one more than its wakes.
 #[test]
 fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
     for (what, shape, plan) in [("shape", true, false), ("plan", false, true)] {
@@ -29295,7 +29298,11 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
             ..common::options()
         };
         let (d, db, h) = a_stopped_store(&format!("stopped-{what}"), opts, false);
+        let asleep = |c: &supdb::db::IdleWakes| c.sleeps + c.clock_sleeps > c.wakes;
+        let first = idle(&h);
         for _ in 0..3 {
+            wait_for("the loop asleep before a scan", || asleep(&idle(&h)));
+            let was = idle(&h);
             let mut n = 0;
             h.scan(b"", 100, kv(&mut |_, _| n += 1)).unwrap();
             assert_eq!(n, 100, "{what}");
@@ -29304,9 +29311,15 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
                 (0, STOPPED_PIECES),
                 "{what}: premise, pieces and no partition for the scan to ask about"
             );
-            let was = idle(&h);
-            sleeps_past(&h, was, "a sleep past a scan after the stop");
+            wait_for("a sleep past a scan after the stop", || {
+                let c = idle(&h);
+                asleep(&c) && c.wakes - was.wakes >= c.read_wakes - was.read_wakes
+            });
         }
+        assert!(
+            idle(&h).read_wakes > first.read_wakes,
+            "{what}: premise, a scan woke the loop"
+        );
         drop((h, db));
         let _ = std::fs::remove_dir_all(&d);
     }

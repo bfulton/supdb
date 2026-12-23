@@ -783,8 +783,8 @@ pub(super) fn put_back(
     }
 }
 
-/// `dir` removed and its parent synced, by `synced`, where `dir` is empty, and left where
-/// it is not: a name in it is another's, made since.
+/// `dir` removed and its parent synced, by `synced`, where `dir` is empty,
+/// and left where it is not: a name in it is another's, made since.
 fn remove_empty(dir: &Path, synced: impl Fn(&Path) -> Result<()>) -> Result<()> {
     match vault::remove_dir(dir) {
         Ok(()) => synced(parent_of(dir)),

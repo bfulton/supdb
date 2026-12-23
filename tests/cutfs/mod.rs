@@ -167,6 +167,10 @@ pub type Fault = Box<dyn FnMut(&str, &Path) -> Option<i32> + Send>;
 ///    inode and its error with it.
 pub type WbFault = Box<dyn FnMut(&str, &Path) -> bool + Send>;
 
+/// The calls a session counts as steps, by name and path
+/// (`Session::count_only`).
+pub type Counted = Box<dyn FnMut(&str, &Path) -> bool + Send>;
+
 /// A writeback error recorded on a file: the descriptors open when it was
 /// recorded, and whether any description has been told.
 struct WbRecord {
@@ -210,6 +214,7 @@ struct Sess {
     cut: Option<Cut>,
     taken: Arc<AtomicBool>,
     trail: Vec<String>,
+    counted: Option<Counted>,
     skip: Option<Skip>,
     skipped: u64,
     fault: Option<Fault>,
@@ -467,14 +472,19 @@ fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
     let (cut, fault) = {
         let mut st = state();
         let s = st.sessions.get_mut(sid).and_then(|s| s.as_mut())?;
-        s.steps += 1;
+        let counted = s.counted.as_mut().is_none_or(|f| f(what, p));
+        s.steps += u64::from(counted);
         if s.trail.len() >= TRAIL {
             s.trail.drain(..TRAIL / 2);
         }
         // SAFETY: gettid reads this thread's id.
         let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        s.trail
-            .push(format!("s{} t{tid} {what} {}", s.steps, p.display()));
+        let n = if counted {
+            format!("s{}", s.steps)
+        } else {
+            "-".into()
+        };
+        s.trail.push(format!("{n} t{tid} {what} {}", p.display()));
         let fault = match s.fault.as_mut() {
             Some(f) => f(what, p),
             None => None,
@@ -484,7 +494,7 @@ fn step(sid: usize, what: &str, p: &Path) -> Option<i32> {
             s.trail
                 .push(format!("   (the layer fails this {what} with errno {e})"));
         }
-        let cut = if s.cut_at == Some(s.steps) && s.cut.is_none() {
+        let cut = if counted && s.cut_at == Some(s.steps) && s.cut.is_none() {
             s.cut_at = None;
             Some((s.steps, format!("{what} {}", p.display())))
         } else {
@@ -1973,6 +1983,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             cut: None,
             taken: taken.clone(),
             trail: Vec::new(),
+            counted: None,
             skip: None,
             skipped: 0,
             fault: None,
@@ -2131,6 +2142,14 @@ impl Session {
     /// The trail as it stood when the cut was taken, where one is.
     pub fn cut_trail(&self) -> Option<Vec<String>> {
         self.with(|s| s.cut.as_ref().map(|c| c.trail.clone()))
+    }
+
+    /// Only the calls the rule names are steps from here on: a cut is taken
+    /// before one of them, whatever calls of other threads of the store fall
+    /// between, which stand in the trail behind a `-` and take effect as
+    /// every call does. For a test that cuts one operation's own steps.
+    pub fn count_only(&self, f: Counted) {
+        self.with(|s| s.counted = Some(f));
     }
 
     /// A rule naming syncs to take as not made, for a control.

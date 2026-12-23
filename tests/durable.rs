@@ -13966,6 +13966,10 @@ fn a_fallback_past_a_merges_landing(tag: &str, base: Options) {
     let opts = Options {
         direct_ingest: false,
         seal_bytes: 256 << 10,
+        // The landing's slot is the last one written: a form file a store in
+        // one file keeps is listed by a slot of its own, after which the
+        // older slot is the landing's.
+        zpages: supdb::ZPages::Off,
         ..base
     };
     let k12 = |k: u32| format!("key-{k:012}").into_bytes();
