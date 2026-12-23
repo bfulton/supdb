@@ -318,6 +318,31 @@ fn a_checkpoint_left_half_made_is_never_under_its_name_and_the_next_removes_it()
     let _ = std::fs::remove_dir_all(root_of(&d));
 }
 
+/// A checkpoint made inside the store's own directory is no file of the
+/// store's: the store reopens as it was, in files and in one file, and the
+/// checkpoint is a store beside it.
+#[test]
+fn a_checkpoint_inside_the_stores_directory_is_no_part_of_the_store() {
+    for one_file in [false, true] {
+        let (d, _) = dirs(&format!("inside-{one_file}"));
+        let opts = || Options {
+            one_file,
+            ..small(true)
+        };
+        let mut db = a_store_with_everything(&d, opts());
+        let c = d.join("backup");
+        db.checkpoint(&c).unwrap();
+        let held = dump(&db);
+        drop(db);
+        let db = Db::open(&d, opts()).unwrap();
+        assert_eq!(dump(&db), held, "one file {one_file}");
+        let ck = Db::open(&c, small(true)).unwrap();
+        assert_eq!(dump(&ck), held, "one file {one_file}: the checkpoint");
+        drop((ck, db));
+        let _ = std::fs::remove_dir_all(root_of(&d));
+    }
+}
+
 /// A checkpoint carries on from the store's sequence, which its manifest
 /// records as the store's does. Two things read it. The pieces over one
 /// range order by the sequence their names carry, so a piece the

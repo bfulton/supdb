@@ -208,7 +208,7 @@ fn take_backs() {
                 l.state.fetch_or(LEND_ASLEEP, AtomicOrdering::AcqRel);
             }
         },
-        || lend.take_back(),
+        || lend.take_back().0,
     );
     drop(fs);
     assert_eq!(
@@ -234,10 +234,10 @@ fn take_backs() {
         move |l, at| {
             s.borrow_mut().push(at);
             if at == TakeAt::Ask {
-                l.put_back(out.take(), None, None);
+                l.put_back(out.take(), None);
             }
         },
-        || lend.take_back(),
+        || lend.take_back().0,
     );
     drop(fs);
     assert_eq!(
@@ -273,9 +273,9 @@ fn take_backs() {
                 crate::bytes::wait_for("the writer waits on the pass", || {
                     lend.state.load(AtomicOrdering::Acquire) & LEND_WANT != 0
                 });
-                lend.put_back(Some(out.0), None, None);
+                lend.put_back(Some(out.0), None);
             });
-            let fs = lend.take_back();
+            let (fs, _) = lend.take_back();
             h.join().unwrap();
             fs
         },
@@ -477,8 +477,9 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
 /// builder joined by the install, its keys since given up, and the
 /// builder marked done. In a whole run the install met the ended
 /// builder unjoined only where its thread had ended before the scan
-/// and no settle came between; here the scan waits for the thread's
-/// end. Its forms are installed with the keys written since spliced in,
+/// and no settle came between; here the builder is held while the scan
+/// that starts it runs, and the scan after waits for the thread's end.
+/// Its forms are installed with the keys written since spliced in,
 /// which the reads after say.
 #[test]
 fn an_install_that_finds_the_builder_ended_joins_it() {
@@ -514,12 +515,28 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
     db.settle().unwrap();
     let installed0 = db.forms_events()[4];
     let started0 = db.forms_events()[2];
+    db.hold_ahead(true);
     db.scan(&key(0), 3, |_, _| ()).unwrap();
     assert_eq!(
         db.forms_events()[2],
         started0 + 1,
         "premise: the scan started a builder"
     );
+    {
+        db.take_back_upkeep();
+        let ahead = db.r.fs().ahead.borrow();
+        let a = ahead.as_ref().expect("the builder the scan started");
+        assert!(
+            !a.done.get() && a.handle.as_ref().is_some_and(|h| !h.is_finished()),
+            "premise: the builder still runs as its scan returns"
+        );
+    }
+    assert_eq!(
+        db.forms_events()[4],
+        installed0,
+        "premise: the scan that started the builder installed nothing"
+    );
+    db.hold_ahead(false);
     let ended =
         || {
             db.take_back_upkeep();

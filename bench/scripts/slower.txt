@@ -10,4 +10,4 @@
 # by then. Any later change may remove it.
 # A line is written once the loss has been chosen, never to pass a loss
 # nobody asked for or a rate that is noisy. One that costs instructions
-# takes a bound in scripts/cost-hot.txt as well, which `main` holds.
+# takes a `+` line in scripts/cost-hot.txt as well, which `main` holds.

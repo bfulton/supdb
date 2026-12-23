@@ -33,7 +33,7 @@ fn the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of() {
         w: None,
         end_seq: 1,
         ids: &db.shared,
-        taken: Some(&taken),
+        taken: &taken,
         cuts: 0,
         cut_on: true,
         cut_at: Some(1),
