@@ -164,8 +164,8 @@ manifest names them, each is checked against its segment where it is opened,
 and each is made again or set aside where it is missing or fails its check.
 
 A file the store has named never changes. New bytes go to a new file, which
-is renamed into place. That lets a checkpoint share segments by hard link,
-and lets a reader map a segment with no lock. The log and the manifest's two
+is renamed into place. That lets a checkpoint share segments by hard link, and
+a reader map one with no lock. The log and the manifest's two
 slots are the files written in place.
 
 A store may instead keep its segments, ordered indexes and form files as
@@ -332,8 +332,8 @@ A range is merged at four pieces, so there are normally up to three, and
 more while merges are behind. The standard formula for a blocked filter of
 this shape gives a false-positive rate near 1.3%, so a piece without the key
 is rarely read. A read of a key last written by `put` stops at the newest
-source that holds it. After a `flush` one partition is all there is to
-probe.
+source that holds it. After a `flush` one
+partition is probed.
 
 A partition lookup touches a hash slot and a record. Where neither page is
 in memory, a read of an inline value therefore takes about two page faults
