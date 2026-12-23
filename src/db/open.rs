@@ -2395,15 +2395,16 @@ impl Db {
         // under the link it had, the commits this life synced in it were
         // refused at the open after as another history's.
         let after = links.get(live_wal).copied().flatten();
-        let mut wal = Wal::open_append(
-            &wal_path,
-            wal_id,
-            from,
-            kind,
-            settled,
-            named.max(sealed),
-            after,
-        )?;
+        // What the log's headers name from here: everything replayed, where
+        // the open made all of it durable (`SyncPolicy::Always`), so that the
+        // first commit names it. Otherwise what a header or the manifest
+        // named already: read back is not synced.
+        let durable = if sync_replays && settled && loose_wals.is_empty() && !replayed_dir_owed {
+            from
+        } else {
+            named.max(sealed)
+        };
+        let mut wal = Wal::open_append(&wal_path, wal_id, from, kind, settled, durable, after)?;
         if let Some((cap, frames)) = wal_hold(&opts) {
             wal.set_hold(cap, frames);
         }

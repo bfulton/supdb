@@ -3746,6 +3746,61 @@ fn damage_a_header_names_is_refused_beside_an_empty_temp_name_and_nothing_touche
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What an open replays is named by the log's headers as soon as this life
+/// has made it durable: damage in a commit synced before a reopen is
+/// refused once one commit stands behind the sync that covered it, as it is
+/// without the reopen. Under `Always` the open itself is that sync; under
+/// `EveryN` the first `sync` is, with nothing written since the open.
+#[test]
+fn damage_in_a_commit_replayed_and_synced_is_refused_past_one_commit() {
+    for (what, reopened, syncs) in [
+        ("always", SyncPolicy::Always, false),
+        ("by count", SyncPolicy::EveryN(u32::MAX), true),
+    ] {
+        let d = scratch("named-replayed");
+        let opts = |sync| Options {
+            sync,
+            seal_bytes: 8 << 20,
+            direct_ingest: false,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts(SyncPolicy::Explicit)).unwrap();
+        for i in 0..1_000 {
+            db.put(&key(i), &VALUE);
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        db.crash();
+        let mut db = Db::open(&d, opts(reopened)).unwrap();
+        if syncs {
+            db.sync().unwrap();
+        }
+        db.put(&key(1_000), &VALUE);
+        db.commit().unwrap();
+        db.crash();
+        let wals = names(&d, "wal-");
+        assert_eq!(wals.len(), 1, "premise: one log file: {wals:?}");
+        let mut bad = std::fs::read(d.join(&wals[0])).unwrap();
+        let k = key(5);
+        let at = bad.windows(k.len()).position(|w| w == k).unwrap();
+        bad[at] ^= 1;
+        std::fs::write(d.join(&wals[0]), &bad).unwrap();
+        match Db::open(&d, opts(reopened)) {
+            Ok(db) => panic!(
+                "{what}: opened with {} of 1,001 synced commits",
+                (0..=1_000)
+                    .filter(|&i| !values(&db, &key(i)).is_empty())
+                    .count()
+            ),
+            Err(e) => assert!(
+                e.to_string().contains("a durable commit is missing"),
+                "{what}: {e}"
+            ),
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A synced commit lost from a log file left loose is refused by the page
 /// headers of a file past where the log ends. Three files: the first two
 /// closed by rotations that synced nothing, then a sync with the third

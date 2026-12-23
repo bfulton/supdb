@@ -135,7 +135,8 @@ pub(super) struct Wal {
     /// file before this one is synced too, to what the file was handed
     /// (`handed`); and set by the open to what it knows durable.
     pub(super) durable: u64,
-    /// The sequence after the last commit handed to the file.
+    /// The sequence after the last commit handed to the file, or replayed
+    /// from it or from one before it.
     pub(super) handed: u64,
     /// The bytes of a write laid around its page headers.
     #[cfg(feature = "cipher")]
@@ -1583,7 +1584,9 @@ impl Wal {
             id,
             paged,
             durable,
-            handed: durable,
+            // The commits replayed are this file's to make durable, or a
+            // file's before it: the first sync covers them (`Wal::sync`).
+            handed: seq.max(durable),
             #[cfg(feature = "cipher")]
             laid: Vec::new(),
             pages: 0,
