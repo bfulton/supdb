@@ -945,10 +945,8 @@ pub struct Options {
     pub zpages_cross_asks_raw: bool,
     /// The drop of a served partition's ordered index from the
     /// page cache (`zpages_drop_raw`) is made again a second later, for the
-    /// pages that were dirty at the first. The index is written unsynced
-    /// and never fsynced (`ord_durable`), so the indexes of the load's last
-    /// landings are still dirty when the form is installed over them; the
-    /// advice starts their writeback and leaves them, and they stand in
+    /// pages the first left: one under writeback, or held for a moment by
+    /// another. They stand in
     /// the page cache, read by nothing, until a reclaim takes them. Where
     /// the group is at its limit that is soon. Where it is not they stay:
     /// at ten million keys under 1 GiB the store whose load is built in
@@ -2135,8 +2133,7 @@ pub struct Options {
     /// durable is itself durable (the next publish, or the close's). Only
     /// the newest slot's pending names are in doubt. The open and the close
     /// write a slot with every name durable, the open once it has fsynced
-    /// the pending segments it read back, their ordered indexes under
-    /// `ord_durable`, and the directory. Off, the default: the slot written
+    /// the pending segments it read back and the directory. Off, the default: the slot written
     /// at the durable landing. On, `supdb-manifestpending` and
     /// `supdb-ingestmanifestpending`.
     #[doc(hidden)]
@@ -2440,19 +2437,6 @@ pub struct Options {
     /// `supdb-ingestsealputone`.
     #[doc(hidden)]
     pub seal_lays_runs: bool,
-    /// Whether a segment's ordered index is fsynced when it is written. The
-    /// index is a function of the segment's keys and nothing else, so a
-    /// store that finds it missing, torn or describing another segment at
-    /// open rebuilds it from the segment, byte for byte, and counts the
-    /// rebuild (`Db::ord_rebuilt`); its fsync bought the durability of a
-    /// file the store regenerates, at a device round trip on every seal's,
-    /// merge's and drain's landing -- 0.4 ms of a drain of 3.5 at ten
-    /// thousand keys, where the segment's own fsync is 1.2. Off, the
-    /// default, the index is written and renamed into place unsynced.
-    /// On, the fsync, kept for pricing as `supdb-oidxsync` and
-    /// `supdb-ingestoidxsync`.
-    #[doc(hidden)]
-    pub ord_durable: bool,
     /// Bytes the mapping of a direct run's segment starts with; zero, the
     /// default, twice `seal_bytes`. The mapping grows when the run's file
     /// outgrows it. For a test of the growth.
@@ -4444,7 +4428,6 @@ impl Default for Options {
             bounds_by_heads: true,
             land_bounds_read: true,
             seal_lays_runs: true,
-            ord_durable: false,
             #[cfg(feature = "testing")]
             direct_map_bytes: DIRECT_MAP_BYTES,
             #[cfg(feature = "testing")]

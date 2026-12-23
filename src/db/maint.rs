@@ -821,7 +821,7 @@ impl Maint {
             // walk of every record. The walk and the row's check were three
             // quarters of the segment work's time over an ordered load,
             // inside the sync the load ends in.
-            segs.push(std::sync::Arc::new(Seg::open_landed(
+            segs.push(std::sync::Arc::new(Seg::open_landing(
                 &self.dir,
                 name,
                 self.advice_random(),

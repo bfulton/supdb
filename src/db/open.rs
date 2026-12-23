@@ -1152,8 +1152,7 @@ impl Db {
     /// store with no slot and only `seg-` files is one from before
     /// manifests and opens from their names. Under
     /// `Options::manifest_pending` a pending segment the open reads back
-    /// whole is fsynced, with its ordered index under `Options::ord_durable`
-    /// and the directory, before the open writes the slot naming it durable.
+    /// whole is fsynced, and the directory, before the open writes the slot naming it durable.
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
     /// before the open removes anything.
@@ -1688,8 +1687,7 @@ impl Db {
             // once the first is durable, and the first stays the newest.
             // A pending name the open read back whole was read out of the
             // page cache, where a kill leaves a seal's segments its fsync
-            // never covered: each made durable here, with its ordered index
-            // where the store keeps those durable and the directory's
+            // never covered: each made durable here, with the directory's
             // entries for them, before the slot covers the log frames that
             // were their writes' only durable copy. Under a cipher a
             // pending segment's envelope was written and synced before the
@@ -2396,9 +2394,15 @@ impl Db {
                 // its key section verified by that read: opened as one this
                 // process has read, under every check (`Seg::open`'s
                 // `verify_index`), so that nothing checks it again.
-                None if pending_read.iter().any(|n| n == name) => {
-                    Seg::open_full(dir, name, starts_random, advise_ord, checks, false, None)?
-                }
+                None if pending_read.iter().any(|n| n == name) => Seg::open_full(
+                    dir,
+                    name,
+                    starts_random,
+                    advise_ord,
+                    checks,
+                    KeyRow::Known,
+                    None,
+                )?,
                 None => {
                     again += u64::from(pending_read.iter().any(|n| n == name));
                     Seg::open(

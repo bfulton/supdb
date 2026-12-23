@@ -37,7 +37,7 @@ fn the_writers_facts_are_the_walks() {
     );
     let (seg, ord) = w.finish_unsynced().unwrap();
     drop(seg);
-    write_ord_unsynced(&dir, &name, &ord).unwrap();
+    write_ord(&dir, &name, &ord).unwrap();
     std::fs::rename(&tmp, dir.join(&name)).unwrap();
     let walked = Seg::open(
         &dir,

@@ -242,6 +242,12 @@ const FACTS_LEN_AT: usize = 48;
 const SOURCE_AT: usize = 56;
 /// The flag a bound index's source word carries above the row's CRC.
 const SOURCE_BOUND: u64 = 1 << 32;
+/// The flag of an index whose sync answered `Ok` before the file had its
+/// name, as every one the store writes does: what an open finds under the
+/// name is then on the device. An index without it was named unsynced, by a
+/// release from before the flag, and is made again from its segment; that
+/// release refuses an index with it and makes it again the same way.
+const SOURCE_SYNCED: u64 = 1 << 33;
 
 fn bad(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("ordered index: {msg}"))
@@ -374,7 +380,7 @@ impl Builder {
     /// `finish_bound` for the store's own jobs: the bytes in the buffer
     /// they were composed in, a mapping where the builder's arrays are.
     pub(crate) fn finish_bound_in(self, row_crc: u32) -> IndexBytes {
-        self.finish_source(SOURCE_BOUND | u64::from(row_crc))
+        self.finish_source(SOURCE_BOUND | SOURCE_SYNCED | u64::from(row_crc))
     }
 
     fn finish_source(mut self, source: u64) -> IndexBytes {
@@ -551,7 +557,7 @@ impl Composer {
     /// `finish_bound` for the store's own jobs: the bytes in the buffer
     /// they were composed in.
     pub(crate) fn finish_bound_in(self, row_crc: u32) -> IndexBytes {
-        self.finish_source(SOURCE_BOUND | u64::from(row_crc))
+        self.finish_source(SOURCE_BOUND | SOURCE_SYNCED | u64::from(row_crc))
     }
 
     fn finish_source(mut self, source: u64) -> IndexBytes {
@@ -790,8 +796,10 @@ impl OrdIndex {
             return Err(bad("describes a different segment"));
         }
         if let Some(crc) = row_crc {
-            if rd(SOURCE_AT) != SOURCE_BOUND | u64::from(crc) {
-                return Err(bad("is bound to another segment's key section, or to none"));
+            if rd(SOURCE_AT) != SOURCE_BOUND | SOURCE_SYNCED | u64::from(crc) {
+                return Err(bad(
+                    "is bound to another segment's key section or to none, or was named unsynced",
+                ));
             }
         }
         // The word is absent, or a length the prefix and the head bound.

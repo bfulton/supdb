@@ -991,6 +991,8 @@ thread_local! {
     /// The reopens of this thread whose open rebuilt an ordered index
     /// (`Db::ord_rebuilt`), by how the cut was laid: dropped, then torn.
     static ORD_REBUILT: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+    /// The indexes a cut left under their own names, each whole.
+    static ORD_WHOLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How the cut being read was laid, an index into `ORD_REBUILT`.
     static LAID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The names of runs' files the cuts of this thread laid without.
@@ -1098,7 +1100,12 @@ fn every_step_but(
                 .torn()
                 .iter()
                 .any(|n| n == "manifest" || n == "manifest.alt");
-            let held = holds_a_prefix(&d, &opts, acked, done);
+            let named = if skip.is_none() {
+                named_indexes_are_whole(&kept)
+            } else {
+                Ok(())
+            };
+            let held = named.and_then(|()| holds_a_prefix(&d, &opts, acked, done));
             CUT_COUNTS.with(|c| {
                 let mut v = c.get();
                 v[0] += u64::from(slot_torn);
@@ -1133,6 +1140,23 @@ fn every_step_but(
         assert!(fails.is_empty(), "{}", fails.join("\n\n"));
     }
     fails
+}
+
+/// An ordered index has its name only once its bytes are synced, so none a
+/// power cut leaves under that name is torn.
+fn named_indexes_are_whole(d: &Path) -> Result<(), String> {
+    for n in names(d) {
+        if !(n.starts_with("ord-") && n.ends_with(".oidx")) {
+            continue;
+        }
+        let b = std::fs::read(d.join(&n)).unwrap();
+        let (body, crc) = b.split_at(b.len().saturating_sub(4));
+        if common::crc32c_from(0, body).to_le_bytes() != crc {
+            return Err(format!("{n} has its name and not its bytes"));
+        }
+        ORD_WHOLE.with(|c| c.set(c.get() + 1));
+    }
+    Ok(())
 }
 
 fn base() -> Options {
@@ -1209,13 +1233,18 @@ fn held() -> Options {
 fn every_step_under_always_reopens_to_what_returned() {
     let at = ORD_REBUILT.with(|c| c.get());
     every_step("cut-always", base(), 24, 2);
-    // An ordered index is renamed unsynced (`Options::ord_durable` off):
-    // reopens whose open rebuilt one, from a cut dropped and from one torn
-    // by sector, are among those that answered right.
+    // An ordered index has its name once it is synced, and the name waits
+    // for the directory's next sync: reopens whose open rebuilt one, from a
+    // cut dropped and from one torn by sector, are among those that
+    // answered right.
     let now = ORD_REBUILT.with(|c| c.get());
     assert!(
         now[0] > at[0] && now[1] > at[1],
         "premise: an index rebuilt after a dropped cut and after a torn one: {at:?} to {now:?}"
+    );
+    assert!(
+        ORD_WHOLE.with(|c| c.get()) > 0,
+        "premise: an index under its name after a cut"
     );
 }
 
@@ -3032,11 +3061,118 @@ fn a_log_a_killed_process_left_dirty_is_written_back_and_not_copied() {
     }
 }
 
-/// An ordered index is written unsynced and held to its checksum once, where
-/// an open maps it, so the open takes it from the device: one whose
-/// writeback failed is found whole in the page cache, and once the kernel
-/// gave its pages back a scan from a key went to where the device's bytes
-/// said, with no error. One that does not check is made again, synced.
+/// An ordered index the device refuses fails whatever wrote it -- a seal, a
+/// run's close, a merge -- as its segment's own refused bytes do, and no
+/// read is given it: every key a commit acknowledged is scanned to and read
+/// after the failure, with the kernel having taken the store's pages back,
+/// and by the open after it.
+#[test]
+fn an_ordered_index_the_device_refuses_fails_its_landing_and_is_read_by_nobody() {
+    use std::sync::{Arc, Mutex};
+    let key = |i: usize| format!("k{:06}", i * 7).into_bytes();
+    const N: usize = 3000;
+    // Under a cipher the index is an envelope, read back by the piece.
+    let arms = [("clear", common::files(base()))];
+    let sealed = ciphered([("cipher", common::files(base()))]);
+    for (arm, form, thread) in arms
+        .into_iter()
+        .chain(sealed)
+        .flat_map(|(a, o)| [(a, o.clone(), false), (a, o, true)])
+    {
+        for by in ["seal", "run", "merge"] {
+            let tag = format!("{arm}, thread {thread}, a {by}");
+            let d = scratch(&format!("refused-ord-{arm}-{thread}-{by}"));
+            let run = by == "run";
+            let opts = Options {
+                publish_in_background: thread,
+                seal_bytes: 1 << 20,
+                partition_bytes: Some(1 << 20),
+                l0_trigger: if by == "merge" { 1 } else { 1000 },
+                direct_puts: run,
+                direct_ingest: run,
+                ..form.clone()
+            };
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            // Three rounds, a run's each past the one before it and the
+            // others' over all of the keys.
+            let round = |db: &mut Db, from: usize| {
+                for j in 0..N / 3 {
+                    let i = if run {
+                        from * N / 3 + j
+                    } else {
+                        (N / 3 - 1 - j) * 3 + from
+                    };
+                    db.put(&key(i), &(i as u32).to_le_bytes());
+                }
+                db.commit().unwrap();
+            };
+            for from in 0..2 {
+                round(&mut db, from);
+                db.flush().and_then(|()| db.settle()).unwrap();
+            }
+            round(&mut db, 2);
+            // The indexes written from here on, by name: a merge's after
+            // the seal's it folds.
+            let wrote = Arc::new(Mutex::new(Vec::<String>::new()));
+            let (w, at) = (wrote.clone(), usize::from(by == "merge"));
+            s.fail_writeback(Box::new(move |c, p| {
+                let index = named(p, "ord-") || p.extension().is_some_and(|x| x == "o");
+                if !(c.contains("write") && index) {
+                    return false;
+                }
+                let n = p.file_name().unwrap().to_string_lossy();
+                let n = n.trim_end_matches(".tmp").to_string();
+                let mut w = w.lock().unwrap();
+                if !w.contains(&n) {
+                    w.push(n.clone());
+                }
+                w.iter().position(|x| *x == n) >= Some(at)
+            }));
+            let told = db.flush().and_then(|()| db.settle());
+            s.fail_writeback(Box::new(|_, _| false));
+            let wrote = wrote.lock().unwrap().clone();
+            assert!(wrote.len() > at, "{tag}: premise: refused {wrote:?}");
+            let right = |db: &Db, when: &str| {
+                for i in 0..N {
+                    let mut got = None;
+                    db.scan(
+                        &key(i),
+                        1,
+                        common::kv(&mut |k: &[u8], _: &[u8]| got = Some(k.to_vec())),
+                    )
+                    .unwrap();
+                    assert_eq!(got, Some(key(i)), "{tag}: {when}: the scan from key {i}");
+                    let v = read_vec(db, &key(i));
+                    assert_eq!(v, [(i as u32).to_le_bytes()], "{tag}: {when}: key {i}");
+                }
+            };
+            // The kernel takes the store's pages back, as it may at any time.
+            for n in names(&d) {
+                let f = std::fs::File::open(d.join(n)).unwrap();
+                // SAFETY: an advice on an open file.
+                unsafe {
+                    use std::os::fd::AsRawFd;
+                    libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+                }
+            }
+            right(&db, "past the refusal");
+            assert!(told.is_err(), "{tag}: the refusal of {wrote:?} is told");
+            drop(db);
+            let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            right(&db, "reopened");
+            drop(db);
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// An ordered index an older release wrote had its name before any sync, and
+/// says so in its header, so an open makes it again from its segment: one
+/// whose writeback failed is found whole in the page cache, and once the
+/// kernel gave its pages back a scan from a key went to where the device's
+/// bytes said, with no error. Made once: the next open takes it as it is.
 #[test]
 fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
     let key = |i: usize| format!("k{:06}", i * 7).into_bytes();
@@ -3068,7 +3204,13 @@ fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
             .collect();
         assert!(!ords.is_empty(), "{tag}: premise");
         for n in &ords {
-            let bytes = std::fs::read(d.join(n)).unwrap();
+            let mut bytes = std::fs::read(d.join(n)).unwrap();
+            // The source word's flag of an index synced before its name.
+            assert_eq!(bytes[60], 3, "{tag}: premise: bound, and synced");
+            bytes[60] = 1;
+            let end = bytes.len() - 4;
+            let crc = common::crc32c_from(0, &bytes[..end]);
+            bytes[end..].copy_from_slice(&crc.to_le_bytes());
             std::fs::remove_file(d.join(n)).unwrap();
             std::fs::write(d.join(n), bytes).unwrap();
         }
@@ -3077,6 +3219,11 @@ fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
             s.keep_pages();
         }
         let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        assert_eq!(
+            db.ord_rebuilt(),
+            ords.len() as u64,
+            "{tag}: each made again"
+        );
         let right = |db: &Db, when: &str| {
             for i in 0..N {
                 let mut got = None;
@@ -3101,6 +3248,9 @@ fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
             assert_eq!(rc, 0);
         }
         right(&db, "with its pages given back");
+        drop(db);
+        let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        assert_eq!(db.ord_rebuilt(), 0, "{tag}: and once");
         drop(db);
         s.cut_now();
         s.restore(Mode::Drop);

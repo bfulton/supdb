@@ -519,8 +519,8 @@ leaves a state the open understands.
   an append and a sync of the run's file. The batch is durable whole, or its
   frames fail their check and replay stops before it.
 - **A seal** writes its segment under a temporary name, renames it, syncs
-  it, gives it to readers, and only then writes a manifest that names it:
-  a failed sync leaves the table answering. A crash before the
+  it and its index, gives them to readers, and only then names it in a
+  manifest: a failed sync leaves the table answering. A crash before the
   manifest leaves a file none names, and the open replays the log.
 - **A manifest** is written into whichever slot does not hold the newest
   manifest known durable, and synced. A crash tears at most that slot, and

@@ -1091,10 +1091,6 @@ pub struct Supdb {
     /// The segment work driven inline by the writer, as before
     /// `Options::publish_in_background`. `supdb-inlinemaint`.
     inlinemaint: bool,
-    /// The ordered index fsynced where it is written, as before
-    /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
-    /// buffered.
-    oidxsync: bool,
     /// A store with no partitions partitioned once it is read,
     /// `Options::adaptive_shape`. `supdb-ingestshape`.
     shape: bool,
@@ -1679,10 +1675,6 @@ struct Policy {
     /// The segment work driven inline by the writer, as before
     /// `Options::publish_in_background`. `supdb-inlinemaint`.
     inlinemaint: bool,
-    /// The ordered index fsynced where it is written, as before
-    /// `Options::ord_durable`. `supdb-oidxsync`, and `supdb-ingestoidxsync`
-    /// buffered.
-    oidxsync: bool,
     /// A store with no partitions partitioned once it is read,
     /// `Options::adaptive_shape`. `supdb-ingestshape`.
     shape: bool,
@@ -1945,7 +1937,6 @@ impl Default for Policy {
             l0: None,
             asympin: false,
             inlinemaint: false,
-            oidxsync: false,
             heldfiles: false,
             mmapthr: false,
             nofitshort: false,
@@ -3391,32 +3382,6 @@ impl Supdb {
         )
     }
 
-    /// The ordered index fsynced where it is written, as before
-    /// `Options::ord_durable`: against `supdb` it prices the fsync of a
-    /// file the open can rebuild, on every seal's and merge's landing.
-    pub fn create_oidxsync(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                oidxsync: true,
-                ..Policy::default()
-            },
-        )
-    }
-
-    /// `supdb-ingest` fsyncing the ordered index, as `supdb-oidxsync`.
-    pub fn create_ingest_oidxsync(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                partition: false,
-                durable: false,
-                oidxsync: true,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` whose forms are never fitted for want of memory
     /// (`Options::forms_fit_when_short` off): against `supdb` it prices the
     /// fit under a bound, with the in-core shape the same in both.
@@ -4489,7 +4454,6 @@ impl Supdb {
             l0,
             asympin,
             inlinemaint,
-            oidxsync,
             heldfiles,
             mmapthr,
             nofitshort,
@@ -4671,7 +4635,6 @@ impl Supdb {
             commit_forms_build: !settle,
             // The forms carried across a seal, or the table started
             // afresh at every publish as it was.
-            ord_durable: oidxsync,
             forms_convert_yield: !noyield,
             // The upkeep where the arm puts it, or where the engine does.
             upkeep: upkeep.unwrap_or(supdb::Options::default().upkeep),
@@ -5017,7 +4980,6 @@ impl Supdb {
             l0,
             asympin,
             inlinemaint,
-            oidxsync,
             heldfiles,
             mmapthr,
             nofitshort,
@@ -6180,13 +6142,6 @@ impl Engine for Supdb {
         }
         if self.asympin {
             return "supdb-asympin";
-        }
-        if self.oidxsync {
-            return if self.partition {
-                "supdb-oidxsync"
-            } else {
-                "supdb-ingestoidxsync"
-            };
         }
         if self.convert16 {
             return if self.partition {
@@ -9743,7 +9698,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-cache256"
         | "supdb-l0"
         | "supdb-asympin"
-        | "supdb-oidxsync"
         | "supdb-mmapthr"
         | "supdb-nofitshort"
         | "supdb-bglow"
@@ -9856,7 +9810,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-shapeidle"
         | "supdb-ingestpmd"
         | "supdb-ingestnoyield"
-        | "supdb-ingestoidxsync"
         | "supdb-ingestsettleconvertquiet"
         | "supdb-ingestmmapthr"
         | "supdb-ingestnoland"
@@ -10460,8 +10413,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "supdb-ingestleave" => supdb_arm(Supdb::create_ingest_leave, dir)?,
         "supdb-l0" => supdb_arm(Supdb::create_l0, dir)?,
         "supdb-asympin" => supdb_arm(Supdb::create_asympin, dir)?,
-        "supdb-oidxsync" => supdb_arm(Supdb::create_oidxsync, dir)?,
-        "supdb-ingestoidxsync" => supdb_arm(Supdb::create_ingest_oidxsync, dir)?,
         "supdb-inlinemaint" => supdb_arm(Supdb::create_inlinemaint, dir)?,
         "supdb-ingestinline" => supdb_arm(Supdb::create_ingest_inline, dir)?,
         "supdb-ingestsync" => supdb_arm(Supdb::create_ingest_sync, dir)?,

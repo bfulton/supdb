@@ -3203,9 +3203,8 @@ fn a_flipped_byte_in_a_named_segments_key_section_refuses_the_open() {
 /// forever and never say so -- the shape of every gate this repository has
 /// broken. The index is a function of the segment's keys and nothing else,
 /// so the open composes it again as the writer did and `ord_rebuilt` says
-/// it happened; that is what lets the writer leave its fsync out
-/// (`Options::ord_durable`), since a crash can then leave the index
-/// missing or torn beside a segment the manifest names. The store here
+/// it happened: a power cut can lose the index's name beside a segment the
+/// manifest names. The store here
 /// has a piece with tombstones, whose keys the rebuild must take as the
 /// writer did, flagged or not.
 #[test]

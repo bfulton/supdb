@@ -2011,8 +2011,9 @@ impl Db {
         self.shared.slot_fell_back
     }
 
-    /// Ordered indexes this open found missing, torn or describing another
-    /// segment and rebuilt from their segments' keys (`Options::ord_durable`).
+    /// Ordered indexes this open made again from their segments' keys: those
+    /// missing, damaged or describing another segment, and those an older
+    /// release wrote, which gave an index its name unsynced.
     pub fn ord_rebuilt(&self) -> u64 {
         self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed)
     }

@@ -403,7 +403,6 @@ impl Maint {
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
-        let ord_durable = self.opts.ord_durable;
         let read_ahead = self.merge_window();
         let ahead_shares = self.opts.merge_ahead_shares;
         let zfinish = self.z_finish_plan_repicked();
@@ -443,7 +442,6 @@ impl Maint {
                 background_io,
                 sync_every,
                 inline_max,
-                ord_durable,
                 counts: Some(held.clone()),
                 read_ahead,
                 ahead_shares,

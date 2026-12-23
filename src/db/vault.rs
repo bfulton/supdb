@@ -3680,9 +3680,10 @@ impl Vault {
     /// the token and wrapped key of each segment, in order: what a manifest
     /// that names them is written after and carries.
     ///
-    /// A segment is synced and its index is not, as a plain store leaves
-    /// them: an index is a function of its segment's keys, and an open that
-    /// finds it missing or failing its check composes it again.
+    /// Both are synced, as a plain store syncs them (`db::sync_landing`):
+    /// the cache reads either back from its envelope, and a chunk of one the
+    /// device refused fails its tag, which the store then answers for the
+    /// rest of its life.
     ///
     /// `named` is a manifest's call, for which a name the store does not
     /// hold is an error: the manifest would name nothing. Without it the
@@ -3845,8 +3846,9 @@ impl Vault {
     }
 
     /// The ordered index `ord` of the segment under `disk`, written as an
-    /// envelope under the segment's token and `key` with no sync of its
-    /// own, where the store holds it in memory with none: the memory
+    /// envelope under the segment's token and `key` and synced, or in the
+    /// store's data file left to a sync of that, where the store holds it in
+    /// memory with none: the memory
     /// file, the envelope's place and whether the cache keeps the
     /// plaintext, for `ord_settled`. Nothing where the store holds no
     /// such file or it has its envelope.
@@ -3870,7 +3872,8 @@ impl Vault {
             ..disk.clone()
         };
         let keep = self.keeps(&mem);
-        mem.with(|f| self.write_envelope(f, &odisk, key, false))?;
+        let own = self.one().is_none();
+        mem.with(|f| self.write_envelope(f, &odisk, key, own))?;
         Ok(Some((mem, odisk, keep)))
     }
 
@@ -5671,12 +5674,20 @@ impl File {
     /// its name and checks; a file of a store's data file is found only
     /// through a manifest, which names what a sync has covered, so it asks
     /// to be covered by the next sync of any file of the store
-    /// (`ExtFile::ride`).
+    /// (`ExtFile::ride`). Whether it is one (`rides`).
     #[inline]
-    pub(crate) fn ride(&self) {
+    pub(crate) fn ride(&self) -> bool {
         if let Kept::Ext(x) = self.kept() {
             x.ride();
         }
+        self.rides()
+    }
+
+    /// Whether this is a file of a store's data file, which a sync of any
+    /// other of the store's covers once it is all written (`ride`).
+    #[inline]
+    pub(crate) fn rides(&self) -> bool {
+        matches!(self.kept(), Kept::Ext(_))
     }
 
     /// `File::set_len`.

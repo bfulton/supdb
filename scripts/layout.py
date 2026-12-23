@@ -950,7 +950,10 @@ def check_ord(o, seg, what):
     need(crc32c(o[:-4]) == u32(o, len(o) - 4), "%s: CRC fails" % what)
     need(n == seg.nkeys, "%s: n %d, segment holds %d" % (what, n, seg.nkeys))
     need(heads_at == 64, "%s: heads_at %d" % (what, heads_at))
-    need(source == (1 << 32) | seg.row_crc, "%s: source %x, segment row CRC %08x" % (what, source, seg.row_crc))
+    # Bit 32: bound. Bit 33: synced before it had its name, which a store of
+    # an older release does not say.
+    need(source & ~(1 << 33) == (1 << 32) | seg.row_crc,
+         "%s: source %x, segment row CRC %08x" % (what, source, seg.row_crc))
     keys = seg.keys
     if n:
         a, b = keys[0], keys[-1]

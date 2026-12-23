@@ -259,9 +259,9 @@ impl Db {
         self.note_over(st);
     }
 
-    /// The open's fsync of each pending segment it took, and of the
-    /// segment's ordered index where the store keeps those durable
-    /// (`Options::ord_durable`), each recorded in `synced` once it returned.
+    /// The open's fsync of each pending segment it took, each recorded in
+    /// `synced` once it returned. Not of its ordered index, which was synced
+    /// before it had its name.
     pub(super) fn sync_pending(
         dir: &Path,
         opts: &Options,
@@ -269,19 +269,13 @@ impl Db {
         synced: &mut Vec<String>,
     ) -> Result<()> {
         for name in pending {
-            let mut files = vec![name.clone()];
-            if opts.ord_durable {
-                files.extend(Db::ord_name_for(name));
+            if opts.fail_open_pending_sync() {
+                return Err(err(&format!(
+                    "a test failed the open's fsync of the pending {name}"
+                )));
             }
-            for f in files {
-                if opts.fail_open_pending_sync() {
-                    return Err(err(&format!(
-                        "a test failed the open's fsync of the pending {f}"
-                    )));
-                }
-                vault::sync_file(dir.join(&f))?;
-                synced.push(f);
-            }
+            vault::sync_file(dir.join(name))?;
+            synced.push(name.clone());
         }
         Ok(())
     }
@@ -672,30 +666,23 @@ impl Db {
 
     /// Every file of `dir` whose bytes an open trusts because it reads them,
     /// and syncs or builds on, taken from the device (`vault::from_device`):
-    /// the manifest's slots, the log's files, the runs of ordered ingest, the
-    /// ranges an open noted and, in the clear, the segments' ordered indexes,
-    /// which are written unsynced (`Options::ord_durable`) and held to their
-    /// checksum once, where the open maps them. A sync or a writeback of any
+    /// the manifest's slots, the log's files, the runs of ordered ingest and
+    /// the ranges an open noted. A sync or a writeback of any
     /// may have failed in a life before this one. A segment a slot names is
     /// none of them: it was named once its fsync had returned, and one named
     /// before (`Options::manifest_pending`) is asked where it is read back
-    /// (`Db::pending_whole`). Nor is a form file, synced before it has its
-    /// name, or any file of a store in one data file, which a slot lists once
-    /// a sync has covered it. Under a cipher an index is its envelope, and
-    /// each chunk read of it is held to its tag. An index made anew is not
-    /// synced, as it need not be where it is first written: torn, it is
-    /// composed again from its segment (`Seg::open_ord`).
+    /// (`Db::pending_whole`). Nor is an ordered index or a form file, synced
+    /// before it has its name, or any file of a store in one data file, which
+    /// a slot lists once a sync has covered it.
     pub(super) fn from_device(dir: &Path) -> Result<()> {
-        let clear = vault::under(dir).is_none();
         for name in vault::names(dir)? {
             let log = name.starts_with("wal-") && !name.ends_with(".aside");
             let run = name.starts_with("direct-") && name.ends_with(".tmp");
             let slot = MANIFEST_SLOTS.contains(&name.as_str());
             let range = Db::cov_range(&name).is_some();
-            let index = clear && name.ends_with(".oidx");
-            if log || run || slot || range || index {
+            if log || run || slot || range {
                 let p = dir.join(&name);
-                let taken = vault::from_device(&p, !index).and_then(|written| match written {
+                let taken = vault::from_device(&p, true).and_then(|written| match written {
                     // Which no step after this syncs, written where it lies.
                     true if range => vault::open(&p)?.sync_data(),
                     _ => Ok(()),
@@ -944,7 +931,7 @@ impl Db {
             ord
         };
         drop(seg);
-        write_ord(dir, &name, &ord, true)?;
+        write_ord(dir, &name, &ord)?;
         // A link and not a rename: the temp name stays for the open after
         // a crash here. Nothing stands under the piece's name -- one an
         // earlier open linked and no manifest named was swept with the
@@ -3590,7 +3577,6 @@ impl Db {
         let (id, seq) = (d.id, end_seq);
         let retiring = tmp.clone();
         let shared = self.shared.clone();
-        let ord_durable = self.opts.ord_durable;
         let keys = table.clone();
         if inline_readable {
             // The seal registered and its thread spawned first, waiting
@@ -3603,7 +3589,7 @@ impl Db {
             // the durable one past the readable signal.
             let wals = std::mem::take(&mut self.closed_wals);
             type Fact = Option<(BlockedBloom, Tombs)>;
-            type Synced = Result<(vault::File, vault::File, Vec<String>, Fact)>;
+            type Synced = Result<(vault::File, Option<OrdAhead>, Vec<String>, Fact)>;
             let (tx, rx) = std::sync::mpsc::sync_channel::<Synced>(1);
             let job = {
                 let shared = shared.clone();
@@ -3621,11 +3607,7 @@ impl Db {
                         vault::mark_failed(&seg);
                         return Err(err("a test failed this seal's fsync"));
                     }
-                    seg.sync_all()?;
-                    shared.drain_steps.stamp(7);
-                    if ord_durable {
-                        ordf.sync_all()?;
-                    }
+                    sync_landing(vec![(seg, ordf)], || shared.drain_steps.stamp(7))?;
                     // To readers once synced, as a seal's job gives its
                     // pieces.
                     seal_readable(&shared, readable);
@@ -3670,7 +3652,7 @@ impl Db {
                 } else {
                     name
                 };
-                let ordf = write_ord_unsynced(&dir, &name, &ord)?;
+                let ordf = write_ord_ahead(&dir, &name, &ord)?;
                 shared.drain_steps.stamp(4);
                 Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);
@@ -3734,7 +3716,7 @@ impl Db {
                 } else {
                     name
                 };
-                let ordf = write_ord_unsynced(&dir, &name, &ord)?;
+                let ordf = write_ord_ahead(&dir, &name, &ord)?;
                 shared.drain_steps.stamp(4);
                 Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);
@@ -3754,11 +3736,7 @@ impl Db {
                     return Err(err("a test failed this seal's fsync"));
                 }
                 vault::persist(&dir, || Db::with_ords(&names))?;
-                seg.sync_all()?;
-                shared.drain_steps.stamp(7);
-                if ord_durable {
-                    ordf.sync_all()?;
-                }
+                sync_landing(vec![(seg, ordf)], || shared.drain_steps.stamp(7))?;
                 // To readers once synced, as a seal's job gives its pieces.
                 seal_readable(&shared, readable);
                 // The directory's entry is made durable by the segment work
