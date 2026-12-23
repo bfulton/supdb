@@ -455,10 +455,8 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
         filled > 0,
         "premise: the table took writes before it filled"
     );
-    let mut given = Vec::new();
-    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &big, &mut |v| {
-        given.push(v.to_vec())
-    });
+    let mut old = super::OldValues::new();
+    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &big, &mut old);
     assert!(
         matches!(done, SharedRmw::Whole(false)),
         "a full table refuses the new value"
@@ -471,7 +469,9 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
 /// builder marked done. In a whole run the install met the ended
 /// builder unjoined only where its thread had ended before the scan
 /// and no settle came between; here the scan waits for the thread's
-/// end. Its forms are installed with the keys written since spliced in,
+/// end. The builder is held (`Shared::ahead_gate`) until the scan that
+/// started it has returned, since that scan installs a builder that has
+/// ended by its last look, and leaves none for the next. Its forms are installed with the keys written since spliced in,
 /// which the reads after say.
 #[test]
 fn an_install_that_finds_the_builder_ended_joins_it() {
@@ -507,12 +507,24 @@ fn an_install_that_finds_the_builder_ended_joins_it() {
     db.settle().unwrap();
     let installed0 = db.forms_events()[4];
     let started0 = db.forms_events()[2];
+    let shared = db.shared.clone();
+    let held = shared.ahead_gate.lock().unwrap();
     db.scan(&key(0), 3, |_, _| ()).unwrap();
     assert_eq!(
         db.forms_events()[2],
         started0 + 1,
         "premise: the scan started a builder"
     );
+    {
+        db.take_back_upkeep();
+        let ahead = db.r.fs().ahead.borrow();
+        let a = ahead.as_ref().expect("the builder the scan started");
+        assert!(
+            !a.done.get() && a.handle.as_ref().is_some_and(|h| !h.is_finished()),
+            "premise: the scan returned with its builder running"
+        );
+    }
+    drop(held);
     let ended =
         || {
             db.take_back_upkeep();
