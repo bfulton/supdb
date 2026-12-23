@@ -2142,6 +2142,7 @@ impl SegmentWriter {
         if self.out.fault & RUN_ATTN_SHORT != 0 {
             return Err(crate::Error::from(cut_short()));
         }
+        self.marker_fits().map_err(crate::Error::from)?;
         self.write_batch()?;
         let m = self.marker_bytes();
         if let Err(e) = self.out.write_all(&m) {
@@ -2199,6 +2200,18 @@ impl SegmentWriter {
         let crc = block::crc32_resume(self.mark_crc, &m[12..24]) ^ self.mark_base;
         m[8..12].copy_from_slice(&crc.to_le_bytes());
         m
+    }
+
+    /// Whether the section takes a marker behind its records and stays
+    /// within what the finish and an open's walk take: asked before the
+    /// marker is made, so that no batch is acknowledged in a file neither
+    /// takes.
+    #[inline(always)]
+    pub(super) fn marker_fits(&self) -> Result<()> {
+        if self.recs_len + DIRECT_MARK_LEN > self.recs_cap {
+            return Err(self.recs_refused(self.key_count()));
+        }
+        Ok(())
     }
 
     /// A marker is on the file: the section grew by it and the next batch
@@ -2377,6 +2390,7 @@ impl SegmentWriter {
             self.batch_buf.is_empty(),
             "a streamed writer batches nothing"
         );
+        self.marker_fits()?;
         let m = self.marker_bytes();
         let off = src.reserve_contig(w, DIRECT_MARK_LEN)?;
         src.write_contig(off, &m);

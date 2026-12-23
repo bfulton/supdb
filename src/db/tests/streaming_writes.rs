@@ -258,6 +258,55 @@ fn a_failed_commit_of_a_run_gives_up_no_block_of_its_batch() {
     a_failed_commit_gives_up_no_block(Options::default(), false);
 }
 
+/// A batch of an ordered run whose marker would take the run past its
+/// section's limit is refused at its commit, the store as it was: the
+/// marker is counted with the records it closes. Acknowledged, it was
+/// refused at the run's finish and at every open after.
+#[test]
+fn a_batch_whose_marker_passes_the_sections_limit_is_refused() {
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let batch = |db: &mut Db| {
+        for i in 0..2_000 {
+            db.put(&key(i), &[7; 100]);
+        }
+        db.commit()
+    };
+    let made = |max_recs: Option<usize>| {
+        let dir = fresh("marker-limit");
+        let mut opts = Options {
+            direct_ingest: true,
+            ..Default::default()
+        };
+        if let Some(n) = max_recs {
+            opts.segment.max_recs = n;
+        }
+        (dir.clone(), Db::create(&dir, opts.clone()).unwrap(), opts)
+    };
+    let (dir, mut db, _) = made(None);
+    batch(&mut db).unwrap();
+    let whole = db.direct.as_ref().expect("premise: a run").stream_from;
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    for (short, takes) in [(0, true), (1, false), (DIRECT_MARK_LEN, false)] {
+        let (dir, mut db, opts) = made(Some(whole - short));
+        let got = batch(&mut db);
+        assert_eq!(got.is_ok(), takes, "{short} short: {got:?}");
+        if let Err(e) = got {
+            assert!(e.to_string().contains("key section exceeds"), "{e}");
+        }
+        db.put(&key(9_000), b"after");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        drop(db);
+        let db = Db::open(&dir, opts).unwrap();
+        for (k, n) in [(0, takes), (1_999, takes), (9_000, true)] {
+            assert_eq!(db.count(&key(k)).unwrap(), n as u64, "{short}: key {k}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Every key of a finished segment read back under checks at its open.
 fn reads_verified(path: &Path, keys: u32, key: impl Fn(u32) -> String) {
     let blob = crate::blob::Blob::open_with(
