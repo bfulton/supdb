@@ -4976,6 +4976,13 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
                     db.commit().unwrap();
                 }
             }
+            for p in common::store_paths(&dir) {
+                if p.to_string_lossy().ends_with(".sup") {
+                    common::written_back(&p);
+                    unmap_pages(&p);
+                    evict(&p);
+                }
+            }
             inject.set_slack(1 << 30);
             wait_secs(&db, 1, 1);
             ticks(&db, 1);

@@ -3626,14 +3626,14 @@ const GATE_STRIDE: u8 = 2;
 pub(super) struct ZFile {
     /// The file, mapped. Advised `MADV_RANDOM` at attach whenever the store
     /// advises its mappings at all (`ReadAdvice` other than `Normal`), and
-    /// then left so but while the page cache has room for what is read
-    /// around a fault (`Maint::fill_look`), whatever
-    /// mode the store is in at that moment or later: only point reads and
-    /// counts read a form file -- the scans of a covered partition are walked
-    /// raw -- and a point read is random in every phase of the store, so
-    /// `Reader::advise`, which follows the workload over the segments, does
-    /// not walk this. The stage that makes scans read form files is the one
-    /// to decide what their advice is in a scan phase.
+    /// left so whatever mode the store is in then or later, but while the
+    /// page cache has room for what is read around a fault
+    /// (`Maint::fill_look`): only point reads and counts read a form file --
+    /// the scans of a covered partition are walked raw -- and a point read is
+    /// random in every phase of the store, so `Reader::advise`, which follows
+    /// the workload over the segments, does not walk this. The stage that
+    /// makes scans read form files is the one to decide what their advice is
+    /// in a scan phase.
     map: MmapBytes,
     /// The file, open, for the advice a mapping cannot give: the clean
     /// pages of a form file a re-code took out of service dropped from the

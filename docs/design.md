@@ -579,7 +579,10 @@ Crotty, Leis and Pavlo (CIDR 2022, below) give four reasons not to use
   no asynchronous read, and a caller that wants several reads in flight uses
   several threads. It reduces the stalls. Mappings are advised as random
   while the store answers point reads and as the kernel's default while it
-  scans (`ReadAdvice::Adaptive`), out of core a scan asks for its pages
+  scans (`ReadAdvice::Adaptive`), or while the page cache has room standing
+  unused under a memory limit, as it has once a merge's inputs are removed,
+  so that the reads refill it a window at a time and not a page at a time.
+  Out of core a scan asks for its pages
   ahead with `MADV_WILLNEED`, and the compact form takes a point read to one
   page. Appending a commit to the log and syncing it read no segment.
 - **Error handling.** Checksums are verified as [The segment](#the-segment)
