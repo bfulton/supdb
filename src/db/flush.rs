@@ -1396,7 +1396,6 @@ impl Db {
         let _op = self.op();
         self.shared.drain_steps.stamp(0);
         self.commit_staged()?;
-        self.unsynced = 0;
         self.draining = true;
         self.drain_first = false;
         // Reads come after a drain: its landings, and whatever lands
@@ -1484,6 +1483,10 @@ impl Db {
             // handle kept on one would keep its file's blocks past the
             // merge that retires it.
             self.loose_runs.clear();
+            // And every commit is durable. A drain that failed leaves the
+            // count of those no sync covered as it stood, for the commit
+            // `SyncPolicy::EveryN` syncs at.
+            self.unsynced = 0;
         }
         sealed
     }

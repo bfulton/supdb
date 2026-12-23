@@ -4082,6 +4082,46 @@ fn a_commit_of_nothing_in_a_run_that_owes_nothing_syncs_nothing() {
     }
 }
 
+/// A `flush` that fails with an error answered once has made nothing
+/// durable, and leaves `SyncPolicy::EveryN`'s count of the commits no sync
+/// covered as it stood: the policy's next sync is at its nth commit since
+/// the last, and a `flush` that answers `Ok` starts the count again.
+#[test]
+fn a_flush_that_failed_leaves_the_count_of_unsynced_commits() {
+    let d = scratch("dur-flush-count");
+    let opts = Options {
+        sync: SyncPolicy::EveryN(4),
+        direct_ingest: false,
+        ..base()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    // The store's first drain syncs the log beside its seal, which starts
+    // the count too (`Options::drain_syncs_beside`).
+    put_commit(&mut db, &key(20), "v").unwrap();
+    db.flush().unwrap();
+    for i in 0..3 {
+        put_commit(&mut db, &key(i), "v").unwrap();
+    }
+    assert!(db.wal_unsynced(), "premise: three of four, no sync");
+    db.put_segment_work_err("a merge's, answered once");
+    db.flush().expect_err("the merge's failure");
+    assert!(db.wal_unsynced(), "premise: the flush synced nothing");
+    put_commit(&mut db, &key(3), "v").unwrap();
+    assert!(!db.wal_unsynced(), "the fourth commit since the last sync");
+    for i in 4..6 {
+        put_commit(&mut db, &key(i), "v").unwrap();
+    }
+    db.flush().unwrap();
+    for i in 6..9 {
+        put_commit(&mut db, &key(i), "v").unwrap();
+        assert!(db.wal_unsynced(), "counted from the flush, commit {i}");
+    }
+    put_commit(&mut db, &key(9), "v").unwrap();
+    assert!(!db.wal_unsynced());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The same through the store: under `EveryN(2)` the second commit is the
 /// policy's sync of the run, and the helper's fdatasync of the first
 /// batch's pieces failed before it. The commit answers the failure, and
