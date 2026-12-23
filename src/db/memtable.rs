@@ -5771,7 +5771,12 @@ impl MemTable {
         // put does and was counted as a delete, so what stays counted as
         // deletes is no fewer than there are (`deleted`).
         let was = self.tombs.load(AtomicOrdering::Relaxed);
-        let left = was / DELETED + was % DELETED - tombs;
+        let held = was / DELETED + was % DELETED;
+        assert!(
+            was / DELETED >= deletes && held >= tombs && tombs >= deletes,
+            "a tombstone laid and not counted: {held} held, {tombs} dropped, {deletes} deletes"
+        );
+        let left = held - tombs;
         let deleted = (was / DELETED - deletes).min(left);
         let now = deleted * DELETED + (left - deleted);
         self.tombs.store(now, AtomicOrdering::Release);

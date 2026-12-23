@@ -285,8 +285,9 @@ fn a_refused_fresh_table_as_a_run_is_left_refuses_the_batch() {
     );
 }
 
-/// A batch whose drop is refused its blocks: the fresh table the committed
-/// writes are copied into (`Db::drop_staged`). The batch cannot be dropped
+/// A batch whose drop is refused its blocks, heavy enough to have its table
+/// made again: the fresh table the committed writes are copied into
+/// (`Db::drop_staged`). The batch cannot be dropped
 /// from the table, so the failure is kept: every commit after answers it;
 /// the writer's own reads, a handle's and the store reopened all read the
 /// store as before the batch -- the log unstaged it first, and the writer's
@@ -300,8 +301,11 @@ fn a_refused_drop_keeps_the_failure(tag: &str, how: &dyn Fn(&mut Db) -> supdb::R
     db.commit().unwrap();
     let before = all(&db);
     let h = db.reader().unwrap();
-    // A write staged first, which the drop must take out of the table.
+    // A write staged first, which the drop must take out of the table, and
+    // one that outweighs all that is committed: a lighter batch is dropped
+    // where it lies, which takes no block to refuse.
     db.put(b"staged", b"s");
+    db.put(b"weight", &vec![b'w'; 2 << 20]);
     db.put(b"key-000007", b"over");
     db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
     how(&mut db).expect_err("the failure is the answer");
@@ -310,7 +314,7 @@ fn a_refused_drop_keeps_the_failure(tag: &str, how: &dyn Fn(&mut Db) -> supdb::R
         "{tag}: the premise, the drop's block refused"
     );
     let reads_before = |db: &Db, when: &str| {
-        for k in [&b"staged"[..], b"key-000007"] {
+        for k in [&b"staged"[..], b"weight", b"key-000007"] {
             assert_eq!(
                 read_vec(db, k),
                 before.get(k).cloned().unwrap_or_default(),
