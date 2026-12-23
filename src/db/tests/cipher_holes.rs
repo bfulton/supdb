@@ -413,3 +413,45 @@ fn a_store_an_old_look_appended_behind_a_hole_opens_to_what_it_held() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A sealed log file with no record, walked with nothing before it, hands on
+/// its own link: the file begun after it is held to the history the file
+/// itself followed, and not to none.
+#[test]
+fn a_sealed_log_with_no_record_walked_first_hands_on_its_own_link() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-own-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            seal_rotates_wal: true,
+            recycle_wal: false,
+            ..opts()
+        },
+    )
+    .unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let mut link = None;
+    let mut applied = 0;
+    Wal::replay(
+        &db.wal.path,
+        db.wal.id,
+        db.wal.seq,
+        db.wal.seq,
+        true,
+        None,
+        &mut link,
+        |_, _, _, _| applied += 1,
+        |next, _| Ok(next),
+    )
+    .unwrap();
+    assert_eq!(applied, 0, "premise: no record");
+    let link = link.expect("the file's own link");
+    assert_ne!(link, [0; 16], "premise: a file after another");
+    let head = std::fs::read(dir.join(db.wal.path.file_name().unwrap())).unwrap();
+    assert_eq!(head[WAL_SEALED_LINK..][..link.len()], link);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
