@@ -1456,7 +1456,8 @@ impl Db {
         // And every run of ordered ingest the open will take, walked here
         // once for all that follows: one whose markers name a commit the
         // walk does not reach is refused with the others.
-        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live)?;
+        let ranges = Db::ranges_held(dir, &listed, sealed, &live)?;
+        let mut run_walks = Db::run_refusals(dir, &listed, sealed, &live, &ranges)?;
         // What the replay below would refuse, decided here, before the
         // open removes or writes anything: the log walked dry wherever
         // something stands to go or to be written before the replay --
@@ -1493,6 +1494,7 @@ impl Db {
             &listed,
             sealed,
             &live,
+            &ranges,
             &run_walks,
             held.is_some(),
             acts,
@@ -1664,19 +1666,20 @@ impl Db {
             } else if let Some((a, b)) = Db::cov_range(&name) {
                 if b <= sealed {
                     let _ = vault::remove_file(dir.join(&name));
-                } else {
-                    // The run's first key, where the open that took it
-                    // wrote one; a range noted before it did is empty.
-                    let mut first = Vec::new();
-                    if let Ok(mut f) = vault::open(dir.join(&name)) {
-                        let _ = f.read_to_end(&mut first);
-                    }
-                    if !first.is_empty() {
-                        run_firsts.push((a, first));
-                    }
-                    covs.push((a, b));
+                } else if ranges.iter().all(|r| (r.0, r.1) != (a, b)) {
+                    // Of a run taken again below, which notes its range
+                    // again where it ends.
+                    let _ = vault::remove_file(dir.join(&name));
                 }
             }
+        }
+        for (a, b, first) in ranges {
+            // The run's first key, where the open that took it wrote one; a
+            // range noted before it did is empty.
+            if !first.is_empty() {
+                run_firsts.push((a, first));
+            }
+            covs.push((a, b));
         }
         direct_tmps.sort_unstable();
         let mut runs: std::collections::BTreeMap<u64, (u64, PathBuf, bool)> =

@@ -686,6 +686,71 @@ impl Db {
         Ok(())
     }
 
+    /// The ranges of runs an earlier open took (`cov_name`) that a segment
+    /// the slot taken names (`live`) holds, each with the run's first key:
+    /// the one answer to whether a run's numbers are held, for every step of
+    /// the open that asks. The file alone does not say it: the slot that
+    /// named the piece may be the one passed over, and the slot taken is
+    /// from before it. Such a run is taken again from its temp name, which a
+    /// crash may have kept or brought back, and whose range is then none
+    /// here; and the open is refused, before it changes anything, where that
+    /// name is gone or holds less than the range says.
+    ///
+    /// A run's keys stood above every key of the store as it was written,
+    /// so its first is in no segment but its piece and what a merge made of
+    /// that. A file that holds no key was cut short before the temp name
+    /// went, where there is one.
+    pub(super) fn ranges_held(
+        dir: &Path,
+        listed: &[String],
+        sealed: u64,
+        live: &[String],
+    ) -> Result<Vec<(u64, u64, Vec<u8>)>> {
+        let mut held = Vec::new();
+        for name in listed {
+            let Some((a, b)) = Db::cov_range(name).filter(|&(_, b)| b > sealed) else {
+                continue;
+            };
+            let mut first = Vec::new();
+            vault::open(dir.join(name))?.read_to_end(&mut first)?;
+            let mut tmp = None;
+            for n in listed {
+                let p = dir.join(n);
+                if n.starts_with("direct-")
+                    && n.ends_with(".tmp")
+                    && vault::len(&p)? > 0
+                    && SegmentWriter::run_start_of(&p)?.is_some_and(|(start, _)| start == a)
+                {
+                    tmp = Some(p);
+                }
+            }
+            let mut there = first.is_empty() && tmp.is_none();
+            for n in live {
+                if there || first.is_empty() || !Db::name_takes(n, &first) {
+                    continue;
+                }
+                there = Blob::open(vault::map(dir.join(n))?)?
+                    .lookup(&first)
+                    .is_some();
+            }
+            if there {
+                held.push((a, b, first));
+                continue;
+            }
+            let again = match &tmp {
+                Some(p) => SegmentWriter::walk_run(p)?.len() as u64,
+                None => 0,
+            };
+            if again < b - a {
+                return Err(err(&format!(
+                    "refused: {name} says a run of ordered ingest was taken into a segment,                      which the manifest slot taken does not name, and the run's temp name                      holds {again} of its {} records: a newer slot was passed over; nothing                      was removed",
+                    b - a
+                )));
+            }
+        }
+        Ok(held)
+    }
+
     /// The run `id` an open recovered, made a piece where it lies and
     /// named live: over the last range, the whole range before the first
     /// partitioning, at the sequence the manifest covers, which it goes on
@@ -779,6 +844,7 @@ impl Db {
         listed: &[String],
         sealed: u64,
         live: &[String],
+        covs: &[(u64, u64, Vec<u8>)],
     ) -> Result<RunWalks> {
         let mut walks = RunWalks::new();
         // Each numbered run's start and its records, and the damaged runs
@@ -800,11 +866,7 @@ impl Db {
             match SegmentWriter::run_start_of(&tmp)? {
                 None if live.iter().any(|n| Db::name_id(n) == Some(id)) => continue,
                 Some((start, _))
-                    if start < sealed
-                        || listed
-                            .iter()
-                            .filter_map(|n| Db::cov_range(n))
-                            .any(|(a, b)| b > sealed && a <= start && start < b) =>
+                    if start < sealed || covs.iter().any(|&(a, b, _)| a <= start && start < b) =>
                 {
                     continue
                 }
@@ -842,7 +904,7 @@ impl Db {
             walks.insert(id, run);
         }
         if !damaged.is_empty() {
-            let reach = Db::history_reach(dir, listed, sealed, &starts)?;
+            let reach = Db::history_reach(dir, listed, sealed, covs, &starts)?;
             if let Some((_, e)) = damaged.into_iter().find(|(start, _)| *start <= reach) {
                 return Err(e);
             }
@@ -859,16 +921,12 @@ impl Db {
         dir: &Path,
         listed: &[String],
         sealed: u64,
+        covs: &[(u64, u64, Vec<u8>)],
         starts: &std::collections::BTreeMap<u64, u64>,
     ) -> Result<u64> {
-        let covs: Vec<(u64, u64)> = listed
-            .iter()
-            .filter_map(|n| Db::cov_range(n))
-            .filter(|&(_, b)| b > sealed)
-            .collect();
         let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
             while next < upto {
-                if let Some(&(_, b)) = covs.iter().find(|&&(a, b)| a <= next && next < b) {
+                if let Some(&(_, b, _)) = covs.iter().find(|&&(a, b, _)| a <= next && next < b) {
                     next = b;
                 } else if let Some(&n) = starts.get(&next).filter(|&&n| n > 0) {
                     next += n;
@@ -961,6 +1019,7 @@ impl Db {
         listed: &[String],
         sealed: u64,
         live: &[String],
+        covs: &[(u64, u64, Vec<u8>)],
         walks: &RunWalks,
         sealed_floor: bool,
         acts: bool,
@@ -997,11 +1056,7 @@ impl Db {
         if named <= sealed && !sealed_floor && !acts {
             return Ok(false);
         }
-        let mut covs: Vec<(u64, u64)> = listed
-            .iter()
-            .filter_map(|n| Db::cov_range(n))
-            .filter(|&(_, b)| b > sealed)
-            .collect();
+        let mut covs: Vec<(u64, u64)> = covs.iter().map(|&(a, b, _)| (a, b)).collect();
         let mut runs: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         for name in listed {
             let Some(id) = name

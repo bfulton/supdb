@@ -12488,6 +12488,98 @@ fn a_call_that_promises_durability_names_what_the_slot_covers() {
     }
 }
 
+/// A run an open took into a piece, noted by its range, whose temp name
+/// stands beside both: a kill between the note and the name's unlink, or a
+/// cut that lost the unlink. The slot that names the piece damaged, the slot
+/// before it names none, and the range is no answer to where the run is: it
+/// is taken again from its temp name, by that open and the ones after it.
+/// Where the temp name is gone, or holds less than the range says, the open
+/// is refused with every file as found; and with no slot damaged the store
+/// opens whole, the run in it once.
+#[test]
+fn a_run_taken_by_an_open_is_taken_again_where_the_slot_taken_names_none_of_it() {
+    for one_file in [false, true] {
+        for sync in [SyncPolicy::Always, SyncPolicy::EveryN(1000)] {
+            for case in ["again", "gone", "swept", "short", "whole"] {
+                let tag = &format!("range-{one_file}-{}-{case}", sync == SyncPolicy::Always);
+                let d = scratch(&format!("oo-{tag}"));
+                let opts = Options {
+                    sync,
+                    direct_puts: true,
+                    one_file,
+                    ..base()
+                };
+                let mut db = Db::create(&d, opts.clone()).unwrap();
+                let mut model = SsModel::new();
+                for i in 0..17 {
+                    db.put(key(i).as_bytes(), b"kept");
+                    model.insert(key(i).into_bytes(), vec![b"kept".to_vec()]);
+                }
+                db.commit().unwrap();
+                db.sync().unwrap();
+                db.crash();
+                let of = |p: &str, e: &str| -> Vec<String> {
+                    let mut v: Vec<String> = std::fs::read_dir(&d)
+                        .unwrap()
+                        .map(|f| f.unwrap().file_name().into_string().unwrap())
+                        .filter(|n| n.starts_with(p) && n.ends_with(e))
+                        .filter(|n| std::fs::metadata(d.join(n)).unwrap().len() > 0)
+                        .collect();
+                    v.sort();
+                    v
+                };
+                let runs = of("direct-", ".tmp");
+                assert_eq!(runs.len(), 1, "{tag}: premise: {runs:?}");
+                let tmp = d.join(&runs[0]);
+                // Kept under a name of its own, one inode with what the open
+                // finishes and links, as the temp name is.
+                let kept = d.with_extension("kept");
+                let _ = std::fs::remove_file(&kept);
+                std::fs::hard_link(&tmp, &kept).unwrap();
+                Db::open(&d, opts.clone()).unwrap().crash();
+                let covs = of("cov-", "");
+                assert_eq!(covs.len(), 1, "{tag}: premise: {covs:?}");
+                assert!(!tmp.exists(), "{tag}: premise: the open took it");
+                if case == "swept" && !one_file {
+                    let segs = of("seg-", ".sup");
+                    assert_eq!(segs.len(), 1, "{tag}: premise: {segs:?}");
+                    std::fs::remove_file(d.join(&segs[0])).unwrap();
+                }
+                if !["gone", "swept"].contains(&case) {
+                    std::fs::hard_link(&kept, &tmp).unwrap();
+                }
+                if case == "short" {
+                    let (a, b) = covs[0][4..].split_once('-').unwrap();
+                    let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
+                    let to = format!("cov-{a:016}-{:016}", b + 5);
+                    std::fs::rename(d.join(&covs[0]), d.join(to)).unwrap();
+                }
+                if case != "whole" {
+                    oo_damage(&oo_by_age(&d)[0]);
+                }
+                match case {
+                    "swept" if !one_file => oo_refused(&d, &opts, "holds 0 of its 17 records", tag),
+                    "gone" | "swept" => {
+                        oo_refused(&d, &opts, "neither does a run's temp name", tag)
+                    }
+                    "short" => oo_refused(&d, &opts, "holds 17 of its 22 records", tag),
+                    _ => {
+                        for _ in 0..3 {
+                            let db = Db::open(&d, opts.clone()).expect(tag);
+                            oo_holds(&db, &model, tag);
+                            db.crash();
+                            assert!(!tmp.exists(), "{tag}: the temp name goes");
+                            assert_eq!(of("cov-", ""), covs, "{tag}: the range is noted");
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(&kept);
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+}
+
 /// A slot written before any log file had retired needs the store's first
 /// one: with the slot that retired it damaged, the slot before is refused
 /// and not answered without the commits a `sync` had covered in that file.
