@@ -2242,7 +2242,6 @@ impl Reader {
     pub(super) fn rmw_spread(
         &self,
         st: &State,
-        hash: u64,
         key: &[u8],
         value: &[u8],
         mut hint: (bool, Option<Fell>),
@@ -2250,6 +2249,7 @@ impl Reader {
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool> {
         let mem = &st.mem;
+        let hash = mem.hash(key);
         let w = SharedWrite::Put(value);
         let rd = Some(&self.shared.readers);
         let (mut vals, mut ends) = (Vec::new(), Vec::new());
@@ -2628,7 +2628,7 @@ impl Reader {
             }
         }
         drop(l);
-        self.rmw_spread(st, hash, key, value, hint, w, &mut f)
+        self.rmw_spread(st, key, value, hint, w, &mut f)
             .map_err(crate::Error::from)
     }
 
