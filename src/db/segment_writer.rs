@@ -709,12 +709,13 @@ impl AlignedWriter {
 
     /// The output taken back to `at`, where the next byte is written:
     /// the bytes from `at` that were still in the buffer, where the file
-    /// ended, and the section's pieces hashed so far. What the file holds from `at` to there stays readable
-    /// until a write reaches it (`SegmentWriter::hold_records`). The section
-    /// started is forgotten, and the helper is joined, its failure the
-    /// answer; one is started again where the file calls for it
-    /// (`landed`), as it does at once where there was one, more bytes
-    /// taking the place of those taken back.
+    /// ended, and the section's pieces hashed so far. What the file holds
+    /// from `at` to there stays readable until a write reaches it
+    /// (`SegmentWriter::hold_records`). The section started is forgotten,
+    /// and the helper is joined, its failure the answer; one is started
+    /// again where the file calls for it (`landed`), as it does at once
+    /// where there was one, more bytes taking the place of those taken
+    /// back.
     pub(super) fn take_back(
         &mut self,
         at: u64,
