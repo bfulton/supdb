@@ -1412,6 +1412,64 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
     assert!(db.stats().upkeep_abandons >= 1);
 }
 
+/// A freeze that carries the forms vouches for them only where the last of
+/// the writes filed were published: with a handle held that has not
+/// scanned they are not, and its first scan reads what was written.
+#[test]
+fn a_freeze_that_settles_vouches_only_for_forms_it_published() {
+    let d = scratch("freeze-unpublished");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 1 << 20,
+            scan_cache_ahead: false,
+            upkeep: supdb::Upkeep::Inline,
+            freeze_settles: true,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |k: u32| format!("key-{k:05}").into_bytes();
+    for k in 0..3_000 {
+        db.put(&key(k), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let mut n = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    assert_eq!(n, 3_000);
+    // The commit after a scan has every form made, for the claim to publish.
+    db.put(&key(2_999), b"old");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    assert!(
+        db.canonical_forms().0 > 0,
+        "premise: published at the claim"
+    );
+    db.hold_seal_landing(true);
+    db.put(&key(7), b"new");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let read = |r: &Reader| {
+        let mut got = Vec::new();
+        r.scan(&key(7), 1, kv(&mut |_, v| got.push(v.to_vec())))
+            .unwrap();
+        got
+    };
+    assert_eq!(read(&r), [b"new".to_vec()], "a handle's first scan");
+    // The next commit publishes the block the freeze left.
+    db.put(&key(2_000), b"new");
+    db.commit().unwrap();
+    assert_eq!(read(&r), [b"new".to_vec()], "and after a commit");
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    assert_eq!(read(&r), [b"new".to_vec()], "and after the landing");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Forms nobody scans stand down: once a point read has come since the
 /// last scan and the writer has waited for the filing longer than building
 /// every form again takes, the thread gives them up, the writer waits for
