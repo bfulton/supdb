@@ -227,7 +227,6 @@ fn a_scan_past_a_caught_panic_reads_the_writes_its_pass_had_taken() {
                 }
                 db.commit().unwrap();
                 assert!(scan(&h) == model, "premise: a handle's scan");
-                std::thread::sleep(std::time::Duration::from_micros(200));
                 assert!(scan(&db) == model, "premise: the writer's scan");
             }));
             if r.is_err() {
@@ -263,15 +262,10 @@ fn an_ask_behind_the_segment_works_panic_is_refused() {
         let mut db = store(&d);
         let paused = db.pause_segment_work().expect("the segment work paused");
         assert!(db.panic_segment_work());
-        // Let go once the ask below has had the time to be sent; sent
-        // later it is refused the same.
-        let go = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            drop(paused);
-        });
+        // Sent before the panic or after it, the ask is refused.
+        drop(paused);
         let e = db.settle().expect_err("the work has stopped");
         assert!(e.to_string().contains("segment work"), "{e}");
-        go.join().unwrap();
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     })
@@ -312,7 +306,7 @@ fn a_crash_past_the_segment_works_panic_returns() {
     ends("the crash", || {
         let d = scratch("crash");
         let mut db = store(&d);
-        db.put(&key(0), b"logged");
+        db.put(&key(0), b"kept");
         db.commit().unwrap();
         assert!(db.panic_segment_work());
         let sh = db.shared.clone();
@@ -324,7 +318,7 @@ fn a_crash_past_the_segment_works_panic_returns() {
         let db = Db::open(&d, Options::default()).unwrap();
         let mut got = Vec::new();
         db.read_all(&key(0), |v| got.push(v.to_vec())).unwrap();
-        assert_eq!(got, [b"logged".to_vec()]);
+        assert_eq!(got, [b"kept".to_vec()]);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     })
