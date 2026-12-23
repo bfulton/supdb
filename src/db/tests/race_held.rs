@@ -207,6 +207,15 @@ fn a_cut_pass_leaves_a_frozen_tables_writes_owed_with_nothing_new_to_read() {
     })
     .unwrap();
     assert_eq!((n, bad), (3 * KEYS as usize, 0), "values, and keys misread");
+    // The live log waits for what is owed, and forms dropped owe nothing.
+    let op = db.r.entered();
+    let owed = vec![(db.r.state().mem.clone(), Vec::new())];
+    db.r.fs().keep_frozen(owed);
+    assert_eq!(db.r.fs().yield_step.get(), 0, "a tail is owed");
+    db.r.drop_blocks();
+    let step = db.r.fs().yield_step.get();
+    assert_eq!(step, UPKEEP_YIELD_ENTRIES, "nothing is owed");
+    drop(op);
     drop(thread);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -319,6 +328,60 @@ fn bounds_by_heads_walk_a_group_of_one_head_once() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A handle that holds its part of the block cache is given room for a block
+/// at one ask in `SHARE_TURNS`, a walk's asks counted with a build's, and the
+/// build that takes a walk's room is let through and no build after it. One
+/// whose part is under a few blocks is given none, and asks for the sum over
+/// the handles as seldom.
+#[test]
+fn a_walks_room_is_its_builds_and_comes_one_turn_in_so_many() {
+    const BUDGET: usize = 1 << 20;
+    let d = std::env::temp_dir().join(format!("supdb-next-turns-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        scan_cache_bytes: BUDGET,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..1000 {
+        db.put(format!("k{k:05}").as_bytes(), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (other, h) = (db.reader().unwrap(), db.reader().unwrap());
+    let _in = h.entered();
+    let turns = || h.fs().short_turns.get();
+    // Its part held, and the other's.
+    other.set_cache_bytes(BUDGET / 2);
+    h.set_cache_bytes(BUDGET / 2);
+    for round in 0..3 {
+        for turn in 1..SHARE_TURNS {
+            assert!(!h.room_now(), "round {round}: a walk at turn {turn}");
+        }
+        assert!(h.room_now(), "round {round}: the walk whose turn it is");
+        assert!(!h.no_room(), "round {round}: the build that walk asked for");
+        assert_eq!(turns(), 0, "round {round}: the turns begin again");
+    }
+    for turn in 1..SHARE_TURNS {
+        assert!(h.no_room(), "a build at turn {turn}");
+    }
+    assert!(!h.no_room(), "the build whose turn it is");
+    // Two handles over the whole of it twice, and a part of nothing.
+    other.set_cache_bytes(2 * BUDGET);
+    for round in 0..3 {
+        for _ in 0..SHARE_TURNS {
+            assert!(!h.room_now(), "round {round}: no part, no room");
+        }
+        assert_eq!(turns(), 0, "round {round}: the turns begin again");
+    }
+    drop(_in);
+    drop((h, other, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Under `ReadAdvice::Prefetch` a scan asks each segment for the values up
 /// to where it ends and none past, over partitions and pieces alike, a long
 /// scan a window at a time; and it hands out what a scan without does.
@@ -408,6 +471,26 @@ fn a_prefetching_scan_asks_for_what_it_walks() {
     );
     let at = want.partition_point(|w| w.0 < key(1001));
     assert!(scan(1001, 2 * window) == want[at..at + 2 * window], "two");
+    // A range and a cursor ask as a scan does, for what they walk.
+    let asked = || h.fs().asked.replace(0) / VALUE;
+    asked();
+    assert_eq!(h.scan_prefix(b"0000", 30, |_, _| {}).unwrap(), 30);
+    let got = asked();
+    assert!(
+        about(got, 30 + 15),
+        "{got} values asked for a range of thirty"
+    );
+    let (mut c, mut n) = (h.cursor(&key(0), 30), 0);
+    while c.next_value().unwrap().is_some() {
+        n += 1;
+    }
+    drop(c);
+    assert_eq!(n, 30);
+    let got = asked();
+    assert!(
+        about(got, 30 + 15),
+        "{got} values asked for a cursor of thirty"
+    );
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

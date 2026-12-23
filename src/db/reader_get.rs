@@ -3328,6 +3328,38 @@ impl Reader {
         }
     }
 
+    /// What a scan that finds the log or the state moved settles before it
+    /// walks. A handle of the caller's has no commit to look at its grant of
+    /// the records' place at, and looks here. Out of line, so that a scan's
+    /// entry is what it was without the look (`cost`, the `scan` probe).
+    #[inline(never)]
+    fn settle_moved(&self) -> Result<()> {
+        if self.counted {
+            self.hold_copies_look();
+        }
+        self.settle_pending()
+    }
+
+    /// The scan whole where it is longer than one window of the asks, or
+    /// none and its one window asked for (`prefetch_walk`). Out of line, and
+    /// through a pointer: the walk of a window is `scan_body` over a closure
+    /// of its own, which would otherwise be a type of its own at every turn.
+    #[cold]
+    #[inline(never)]
+    fn scan_asked(
+        &self,
+        from: &[u8],
+        limit: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Option<Result<usize>> {
+        let window = page_of(self.state().mean_key_bytes, 1);
+        if limit > window {
+            return Some(self.scan_rested(from, limit, (window, false), f));
+        }
+        self.prefetch_walk(from, limit);
+        None
+    }
+
     /// Ask the segments for the value bytes a scan of `limit` keys from
     /// `from` walks (`ReadAdvice::Prefetch`), and say how many were asked
     /// for. The scan ends by the key that is `limit` past `from` in the
@@ -3365,6 +3397,8 @@ impl Reader {
                 asked += raw.prefetch_scan(from, n).unwrap_or(0);
             }
         }
+        #[cfg(debug_assertions)]
+        self.fs().asked.set(self.fs().asked.get() + asked);
         asked
     }
 
@@ -3456,15 +3490,9 @@ impl Reader {
         // walk, before it walks them, and a long scan is walked a window at
         // a time so that what is asked for is what is walked next.
         if self.opts.read_advice == ReadAdvice::Prefetch {
-            let window = page_of(self.state().mean_key_bytes, 1);
-            if limit > window {
-                // Through a pointer: the walk is this function over a
-                // closure of its own, which would otherwise be a type of
-                // its own at every turn.
-                let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
-                return self.scan_rested(from, limit, (window, false), f);
+            if let Some(whole) = self.scan_asked(from, limit, &mut f) {
+                return whole;
             }
-            self.prefetch_walk(from, limit);
         }
         let gen = self.state().gen;
         // The snapshot outlives writes on both paths. With the block
@@ -3556,12 +3584,7 @@ impl Reader {
         self.scan_tick(1, t);
         if use_cache && moved {
             let t = self.tick_start();
-            // A handle of the caller's has no commit to look at its grant
-            // of the records' place at.
-            if self.counted {
-                self.hold_copies_look();
-            }
-            self.settle_pending()?;
+            self.settle_moved()?;
             self.scan_tick(2, t);
         }
         let t = self.tick_start();
@@ -3747,18 +3770,13 @@ impl Reader {
         let mem = &st.mem;
         let mut n = mem.log_end(self.log_bound.get());
         let seen = self.fs().log_seen.get();
-        // In steps of `UPKEEP_YIELD_ENTRIES` where the pass yields
+        // In steps (`FormsState::yield_step`) where the pass yields
         // (`Options::upkeep_yields`): the caller settles each step before
         // it reads the next, and asks between them whether the writer
         // wants its upkeep back. A step is not a short pass.
-        // Nor is any of it read before what the frozen tables left is
-        // settled (`settle_pending_more`).
         if self.understudy && self.opts.upkeep_yields {
-            let step = if self.fs().pending_frozen.borrow().is_empty() {
-                UPKEEP_YIELD_ENTRIES
-            } else {
-                0
-            };
+            let step = self.fs().yield_step.get();
+            debug_assert_eq!(step == 0, !self.fs().pending_frozen.borrow().is_empty());
             n = n.min(seen.saturating_add(step));
         }
         if seen == n {
@@ -3778,6 +3796,17 @@ impl Reader {
             self.fs().log_seen.set(n);
             return true;
         }
+        self.file_log(mem, seen..n, file);
+        self.fs().log_seen.set(n);
+        true
+    }
+
+    /// `sync_log`'s walk over the log's entries `run`: the slots created
+    /// since the snapshot, the slots written since its runs were copied,
+    /// and with `file` every write for the settle. Out of line, a loop over
+    /// every entry of the log with the registers to itself.
+    #[inline(never)]
+    fn file_log(&self, mem: &MemTable, run: std::ops::Range<usize>, file: bool) {
         let covered = self.fs().snap_entries.get();
         let mut added = self.fs().snap_added.borrow_mut();
         let mut pending = self.fs().pending.borrow_mut();
@@ -3795,7 +3824,7 @@ impl Reader {
             .as_ref()
             .map_or(usize::MAX, |(_, s)| s.log_at);
         let mut stale = self.fs().snap_stale.borrow_mut();
-        for i in seen..n {
+        for i in run {
             let (id, new) = mem.log_at(i);
             if i >= run_at {
                 stale.insert(id as u32);
@@ -3825,8 +3854,6 @@ impl Reader {
                 }
             }
         }
-        self.fs().log_seen.set(n);
-        true
     }
 
     /// Whether this handle's scan snapshot stands in `st`, a state

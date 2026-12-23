@@ -196,7 +196,7 @@ impl Reader {
                     carried.push((table.clone(), writes));
                 }
             }
-            *self.fs().pending_frozen.borrow_mut() = carried;
+            self.fs().keep_frozen(carried);
             self.fs().snap_added.borrow_mut().clear();
             self.fs().snap_stale.borrow_mut().clear();
             self.fs().log_seen.set(0);
@@ -841,7 +841,7 @@ impl Reader {
         self.fs().fill_owed.set(false);
         self.fs().built.borrow_mut().clear();
         self.fs().pending.borrow_mut().clear();
-        self.fs().pending_frozen.borrow_mut().clear();
+        self.fs().keep_frozen(Vec::new());
     }
 
     pub(super) fn install_ahead(&self, unsealed: &Snapshot) -> Result<()> {
@@ -2178,7 +2178,6 @@ impl Reader {
             offs: Some(&self.fs().emit_offs),
             copy_dense: false,
             wide_copy: false,
-            roomed: false,
             fit: self.fits(),
         }
     }
@@ -3400,6 +3399,11 @@ impl Reader {
     #[inline(never)]
     pub(super) fn no_room(&self) -> bool {
         let turns = &self.fs().short_turns;
+        // A walk's ask has counted its own turn (`room_now`).
+        let walk = turns.get() == SHARE_TURNS;
+        if walk {
+            turns.set(SHARE_TURNS - 1);
+        }
         let turn = turns.get() + 1;
         let block = CACHE_BLOCK * self.state().mean_key_bytes;
         let short = || {
@@ -3410,8 +3414,11 @@ impl Reader {
             {
                 return false;
             }
-            turns.set(turn % SHARE_TURNS);
-            share < SHARE_BLOCKS * block || turn < SHARE_TURNS
+            let none = share < SHARE_BLOCKS * block || turn < SHARE_TURNS;
+            if none || !walk {
+                turns.set(turn % SHARE_TURNS);
+            }
+            none
         };
         // The store's own budget grows first where the memory has the room.
         if self.whole_budget() == 0 || !short() || self.grow_auto_budget() && !short() {
@@ -3424,11 +3431,13 @@ impl Reader {
     }
 
     /// `no_room` asked again for a block walked for want of room, at one
-    /// walk in `SHARE_TURNS`, which the sum over the handles is made at.
+    /// walk in `SHARE_TURNS`, which the sum over the handles is made at. The
+    /// build that takes the room asks as any build does, so the turn it was
+    /// given at is left for it: an ask of the turn after would refuse it.
     pub(super) fn room_now(&self) -> bool {
         let turn = self.fs().short_turns.get() + 1;
+        self.fs().short_turns.set(turn);
         if turn < SHARE_TURNS {
-            self.fs().short_turns.set(turn);
             return false;
         }
         !self.no_room()
@@ -3966,7 +3975,8 @@ impl Reader {
         // left (`sync_log`): nothing of the live table's is then in hand to
         // be filed ahead of them, by this pass's next step or by whoever
         // the rest is left to.
-        let mut budget = if self.understudy && self.opts.upkeep_yields {
+        let yields = self.understudy && self.opts.upkeep_yields;
+        let mut budget = if yields {
             UPKEEP_YIELD_WRITES
         } else {
             usize::MAX
@@ -3987,9 +3997,9 @@ impl Reader {
                 rest.push((table, later));
             }
         }
-        if !rest.is_empty() {
-            debug_assert!(self.fs().pending.borrow().is_empty());
-            *self.fs().pending_frozen.borrow_mut() = rest;
+        debug_assert!(rest.is_empty() || self.fs().pending.borrow().is_empty());
+        if yields {
+            self.fs().keep_frozen(rest);
         }
         let mut pending = std::mem::take(&mut *self.fs().pending.borrow_mut());
         if pending.is_empty() {
@@ -5429,16 +5439,10 @@ impl Reader {
     /// fixed ratio of a walk to a hundred copied keys, the suite's walk of
     /// fifty, bought at a third of the copy's price; paired against it the
     /// scrambled E read 0.95-1.07x over four sittings with the unscrambled E,
-    /// which walks nothing wide, leaning as far.
-    ///
-    /// And whether the copy is one the cache can hold: what its build takes
-    /// is known by its entries before the first of its lists is made
-    /// (`COPY_ENTRY_PEAK`), and past a block's part of the budget the block
-    /// is walked a window at a time for as long as it stands so.
+    /// which walks nothing wide, leaning as far. A walk that would pay for a
+    /// copy the cache cannot hold pays nothing (`BuildCtx::rent_of`).
     pub(super) fn wide_copy_pays(&self, w: &WideBlock, entries: usize) -> bool {
-        w.walks >= 2
-            && w.rent_keys >= entries as u64
-            && entries.saturating_mul(COPY_ENTRY_PEAK) <= self.copy_part()
+        w.walks >= 2 && w.rent_keys >= entries as u64
     }
 
     /// The most bytes one block past the wide bound takes of the block

@@ -2032,6 +2032,15 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
     assert_eq!(c[8] - before[8], 1, "cut once: {before:?} {c:?}");
     db.hold_upkeep_unwanted(false);
     m.check_one(&h, b"", usize::MAX, "the handle");
+    // The rest was the writer's to file, and the thread's next pass reads the
+    // live log again.
+    let _spins = Watchdog::arm("the pass after the cut one never ended");
+    for k in 300..600 {
+        m.append(&mut db, &key(k), "3");
+    }
+    db.commit().unwrap();
+    wait_for("the pass after it", || db.upkeep_counts()[0] > c[0]);
+    m.check_one(&db, b"", usize::MAX, "the writer, after another pass");
     db.hold_seal_landing(false);
     drop(h);
 }

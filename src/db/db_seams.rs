@@ -621,6 +621,10 @@ impl Reader {
         // scans see -- are filed now; the log is read on from where it
         // was, so nothing is filed twice.
         let mut since = Since::default();
+        // Read as of no state, a cut pass's mark (`Reader::upkeep_pass`),
+        // what this handle has read would be left out: the scan that asks
+        // for the builder has read the log since.
+        debug_assert_ne!(self.fs().log_gen.get(), u64::MAX, "a mark nobody read");
         if self.fs().log_gen.get() == gen {
             for i in from..self.fs().log_seen.get() {
                 let (id, _) = mem.log_at(i);

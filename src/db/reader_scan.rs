@@ -344,8 +344,9 @@ impl Reader {
                 let mut room = false;
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     w.walks = w.walks.saturating_add(1);
-                    // A block's first walk is the turn its build asked at.
-                    room = w.short && w.walks > 1 && self.room_now();
+                    room = w.short && self.room_now();
+                    // No price asked: a covered block is under the wide bound in
+                    // every source, and past it none is built without `wide_copy`.
                     recopy = w.covered && w.walks >= 2;
                     if hot_wide && self.wide_copy_pays(w, entries) {
                         recopy = true;
@@ -354,10 +355,6 @@ impl Reader {
                 }
                 if room {
                     self.unlist(pi, b, table);
-                    let ctx = BuildCtx {
-                        roomed: true,
-                        ..self.build_ctx()
-                    };
                     self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
                 if recopy {
@@ -624,9 +621,9 @@ impl Reader {
                         // A hot wide block's walk pays the keys it merged
                         // toward the copy (`Reader::wide_copy_pays`).
                         let priced = self.opts.forms_copy_hot_wide() && !w.covered;
-                        let window = (from_key, (limit - seen).min(WIDE_WINDOW));
-                        let ov = ctx.overlay_window(src, table, b, unsealed, w, window)?;
-                        let merged = ov.over.len() as u64;
+                        let window = (from_key, limit - seen);
+                        let (ov, merged) =
+                            ctx.overlay_window(src, table, b, unsealed, w, window)?;
                         seen += ctx
                             .walk_block(src, pr, start..hi, &ov, limit - seen, |_k| {}, &mut *f)?
                             .0;

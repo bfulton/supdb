@@ -180,10 +180,6 @@ pub(super) struct BuildCtx<'s> {
     /// (`Options::forms_copy_hot_wide`), where the build would answer the
     /// wide form.
     pub(super) wide_copy: bool,
-    /// Whether the walk has asked for this build's room and been given it
-    /// (`Reader::room_now`): the build asks again of any other, and a second
-    /// ask of the same one is of the turn after the one it was given at.
-    pub(super) roomed: bool,
     /// See `Options::forms_to_fit`.
     pub(super) fit: bool,
 }
@@ -985,8 +981,29 @@ impl<'s> BuildCtx<'s> {
             .collect();
         self.overlay_runs(src, mem, &pieces, unsealed, usize::MAX)
     }
+    /// The rent a walk that merged `merged` keys pays toward the copy of
+    /// the wide block it walked (`Reader::wide_copy_pays`): the keys, and
+    /// nothing where they would pay for a copy that is not one the cache
+    /// can hold. What its build takes is known by its entries before the
+    /// first of its lists is made (`COPY_ENTRY_PEAK`), and past a block's
+    /// part of the budget the block is walked a window at a time for as
+    /// long as it stands so. Asked where the walk's window is made: a scan
+    /// of any other block carries nothing of it (`cost`, the `scan` probe).
+    fn rent_of(&self, src: Sources, table: &BlockTable, b: usize, merged: u64) -> u64 {
+        let lo = b * CACHE_BLOCK;
+        let records = src.seg.blob.keys().min(lo + CACHE_BLOCK) - lo;
+        let entries = Self::overlay_sum(table, b) + records;
+        let paid = match table.slots[b].as_deref() {
+            Some(Cached::Wide(w)) => w.rent_keys.saturating_add(merged) >= entries as u64,
+            _ => false,
+        };
+        if paid && entries.saturating_mul(COPY_ENTRY_PEAK) > self.rd.copy_part() {
+            return 0;
+        }
+        merged
+    }
     /// Every source's run over block `b`, summed: the entries a copy's
-    /// merge reads (`Reader::wide_copy_pays`).
+    /// merge reads (`rent_of`).
     pub(super) fn overlay_sum(table: &BlockTable, b: usize) -> usize {
         let bounds = table.snap_at.get();
         let snap = bounds.map_or(0, |sb| sb.live.over(b));
@@ -1024,9 +1041,10 @@ impl<'s> BuildCtx<'s> {
             .max(pieces.max().unwrap_or(0))
     }
     /// PROTOTYPE: a wide block's keys above the partition from `cursor`
-    /// on, at most `limit` from each source: each source seeked to the
-    /// cursor inside the block's run of it, and the runs merged as a
-    /// build merges whole ones. What a scan of a wide block walks, and
+    /// on, at most `limit` from each source and no more than
+    /// `WIDE_WINDOW`, and the rent the walk pays (`rent_of`): each source
+    /// seeked to the cursor inside the block's run of it, and the runs
+    /// merged as a build merges whole ones. What a scan of a wide block walks, and
     /// all it ever assembles of the block. Out of line, as `resnap` is: a
     /// build without the `cipher` feature inlined both into
     /// `scan_blocks`, whose loop over the partitions then loaded and
@@ -1041,8 +1059,8 @@ impl<'s> BuildCtx<'s> {
         unsealed: &'a Snapshot,
         wide: &WideBlock,
         window: (&[u8], usize),
-    ) -> Result<Overlay<'a>> {
-        let (cursor, limit) = window;
+    ) -> Result<(Overlay<'a>, u64)> {
+        let (cursor, limit) = (window.0, window.1.min(WIDE_WINDOW));
         let window_of =
             |s: &Snapshot, s0: usize, s1: usize| BuildCtx::window_of(s, s0, s1, cursor, limit);
         let mut frontier: Option<&[u8]> = None;
@@ -1110,7 +1128,8 @@ impl<'s> BuildCtx<'s> {
             Self::cut_last(&mut frontier, true, ov.over.last().map(|o| o.key));
         }
         Self::window_cut(&mut ov, frontier);
-        Ok(ov)
+        let rent = self.rent_of(src, table, b, ov.over.len() as u64);
+        Ok((ov, rent))
     }
     /// PROTOTYPE: the oldest source whose values for an overlay key are
     /// live: 0 with no tombstone in the way, else one past the newest
@@ -1401,6 +1420,7 @@ impl<'s> BuildCtx<'s> {
         }
     }
 
+    #[inline(always)]
     pub(super) fn materialize_with(
         &self,
         src: Sources,
@@ -1448,11 +1468,15 @@ impl<'s> BuildCtx<'s> {
         if over == 0 && floor == 0 && table.added.get(b).is_none_or(|l| l.is_empty()) {
             return Ok(Cached::Clean);
         }
-        if self.rd.counted && !self.roomed && self.rd.no_room() {
+        if self.rd.counted && self.rd.no_room() {
             let mut wide = self.wide_form(table, b, false, true);
             if let Cached::Wide(w) = &mut wide {
                 w.short = true;
             }
+            // The turn this ask took is the walk's to count, which comes
+            // next: a build and its first walk are one visit.
+            let turns = &self.rd.fs().short_turns;
+            turns.set(turns.get().saturating_sub(1));
             return Ok(wide);
         }
         if (floor > WIDE && !self.wide_copy) || covered {
@@ -1754,7 +1778,10 @@ impl<'s> BuildCtx<'s> {
     /// PROTOTYPE: the merged copy of the ranks with the overlay laid over
     /// them; none where its keys and values come to more than `room` bytes
     /// or one key's to more than a form copies (`FORM_RUN_MAX`), and a copy
-    /// whatever they come to where `room` is `usize::MAX`.
+    /// whatever they come to where `room` is `usize::MAX`. A function of its
+    /// own in every build, so that its instructions are counted under its
+    /// name whatever its callers come to (`scripts/cost.sh`).
+    #[inline(never)]
     pub(super) fn copy_block(
         &self,
         src: Sources,
