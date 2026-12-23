@@ -414,6 +414,70 @@ fn ckey(i: u32) -> Vec<u8> {
     format!("c{i:06}").into_bytes()
 }
 
+/// A cursor copies no more ahead of its caller than a page's bytes, whatever
+/// its values' size and wherever they lie: large values alone, in the live
+/// table and in a segment, and large ones after small, where a page takes
+/// twice the last's keys at the most and the next is cut to what they came
+/// to.
+#[test]
+fn a_cursors_page_is_bounded_by_its_bytes() {
+    const PAGE: usize = 1 << 20;
+    let big = vec![b'v'; 128 << 10];
+    let mut db = Db::create(&scratch("cursorpage"), common::options()).unwrap();
+    for i in 0..200 {
+        db.append(&ckey(i), &big);
+    }
+    db.commit().unwrap();
+    for at in ["the live table", "a segment"] {
+        let mut c = db.cursor(b"", usize::MAX);
+        let (mut n, mut most) = (0, 0);
+        while let Some((k, v)) = c.next_value().unwrap() {
+            assert_eq!((k, v), (&ckey(n)[..], &big[..]), "{at}");
+            n += 1;
+            most = most.max(c.page_bytes());
+        }
+        assert_eq!(n, 200, "{at}");
+        assert!(
+            most > PAGE / 2 && most <= PAGE + PAGE / 8,
+            "{at}: a page of {most} bytes"
+        );
+        drop(c);
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    // Small values by the thousand before larger ones, the large, and as
+    // many small ones: a page is past the bound where it comes to larger
+    // values than the page before held, and those after it are not.
+    for i in 0..100_000 {
+        db.append(format!("a{i:06}").as_bytes(), b"s");
+    }
+    for i in 0..100_000 {
+        db.append(format!("d{i:06}").as_bytes(), b"s");
+    }
+    for i in 0..3000 {
+        db.append(format!("b{i:06}").as_bytes(), &big[..4096]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let mut c = db.cursor(b"", usize::MAX);
+    let (mut at, mut small) = (BTreeMap::new(), 0);
+    while let Some((k, _)) = c.next_value().unwrap() {
+        let k = k.to_vec();
+        if k == b"b002000" || k == ckey(199) {
+            at.insert(k, c.page_bytes());
+        } else if k == b"d050000" {
+            small = c.page_bytes();
+        }
+    }
+    assert_eq!(at.len(), 2);
+    for (k, page) in at {
+        assert!(page <= PAGE + PAGE / 8, "{k:?} in a page of {page} bytes");
+    }
+    // Small ones after the large take a long page's keys again.
+    assert_eq!(small, 1024 * 8, "the small ones' page");
+}
+
 /// A cursor hands over what the scan hands its callback, value for value,
 /// in every shape a store is read in -- the live table alone, segments with
 /// the table over them, several values a key, deletes, the empty key and a

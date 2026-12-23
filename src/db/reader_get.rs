@@ -3127,9 +3127,21 @@ impl Reader {
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
             span: limit,
+            page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,
         }
+    }
+
+    /// The keys a cursor's first page takes, by the most a key takes in any
+    /// source: the segments' mean (`Db::mean_key_bytes_of`) and each
+    /// table's.
+    fn cursor_page(&self) -> usize {
+        [self.mem()]
+            .into_iter()
+            .chain(self.frozen())
+            .map(|m| page_of(m.key_bytes() + m.value_bytes(), m.len()))
+            .fold(page_of(self.state().mean_key_bytes, 1), usize::min)
     }
 
     /// `wait` run with nothing of the store's files lent to this handle's
