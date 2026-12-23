@@ -4960,6 +4960,9 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
                 o.seal_bytes = 4 << 20;
                 // Its files are found and advised by name.
                 o.one_file = false;
+                // Nor merged away between the listing and the look, as a
+                // scan has an idle store merge the pieces it holds.
+                o.merge_plan_idle = false;
             },
             |_| {},
             load,
@@ -5385,6 +5388,9 @@ fn a_long_scan_under_a_spanning_piece_advises_each_partition_it_comes_to() {
             o.l0_trigger = 5;
             // Every seal through the log's table, a piece of its own.
             o.direct_ingest = false;
+            // A scan has an idle store merge the piece, and a merge reads
+            // its inputs by mappings of its own, advised its own way.
+            o.merge_plan_idle = false;
         }),
     )
     .unwrap();
@@ -5440,6 +5446,10 @@ fn a_long_scan_under_a_spanning_piece_advises_each_partition_it_comes_to() {
     db.scan(&start, n / 2, common::kv(&mut |_, _| ())).unwrap();
     assert!(!db.advice_random(), "premise: a long scan");
     assert_eq!(normal(), 3, "the one it left, the next, and the piece");
+    // A short scan is a read far from the last, as a point read is.
+    db.scan(&start, 2, common::kv(&mut |_, _| ())).unwrap();
+    assert!(db.advice_random(), "a short scan ends the phase");
+    assert_eq!(normal(), 0, "and puts them back");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
