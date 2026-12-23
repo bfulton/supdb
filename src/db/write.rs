@@ -294,8 +294,10 @@ impl Db {
     /// store's first log file once there is a second: the first is named
     /// durably before a second is made, by the creation or by the
     /// rotation (`Db::rotate_wal_as`), so a later one listed (`listed`)
-    /// with the first gone says a newer slot retired the first. And where the slot needs no file by its id but says a log stands
-    /// (`has_log`, `MANIFEST_HAS_LOG`), a directory with no log file at all.
+    /// with the first gone says a newer slot retired the first. And where
+    /// the slot needs no file by its id but says a log stands (`has_log`,
+    /// `MANIFEST_HAS_LOG`), a directory with no log file at all.
+    ///
     /// Under a cipher, where the slot says a `place`, the same of the file
     /// that is in and every file after it: with none of them there the log
     /// from the place on is gone. And where that file is the last, with
