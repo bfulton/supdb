@@ -1990,7 +1990,7 @@ impl Db {
                 },
                 &mut run_held,
             )?;
-            links.push(link);
+            links.push(link.map(|l| l.link));
             if let Some(e) = refused.take() {
                 return Err(crate::Error::from(e));
             }

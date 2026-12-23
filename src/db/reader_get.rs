@@ -3014,6 +3014,8 @@ impl Reader {
     /// count of keys, so this one is walked a page at a time, each page
     /// twice the last up to `SCAN_REST`: the keys walked past the end are
     /// fewer than twice the keys handed over and `RANGE_PAGE`.
+    /// In a store under a cipher the outermost is walked with rests
+    /// (`scan_below_rested`).
     #[inline(never)]
     pub(super) fn scan_below<F: FnMut(&[u8], &[u8])>(
         &self,
@@ -3023,9 +3025,9 @@ impl Reader {
         mut f: F,
     ) -> Result<usize> {
         self.note_read(true);
-        // Rests as `scan_rested` takes them: where this is the outermost
-        // read of a store under a cipher.
-        let rests = self.zcensus_begin(true) && self.slot.or(self.pin_slot).is_some();
+        if self.zcensus_begin(true) {
+            return self.scan_below_rested(from, &within, limit, &mut f);
+        }
         let mut page = RANGE_PAGE;
         let mut seen = 0usize;
         let mut next: Vec<u8> = from.to_vec();
@@ -3053,10 +3055,63 @@ impl Reader {
             if ended || n < want {
                 break;
             }
-            if rests {
+            // The least key above the last: the last with a zero after it.
+            next.clear();
+            next.extend_from_slice(&last);
+            next.push(0);
+            page = (page * 2).min(SCAN_REST);
+        }
+        Ok(seen)
+    }
+
+    /// `scan_below` as the outermost read of a store under a cipher: a
+    /// rest between its pages, as `scan_rested` takes them, and no page of
+    /// more keys than a rest's (`rest_keys`). A copy of its own, over calls
+    /// through a pointer, so that the walk of a store in the clear counts
+    /// no bytes.
+    #[cold]
+    #[inline(never)]
+    fn scan_below_rested(
+        &self,
+        from: &[u8],
+        within: &dyn Fn(&[u8]) -> bool,
+        limit: usize,
+        f: &mut dyn FnMut(&[u8], &[u8]),
+    ) -> Result<usize> {
+        let slot = self.slot.or(self.pin_slot);
+        let mut page = RANGE_PAGE;
+        let mut seen = 0usize;
+        let mut next: Vec<u8> = from.to_vec();
+        let mut last: Vec<u8> = Vec::new();
+        let mut gave = (0usize, 0u64);
+        while seen < limit {
+            let want = (limit - seen).min(page).min(self.rest_keys(&next, gave));
+            let (mut ended, mut first, mut kept, mut bytes) = (false, true, 0usize, 0u64);
+            let n = self.scan_body(&next, want, want, |k, v| {
+                if ended {
+                    return;
+                }
+                if first || last.as_slice() != k {
+                    if !within(k) {
+                        ended = true;
+                        return;
+                    }
+                    first = false;
+                    kept += 1;
+                    last.clear();
+                    last.extend_from_slice(k);
+                }
+                bytes += (k.len() + v.len()) as u64;
+                f(k, v)
+            })?;
+            seen += kept;
+            if ended || n < want {
+                break;
+            }
+            gave = (n, bytes);
+            if slot.is_some() {
                 self.read_rest();
             }
-            // The least key above the last: the last with a zero after it.
             next.clear();
             next.extend_from_slice(&last);
             next.push(0);
@@ -3113,6 +3168,13 @@ impl Reader {
         let entered = self.entered();
         self.note_read(true);
         self.zcensus_begin(true);
+        // Of a cursor made inside a read too, which rests once that read
+        // is over and copies its page whatever it is made inside.
+        let page = if attn_paged(self.attn.get()) {
+            self.rest_keys(from, (0, 0))
+        } else {
+            SCAN_REST
+        };
         let view = self.view();
         self.cursor_made();
         Cursor {
@@ -3123,6 +3185,7 @@ impl Reader {
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
             span: limit,
+            page,
             bufs: CursorBufs::take(),
             at: 0,
         }
@@ -3270,9 +3333,41 @@ impl Reader {
         }
     }
 
-    /// `scan` for a scan of more than `SCAN_REST` keys in a store under a
-    /// cipher: the same scan, over the one state and at the one commit
-    /// this read pinned, walked `SCAN_REST` keys at a time with a rest
+    /// The keys a scan or a cursor under a cipher walks from `at` before it
+    /// rests:
+    /// `SCAN_REST`, or as many as `SCAN_REST_BYTES` hold where that is
+    /// fewer, by the wider of two means: that of the records `at` lies
+    /// among, its partition's and the pieces' over it, and that of the walk
+    /// before, `gave`'s keys and bytes.
+    #[inline(never)]
+    pub(super) fn rest_keys(&self, at: &[u8], gave: (usize, u64)) -> usize {
+        let s = self.state();
+        let part = s.part_of(at);
+        let over = if s.parts == 0 {
+            &s.segs[..]
+        } else {
+            s.pieces_placed(part)
+        };
+        let (keys, bytes) = s.segs[..s.parts]
+            .get(part)
+            .into_iter()
+            .chain(over)
+            .fold((0, 0), |(n, b), g| (n + g.blob.keys(), b + g.file_bytes()));
+        let fit = |keys: usize, bytes: u64| {
+            (u128::from(SCAN_REST_BYTES) * keys as u128 / u128::from(bytes.max(1))) as usize
+        };
+        let mut most = SCAN_REST;
+        for (keys, bytes) in [(keys, bytes), gave] {
+            if keys != 0 {
+                most = most.min(fit(keys, bytes));
+            }
+        }
+        most.max(1)
+    }
+
+    /// `scan` for a scan of more keys than a rest's (`rest_keys`) in a store
+    /// under a cipher: the same scan, over the one state and at the one commit
+    /// this read pinned, walked `rest_keys` keys at a time with a rest
     /// between (`Slot::page`), each walk starting at the first key after
     /// the last the walk before it gave.
     ///
@@ -3296,10 +3391,13 @@ impl Reader {
         let mut seen = 0usize;
         let mut next: Vec<u8> = from.to_vec();
         let mut last: Vec<u8> = Vec::new();
+        // What the walk before gave, in keys and in bytes.
+        let mut gave = (0usize, 0u64);
         loop {
-            let want = (limit - seen).min(SCAN_REST);
+            let want = (limit - seen).min(self.rest_keys(&next, gave));
+            let mut bytes = 0u64;
             // Each walk advised by the scan's whole span, as the scan in
-            // one walk is: by its own, a walk of `SCAN_REST` keys, a scan of
+            // one walk is: by its own, a walk of so few keys, a scan of
             // the whole store read random under a cipher where the plain
             // store's read ahead.
             let n = self.scan_body(&next, want, limit, |k, v| {
@@ -3307,8 +3405,10 @@ impl Reader {
                     last.clear();
                     last.extend_from_slice(k);
                 }
+                bytes += (k.len() + v.len()) as u64;
                 f(k, v)
             })?;
+            gave = (n, bytes);
             seen += n;
             if n < want || seen >= limit {
                 return Ok(seen);
@@ -3334,7 +3434,7 @@ impl Reader {
         // The outermost scan of a store under a cipher is walked with
         // rests where it is long; a scan inside another read is lent what
         // that read is, and a rest of its own would be the other's.
-        if self.zcensus_begin(true) && limit > SCAN_REST {
+        if self.zcensus_begin(true) && limit > self.rest_keys(from, (0, 0)) {
             return self.scan_rested(from, limit, f);
         }
         self.scan_body(from, limit, limit, f)

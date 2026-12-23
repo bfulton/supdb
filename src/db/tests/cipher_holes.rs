@@ -413,3 +413,73 @@ fn a_store_an_old_look_appended_behind_a_hole_opens_to_what_it_held() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A log file of v0.1.0's form, which holds no link, standing where the
+/// slot names a link: the file the slot hands on to is of this layout, so
+/// one of the old form in its place is another history's, whatever bound
+/// the marker says, and applies nothing. So is one after a file that holds
+/// a link; after one that holds none it is the history's own.
+#[test]
+fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-old-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = vault::Vault::create(&dir, &vault::tests::cipher(9)).unwrap();
+    let v = held.vault();
+    v.unbounded();
+    let old = |id: u64, seq: u64| {
+        let (mut enc, wrapped) = v.log_begin_v2(id, WAL_CHAINED).unwrap();
+        let mut file = WAL_HEAD_SEALED_V2.to_vec();
+        file.push(WAL_CHAINED);
+        file.extend_from_slice(&id.to_le_bytes());
+        file.extend_from_slice(wrapped.bytes());
+        assert_eq!(file.len(), WAL_SEALED_LEN_V2);
+        let (mut frames, mut record) = (Vec::new(), Vec::new());
+        wal_frame(&mut frames, 0, seq, wal_seed(id), WAL_PUT, b"k", b"v");
+        wal_frame(&mut frames, 0, seq + 1, wal_seed(id), WAL_COMMIT, b"", b"");
+        enc.seal_into(file.len() as u64, &frames, &mut record)
+            .unwrap();
+        file.extend_from_slice(&record);
+        file
+    };
+    let walk = |id: u64, from: u64, link: &mut Option<After>| {
+        let mut applied = 0;
+        let r = Wal::replay_view(
+            &held.dir().join(format!("wal-{id:08}")),
+            &old(id, from),
+            id,
+            from,
+            from,
+            false,
+            link,
+            |_, _, _, _| applied += 1,
+            |next, _| Ok(next),
+        );
+        (r.map(|(next, _, _)| next), applied)
+    };
+    // As the slot leaves it for the file it hands on to.
+    let mut link = None;
+    Wal::link_from_slot(Some((4, [7; vault::TAG_LEN])), None, 4, &mut link).unwrap();
+    let e = walk(4, 10, &mut link).0.unwrap_err();
+    assert!(
+        e.to_string().contains("was not written after the history"),
+        "{e}"
+    );
+    // A store of v0.1.0's: a slot that names none, and one file after
+    // another.
+    let mut link = None;
+    let (next, applied) = walk(4, 10, &mut link);
+    assert_eq!((next.unwrap() > 10, applied), (true, 1));
+    let after = link.expect("the walk ends at a record");
+    assert!(!after.linked);
+    let (next, applied) = walk(5, 12, &mut link);
+    assert_eq!((next.unwrap() > 12, applied), (true, 1));
+    // And after a file that holds a link.
+    let mut link = Some(After {
+        linked: true,
+        ..after
+    });
+    walk(5, 12, &mut link).0.unwrap_err();
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
