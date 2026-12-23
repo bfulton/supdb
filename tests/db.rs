@@ -27814,6 +27814,10 @@ fn a_stopped_store_sleeps_past_the_reads_after_the_stop() {
             merge_plan_idle: plan,
             merge_chains: plan,
             publish_in_background: true,
+            // Under the controller, whose census has every scan of a store
+            // at rest wake the loop: with a form forced only the first wakes
+            // it, and it sleeps through the rest.
+            zpages: supdb::ZPages::Auto,
             ..common::options()
         };
         let (d, db, h) = a_stopped_store(&format!("stopped-{what}"), opts, false);
