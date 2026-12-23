@@ -16,11 +16,15 @@
 //   node web/cache.test.mjs
 
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
 import { decryptingFetcher, importKey } from "./crypt.mjs";
 import { s3RangeFetcher } from "./s3.mjs";
 import { SparseReader, fetchIntoOpfs } from "./supdb.mjs";
+
+const nodeFetch = globalThis.fetch;
 
 // ---- the storage ---------------------------------------------------------
 
@@ -1029,6 +1033,72 @@ for (const how of ["short", "offline", "refused", "full"]) {
     await rejects(c.ensure([[6 * ps, ps]]), "SupdbCacheStale");
     assert.equal(st.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
   }
+}
+
+// An object of S3's by any name reaches the server as that name, under a
+// signature of the path the server received: against a server that decodes
+// the path, and makes the signature again from what came.
+{
+  const plain = /^[A-Za-z0-9._~-]$/;
+  const encoded = (name) =>
+    [...Buffer.from(name)]
+      .map((b) => String.fromCharCode(b))
+      .map((c) => (c === "/" || plain.test(c) ? c : `%${Buffer.from(c, "latin1").toString("hex").toUpperCase()}`))
+      .join("");
+  const mac = (k, m) => createHmac("sha256", k).update(m).digest();
+  let got;
+  const server = createServer((req, res) => {
+    const name = decodeURIComponent(req.url);
+    const h = req.headers;
+    const [, id, day, region, signed, signature] =
+      /^AWS4-HMAC-SHA256 Credential=([^/]+)\/(\d+)\/([^/]+)\/s3\/aws4_request, SignedHeaders=(\S+), Signature=(\w+)$/.exec(
+        h.authorization,
+      );
+    const canonical = [
+      "GET",
+      encoded(name),
+      "",
+      ...signed.split(";").map((k) => `${k}:${h[k]}`),
+      "",
+      signed,
+      h["x-amz-content-sha256"],
+    ].join("\n");
+    const digest = createHash("sha256").update(canonical).digest("hex");
+    const scope = `${day}/${region}/s3/aws4_request`;
+    const k = ["s3", "aws4_request"].reduce(mac, mac(mac("AWS4secret", day), region));
+    const right = mac(k, ["AWS4-HMAC-SHA256", h["x-amz-date"], scope, digest].join("\n")).toString("hex");
+    got = { name, id, signed: right === signature };
+    res.writeHead(206, { "content-range": "bytes 0-2/3", "content-length": 3 });
+    res.end("abc");
+  });
+  await new Promise((go) => server.listen(0, "127.0.0.1", go));
+  const at = `http://127.0.0.1:${server.address().port}`;
+  const s3 = { region: "r", bucket: "b", accessKeyId: "id", secretAccessKey: "secret" };
+  globalThis.fetch = nodeFetch;
+  for (const [endpoint, under] of [
+    [at, ""],
+    [`${at}/`, ""],
+    [`${at}/store/v1`, "/store/v1"],
+    [`${at}/a%20st(o)re/`, "/a st(o)re"],
+  ]) {
+    for (const key of [..."?#%+!'()* /é", "a/b", "day=1/a b+c?x#y%20z", "a//b", "%2F", "日本", "-._~"].map((c) => `k${c}k`)) {
+      got = null;
+      const r = await s3RangeFetcher({ ...s3, endpoint, key })(0, 3);
+      assert.equal(r.total, 3);
+      assert.deepEqual(got, { name: `${under}/b/${key}`, id: "id", signed: true }, `${endpoint} ${key}`);
+    }
+  }
+  for (const key of ["a/../b", "./a", "a/.."]) {
+    assert.throws(() => s3RangeFetcher({ ...s3, endpoint: at, key }), /a URL cannot name b\//, key);
+  }
+  await new Promise((go) => server.close(go));
+  // Where the bucket is in the host's name.
+  globalThis.fetch = async (url) => {
+    got = url;
+    return new Response("abc", { status: 206, headers: { "content-range": "bytes 0-2/3" } });
+  };
+  await s3RangeFetcher({ ...s3, key: "a b/c?" })(0, 3);
+  assert.equal(got, "https://b.s3.r.amazonaws.com/a%20b/c%3F");
 }
 
 // An encrypted object under an open cache, replaced by one a chunk shorter
