@@ -468,6 +468,12 @@ impl AlignedWriter {
     /// started after. Idempotent.
     pub(super) fn join_helper(&mut self) -> std::io::Result<Option<HelperRow>> {
         self.helper_done = true;
+        self.hashed_so_far()
+    }
+
+    /// The section pieces hashed so far, by the helper, which is joined, or
+    /// by the writer.
+    fn hashed_so_far(&mut self) -> std::io::Result<Option<HelperRow>> {
         match self.helper.take() {
             Some(h) => match h.finish()? {
                 Some(row) => Ok(Some(row)),
@@ -702,14 +708,17 @@ impl AlignedWriter {
     }
 
     /// The output taken back to `at`, where the next byte is written:
-    /// the bytes from `at` that were still in the buffer, and where the
-    /// file ended. What the file holds from `at` to there stays readable
+    /// the bytes from `at` that were still in the buffer, where the file
+    /// ended, and the section's pieces hashed so far. What the file holds from `at` to there stays readable
     /// until a write reaches it (`SegmentWriter::hold_records`). The section
     /// started is forgotten, and the helper is joined, its failure the
     /// answer; one is started again where the file calls for it
     /// (`landed`), as it does at once where there was one, more bytes
     /// taking the place of those taken back.
-    pub(super) fn take_back(&mut self, at: u64) -> std::io::Result<(Vec<u8>, u64)> {
+    pub(super) fn take_back(
+        &mut self,
+        at: u64,
+    ) -> std::io::Result<(Vec<u8>, u64, Option<HelperRow>)> {
         debug_assert!(self.stream_src.is_none(), "a table's stream stays put");
         // `synced` is moved by the writer's own sync alone (`synced_all`),
         // never by the helper, whose count goes with it below. A writer
@@ -720,16 +729,14 @@ impl AlignedWriter {
         // written over; the bytes that are were synced by no count of the
         // writer's.
         debug_assert!(self.synced <= at, "what is written over was synced");
-        if let Some(h) = self.helper.take() {
-            h.finish()?;
-        }
+        let hashed = self.hashed_so_far()?;
         let ended = self.written;
         let keep = at.saturating_sub(ended) as usize;
         let tail = self.buf[keep..].to_vec();
         self.buf.truncate(keep);
         self.written = ended.min(at);
         self.section = None;
-        Ok((tail, ended))
+        Ok((tail, ended, hashed))
     }
 
     /// Bytes from the file's end to the next boundary: what the buffer
@@ -3196,7 +3203,7 @@ impl SegmentWriter {
         let from = self.section_at + flatindex::HEADER as u64;
         let recs = (self.pos - from) as usize;
         debug_assert_eq!(recs, self.recs_len, "the section is its records so far");
-        let (tail, ended) = self.out.take_back(self.section_at)?;
+        let (tail, ended, hashed) = self.out.take_back(self.section_at)?;
         self.mode = Some(Layout::RecordsHeld);
         self.staged = true;
         self.turns += 1;
@@ -3239,6 +3246,26 @@ impl SegmentWriter {
         self.held_recs
             .extend_from_slice(&tail[from.saturating_sub(tail_at) as usize..]);
         self.pos = to + self.held_recs.len() as u64;
+        // The pieces hashed as the records were written, or by the helper
+        // behind them, against what was read back: their sums go with the
+        // section's place, and the records are hashed anew where they lie
+        // next, which would make a page the file lost since a sound one.
+        // The header's piece and those nobody hashed are taken as the file
+        // has them, as a finish takes them (`row_for`).
+        if let Some(h) = hashed {
+            let piece = 1u64 << flatindex::PIECE_SHIFT;
+            for (at, crc) in (h.from..h.to).step_by(piece as usize).zip(&h.crcs) {
+                let Some(a) = at.checked_sub(from) else {
+                    continue;
+                };
+                let was = self.held_recs.get(a as usize..(a + piece) as usize);
+                if was.is_none_or(|b| crc32(b) != *crc) {
+                    return Err(err(
+                        "segment writer: the file no longer holds the records written to it",
+                    ));
+                }
+            }
+        }
         debug_assert_eq!(self.held_recs.len(), self.recs_len);
         debug_assert_eq!(self.pending_len, 0);
         Ok(())

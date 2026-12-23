@@ -2013,10 +2013,12 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// inputs have, and half an output, `limit` bytes, at the most.
 ///
 /// It leaves out inputs with no block whose runs join into runs a block
-/// takes: the output's records are held then, a key and an extent each,
-/// about three megabytes of a full partition of eight hundred bytes a key.
-/// Nothing known before the merge tells such inputs from those of any
-/// shuffled load, whose merges hold nothing.
+/// takes: the output's records are held then, with every run still inline
+/// among them. Where all join that is a key and an extent each, about three
+/// megabytes of a full partition of eight hundred bytes a key; where some
+/// join and the others stay inline, half an output at the most. Nothing
+/// known before the merge tells such inputs from those of any shuffled
+/// load, whose merges hold nothing.
 #[cold]
 #[inline(never)]
 pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize) -> u64 {

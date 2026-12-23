@@ -410,6 +410,60 @@ fn a_turn_hears_the_helper_and_starts_another() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The records a turn reads back are held to what was hashed as they were
+/// written, by the writer or by its helper: a page of them that the file
+/// lost since is refused, and not hashed anew as it is.
+#[test]
+fn a_turn_refuses_records_the_file_no_longer_holds() {
+    use std::os::unix::fs::FileExt;
+    let dir = fresh("held-part-lost");
+    let rows = rows(6000, |i| vec![if i < 4000 { 100 } else { 1000 }]);
+    for (ahead, lost) in [(0, false), (0, true), (32 << 10, false), (32 << 10, true)] {
+        let what = format!("a sync ahead of {ahead}, a page lost: {lost}");
+        let path = dir.join("seg.sup");
+        let o = SegmentOptions {
+            sync_ahead: ahead,
+            ..small()
+        };
+        let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
+        write(&mut w, &rows[..4000].to_vec()).unwrap();
+        let at = 96 << 10;
+        assert!(
+            w.0.turns == 0 && w.0.out.file_written() > 2 * at,
+            "{what}: premise: the records are on the file"
+        );
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while let Some(h) = &w.0.out.helper {
+            if h.shared.hashed_to.load(AtomicOrdering::Acquire) > 2 * at {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "{what}: premise: the helper hashed the page"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if lost {
+            // What a writeback that failed leaves once the page is dropped.
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all_at(&[0; 4096], at).unwrap();
+        }
+        let mut turned = Ok(());
+        for r in rows[4000..].chunks(1) {
+            turned = write(&mut w, &r.to_vec());
+            if turned.is_err() || w.0.turns > 0 {
+                break;
+            }
+        }
+        assert_eq!(w.0.turns, 1, "{what}: premise: the writer turned");
+        assert_eq!(turned.is_err(), lost, "{what}: {turned:?}");
+        if lost {
+            assert!(w.finish().is_err(), "{what}: the file finished");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store's seals and merges hold the smaller part too, whatever its keys
 /// hold: eight values each of an append at a time, which no input of the
 /// first merges has a block for; one value of a kilobyte; and a key of
