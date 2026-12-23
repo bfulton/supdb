@@ -1642,6 +1642,7 @@ mod tests {
         ]);
         let mut bounded = row(&[
             ("supdb", Durable, w, q, 10_000, 3.0),
+            ("supdb-cache256", Durable, w, q, 10_000, 3.0),
             ("rocksdb-tuned", Durable, w, q, 10_000, 9.0),
             ("rocksdb-tuned-lz4", Durable, w, q, 10_000, 1.0),
         ]);
