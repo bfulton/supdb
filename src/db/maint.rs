@@ -1170,7 +1170,7 @@ impl Maint {
         retiring_wals: Vec<RetiringWal>,
         manifest_seq: u64,
         slot: SlotChoice,
-        needs_log: u64,
+        (needs_log, has_log): (u64, bool),
     ) -> Result<Maint> {
         let dir_held = vault::hold_dir(dir)?;
         let helper_dir = if r.opts.manifest_pending {
@@ -1215,6 +1215,7 @@ impl Maint {
             slot_unsynced: false,
             retiring_wals,
             needs_log,
+            has_log,
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             compacting: Vec::new(),
@@ -2080,12 +2081,7 @@ impl Maint {
                     .load(AtomicOrdering::Acquire)
                     .is_null()
             {
-                let id = old
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_prefix("wal-"))
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .unwrap_or(0);
+                let id = Db::wal_id_of(&old).unwrap_or(0);
                 let spare = Db::spare_path(&self.dir, id);
                 if vault::rename(&old, &spare).is_ok() {
                     self.shared.offer_spare(spare);
@@ -3236,7 +3232,7 @@ impl Maint {
     /// a promotion that fails before its publish leaves the store as it
     /// stood, its links taken back (`unlink_promoted`), and is not made
     /// again at once (`promotion_failed`). A link refused for good
-    /// (`takes_no_link`) is no failure: the merge does without one.
+    /// (`Linked::NoLinks`) is no failure: the merge does without one.
     pub(super) fn apply_promotion(
         &mut self,
         inputs: Vec<String>,
@@ -3283,14 +3279,19 @@ impl Maint {
     }
 
     /// `old` linked under `new` in the store's directory.
-    fn link_name(&self, old: &str, new: &str) -> Result<()> {
+    fn link_name(&self, old: &str, new: &str) -> Result<vault::Linked> {
         #[cfg(test)]
         {
             let (refused, asked) = &self.shared.refuse_links;
             let code = refused.load(AtomicOrdering::Acquire);
             if code != 0 {
                 asked.fetch_add(1, AtomicOrdering::AcqRel);
-                return Err(std::io::Error::from_raw_os_error(code));
+                let e = std::io::Error::from_raw_os_error(code);
+                return if vault::takes_no_link(&e) {
+                    Ok(vault::Linked::NoLinks(e))
+                } else {
+                    Err(e)
+                };
             }
         }
         vault::hard_link(self.dir.join(old), self.dir.join(new))
@@ -3309,8 +3310,10 @@ impl Maint {
         let mut segs = self.segs().to_vec();
         for (si, old, new) in named {
             let si = *si;
-            self.link_name(old, new)
-                .inspect_err(|e| *no_links = takes_no_link(e))?;
+            if let vault::Linked::NoLinks(e) = self.link_name(old, new)? {
+                *no_links = true;
+                return Err(e);
+            }
             *linked += 1;
             // A segment is immutable once open, so the promoted one is
             // opened again under its new name: the partition's fences and
@@ -3574,13 +3577,21 @@ impl Maint {
             );
         }
         let needs_log = self.slot_needs_log(&[], covered);
+        // The slot says a log stands (`MANIFEST_HAS_LOG`). Where the slot
+        // this life took did not, the live file's name may be behind no
+        // barrier yet, so one comes first, once.
+        if !self.has_log {
+            vault::sync_dir(&self.dir).map_err(|e| self.slot_failed(e))?;
+            self.has_log = true;
+        }
+        let says = self.parts_say() | MANIFEST_HAS_LOG;
         let f = manifest_write_slot_unsynced(
             &self.dir,
             to,
             self.manifest_seq,
             covered,
             needs_log,
-            self.parts_clean(),
+            says,
             names,
             pending,
             tear,
@@ -3771,7 +3782,7 @@ impl Maint {
             1,
             self.covered_seq,
             0,
-            self.parts_clean(),
+            self.parts_say(),
             &names,
             &[],
             false,

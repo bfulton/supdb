@@ -21,21 +21,51 @@ let reader = null;
 let handle = null;
 let cache = null;
 
+// The body of `url`, whole. An answer that is no success is the server's
+// words about the request, and never the object's bytes.
+async function fetchWhole(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`supdb: ${url} answered ${res.status}`);
+  return res.arrayBuffer();
+}
+
+// What an open holds, given back: its files in OPFS are its alone until
+// then.
+function close() {
+  if (reader) reader.close();
+  if (handle) handle.close();
+  if (cache) cache.close();
+  reader = null;
+  handle = null;
+  cache = null;
+  return true;
+}
+
+// An open and a close run one at a time, in the order they came: a close
+// that came while an open was fetching closes what that open made. An open
+// closes what stands first, and closes what it made where it fails.
+let turn = Promise.resolve();
+function inTurn(f) {
+  const done = turn.then(f);
+  turn = done.catch(() => {});
+  return done;
+}
+
 // `key`, for an encrypted object (`crypt.mjs`): its AES key, as raw bytes or
 // as a CryptoKey, which crosses a `postMessage` whole. Every source then
 // reads the object's plaintext, decrypted where it is fetched. `context`, a
 // string or bytes, is the name the writer bound the object to, where it
-// bound one (`encrypt_for`).
-async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, probeBytes, directory, key, context }) {
-  const wasmBytes = await (await fetch(wasmUrl)).arrayBuffer();
+// bound one (`encrypt_for`). `versions` is `httpRangeFetcher`'s.
+async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, probeBytes, directory, key, context, versions }) {
+  const wasmBytes = await fetchWhole(wasmUrl);
   const k = key == null ? null : key instanceof CryptoKey ? key : await importKey(key);
   const sealed = { context };
   const ranged = () => {
-    const stored = httpRangeFetcher(indexUrl);
+    const stored = httpRangeFetcher(indexUrl, {}, { versions });
     return k ? decryptingFetcher(stored, k, sealed) : stored;
   };
   if (source === "memory") {
-    let bytes = new Uint8Array(await (await fetch(indexUrl)).arrayBuffer());
+    let bytes = new Uint8Array(await fetchWhole(indexUrl));
     if (k) bytes = await decryptObject(bytes, k, sealed);
     reader = await openMemory(wasmBytes, bytes);
     return { source: "memory", keys: reader.keys };
@@ -99,7 +129,17 @@ function fnv32(values) {
 const plain = (rows) => rows.map(({ key, count }) => ({ key, count }));
 
 const ops = {
-  open,
+  open: (args) =>
+    inTurn(async () => {
+      close();
+      try {
+        return await open(args);
+      } catch (e) {
+        close();
+        throw e;
+      }
+    }),
+  close: () => inTurn(close),
   keys: () => reader.keys,
   indexBytes: () => reader.indexBytes,
   generation: () => reader.generation,
@@ -143,24 +183,29 @@ const ops = {
       budgetBytes: cache.budgetBytes,
       residentBytes: cache.residentBytes,
     },
-  close: () => {
-    if (reader) reader.close();
-    if (handle) handle.close();
-    if (cache) cache.close();
-    reader = null;
-    handle = null;
-    cache = null;
-    return true;
-  },
 };
+
+// A failure as an answer: `error`, a string of its words and its stack,
+// and its `name`, `message` and `kind` ("Damaged", "Refused", ...), by which
+// a page tells a stale cache from a small budget from a damaged object. An
+// engine's `stack` may hold the frames alone, so the words are put before it
+// where it does not begin with them.
+function failed(id, err) {
+  const { name, message, kind, stack = "" } = err instanceof Error ? err : new Error(String(err));
+  const words = `${name}: ${message}`;
+  return { id, error: stack.startsWith(words) ? stack : `${words}\n${stack}`, name, message, kind };
+}
 
 self.onmessage = async (e) => {
   const { id, op, args } = e.data;
   try {
     const fn = ops[op];
     if (!fn) throw new Error(`supdb worker: no operation ${op}`);
+    if (!reader && !["open", "close", "cacheStats"].includes(op)) {
+      throw new Error(`supdb worker: ${op} with no object open`);
+    }
     self.postMessage({ id, ok: await fn(args ?? {}) });
   } catch (err) {
-    self.postMessage({ id, error: String(err && err.stack ? err.stack : err) });
+    self.postMessage(failed(id, err));
   }
 };

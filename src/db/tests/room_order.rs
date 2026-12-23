@@ -140,36 +140,28 @@ fn a_reading_begins_after_every_ask() {
 
 /// The pair without its fences (`Room::ordered_in`): the holder's
 /// release of the order is a store its load of the ask may pass, and
-/// the asker's ask one its try of the order may pass. On x86-64 every
-/// lock operation is a full barrier and the outcome cannot show; on
-/// arm64 the holder's load passed its release of the order on Apple's
-/// processors, where the lock's release is not followed by the order
-/// an acquiring load after a release store has (Linux's futex lock
-/// gives back with a releasing exchange, which ARMv8 orders before the
-/// load). Rounds until one shows it, or until twenty times
-/// `WINDOW_FLOOR` have reached the window, the outcome asked for on
-/// Apple's alone; its line read elsewhere.
+/// the asker's ask one its try of the order may pass. Compiled where the
+/// processors show it: on Apple's, where the holder's load passes its
+/// release of the order, a thousandth of the rounds miss. On x86-64
+/// every lock operation is a full barrier, and Linux's futex lock gives
+/// back with a releasing exchange, which ARMv8 orders before the load,
+/// so there a run of it could show nothing, whatever the engine did; nor
+/// is it asked for under an emulator or an instrumentation, whose own work
+/// between the store and the load hides it. Rounds until one shows it, or
+/// until twenty times `WINDOW_FLOOR` have reached the window.
+#[cfg(all(
+    not(any(supdb_emulated, supdb_cover, supdb_tsan)),
+    target_arch = "aarch64",
+    target_os = "macos"
+))]
 #[test]
 fn a_reading_and_an_ask_without_the_fences_can_miss_each_other() {
     let _alone = crate::db::spin_alone();
     let all = room_rounds::<false>(20 * WINDOW_FLOOR);
     litmus_line(&format!(
-        "room order bare: {} rounds, {} missed, {} with an ask left to the holder, {} in the window{}",
-        all.rounds,
-        all.missed,
-        all.left,
-        all.window,
-        if cfg!(target_arch = "x86_64") {
-            " (x86-64 cannot show it: its lock operations are full barriers)"
-        } else {
-            ""
-        }
+        "room order bare: {} rounds, {} missed, {} with an ask left to the holder, {} in the window",
+        all.rounds, all.missed, all.left, all.window,
     ));
-    #[cfg(all(
-        not(any(supdb_emulated, supdb_cover)),
-        target_arch = "aarch64",
-        target_os = "macos"
-    ))]
     assert!(
         all.missed > 0,
         "the processors never showed the pair's outcome"

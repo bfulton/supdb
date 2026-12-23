@@ -1064,7 +1064,7 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
 pub(super) struct SyncHelper {
     pub(super) jobs: Option<std::sync::mpsc::Sender<SyncJob>>,
     pub(super) done: std::sync::mpsc::Receiver<std::io::Result<()>>,
-    pub(super) thread: Option<HelperThread>,
+    pub(super) thread: Option<SyncThread>,
     /// Where the system refused the thread: the directory it would have
     /// synced and the end its outcomes are sent by, each sync made by the
     /// caller as it hands it over, behind the seal's fsync instead of
@@ -1072,8 +1072,8 @@ pub(super) struct SyncHelper {
     pub(super) refused: Option<SyncHere>,
 }
 
-/// The helper's thread, whose answers go by its channel.
-type HelperThread = std::thread::JoinHandle<()>;
+/// The thread of a `SyncHelper`.
+type SyncThread = std::thread::JoinHandle<()>;
 
 /// What `SyncHelper::refused` holds.
 type SyncHere = (
@@ -1102,7 +1102,7 @@ impl SyncHelper {
     /// `spawn`, the thread asked for by `ask`, which a test refuses.
     pub(super) fn spawn_by(
         dir: vault::HeldDir,
-        ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<HelperThread>,
+        ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<SyncThread>,
     ) -> SyncHelper {
         let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
         let (tx, done) = std::sync::mpsc::channel();
@@ -1216,24 +1216,8 @@ pub(super) enum Promotion {
     /// Not made, for a reason of these segments' own.
     Left,
     /// Not made, a link refused as the filesystem refuses every one
-    /// (`takes_no_link`).
+    /// (`vault::takes_no_link`).
     NoLinks,
-}
-
-/// Whether a link's refusal says the filesystem, or the file, takes none
-/// at all, so that the same link asked again is refused again.
-#[cold]
-#[inline(never)]
-pub(super) fn takes_no_link(e: &std::io::Error) -> bool {
-    let never = [
-        libc::EPERM,
-        libc::EOPNOTSUPP,
-        libc::ENOTSUP,
-        libc::ENOSYS,
-        libc::EMLINK,
-        libc::EXDEV,
-    ];
-    e.raw_os_error().is_some_and(|c| never.contains(&c))
 }
 
 /// A merge, or a promotion, that failed and may be made yet: its inputs,
@@ -1346,6 +1330,9 @@ pub(super) struct Maint {
     /// taken leave as another file's: the open refused a store the engine
     /// wrote (seed 20010071 under a cipher).
     pub(super) needs_log: u64,
+    /// Whether the store's slots say a log stands (`MANIFEST_HAS_LOG`): the
+    /// live file's name is behind a directory barrier.
+    pub(super) has_log: bool,
     /// The WAL sequence every live segment covers between them: the live
     /// set's bound, raised when a seal's segments are published to readers
     /// and persisted by the manifest once they are durable, so for the

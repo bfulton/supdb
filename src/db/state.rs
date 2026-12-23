@@ -778,6 +778,9 @@ pub(super) struct Shared {
     /// as it panics.
     #[cfg(test)]
     pub(super) panics: std::sync::atomic::AtomicU8,
+    /// The store's directory refused a run's link for good: its next runs
+    /// are copied with none asked (`Db::name_run`).
+    pub(super) no_links: std::sync::atomic::AtomicBool,
     /// A test's: the error a promotion's links are refused with from here
     /// on, zero for none, and how many were asked for since.
     #[cfg(test)]

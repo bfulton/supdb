@@ -301,7 +301,7 @@ written.
 
 `count` answers without handing over a value. Where a caller knows every
 value has one width, `count_fixed` answers by arithmetic on the records, and
-claims a count only when two independent quantities agree.
+claims only a count the records themselves state.
 
 A scan seeks to its first key in each source and merges them. Two structures
 make that cheap:
@@ -518,10 +518,9 @@ leaves a state the open understands.
   an append and a sync of the run's file. The batch is durable whole, or its
   frames fail their check and replay stops before it.
 - **A seal** writes its segment under a temporary name, renames it,
-  publishes it to readers, syncs it, and only then is a manifest written
-  that names it. A crash before the manifest leaves a file no manifest names
-  beside a log that still holds its writes: the open removes the one and
-  replays the other.
+  publishes it, syncs it, and only then writes a manifest that names it. A
+  crash before the manifest leaves a file no manifest names beside a log
+  that holds its writes: the open removes one and replays the other.
 - **A manifest** is written into whichever slot does not hold the newest
   manifest known durable, and synced. A crash tears at most that slot, and
   the open takes the other.
@@ -530,18 +529,19 @@ leaves a state the open understands.
 
 An open takes the lock and the newest valid slot, and checks the format
 version and then the slot against the directory before it removes or writes
-anything. Where the slot cannot be the store, it refuses and leaves every
-file as found. Then it removes what the manifest does not name, and replays
-the log and the runs of ordered ingest as one history past the manifest's
-sequence. It reads them from the device, since the page cache keeps
-what a failed writeback lost, and under `SyncPolicy::Always` syncs them.
+anything. Where the slot cannot be the store, it refuses, every file
+left as found. Then it removes what the manifest does not name, and replays
+log and runs as one history past the manifest's sequence, under a cipher
+from the place the slot names. It reads them from the device, since the page
+cache keeps what a failed writeback lost, and under `SyncPolicy::Always`
+syncs them.
 
 A commit that returns `Err` has committed none of its batch, unless what
-failed is a sync, after which the device's bytes are unknown. Such a failure
-is kept, never retried. Linux reports a writeback error
-once and marks the pages clean, so a second sync would answer `Ok` over
-bytes never written. A failed sync, a failed seal, and a write
-that cannot be put back are kept (`Db::lost`): no manifest is written
+failed is a sync, after which what the device holds is not known. Such a
+failure is kept, never retried. Linux reports a writeback error once and
+marks the pages clean, so a second sync would answer `Ok` over bytes never
+written. A failed sync, a failed seal, and a write that cannot be put back
+are kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
 first until a reopen; reads go on.
 
@@ -628,7 +628,7 @@ There are three ways to keep data under a key:
   (`crypt::KeyWrap`), and file names are sealed too. The store decrypts a
   chunk into its own cache where it is first read. A caller that keeps the
   store's mark (`CipherMark`) and hands it back to the open has a store
-  taken back to an earlier copy refused.
+  taken back to before the mark refused.
 
 Two rules keep the third apart from the rest. The **door**: every file,
 mapping, advice, sync and `/proc` read in the library goes through seven

@@ -232,6 +232,17 @@ fn err(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
 
+/// What a walk taken a page at a time answers where a whole page of keys
+/// was counted and none handed over: the next page starts above the last
+/// key handed, so with none there is nowhere to go on from. A partition
+/// that holds keys with no value under a slot that says it holds none
+/// (`MANIFEST_CLEAN`) is the one that counts so.
+#[cold]
+#[inline(never)]
+fn page_of_no_values() -> std::io::Error {
+    err("a page of keys with no value, in a partition said to hold none")
+}
+
 /// A call refused as asked (`ErrorKind::Refused`): the caller's to change,
 /// with nothing wrong with the store's bytes.
 fn misuse(msg: &str) -> std::io::Error {
@@ -468,15 +479,16 @@ fn checkpoint_file(from: &Path, to: &Path, name: &str, required: bool) -> Result
     let missing = |e: &std::io::Error| !required && e.kind() == std::io::ErrorKind::NotFound;
     let standing = |e: &std::io::Error| !required && e.kind() == std::io::ErrorKind::AlreadyExists;
     match vault::hard_link(&src, &dst) {
-        Ok(()) => return Ok(()),
+        Ok(vault::Linked::Made) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return if required { Err(e) } else { Ok(()) };
         }
         Err(e) if standing(&e) => return Ok(()),
         // Never copied over: the name may be a link to a live store's file.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
-        // Another filesystem, or one with no links: copied below.
-        Err(_) => {}
+        // Another filesystem, one with no links, or a link that failed:
+        // copied below.
+        Ok(vault::Linked::NoLinks(_)) | Err(_) => {}
     }
     // Copied and synced through the handle that wrote the copy
     // (`vault::copy_synced`): a description opened after the writes is not

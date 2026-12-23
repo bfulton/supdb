@@ -523,15 +523,28 @@ tests/data/cost-entries.txt	Db::drop_forms	0	1	a test seam of the writer's forms
 tests/data/cost-entries.txt	Db::forget_forms_unretracted	0	1	a test seam of the writer's forms, which was `Reader`'s while a Db lent its Reader mutably, at no key, entry, block or step of an operation
 tests/data/couplings.txt	src/db.rs vault::plain_name code	0	1	the manifest parse holds each name to the door's plain-name test before it is joined to the store's directory, so a slot cannot name a file outside the store
 tests/data/couplings.txt	src/db/onefile.rs vault::plain_name code	0	1	the one-file store's table of extents holds each name the same way before it is joined to the store's directory
+tests/data/cost-entries.txt	Reader::release_shared_writes	0	1	a test seam (testing) that lifts the hold of the handles' writes from a handle's thread (tests/shared.rs, a freeze that waits for a held write), at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Reader::shared_grace_waits	0	1	a test seam (testing) that says a freeze waits for a handle's write in flight (tests/shared.rs), at no key, entry, block or step of an operation
+tests/data/couplings.txt	src/db.rs envelope test	9	10	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
+tests/data/couplings.txt	src/db.rs pager code	41	43	a caller's handle under a cipher counts itself in and out of the cache's users, so that the cache's evictor runs until the last one goes
+tests/data/couplings.txt	src/db.rs pager test	33	44	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
+tests/data/couplings.txt	src/db.rs sealed log/manifest test	2	14	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
+tests/data/couplings.txt	src/db.rs vault/pager method test	0	2	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
+tests/data/couplings.txt	src/db.rs vault::TAG_LEN test	1	16	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
+tests/data/couplings.txt	src/db.rs vault::Vault test	0	3	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
+tests/data/couplings.txt	src/db.rs vault::under test	3	8	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
+tests/data/couplings.txt	src/db/pager.rs path out of the encryption modules test	0	2	the test of a locked cache counts its mapping's resident bytes by the blocks module's count (blocks::resident_of)
+tests/data/couplings.txt	src/db/vault.rs log record test	32	36	a test's seam that begins a log file in the sealed form with no link
 tests/data/door.txt	thread src/db/vault.rs *	1	2	a writer of a cipher store's marker tries the directory's lock for a bounded time, asleep between its tries, where it waited for good on whoever held it
 tests/data/door.txt	allow src/db.rs checkpoint_claim	0	1	a checkpoint's directory is claimed by one call, which makes it or takes over what a crash left there: the caller's destination, which is no store's file, by the system's own calls
 tests/data/unreached.txt	src/db.rs impl Db::fn zpages_settle	0	16	the lines Db::zpages_settle_with held, moved with its body into the one function that called it
-tests/data/cost-entries.txt	Reader::release_shared_writes	0	1	a test seam (testing) that lifts the hold of the handles' writes from a handle's thread (tests/shared.rs, a freeze that waits for a held write), at no key, entry, block or step of an operation
-tests/data/cost-entries.txt	Reader::shared_grace_waits	0	1	a test seam (testing) that says a freeze waits for a handle's write in flight (tests/shared.rs), at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::hold_ahead	0	1	a test seam (testing) that keeps a builder ahead waiting with the forms it has built in hand (tests/settle.rs, src/db/tests/race_held.rs), at no key, entry, block or step of an operation
 tests/data/couplings.txt	src/db.rs cipher test	55	63	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs crypt test	26	30	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs vault::tests test	20	22	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+tests/data/couplings.txt	src/db.rs cipher test	63	87	tests of the encryption beside the engine: a handle past its store, a refused evictor, walks over a page that hands nothing over, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link, the sealed log's place
+tests/data/couplings.txt	src/db.rs crypt test	30	44	tests of the encryption beside the engine: a handle past its store, a refused evictor, walks over a page that hands nothing over, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link, the sealed log's place
+tests/data/couplings.txt	src/db.rs vault::tests test	22	33	tests of the encryption beside the engine: a handle past its store, a refused evictor, walks over a page that hands nothing over, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link, the sealed log's place
 tests/data/couplings.txt	src/db.rs unlent/unlend code	27	29	a failed merge's outputs and a failed promotion's names are removed on the segment work's thread, each a file's work done holding nothing of the cache
 tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	200	216	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/couplings.txt	src/db/vault.rs kind of form file test	10	12	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
@@ -541,12 +554,29 @@ tests/data/cost-entries.txt	Reader::form_bounds	0	1	a test seam that reads the b
 tests/data/cost-entries.txt	Reader::cache_page	0	1	a test seam: the page budget the block cache's room is reckoned from, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::hold_upkeep_unwanted	0	1	a test seam that holds a pass of the upkeep thread until the writer asks for its upkeep back, read by tests/db.rs, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Reader::build_kinds	0	1	a test seam that reads the forms a handle built by kind and the ones it shed, read by tests/db.rs, at no key, entry, block or step of an operation
-tests/data/couplings.txt	src/db.rs vault (field or module word) code	9	10	the child's drop leaks the parent's vault: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
-tests/data/couplings.txt	src/db.rs vault::hold_registered code	0	1	the door's lists held across a fork: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
-tests/data/couplings.txt	src/db.rs vault::Registered code	0	1	the door's lists held across a fork: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
-tests/data/couplings.txt	src/db.rs vault::under code	8	9	an open takes an ordered index from the device in a store in the clear alone: under a cipher its envelope is synced, and each chunk held to its tag
-tests/data/couplings.txt	src/db.rs vault::copy_synced test	0	2	a checkpoint's copy is made under a new name alone: the test calls the door's copy
-tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix code	3	4	the temp name a held file is copied under is a seal's, which an open sweeps
-tests/data/couplings.txt	src/db/vault.rs passes( code	27	28	an open takes a file from the device by its envelope, or by itself where the store keeps it as it is
-tests/data/couplings.txt	src/db/vault.rs path out of the encryption modules code	4	7	a forked child draws no nonce of its parent's: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
+tests/data/unreached.txt	src/blob.rs impl<B:Bytes>SparseBlob<B>::fn checked	0	1	the line that was `verify_span`'s, whose place the function took: a checksum row shorter than the pieces the open counted in it
+tests/data/couplings.txt	src/db.rs vault::Link test	0	4	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+tests/data/couplings.txt	src/db.rs vault::NO_LINK code	0	2	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
+tests/data/couplings.txt	src/db.rs vault::OLD_FORM test	0	9	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+tests/data/couplings.txt	src/db.rs vault::Place code	0	11	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
+tests/data/couplings.txt	src/db.rs vault::Place test	0	6	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+tests/data/couplings.txt	src/db.rs vault::under code	8	13	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
+tests/data/couplings.txt	src/db/vault.rs log record code	27	28	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there, the writer notes it at each freeze and a refusal names it
+tests/data/couplings.txt	src/db.rs vault::copy_synced code	1	2	the copy a run's segment is made by where links are refused, its bytes and its sync through the one description that wrote them (vault::copy_synced), in a store in the clear
+tests/data/unreached.txt	src/db/vault.rs fn link	0	7	the lines of vault::hard_link no test reaches, whose body moved into the function that makes the link, under the one that tells a refusal for good from a failure
+tests/data/couplings.txt	src/db.rs cipher code	30	35	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
+tests/data/couplings.txt	src/db.rs vault (field or module word) code	9	10	a run's table is built in memory under a cipher, whose files are the vault's, and on a file of its own in the clear
+tests/data/couplings.txt	src/db.rs vault/pager method code	28	29	the mark a caller holds of a store under a cipher (CipherMark): the store id the vault holds, beside the durable sequence
+tests/data/couplings.txt	src/db.rs vault::LOOK_TOOK test	4	6	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+tests/data/couplings.txt	src/db.rs vault::NO_LINK test	0	1	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+tests/data/couplings.txt	src/db.rs vault::Registered code	0	1	the lists a fork is held across, the vaults' register among them (forked)
+tests/data/couplings.txt	src/db.rs vault::copy_synced test	0	2	the copy a run's segment is made by where links are refused, held to a name nothing stands at
+tests/data/couplings.txt	src/db.rs vault::from_device code	0	2	what an open is to believe is taken from the device before it is read (vault::from_device): the page cache may hold bytes a failed sync dropped
+tests/data/couplings.txt	src/db.rs vault::hold_registered code	0	1	the lists a fork is held across, the vaults' register among them (forked)
+tests/data/couplings.txt	src/db.rs vault::sync_made code	0	1	the directories a creation makes are asked after and made durable by the door's calls, which say what the filesystem lacks
+tests/data/couplings.txt	src/db.rs vault::try_exists code	0	1	the directories a creation makes are asked after and made durable by the door's calls, which say what the filesystem lacks
+tests/data/couplings.txt	src/db/pager.rs path out of the encryption modules code	0	2	the process's one count of its forks (db::forked)
+tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix code	3	4	the temp name a file whose pages an open cannot give back is copied through
+tests/data/couplings.txt	src/db/vault.rs passes( code	27	28	a link of two names of one store is made where both are the directory's own or both the vault's
+tests/data/couplings.txt	src/db/vault.rs path out of the encryption modules code	4	7	the marker is written over under the store's lock (StoreLock)
 tests/data/couplings.txt	src/db.rs vault::MARKER code	1	2	a creation's names removed so that every step reads as unfinished: under a cipher its marker says so

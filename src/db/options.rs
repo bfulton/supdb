@@ -24,7 +24,8 @@ pub enum Encryption {
     /// `Db::create` encrypts the directory before it writes anything, and
     /// refuses where the directory cannot be encrypted; `Db::open` holds
     /// the directory to the key, and refuses a directory that is not
-    /// encrypted under it.
+    /// encrypted under it. The kernel holds the key from then until
+    /// `dirkey::lock` gives it up, past the store's close.
     Kernel(dirkey::DirKey),
     /// Everything the store writes to its directory sealed under a cipher
     /// of the caller's (`vault`): the segments, the log, the manifest, and
@@ -187,7 +188,9 @@ pub struct Options {
     /// the kernel's encryption of its directory, or under a cipher the
     /// caller supplies (`Encryption`). One of the three, and the choice is
     /// the store's for its life: `Db::open` refuses a store that is not
-    /// kept the way it is asked to open it.
+    /// kept the way it is asked to open it. The one exception is a store
+    /// under the kernel's encryption opened with `Encryption::None`, which
+    /// opens for as long as the kernel holds its key (`dirkey`).
     pub encryption: Encryption,
     /// Memtable bytes that seal it at the next commit, 32 MiB by default.
     /// It is the floor: the seal grows with the store, to the store's size over
@@ -4542,6 +4545,15 @@ pub(super) const RUN_NOTE_BYTES: usize = 32;
 /// note was on the device (`Db::run_refusals`), and its start read by the
 /// copy's.
 pub(super) const RUN_NOTE_COPY: usize = 3072;
+/// Where a run's file says a sync of it returned, in a sector of the
+/// superblock page of its own between the note's two: a magic, the run's
+/// start and the CRC of the two, written behind the first sync that covered
+/// a commit of the run (`SegmentWriter::say_synced`). A marker names the
+/// syncs before its own batch, so a run of one commit has none that names
+/// its sync, and this is what says its note was on the device
+/// (`RunWalk::names_a_sync`). It reaches the device with the next sync.
+pub(super) const RUN_SYNCED_OFF: usize = 2560;
+pub(super) const RUN_SYNCED_MAGIC: u64 = 0x5355_5044_5255_5359;
 
 /// Where a merge's output says it is one: in the run note's place, under
 /// a magic of its own, with the sequence the output covers, which its

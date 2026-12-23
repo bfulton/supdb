@@ -411,10 +411,13 @@ impl Reader {
         // The answer is the cipher's (`paged_begin`): whether this is the
         // outermost read of a store under one, which a scan asks so as to
         // walk with rests where it is long. Behind the same two bytes, so
-        // a store under none is asked nothing more than it was.
-        self.attn.get() != 0
-            && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW)
-            && self.begin_slow(scan)
+        // a store under none is asked nothing more than it was; and never
+        // yes in a build without the cipher, so that a scan there holds no
+        // arm for it, whose call alone cost a scan nine instructions of
+        // moves about its registers.
+        let slow = self.attn.get() != 0
+            && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW);
+        slow && self.begin_slow(scan) && cfg!(feature = "cipher")
     }
 
     /// The slow half of an operation's start: the cipher's, whose answer
@@ -1512,8 +1515,13 @@ impl Reader {
     /// live partition does. A partition that does is one an open found
     /// (`Seg::bare`), and goes only by a merge, so the live set holds every
     /// one a slot written now could name.
-    pub(super) fn parts_clean(&self) -> bool {
-        !self.state().segs_bare && !self.shared.as_older.load(AtomicOrdering::Relaxed)
+    pub(super) fn parts_say(&self) -> u32 {
+        let clean = !self.state().segs_bare && !self.shared.as_older.load(AtomicOrdering::Relaxed);
+        if clean {
+            MANIFEST_CLEAN
+        } else {
+            0
+        }
     }
 
     /// Whether a live partition is due a merge with nothing over it

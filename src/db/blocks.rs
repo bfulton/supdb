@@ -163,7 +163,7 @@ pub(crate) fn big_maps() -> Vec<(&'static str, usize)> {
 /// and goes once per megabytes written, so the lock is nobody's wait.
 static LIVE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 

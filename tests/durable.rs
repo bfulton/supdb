@@ -18607,6 +18607,189 @@ fn a_fallback_past_a_slot_whose_log_retired_is_refused() {
     let _ = std::fs::remove_dir_all(&c);
 }
 
+/// A store of three commits in its first log file and nothing sealed, as a
+/// crash leaves it: the options it was made with.
+fn young(d: &Path) -> Options {
+    let opts = common::files(base());
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    for k in 0..3u32 {
+        db.put(key(k).as_bytes(), b"v0");
+        db.commit().unwrap();
+    }
+    db.crash();
+    opts
+}
+
+/// The files of `d` with their bytes, the lock's aside.
+fn log_dir_of(d: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .map(|e| (e.file_name().into_string().unwrap(), e.path()))
+        .filter(|(n, _)| n != "LOCK")
+        .map(|(n, p)| (n, std::fs::read(p).unwrap()))
+        .collect()
+}
+
+/// The log is the one copy of a young store's commits. With its only file
+/// gone the open began another and answered an empty store; the creation's
+/// slot says a log stands, and the open refuses. A checkpoint's slot says
+/// none does, so it opens, and once a life of its own has written a slot
+/// its log is missed as any store's is.
+#[test]
+fn a_store_whose_only_log_file_is_gone_is_refused() {
+    let d = scratch("log-gone");
+    let opts = young(&d);
+    std::fs::remove_file(d.join("wal-00000000")).unwrap();
+    let before = log_dir_of(&d);
+    let e = Db::open(&d, opts.clone()).err().expect("refused");
+    assert!(e.to_string().contains("holds no log file"), "{e}");
+    assert_eq!(log_dir_of(&d), before, "the refusal changed the directory");
+
+    let (d, c) = (scratch("log-gone-of"), scratch("log-gone-cp"));
+    let opts = young(&d);
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let _ = std::fs::remove_dir(&c);
+    db.checkpoint(&c).unwrap();
+    drop(db);
+    assert!(!log_dir_of(&c).keys().any(|n| n.starts_with("wal-")));
+    // Opened and gone before it wrote a slot: still a store with no log to
+    // miss, though a file was begun.
+    Db::open(&c, opts.clone()).unwrap().crash();
+    for n in log_dir_of(&c).keys().filter(|n| n.starts_with("wal-")) {
+        std::fs::remove_file(c.join(n)).unwrap();
+    }
+    let mut db = Db::open(&c, opts.clone()).unwrap();
+    assert_eq!(db.count(key(2).as_bytes()).unwrap(), 1);
+    db.put(key(9).as_bytes(), b"v0");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.crash();
+    for n in log_dir_of(&c).keys().filter(|n| n.starts_with("wal-")) {
+        std::fs::remove_file(c.join(n)).unwrap();
+    }
+    let e = Db::open(&c, opts).err().expect("refused");
+    let e = e.to_string();
+    assert!(e.contains("holds no log file") || e.contains(OO_LOG), "{e}");
+    for d in [d, c] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A file whose name is not one the store writes is a stranger's, whatever
+/// it begins with: `wal-0` beside `wal-00000000` was read as the same log a
+/// second time, and the retirement of the one removed the other; and a
+/// copy with an ending of its own refused every open in words that named no
+/// file. Each is passed over and left as it is, and the store reads and
+/// writes on.
+#[test]
+fn a_file_beside_the_log_under_a_name_the_store_does_not_write_is_left_alone() {
+    let d = scratch("strangers");
+    let opts = young(&d);
+    let log = std::fs::read(d.join("wal-00000000")).unwrap();
+    let strangers = [
+        "wal-0",
+        "wal-000000000",
+        "wal-+0000000",
+        "wal-00000000.bak",
+        "wal-00000003 copy",
+        "spare-0",
+        "spare-00000001.bak",
+        "direct-0.tmp",
+        "direct-00000000.tmp.bak",
+        "cov-0-9",
+        "cov-0000000000000000-0000000000000009.bak",
+    ];
+    for n in strangers {
+        std::fs::write(d.join(n), &log).unwrap();
+    }
+    for life in 0..3u32 {
+        let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("life {life}: {e}"));
+        for k in 0..3 + life {
+            assert_eq!(db.count(key(k).as_bytes()).unwrap(), 1, "life {life}: {k}");
+        }
+        db.put(key(3 + life).as_bytes(), b"v0");
+        db.commit().unwrap();
+        // The second life retires the log the names are near.
+        if life == 1 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        db.crash();
+        for n in strangers {
+            assert!(std::fs::read(d.join(n)).unwrap() == log, "life {life}: {n}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Every bit of a log file's name and kind, changed one at a time under a
+/// young store: the open refuses with the directory as found, or reads
+/// every commit. The bit that says the file is in pages, cleared, had the
+/// file read as holding nothing and cut to its header.
+#[test]
+fn a_changed_bit_in_a_logs_first_bytes_loses_no_commit() {
+    let d = scratch("head-bits");
+    let opts = young(&d);
+    let good = log_dir_of(&d);
+    let (mut refused, mut read) = (0, 0);
+    for bit in 0..64 {
+        for (n, b) in &good {
+            std::fs::write(d.join(n), b).unwrap();
+        }
+        let mut log = good["wal-00000000"].clone();
+        log[bit / 8] ^= 1 << (bit % 8);
+        std::fs::write(d.join("wal-00000000"), &log).unwrap();
+        let before = log_dir_of(&d);
+        match Db::open(&d, opts.clone()) {
+            Err(_) => {
+                assert_eq!(log_dir_of(&d), before, "bit {bit}: the refusal wrote");
+                refused += 1;
+            }
+            Ok(db) => {
+                for k in 0..3u32 {
+                    assert_eq!(db.count(key(k).as_bytes()).unwrap(), 1, "bit {bit}: {k}");
+                }
+                db.crash();
+                read += 1;
+            }
+        }
+    }
+    // Chained read as either loose kind says less of what came before the
+    // file, and nothing came before this one.
+    assert_eq!((refused, read), (62, 2));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Lives of one commit and of several, each left without a close: damage to
+/// any commit but the store's last is refused at the open.
+/// The first page header a life writes names every commit its open replayed
+/// and synced; it named what the headers before it did, so a store of one
+/// commit a life had no commit named, and one bit in the first record
+/// opened it empty.
+#[test]
+fn a_commit_of_a_life_with_no_close_is_named_by_the_life_after() {
+    use common::MidLife::*;
+    let opts = |recycle_wal: bool, one_file: bool| Options {
+        sync: SyncPolicy::Always,
+        direct_ingest: false,
+        seal_rotates_wal: true,
+        recycle_wal,
+        one_file,
+        ..base()
+    };
+    let files = || opts(false, false);
+    let one = || opts(false, true);
+    let recycled = || opts(true, false);
+    common::lives_in_a_log("lives-drop", &files, (30, 1), false, Commits);
+    common::lives_in_a_log("lives-kill", &files, (30, 1), true, Commits);
+    common::lives_in_a_log("lives-one", &one, (10, 1), true, Commits);
+    common::lives_in_a_log("lives-rotated", &files, (10, 1), true, Rotates);
+    common::lives_in_a_log("lives-recycled", &recycled, (10, 1), true, Recycles);
+    common::lives_in_a_log("lives-longer", &files, (4, 4), false, Commits);
+}
+
 /// The pause a live store's copy is taken under (`copy_live`): while the
 /// segment work is paused nothing lands, so a merge let go under it
 /// finishes and waits, its slot unwritten and its inputs in place, and it
@@ -18848,18 +19031,15 @@ fn holds_the_first(db: &Db, n: u32, what: &str) {
 
 /// Under a cipher, with a seal behind the first twenty batches -- the log
 /// not rotated by it, so its covered records stand before the rest -- a
-/// changed byte in a covered record ended the walk there, and the open
-/// dropped the twenty acknowledged batches after the seal. What failed held
-/// only sequences below those of the record of this file's behind it,
-/// which begins below what the seal covers: nothing the open applies, so
-/// the walk goes on past it and reads all forty. A byte changed past the
-/// seal is a record the open would apply: refused where a raised header
-/// names it, and the log's end, as at a torn write, at the last commit,
-/// which no header names yet.
+/// changed byte in a covered record: the open reads the log from the place
+/// the slot says its coverage ends, and holds all forty. A byte changed
+/// past the seal is in a record the open would apply: refused where a
+/// raised header names it, and the log's end, as at a torn write, at the
+/// last commit, which no header names yet.
 #[cfg(target_os = "linux")]
 #[test]
 #[cfg(feature = "cipher")]
-fn a_sealed_log_with_a_covered_record_changed_reads_past_it() {
+fn a_sealed_log_with_a_covered_record_changed_opens_whole() {
     let d = scratch("dur-sealed-covered");
     let opts = Options {
         direct_ingest: false,

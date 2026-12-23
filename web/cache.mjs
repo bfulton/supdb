@@ -59,15 +59,22 @@
 // true; cut short in an empty file, it is slots that hold nothing, or a
 // head without its last word, which is no map.
 //
-// Name the cache after the immutable object version (URL or ETag). The map
+// Name the cache after the immutable object version (URL or ETag; any
+// string, which is escaped into the two files' names). The map
 // records the object's length, and every range answer's `total` is held to
 // it: an answer for an object of another length drops the cache and throws
-// `SupdbCacheStale`, before a byte of the answer is kept. A resumed cache
-// asks the server nothing until a page is missing, so an object replaced by
-// one of the same length under a reused name is not seen. Only inside a Web
-// Worker, like every sync access handle.
+// `SupdbCacheStale`, before a byte of the answer is kept, and so does one of
+// another version than the first answer to this cache named (its `ETag`).
+// The map does not record the version, and a resumed cache asks the server
+// nothing until a page is missing: an object replaced since the session
+// before by one of the same length, under a reused name, is not seen. Only
+// inside a Web Worker, like every sync access handle.
 
 const PAGE = 1 << 16;
+
+// The fetches one plan has in flight at once: what a browser opens to one
+// host over HTTP/1.1.
+const LANES = 6;
 
 // The map file, in 32-bit words of the machine's order: the page size, the
 // slot count, the object's length in two words and this magic, then for
@@ -86,29 +93,74 @@ function miss(at, page) {
   return e;
 }
 
+function short(want, off, got) {
+  return new Error(`supdb cache: asked ${want} bytes at ${off}, got ${got}`);
+}
+
+/// Every byte of `bytes` written to a sync access handle at `at`, or a
+/// throw: the handle's `write` answers how many it made, which a full disk
+/// can leave short.
+export function writeWhole(handle, bytes, at) {
+  const n = handle.write(bytes, { at });
+  if (n !== bytes.length) {
+    throw new Error(`supdb: a write of ${bytes.length} bytes made ${n} of them`);
+  }
+}
+
+/// What a range request for `len` bytes at `off` was answered, as the
+/// fetcher's `{ bytes, total, version }`; `what` names the object in an
+/// error. `version` is the answer's `ETag`, a weak one's word aside, and null
+/// where the server sends none, where one of another origin does not name it
+/// in Access-Control-Expose-Headers, and where `versions` is false. A 416
+/// that says the object's length is an answer of no bytes: the object ends
+/// before `off`, and it is the cache that knows whether it should.
+export async function rangeAnswer(res, off, len, what, versions = true) {
+  const range = res.headers.get("content-range");
+  const version = (versions && res.headers.get("etag")?.replace(/^W\//, "")) || null;
+  if (res.status === 416) {
+    const end = /^bytes \*\/(\d+)$/.exec(range ?? "");
+    if (end) return { bytes: new Uint8Array(0), total: Number(end[1]), version };
+  }
+  if (res.status !== 206) {
+    throw new Error(
+      `${what} answered ${res.status} to a range request` +
+        (res.status === 200 ? " (a 200 is the whole object: the server ignores Range)" : ""),
+    );
+  }
+  if (range === null) {
+    throw new Error(
+      `${what} answered ${off}+${len} with no content-range this page can read: a server of ` +
+        `another origin has to name it in Access-Control-Expose-Headers`,
+    );
+  }
+  const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range);
+  if (!m || Number(m[1]) !== off) {
+    throw new Error(`${what}: unusable content-range for ${off}+${len}: ${range}`);
+  }
+  return { bytes: new Uint8Array(await res.arrayBuffer()), total: Number(m[3]), version };
+}
+
 /// Fetch one HTTP range and learn the object's total length from the answer.
 ///
 /// The fetcher contract every source of ranges implements (this one and
-/// `s3RangeFetcher`): `(offset, length) -> { bytes, total }`. `total` comes
-/// from Content-Range, so no separate HEAD request is needed and the cache
-/// can size itself from its very first fetch.
-export function httpRangeFetcher(url, init = {}) {
+/// `s3RangeFetcher`): `(offset, length) -> { bytes, total, version }`.
+/// `total` comes from Content-Range, so no separate HEAD request is needed
+/// and the cache can size itself from its very first fetch. `version` is a
+/// string that is another for another object, and may be left out: a cache
+/// holds the answers that have one to one. A fetch that never settles
+/// holds every later `ensure` of its cache, so a caller that wants a timeout
+/// has it in the fetcher.
+///
+/// `versions: false` leaves the version out, for an object whose servers
+/// give the same bytes several `ETag`s, as nginx does for copies written at
+/// several times. One replaced by another of its length between two reads is
+/// then met as damage where a checksum fails, and not told as replaced.
+export function httpRangeFetcher(url, init = {}, { versions = true } = {}) {
   return async (off, len) => {
-    const res = await fetch(url, {
-      ...init,
-      headers: { ...(init.headers ?? {}), range: `bytes=${off}-${off + len - 1}` },
-    });
-    if (res.status !== 206) {
-      throw new Error(
-        `supdb cache: ${url} answered ${res.status} to a range request` +
-          (res.status === 200 ? " (a 200 is the whole object: the server ignores Range)" : ""),
-      );
-    }
-    const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
-    if (!m || Number(m[1]) !== off) {
-      throw new Error(`supdb cache: unusable content-range for ${off}+${len}`);
-    }
-    return { bytes: new Uint8Array(await res.arrayBuffer()), total: Number(m[3]) };
+    const headers = new Headers(init.headers);
+    headers.set("range", `bytes=${off}-${off + len - 1}`);
+    const res = await fetch(url, { ...init, headers });
+    return rangeAnswer(res, off, len, `supdb cache: ${url}`, versions);
   };
 }
 
@@ -123,12 +175,6 @@ export class CachedBytes {
     c.fetcher = fetcher;
     c.name = name;
     c.stats = { fetchedBytes: 0, fetchCalls: 0, pageFetches: 0, evicted: 0, reads: 0 };
-
-    const root = await navigator.storage.getDirectory();
-    const dataFile = await root.getFileHandle(`${name}.pages`, { create: true });
-    const metaFile = await root.getFileHandle(`${name}.meta`, { create: true });
-    c.data = await dataFile.createSyncAccessHandle();
-    c.meta = await metaFile.createSyncAccessHandle();
 
     // slotPage[s] = the page resident in slot s, plus one; 0 for none; -1
     // while `install` has taken the slot and not yet written it, which a
@@ -145,23 +191,52 @@ export class CachedBytes {
     c.stale = null;
     // Whether a page was written to the data file since its last flush.
     c.unflushed = false;
+    // Whether a page was evicted that the map in the file may still name.
+    c.owed = false;
+    // Whether a plan is running, and what starts each one that waits.
+    c.busy = false;
+    c.waiting = [];
 
-    if (!c.resume()) {
+    const root = await navigator.storage.getDirectory();
+    // A URL and a weak ETag hold characters no file's name may.
+    const file = encodeURIComponent(name);
+    const dataFile = await root.getFileHandle(`${file}.pages`, { create: true });
+    const metaFile = await root.getFileHandle(`${file}.meta`, { create: true });
+    try {
+      c.data = await dataFile.createSyncAccessHandle();
+      c.meta = await metaFile.createSyncAccessHandle();
+      await c.start();
+    } catch (e) {
+      // Each handle is exclusive while it is open, and nobody else has
+      // these: left open, they would refuse this worker's next try.
+      c.data?.close();
+      c.meta?.close();
+      throw e;
+    }
+    return c;
+  }
+
+  /// Resume the cache its files hold, or start one with the object's first
+  /// page.
+  async start() {
+    if (!this.resume()) {
       // A fresh cache. Whatever map is there goes first: it may be a whole
       // one of another geometry, and its slots are about to be written
       // over. The first fetch is page 0 -- the superblock lives there and
       // every open starts with it -- and its Content-Range answer is where
       // the object's length comes from.
-      c.meta.truncate(0);
-      c.meta.flush();
-      c.data.truncate(c.slots * c.ps);
-      for (let s = c.slots - 1; s >= 0; s--) c.free.push(s);
-      const r = await c.fetch(0, c.ps); // clamped inside once total is known
-      c.length = r.total;
-      c.install(0, 1, r.bytes.subarray(0, Math.min(r.bytes.length, c.length)), new Set([0]));
-      c.persist();
+      this.meta.truncate(0);
+      this.meta.flush();
+      this.data.truncate(this.slots * this.ps);
+      for (let s = this.slots - 1; s >= 0; s--) this.free.push(s);
+      const r = await this.fetch(0, this.ps); // clamped inside once total is known
+      if (r.total === 0) throw new Error(`supdb cache: "${this.name}" names an object of no bytes`);
+      const want = Math.min(this.ps, r.total);
+      if (r.bytes.length < want) throw short(want, 0, r.bytes.length);
+      this.length = r.total;
+      this.install(0, 1, r.bytes.subarray(0, want), new Set([0]));
+      this.persist();
     }
-    return c;
   }
 
   /// Try to pick up where a previous session left off. False if the map is
@@ -198,18 +273,20 @@ export class CachedBytes {
     w[2] = this.length >>> 0;
     w[3] = Math.floor(this.length / 2 ** 32);
     w[4] = META_MAGIC;
-    this.meta.write(this.mapBytes, { at: 0 });
+    writeWhole(this.meta, this.mapBytes, 0);
   }
 
   /// The map written without the pages just forgotten, and flushed, so
   /// that their slots can be written over: a map on the device that still
-  /// named one would name the new bytes as the old page.
+  /// named one would name the new bytes as the old page. Owed until it
+  /// returns, by whichever plan writes over a slot next.
   forget() {
     // It names the pages written since the last flush too, which reach the
     // device before it.
     this.settle();
     this.write();
     this.meta.flush();
+    this.owed = false;
   }
 
   /// The data file flushed where a page was written since its last flush.
@@ -233,11 +310,11 @@ export class CachedBytes {
   /// The object under this cache's name is not the one cached: forget
   /// every page, here and in OPFS, and say so. The error is kept, and every
   /// later `ensure` throws it.
-  drop(total) {
+  drop(why, cause) {
     const e = new Error(
-      `supdb cache: "${this.name}" holds an object of ${this.length} bytes and its fetcher ` +
-        `now answers for one of ${total}. The cache is dropped: open it again, and name ` +
-        `a cache after the object's version`,
+      `supdb cache: "${this.name}" holds an object of ${this.length} bytes and ${why}. ` +
+        `The cache is dropped: open it again, and name a cache after the object's version`,
+      cause && { cause },
     );
     e.name = "SupdbCacheStale";
     this.stale = e;
@@ -249,10 +326,32 @@ export class CachedBytes {
 
   async fetch(off, len) {
     if (this.length !== undefined) len = Math.min(len, this.length - off);
-    const r = await this.fetcher(off, len);
+    let r;
+    try {
+      r = await this.fetcher(off, len);
+    } catch (e) {
+      // A fetcher that reads the object's own header can tell first.
+      if (e?.name !== "SupdbCacheStale" || this.length === undefined) throw e;
+      throw this.stale ?? this.drop(`its fetcher says: ${e.message}`, e);
+    }
     this.stats.fetchCalls += 1;
     this.stats.fetchedBytes += r.bytes.length;
-    if (this.length !== undefined && r.total !== this.length) throw this.drop(r.total);
+    // An answer that arrives after the cache was dropped is the old
+    // object's, or the new one's, and is no page of this cache.
+    if (this.stale) throw this.stale;
+    if (this.length !== undefined && r.total !== this.length) {
+      throw this.drop(`its fetcher now answers for one of ${r.total}`);
+    }
+    // One of the same length, by the server's word.
+    if (r.version != null) {
+      this.version ??= r.version;
+      if (r.version !== this.version) {
+        throw this.drop(
+          `its fetcher now answers for version ${r.version}, not ${this.version} (servers that ` +
+            `give one object several ETags need a fetcher with versions: false)`,
+        );
+      }
+    }
     return r;
   }
 
@@ -266,8 +365,25 @@ export class CachedBytes {
 
   /// Make every byte of `ranges` (an array of `[offset, length]`) resident.
   /// Asynchronous, and the only place a fetch happens. Runs of missing pages
-  /// coalesce into one request each.
+  /// coalesce into one request each, a few of them in flight at once.
+  ///
+  /// One plan runs at a time, in the order asked: a second one evicting
+  /// while the first fetches would take the pages the first has made
+  /// resident. The next one starts in a task of its own, so that what the
+  /// caller reads as its `await` returns is read before a later plan evicts.
   async ensure(ranges) {
+    if (this.busy) await new Promise((go) => this.waiting.push(go));
+    this.busy = true;
+    try {
+      await this.plan(ranges);
+    } finally {
+      const go = this.waiting.shift();
+      if (go) setTimeout(go, 0);
+      else this.busy = false;
+    }
+  }
+
+  async plan(ranges) {
     if (this.stale) throw this.stale;
     const needed = new Set();
     for (const [off, len] of ranges) {
@@ -306,17 +422,7 @@ export class CachedBytes {
     // that does reach the device names no page that did not.
     const slots = this.take(missing.length, needed);
     try {
-      let i = 0;
-      for (const [p0, n] of runs) {
-        const off = p0 * this.ps;
-        const want = Math.min(n * this.ps, this.length - off);
-        const r = await this.fetch(off, want);
-        if (r.bytes.length !== want) {
-          throw new Error(`supdb cache: asked ${want} bytes at ${off}, got ${r.bytes.length}`);
-        }
-        this.fill(slots.slice(i, i + n), p0, r.bytes);
-        i += n;
-      }
+      await this.fetchRuns(runs, slots);
       if (!this.stale) {
         this.settle();
         this.write();
@@ -330,6 +436,33 @@ export class CachedBytes {
         }
       }
     }
+  }
+
+  /// Each run fetched and written into its slots, in order out of `slots`:
+  /// `LANES` at once, and none started after one has failed. It ends once
+  /// every fetch it started has, since until then a slot may yet be written,
+  /// and throws the first failure.
+  async fetchRuns(runs, slots) {
+    let next = 0;
+    let taken = 0;
+    let failed = null;
+    const lane = async () => {
+      while (next < runs.length && !failed) {
+        const [p0, n] = runs[next++];
+        const into = slots.slice(taken, (taken += n));
+        const off = p0 * this.ps;
+        const want = Math.min(n * this.ps, this.length - off);
+        try {
+          const r = await this.fetch(off, want);
+          if (r.bytes.length !== want) throw short(want, off, r.bytes.length);
+          this.fill(into, p0, r.bytes);
+        } catch (e) {
+          failed ??= { e };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(LANES, runs.length) }, lane));
+    if (failed) throw this.stale ?? failed.e;
   }
 
   /// Put `n` pages from page `p0` on, the bytes of `bytes`, into slots,
@@ -372,10 +505,13 @@ export class CachedBytes {
         this.slotPage[cand] = 0;
         this.free.push(cand);
         this.stats.evicted += 1;
+        this.owed = true;
         evicted += 1;
       }
-      if (evicted) this.forget();
     }
+    // Owed by this plan's evictions, or by an earlier one's whose map did
+    // not reach the file: its slots are free, and named there.
+    if (this.owed) this.forget();
     if (this.free.length < n) {
       // Cannot happen while ensure() checks needed.size <= slots, and if it
       // ever does, failing is better than evicting a pinned page.
@@ -406,7 +542,7 @@ export class CachedBytes {
         out = pad;
       }
       this.unflushed = true;
-      this.data.write(out, { at: s * this.ps });
+      writeWhole(this.data, out, s * this.ps);
       this.slotPage[s] = p0 + i + 1;
       this.slotOf.set(p0 + i, s);
       this.ref[s] = 1;

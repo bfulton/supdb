@@ -1514,8 +1514,17 @@ impl RunWalk {
         RunWalk::BASE as u64 + head.recs_len as u64 == self.end
     }
 
-    /// Whether any marker standing whole in the file, inside the walk or
-    /// past it, names bytes a returned sync had covered
+    /// Whether the file's first page says a sync of it returned
+    /// (`RUN_SYNCED_OFF`).
+    pub(super) fn said_synced(&self) -> bool {
+        // SAFETY: as `names_a_sync`.
+        self.map.as_ref().is_some_and(|m| {
+            run_said_synced(unsafe { std::slice::from_raw_parts(m.as_ptr(), m.len()) })
+        })
+    }
+
+    /// Whether the file's first page says so, or any marker standing whole in the file, inside
+    /// the walk or past it, names bytes a returned sync had covered
     /// (`DIRECT_MARK_NAMED`): what says a run's file was synced once, and
     /// with it the note in its first bytes.
     pub(super) fn names_a_sync(&self) -> bool {
@@ -1525,6 +1534,9 @@ impl RunWalk {
         // SAFETY: the walk's own read-only mapping of the file, which
         // nothing writes while the open that walked it decides.
         let buf: &[u8] = unsafe { std::slice::from_raw_parts(map.as_ptr(), map.len()) };
+        if self.said_synced() {
+            return true;
+        }
         if self.seed.is_some() {
             return RunWalk::named_from(buf, RunWalk::BASE, self.seed) > RunWalk::BASE as u64;
         }
@@ -1735,6 +1747,8 @@ pub struct SegmentWriter {
     /// A seeded run's seed (`RUN_NOTE_SEEDED`), written back with its note;
     /// none for any other writer.
     pub(super) mark_seed: Option<u64>,
+    /// Whether the file says a sync of it returned (`say_synced`).
+    pub(super) said_synced: bool,
     /// The word every marker's CRC is xored with: the seed's CRC
     /// (`seed_crc`), taken once where the seed is set, and zero for a
     /// writer with none.
@@ -2052,6 +2066,7 @@ impl SegmentWriter {
             marks: false,
             mark_crc: 0,
             mark_seed: None,
+            said_synced: false,
             mark_base: 0,
             mark_start: 0,
             mark_synced: 0,
@@ -2637,7 +2652,7 @@ impl SegmentWriter {
         // (`resume_run`), past the last good marker and in its head, and
         // the walk's readers take only the records between
         // (`RunWalk::bytes_at`).
-        let map = memmap2::MmapOptions::new().map_raw_read_only(file.as_os()?)?;
+        let map = vault::mapped(memmap2::MmapOptions::new().map_raw_read_only(file.as_os()?))?;
         #[cfg(unix)]
         let _ = map.advise(memmap2::Advice::Sequential);
         // SAFETY: the mapping's own bytes, read-only, of a file this open
@@ -2829,6 +2844,7 @@ impl SegmentWriter {
         // The seed the run's note carries, written back with it, and the
         // CRC the next batch starts from where the run goes on.
         w.mark_seed = run.seed;
+        w.said_synced = run.said_synced();
         w.mark_base = run.seed.map_or(0, seed_crc);
         Ok(w)
     }
@@ -2866,6 +2882,24 @@ impl SegmentWriter {
         self.run_start = Some((seq, chained));
         self.mark_seed = Some(seed);
         self.mark_base = seed_crc(seed);
+        Ok(())
+    }
+
+    /// The run's file made to say a sync of it returned (`RUN_SYNCED_OFF`),
+    /// by the caller whose sync did, once a run. A write that fails here is
+    /// kept as a failed sync is: the commits the sync covered are on the
+    /// device, and what the file now holds is not known.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn say_synced(&mut self) -> Result<()> {
+        let (start, _) = self
+            .run_start
+            .ok_or_else(|| err("segment writer: a file that is no run's says no sync"))?;
+        let said = head_note(RUN_SYNCED_MAGIC, start);
+        self.out
+            .patch_head(RUN_SYNCED_OFF, &said[..24])
+            .map_err(|e| self.out.lose(e))?;
+        self.said_synced = true;
         Ok(())
     }
 
@@ -4189,6 +4223,10 @@ impl SegmentWriter {
             page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES].copy_from_slice(&note);
             if self.mark_seed.is_some() {
                 page[RUN_NOTE_COPY..RUN_NOTE_COPY + RUN_NOTE_BYTES].copy_from_slice(&note);
+            }
+            if self.said_synced {
+                let said = head_note(RUN_SYNCED_MAGIC, start);
+                page[RUN_SYNCED_OFF..RUN_SYNCED_OFF + 24].copy_from_slice(&said[..24]);
             }
         } else if let Some(end) = self.merge_end {
             page[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES]
