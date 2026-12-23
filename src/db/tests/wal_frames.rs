@@ -278,6 +278,30 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
     );
 }
 
+/// A plain log's header is read as far as the file goes, zeroes standing for
+/// what a cut took; a device that refuses the read is an error, and not a
+/// file cut short, which an open begins again over the commits it holds.
+#[test]
+fn a_log_header_the_device_refuses_is_an_error_and_a_short_one_is_not() {
+    struct Refuses;
+    impl std::io::Read for Refuses {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+    }
+    let head = wal_header(WAL_LOOSE);
+    for written in [8, 3, 0u64, 4096] {
+        let n = written.min(8) as usize;
+        let mut file = &head[..n];
+        let got = wal_plain_head(&mut file, written).unwrap();
+        assert_eq!((&got[..n], &got[n..]), (&head[..n], &[0; 8][n..]));
+    }
+    for written in [1, 8, 4096] {
+        let e = wal_plain_head(&mut Refuses, written).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{written} bytes");
+    }
+}
+
 /// A spare taken as the next log file has its new header before it has the
 /// log's name: where the rename fails, or a process dies before it, the
 /// last life's header stands under no log file's name.

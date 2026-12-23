@@ -839,6 +839,17 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     Ok(n)
 }
 
+/// The file header of a plain log of `written` bytes, zeroes standing for
+/// what a file cut inside it lacks. A read that fails is the caller's error
+/// and never a file cut short: that one is begun again, and what it holds
+/// goes with it.
+pub(super) fn wal_plain_head(r: &mut impl Read, written: u64) -> Result<[u8; WAL_MAGIC.len()]> {
+    let mut head = [0u8; WAL_MAGIC.len()];
+    let n = head.len().min(written as usize);
+    r.read_exact(&mut head[..n])?;
+    Ok(head)
+}
+
 /// Whether a log file's bytes begin with a sector of zeroes, or are zeroes
 /// all through where shorter: the first page of a file no fdatasync ever
 /// covered, lost by a power cut that kept the file's size -- a store just
@@ -1499,7 +1510,7 @@ impl Wal {
         let mut plain = [0u8; WAL_MAGIC.len()];
         if written > 0 && sealed.is_none() {
             file.seek(SeekFrom::Start(0))?;
-            let whole = file.read_exact(&mut plain).is_ok();
+            plain = wal_plain_head(&mut file, written)?;
             let page = if wal_paged(&plain) { WAL_PAGE_HEAD } else { 0 };
             let len = (WAL_MAGIC.len() + page) as u64;
             if !whole || written < len || (written == len && wal_kind(&plain) != Some(kind)) {
