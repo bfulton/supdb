@@ -563,3 +563,4 @@ tests/data/couplings.txt	src/bytes.rs vault::unmapped code	0	1	the refusal of a 
 tests/data/couplings.txt	src/db/onefile.rs vault::data_file code	0	1	an open drops the pages of the free room neither slot names and counts what stayed, through an open of its own of the data file by the door's own words
 tests/data/couplings.txt	src/db.rs vault::HELD code	0	1	the temp name a held file is copied through, which the vault writes, is a temp name to the sweep (name_kind)
 tests/data/door.txt	allow src/db.rs RunWalk::doubted	0	1	an open maps a run's file for its last marker, which says what of it a sync covered
+tests/data/couplings.txt	src/db.rs vault::one_name code	1	2	Maint::link_over_former: a partition given back a range it had takes a name whose unlink failed, and is told from one a live segment has by the door's own rule for one name
