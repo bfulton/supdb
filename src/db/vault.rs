@@ -7288,18 +7288,22 @@ const DIR_SYNCS: &str = "a sync of its directory (fsync)";
 /// what a store reads its files through (`wanted`).
 #[inline]
 pub(crate) fn mapped<T>(made: Result<T>) -> Result<T> {
-    made.map_err(|e| wanted(e, "shared mappings of its files (mmap)"))
+    made.map_err(|e| wanted(e, MAPS))
 }
 
-/// `mapped` of the file at `path`: a directory standing where a file was is
-/// refused in the system's own words, since it says nothing of what is
-/// served here.
-#[inline]
-fn mapped_at<T>(path: &Path, made: Result<T>) -> Result<T> {
-    match made {
-        Err(e) if path.is_dir() => Err(e),
-        made => mapped(made),
+/// What a store reads its files through, in the words of `wanted`.
+const MAPS: &str = "shared mappings of its files (mmap)";
+
+/// The refusal `e` of a mapping of the file at `path` in the words of
+/// `mapped`: a directory standing where a file was is refused in the
+/// system's own, since it says nothing of what is served here.
+#[cold]
+#[inline(never)]
+fn unmapped(path: &Path, e: Error) -> Error {
+    if path.is_dir() {
+        return e;
     }
+    wanted(e, MAPS)
 }
 
 /// Whether `e` is a failed sync or barrier (`SyncFailed`).
@@ -7708,17 +7712,17 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
-        Behind::Plain => mapped_at(path, MmapBytes::open_store(path)),
+        Behind::Plain => MmapBytes::open_store(path).map_err(|e| unmapped(path, e)),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => {
             let path = v.real().join(name);
-            mapped_at(&path, MmapBytes::open_store(&path))
+            MmapBytes::open_store(&path).map_err(|e| unmapped(&path, e))
         }
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => mapped_at(path, MmapBytes::open_store(path)),
+            None => MmapBytes::open_store(path).map_err(|e| unmapped(path, e)),
         },
     }
 }

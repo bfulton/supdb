@@ -224,16 +224,18 @@ impl Db {
         // The door (tests/data/door.txt): the store's real directory, which holds the marker before
         // any vault exists.
         #[allow(clippy::disallowed_methods)]
-        std::fs::create_dir_all(dir).map_err(|e| {
+        match std::fs::create_dir_all(dir) {
             // A directory that is there and cannot be asked after is
             // answered as something else in its place.
-            match vault::dir_exists(dir) {
-                Err(why) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    vault::wanted(why, "the attributes of its directory (statx)")
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(match vault::dir_exists(dir) {
+                    Err(why) => vault::wanted(why, "the attributes of its directory (statx)"),
+                    Ok(_) => e,
                 }
-                _ => e,
+                .into());
             }
-        })?;
+            made => made?,
+        }
         // A store is created in a directory that is absent, empty, or holds
         // exactly what a creation a crash ended before its first slot
         // landed left (`dir_verdict`). Anything else -- a store of any form,
