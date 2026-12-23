@@ -16,9 +16,9 @@ many orders (`cc-layouts.sh`), of which each run takes the next.
 `run` takes the tests in one order: the ones that failed last on GitHub, the
 latest first, then `duet-seed.txt`'s, then the rest, the smallest stores
 first. Each is run until a rate of it is slower, or every one is not slower by
-MARGIN, or LOOKS is spent. One that reads slower has a second sitting of its
-own runs, GAP seconds or more after the first, and fails if it reads slower
-there too. The clock stops the run between two processes, and the test it
+MARGIN (a time by its own, TIMES, and printed as the rate it makes), or LOOKS
+is spent. One that reads slower has a second sitting of its own runs, GAP
+seconds or more after the first, and fails if it reads slower there too. The clock stops the run between two processes, and the test it
 cuts has no verdict; a second sitting owed is held past the clock, until a
 test has failed. Exit 1 where a test is slower, 2 where one did not run.
 
@@ -82,11 +82,19 @@ AGAIN = 1e-3
 # Runs that agree better than this by luck are not taken at their word.
 SPREAD = 0.004
 
-# The passes a duet can time. Not `read-cold`, which holds the machine to be
-# steady, nor `read-threaded`, whose threads one CPU cannot run at once.
+# The passes a duet can time, in the order they are run.
 PASSES = (
-    "scan lag scan-threaded scan-mixed read mixes beside mixes-scrambled load recover multi"
+    "scan lag scan-threaded scan-mixed read mixes beside mixes-scrambled load load-put recover multi"
 ).split()
+# The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
+# `threads-held` is no name of a pass: it is the threaded mixes a row runs for
+# FASTER's guarantee alone, whose arms no build of a duet has.
+UNTIMED = {
+    "read-cold": "it holds the machine to be steady",
+    "read-threaded": "its threads contend across cores, and a duet has one",
+    "mixes-threaded": "its threads contend across cores, and a duet has one",
+    "ycsb": "it syncs at every write, and a duet's two sides wait on one device",
+}
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
 # The CPU an operation takes over every thread of its process, fewer the
 # better, judged as a rate is. The two sides share a CPU, so a thread one of
@@ -107,6 +115,25 @@ COUNTS = re.compile(
     r"|^recover\S* (\S*read_bytes|replayed_log_bytes|replayed_table_bytes)$"
     r"|^snapshot-hold kept_disk_bytes_per_byte$"
 )
+# Times, less being better, each with the loss that is ruled out before it is
+# settled as none: an open lasts a few milliseconds and a load's tail is a few
+# of its commits, so one run of either says less than a rate's does. Not the
+# tail beside a reader, nor a first read or a cold open, which are the kernel's
+# division of the CPU and the device's answer.
+TIMES = (
+    (re.compile(r"^recover\S* open_ms$"), 0.10),
+    (re.compile(r"^load\S* commit_p99_us$"), 0.25),
+)
+
+
+def margin(q):
+    """The loss of `q` a verdict of not slower rules out."""
+    return next((m for name, m in TIMES if name.search(q)), MARGIN)
+
+
+def lower(q):
+    """Whether less of `q` is better."""
+    return bool(COUNTS.search(q) or CPU.search(q)) or margin(q) != MARGIN
 
 
 def build(path, i):
@@ -120,7 +147,7 @@ def quantity(m):
 
 
 def judged(q):
-    return bool(COUNTS.search(q) or ((RATE.search(q) or CPU.search(q)) and not UNPAIRED.search(q)))
+    return (lower(q) or bool(RATE.search(q))) and not UNPAIRED.search(q)
 
 
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
@@ -179,10 +206,9 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                 # Fewer is better, and none on either side is none.
                 out[q] = [0.0 if x == y else math.log(max(x, 1e-9) / max(y, 1e-9)) for x, y in zip(b, h)]
             elif min(b) > 0 and min(h) > 0:
-                less = -1 if CPU.search(q) else 1
-                out[q] = [less * math.log(y / x) for x, y in zip(b, h)]
+                out[q] = [math.log(x / y if lower(q) else y / x) for x, y in zip(b, h)]
             else:
-                raise DidNotRun(f"{test}: {q}: a rate of nothing")
+                raise DidNotRun(f"{test}: {q}: a rate or a time of nothing")
         return out
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -224,7 +250,7 @@ def verdict(q, runs):
     off = max(statistics.stdev(runs), SPREAD) / math.sqrt(len(runs))
     if mean <= -LEAST and mean + slow * off < 0 and flipped(runs) < CHANCE:
         return "slower"
-    return "clear" if mean - clear * off > -MARGIN else None
+    return "clear" if mean - clear * off > -margin(q) else None
 
 
 def again(sample, slow):
@@ -461,7 +487,7 @@ def perf(a, sample=run, pause=time.sleep):
     if cut:
         print(f"perf: the clock cut {cut}, which has no verdict")
     for test, q, (_, m, n) in unsettled:
-        print(f"perf: not settled after {n} runs, a loss of {100 * MARGIN:.0f}% not ruled out: {test} {q} {shown(test, q, m)}")
+        print(f"perf: not settled after {n} runs, a loss of {100 * margin(q):.0f}% not ruled out: {test} {q} {shown(test, q, m)}")
     for test, slow in once:
         print(f"perf: slower in one sitting and not in the next: {test} {', '.join(slow)}")
     for _, test, slow in owed:
@@ -553,6 +579,22 @@ def self_test():
     assert verdict("scan cpu_us_per_op", [-0.05, -0.052] * 9) == "slower"
     assert judged("scan-lag entries_per_s_upd1pct") and not judged("scan-lag updates_per_s_upd1pct")
     assert judged("beside-rewrite updates_per_s") and not judged("beside-rewrite reads_per_s")
+    # An open and a load's tail are times: more of one is a loss, and what is
+    # ruled out before one is settled is its own.
+    opened = "recover-shuffled open_ms"
+    assert all(judged(q) and lower(q) for q in (opened, "load-put commit_p99_us", "load-shuffled commit_p99_us"))
+    assert not any(judged(q) for q in ("beside commit_p99_us", "recover first_read_us", "recover cold_open_ms"))
+    assert judged("load ops_per_s") and not lower("load ops_per_s")
+    assert verdict(opened, [-0.05, 0.05] * 6) == "clear" and verdict("scan entries_per_s", [-0.05, 0.05] * 6) is None
+    assert verdict(opened, [-0.2, -0.1] * 9) == "slower"
+    # The suite's passes, each timed or left out with its reason.
+    with open(beside("../src/run.rs")) as f:
+        rs = f.read()
+    names = re.search(r"pub const NAMES: \[&'static str; \d+\] = \[(.*?)\];", rs, re.S).group(1)
+    names = [n.strip() for n in names.split(",") if n.strip()]
+    names = [n[1:-1] if n[0] == '"' else re.search(rf'pub const {n}: &str = "(.*?)";', rs).group(1) for n in names]
+    assert not set(PASSES) & set(UNTIMED)
+    assert sorted(names) == sorted([*PASSES, *UNTIMED]), f"the suite's passes and the duet's: {names}"
     # A total over as many loads as the run made, and the device's own.
     assert not judged("load secs") and not judged("load commits")
     assert not judged("load device_bytes_per_byte")
@@ -591,7 +633,7 @@ def self_test():
         return 0
     # The whole of it over stand-in builds: a row a run, at a rate of theirs.
     with tempfile.TemporaryDirectory() as d:
-        def stand_in(name, rate, code=0, cpu=None, more=False):
+        def stand_in(name, rate, code=0, cpu=None, more=False, workload="scan", quantity="entries_per_s"):
             path = os.path.join(d, name)
             with open(path, "w") as f:
                 f.write(
@@ -599,7 +641,7 @@ def self_test():
                     "if '--print-plan' in a: print('arms lmdb,supdb\\nrungs 30000,10000'); sys.exit()\n"
                     f"if {code}: sys.exit('broke')\n"
                     "assert os.environ['BENCH_DUET'] and len(os.sched_getaffinity(0)) == 1\n"
-                    f"m = [dict(arm='supdb', workload='scan', quantity='entries_per_s', samples=[{rate}, {rate}])]\n"
+                    f"m = [dict(arm='supdb', workload='{workload}', quantity='{quantity}', samples=[{rate}, {rate}])]\n"
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
                     f"if {cpu}: m += [dict(m[1], workload='load')]\n"
                     f"if {more}: m += [dict(m[0], workload='load')]\n"
@@ -646,6 +688,13 @@ def self_test():
         # A rate one side alone measured is a run that did not compare them.
         code, said = go(a, stand_in("more", 100, more=True), "supdb:scan:10000")
         assert code == 2 and "the two builds measured" in said, said
+        # Twice the time is a loss, where twice a rate is a gain.
+        said = {}
+        for q in ("open_ms", "entries_per_s"):
+            timed = [stand_in(f"{q}{v}", v, quantity=q, workload="recover") for v in (100, 200)]
+            said[q] = go(*timed, "supdb:recover:10000")
+        assert said["open_ms"][0] == 1 and "recover open_ms -50.0%" in said["open_ms"][1], said
+        assert said["entries_per_s"][0] == 0, said
         code, said = go(a, broke, "supdb:scan:10000")
         assert code == 2 and "head ended" in said, said
         assert go(a, b, "supdb:scan:10000", seconds=0)[0] == 2
