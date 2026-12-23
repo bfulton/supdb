@@ -1555,19 +1555,39 @@ impl Reader {
     pub(super) fn merge_due(&self, threshold: usize, every: bool) -> Option<Vec<Fence>> {
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
-        let (parts, l0) = segs.split_at(np);
+        let parts = &segs[..np];
         if parts.is_empty() {
             return None;
         }
-        // The pieces aligned to each partition, and the pieces aligned to
-        // none.
-        let mut held = vec![0usize; np];
-        let mut wide: Vec<&Seg> = Vec::new();
+        Some(self.merge_due_in(parts, threshold, every))
+    }
+
+    /// `merge_due` over the partitions `parts` alone, in the keys' order,
+    /// which are every partition a piece over one of them is over.
+    #[inline]
+    pub(super) fn merge_due_in(
+        &self,
+        parts: &[std::sync::Arc<Seg>],
+        threshold: usize,
+        every: bool,
+    ) -> Vec<Fence> {
+        let segs = self.segs();
+        let l0 = &segs[segs.partition_point(|s| s.level > 0)..];
+        // The pieces aligned to each partition, and the partitions under
+        // the pieces aligned to none. Where `parts` are all of them, which
+        // tile the keys, such a piece is over one at least; of fewer, a
+        // piece aligned to one left out is over none.
+        let mut held = vec![0usize; parts.len()];
+        let mut wide: Vec<std::ops::Range<usize>> = Vec::new();
         for s in l0 {
             match part_at(parts, &s.lo, &s.hi) {
                 Some(i) => held[i] += 1,
                 None => {
-                    wide.push(s);
+                    let under = fences_met(parts, &s.lo, &s.hi);
+                    if under.is_empty() {
+                        continue;
+                    }
+                    wide.push(under);
                     if !every {
                         break;
                     }
@@ -1582,19 +1602,17 @@ impl Reader {
             let trigger = |(p, n): (&std::sync::Arc<Seg>, &usize)| p.bare || *n >= threshold;
             parts.iter().zip(&held).map(trigger).collect()
         } else {
-            vec![false; np]
+            vec![false; parts.len()]
         };
-        for w in wide {
-            due[fences_met(parts, &w.lo, &w.hi)].fill(true);
+        for under in wide {
+            due[under].fill(true);
         }
-        Some(
-            parts
-                .iter()
-                .zip(due)
-                .filter(|(_, due)| *due)
-                .map(|(p, _)| (p.lo.clone(), p.hi.clone()))
-                .collect(),
-        )
+        parts
+            .iter()
+            .zip(due)
+            .filter(|(_, due)| *due)
+            .map(|(p, _)| (p.lo.clone(), p.hi.clone()))
+            .collect()
     }
 
     /// The first of the partitions `segs[..np]` that may hold a key at or

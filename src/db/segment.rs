@@ -399,6 +399,10 @@ pub(super) struct Merging {
     pub(super) handle: MergeHandle,
     pub(super) why: (usize, bool),
     pub(super) began: Option<std::time::Instant>,
+    /// The ids the merge's outputs took (`Emitter::take_id`), for the
+    /// removal of what it wrote where it lands nothing
+    /// (`Maint::merge_failed`).
+    pub(super) taken: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     /// The merge's job has returned or unwound (`MergeEnd`): what a wait
     /// for its end reads, since its handle reads finished only after the
     /// thread's exit, which the wake made from the thread precedes.

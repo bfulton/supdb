@@ -606,6 +606,22 @@ mod a_cuts_fresh_key;
 mod an_older_releases_twin_ids;
 
 #[cfg(test)]
+#[path = "db/tests/panicked_threads.rs"]
+mod panicked_threads;
+
+#[cfg(test)]
+#[path = "db/tests/refused_threads.rs"]
+mod refused_threads;
+
+#[cfg(test)]
+#[path = "db/tests/promotions.rs"]
+mod promotions;
+
+#[cfg(test)]
+#[path = "db/tests/failed_merges.rs"]
+mod failed_merges;
+
+#[cfg(test)]
 #[path = "db/tests/merges_refused.rs"]
 mod merges_refused;
 

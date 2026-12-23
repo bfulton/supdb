@@ -639,6 +639,9 @@ pub(super) struct Shared {
     pub(super) fill_passes: AtomicU64,
     /// Fills that stopped at a block for the writer (`Reader::fill_wanted`).
     pub(super) fill_cuts: AtomicU64,
+    /// The forms, or the passes of them, that could not be made
+    /// (`Reader::form_not_made`).
+    pub(super) forms_not_made: AtomicU64,
     /// Fills the upkeep thread left for a later pass because the writer
     /// had posted a newer commit (`Reader::fill_deferred`).
     pub(super) fill_deferred: AtomicU64,
@@ -763,11 +766,28 @@ pub(super) struct Shared {
     /// A test's: the next build at a merge's finish fails to spawn.
     #[cfg(test)]
     pub(super) fail_finish_spawn: std::sync::atomic::AtomicBool,
+    /// A test's: which of the store's next threads the system refuses, a
+    /// bit each (`REFUSE_SEAL`, `REFUSE_MERGE`, `REFUSE_AHEAD`), taken by
+    /// the spawn it refuses (`Shared::store_thread`).
+    #[cfg(test)]
+    pub(super) refuse_threads: std::sync::atomic::AtomicU8,
+    /// A test's: which of the store's own threads panics next, a bit each
+    /// (`PANIC_PASS`, `PANIC_SETTLE`, `PANIC_AHEAD`), taken by the thread
+    /// as it panics.
+    #[cfg(test)]
+    pub(super) panics: std::sync::atomic::AtomicU8,
+    /// A test's: the error a promotion's links are refused with from here
+    /// on, zero for none, and how many were asked for since.
+    #[cfg(test)]
+    pub(super) refuse_links: (std::sync::atomic::AtomicI32, std::sync::atomic::AtomicU64),
     /// A test's: raised by the close as it joins a build at a merge's
     /// finish (`Maint::stop`), so that a test sees the close at its join
     /// and not only not returned yet.
     #[cfg(test)]
     pub(super) finish_joining: std::sync::atomic::AtomicBool,
+    /// The same of a build of the segment work's own (`Maint::join_forms`).
+    #[cfg(test)]
+    pub(super) form_joining: std::sync::atomic::AtomicBool,
     /// A test's: a build at a merge's finish that has said it ended
     /// (`ZFinishEnd`) stays there, its thread not yet gone, while this is
     /// set: what the thread still holds past its word is then read.
@@ -2170,6 +2190,21 @@ impl Drop for Shared {
     }
 }
 
+/// The threads a test has the system refuse (`Shared::refuse_threads`).
+pub(super) const REFUSE_SEAL: u8 = 1;
+pub(super) const REFUSE_MERGE: u8 = 2;
+pub(super) const REFUSE_AHEAD: u8 = 4;
+
+/// Where a test has a thread of the store's panic (`Shared::panics`): the
+/// upkeep's pass as it starts, and at the settle of the live table's
+/// writes it has read, and the builder ahead as it starts.
+#[cfg(test)]
+pub(super) const PANIC_PASS: u8 = 1;
+#[cfg(test)]
+pub(super) const PANIC_SETTLE: u8 = 2;
+#[cfg(test)]
+pub(super) const PANIC_AHEAD: u8 = 4;
+
 impl Shared {
     /// A test's (`twin_next_merge`): the id a merge output is named by,
     /// the output's own or, where the test asked for the twin, the one
@@ -2346,6 +2381,36 @@ impl Shared {
         // for a seal's names.
         self.room_wakers.wake();
         self.seal_wakers.wake();
+    }
+
+    /// What waits for a reader to leave that a sweep at an operation's end
+    /// frees (`Reader::sweep_at_leave`): the count that sweep leaves
+    /// behind, and the one the next end compares with it.
+    #[inline]
+    pub(super) fn fit_waiting(&self) -> usize {
+        self.retired_snaps.len() + self.retired_forms.len() + self.retired_z.len()
+    }
+
+    /// The calling thread's panic, where a test asked for one at `bit`.
+    #[cfg(test)]
+    pub(super) fn panics_here(&self, bit: u8) {
+        if self.panics.fetch_and(!bit, AtomicOrdering::AcqRel) & bit != 0 {
+            panic!("a test's panic of the store's thread, {bit}");
+        }
+    }
+
+    /// A thread of the store's to be made, by its name. In the tests'
+    /// build one that `refuse_threads` names by `bit` asks for a stack no
+    /// address space holds, so that the kernel refuses it as it does past a
+    /// limit on threads or out of memory.
+    pub(super) fn store_thread(&self, name: &str, bit: u8) -> std::thread::Builder {
+        let builder = std::thread::Builder::new().name(name.into());
+        #[cfg(test)]
+        if self.refuse_threads.fetch_and(!bit, AtomicOrdering::AcqRel) & bit != 0 {
+            return builder.stack_size(1 << 50);
+        }
+        let _ = bit;
+        builder
     }
 
     /// The store's answer once its segment work's failure is kept

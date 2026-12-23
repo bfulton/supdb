@@ -24,7 +24,9 @@ impl Maint {
 
     /// The segment work's own thread: every job in the order it came,
     /// then whatever finished meanwhile landed, then asleep until woken.
-    pub(super) fn run(mut self: Box<Self>, rx: std::sync::mpsc::Receiver<MaintJob>) {
+    /// Whether it ended at the tests' crash, with nothing joined and the
+    /// work to be given up as a dead process's (`give_up_dead`).
+    pub(super) fn run(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) -> bool {
         self.wake = Some(std::thread::current());
         let _ = self.shared.maint_thread.set(std::thread::current());
         // A store opened with pieces and no partition is shaped now.
@@ -37,10 +39,7 @@ impl Maint {
                 // The tests' crash (`Db::crash`): nothing more landed,
                 // joined, synced or freed, where the close below does all
                 // four, and the thread ends so that the crash can return.
-                // SAFETY: `self` is forgotten below and never dropped.
-                unsafe { self.give_up_dead() };
-                std::mem::forget(self);
-                return;
+                return true;
             }
             if self.shared.maint_stop.load(AtomicOrdering::Acquire) {
                 break;
@@ -49,8 +48,6 @@ impl Maint {
                 Ok(None) => continue,
                 Ok(Some(job)) => {
                     self.handle(job);
-                    // A merge the job joined is owed no plan by it.
-                    self.plan_made();
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -64,7 +61,7 @@ impl Maint {
                 self.key_check_step(KEY_CHECK_STEP);
             }
             self.one_look(false);
-            self.second_look(&rx);
+            self.second_look(rx);
             self.sweep_spares();
             self.run_spare_look();
             std::thread::park_timeout(self.poll_floor());
@@ -88,9 +85,58 @@ impl Maint {
             .maint_cpu_ns
             .store(thread_cpu_ns(), AtomicOrdering::Relaxed);
         self.stop();
+        false
     }
 
+    /// The segment work past a panic of its own thread: nothing is landed,
+    /// planned or written for the rest of the open, whose seal queue has
+    /// stopped (`Db::go_away`), an ask is refused, and at the close every
+    /// thread the work had in flight, and every seal handed since, is
+    /// joined. The channel is kept until the writer drops its end, since a
+    /// seal in it would be let go with it. Whether it ended at the tests'
+    /// crash, as `run` answers.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn end_unwound(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) -> bool {
+        loop {
+            if self.shared.life.dead() {
+                return true;
+            }
+            match rx.try_recv() {
+                Ok(MaintJob::Seal(job)) => self.sealing.push_back(job),
+                Ok(MaintJob::Ask(_, reply)) => {
+                    let _ = reply.send(Err(err("the store's segment work has stopped")));
+                }
+                #[cfg(feature = "testing")]
+                Ok(MaintJob::Pause(..) | MaintJob::Panic) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                // Woken by the writer's sends, its close and a crash.
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::park_timeout(IDLE_FOREVER)
+                }
+            }
+        }
+        self.join_forms();
+        for job in std::mem::take(&mut self.sealing) {
+            let _ = job.handle.join();
+        }
+        // What a merge wrote is left to the open's sweep: the work's own
+        // record of what is live is as the panic left it.
+        for m in std::mem::take(&mut self.compacting) {
+            let _ = m.handle.join();
+        }
+        self.join_finishes();
+        false
+    }
+
+    /// One job of the writer's, wherever the loop found it. A merge the job
+    /// joined is owed no plan by it.
     pub(super) fn handle(&mut self, job: MaintJob) {
+        self.do_job(job);
+        self.plan_made();
+    }
+
+    fn do_job(&mut self, job: MaintJob) {
         let op = self.op();
         match job {
             MaintJob::Seal(job) => {
@@ -893,7 +939,10 @@ impl Maint {
             Ok(true) => Ok(()),
             Ok(false) if read != self.shaped_at => {
                 self.shaped_at = read;
-                self.start_compact(None)
+                match self.whole_refused() {
+                    false => self.start_compact(None),
+                    true => Ok(()),
+                }
             }
             Ok(false) => Ok(()),
             Err(e) => Err(e),
@@ -908,23 +957,7 @@ impl Maint {
     /// being dropped, and a seal thread left running would go on mutating
     /// the directory under whoever reopens it.
     pub(super) fn stop(&mut self) {
-        // The build cancelled and joined: a test's hold on it is lifted
-        // before the close, as the seal holds are.
-        for b in [self.zbuild.take(), self.zahead.take()]
-            .into_iter()
-            .flatten()
-        {
-            b.cancel.store(true, AtomicOrdering::Release);
-            b.job.join();
-        }
-        if let Some(s) = self.z_sampling.take() {
-            let _ = s.handle.join();
-        }
-        // The rewarm's asks, which map the store's files by name, joined
-        // as every other job is: left, it ran on past the close.
-        if let Some(h) = self.z_rewarm.take() {
-            let _ = h.join();
-        }
+        self.join_forms();
         // A drain answered at its seal's readable landing left the rest of
         // that landing to the loop (`Options::drain_answers_readable`): a
         // store dropped before the loop came to it lands it here, so that
@@ -951,10 +984,69 @@ impl Maint {
                 self.stop_seals(&e);
             }
         }
-        for m in self.compacting.drain(..) {
-            let _ = m.handle.join();
+        // A merge that ended whole leaves its outputs to the open's sweep,
+        // which tells them from the live set by the manifest; one that
+        // failed gives back what it wrote, as at its landing.
+        for m in std::mem::take(&mut self.compacting) {
+            match m.handle.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => drop(self.merge_failed(m.inputs, &m.taken, e)),
+                Err(_) => {
+                    let e = std::io::Error::other("compaction thread panicked");
+                    drop(self.merge_failed(m.inputs, &m.taken, e));
+                }
+            }
         }
-        // After the merges: a merge joined above may have started the
+        self.join_finishes();
+        if self.pending_on()
+            && !self.pending.is_empty()
+            && !self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+        {
+            // The seals joined above are durable, where none failed: a slot
+            // with every name so, and the open after a clean close verifies
+            // nothing. A seal that failed -- joined here, landed before, or
+            // stopped by the writer's presync -- stopped the queue, and the
+            // close publishes nothing; that, or any error, leaves the
+            // pending slot, which the open verifies. The state is read
+            // inside an operation, as every read of it is.
+            let op = self.op();
+            let _ = self.publish();
+            drop(op);
+        }
+        let _ = self.sync_owed_slot(true);
+        self.one_look(true);
+        self.sync_helper = None;
+    }
+
+    /// The threads of the form files' work joined, for the close.
+    fn join_forms(&mut self) {
+        // The build cancelled and joined: a test's hold on it is lifted
+        // before the close, as the seal holds are.
+        for b in [self.zbuild.take(), self.zahead.take()]
+            .into_iter()
+            .flatten()
+        {
+            b.cancel.store(true, AtomicOrdering::Release);
+            #[cfg(test)]
+            self.shared
+                .form_joining
+                .store(true, AtomicOrdering::Release);
+            b.job.join();
+        }
+        if let Some(s) = self.z_sampling.take() {
+            let _ = s.handle.join();
+        }
+        // The rewarm's asks, which map the store's files by name, joined
+        // as every other job is: left, it ran on past the close.
+        if let Some(h) = self.z_rewarm.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// The threads that build the form files of the merges' outputs at
+    /// their finish joined, for the close.
+    fn join_finishes(&mut self) {
+        // After the merges: a merge joined before this may have started the
         // build of its outputs' form files at its finish, and joined before
         // them, that build ran on past the close, writing and renaming in
         // the directory. Every such thread's handle is kept at its spawn,
@@ -976,24 +1068,6 @@ impl Maint {
                 .store(true, AtomicOrdering::Release);
             let _ = h.join();
         }
-        if self.pending_on()
-            && !self.pending.is_empty()
-            && !self.shared.seal_wedged.load(AtomicOrdering::Acquire)
-        {
-            // The seals joined above are durable, where none failed: a slot
-            // with every name so, and the open after a clean close verifies
-            // nothing. A seal that failed -- joined here, landed before, or
-            // stopped by the writer's presync -- stopped the queue, and the
-            // close publishes nothing; that, or any error, leaves the
-            // pending slot, which the open verifies. The state is read
-            // inside an operation, as every read of it is.
-            let op = self.op();
-            let _ = self.publish();
-            drop(op);
-        }
-        let _ = self.sync_owed_slot(true);
-        self.one_look(true);
-        self.sync_helper = None;
     }
 
     /// In a store kept in one file, the files beside its segments that no
@@ -1132,6 +1206,10 @@ impl Maint {
             spares: Vec::new(),
             compacting: Vec::new(),
             merges_refused: Vec::new(),
+            merge_unstarted: None,
+            failing: Vec::new(),
+            refused_due: None,
+            promotion_due: None,
             refused: Vec::new(),
             sealing: std::collections::VecDeque::new(),
             seals_stopped: false,
@@ -1567,6 +1645,16 @@ impl Maint {
         if self.shared.fail_landing.swap(false, AtomicOrdering::AcqRel) {
             return Err(err("a test failed this landing"));
         }
+        // Before the slot and the publish: a table another stands frozen
+        // before, whose seal never came, is not this landing's to pass. Its
+        // segments published beside it, its values were read twice, and the
+        // sequence they cover took in the older table's commits, which the
+        // next open then skipped.
+        if !self.lands_next(table) {
+            return Err(err(
+                "a seal landed out of its order: a table frozen before its own has no seal",
+            ));
+        }
         // The pending publish first, before anything else this landing does:
         // the slot naming the seal's segments as pending, written now and
         // made durable with the directory's entries by the sync helper, so
@@ -1728,6 +1816,15 @@ impl Maint {
             self.seal_dir_sync()?;
         }
         Ok(false)
+    }
+
+    /// Whether `table` is the one a landing retires next: the oldest frozen
+    /// table, or with none frozen the live one.
+    pub(super) fn lands_next(&self, table: &std::sync::Arc<MemTable>) -> bool {
+        // SAFETY: this handle is pinned for its operation, and a state is
+        // freed only past every pinned slot.
+        let st = unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) };
+        std::sync::Arc::ptr_eq(st.frozen.first().unwrap_or(&st.mem), table)
     }
 
     /// The store's directory fsynced through the segment work's own
@@ -1982,6 +2079,7 @@ impl Maint {
     /// The decisions a landing makes once its seal is durable and counted
     /// out: the merges the new segment set makes due, and the shaping.
     pub(super) fn landed_decisions(&mut self) -> Result<()> {
+        self.refused_due = None;
         if self.opts.compact() {
             self.maybe_compact()?;
         }
@@ -1989,7 +2087,17 @@ impl Maint {
         SealCounts::add(&self.shared.seal_counts.plans, 1);
         self.plan_made();
         self.shape_if_read(true);
-        Ok(())
+        // A range due over a damaged input, and nothing else: told at each
+        // seal's landing, and not at the plans the reads make between. And
+        // a promotion's failure since the last, once.
+        match self
+            .refused_due
+            .take()
+            .or_else(|| self.promotion_due.take())
+        {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// A plan made: the one a landed seal was owed, where one was, and the
@@ -2090,6 +2198,7 @@ impl Maint {
     /// collected, then the store left partitioned, or the partitioning
     /// scheduled where the flush does not partition; see `Db::flush`.
     pub(super) fn drain(&mut self) -> Result<()> {
+        self.retry_failing();
         if !(self.opts.compact() && self.opts.partition_on_flush) {
             // A flush that does not partition promises its seal's landing,
             // which the ask joined before this, and leaves the merges to
@@ -2138,13 +2247,22 @@ impl Maint {
                 } else {
                     fences
                 };
+                // Over a damaged input alone, or a range whose promotion
+                // failed, the round answers the failure; beside one it
+                // merges the rest, and the round after it answers.
+                let (fences, refused) = self.past_kept_out(fences, 1, true);
                 if !fences.is_empty() {
                     self.start_compact(Some(fences))?;
+                } else if let Some(e) = refused.or_else(|| self.promotion_due.take()) {
+                    return Err(e);
                 }
             }
             Some(_) => {}
             None => {
                 if !(self.opts.promote() && self.promote_unpartitioned()?) {
+                    if let Some(e) = self.promotion_due.take() {
+                        return Err(e);
+                    }
                     self.start_compact(None)?;
                 }
             }
@@ -2181,6 +2299,7 @@ impl Maint {
         round: &mut dyn FnMut(&mut Maint) -> Result<()>,
     ) -> Result<()> {
         let mut left = self.drain_left();
+        self.merge_unstarted = None;
         while left > 0 {
             let before: Vec<String> = self.segs().iter().map(|s| s.name.clone()).collect();
             round(self)?;
@@ -2188,6 +2307,9 @@ impl Maint {
             // round retired (`refusals_standing`).
             let standing = self.refusals_standing();
             let now = self.drain_left();
+            if let Some(e) = self.merge_unstarted.take() {
+                return Err(e);
+            }
             if now >= left {
                 if standing
                     && self.compacting.is_empty()
@@ -2230,8 +2352,13 @@ impl Maint {
                         } else {
                             due
                         };
+                        let (due, refused) = self.past_kept_out(due, 1, false);
                         if !due.is_empty() {
                             self.start_compact(Some(due))?;
+                        }
+                        if let Some(e) = refused {
+                            self.flush_merge = !self.compacting.is_empty();
+                            return Err(e);
                         }
                     }
                     Some(_) => {}
@@ -2239,7 +2366,10 @@ impl Maint {
                 self.flush_merge = !self.compacting.is_empty();
             }
         }
-        Ok(())
+        match self.promotion_due.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// `segs` published as the live set, with the memtable `landed` --
@@ -2339,7 +2469,8 @@ impl Maint {
                 Some(_) => {
                     // Neither the live table nor the oldest frozen one: the
                     // table's own seal is the only publish that retires it,
-                    // and seals land in the order they were handed. Left
+                    // seals land in the order they were handed, and the
+                    // landing looked before it began (`lands_next`). Left
                     // as it is rather than a list emptied of some other
                     // table, whose seal has not landed.
                     debug_assert!(
@@ -2516,19 +2647,27 @@ impl Maint {
                         name
                     );
                 }
-                if self.wake.is_some() {
-                    let n = self.shared.next_dead.fetch_add(1, AtomicOrdering::Relaxed);
-                    let dead = self.dir.join(zfile::zpg_dead_name(n));
-                    if vault::rename(&zpg, &dead).is_ok() {
-                        self.spares.push(dead);
-                    } else {
-                        let _ = vault::remove_file(zpg);
-                    }
-                } else {
-                    let _ = vault::remove_file(zpg);
-                }
+                self.z_file_removed(&zfile::zpg_name(fields.0, fields.1));
             }
         }
+    }
+
+    /// The form file `name`, which no segment has any more, given a dead
+    /// name for the idle tick to unlink, or unlinked here where the segment
+    /// work is inline (`retire_seg`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn z_file_removed(&mut self, name: &str) {
+        let zpg = self.dir.join(name);
+        if self.wake.is_some() {
+            let n = self.shared.next_dead.fetch_add(1, AtomicOrdering::Relaxed);
+            let dead = self.dir.join(zfile::zpg_dead_name(n));
+            if vault::rename(&zpg, &dead).is_ok() {
+                self.spares.push(dead);
+                return;
+            }
+        }
+        let _ = vault::remove_file(zpg);
     }
 
     /// A merge is due when any one range has accumulated `l0_trigger`
@@ -2595,6 +2734,9 @@ impl Maint {
                     if self.opts.promote() && self.promote_unpartitioned()? {
                         return Ok(());
                     }
+                    if self.whole_refused() {
+                        return Ok(());
+                    }
                     return self.start_compact(None);
                 }
                 Ok(())
@@ -2638,7 +2780,11 @@ impl Maint {
                 } else {
                     due
                 };
+                let (due, refused) = self.past_kept_out(due, trigger, false);
                 if due.is_empty() {
+                    if refused.is_some() {
+                        self.refused_due = refused;
+                    }
                     return Ok(());
                 }
                 let rest_n = due.len();
@@ -2810,6 +2956,14 @@ impl Maint {
     /// write, and the old names unlinked -- in that order, so a crash on
     /// either side of the manifest leaves exactly one complete set for the
     /// orphan sweep to reconcile.
+    ///
+    /// A range that holds a segment no merge may take now is promoted no
+    /// more than it is merged, and one whose promotion fails is such a
+    /// range from then on (`promotion_failed`): both are left to
+    /// `past_kept_out`, and the ranges beside go on. Where the filesystem
+    /// takes no link, this range and those after it are left to the merge,
+    /// and the next call asks again. The error is one that is kept: a
+    /// failed sync, or a manifest's.
     pub(super) fn promote_ranges(&mut self, due: Vec<Fence>) -> Result<Vec<Fence>> {
         let mut rest = Vec::new();
         let flying: Vec<String> = self
@@ -2818,7 +2972,9 @@ impl Maint {
             .flat_map(|m| m.inputs.iter().cloned())
             .collect();
         let flying = Among::of(&flying);
-        for f in due {
+        let out = self.names_kept_out();
+        let mut due = due.into_iter();
+        while let Some(f) = due.next() {
             // The range's pieces: those cut at its fences and, for the last
             // range, those cut open-ended against an older set of fences,
             // whose range reached at least as low -- a tail's, named while
@@ -2847,6 +3003,15 @@ impl Maint {
                 rest.push(f);
                 continue;
             };
+            if !out.is_empty()
+                && pieces
+                    .iter()
+                    .chain([&pi])
+                    .any(|&i| out.contains(&self.segs()[i].name))
+            {
+                rest.push(f);
+                continue;
+            }
             if flying.has(&self.segs()[pi].name)
                 || pieces.iter().any(|&i| flying.has(&self.segs()[i].name))
             {
@@ -2905,14 +3070,13 @@ impl Maint {
                         };
                         renames.push((si, (bounds[j].clone(), hi)));
                     }
-                    match self.promotion_names(renames)? {
-                        Some(named) => {
-                            let counts = &self.shared.seal_counts;
-                            SealCounts::add(&counts.promoted, pieces.len() as u64);
-                            SealCounts::add(&counts.promoted_open, open_cut);
-                            self.apply_promotion(named)?;
+                    match self.promote(renames, (pieces.len() as u64, open_cut))? {
+                        Promotion::Made => {}
+                        Promotion::Left => rest.push(f),
+                        Promotion::NoLinks => {
+                            rest.push(f);
+                            rest.extend(due.by_ref());
                         }
-                        None => rest.push(f),
                     }
                 }
                 None => rest.push(f),
@@ -3005,6 +3169,10 @@ impl Maint {
                 _ => return Ok(false),
             }
         }
+        let out = self.names_kept_out();
+        if !out.is_empty() && self.segs().iter().any(|s| out.contains(&s.name)) {
+            return Ok(false);
+        }
         let whole: Fence = (Vec::new(), None);
         let Some(bounds) = self.promotion_chain(&whole, None, &mut pieces) else {
             return Ok(false);
@@ -3023,18 +3191,30 @@ impl Maint {
             };
             renames.push((si, (lo, hi)));
         }
-        match self.promotion_names(renames)? {
-            Some(named) => {
-                self.apply_promotion(named)?;
-                Ok(true)
-            }
-            None => Ok(false),
+        Ok(self.promote(renames, (0, 0))? == Promotion::Made)
+    }
+
+    /// The promotion that gives each of `renames`' segments its new fence,
+    /// and what came of it: left where a name refuses it
+    /// (`promotion_names`), and where it failed and was put back
+    /// (`promotion_failed`). An error is one that is kept. `counted` is
+    /// the pieces to count promoted, and those of them cut open-ended.
+    pub(super) fn promote(
+        &mut self,
+        renames: Vec<(usize, Fence)>,
+        counted: (u64, u64),
+    ) -> Result<Promotion> {
+        let inputs: Vec<String> = renames
+            .iter()
+            .map(|&(si, _)| self.segs()[si].name.clone())
+            .collect();
+        match self.promotion_names(renames) {
+            Ok(Some(named)) => self.apply_promotion(inputs, named, counted),
+            Ok(None) => Ok(Promotion::Left),
+            Err(e) => self.promotion_failed(inputs, e).map(|()| Promotion::Left),
         }
     }
 
-    /// Give each segment its new fence and level by hard link, publish,
-    /// then unlink the old names.
-    /// The renames are `promotion_names`' of the store as it stands.
     /// A segment this store wrote, opened to be installed: an index its
     /// open rebuilt is counted (`Db::ord_rebuilt_at_install`).
     pub(super) fn count_install(&self, seg: &Seg) {
@@ -3045,11 +3225,87 @@ impl Maint {
         }
     }
 
-    pub(super) fn apply_promotion(&mut self, named: Vec<(usize, String, String)>) -> Result<()> {
-        let mut old_names = Vec::with_capacity(named.len());
+    /// Give each segment its new fence and level by hard link, publish,
+    /// then unlink the old names.
+    /// The renames are `promotion_names`' of the store as it stands, and
+    /// a promotion that fails before its publish leaves the store as it
+    /// stood, its links taken back (`unlink_promoted`), and is not made
+    /// again at once (`promotion_failed`). A link refused for good
+    /// (`takes_no_link`) is no failure: the merge does without one.
+    pub(super) fn apply_promotion(
+        &mut self,
+        inputs: Vec<String>,
+        named: Vec<(usize, String, String)>,
+        counted: (u64, u64),
+    ) -> Result<Promotion> {
+        let (mut linked, mut no_links) = (0, false);
+        let segs = match self.link_promoted(&named, &mut linked, &mut no_links) {
+            Ok(segs) => segs,
+            Err(e) => {
+                self.unlink_promoted(&named[..linked]);
+                if no_links {
+                    return Ok(Promotion::NoLinks);
+                }
+                return self.promotion_failed(inputs, e).map(|()| Promotion::Left);
+            }
+        };
+        // Past the last step that can refuse it, and before a reader can
+        // see it: whoever finds the partitions finds them counted.
+        let counts = &self.shared.seal_counts;
+        SealCounts::add(&counts.promoted, counted.0);
+        SealCounts::add(&counts.promoted_open, counted.1);
+        self.publish_segs(segs);
+        self.publish()?;
+        let old_names: Vec<String> = named.into_iter().map(|(_, old, _)| old).collect();
+        self.retire_segs(&old_names);
+        Ok(Promotion::Made)
+    }
+
+    /// The new names of a promotion that failed before its publish
+    /// removed: they are made of the segments' ids, sequences and fences,
+    /// so the next try of the same promotion asks for the same ones, and a
+    /// link onto a name that stands is refused. The names alone, and only
+    /// those this promotion linked: the ordered index and the form file go
+    /// by the id and the sequence, which the live old name shares.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unlink_promoted(&self, linked: &[(usize, String, String)]) {
+        let _io = self.r.unlend();
+        for (_, _, new) in linked {
+            let _ = vault::remove_file(self.dir.join(new));
+        }
+    }
+
+    /// `old` linked under `new` in the store's directory.
+    fn link_name(&self, old: &str, new: &str) -> Result<()> {
+        #[cfg(test)]
+        {
+            let (refused, asked) = &self.shared.refuse_links;
+            let code = refused.load(AtomicOrdering::Acquire);
+            if code != 0 {
+                asked.fetch_add(1, AtomicOrdering::AcqRel);
+                return Err(std::io::Error::from_raw_os_error(code));
+            }
+        }
+        vault::hard_link(self.dir.join(old), self.dir.join(new))
+    }
+
+    /// A promotion up to its publish: each segment linked under its new
+    /// name and opened there, the links made durable, and the live set
+    /// that has them. `linked` counts the names made, and `no_links` says
+    /// the error is a link's, refused for good.
+    pub(super) fn link_promoted(
+        &mut self,
+        named: &[(usize, String, String)],
+        linked: &mut usize,
+        no_links: &mut bool,
+    ) -> Result<Vec<std::sync::Arc<Seg>>> {
         let mut segs = self.segs().to_vec();
         for (si, old, new) in named {
-            vault::hard_link(self.dir.join(&old), self.dir.join(&new))?;
+            let si = *si;
+            self.link_name(old, new)
+                .inspect_err(|e| *no_links = takes_no_link(e))?;
+            *linked += 1;
             // A segment is immutable once open, so the promoted one is
             // opened again under its new name: the partition's fences and
             // level come from the name. Its key index's checksum row is not
@@ -3063,26 +3319,27 @@ impl Maint {
             // it verified is not hashed again and a piece that failed under
             // it stays failed; and unchecked where it had none, the open
             // having verified it or its writer handed it.
-            let mut seg = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
+            let opened = match segs[si].lazy.as_ref().and_then(|l| l.keys.clone()) {
                 Some(checks) if !checks.all() => Seg::open_first_read(
                     &self.dir,
-                    &new,
+                    new,
                     self.advice_random(),
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
                     &self.shared.store_checks,
                     Some(checks),
-                )?,
+                ),
                 _ => Seg::open(
                     &self.dir,
-                    &new,
+                    new,
                     self.advice_random(),
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
                     KeyCheck::Never,
                     &self.shared.store_checks,
-                )?,
+                ),
             };
+            let mut seg = opened.map_err(|e| input_failed("promotion", old, e))?;
             self.count_install(&seg);
             // What the old name's open found of its records goes with the
             // file: a partition the open found holding a record with no
@@ -3104,14 +3361,10 @@ impl Maint {
                 _ => {}
             }
             segs[si] = std::sync::Arc::new(seg);
-            old_names.push(old);
         }
         self.dir_sync()?;
         self.rank_before_publish(&segs)?;
-        self.publish_segs(segs);
-        self.publish()?;
-        self.retire_segs(&old_names);
-        Ok(())
+        Ok(segs)
     }
 
     /// A promotion's renames as names: each segment whose fences change,
