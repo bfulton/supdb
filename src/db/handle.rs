@@ -654,6 +654,9 @@ pub(super) struct FormsState {
     /// ext-kv scan phase spent 15 minutes a rep in that walk, twice -- once
     /// through the live table and once through the frozen one.
     pub(super) scan_keys: std::cell::RefCell<Option<(u64, std::sync::Arc<Snapshot>)>>,
+    /// Where a walk that stopped at its bytes goes on from
+    /// (`Reader::scan_merged` under `STOPS`), until its caller takes it.
+    pub(super) stopped: std::cell::Cell<Option<Vec<u8>>>,
     /// The unsealed keys for a scan made from inside a scan's callback
     /// (`Reader::scan_nested`), with the state's generation, its live
     /// table and the entries of it the snapshot covers: an order of the
@@ -944,6 +947,7 @@ impl FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
             scan_keys: std::cell::RefCell::new(None),
+            stopped: std::cell::Cell::new(None),
             nested_keys: std::cell::RefCell::new(None),
             snap_refused: std::cell::Cell::new(None),
             cache_used: std::cell::Cell::new(false),
@@ -1640,9 +1644,9 @@ pub struct Cursor<'a> {
     pub(super) left: usize,
     /// The whole scan's length, by which each page's walk is advised.
     pub(super) span: usize,
-    /// The most keys the next page walks: `SCAN_REST`, and under a cipher as
-    /// many as a scan walks between its rests (`Reader::rest_keys`).
-    pub(super) page: usize,
+    /// Where the cursor began to read, under `Isolation::Dirty`
+    /// (`Reader::since`).
+    pub(super) since: Option<Begun>,
     /// The page's copies.
     pub(super) bufs: CursorBufs,
     /// The next item `next_value` hands over.
@@ -1709,6 +1713,10 @@ impl Cursor<'_> {
     pub fn next_value(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
         if self.at == self.bufs.items.len() {
             self.fill()?;
+            // A page under a cipher may have passed deleted keys alone.
+            while self.bufs.items.is_empty() && self.next.is_some() {
+                self.fill()?;
+            }
             if self.at == self.bufs.items.len() {
                 return Ok(None);
             }
@@ -1730,8 +1738,9 @@ impl Cursor<'_> {
         }))
     }
 
-    /// The next page, walked in the cursor's state: at most `page`
-    /// keys, as a long scan under a cipher walks between its rests. The
+    /// The next page, walked in the cursor's state: at most `SCAN_REST`
+    /// keys, and under a cipher no more than a long scan walks between its
+    /// rests (`Reader::scan_walk`), wherever the cursor was made. The
     /// read ends at the call after the page that reached the scan's end or
     /// its limit, which finds nothing left, and at an error.
     pub(super) fn fill(&mut self) -> Result<()> {
@@ -1758,7 +1767,7 @@ impl Cursor<'_> {
             r.set_view(self.view);
             was
         });
-        let want = self.left.min(self.page);
+        let want = self.left.min(SCAN_REST);
         let CursorBufs { buf, items } = &mut self.bufs;
         // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
         // 32-bit one (`MAX_VALUE_LEN`).
@@ -1767,7 +1776,7 @@ impl Cursor<'_> {
         // left (`CursorBufs`), so a value is one look at the room and its
         // two copies.
         items.reserve(want);
-        let walked = r.scan_body(&from, want, self.span, |k, v| {
+        let mut see = |k: &[u8], v: &[u8]| {
             let (at, n) = (buf.len(), k.len() + v.len());
             if buf.capacity() - at < n {
                 buf.reserve(n);
@@ -1786,12 +1795,23 @@ impl Cursor<'_> {
                 key: k.len() as u32,
                 value: v.len() as u32,
             });
-        });
+        };
+        let paged = cfg!(feature = "cipher") && attn_paged(r.attn.get());
+        let walked = match self.since.filter(|&s| !paged && r.written_since(s)) {
+            Some(s) => r
+                .scan_since(&from, want, s, false, &mut see)
+                .map(|n| (n, None)),
+            #[cfg(feature = "cipher")]
+            None if paged => r.scan_walk(&from, (want, self.left), self.span, self.since, see),
+            None => r
+                .scan_body::<_, false>(&from, want, self.span, see)
+                .map(|n| (n, None)),
+        };
         if let Some(was) = moved {
             r.set_view(was);
         }
-        let n = match walked {
-            Ok(n) => n,
+        let (n, on) = match walked {
+            Ok(walked) => walked,
             Err(e) => {
                 if borrowed {
                     r.shared.readers.page_idle_at(r.own());
@@ -1801,24 +1821,25 @@ impl Cursor<'_> {
             }
         };
         self.left -= n;
-        if n < want || self.left == 0 {
+        if (if paged { on.is_none() } else { n < want }) || self.left == 0 {
             if borrowed {
                 r.shared.readers.page_idle_at(r.own());
             }
             return Ok(());
         }
-        // The least key above the last: the last with a zero after it.
-        let last = self.bufs.items.last().expect("a page of keys");
-        let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
-        next.push(0);
+        // The least key above the last: the last with a zero after it. A
+        // walk under a cipher says where the next begins, since it may have
+        // passed keys that hold nothing.
+        let next = on.unwrap_or_else(|| {
+            let last = self.bufs.items.last().expect("a page of keys");
+            let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
+            next.push(0);
+            next
+        });
         // A rest, where nothing but cursors is in progress on the handle
         // (`Reader::only_cursors`).
         if r.only_cursors() {
-            let rest = r.unlend();
-            if rest.0.is_some() {
-                self.page = r.rest_keys(&next, (n, self.bufs.buf.len() as u64));
-            }
-            self.rest = Some(rest);
+            self.rest = Some(r.unlend());
         } else if borrowed {
             r.shared.readers.page_idle_at(r.own());
         }
@@ -1934,6 +1955,10 @@ pub(super) const RESTED: u32 = 1 << 29;
 
 /// The bits `Reader::depth` carries beside the depth.
 pub(super) const MARKS: u32 = MOVED | RESTED;
+
+/// The live table's log length, entries and watermark where a scan under
+/// `Isolation::Dirty` began (`Reader::since`).
+pub(super) type Begun = (usize, usize, u64);
 
 /// What a handle's reads see: the isolation, and under it the state, the
 /// bounds on the live table's log and entries, and the watermark, as

@@ -4171,6 +4171,12 @@ impl Readers {
     }
 }
 
+/// What a delete adds to `MemTable::tombs`, whose lower bits count the puts
+/// over a value: one word says that there is a tombstone, which every read
+/// asks, and how many keys may be left without a value, which a scan under
+/// a cipher asks (`Reader::rest_keys`).
+const DELETED: usize = 1 << 30;
+
 impl MemTable {
     /// The bytes the table's keys and values take in its arenas, for a
     /// seal that says what its pieces will hold (`vault::expect`).
@@ -4830,6 +4836,18 @@ impl MemTable {
         self.tombs.load(AtomicOrdering::Relaxed)
     }
 
+    /// The most keys of the table a delete may have left without a value: of
+    /// a shared table, which counts no further than one, all of them. Never
+    /// fewer; a billion puts over a value read as one more.
+    #[cfg(feature = "cipher")]
+    pub(super) fn deleted(&self) -> usize {
+        match self.tombs() / DELETED {
+            0 => 0,
+            _ if self.shared.is_some() => self.len(),
+            n => n,
+        }
+    }
+
     /// The offset of the entry's newest chunk, or `NO_CHUNK`.
     pub(super) fn head(e: Entry<'_>) -> u64 {
         e.head
@@ -4898,6 +4916,26 @@ impl MemTable {
             self.vals.tail(w) as u64
         };
         (self.log_len(), self.len(), wm)
+    }
+
+    /// The log's length, the entries and the watermark as they stand, for a
+    /// reader no commit bounds (`Reader::since`): `staged_at` for one that is
+    /// not the writer, whose arena's tail is its own, so the watermark is
+    /// taken past the newest chunk of the last entry the log names. An entry
+    /// written meanwhile may be in one of the three and not in another, and
+    /// shows no value.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn written_at(&self) -> (usize, usize, u64) {
+        let log = self.log_end(usize::MAX);
+        let wm = if self.stream || self.shared.is_some() {
+            SEE_ALL
+        } else if log == 0 {
+            0
+        } else {
+            MemTable::head(self.entry(self.log_at(log - 1).0)) + 1
+        };
+        (log, self.len_written(), wm)
     }
 
     /// The last commit's log length, entry count and watermark, all three
@@ -5898,16 +5936,16 @@ impl MemTable {
             b[..8].copy_from_slice(&prev.to_le_bytes());
             b[8..].copy_from_slice(&TOMB_LEN.to_le_bytes());
         });
-        self.note_tomb();
+        self.note_tomb(DELETED);
         off as u64
     }
 
-    /// Writer: one more tombstone in the table. A load and a store, the
-    /// table having one writer.
+    /// Writer: one more tombstone in the table, `by` a put's `1` or a
+    /// delete's `DELETED`. A load and a store, the table having one writer.
     #[inline]
-    pub(super) fn note_tomb(&self) {
+    pub(super) fn note_tomb(&self, by: usize) {
         self.tombs.store(
-            self.tombs.load(AtomicOrdering::Relaxed) + 1,
+            self.tombs.load(AtomicOrdering::Relaxed) + by,
             AtomicOrdering::Relaxed,
         );
     }
@@ -5930,7 +5968,7 @@ impl MemTable {
             b[CHUNK_HDR + 8..2 * CHUNK_HDR].copy_from_slice(&(value.len() as u32).to_le_bytes());
             b[2 * CHUNK_HDR..].copy_from_slice(value);
         });
-        self.note_tomb();
+        self.note_tomb(1);
         chunk
     }
 
@@ -7273,8 +7311,12 @@ impl MemTable {
             // The count says only that there is a tombstone (`tombs`), and
             // a word every put stores to is a line every writer's core
             // takes.
-            if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
-                self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
+            let by = match w {
+                SharedWrite::Delete => DELETED,
+                _ => 1,
+            };
+            if self.tombs.load(AtomicOrdering::Relaxed) < by {
+                self.tombs.fetch_add(by, AtomicOrdering::Relaxed);
             }
         }
         match w {

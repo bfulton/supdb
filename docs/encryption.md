@@ -140,7 +140,11 @@ take back a plain store's page cache, so the store gives way itself as the
 process grows. A size you set is held whatever the process does beside it,
 except while one read holds more than it: what a read is lent stays until
 the read ends or rests, and a key's values are read in one piece, so a key
-whose values outrun the cache holds it past its size for that read.
+whose values outrun the cache holds it past its size for that read. A scan,
+a range, a prefix or a cursor made outside any other read rests by the bytes
+of the records it passes, deleted ones among them: four mebibytes between
+two rests, or eight where its keys are so few that no key section is read to
+tell, and at the least one key.
 A file being written is in memory whole until it is sealed into the
 directory, so beside the cache the store holds what it has in flight, a
 seal's or a merge's output (`Options::seal_bytes`, `partition_bytes`). The
@@ -231,10 +235,12 @@ What is not detected:
   A log page's header names what was durable under a checksum anyone can
   compute, so rewriting one gains nothing such a cut does not;
 - with a mark, another history of the same store: a mark names a store and
-  a sequence, not which history reached it. Where the store is run on from
-  an earlier copy of itself, opened with no mark or with one older than the
-  newest sync, any copy of the history it left that stands past the mark
-  opens under it;
+  a sequence, not which history reached it. Where the store went on from an
+  earlier state of itself -- an older copy, or a crash or a cut that took
+  commits no sync had covered -- any copy of the history it left that stands
+  past the mark opens under it, whichever marks the opens between were
+  given. A mark taken after every sync, the newest kept, narrows that to the
+  copies past the newest sync, and does not close it;
 - a copy of a running process resumed twice from one snapshot of a
   virtual machine: on Linux 6.11 and later, whose vDSO gives each log
   record's nonce eight bytes of the kernel's generator, two copies repeat
