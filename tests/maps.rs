@@ -434,6 +434,10 @@ fn a_refused_shared_write(tag: &str, site: BlockSite) {
         .put_if(b"third", None, b"three")
         .expect_err("a write that finds the table full for a refusal answers it");
     assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
+    let e = h
+        .rmw(b"first", b"four", |_| {})
+        .expect_err("and so does a read-modify-write");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
     // The writer's own write into the table the refusal filled answers it
     // too, through its commit, and is not written to a table sealed in
     // its place (`Db::write_shared_own`).
