@@ -14,8 +14,10 @@
 //! db.append(b"user:42", b"opened report");
 //! db.commit()?; // durable when this returns
 //!
-//! db.read_all(b"user:42", |value| println!("{value:?}"))?;
-//! db.scan_prefix(b"user:", 100, |key, value| println!("{key:?} {value:?}"))?;
+//! db.read_all(b"user:42", |value| println!("{}", String::from_utf8_lossy(value)))?;
+//! db.scan_prefix(b"user:", 100, |key, value| {
+//!     println!("{} {}", String::from_utf8_lossy(key), String::from_utf8_lossy(value))
+//! })?;
 //! db.close()?;
 //! # Ok(())
 //! # }

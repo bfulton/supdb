@@ -3364,7 +3364,9 @@ impl Vault {
     }
 
     /// `write_envelope` under a name of the caller's choosing, the envelope
-    /// still `disk`'s, bound to its kind and token. One that is not synced
+    /// still `disk`'s, bound to its kind and token. One that fails leaves
+    /// no file: the store knows a file by its envelope's name only once it
+    /// is written, and nothing would remove a part of one. One that is not synced
     /// here rides the next sync of the store's data file where the store is
     /// kept in one (`File::ride`), which is nothing for a file of the
     /// directory's.
@@ -3384,6 +3386,24 @@ impl Vault {
         // Under a key of the file's own, which has no name of the caller's.
         let opts = EncryptOptions::default();
         let file = self.env_create(name)?;
+        self.envelope_into(file, mem, len, name, disk, &*aead, &opts, sync)
+            .inspect_err(|_| self.env_remove(name))
+    }
+
+    /// The envelope of the `len` bytes of `mem` written into `file`, made
+    /// under `name` for it (`write_envelope_at`).
+    #[allow(clippy::too_many_arguments)] // one call's, split for its error
+    fn envelope_into(
+        &self,
+        file: File,
+        mem: &OsFile,
+        len: u64,
+        name: &str,
+        disk: &Disk,
+        aead: &dyn crypt::Aead,
+        opts: &EncryptOptions,
+        sync: bool,
+    ) -> Result<u64> {
         // In the store's data file the envelope's room is said before its
         // first byte: its length is its plaintext's and its chunks' tags,
         // known here. A file written there with no word of its size is
@@ -3406,21 +3426,17 @@ impl Vault {
         };
         let ctx = disk.context();
         if len == 0 {
-            crypt::encrypt_for(
-                &crate::bytes::SliceBytes(&[]),
-                &mut out,
-                &*aead,
-                &opts,
-                &ctx,
-            )?;
+            crypt::encrypt_for(&crate::bytes::SliceBytes(&[]), &mut out, aead, opts, &ctx)?;
         } else {
             // SAFETY: a mapping of a memory file the store owns, whose
             // writer has finished with it.
             let map = unsafe { memmap2::Mmap::map(mem)? };
             keep_out_of_core(map.as_ptr(), map.len());
             let src = MmapBytes::from_map(map);
-            crypt::encrypt_for(&src, &mut out, &*aead, &opts, &ctx)?;
+            crypt::encrypt_for(&src, &mut out, aead, opts, &ctx)?;
         }
+        #[cfg(all(test, target_os = "linux"))]
+        tests::envelope_hook(self, name)?;
         let out = out.file;
         if sync {
             out.sync_all().map_err(sync_failed)?;
@@ -3613,10 +3629,14 @@ impl Vault {
                     let keep = self.keeps(&mem);
                     #[cfg(all(test, target_os = "linux"))]
                     tests::persist_gate(&self.real);
-                    // A write that fails here leaves the index's envelope
-                    // under a token no segment has: no manifest lists it,
-                    // and it is free room to the open after.
-                    mem.with(|f| self.write_envelope(f, &disk, &key, true))?;
+                    // The index's envelope goes with a segment's that
+                    // fails: it is under a token no segment has.
+                    mem.with(|f| self.write_envelope(f, &disk, &key, true))
+                        .inspect_err(|_| {
+                            if let Some((_, odisk, _)) = &ahead {
+                                self.env_remove(&odisk.name());
+                            }
+                        })?;
                     made = true;
                     if named {
                         Counts::add(&self.counts.late, 1);
@@ -3749,6 +3769,9 @@ impl Vault {
         }
         if held {
             self.settled(&mut files, ord, mem, odisk, keep)?;
+        } else {
+            // Removed while its envelope was written: nobody's.
+            self.env_remove(&odisk.name());
         }
         Ok(())
     }
@@ -7649,6 +7672,26 @@ pub(crate) mod tests {
     #[cfg(feature = "cipher")]
     static PERSIST_GATE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
+    /// A test's: what is run as an envelope of the store at a directory is
+    /// written and before its sync, handed the vault and the envelope's
+    /// name; its error is the write's. One store at a time.
+    #[cfg(feature = "cipher")]
+    type EnvelopeHook = fn(&Vault, &str) -> Result<()>;
+    #[cfg(feature = "cipher")]
+    static ENVELOPE_HOOK: std::sync::Mutex<Option<(PathBuf, EnvelopeHook)>> =
+        std::sync::Mutex::new(None);
+
+    #[cfg(feature = "cipher")]
+    pub(super) fn envelope_hook(v: &Vault, name: &str) -> Result<()> {
+        let hook = ENVELOPE_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(real, _)| *real == v.real)
+            .map(|(_, f)| *f);
+        hook.map_or(Ok(()), |f| f(v, name))
+    }
+
     /// The gate's wait, in the writer of a segment's envelope
     /// (`Vault::persist_with`): nothing for a store no test has gated.
     #[cfg(feature = "cipher")]
@@ -8190,6 +8233,96 @@ pub(crate) mod tests {
         assert_eq!(renamed(v), 2);
         assert!(v.files().get(gone).is_some_and(|e| e.disk.is_none()));
         let _ = std::fs::remove_dir_all(&real);
+    }
+
+    /// An envelope whose write fails, a segment's, its index's or a form
+    /// file's, leaves no file of it and none of the one written ahead of
+    /// it, in a store of files and in one kept in one, and the write tried
+    /// again makes it: a device that is full stayed so by what the store
+    /// had written there and knew nothing of. And so does the envelope of
+    /// an index the store let go of while it was written.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn an_envelope_that_fails_leaves_no_file() {
+        fn full(name: &str, kind: &str) -> Result<()> {
+            let ends = match kind {
+                "" => !name.contains('.'),
+                k => name.ends_with(k),
+            };
+            if ends {
+                return Err(Error::from_raw_os_error(libc::ENOSPC));
+            }
+            Ok(())
+        }
+        let hooks: [(&str, EnvelopeHook); 4] = [
+            ("segment", |_, n| full(n, "")),
+            ("index", |_, n| full(n, ".o")),
+            ("form", |_, n| full(n, ".z.tmp")),
+            ("gone", |v, n| {
+                if n.ends_with(".o") {
+                    v.files().remove("ord-1.oidx").expect("premise: the index");
+                }
+                Ok(())
+            }),
+        ];
+        for in_one in [false, true] {
+            for (what, hook) in hooks {
+                let tag = format!("{what}, in one file {in_one}");
+                let real = dir(&format!("envfail-{what}-{in_one}"));
+                let held = Vault::create(&real, &cipher(4)).unwrap();
+                if in_one {
+                    held.vault().keep_in(One::create(&real).unwrap());
+                }
+                let d = held.dir();
+                let v = held.vault();
+                let envelopes = || -> Vec<String> {
+                    let mut names = match v.one() {
+                        Some(one) => one.names(),
+                        None => on_disk(&real).into_iter().map(|(n, _)| n).collect(),
+                    };
+                    names.retain(|n| n.starts_with("x-"));
+                    names
+                };
+                put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
+                put(&d.join("ord-1.oidx"), &b"an index ".repeat(100));
+                let pairs = pair("par-1.sup", Some("ord-1.oidx"));
+                let form = what == "form";
+                if form {
+                    v.persist(&pairs, false).unwrap();
+                    put(&d.join("zpg-1.zpg"), &b"a form file ".repeat(100));
+                }
+                let persist = || match form {
+                    true => v
+                        .persist_form("par-1.sup", "zpg-1.zpg", false, None)
+                        .map(|(made, _)| assert!(made)),
+                    false => v.persist(&pairs, false).map(drop),
+                };
+                let before = envelopes();
+                *ENVELOPE_HOOK.lock().unwrap() = Some((real.clone(), hook));
+                let r = persist();
+                *ENVELOPE_HOOK.lock().unwrap() = None;
+                if what == "gone" {
+                    r.unwrap();
+                    assert_eq!(envelopes().len(), 1, "{tag}: {:?}", envelopes());
+                } else {
+                    let e = r.expect_err(&tag);
+                    assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{tag}: {e}");
+                    // A segment's own stands where its index's failed
+                    // behind it, named by the store and removed with it.
+                    let behind = usize::from(what == "index" && !in_one);
+                    assert_eq!(
+                        envelopes().len(),
+                        before.len() + behind,
+                        "{tag}: {:?} and {before:?}",
+                        envelopes()
+                    );
+                    persist().unwrap_or_else(|e| panic!("{tag}: again: {e}"));
+                    assert_eq!(envelopes().len(), 2 + usize::from(form), "{tag}");
+                }
+                drop(held);
+                let _ = std::fs::remove_dir_all(&real);
+            }
+        }
     }
 
     /// A form file written again for the same segment leaves the view over
