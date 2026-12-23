@@ -76,7 +76,8 @@ fn the_plan_follows_the_arms_the_rungs_and_the_keys_asked_for() {
 
 /// A bounded row is without an arm its bound has no room for, and refuses
 /// one named: under a quarter of a gigabyte FASTER has no log beside its
-/// index at either rung, and under five it has.
+/// index at either rung, and under five both its arms have, the one with a
+/// read cache its pages for that too.
 #[test]
 fn a_bound_leaves_out_an_arm_it_has_no_room_for() {
     let ooc = |bound: &str, more: &[&str]| {
@@ -93,18 +94,28 @@ fn a_bound_leaves_out_an_arm_it_has_no_room_for() {
     assert_eq!(code, Some(0), "{err}");
     let (code, less, err) = ooc(small, &[]);
     assert_eq!(code, Some(0), "{err}");
-    let line = |text: &str| text.lines().next().unwrap().to_string();
-    assert_eq!(line(&less), line(&all).replace(",faster", ""));
+    let arms = |text: &str| -> Vec<String> {
+        let line = text.lines().next().unwrap();
+        let named = line.strip_prefix("arms ").unwrap();
+        named.split(',').map(String::from).collect()
+    };
+    let (fasters, others): (Vec<String>, Vec<String>) = arms(&all)
+        .into_iter()
+        .partition(|a| a.starts_with("faster"));
+    assert_eq!(arms(&less), others);
     if !engines::ARMS.contains(&"faster") {
+        assert!(fasters.is_empty(), "{fasters:?}");
         return;
     }
-    assert_ne!(line(&less), line(&all));
-    let (code, _, err) = ooc(small, &["--arms", "supdb,faster"]);
-    assert_eq!(code, Some(2));
-    assert!(
-        err.contains("at 3000000 keys a bound of 268435456"),
-        "{err}"
-    );
+    assert_eq!(fasters, ["faster", "faster-readcache"]);
+    for arm in fasters {
+        let (code, _, err) = ooc(small, &["--arms", &format!("supdb,{arm}")]);
+        assert_eq!(code, Some(2), "{arm}");
+        assert!(
+            err.contains("at 3000000 keys a bound of 268435456"),
+            "{arm}: {err}"
+        );
+    }
 }
 
 /// What `run` refuses, `--print-plan` refuses alike, with nothing printed:

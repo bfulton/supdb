@@ -62,7 +62,7 @@ for g in $groups; do
       for f in tests/*.rs; do
         [ "$f" = tests/plan.rs ] || set -- "$@" --test "$(basename "$f" .rs)"
       done
-      cargo test --profile checked --features testing "$@"
+      cargo test --profile checked --features testing --no-fail-fast "$@"
       ;;
     test-lib)
       say test-lib
@@ -73,7 +73,8 @@ for g in $groups; do
       # Under `testing`, the engine's seams: a test here holds a merge
       # (`Db::hold_merge_start`), and the library refuses its tests without
       # the feature.
-      cargo test --profile checked --features testing --lib --bins --test plan
+      # A binary that fails keeps none behind it from running.
+      cargo test --profile checked --features testing --no-fail-fast --lib --bins --test plan
       # And on the engine built with its cipher (`cipher`), the tests that
       # open the suite's cipher arms, which the default build refuses by
       # name: each asked for by name, since a test renamed is a test this
