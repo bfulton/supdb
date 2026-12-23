@@ -299,7 +299,11 @@ impl OpenTurn {
     }
 }
 
-pub(super) fn check_options(opts: &Options) -> Result<()> {
+/// The options refused before a store is made or opened under them: a
+/// number out of its bounds (`bounds::check`), and options that do not
+/// stand beside each other.
+pub(super) fn check_options(opts: &mut Options) -> Result<()> {
+    bounds::check(opts)?;
     // A record no output can hold alone, its key the longest and its run
     // inline, which no cut ahead of a key can help (`Emitter::cut`): the
     // limit is the flat index's, or one a test lowered.

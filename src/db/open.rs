@@ -116,10 +116,7 @@ impl Db {
 
     /// The largest file a partition may be, in bytes.
     pub(super) fn partition_limit(&self) -> u64 {
-        self.opts
-            .partition_bytes
-            .unwrap_or(self.opts.seal_bytes)
-            .max(1) as u64
+        self.opts.partition_target()
     }
 
     /// Both `seg-` and `par-` names carry id then covered end-sequence in
@@ -211,7 +208,7 @@ impl Db {
     /// that caller's loop, two moves an operation of the merge probe's.
     #[inline(never)]
     pub fn create(dir: &Path, mut opts: Options) -> crate::Result<Db> {
-        check_options(&opts)?;
+        check_options(&mut opts)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
         // Whether the creation makes the directory itself, which a refusal
@@ -1023,7 +1020,7 @@ impl Db {
     /// gets the other, the directory fsynced before it is made and after,
     /// before the open removes anything.
     pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
-        check_options(&opts)?;
+        check_options(&mut opts)?;
         // No directory: no store, said as an open says it of an empty one,
         // the system's answer under it, before anything asks the directory
         // anything else.

@@ -283,11 +283,7 @@ impl Maint {
                 fences.as_ref().map_or(0, |f| f.len())
             );
         }
-        let pb = self
-            .opts
-            .partition_bytes
-            .unwrap_or(self.opts.seal_bytes)
-            .max(1);
+        let pb = self.opts.partition_target() as usize;
         // The inputs' files together, read once for the count of parts and
         // the records cut, and a length that cannot be read answered here:
         // counted as no bytes, it left the cut off and the merge met the

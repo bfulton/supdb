@@ -2999,11 +2999,7 @@ impl Maint {
             if s.tombs {
                 return Ok(false);
             }
-            let pb = self
-                .opts
-                .partition_bytes
-                .unwrap_or(self.opts.seal_bytes)
-                .max(1) as u64;
+            let pb = self.opts.partition_target();
             match vault::len(self.dir.join(&s.name)) {
                 Ok(len) if len <= pb => {}
                 _ => return Ok(false),

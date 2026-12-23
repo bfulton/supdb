@@ -121,7 +121,9 @@ impl AlignedWriter {
         ahead: u64,
         maps: blocks::PieceMaps,
     ) -> AlignedWriter {
-        let piece = piece.max(4096);
+        // A store's is checked where it opens; a writer made alone has its
+        // options from its caller unasked.
+        let piece = piece.clamp(4096, bounds::WRITE_PIECE_MOST);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
         // own writes to the device where the writer would have after each
