@@ -2077,8 +2077,8 @@ impl RetireList<Box<State>> {
     /// operation of the writer or its upkeep reads, under a pin with no
     /// end, and no snapshot does.
     pub(super) fn of_states() -> RetireList<Box<State>> {
-        let mut l = RetireList::new();
-        l.alone = |st: &Box<State>| st.replaced().clear();
+        let mut l: RetireList<Box<State>> = RetireList::new();
+        l.alone = |st| st.replaced().clear();
         l
     }
 }

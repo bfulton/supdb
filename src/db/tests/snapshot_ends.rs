@@ -779,6 +779,11 @@ fn a_form_a_snapshot_took_serves_its_next_scans() {
     sees(&r, 1);
     let first = takes();
     assert!(first > 0, "premise: forms taken");
+    assert_eq!(
+        r.own().built.load(AtomicOrdering::Relaxed),
+        0,
+        "every block was published, the clean ones by the table's word"
+    );
     sees(&r, 1);
     assert_eq!(takes(), first, "taken once");
     r.release();
@@ -790,6 +795,87 @@ fn a_form_a_snapshot_took_serves_its_next_scans() {
         }
     }
     sees(&r, 2);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot's handle takes a published form where the published table
+/// has reached its position and the form is of it, and no other: each of
+/// the words that say so, moved in turn.
+#[test]
+fn a_form_is_taken_by_the_words_that_vouch_for_it() {
+    let (dir, db) = published("snapshot-ends-vouched", inline());
+    let r = db.reader().unwrap();
+    let null = std::ptr::null_mut();
+    let part = |r: &Reader| {
+        r.state().forms[0]
+            .iter()
+            .position(|s| !s.load(AtomicOrdering::Relaxed).is_null())
+            .expect("premise: a form published")
+    };
+    {
+        let _op = r.entered();
+        assert!(r.adopt_form(0, part(&r)).is_none(), "under `Latest`");
+    }
+    r.snapshot();
+    let _op = r.entered();
+    let (st, b) = (r.state(), part(&r));
+    let bound = r.forms_bound().unwrap();
+    assert!(bound > 0 && st.forms_at.load(AtomicOrdering::Relaxed) == bound);
+    let slot = &st.forms[0][b];
+    let was = slot.load(AtomicOrdering::Relaxed);
+    // SAFETY: the state's own, and nothing publishes while the test runs.
+    let form = unsafe { &*was }.form.clone();
+    let wide = std::sync::Arc::new(Cached::Wide(WideBlock {
+        sorted: Vec::new(),
+        seen: 0,
+        covered: false,
+        walks: 0,
+        rent_keys: 0,
+        heavy: false,
+        short: false,
+    }));
+    // The table's position, whether it is complete, the block's form and
+    // the form's position; and whether it is taken.
+    let table = [
+        (bound, true, Some((&form, bound)), true),
+        (bound, false, Some((&form, bound)), true),
+        (bound + 1, false, Some((&form, bound)), true),
+        (bound - 1, true, Some((&form, bound - 1)), false),
+        (FORMS_AT_NONE, true, Some((&form, bound)), false),
+        (bound + 1, true, Some((&form, bound + 1)), false),
+        (bound, true, Some((&wide, 0)), false),
+        (bound, true, None, true),
+        (bound + 1, true, None, true),
+        (bound, false, None, false),
+        (bound - 1, true, None, false),
+    ];
+    for (i, (at, complete, f, takes)) in table.into_iter().enumerate() {
+        let p = f.map_or(null, |(form, at)| {
+            Box::into_raw(Box::new(CanonicalForm {
+                form: form.clone(),
+                bytes: 0,
+                at,
+            }))
+        });
+        st.forms_at.store(at, AtomicOrdering::Relaxed);
+        st.forms_complete.store(complete, AtomicOrdering::Relaxed);
+        slot.store(p, AtomicOrdering::Relaxed);
+        let took = r.adopt_form(0, b);
+        assert_eq!(took.is_some(), takes, "row {i}");
+        if let Some(took) = took {
+            let want = if f.is_some() { &form } else { &r.fs().clean };
+            assert!(std::sync::Arc::ptr_eq(&took, want), "row {i}");
+        }
+        slot.store(was, AtomicOrdering::Relaxed);
+        if !p.is_null() {
+            // SAFETY: made above, and out of the slot again.
+            drop(unsafe { Box::from_raw(p) });
+        }
+    }
+    st.forms_at.store(bound, AtomicOrdering::Relaxed);
+    drop(_op);
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

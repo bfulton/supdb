@@ -660,18 +660,6 @@ impl<const N: usize> Counts<N> {
 /// address, and how many of the table's entries the handle reads.
 pub(super) type NestedOf = (u64, usize, usize);
 
-/// A scan of a snapshot's handle that takes published forms into the
-/// handle's own table (`Reader::adopts_forms`): its tick, the state and the
-/// position it reads at, and whether the published table was complete as it
-/// began, a block with no form then being a clean one.
-#[derive(Clone, Copy)]
-pub(super) struct Adopts {
-    pub(super) tick: u32,
-    pub(super) gen: u64,
-    pub(super) bound: Option<usize>,
-    pub(super) complete: bool,
-}
-
 pub(super) struct FormsState {
     /// PROTOTYPE: the block cache's table for each segment, by position
     /// in `segs`, made on first use and dropped whenever the segments
@@ -708,9 +696,6 @@ pub(super) struct FormsState {
     /// PROTOTYPE: counts scans on the block path; a block records the
     /// count when walked, and the budget sheds the block with the oldest.
     pub(super) scan_tick: std::cell::Cell<u32>,
-    /// The scan that takes published forms into this handle's own table
-    /// (`Reader::adopts_forms`).
-    pub(super) adopts: std::cell::Cell<Option<Adopts>>,
     /// PROTOTYPE: the state of the sampler that picks blocks to shed.
     pub(super) shed_seed: std::cell::Cell<u64>,
     /// PROTOTYPE: keys written since the last scan on the block path, as
@@ -986,7 +971,6 @@ impl FormsState {
             cache_bytes: std::cell::Cell::new(0),
             freed: std::cell::Cell::new(0),
             scan_tick: std::cell::Cell::new(0),
-            adopts: std::cell::Cell::new(None),
             shed_seed: std::cell::Cell::new(0x9E37_79B9_7F4A_7C15),
             pending: std::cell::RefCell::new(Vec::new()),
             pending_frozen: std::cell::RefCell::new(Vec::new()),

@@ -108,49 +108,39 @@ impl Reader {
         self.shared.resume_forms.store(on, AtomicOrdering::Relaxed);
     }
 
-    /// A scan of a snapshot's handle finds the published forms at its
-    /// position: from here to its end it takes each block's into its own
-    /// table where it would build one (`adopt_form`), and walks its own
+    /// Block `b` of partition `p` as published, for a snapshot's handle to
+    /// file into its own table where it would build one, or none where the
+    /// block is the handle's own to build. A snapshot's scan walks its own
     /// table alone, so that no callback runs with a published form in hand
-    /// for a pin to hold. False, for the walk to take none in place.
+    /// for a pin to hold: it takes the form's own `Arc`, under a look's pin
+    /// (`reach`), or the clean form where the table is complete and holds
+    /// none. The published forms are current to the handle's position once
+    /// the table's has reached it: what was replaced since says the later
+    /// position it was published at and is not taken, nor is a wide one,
+    /// which names what its maker holds.
+    pub(super) fn adopt_form(&self, p: usize, b: usize) -> Option<std::sync::Arc<Cached>> {
+        if self.reaches() || !self.opts.commit_forms() {
+            return None;
+        }
+        self.adopt_published(p, b)
+    }
+
+    /// `adopt_form` past its test, for a snapshot's handle alone.
     #[cold]
     #[inline(never)]
-    fn adopts_forms(&self, st: &State) -> bool {
-        let fs = self.fs();
-        fs.adopts.set(Some(Adopts {
-            tick: fs.scan_tick.get(),
-            gen: st.gen,
-            bound: self.forms_bound(),
-            complete: st.forms_complete.load(AtomicOrdering::Acquire),
-        }));
-        false
-    }
-
-    /// What `adopts_forms` said of the scan in progress, where it said it:
-    /// not of a scan made inside it or around it, whose view may be another.
-    fn adopting(&self) -> Option<Adopts> {
-        let fs = self.fs();
-        fs.adopts.get().filter(|a| {
-            a.tick == fs.scan_tick.get()
-                && a.gen == self.state().gen
-                && a.bound == self.forms_bound()
-        })
-    }
-
-    /// Block `b` of partition `p` as published, for a scan `adopts_forms`
-    /// is said of: the form's own `Arc`, taken under a look's pin
-    /// (`reach`), or the clean form where the table is complete and holds
-    /// none. None where the block is the handle's own to build: another
-    /// scan's, a form past the handle's position, or a wide one, which
-    /// names what its maker holds.
-    pub(super) fn adopt_form(&self, p: usize, b: usize) -> Option<std::sync::Arc<Cached>> {
-        let Adopts {
-            bound, complete, ..
-        } = self.adopting()?;
-        let bound = bound?;
+    fn adopt_published(&self, p: usize, b: usize) -> Option<std::sync::Arc<Cached>> {
+        let bound = self.forms_bound()?;
         let _reach = self.reach();
-        let at = self.state().forms.get(p)?.get(b)?;
-        let e = at.load(AtomicOrdering::Acquire);
+        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
+        let st = self.state();
+        let at = st.forms_at.load(AtomicOrdering::Acquire);
+        if at == FORMS_AT_NONE || at < bound {
+            return None;
+        }
+        // Read before the slot: a block published after this, with the word
+        // it makes true, is not one that was empty for being clean.
+        let complete = st.forms_complete.load(AtomicOrdering::Acquire);
+        let e = st.forms.get(p)?.get(b)?.load(AtomicOrdering::Acquire);
         if e.is_null() {
             return complete.then(|| self.fs().clean.clone());
         }
@@ -236,15 +226,16 @@ impl Reader {
             && self
                 .forms_bound()
                 .is_some_and(|n| st.forms_at.load(AtomicOrdering::Acquire) == n);
+        let hit = canonical;
         if self.opts.commit_forms() && self.forms_bound().is_some() {
             match self.slot {
                 Some(_) => {
                     let s = self.own();
                     if canonical {
                         s.hit.fetch_add(1, AtomicOrdering::Relaxed);
-                        if !self.reaches() {
-                            canonical = self.adopts_forms(st);
-                        }
+                        // A snapshot's takes each into its own table
+                        // (`adopt_form`) and none in place.
+                        canonical = self.reaches();
                     }
                     s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                 }
@@ -721,7 +712,6 @@ impl Reader {
                 if resumed {
                     self.count_takes(takes);
                     self.fs().window_resumes.add(0, 1);
-                    let hit = canonical || self.adopting().is_some();
                     self.fs().walk_cut.set(1 | (u8::from(hit) << 1));
                     return Ok(seen | WALK_CUT);
                 }
