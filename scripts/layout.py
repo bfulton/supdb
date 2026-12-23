@@ -7,8 +7,10 @@
     python3 scripts/layout.py --red DIR    copy DIR, damage a live segment (a
                                            byte of its key section, its
                                            extension's magic, the extension's
-                                           payload), and require each time
-                                           that the reader exits 1 and says so
+                                           payload, a block's entry), its slot,
+                                           its log and its run, and require
+                                           each time that the reader exits 1
+                                           and says so
 
 DIR may also be the store directory itself; then expected.txt and
 segments.txt are looked for beside it.
@@ -296,9 +298,10 @@ def selftest():
         "pcs-00000004-0000000000000009-6b6d-.sup", "seg-00000003-0000000000000009.sup"]
     assert [p for _, p in slot["names"]] == [False, False, True, False]
     # The creation slot of section 3.3.
-    cr = bytes.fromhex("53555044424d414e04" + "00" * 8 + "1c000000" "812067e1" + "00" * 8 +
-                       "00000000" "04000000" + "00" * 8 + "01000000")
-    assert len(cr) == 53 and parse_slot(cr, "creation")["format"] == 4
+    cr = bytes.fromhex("53555044424d414e04" + "00" * 8 + "1c000000" "0003005e" + "00" * 8 +
+                       "00000000" "04000000" + "00" * 8 + "03000000")
+    cr = parse_slot(cr, "creation")
+    assert (cr["format"], cr["needs_log"], cr["checks"], cr["table_at"]) == (4, 0, 3, 53)
     # section 4: the first 16 bytes of store.one.
     one = bytes.fromhex("5355504442 4f4e45 01000000 efaca7c1".replace(" ", ""))
     assert u32(one, 12) == crc32c(one[:12])
@@ -354,6 +357,17 @@ def fitted_name(name):
     if len(ext) > 8 or "-" in ext:
         ext = ""
     return head + "-=" + "%016x" % fnv_name(name.encode()) + ext
+
+
+def number(name, prefix, suffix=""):
+    """Section 2.1: the id in a log's or a run's name, or None where the name
+    differs in any byte from what the grammar gives, and is not the store's."""
+    if not (name.startswith(prefix) and name.endswith(suffix)):
+        return None
+    t = name[len(prefix):len(name) - len(suffix)]
+    if not (t.isascii() and t.isdigit()) or t != "%08d" % int(t) or int(t) > M64:
+        return None
+    return int(t)
 
 
 def parse_seg_name(name):
@@ -467,26 +481,23 @@ def walk_log_bytes(d, wid):
         return [], []
     need(d[:7] == b"SUPDBWL", "log %d: magic %r" % (wid, d[:7]))
     kb = d[7]
-    need(kb in (0x04, 0x05, 0x06, 0x14, 0x15, 0x16), "log %d: kind byte 0x%02x" % (wid, kb))
+    need(kb in (0x14, 0x15, 0x16), "log %d: kind byte 0x%02x" % (wid, kb))
     seed = wal_seed(wid)
     durables = []
-    if kb & 0x10:
-        # Section 5.2: the stream is the file with the headers removed.
-        parts = [d[24:4096]]
-        hdrs = [(0, d[8:24])]
-        k = 1
-        while 4096 * k < len(d):
-            hdrs.append((k, d[4096 * k:4096 * k + 16]))
-            parts.append(d[4096 * k + 16:4096 * (k + 1)])
-            k += 1
-        stream = b"".join(parts)
-        for k, h in hdrs:
-            if len(h) == 16 and h[:4] == b"SUPG":
-                dur = u64(h, 4)
-                if page_header(wid, k, dur) == h:
-                    durables.append(dur)
-    else:
-        stream = d[8:]
+    # Section 5.2: the stream is the file with the headers removed.
+    parts = [d[24:4096]]
+    hdrs = [(0, d[8:24])]
+    k = 1
+    while 4096 * k < len(d):
+        hdrs.append((k, d[4096 * k:4096 * k + 16]))
+        parts.append(d[4096 * k + 16:4096 * (k + 1)])
+        k += 1
+    stream = b"".join(parts)
+    for k, h in hdrs:
+        if len(h) == 16 and h[:4] == b"SUPG":
+            dur = u64(h, 4)
+            if page_header(wid, k, dur) == h:
+                durables.append(dur)
     batches = []
     pending = []
     pos = 0
@@ -606,6 +617,7 @@ class Segment:
         self.name = name
         need(len(d) >= 4096, "%s: shorter than 4096 bytes" % name)
         self.superblock()
+        synced_word(d, name)
         self.extension_and_header()
         self.records()
         self.hash_table()
@@ -764,6 +776,7 @@ class Segment:
         nb = u64(d, bo + 8)
         need(self.blk_stored == 16 + 96 * nb, "%s: blk_stored %d for %d blocks" % (name, self.blk_stored, nb))
         self.payloads = []
+        self.entry_sums = 0
         for i in range(nb):
             e = bo + 16 + 32 * i
             off, stored, unc, cap, crc = struct.unpack_from("<QIIII", d, e)
@@ -771,14 +784,20 @@ class Segment:
             need(unc <= 255 * stored, "%s: block %d uncompressed > 255 * stored" % (name, i))
             raw = d[off:off + stored]
             need(len(raw) == stored, "%s: block %d runs past the file" % (name, i))
+            row = d[bo + 16 + 32 * nb + 64 * i:bo + 16 + 32 * nb + 64 * (i + 1)]
+            need(not flags & 4 or not flags & 10, "%s: block %d flags 0x%02x" % (name, i, flags))
+            if flags & 8 and not self.no_block_sums:
+                need(u32(row, 0) == crc32c(d[e:e + 32]), "%s: block %d entry checksum fails" % (name, i))
+                need(not any(row[4:]), "%s: block %d row past its entry's checksum not zero" % (name, i))
+                self.entry_sums += 1
             if flags & 2:
                 pay = self.chunked(raw, unc, i)
             else:
                 if not self.no_block_sums:
                     need(crc32c(raw) == crc, "%s: block %d CRC fails" % (name, i))
                 pay = raw if stored == unc else lz4_block(raw, unc)
-                row = d[bo + 16 + 32 * nb + 64 * i:bo + 16 + 32 * nb + 64 * (i + 1)]
                 if flags & 4:
+                    need(stored == unc, "%s: block %d has chunk checksums and is not plain" % (name, i))
                     nch = -(-stored // 4096)
                     for j in range(16):
                         w = u32(row, 4 * j)
@@ -874,6 +893,20 @@ def parse_run_note(n):
     return kind, start, seed
 
 
+def synced_word(d, name):
+    """Section 6.3: whether a run's word that a sync of it returned stands at
+    2560. It is written whole, for the run the note names."""
+    w = d[2560:2584]
+    if not any(w):
+        return False
+    kind, start, crc = struct.unpack("<QQQ", w)
+    need(kind == 0x5355504452555359 and crc == crc32c(w[:16]), "%s: the word at 2560 does not hold" % name)
+    for at in (2048, 3072):
+        note = parse_run_note(d[at:at + 32])
+        need(not note or note[1] == start, "%s: the word at 2560 is of another run" % name)
+    return True
+
+
 def run_marker_crc(batch, marker, seed):
     return crc32c(batch + marker[12:24]) ^ crc32c(struct.pack("<Q", seed))
 
@@ -887,6 +920,8 @@ def walk_run(d, name):
             note = parse_run_note(d[at:at + 32])
             if note:
                 break
+    synced = len(d) >= 2584 and synced_word(d, name)
+    need(note is not None or not synced, "%s: no valid run note, and a sync had covered it" % name)
     need(note is not None, "%s: no valid run note" % name)
     _, start, seed = note
     BASE = 4288
@@ -1328,8 +1363,11 @@ class Store:
                         want.append(extra)
             need(order == want, "table: row order %s, want %s" % (order, want))
             self.table_rows = rows
-        if s["needs_log"]:
-            need("wal-%08d" % s["needs_log"] in self.names, "wal-%08d is missing" % s["needs_log"])
+        # Section 3.5 step 6.
+        logs = [i for i in (number(n, "wal-") for n in self.names) if i is not None]
+        if s["needs_log"] or any(logs):
+            need(s["needs_log"] in logs, "wal-%08d is missing" % s["needs_log"])
+        need(logs or not s["checks"] & 2, "the slot says a log stands, and there is no log file")
         # Section 3.5 step 7.
         self.segs = []
         for nm, _ in s["names"]:
@@ -1383,7 +1421,7 @@ class Store:
     # -- section 5
     def walk_logs(self):
         covered = self.slot["covered"]
-        ids = sorted(int(n[4:]) for n in self.names if n.startswith("wal-") and n[4:].isdigit())
+        ids = sorted(i for i in (number(n, "wal-") for n in self.names) if i is not None)
         self.log_batches = []  # (records, commit seq), every record with seq >= covered
         nxt = None
         reached = 0
@@ -1418,7 +1456,7 @@ class Store:
     def walk_runs(self):
         self.runs = []
         for nm in self.names:
-            if nm.startswith("direct-") and nm.endswith(".tmp"):
+            if number(nm, "direct-", ".tmp") is not None:
                 d = self.read(nm)
                 if not d:
                     continue  # the next run's spare
@@ -1492,7 +1530,7 @@ def compare_segments(store, path):
         want = [l.rstrip("\n") for l in f if not l.startswith("#")]
     files = []
     for nm in store.names:
-        if nm.endswith(".sup") or (nm.startswith("direct-") and nm.endswith(".tmp")):
+        if nm.endswith(".sup") or number(nm, "direct-", ".tmp") is not None:
             try:
                 files.append((nm, Segment(store.read(nm), nm)))
             except Bad:
@@ -1571,6 +1609,7 @@ def run(target, verbose=False):
     nkeys, nb, maybe = compare_expected(got, expected)
     msg = ["format %d, slot %s seq %d covered %d, %d segments, %d ord, %d zpg" % (
         st.format, st.slot["file"], st.slot["seq"], st.slot["covered"], len(st.segs), st.ords, st.zpgs)]
+    msg.append("%d block entries under their own checksums" % sum(seg.entry_sums for _, seg in st.segs))
     msg.append("log: %d batches at or past covered, reached %d" % (len(st.log_batches), reached))
     for nm, note, batches, commit in st.runs:
         msg.append("run %s: start %d, %d batches, commit at %d of %d" % (nm, note[1], len(batches), commit, len(st.read(nm))))
@@ -1598,10 +1637,80 @@ def resum(st, path, name, crc):
         f.write(d)
 
 
+def reslot(st, needs_log, checks):
+    """The slot the reader took, saying another `needs_log` and `checks`, its
+    checksum taken again."""
+    d, end = bytearray(st.slot["raw"]), st.slot["table_at"]
+    # Section 3.2: the body's tail, which a writer ends the body with.
+    struct.pack_into("<QI", d, end - 12, needs_log, checks)
+    struct.pack_into("<I", d, 21, crc32c(bytes(d[9:17]) + bytes(d[25:end])))
+    with open(os.path.join(st.dir, st.slot["file"]), "wb") as f:
+        f.write(d)
+
+
+def red_store(top):
+    """--red's inputs past a segment's own: what sections 2.1, 3.5, 5.1 and
+    6.3 have an open refuse, or pass over. Each is what is changed of a copy
+    of the store, and what the reader has to say; None, that it reads it."""
+    st = Store(os.path.join(top, "store"))
+    st.open()
+    logs = [n for n in st.names if number(n, "wal-") is not None]
+    runs = [n for n in st.names if number(n, "direct-", ".tmp") is not None and st.read(n)]
+    need(logs and st.slot["needs_log"], "the premise: a slot that needs a log")
+
+    def no_log(c):
+        reslot(c, 0, c.slot["checks"] | 2)
+        for n in logs:
+            os.remove(os.path.join(c.dir, n))
+
+    def first_log_gone(c):
+        reslot(c, 0, c.slot["checks"])
+
+    def unpaged(c):
+        with open(os.path.join(c.dir, logs[-1]), "r+b") as f:
+            f.seek(7)
+            f.write(b"\x04")
+
+    def strangers(c):
+        for n in ("wal-9", "wal-0000000000099", "wal-00000099 ", "direct-9.tmp"):
+            with open(os.path.join(c.dir, n), "wb") as f:
+                f.write(b"not the store's")
+
+    cases = [
+        ("a slot that says a log, and none", no_log, "says a log stands"),
+        ("a slot that needs the first log, and a later one", first_log_gone, "wal-00000000 is missing"),
+        ("a log of an unpaged kind", unpaged, "kind byte 0x04"),
+        ("files of names no store writes", strangers, None),
+    ]
+    if runs:
+        def said(start):
+            w = struct.pack("<QQ", 0x5355504452555359, start)
+            return w + struct.pack("<Q", crc32c(w))
+
+        start = parse_run_note(st.read(runs[0])[2048:2080])[1]
+        word = said(start)
+
+        def put(c, *writes):
+            with open(os.path.join(c.dir, runs[0]), "r+b") as f:
+                for at, b in writes:
+                    f.seek(at)
+                    f.write(b)
+
+        cases += [
+            ("a run's word that a sync returned", lambda c: put(c, (2560, word)), None),
+            ("that word under a wrong checksum", lambda c: put(c, (2560, word[:16] + b"\1" * 8)), "does not hold"),
+            ("another run's word", lambda c: put(c, (2560, said(start + 1))), "is of another run"),
+            ("that word, and no note", lambda c: put(c, (2560, word), (2048, bytes(32)), (3072, bytes(32))),
+             "a sync had covered it"),
+        ]
+    return cases
+
+
 def red(target):
-    """--red: a live segment of a copy damaged three ways, a byte of its key
-    section, its extension's magic, and the extension's payload under a
-    checksum that holds."""
+    """--red: a live segment of a copy damaged, a byte of its key section, its
+    extension's magic, the extension's payload under a checksum that holds,
+    and a block's entry under a wrong checksum of its own; then `red_store`'s
+    inputs."""
     target = os.path.abspath(target)
     top = target if os.path.isdir(os.path.join(target, "store")) else os.path.dirname(target)
     if not os.path.isdir(os.path.join(top, "store")):
@@ -1619,10 +1728,27 @@ def red(target):
         struct.pack_into("<Q", d, 1024 + 8 * 18, u64(d, 1024 + 8 * 18) + 1)
         struct.pack_into("<Q", d, 1376, fnv_super(bytes(d[1024:1376])))
 
+    def entry(d, seg):
+        # The first block's entry says it is under its own checksum, and the
+        # row's first word is another.
+        n = u64(d, seg.blk_off + 8)
+        need(n, "the premise: a segment with a block")
+        d[seg.blk_off + 16 + 24] = 8
+        d[seg.blk_off + 16 + 32 * n:seg.blk_off + 16 + 32 * n + 64] = b"\1" + bytes(63)
+
+    def reads(copy, what, words):
+        # The verdict is the reader's own exit status, run as a separate process.
+        r = subprocess.run([sys.executable, os.path.abspath(__file__), copy],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        said = (r.stdout.strip().splitlines()[-1:] or [""])[0]
+        print("layout red: %s; the reader exited %d: %s" % (what, r.returncode, said))
+        return r.returncode == 0 if words is None else r.returncode == 1 and words in said
+
     for what, damage, words in (
         ("a byte of the key section", key_byte, ""),
         ("the extension's magic", magic, "no extension"),
         ("the extension's payload", payload, "extension payload"),
+        ("a block's entry", entry, "entry checksum"),
     ):
         tmp = tempfile.mkdtemp(prefix="layout-red-")
         try:
@@ -1631,6 +1757,8 @@ def red(target):
             st = Store(os.path.join(copy, "store"))
             st.open()
             nm, seg = st.segs[len(st.segs) // 2]
+            if damage is entry:
+                nm, seg = next(((n, s) for n, s in st.segs if s.payloads), (nm, seg))
             if st.format == 5:
                 path, at = os.path.join(copy, "store", "store.one"), st.rows[nm][0]
             else:
@@ -1642,12 +1770,19 @@ def red(target):
                 f.write(d)
             if st.format == 5 and words:
                 resum(st, os.path.join(copy, "store", st.slot["file"]), nm, crc32c(bytes(d[:4096])))
-            # The verdict is the reader's own exit status, run as a separate process.
-            r = subprocess.run([sys.executable, os.path.abspath(__file__), copy],
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-            said = (r.stdout.strip().splitlines()[-1:] or [""])[0]
-            print("layout red: %s of %s; the reader exited %d: %s" % (what, nm, r.returncode, said))
-            if r.returncode != 1 or words not in said:
+            if not reads(copy, "%s of %s" % (what, nm), words):
+                return 1
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    for what, change, words in red_store(top):
+        tmp = tempfile.mkdtemp(prefix="layout-red-")
+        try:
+            copy = os.path.join(tmp, "fixture")
+            shutil.copytree(top, copy)
+            st = Store(os.path.join(copy, "store"))
+            st.open()
+            change(st)
+            if not reads(copy, what, words):
                 return 1
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

@@ -131,17 +131,28 @@ function fnv32(values) {
 
 const plain = (rows) => rows.map(({ key, count }) => ({ key, count }));
 
+// `open`, with nothing held where it fails.
+async function openWhole(args) {
+  close();
+  try {
+    return await open(args);
+  } catch (e) {
+    close();
+    throw e;
+  }
+}
+
 const ops = {
+  // An open over a cache of an object replaced since drops it, and opens the
+  // new one: nothing of the old was answered yet. One replaced again
+  // meanwhile is the page's to hear of.
   open: (args) =>
-    inTurn(async () => {
-      close();
-      try {
-        return await open(args);
-      } catch (e) {
-        close();
-        throw e;
-      }
-    }),
+    inTurn(() =>
+      openWhole(args).catch((e) => {
+        if (e?.name !== "SupdbCacheStale") throw e;
+        return openWhole(args);
+      }),
+    ),
   close: () => inTurn(close),
   keys: () => reader.keys,
   indexBytes: () => reader.indexBytes,

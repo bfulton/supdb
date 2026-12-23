@@ -84,7 +84,8 @@ A key is a string, taken as UTF-8, or a `Uint8Array`.
 | `openCached(wasm, cache)` | read by range through a `CachedBytes`; in a worker |
 | `openSparse(wasm, cache, { probe, directory })` | the same, its key index by range too |
 
-`wasm` is the module's bytes, or the `Response` that carries them.
+`wasm` is the module's bytes, as an `ArrayBuffer` or a `Uint8Array`, a
+compiled `WebAssembly.Module`, or the `Response` that carries the module.
 
 | `SupdbReader`, of the first three | answers |
 |---|---|
@@ -109,8 +110,9 @@ Both have `keys`, `indexBytes`, `generation` and `close()`. A generation past
 2^53, which a number does not hold, is an error.
 
 A failure throws an `Error`. One of the module's has a `kind`, the library's
-(`supdb::ErrorKind`): `Damaged` for bytes that fail a check, `Refused` for a
-wrong call, `Io` for a read the source refused or an answer longer than the
+(`supdb::ErrorKind`): `Damaged` for bytes that fail a check, `Unsupported` for
+a segment of a format this module does not read, as a newer release writes
+one, `Refused` for a wrong call, `Io` for a read the source refused or an answer longer than the
 module has memory for, after which the reader answers on. The rest tell themselves
 apart by `name`: `SupdbCacheMiss` is a read `ensure` did not cover,
 `SupdbCacheBudget` a plan larger than the cache, `SupdbCacheStale` an object
@@ -198,9 +200,17 @@ request by CORS: `Access-Control-Allow-Origin` for the page,
 `authorization` and the `x-amz-*` headers, and
 `Access-Control-Expose-Headers: Content-Range`, without which the page cannot
 read the object's length and the first fetch throws. With `ETag` exposed too,
-a cache sees an object replaced by one of the same length, and throws
-`SupdbCacheStale`. Servers that give the same bytes several `ETag`s, as nginx
-does for copies written at several times, need the fetcher's `versions: false`
+a cache sees an object replaced by one of the same length at its next fetch,
+and throws `SupdbCacheStale`. It fetches only what it does not hold: one
+resumed under a reused name answers from the old object's pages until then, so
+name a cache after the object's own address and version, kept short, since the
+name escaped is a file's name and a browser may limit its length. A presigned
+URL is no such name: its signature is another at every signing, so nothing is
+resumed and the caches before it stay. An object republished under its name
+is met by that error once, in a session that is reading it, and by none at the
+next open; the worker's `open` that meets it opens again by itself. Servers that
+give the same bytes several `ETag`s, as nginx does for copies written at
+several times, need the fetcher's `versions: false`
 (`httpRangeFetcher(url, init, { versions: false })`): the bytes are then held
 to the object's own checksums alone, and one whole object replaced by another
 of its length between two reads is not told as replaced. For a bucket these are
@@ -213,9 +223,9 @@ import { openCached } from "./supdb.mjs";
 import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
 
 const wasm = await (await fetch("supdb.wasm")).arrayBuffer();
-const url = "https://bucket.example/day.sup";
+const url = "https://bucket.example/day-0412.sup";
 const cache = await CachedBytes.open({
-  name: "day",                          // sparse pages persist in OPFS under this name
+  name: url,                            // sparse pages persist in OPFS under this name
   fetcher: httpRangeFetcher(url),
   budgetBytes: 32 << 20,
 });
@@ -292,7 +302,7 @@ AES-GCM, as a wrapper around the fetcher:
 import { decryptingFetcher, importKey } from "./crypt.mjs";
 
 const cache = await CachedBytes.open({
-  name: "day",
+  name: url,
   fetcher: decryptingFetcher(httpRangeFetcher(url), await importKey(rawAesKey)),
   budgetBytes: 32 << 20,
 });

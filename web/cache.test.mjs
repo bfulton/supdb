@@ -75,6 +75,7 @@ class Storage {
   directory() {
     return {
       getFileHandle: async (name) => {
+        if (name.length > 255) throw named(new Error("no"), "UnknownError");
         if (/[/\\]/.test(name) || name === "." || name === "..") throw new TypeError(`Name is not allowed: ${name}`);
         return {
           createSyncAccessHandle: async () => {
@@ -655,7 +656,7 @@ powered.push(await poweredAnywhere(1001, 9 * 1001 + 1, 16));
     const pinned = new Set([kept, 2, 3, 4]);
     throwsNamed(() => c2.install(2, 3, o.bytes(2 * ps, 3 * ps), pinned), "SupdbCacheBudget");
     assert.deepEqual([...c2.slotOf.keys()], [kept]);
-    const named = [...new Int32Array(st2.file("obj.meta").now.buffer).subarray(5)].filter((p) => p > 0);
+    const named = [...new Int32Array(st2.file("obj.meta").now.buffer).subarray(7)].filter((p) => p > 0);
     assert.deepEqual(named, [kept + 1], "the map in the file names a page the cache forgot");
     assert.equal(unasked(c2, o, "after a plan refused"), 1);
     await c2.ensure([[2 * ps, 2 * ps]]);
@@ -1113,6 +1114,105 @@ for (const how of ["short", "offline", "refused", "full"]) {
         await c.ensure([[1000, 100]]);
       }
     }
+  }
+  // The object replaced between two sessions by one of its length: the
+  // resumed cache answers what it holds with no request, and the first page
+  // it fetches tells. The map kept is torn at each of its words too: a
+  // version cut short is none, and never another object's.
+  for (const [what, make] of [
+    ["plain", () => httpRangeFetcher("h")],
+    ["encrypted", decrypting],
+  ]) {
+    const open = (st) => {
+      mount(st);
+      return CachedBytes.open({ name: "obj", fetcher: make(), budgetBytes: 1024, pageSize: 256 });
+    };
+    const st = new Storage();
+    etag = '"a"';
+    (await open(st)).close();
+    for (const [then, stale] of [['W/"a"', false], [undefined, false], ['"b"', true]]) {
+      const st2 = st.after();
+      etag = then;
+      const c = await open(st2);
+      await c.ensure([[0, 256]]);
+      assert.equal(c.stats.fetchCalls, 0, `${what}: the resumed page was asked for`);
+      if (!stale) {
+        await c.ensure([[1000, 100]]);
+        c.close();
+        // And what it was held to stays for the session after.
+        etag = '"b"';
+        const c3 = await open(st2.after());
+        await rejects(c3.ensure([[600, 1]]), "SupdbCacheStale");
+        continue;
+      }
+      const e = await rejects(c.ensure([[1000, 100]]), "SupdbCacheStale");
+      assert.match(e.message, /version "b", not the one its pages are of/, what);
+      assert.equal(st2.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
+      // Opened again, it is the new object's.
+      c.close();
+      const c2 = await open(st2.after());
+      await c2.ensure([[1000, 100]]);
+      c2.close();
+    }
+    for (const word of [4, 5]) {
+      const st2 = st.after();
+      const map = new Int32Array(st2.file("obj.meta").now.buffer);
+      assert.notEqual(map[word], 0, "the premise, a version kept");
+      const was = map[word];
+      map[word] = 0;
+      etag = '"a"';
+      const c = await open(st2);
+      await c.ensure([[1000, 100]]);
+      c.close();
+      // A hash that differs in the one word is another version's.
+      const st3 = st.after();
+      new Int32Array(st3.file("obj.meta").now.buffer)[word] = was ^ 2;
+      await rejects((await open(st3)).ensure([[1000, 100]]), "SupdbCacheStale");
+    }
+  }
+  // A name whose file the browser refuses for its length is told as that, and
+  // the longest it takes opens.
+  {
+    const o = new Obj(0, 1000, 256);
+    const open = (name) => {
+      const st = new Storage();
+      mount(st);
+      return CachedBytes.open({ name, fetcher: o.fetcher(st), budgetBytes: 512, pageSize: 256 });
+    };
+    (await open("/".repeat(83))).close();
+    const e = await open("/".repeat(84)).then(() => assert.fail("opened"), (x) => x);
+    assert.equal(e.name, "UnknownError");
+    assert.match(e.message, /no file in OPFS of 258 characters for the name "\/{84}": no$/);
+    assert.equal(e.cause.message, "no");
+  }
+
+  // And by the bytes: an object republished under its name, of its length or
+  // another. The session that resumed over the old one and read from it is
+  // told once; the next open refuses nothing, fetches the first page again
+  // and every page asked for, and no byte it answers is the old object's.
+  for (const len of [9 * 256 + 7, 12 * 256]) {
+    const [was, now] = [new Obj(0, 9 * 256 + 7, 256), new Obj(1, len, 256)];
+    const open = (st, o, version, log) => {
+      mount(st);
+      const get = o.fetcher(st, log);
+      const fetcher = async (off, n) => ({ ...(await get(off, n)), version });
+      return CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * 256, pageSize: 256 });
+    };
+    const st = new Storage();
+    const c = await open(st, was, "a", []);
+    await c.ensure([[0, 3 * 256]]);
+    c.close();
+    const c2 = await open(st, now, "b", []);
+    assert.equal(unasked(c2, was, "resumed"), 3);
+    await rejects(c2.ensure([[4 * 256, 1]]), "SupdbCacheStale");
+    c2.close();
+    const log = [];
+    const c3 = await open(st, now, "b", log);
+    assert.deepEqual(log, [[0, 256]]);
+    assert.equal(c3.length, len);
+    await c3.ensure([[0, 4 * 256]]);
+    assert.equal(unasked(c3, now, "opened again"), 4);
+    c3.close();
   }
   // Two servers of the same bytes, each with a tag of its own.
   const s3 = { region: "r", bucket: "b", key: "k", accessKeyId: "i", secretAccessKey: "s", versions: false };

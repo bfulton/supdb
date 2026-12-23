@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use supdb::bytes::{Bytes, MmapBytes, SliceBytes};
 use supdb::flatindex;
-use supdb::{Blob, SegmentOptions, SegmentWriter, SparseBlob};
+use supdb::{Blob, ErrorKind, SegmentOptions, SegmentWriter, SparseBlob};
 
 mod common;
 use common::{kv, vf};
@@ -486,6 +486,113 @@ fn forge_ext_word(b: &mut [u8], i: usize, v: u64) {
     b[at + i * 8..at + i * 8 + 8].copy_from_slice(&v.to_le_bytes());
     let h = fnv(&b[at..at + n - 8]);
     b[at + n - 8..at + n].copy_from_slice(&h.to_le_bytes());
+}
+
+/// A slot that holds under supdb's magic of another version is a file of
+/// another release, said as one: it is not damaged. Under its old checksum
+/// it is damage, and so is a magic that is not supdb's.
+#[test]
+fn a_segment_of_another_version_is_unsupported_and_not_damaged() {
+    let (good, _) = shapes().remove(1);
+    let kinds = |b: &[u8]| {
+        let head = &b[..4096];
+        [
+            Blob::open(SliceBytes(b)).err().map(|e| e.kind()),
+            SparseBlob::open(SliceBytes(b)).err().map(|e| e.kind()),
+            supdb::blob::open_sparse_ranges_opts(head, b.len() as u64, false)
+                .err()
+                .map(|e| e.kind()),
+        ]
+    };
+    for (magic, forged, kind) in [
+        (0x5355_5044_4200_0009u64, true, ErrorKind::Unsupported),
+        (0x5355_5044_4200_0006, true, ErrorKind::Unsupported),
+        (0x5355_5044_4200_0009, false, ErrorKind::Damaged),
+        (0x5355_5044_4300_0009, true, ErrorKind::Damaged),
+    ] {
+        let mut b = good.clone();
+        for slot in [0usize, 512] {
+            b[slot + 128..slot + 136].copy_from_slice(&magic.to_le_bytes());
+        }
+        if forged {
+            forge_super(&mut b);
+        }
+        assert_eq!(kinds(&b), [Some(kind); 3], "{magic:x}, forged {forged}");
+    }
+    // The second slot alone.
+    let mut b = good.clone();
+    b.copy_within(0..512, 512);
+    b[..512].fill(0);
+    b[512 + 128..512 + 136].copy_from_slice(&0x5355_5044_4200_0009u64.to_le_bytes());
+    let h = fnv(&b[512..512 + 136]);
+    b[512 + 136..512 + 144].copy_from_slice(&h.to_le_bytes());
+    assert_eq!(kinds(&b), [Some(ErrorKind::Unsupported); 3]);
+}
+
+/// A fence key made a lesser rank's, under checksums that hold: a range
+/// whose window that moves past its first keys is refused by the reader that
+/// goes by the window, and every other range answers what the whole reader
+/// does.
+#[test]
+fn a_range_past_its_first_keys_by_a_forged_fence_is_refused() {
+    let dir = common::scratch("hostile-fence");
+    let path = dir.join("segment.supdb");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+    let key = |i: usize| format!("key-{i:04}").into_bytes();
+    for i in 0..120 {
+        w.begin(&key(i)).unwrap();
+        w.value(b"v");
+        w.end().unwrap();
+    }
+    w.finish(1).unwrap();
+    let mut b = std::fs::read(&path).unwrap();
+    let (ko, _) = key_section(&b);
+    let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
+    let (offs, n, stride) = (word(&b, ko + 120), word(&b, ko + 128), word(&b, ko + 136));
+    assert_eq!((n, stride), (8, 16), "the premise, a key in sixteen");
+    let third = u32::from_le_bytes(b[ko + offs + 12..ko + offs + 16].try_into().unwrap()) as usize;
+    let at = ko + offs + 4 * (n + 1) + third;
+    assert_eq!(
+        b[at..at + 8],
+        key(48),
+        "the premise, the fence's fourth key"
+    );
+    b[at..at + 8].copy_from_slice(&key(33));
+    forge_row(&mut b);
+    let whole = Blob::open(SliceBytes(&b)).unwrap();
+    let sparse = SparseBlob::open(SliceBytes(&b)).unwrap();
+    let mut refused = 0;
+    for lo in 0..120 {
+        for hi in [Some(lo + 1), Some(lo + 20), None] {
+            let hi = hi.filter(|&h| h < 120);
+            let mut want = Vec::new();
+            whole
+                .scan_counts(&key(lo), usize::MAX, |k, n| {
+                    if hi.is_some_and(|h| k >= &key(h)[..]) {
+                        return false;
+                    }
+                    want.push((k.to_vec(), n));
+                    true
+                })
+                .unwrap();
+            assert_eq!(want.len(), hi.unwrap_or(120) - lo, "the whole reader");
+            let mut got = Vec::new();
+            let end = hi.map(key);
+            match sparse.dictionary_counts(&key(lo), end.as_deref(), |k, n| {
+                got.push((k.to_vec(), n));
+                true
+            }) {
+                Ok(_) => assert_eq!(got, want, "{lo}..{hi:?}"),
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::Damaged, "{e}");
+                    assert!((34..=48).contains(&lo), "{lo}..{hi:?} refused");
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(refused, 45);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The sparse open's two plans over `b`, as a host that fetches by range
