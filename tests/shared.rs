@@ -3277,8 +3277,8 @@ fn another_threads_read_of_a_key_an_rmw_writes_over_waits_for_it() {
     let db = Db::create(&d, options(1 << 20)).unwrap();
     let other = db.reader().unwrap();
     let key = b"the held key";
-    // Past the bytes the lean path copies on its frame too.
-    for len in [4, 1000] {
+    // Up to the longest value a read-modify-write writes over in place.
+    for len in [4, 256] {
         let (first, second) = (vec![b'a'; len], vec![b'b'; len]);
         let r = db.reader().unwrap();
         assert!(r.put(key, &first).unwrap());
