@@ -1983,6 +1983,112 @@ fn an_open_after_a_failed_sync_takes_only_what_the_device_holds() {
     }
 }
 
+/// The same of every slot a seal, a merge, a promotion or a run's close
+/// writes, and of every sync of a run's file, each failed in turn under the
+/// policies whose commits no sync covers: what the open after the failure
+/// answers with stands once its `sync` has returned, with nothing committed
+/// between.
+#[test]
+fn every_slot_and_run_a_failed_sync_lost_is_not_taken_by_the_next_open() {
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    const N: usize = 300;
+    let policies = [
+        ("every", SyncPolicy::EveryN(1000)),
+        ("explicit", SyncPolicy::Explicit),
+    ];
+    let mut failed = std::collections::BTreeMap::new();
+    for (form, o) in forms() {
+        for (policy, sync) in policies {
+            for life in ["seal", "merge", "promotion", "run"] {
+                let runs = life == "run";
+                let opts = Options {
+                    sync,
+                    direct_ingest: runs,
+                    direct_puts: runs,
+                    promote: life == "promotion",
+                    l0_trigger: if life == "merge" { 1 } else { 1000 },
+                    ..o.clone()
+                };
+                for (file, kept) in [
+                    ("manifest", false),
+                    ("manifest", true),
+                    ("direct-", false),
+                    ("direct-", true),
+                ] {
+                    for nth in 0.. {
+                        let tag = &format!("{form}-{policy}-{life}-{file}-{kept}-{nth}");
+                        let d = scratch(&format!("lost-each-{tag}"));
+                        let s = cutfs::watch(&[&d]);
+                        let mut db = Db::create(&d, opts.clone()).unwrap();
+                        let mut at = 0;
+                        s.fault(Box::new(move |w: &str, p: &Path| {
+                            let of = matches!(w, "fsync" | "fdatasync") && named(p, file);
+                            at += usize::from(of);
+                            (of && at == nth + 1).then_some(libc::EIO)
+                        }));
+                        let ordered = runs || life == "promotion";
+                        let live = |db: &mut Db| -> supdb::Result<()> {
+                            for part in 0..2 {
+                                for j in 0..N / 2 {
+                                    let j = if ordered { j } else { N / 2 - 1 - j };
+                                    db.put(&key(part * N / 2 + j), &[7; 100]);
+                                }
+                                db.commit()?;
+                                db.flush()?;
+                            }
+                            db.settle()
+                        };
+                        let ended = live(&mut db);
+                        let fired = s.faults() > 0;
+                        if !fired {
+                            ended.unwrap();
+                            let did = match life {
+                                "merge" => db.seal_waits().merges,
+                                "promotion" => db.promotions().0,
+                                _ => db.seal_waits().publishes,
+                            };
+                            assert!(did > 0, "{tag}: premise: a {life}");
+                        } else {
+                            *failed.entry((life, file)).or_insert(0) += 1;
+                        }
+                        drop(db);
+                        if fired {
+                            if kept {
+                                s.keep_pages();
+                            }
+                            let mut db = Db::open(&d, opts.clone())
+                                .unwrap_or_else(|e| panic!("{tag}: after the failure: {e}"));
+                            let has = |db: &Db| -> Vec<usize> {
+                                (0..N)
+                                    .filter(|&i| read_vec(db, &key(i)) == [[7; 100]])
+                                    .collect()
+                            };
+                            let answered = has(&db);
+                            db.sync().unwrap();
+                            s.cut_now();
+                            drop(db);
+                            s.restore(Mode::Drop);
+                            let db = Db::open(&d, opts.clone())
+                                .unwrap_or_else(|e| panic!("{tag}: after the cut: {e}"));
+                            assert_eq!(has(&db), answered, "{tag}: what was answered stands");
+                        }
+                        drop(s);
+                        let _ = std::fs::remove_dir_all(&d);
+                        if !fired {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{failed:?}");
+    for life in ["seal", "merge", "promotion", "run"] {
+        assert!(failed.contains_key(&(life, "manifest")), "premise: {life}");
+    }
+    assert!(failed.contains_key(&("run", "direct-")), "premise: a run's");
+}
+
 /// And of what an open or a seal leaves for the next open: the range a run
 /// was noted by, whose sync failed in the open that took the run, and a
 /// segment a slot names pending (`Options::manifest_pending`), whose fsync
