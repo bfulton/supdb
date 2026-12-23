@@ -473,6 +473,11 @@ fn a_snapshots_scans_take_its_end_away_for_what_is_replaced_in_place() {
     );
     assert_eq!(r.own().upto.load(AtomicOrdering::SeqCst), end);
     r.release();
+    assert_eq!(
+        r.own().upto.load(AtomicOrdering::SeqCst),
+        u64::MAX,
+        "the slot's next pin has no end"
+    );
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
