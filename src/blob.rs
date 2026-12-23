@@ -423,6 +423,15 @@ fn pick_super(head: &[u8], object_len: u64) -> Result<Super> {
             ));
         }
     }
+    // The word of the redo log an open reads: inside the object, or a plan
+    // would name bytes that are nowhere.
+    if let Some((off, len)) = log_probe_range(&sb) {
+        if off.checked_add(len).is_none_or(|end| end > object_len) {
+            return Err(corrupt(
+                "the superblock names a redo log past the end of the object",
+            ));
+        }
+    }
     // A section that was compressed cannot be addressed where it lies, and
     // this reader has no reason to support the varint formats -- they are
     // what `flat_index` replaced, and a segment this reader is given is
@@ -4321,6 +4330,8 @@ impl<B: Bytes> SparseBlob<B> {
         let (toff, tlen) = ext
             .and_then(|x| x.table_copy)
             .unwrap_or((sb.blk_off, sb.blk_stored));
+        // Before its length is a `usize`, which holds less in the browser.
+        in_object(&[(toff, tlen)], src.len())?;
         let blk = Sec::read(&src, toff, tlen as usize)?;
         let blocks = MappedBlocks::parse(blk.get(&src)?)
             .ok_or_else(|| corrupt("the block table is not readable"))?;

@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Module, SupdbReader, openCached, openMemory, openSparse, openSyncHandle } from "./supdb.mjs";
+import { Module, SupdbReader, hostImports, openCached, openMemory, openSparse, openSyncHandle } from "./supdb.mjs";
 
 const [wasmPath] = process.argv.slice(2);
 if (!wasmPath || !existsSync(wasmPath)) {
@@ -129,9 +129,9 @@ for (const [bytes, opts] of [segment, bare].flatMap((b) =>
   r.close();
 }
 
-// The segment with its key section changed by `change(view, at)`, the section
+// The segment `of` with its key section changed by `change(view, at)`, the section
 // at `at`, and the section's row of checksums taken again over it.
-function forged(change) {
+function forged(change, of = bare) {
   const crc32c = (bytes) => {
     let c = ~0;
     for (const b of bytes) {
@@ -140,7 +140,7 @@ function forged(change) {
     }
     return ~c >>> 0;
   };
-  const bytes = bare.slice();
+  const bytes = of.slice();
   const view = new DataView(bytes.buffer);
   const word = (at) => Number(view.getBigUint64(at, true));
   const slot = word(24) ? 0 : 512;
@@ -189,6 +189,79 @@ function forged(change) {
   }
   assert.equal(r.countFixed(LONG, 4), null);
   r.close();
+}
+
+// A length past 32 bits is damage and never what is left of it in 32: a
+// value's, in a run of values of several lengths, whose cut length leads to
+// the next value all the same.
+{
+  let found = 0;
+  for (const file of readdirSync(store).filter((f) => f.endsWith(".sup"))) {
+    const one = new Uint8Array(readFileSync(join(store, file)));
+    const sound = await openMemory(wasm, one);
+    for (const { keyBytes } of sound.scanCounts("long", 4)) {
+      const lens = sound.lookup(keyBytes).map((v) => v.length);
+      if (`${lens}` !== "6,8") continue;
+      const run = Buffer.concat(sound.lookup(keyBytes).map((v) => Buffer.from([v.length, ...v])));
+      const p = Buffer.from(one).indexOf(run);
+      if (p < 0) continue;
+      found += 1;
+      // Two, and 2^32 beside it, in five bytes: the value's own next two end
+      // where the value did.
+      const r = await openMemory(
+        wasm,
+        forged((view) => [0x82, 0x80, 0x80, 0x80, 0x10].forEach((b, i) => view.setUint8(p + i, b)), one),
+      );
+      assert.throws(() => r.lookup(keyBytes), (e) => e.kind === "Damaged");
+      r.close();
+    }
+    sound.close();
+  }
+  assert.ok(found > 0, "the premise, a key whose uneven values lie in its record");
+}
+
+// And the length of the block table's copy in the head, by the open itself,
+// which a page reaches only past the plan that refuses it.
+{
+  const bytes = segment.slice();
+  const view = new DataView(bytes.buffer);
+  const open = async () => {
+    const seen = {};
+    const host = hostImports(
+      bytes.length,
+      (off, dst) => {
+        assert.ok(off + dst.length <= bytes.length);
+        dst.set(bytes.subarray(off, off + dst.length));
+      },
+      () => seen.exports.memory,
+      (e) => (seen.error = e),
+    );
+    seen.exports = (await WebAssembly.instantiate(wasm, { env: host })).instance.exports;
+    const m = new Module({ exports: seen.exports }, null);
+    const h = seen.exports.supdb_open_host_sparse() >>> 0;
+    return h === 0xffffffff ? m.lastErrorKind() : "opened";
+  };
+  // The extension names the table where the superblock does, as if that were
+  // the copy, and then with a length 2^32 past it.
+  const slot = view.getBigUint64(24, true) ? 0 : 512;
+  const [off, len] = [48, 56].map((w) => view.getBigUint64(slot + w, true));
+  const [at, end] = [1024, 1024 + 20 * 8 + 192];
+  // The format's own sum (docs/layout.md), whose prime is not FNV's.
+  const sum = () => {
+    let h = 0xcbf29ce484222325n;
+    for (const b of bytes.subarray(at, end)) h = BigInt.asUintN(64, (h ^ BigInt(b)) * 0x1000000001b3n);
+    return h;
+  };
+  assert.equal(sum(), view.getBigUint64(end, true), "the sum is as the test takes it");
+  const named = (length) => {
+    view.setBigUint64(at + 80, off, true);
+    view.setBigUint64(at + 88, length, true);
+    view.setBigUint64(end, sum(), true);
+  };
+  named(len);
+  assert.equal(await open(), "opened");
+  named(len + 2n ** 32n);
+  assert.equal(await open(), "Damaged");
 }
 
 // A file in OPFS cut under its reader: the short read is told too.
@@ -596,6 +669,9 @@ function forged(change) {
       } else {
         assert.equal(r.name, "SupdbCacheStale", r.error ?? "opened");
         assert.equal(locked.size, 0, `a refused open holds ${[...locked]}`);
+        // Once the object rests, the page's next open answers.
+        etag = () => '"b"';
+        assert.equal((await sparse()).ok?.keys, keys);
       }
     }
     assert.equal((await ask("close")).ok, true);
