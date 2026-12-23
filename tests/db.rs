@@ -20475,7 +20475,7 @@ fn a_fourth_freeze_waits_for_the_front_to_land() {
     m.append(&mut db, "key-cross-b", "c");
     db.commit().unwrap();
     let w0 = db.seal_waits();
-    let release = lift_once_parked(db.reader().unwrap(), db.wake_counts().room.0, |w| w.room.0);
+    let release = db.release_seal_landing_after(std::time::Duration::from_millis(500));
     db.seal().unwrap();
     release.join().unwrap();
     drop(watch);
@@ -20559,8 +20559,8 @@ fn a_freeze_past_the_frozen_tables_bytes_waits_for_the_front_to_land() {
             "{name}: {census:?}"
         );
         let w0 = db.seal_waits();
-        let release = waits
-            .then(|| lift_once_parked(db.reader().unwrap(), db.wake_counts().room.0, |w| w.room.0));
+        let release =
+            waits.then(|| db.release_seal_landing_after(std::time::Duration::from_millis(500)));
         db.seal().unwrap();
         let frozen = db.frozen_tables();
         let w = db.seal_waits();
@@ -22016,10 +22016,9 @@ fn a_second_table_is_frozen_once_the_first_has_landed_where_the_room_is_in_reach
         }
         assert_eq!(db.frozen_tables(), 1, "{name}: the first seal, held");
         let w0 = db.seal_waits();
-        // The landing let go once the writer is parked for it, and with no
-        // room kept held until the second table is frozen beside the first.
-        let release = room
-            .then(|| lift_once_parked(db.reader().unwrap(), db.wake_counts().room.0, |w| w.room.0));
+        // The landing let go half a second on: a writer that waits for it
+        // is woken by it.
+        let release = db.release_seal_landing_after(std::time::Duration::from_millis(500));
         let mut most = 1;
         let seals = |db: &Db| db.seal_waits().joins + db.frozen_tables() as u64;
         let before = seals(&db);
@@ -22029,9 +22028,7 @@ fn a_second_table_is_frozen_once_the_first_has_landed_where_the_room_is_in_reach
             most = most.max(db.frozen_tables());
         }
         let w = db.seal_waits();
-        if let Some(r) = release {
-            r.join().unwrap();
-        }
+        release.join().unwrap();
         drop(watch);
         assert_eq!(
             (most, w.frozen_byte_waits - w0.frozen_byte_waits),
@@ -22412,8 +22409,8 @@ fn a_handed_tail_past_the_frozen_tables_bytes_waits_for_the_front() {
         db.sync().unwrap();
         assert_eq!(db.tail_swaps(), (0, 0), "{name}: handed, not yet replaced");
         let w0 = db.seal_waits();
-        let release = waits
-            .then(|| lift_once_parked(db.reader().unwrap(), db.wake_counts().room.0, |w| w.room.0));
+        let release =
+            waits.then(|| db.release_seal_landing_after(std::time::Duration::from_millis(500)));
         m.append(&mut db, "key-00001", "w");
         db.commit().unwrap();
         let frozen = db.frozen_tables();
@@ -27995,18 +27992,15 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
 
         // Landed by the loop, with nothing held between the phases: the
         // slot that names the seal written behind the directory's fsync
-        // the readable landing owed. The seal is held before it writes
-        // until the flush waits for it, so that the flush's ask is at the
-        // segment work before the seal is readable and the loop cannot
-        // land it readable first, which syncs the directory there; a run
-        // closed on the writer has no such wait, and no such hold.
+        // the readable landing owed. The seal is held before it writes for
+        // a second, so that the flush's ask is at the segment work before
+        // the seal is readable and the loop cannot land it readable first,
+        // which syncs the directory there.
         let d2 = scratch(&format!("drain-readable-loop-{ordered}"));
         let mut db = Db::create(&d2, opts.clone()).unwrap();
         drain_load(&mut db, &keys);
-        let release = (!ordered).then(|| {
-            db.hold_seal_landing(true);
-            lift_once_parked(db.reader().unwrap(), db.wake_counts().seal.0, |w| w.seal.0)
-        });
+        db.hold_seal_landing(true);
+        let _release = db.release_seal_landing_after(std::time::Duration::from_secs(1));
         // And between its phases across the flush: where the close runs
         // on the writer (`Options::close_readable_inline`) the landing's
         // hold is the writer's, the ask comes after the readable signal,
@@ -28017,9 +28011,6 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
         db.flush().unwrap();
         db.hold_seal_durable(false);
         drop(durable);
-        if let Some(r) = release {
-            r.join().unwrap();
-        }
         // Landed as no flush's: its slot synced where it was written and
         // the run's temp name retired behind it, with no ask to pay a
         // slot left owed.
