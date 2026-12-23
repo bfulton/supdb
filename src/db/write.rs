@@ -775,8 +775,9 @@ impl Db {
             if vault::len(&tmp).is_ok_and(|n| n == 0) {
                 continue;
             }
+            let taken = live.iter().any(|n| Db::name_id(n) == Some(id));
             match SegmentWriter::run_start_of(&tmp)? {
-                None if live.iter().any(|n| Db::name_id(n) == Some(id)) => continue,
+                None if taken => continue,
                 Some((start, _))
                     if start < sealed
                         || listed
@@ -799,7 +800,19 @@ impl Db {
                     None => return Err(e),
                 }
             }
-            if let Some((start, _)) = SegmentWriter::run_start_of(&tmp)? {
+            // Taken by an open that wrote the slot naming its piece and
+            // ended before it noted the range: the piece was synced ahead of
+            // that slot and is of one commit at the least.
+            if taken && run.is_empty() {
+                return Err(err(&format!(
+                    "refused: the manifest names the piece made of the run of ordered ingest in \
+                     {}, and no commit of it reads: put the file back from a copy; nothing was \
+                     removed",
+                    tmp.display()
+                )));
+            }
+            let placed = Db::run_placed(&tmp, listed, live, id, Some(&run))?;
+            if let Some((start, _)) = placed {
                 starts.insert(start, run.len() as u64);
                 if let Some(other) = names.insert(start, name) {
                     return Err(err(&format!(
@@ -814,10 +827,7 @@ impl Db {
             // first bytes, and any sync of the file that returned covered
             // it. One whose markers name a sync had its note on the
             // device, and has lost it since.
-            if SegmentWriter::run_start_of(&tmp)?.is_none()
-                && Db::run_start_by_name(listed, id, Some(&run)).is_none()
-                && run.names_a_sync()
-            {
+            if placed.is_none() && run.names_a_sync() {
                 return Err(err(&format!(
                     "refused: the run of ordered ingest in {} has no note to read, and a \
                      marker in it names a sync that covered its first bytes",
@@ -910,6 +920,70 @@ impl Db {
         end.checked_sub(walk.len() as u64)
     }
 
+    /// The sequence the run of ordered ingest in `tmp` starts at, and
+    /// whether everything before it was synced when it began: said by its
+    /// note, and where that does not read by a piece name its close linked
+    /// (`run_start_by_name`), unless the slot names the piece. The one
+    /// answer of `run_refusals`, of the walk ahead and of the open.
+    pub(super) fn run_placed(
+        tmp: &Path,
+        listed: &[String],
+        live: &[String],
+        id: u64,
+        walk: Option<&RunWalk>,
+    ) -> Result<Option<(u64, bool)>> {
+        let note = SegmentWriter::run_start_of(tmp)?;
+        if note.is_some() || live.iter().any(|n| Db::name_id(n) == Some(id)) {
+            return Ok(note);
+        }
+        Ok(Db::run_start_by_name(listed, id, walk).map(|s| (s, false)))
+    }
+
+    /// What the runs the history did not take say of where it ends, `at`:
+    /// each by its start, whether it holds a commit and whether everything
+    /// before it was synced when it began. One of the last kind past the end
+    /// says what is missing before it was promised, a record lost and not a
+    /// tail a crash may take, as a gap at a chained file of the log is; one
+    /// inside the log's frames is no state a writer leaves, but where it
+    /// holds no commit and so claims no number: an open before this one
+    /// removed it and a cut lost the removal. Asked by the walk ahead and by
+    /// the open, of every run left before any is removed.
+    pub(super) fn runs_left(at: u64, left: impl Iterator<Item = (u64, bool, bool)>) -> Result<()> {
+        for (start, holds, chained) in left {
+            if start < at {
+                if holds {
+                    return Err(err(
+                        "a run of ordered ingest starts inside the sequence the log's frames hold",
+                    ));
+                }
+            } else if chained {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "a record is lost: the history ends at sequence {at}, and a run of \
+                         ordered ingest that began at {start} says everything before it was synced"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a range that begins at `next` and stays short of `upto` ends:
+    /// past `next`, or the walk that takes one after another would stand on
+    /// it for ever.
+    fn cov_at(covs: &[(u64, u64)], next: u64, upto: u64) -> Option<u64> {
+        covs.iter()
+            .find(|&&(a, b)| a == next && b > next && b <= upto)
+            .map(|&(_, b)| b)
+    }
+
+    /// The refusal of a run that would reach past the frame after it.
+    #[cold]
+    fn run_too_long() -> std::io::Error {
+        err("a run of ordered ingest holds more records than the log leaves it numbers")
+    }
+
     /// The walk of run `id` the open made before it changed anything
     /// (`run_refusals`), handed to the step that takes the run.
     pub(super) fn run_walked(walks: &mut RunWalks, id: u64, tmp: &Path) -> Result<RunWalk> {
@@ -928,8 +1002,9 @@ impl Db {
     /// frames to the first that fails; and the open refuses here, the
     /// directory as found, what the replay would refuse: frames that say
     /// everything before them was synced and begin past where a damaged
-    /// run ends, or a page header that names a commit past where the walk
-    /// does (`Wal::named_past`). The same where the open has something
+    /// run ends, a page header that names a commit past where the walk
+    /// does (`Wal::named_past`), or a run left that says as much
+    /// (`runs_left`). The same where the open has something
     /// else to remove or to write (`acts`). Nothing to do where neither is
     /// so; and a temp name that holds nothing is no run but the file made
     /// ahead of the next one (`Options::run_spare`), which the open leaves
@@ -970,7 +1045,8 @@ impl Db {
             .filter_map(|n| Db::cov_range(n))
             .filter(|&(_, b)| b > sealed)
             .collect();
-        let mut runs: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut runs: std::collections::BTreeMap<u64, (u64, bool)> =
+            std::collections::BTreeMap::new();
         for name in listed {
             let Some(id) = Db::run_id(name) else {
                 continue;
@@ -979,30 +1055,34 @@ impl Db {
             if vault::len(&tmp).is_ok_and(|n| n == 0) {
                 continue;
             }
-            let Some((start, _)) = SegmentWriter::run_start_of(&tmp)? else {
+            let walk = walks.get(&id);
+            let Some((start, chained)) = Db::run_placed(&tmp, listed, live, id, walk)? else {
                 continue;
             };
             if start < sealed || covs.iter().any(|&(a, b)| a <= start && start < b) {
                 continue;
             }
-            let len = match walks.get(&id) {
+            let len = match walk {
                 Some(run) => run.len() as u64,
                 None => SegmentWriter::walk_run(&tmp)?.len() as u64,
             };
             if live.iter().any(|n| Db::name_id(n) == Some(id)) {
                 covs.push((start, start + len));
-            } else if len > 0 {
-                runs.insert(start, len);
+            } else {
+                runs.insert(start, (len, chained));
             }
         }
         let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
             loop {
-                if let Some(&(_, b)) = covs.iter().find(|&&(a, b)| a == next && b <= upto) {
+                if let Some(b) = Db::cov_at(&covs, next, upto) {
                     next = b;
-                } else if let Some(len) = runs.remove(&next).filter(|&l| next + l <= upto) {
-                    next += len;
-                } else {
-                    return Ok(next);
+                    continue;
+                }
+                // As `fill_runs` takes it.
+                match runs.remove(&next) {
+                    Some((len, _)) if next + len > upto => return Err(Db::run_too_long()),
+                    Some((len, _)) if len > 0 => next += len,
+                    _ => return Ok(next),
                 }
             }
         };
@@ -1048,6 +1128,11 @@ impl Db {
             return Err(Wal::named_past(named, at));
         }
         Wal::behind_mark(at, mark)?;
+        Db::runs_left(
+            at,
+            runs.iter()
+                .map(|(&s, &(len, chained))| (s, len > 0, chained)),
+        )?;
         Ok(true)
     }
 
@@ -1076,7 +1161,7 @@ impl Db {
         firsts: &mut Vec<(u64, Vec<u8>)>,
     ) -> Result<u64> {
         loop {
-            if let Some(&(_, b)) = covs.iter().find(|&&(a, b)| a == next && b <= upto) {
+            if let Some(b) = Db::cov_at(covs, next, upto) {
                 next = b;
                 continue;
             }
@@ -1086,9 +1171,7 @@ impl Db {
             let run = Db::run_walked(walks, id, &tmp)?;
             let end = next + run.len() as u64;
             if end > upto {
-                return Err(err(
-                    "a run of ordered ingest holds more records than the log leaves it numbers",
-                ));
+                return Err(Db::run_too_long());
             }
             // A run that holds no commit, removed durably before the store
             // takes a write: the log's frames take its numbers from here,

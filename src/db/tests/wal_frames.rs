@@ -885,3 +885,65 @@ fn a_holding_log_moves_what_it_holds_behind_a_larger_drop() {
     assert_eq!(w.pending.as_ptr(), at, "the buffer never reallocated");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+/// A run release v0.1.0 wrote, whose note carries no seed, closed and its
+/// piece linked, killed before the landing took its temp name away, and the
+/// note unread since: the open places it by the piece's name, and the walk
+/// ahead of it as the open does, so that frames of the log chained behind
+/// the run follow it.
+#[test]
+fn a_run_with_no_seed_and_no_note_is_placed_by_its_piece_before_chained_frames() {
+    let d = std::env::temp_dir().join(format!("supdb-next-unseeded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_durable(true);
+    for b in 1..4u32 {
+        for j in 0..200 {
+            db.append(format!("k{:06}", b * 1_000 + j).as_bytes(), b"ordered");
+        }
+        db.commit().unwrap();
+    }
+    db.put(b"a", b"behind the run");
+    db.commit().unwrap();
+    let begins = |p: &str| {
+        std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .find(|n| n.starts_with(p) && std::fs::metadata(d.join(n)).unwrap().len() > 0)
+    };
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while begins("seg-00000000-")
+        .or(begins("pcs-00000000-"))
+        .is_none()
+    {
+        assert!(std::time::Instant::now() < end, "the run's piece links");
+        std::thread::yield_now();
+    }
+    db.crash();
+    let run = d.join(begins("direct-").expect("premise: the run's temp name stands"));
+    let mut bytes = std::fs::read(&run).unwrap();
+    let (_, _, seed) = seeded_note_of(&bytes).expect("premise: a seeded note");
+    let marks: Vec<usize> = (RunWalk::BASE..bytes.len() - DIRECT_MARK_LEN)
+        .filter(|&q| bytes[q..q + 4] == [0; 4] && bytes[q + 4..q + 8] == DIRECT_MARK_NAMED)
+        .collect();
+    assert_eq!(marks.len(), 3, "premise: a marker a commit");
+    for q in marks {
+        let crc = u32::from_le_bytes(bytes[q + 8..q + 12].try_into().unwrap()) ^ seed_crc(seed);
+        bytes[q + 8..q + 12].copy_from_slice(&crc.to_le_bytes());
+    }
+    for at in [RUN_NOTE_OFF, RUN_SYNCED_OFF, RUN_NOTE_COPY] {
+        bytes[at..at + RUN_NOTE_BYTES].fill(0);
+    }
+    std::fs::write(&run, &bytes).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    let mut n = 0;
+    db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| n += 1)
+        .unwrap();
+    assert_eq!(n, 601, "every commit of the run, and the one behind it");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
