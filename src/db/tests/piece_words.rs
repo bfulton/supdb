@@ -290,7 +290,7 @@ fn each_read_over_pieces_answers_as_the_model() {
             let want = model.get(p).cloned().unwrap_or_default();
             let mut got: Vec<Vec<u8>> = Vec::new();
             let n = db
-                .read_sources(st, p, |v: &[u8]| got.push(v.to_vec()))
+                .read_sources::<_, false>(st, p, |v: &[u8]| got.push(v.to_vec()))
                 .unwrap();
             assert_eq!(got, want, "{when}, the general read: {p:?}");
             assert_eq!(

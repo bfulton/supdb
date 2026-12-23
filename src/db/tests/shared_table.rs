@@ -100,6 +100,59 @@ pub(super) fn lean_copied() {
 }
 
 thread_local! {
+    /// A test's: run once by this thread's next count once it has asked
+    /// whether the store holds a tombstone (`Reader::count`), for a
+    /// handle's write of the key that lays the first.
+    static COUNT_ASKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam in `Reader::count`; see `COUNT_ASKED`.
+pub(super) fn count_asked() {
+    if let Some(f) = COUNT_ASKED.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
+/// A count beside the store's first tombstone, laid by a handle's put of
+/// the key once the count has asked whether there is any: the put's one
+/// value, with none of the older ones it replaced beside it.
+#[test]
+fn a_count_the_stores_first_put_overtakes_counts_the_put_alone() {
+    let d = std::env::temp_dir().join(format!("supdb-next-countonce-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = super::Db::create(
+        &d,
+        super::Options {
+            sync: super::SyncPolicy::Explicit,
+            held_frames: false,
+            shared_writers: true,
+            scan_block_cache: false,
+            direct_ingest: false,
+            upkeep: super::Upkeep::Inline,
+            ..super::Options::default()
+        },
+    )
+    .unwrap();
+    db.append(b"k", b"one");
+    db.append(b"k", b"two");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let (r, w) = (db.reader().unwrap(), db.reader().unwrap());
+    assert!(w.append(b"k", b"three").unwrap());
+    assert_eq!(r.count(b"k").unwrap(), 3, "the key before the put");
+    COUNT_ASKED
+        .with(|h| *h.borrow_mut() = Some(Box::new(move || assert!(w.put(b"k", b"put").unwrap()))));
+    assert_eq!(r.count(b"k").unwrap(), 1, "the put's value alone");
+    assert!(
+        COUNT_ASKED.with(|h| h.borrow().is_none()),
+        "premise: the put was made inside the count"
+    );
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+thread_local! {
     /// A test's: run once by this thread's next shared insert between
     /// claiming its slot and making room for what it lays down
     /// (`MemTable::insert_shared`), for another writer's writes past a
@@ -431,7 +484,7 @@ fn an_empty_value_that_ends_its_block_is_rewritten_under_its_lock() {
             m.hash(&last),
             &last,
             SharedWrite::Put(b""),
-            Some(b""),
+            super::Expect::Newest(Some(b"")),
         );
         assert!(
             matches!(done, super::SharedIf::Done(super::CondWrite::Applied)),
@@ -1337,7 +1390,14 @@ fn an_insert_refused_past_its_slot_cuts_no_other_keys_probe() {
         let mut l = TableLocal::default();
         let full = !put(&again, &mut l, ka, b"a");
         let h = again.hash(&key(ka));
-        let cond = again.write_shared_if(&mut l, None, h, &key(ka), SharedWrite::Put(b"a"), None);
+        let cond = again.write_shared_if(
+            &mut l,
+            None,
+            h,
+            &key(ka),
+            SharedWrite::Put(b"a"),
+            super::Expect::Newest(None),
+        );
         let cond = matches!(cond, super::SharedIf::Done(crate::CondWrite::Full));
         let _ = tx.send((full, cond));
     });

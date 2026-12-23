@@ -2038,7 +2038,7 @@ impl Reader {
         if st.mem.records {
             return self.read_shared_records(st, key, f);
         }
-        self.read_below(st, key, false, None, f)
+        self.read_below::<F, false>(st, key, false, None, f)
     }
 
     /// The read of `key` where the live table is a shared table of
@@ -2067,7 +2067,7 @@ impl Reader {
             }
             LeanRead::General => self.lean_fell.set(false),
         }
-        self.read_below(st, key, live_absent, pre, f)
+        self.read_below::<F, true>(st, key, live_absent, pre, f)
     }
 
     /// A point read's bookkeeping at its start: the advice, the note of a
@@ -2105,11 +2105,23 @@ impl Reader {
     }
 
     /// The point read of `key` below the lean probe of a shared table:
-    /// with `live_absent`, the probe found no record of the key there, and
-    /// `pre` is its word and partition where they were taken ahead
-    /// (`fall_ask`).
+    /// with `live_absent`, the live table is left out, the probe having
+    /// found no record of the key there or the caller having taken what it
+    /// holds, and `pre` is the key's word and partition where they were
+    /// taken ahead (`fall_ask`).
+    ///
+    /// A read over a shared table (`SHARED`) takes what the table holds of
+    /// its key once, whole and before it hands out any older value, and is
+    /// of that moment: a write of the key made since, by another thread or
+    /// by the read's own callback, is seen by none of it. `read_lone` and
+    /// `read_placed` read the chain once themselves; the general read asks
+    /// each source for a tombstone and then again for its values, so the
+    /// chain is copied ahead of it. A count takes the chain's head once
+    /// (`count_in`), and a scan copies each key's chain ahead of the older
+    /// sources' values (`emit_unsealed`, `scan_merged`); the block cache
+    /// stands down while a table is shared (`Reader::cache_on`).
     #[inline(always)]
-    pub(super) fn read_below<F: FnMut(&[u8])>(
+    pub(super) fn read_below<F: FnMut(&[u8]), const SHARED: bool>(
         &self,
         st: &State,
         key: &[u8],
@@ -2123,10 +2135,39 @@ impl Reader {
         if let Some(n) = self.read_placed(st, key, live_absent, pre, &mut f) {
             return n;
         }
+        if SHARED {
+            return self.read_shared_sources(st, key, live_absent, f);
+        }
         if let Some(n) = self.read_layers(st, key, &mut f) {
             return n;
         }
-        self.read_sources(st, key, f)
+        self.read_sources::<F, false>(st, key, f)
+    }
+
+    /// `read_sources` over a shared live table: what the table holds of the
+    /// key copied first, unless `live_absent` leaves the table out, and
+    /// handed out last; the older sources in between, where no tombstone in
+    /// the copy ends the key there.
+    pub(super) fn read_shared_sources<F: FnMut(&[u8])>(
+        &self,
+        st: &State,
+        key: &[u8],
+        live_absent: bool,
+        mut f: F,
+    ) -> Result<u64> {
+        let mut live = ChainCopy::default();
+        let whole = !live_absent
+            && st
+                .mem
+                .probe_entry(st.mem.hash(key), key)
+                .filter(|&(i, _)| i < self.len_bound.get())
+                .is_some_and(|(_, e)| st.mem.copy_chain(e, &mut live));
+        let mut n = live.len() as u64;
+        if !whole {
+            n += self.read_sources::<_, true>(st, key, &mut f)?;
+        }
+        live.values().for_each(f);
+        Ok(n)
     }
 
     /// The key's word in the partition `seg`, which the read placed for
@@ -2617,16 +2658,17 @@ impl Reader {
     /// partition, the pieces over its range, the frozen tables and the
     /// live one, from the newest tombstone on. Never inlined: beside the
     /// single-source read its frame, eight hundred bytes and six saved
-    /// registers, was every read's.
+    /// registers, was every read's. With `BELOW` the live table is left
+    /// out, its caller having taken what it holds of the key.
     #[inline(never)]
-    pub(super) fn read_sources<F: FnMut(&[u8])>(
+    pub(super) fn read_sources<F: FnMut(&[u8]), const BELOW: bool>(
         &self,
         st: &State,
         key: &[u8],
         mut f: F,
     ) -> Result<u64> {
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = mem.is_empty();
+        let mem_empty = BELOW || mem.is_empty();
         // The key's word once under the live table's seed (`KeyWord`),
         // and under its own by each other source, a fold of two multiplies
         // for the suite's keys: each source hashing the key itself by FNV, a byte at a time and a multiply a

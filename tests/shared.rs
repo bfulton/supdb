@@ -1448,6 +1448,126 @@ fn a_handles_rmw_that_another_write_comes_between_reads_again() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A read of a key over a shared live table takes what the table holds of
+/// it once: a put of the key made after that, here by the read's own
+/// callback at its first value and through another handle, is no value of
+/// the read's beside the older ones it replaced, a state the key never
+/// had. By point reads, scans and pages, where the older values lie in
+/// pieces, in partitions, and with more values in the live table than the
+/// frame keeps, in a store whose every table is shared and in one that
+/// shares as a handle asks to write, its block cache on.
+#[test]
+fn a_put_made_while_its_key_is_read_is_no_value_of_the_read() {
+    type Read = fn(&supdb::Reader, &[u8], &mut dyn FnMut(&[u8]));
+    let reads: [(&str, Read); 4] = [
+        ("read_all", |r, k, f| {
+            r.read_all(k, vf(f)).unwrap();
+        }),
+        ("scan", |r, k, f| {
+            r.scan(k, 1, kv(&mut |_, v| f(v))).unwrap();
+        }),
+        ("scan_prefix", |r, k, f| {
+            r.scan_prefix(k, usize::MAX, kv(&mut |_, v| f(v))).unwrap();
+        }),
+        ("scan_page", |r, k, f| {
+            r.scan_page(k, 1, kv(&mut |_, v| f(v))).unwrap();
+        }),
+    ];
+    // A store a read, so that each put is the first of its store and lays
+    // the only tombstone in it.
+    for (shape, (name, read)) in (0..8).flat_map(|s| reads.iter().map(move |r| (s, r))) {
+        let (flushed, long, cache) = (shape & 1 != 0, shape & 2 != 0, shape & 4 != 0);
+        let d = scratch("readonce");
+        let mut db = Db::create(
+            &d,
+            Options {
+                shared_writers: !cache,
+                share_on_write: cache,
+                scan_block_cache: cache,
+                ..options(64 << 20)
+            },
+        )
+        .unwrap();
+        let key = |i: usize| format!("key-{i:02}").into_bytes();
+        for i in 0..4 {
+            db.append(&key(i), b"below");
+        }
+        db.commit().unwrap();
+        if flushed {
+            db.flush().unwrap();
+        } else {
+            db.seal().unwrap();
+        }
+        let (r, w) = (db.reader().unwrap(), db.writer().unwrap());
+        let live = if long { 12 } else { 1 };
+        for i in 0..4 {
+            for j in 0..live {
+                while !w.append(&key(i), format!("live-{j}").as_bytes()).unwrap() {
+                    db.commit().unwrap();
+                }
+            }
+        }
+        db.commit().unwrap();
+        let mut want = vec![b"below".to_vec()];
+        want.extend((0..live).map(|j| format!("live-{j}").into_bytes()));
+        let what = format!("{name}, flushed {flushed}, long {long}, cache {cache}");
+        let k = key(1);
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        read(&r, &k, &mut |v| {
+            if got.is_empty() {
+                assert!(w.put(&k, b"put since").unwrap());
+            }
+            got.push(v.to_vec());
+        });
+        assert_eq!(got, want, "{what}: the values before the put");
+        assert_eq!(
+            handle_values(&r, &k),
+            [b"put since"],
+            "{what}: and after it"
+        );
+        drop((r, w, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A read-modify-write whose key lies in a sealed segment and the live
+/// table is made over all it hands its closure: an append of the very value
+/// that is the key's newest, between its read and its put, leaves the newest
+/// value as it was, and the closure is given the append with the rest.
+#[test]
+fn an_append_of_the_newest_value_between_an_rmws_read_and_its_put_is_given_too() {
+    let _w = Watchdog::arm("the held rmw test waited a minute");
+    let d = scratch("rmwsame");
+    let mut db = Db::create(&d, options(64 << 20)).unwrap();
+    db.put(b"k", b"below");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    assert!(b.append(b"k", b"same").unwrap());
+    b.hold_rmw_reads(true);
+    let got = std::thread::scope(|s| {
+        let h = s.spawn(move || {
+            let mut got = Vec::new();
+            assert!(a
+                .rmw(b"k", b"rmw", vf(&mut |x| got.push(x.to_vec())))
+                .unwrap());
+            got
+        });
+        wait_for("the rmw held past its read", || b.cond_insert_held());
+        assert!(b.append(b"k", b"same").unwrap());
+        b.hold_rmw_reads(false);
+        h.join().unwrap()
+    });
+    assert_eq!(
+        got,
+        [b"below".to_vec(), b"same".to_vec(), b"same".to_vec()],
+        "every value the put replaced"
+    );
+    assert_eq!(handle_values(&b, b"k"), [b"rmw"]);
+    drop((b, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Handles on four threads increment three hot keys, each read and then
 /// put back one more on condition (`Reader::put_if`), a refused put tried
 /// again from a fresh read, under a table small enough to freeze many
@@ -2553,6 +2673,95 @@ fn an_rmws_closure_reads_and_writes_the_store_as_any_caller() {
     drop((r, other));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read-modify-write's closure that makes another, of another key and
+/// through another handle, and then asks the writer to end the table both
+/// were made in -- by a flush, a sync, a commit that finds the table full, or
+/// a close of the store -- waits for neither write, inside the second's
+/// closure and past it. What the writer staged before the closure's commit
+/// and what it staged after it are both in the store when it is opened again.
+#[test]
+fn a_nested_rmw_waits_for_no_end_of_the_table_asked_from_its_closure() {
+    let _w = Watchdog::arm("an end of the table waited on a write its caller had made");
+    let asks = ["flush", "sync", "commit", "close"];
+    for (ask, inner) in asks.iter().flat_map(|a| [(*a, false), (*a, true)]) {
+        let what = format!("{ask}, inside the second closure: {inner}");
+        let d = scratch("rmw-nested-ends");
+        let o = options(64 << 10);
+        let mut db = Some(Db::create(&d, o.clone()).unwrap());
+        let (r, other) = {
+            let db = db.as_ref().unwrap();
+            (db.reader().unwrap(), db.reader().unwrap())
+        };
+        assert!(r.put(b"one", b"0000").unwrap());
+        assert!(other.put(b"two", b"0000").unwrap());
+        if ask == "commit" {
+            // Another key at a time, until the table takes no more.
+            let mut n = 0;
+            while other
+                .put(format!("fill-{n:05}").as_bytes(), &[7; 200])
+                .unwrap()
+            {
+                n += 1;
+            }
+            assert!(n > 10, "premise: a table filled, by {n}");
+        }
+        let (mut first, mut second) = (0, 0);
+        let mut end = || {
+            let done = match ask {
+                "flush" => db.as_mut().unwrap().flush(),
+                "sync" => db.as_mut().unwrap().sync(),
+                "commit" => {
+                    let db = db.as_mut().unwrap();
+                    db.put(b"staged", b"inside");
+                    let done = db.commit();
+                    assert!(
+                        other.put(b"room", b"made").unwrap(),
+                        "{what}: premise, the full table frozen"
+                    );
+                    done
+                }
+                _ => db.take().unwrap().close(),
+            };
+            done.unwrap_or_else(|e| panic!("{what}: {e}"));
+        };
+        assert!(r
+            .rmw(b"one", b"1111", |old| {
+                first += 1;
+                assert_eq!(old, b"0000", "{what}");
+                let made = other.rmw(b"two", b"2222", |old| {
+                    second += 1;
+                    assert_eq!(old, b"0000", "{what}");
+                    if inner {
+                        end();
+                    }
+                });
+                assert!(made.unwrap(), "{what}");
+                if !inner {
+                    end();
+                }
+            })
+            .unwrap());
+        assert_eq!((first, second), (1, 1), "{what}");
+        if let Some(db) = db.as_mut() {
+            db.put(b"later", b"outside");
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        drop((r, other, db));
+        let db = Db::open(&d, o).unwrap();
+        assert_eq!(values(&db, b"one"), [b"1111"], "{what}");
+        assert_eq!(values(&db, b"two"), [b"2222"], "{what}");
+        if ask != "close" {
+            assert_eq!(values(&db, b"later"), [b"outside"], "{what}");
+        }
+        if ask == "commit" {
+            assert_eq!(values(&db, b"staged"), [b"inside"], "{what}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// Two threads inside their closures at once, each of which then reads and

@@ -1840,11 +1840,18 @@ impl Reader {
             && uk.lrun != NO_RUN
             && !self.fs().snap_stale.borrow().contains(&uk.mem);
         let mut start = 0usize;
+        // What a shared table holds of the key, taken once and ahead of
+        // every older source (`Reader::read_below`).
+        let mut live = None;
         if tombs {
             let live_tomb = if uk.mem == u32::MAX {
                 false
             } else if live_run {
                 snap.run_has_tomb(uk.lrun, self.wm())
+            } else if self.mem().records {
+                let copy = live.insert(ChainCopy::default());
+                let e = self.mem().entry(uk.mem as usize);
+                self.mem().copy_chain(e, copy)
             } else {
                 self.mem()
                     .has_tomb(self.mem().entry(uk.mem as usize), self.wm())
@@ -1898,6 +1905,8 @@ impl Reader {
         if uk.mem != u32::MAX {
             if live_run {
                 snap.run_values(uk.lrun, self.wm(), |v| f(key, v));
+            } else if let Some(live) = live {
+                live.values().for_each(|v| f(key, v));
             } else {
                 let e = self.mem().entry(uk.mem as usize);
                 let mut copy = ChainCopy::default();
@@ -2033,13 +2042,20 @@ impl Reader {
             let frozen = self.frozen();
             let nf = frozen.len();
             let mut start = 0usize;
+            // A shared table's part, taken once (`emit_unsealed`).
+            let mut live = None;
             if tombs {
                 if let Some(sk) = snap.filter(|_| in_unsealed) {
-                    if sk.mem != u32::MAX
-                        && self
-                            .mem()
-                            .has_tomb(self.mem().entry(sk.mem as usize), self.wm())
-                    {
+                    let live_tomb = sk.mem != u32::MAX && {
+                        let e = self.mem().entry(sk.mem as usize);
+                        if self.mem().records {
+                            let copy = live.insert(ChainCopy::default());
+                            self.mem().copy_chain(e, copy)
+                        } else {
+                            self.mem().has_tomb(e, self.wm())
+                        }
+                    };
+                    if live_tomb {
                         start = nc + 1 + nf;
                     } else {
                         for i in (0..nf).rev() {
@@ -2104,7 +2120,9 @@ impl Reader {
                         }
                     }
                 }
-                if sk.mem != u32::MAX && nc + 1 + nf >= start {
+                if let Some(live) = live {
+                    live.values().for_each(&mut emit);
+                } else if sk.mem != u32::MAX && nc + 1 + nf >= start {
                     let e = self.mem().entry(sk.mem as usize);
                     let mut copy = ChainCopy::default();
                     self.mem()
@@ -2161,6 +2179,8 @@ impl Reader {
         let l0 = st.pieces_over(np, at);
         let part_z = self.opts.zpages != ZPages::Off && self.z_on();
         let tombs = st.has_tombstones();
+        #[cfg(test)]
+        super::shared_table::count_asked();
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -2227,7 +2247,14 @@ impl Reader {
                 None => mem.get_with(hash, key, self.len_bound.get()),
             };
             if let Some(e) = got {
-                n += mem.live_chain(e, self.wm()).0.len() as u64;
+                let (live, tomb) = mem.live_chain(e, self.wm());
+                // A tombstone ends the key here: also one a handle's write
+                // of the key laid in a shared table after the read asked
+                // whether the store had any.
+                if tomb {
+                    n = 0;
+                }
+                n += live.len() as u64;
             }
         }
         Ok(n)

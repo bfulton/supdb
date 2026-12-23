@@ -1071,6 +1071,18 @@ impl ChainCopy {
     }
 }
 
+/// What a conditional write asks of the key its shared table holds
+/// (`MemTable::write_shared_if`).
+#[derive(Clone, Copy)]
+pub(super) enum Expect<'a> {
+    /// That its newest value is this one, or that it has none.
+    Newest(Option<&'a [u8]>),
+    /// That the table holds of it what a copy of its chain says
+    /// (`MemTable::copy_chain`: the values, and whether a tombstone ends
+    /// them), or no record at all.
+    Live(Option<(&'a ChainCopy, bool)>),
+}
+
 /// The words a writer changes one key's chain through (`MemTable::key_cells`).
 pub(super) struct KeyCells<'t> {
     pub(super) lock: &'t AtomicU32,
@@ -1080,7 +1092,8 @@ pub(super) struct KeyCells<'t> {
 
 /// The value a write replaced where it lay, copied out under the key's
 /// lock ahead of it: on the caller's frame up to `LEAN_COPY` bytes, and
-/// past that in a block of its own.
+/// past that in a block of its own, made before the lock is taken
+/// (`Replaced::by`).
 pub(super) struct Replaced {
     pub(super) frame: [std::mem::MaybeUninit<u8>; LEAN_COPY],
     pub(super) long: Vec<u8>,
@@ -1088,13 +1101,26 @@ pub(super) struct Replaced {
 }
 
 impl Replaced {
+    /// Room for the value a write of `value` replaces, which is written
+    /// over only by one of its own length: nothing is allocated under a
+    /// key's lock, where a refused block would end the process with the
+    /// lock held and a granted one keeps the key's readers waiting.
     #[inline(always)]
-    pub(super) fn new() -> Replaced {
+    pub(super) fn by(value: &[u8]) -> Replaced {
         Replaced {
             frame: [std::mem::MaybeUninit::uninit(); LEAN_COPY],
-            long: Vec::new(),
+            long: Replaced::room(value),
             len: 0,
         }
+    }
+
+    /// The block a value past the frame is kept in.
+    #[inline(always)]
+    pub(super) fn room(value: &[u8]) -> Vec<u8> {
+        if value.len() > LEAN_COPY {
+            return Vec::with_capacity(value.len());
+        }
+        Vec::new()
     }
 
     /// The `len` bytes at `src` kept.
@@ -1117,7 +1143,9 @@ impl Replaced {
     #[cold]
     #[inline(never)]
     pub(super) fn keep_long(&mut self, v: &[u8]) {
-        self.long = v.to_vec();
+        debug_assert!(self.long.capacity() >= v.len(), "made ahead of the lock");
+        self.long.clear();
+        self.long.extend_from_slice(v);
     }
 
     /// The bytes kept.
@@ -1140,6 +1168,8 @@ pub(super) struct OldValues<'t> {
     pub(super) live: [std::mem::MaybeUninit<&'t [u8]>; LIVE_SMALL],
     pub(super) n: usize,
     pub(super) over: Option<Replaced>,
+    /// `Replaced::room`, until `over` takes it.
+    pub(super) room: Vec<u8>,
 }
 
 impl<'t> OldValues<'t> {
@@ -1148,6 +1178,7 @@ impl<'t> OldValues<'t> {
             live: [std::mem::MaybeUninit::uninit(); LIVE_SMALL],
             n: 0,
             over: None,
+            room: Vec::new(),
         }
     }
 
@@ -6721,12 +6752,12 @@ impl MemTable {
         }
     }
 
-    /// Shared, on condition (`Reader::put_if`): `w` over `key` where its
-    /// newest value is `expect`. Where the table holds the key, checked and
+    /// Shared, on condition (`Reader::put_if`, `Reader::rmw`): `w` over
+    /// `key` where it holds what `expect` says. Where the table holds the key, checked and
     /// written under the key's stripe (`chain_shared_if`). Where it does
     /// not, the slot the key would take is answered (`SharedIf::Vacant`)
-    /// for the caller to read the key's newest value below the table and,
-    /// where it is `expect`, to lay the write down at that slot
+    /// for the caller to read the key's values below the table and, where
+    /// they are what it asks, to lay the write down at that slot
     /// (`insert_shared_if`), which a writer that takes the slot first
     /// refuses.
     pub(super) fn write_shared_if(
@@ -6736,7 +6767,7 @@ impl MemTable {
         hash: u64,
         key: &[u8],
         w: SharedWrite<'_>,
-        expect: Option<&[u8]>,
+        expect: Expect<'_>,
     ) -> SharedIf {
         let st = self.shared.as_deref().expect("a shared table's");
         if l.uid != st.uid {
@@ -6819,8 +6850,8 @@ impl MemTable {
     }
 
     /// `chain_shared` on condition: under the entry's stripe, `w` laid down
-    /// only where the key's newest value is `expect` -- the value at the
-    /// head of its chain, or none where a tombstone heads it -- the check
+    /// only where the chain is what `expect` says -- its newest value the one
+    /// at its head, or none where a tombstone heads it -- the check
     /// and the write in the one hold, so that no write of the key comes
     /// between them.
     #[allow(clippy::too_many_arguments)]
@@ -6832,7 +6863,7 @@ impl MemTable {
         id: usize,
         e: Entry<'_>,
         w: SharedWrite<'_>,
-        expect: Option<&[u8]>,
+        expect: Expect<'_>,
     ) -> CondWrite {
         let c = self.key_cells(st, id, e);
         let v = shared_lock(c.lock);
@@ -6845,10 +6876,17 @@ impl MemTable {
         // at its head is the key's newest write, and under the lock no
         // write of the key is in flight.
         debug_assert!(head != NO_CHUNK, "a published entry has a chain");
-        let newest = (head != NO_CHUNK)
-            .then(|| self.vals.chunk(head as usize))
-            .and_then(|ch| (ch.len != TOMB_LEN).then(|| ch.value()));
-        if newest != expect {
+        let met = match expect {
+            Expect::Newest(newest) => {
+                newest
+                    == (head != NO_CHUNK)
+                        .then(|| self.vals.chunk(head as usize))
+                        .and_then(|ch| (ch.len != TOMB_LEN).then(|| ch.value()))
+            }
+            Expect::Live(None) => false,
+            Expect::Live(Some((live, tomb))) => self.chain_is(head, live, tomb),
+        };
+        if !met {
             shared_unlock(c.lock, v);
             return CondWrite::Refused;
         }
@@ -6862,6 +6900,24 @@ impl MemTable {
         } else {
             CondWrite::Full
         }
+    }
+
+    /// Whether the chain from `head` is what `live` copied of it, its values
+    /// and whether a tombstone ends them, under the record's lock.
+    fn chain_is(&self, head: u64, live: &ChainCopy, tomb: bool) -> bool {
+        let mut at = head;
+        for v in live.values().rev() {
+            if at == NO_CHUNK {
+                return false;
+            }
+            let c = self.vals.chunk(at as usize);
+            if c.len == TOMB_LEN || c.value() != v {
+                return false;
+            }
+            at = c.prev;
+        }
+        let ends = at == NO_CHUNK;
+        ends != tomb && (ends || self.vals.chunk(at as usize).len == TOMB_LEN)
     }
 
     /// `chain_shared` past the stripe's lock, which this releases: `v` the
@@ -6961,6 +7017,9 @@ impl MemTable {
         let Some((id, e)) = self.probe_entry(hash, key) else {
             return SharedRmw::Spread;
         };
+        if self.rewrites {
+            old.room = Replaced::room(value);
+        }
         let c = self.key_cells(st, id, e);
         let v = shared_lock(c.lock);
         // Read again under the lock: the probe's view of the chain may be a
@@ -6982,9 +7041,11 @@ impl MemTable {
             // Copied out ahead of the bytes that go over it, under the lock
             // no writer of this key can take.
             let v0 = self.vals.chunk(head as usize).value();
+            let over = old.over.insert(Replaced::by(b""));
+            over.long = std::mem::take(&mut old.room);
             // SAFETY: the value's bytes, which no writer of the key can
             // change while this one holds its lock.
-            unsafe { old.over.insert(Replaced::new()).keep(v0.as_ptr(), v0.len()) };
+            unsafe { over.keep(v0.as_ptr(), v0.len()) };
             self.rewrite_at(head, value);
             shared_release(c.lock, v);
             l.rewrites += 1;

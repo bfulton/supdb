@@ -2165,12 +2165,12 @@ impl Reader {
         let rd = Some(&self.shared.readers);
         let (mut vals, mut ends) = (Vec::new(), Vec::new());
         loop {
-            let i = match mem.write_shared_if(l, rd, hash, key, w, expect) {
+            let i = match mem.write_shared_if(l, rd, hash, key, w, Expect::Newest(expect)) {
                 // Full may be for a block refused.
                 SharedIf::Done(done) => return mem.refused_or(done),
                 SharedIf::Vacant(i) => i,
             };
-            self.read_values(st, key, (true, None), &mut vals, &mut ends)?;
+            self.read_values(st, key, None, &mut vals, &mut ends)?;
             if newest_of(&vals, &ends) != expect {
                 return Ok(CondWrite::Refused);
             }
@@ -2181,23 +2181,23 @@ impl Reader {
     }
 
     /// `key`'s values in `st`, read in this pin into `vals`, the end of
-    /// each in `ends`, oldest first as `read_all` gives them: below the
-    /// table alone at `hint`'s word that the table lacks the key, with the
-    /// slot its partition's read takes asked for ahead (`read_below`). The
+    /// each in `ends`, oldest first as `read_all` gives them: those below
+    /// the live table, with the slot its partition's read takes asked for
+    /// ahead where `pre` says (`read_below`). The
     /// read a conditional write draws its condition from, through the one
     /// closure, so that the read path is compiled once for every caller.
     pub(super) fn read_values(
         &self,
         st: &State,
         key: &[u8],
-        hint: (bool, Option<Fell>),
+        pre: Option<Fell>,
         vals: &mut Vec<u8>,
         ends: &mut Vec<usize>,
     ) -> Result<()> {
         vals.clear();
         ends.clear();
         self.read_begin();
-        let read = self.read_below(st, key, hint.0, hint.1, |v| {
+        let read = self.read_below::<_, true>(st, key, true, pre, |v| {
             vals.extend_from_slice(v);
             ends.push(vals.len());
         });
@@ -2243,12 +2243,13 @@ impl Reader {
     }
 
     /// `Reader::rmw` where the live table does not hold the key's whole
-    /// read: the key's values read in this pin (`read_values`, `hint` as
-    /// there), and `value` put on condition that the key's newest value is
-    /// still the one read, under the key's stripe where the table holds the
-    /// key (`MemTable::write_shared_if`) and, where it does not, at the slot
-    /// the key would take (`cond_insert`), the read having found nothing of
-    /// the table's and the sources below it changing in no pin. Read and put
+    /// read: what the table holds of it copied, unless `lacks` says the
+    /// table has no record of it, and its older values read in this pin
+    /// (`read_values`, `pre` as there); and `value` put on condition that the
+    /// table still holds of the key just what was copied, under the key's
+    /// stripe (`MemTable::write_shared_if`), or still nothing, at the slot
+    /// the key would take (`cond_insert`). The sources below the table
+    /// change in no pin, so the condition is of every value read. Read and put
     /// again where another writer's write of the key came between, and `f`
     /// handed the values of the read the put was made over, once it is.
     pub(super) fn rmw_spread(
@@ -2256,7 +2257,8 @@ impl Reader {
         st: &State,
         key: &[u8],
         value: &[u8],
-        mut hint: (bool, Option<Fell>),
+        mut lacks: bool,
+        mut pre: Option<Fell>,
         in_flight: WriteInFlight<'_>,
         f: &mut dyn FnMut(&[u8]),
     ) -> Result<bool> {
@@ -2265,15 +2267,26 @@ impl Reader {
         let w = SharedWrite::Put(value);
         let rd = Some(&self.shared.readers);
         let (mut vals, mut ends) = (Vec::new(), Vec::new());
+        let mut live = ChainCopy::default();
         loop {
-            self.read_values(st, key, hint, &mut vals, &mut ends)?;
-            hint = (false, None);
+            let held = if std::mem::take(&mut lacks) {
+                None
+            } else {
+                mem.probe_entry(hash, key)
+                    .map(|(_, e)| mem.copy_chain(e, &mut live))
+            };
+            if held == Some(true) {
+                vals.clear();
+                ends.clear();
+            } else {
+                self.read_values(st, key, pre.take(), &mut vals, &mut ends)?;
+            }
             if self.shared.cond_hold.load(AtomicOrdering::Relaxed) & HOLD_RMW_READ != 0 {
                 self.hold_cond(HOLD_RMW_READ);
             }
             let mut l = self.shared_local.borrow_mut();
-            let done = match mem.write_shared_if(&mut l, rd, hash, key, w, newest_of(&vals, &ends))
-            {
+            let expect = Expect::Live(held.map(|tomb| (&live, tomb)));
+            let done = match mem.write_shared_if(&mut l, rd, hash, key, w, expect) {
                 SharedIf::Done(done) => Some(done),
                 SharedIf::Vacant(i) => self.cond_insert(&mut l, mem, i, hash, key, w),
             };
@@ -2294,6 +2307,7 @@ impl Reader {
             f(&vals[start..end]);
             start = end;
         }
+        live.values().for_each(f);
         Ok(true)
     }
 
@@ -2585,13 +2599,10 @@ impl Reader {
     /// chain a tombstone ends, which every put leaves -- the two are one
     /// probe and one hold of the key's stripe (`MemTable::rmw_shared`), as
     /// FASTER's `Rmw` is one operation. Otherwise the read is made and then
-    /// the put on condition that the key's newest value is still the one
-    /// read, as `put_if` puts, both again where another writer's write of
-    /// the key came between, and the values are those of the read the put
-    /// was made over. The condition is `put_if`'s and no more: a write
-    /// between the two that leaves the newest value equal to the one read,
-    /// the same value put or appended again, is not seen, and `f` is then
-    /// given the values as they stood before it. `false` where the live
+    /// the put on condition that the key still holds every value read, both
+    /// again where another writer's write of the key came between: the
+    /// values given to `f` are the ones the put replaced, all of them, and
+    /// no two calls are given one value. `false` where the live
     /// table is full, as `put` answers, nothing written and `f` not called.
     ///
     /// `f` is called once the put is made, with nothing held, as a read's
@@ -2619,7 +2630,7 @@ impl Reader {
         let mut l = self.shared_local.borrow_mut();
         // The read past the table's: the general one, unless the lean
         // probe found no record of the key.
-        let mut hint = (false, None);
+        let (mut lacks, mut ask) = (false, None);
         let lean = mem.records;
         if lean {
             // A key the table lacks is read below it in this pin, from the
@@ -2627,7 +2638,7 @@ impl Reader {
             // for ahead of the probe where the last read fell below the
             // table.
             let pre = self.fall_ask(st, key);
-            let mut old = Replaced::new();
+            let mut old = Replaced::by(value);
             match mem.lean_overwrite(&mut l, hash, key, value, Some(&mut old)) {
                 LeanWrite::Done => {
                     self.lean_ops.set(self.lean_ops.get() + 1);
@@ -2639,12 +2650,12 @@ impl Reader {
                 LeanWrite::Absent => {
                     self.lean_fell.set(true);
                     self.rmw_below.set(self.rmw_below.get() + 1);
-                    hint = (true, pre);
+                    (lacks, ask) = (true, pre);
                 }
                 LeanWrite::Other => {}
             }
         }
-        if !hint.0 {
+        if !lacks {
             let rd = Some(&self.shared.readers);
             let mut old = OldValues::new();
             match mem.rmw_shared(&mut l, rd, hash, key, value, &mut old) {
@@ -2663,12 +2674,12 @@ impl Reader {
                 // The table probed again, the read is as a point read past
                 // its lean probe takes it (`read_all`): the partition's
                 // slot asked for where the last read fell below the table.
-                hint = (false, self.fall_ask(st, key));
+                ask = self.fall_ask(st, key);
                 self.lean_fell.set(false);
             }
         }
         drop(l);
-        self.rmw_spread(st, key, value, hint, w, &mut f)
+        self.rmw_spread(st, key, value, lacks, ask, w, &mut f)
             .map_err(crate::Error::from)
     }
 
