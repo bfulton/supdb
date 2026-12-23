@@ -9,7 +9,7 @@ thread_local! {
 /// The memory a test's store is told it has (`Options::memory_budget`) where
 /// the test holds a seal's landing, or names a table no seal takes, while
 /// the writer goes on: on a machine with little to spare the writer waits
-/// for that landing.
+/// for that landing. And where what the test asserts needs the room.
 pub(super) const ROOM: u64 = 8 << 30;
 
 /// `ByteArena::top` of an arena this thread makes; see `ARENA_TOP`.
