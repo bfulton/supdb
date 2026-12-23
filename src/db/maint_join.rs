@@ -57,44 +57,6 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
     best
 }
 
-#[cfg(test)]
-mod join_runs {
-    use super::*;
-
-    /// The run is the longest that holds four times its largest under the
-    /// cap, and never crosses a partition that may not be joined.
-    #[test]
-    fn a_join_takes_the_longest_run_of_like_sizes() {
-        let run = |s: &[i64], cap| {
-            let s: Vec<Option<u64>> = s.iter().map(|&n| u64::try_from(n).ok()).collect();
-            join_run(&s, cap)
-        };
-        assert_eq!(run(&[], 100), None);
-        assert_eq!(run(&[1, 1, 1], 100), None);
-        assert_eq!(run(&[1, 1, 1, 1], 100), Some(0..4));
-        assert_eq!(run(&[1, 1, 1, 1], 3), None);
-        assert_eq!(run(&[9, 1, 1, 1, 1, 9], 100), Some(1..5));
-        assert_eq!(run(&[4, 4, 4, 1, 1, 2], 100), Some(0..6));
-        assert_eq!(run(&[1, 1, -1, 1, 1], 100), None);
-        assert_eq!(run(&[-1, 5, 5, 5, 5, 0], 100), Some(1..6));
-        // Appended one at a time, joined whenever one may be: the count
-        // stays a few for each step in size.
-        let mut sizes: Vec<Option<u64>> = Vec::new();
-        let (mut most, mut written) = (0, 0);
-        for _ in 0..10_000 {
-            sizes.push(Some(1));
-            while let Some(r) = join_run(&sizes, u64::MAX) {
-                let sum: u64 = sizes[r.clone()].iter().flatten().sum();
-                written += sum;
-                sizes.splice(r, [Some(sum)]);
-            }
-            most = most.max(sizes.len());
-        }
-        assert!(most <= 24, "{most} partitions");
-        assert!(written <= 7 * 10_000, "{written} written");
-    }
-}
-
 impl Maint {
     /// One step towards no more partitions than the store's bytes call for,
     /// and whether one was taken. A promotion makes a partition of every
@@ -960,5 +922,43 @@ impl Drop for Db {
         // The guards of this store's names are its files' now: the next
         // open finds them beside their files and keeps them again.
         vault::forget_guards(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod join_runs {
+    use super::*;
+
+    /// The run is the longest that holds four times its largest under the
+    /// cap, and never crosses a partition that may not be joined.
+    #[test]
+    fn a_join_takes_the_longest_run_of_like_sizes() {
+        let run = |s: &[i64], cap| {
+            let s: Vec<Option<u64>> = s.iter().map(|&n| u64::try_from(n).ok()).collect();
+            join_run(&s, cap)
+        };
+        assert_eq!(run(&[], 100), None);
+        assert_eq!(run(&[1, 1, 1], 100), None);
+        assert_eq!(run(&[1, 1, 1, 1], 100), Some(0..4));
+        assert_eq!(run(&[1, 1, 1, 1], 3), None);
+        assert_eq!(run(&[9, 1, 1, 1, 1, 9], 100), Some(1..5));
+        assert_eq!(run(&[4, 4, 4, 1, 1, 2], 100), Some(0..6));
+        assert_eq!(run(&[1, 1, -1, 1, 1], 100), None);
+        assert_eq!(run(&[-1, 5, 5, 5, 5, 0], 100), Some(1..6));
+        // Appended one at a time, joined whenever one may be: the count
+        // stays a few for each step in size.
+        let mut sizes: Vec<Option<u64>> = Vec::new();
+        let (mut most, mut written) = (0, 0);
+        for _ in 0..10_000 {
+            sizes.push(Some(1));
+            while let Some(r) = join_run(&sizes, u64::MAX) {
+                let sum: u64 = sizes[r.clone()].iter().flatten().sum();
+                written += sum;
+                sizes.splice(r, [Some(sum)]);
+            }
+            most = most.max(sizes.len());
+        }
+        assert!(most <= 24, "{most} partitions");
+        assert!(written <= 7 * 10_000, "{written} written");
     }
 }
