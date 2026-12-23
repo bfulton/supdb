@@ -147,7 +147,8 @@ pub enum SyncPolicy {
     /// the open counts the commits it replayed from files of the log it
     /// did not sync, so the loss stays bounded at `n` batches whichever
     /// life wrote them, and the first sync after such an open can come
-    /// sooner than `n` commits.
+    /// sooner than `n` commits. An `n` of zero is refused at the create and
+    /// the open (`ErrorKind::Unsupported`).
     EveryN(u32),
     /// Nothing at a commit: the commit's frames stay in the process, and
     /// nothing is promised of it until a `sync`, a `flush` or the close,

@@ -315,6 +315,12 @@ pub(super) fn check_options(opts: &Options) -> Result<()> {
             )));
         }
     }
+    if opts.sync == SyncPolicy::EveryN(0) {
+        return Err(unsupported(
+            "SyncPolicy::EveryN(0) names no commit to sync at: SyncPolicy::Always syncs at \
+             each, and SyncPolicy::Explicit at none",
+        ));
+    }
     if !opts.held_frames && !matches!(opts.sync, SyncPolicy::Explicit) {
         return Err(unsupported(
             "held_frames off is a held log's shape: only SyncPolicy::Explicit keeps no frames",

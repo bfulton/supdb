@@ -1808,7 +1808,7 @@ impl Db {
             self.unsynced = self.unsynced.saturating_add(1);
             let due = match self.opts.sync {
                 SyncPolicy::Always => true,
-                SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+                SyncPolicy::EveryN(n) => self.unsynced >= n,
                 SyncPolicy::Explicit => false,
             };
             // A commit that does not sync marks here, before the upkeep
@@ -2631,7 +2631,7 @@ impl Db {
             }
             let due = match self.opts.sync {
                 SyncPolicy::Always => true,
-                SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+                SyncPolicy::EveryN(n) => self.unsynced >= n,
                 SyncPolicy::Explicit => false,
             };
             if due
@@ -2886,7 +2886,7 @@ impl Db {
         self.unsynced = self.unsynced.saturating_add(1);
         let due = match self.r.opts.sync {
             SyncPolicy::Always => true,
-            SyncPolicy::EveryN(n) => self.unsynced >= n.max(1),
+            SyncPolicy::EveryN(n) => self.unsynced >= n,
             SyncPolicy::Explicit => false,
         };
         if due {

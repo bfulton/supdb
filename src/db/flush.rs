@@ -101,7 +101,7 @@ impl Db {
             }
             let due = match self.opts.sync {
                 SyncPolicy::Always => staged,
-                SyncPolicy::EveryN(n) => staged && self.unsynced >= n.max(1),
+                SyncPolicy::EveryN(n) => staged && self.unsynced >= n,
                 SyncPolicy::Explicit => false,
             };
             if due {
