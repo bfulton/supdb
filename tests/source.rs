@@ -4471,10 +4471,18 @@ fn entry_aliases(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     out
 }
 
+/// The attributes that keep an item out of every build but the tests'.
+const SEAM_CFG: [&str; 2] = [
+    "#[cfg(feature = \"testing\")]",
+    "#[cfg(all(debug_assertions, feature = \"testing\"))]",
+];
+
 /// Every entry point, as `Type::name`, with the file it is in. An impl of a
 /// trait for one of the impl's own generic parameters -- `impl<T:
 /// Deref<Target = Reader>> ReadFast for T` -- is an impl for every type the
 /// bound admits, the entry types among them, and its fns are named `*::`.
+/// One under the tests' feature (`SEAM_CFG`) is in no library that ships, and
+/// `cost` counts none: it is no entry point.
 fn entry_points(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let aliases = entry_aliases(src);
     let mut out = BTreeMap::new();
@@ -4483,6 +4491,14 @@ fn entry_points(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
             continue;
         }
         let lines = lex::regions(text);
+        let raw: Vec<&str> = text.lines().map(str::trim).collect();
+        // Whether the item that opens on a line is under the tests' feature
+        // by an attribute of its own.
+        let seam = |line: usize| {
+            (raw[..line].iter().rev())
+                .take_while(|l| l.starts_with("#[") || l.starts_with("//"))
+                .any(|l| SEAM_CFG.contains(l))
+        };
         let (s, line_of) = joined(&lines, true);
         for (at, name, generics) in impls(&s) {
             let Some(open) = (at..s.len()).find(|&k| s[k] == '{') else {
@@ -4502,6 +4518,9 @@ fn entry_points(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
             if name != "*" && !ENTRY_TYPES.contains(&name.as_str()) {
                 continue;
             }
+            if seam(line_of[at]) {
+                continue;
+            }
             let close = close_of(&s, open);
             let mut depth = 0i32;
             let mut k = open + 1;
@@ -4511,7 +4530,7 @@ fn entry_points(src: &BTreeMap<String, String>) -> BTreeMap<String, String> {
                     '}' | ')' | ']' => depth -= 1,
                     _ => {}
                 }
-                if depth == 0 && !lines[line_of[k]].test {
+                if depth == 0 && !lines[line_of[k]].test && !seam(line_of[k]) {
                     let w = word_at(&s, k);
                     let fname = match (&tr, w.as_deref()) {
                         (None, Some("pub")) => pub_fn_name(&s, k + 3),
@@ -4718,6 +4737,32 @@ fn every_entry_point_is_counted_by_a_probe_or_says_why_not() {
     if let Err(e) = entries_check(&sources(&root), &cost_entries(&root), &probes) {
         panic!("the plain-cost job's entry points:\n{e}");
     }
+}
+
+/// A seam of the tests' feature is no entry point, alone or in an impl under
+/// it; its neighbour, and the twin a build without the feature has, are.
+#[test]
+fn a_seam_of_the_tests_is_no_entry_point() {
+    let seam = "#[cfg(feature = \"testing\")]";
+    let found = |text: String| {
+        let src = BTreeMap::from([("src/db.rs".to_string(), text)]);
+        entry_points(&src).into_keys().collect::<Vec<_>>()
+    };
+    let within = |fns: &str| found(format!("impl Db {{\n{fns}\n}}\n"));
+    let a = "pub fn a(&self) {}";
+    let b = "pub fn b(&self) {}";
+    assert_eq!(within(&format!("{seam}\n{a}\n{b}")), ["Db::b"]);
+    let noted = format!("/// It.\n{seam}\n#[inline]\n// so\n{a}\n\n{b}");
+    assert_eq!(within(&noted), ["Db::b"]);
+    let both = "#[cfg(all(debug_assertions, feature = \"testing\"))]";
+    assert!(within(&format!("{both}\n{a}")).is_empty());
+    let not = "#[cfg(not(feature = \"testing\"))]";
+    assert_eq!(
+        within(&format!("{seam}\n{b}\n{not}\n{b}\n{a}")),
+        ["Db::a", "Db::b"]
+    );
+    let imp = format!("{seam}\nimpl Db {{\n{a}\n}}\nimpl Db {{\n{b}\n}}\n");
+    assert_eq!(found(imp), ["Db::b"]);
 }
 
 #[test]
