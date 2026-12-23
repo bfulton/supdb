@@ -288,3 +288,11 @@ scan_at_probe::scans
 # Out of line, once a landed piece: what hands the helper thread the writer's
 # row stands in it, and so not in the write of a piece.
 +seal: supdb::db::AlignedWriter::landed 0.0038
+# What a long scan pays to advise the partitions it walks and no other: it
+# finds its first, asks each it enters and gives the kernel's default to those
+# without it. A change of phase then costs calls by what the scan walked, not
+# by the store's segments.
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::first_reaching 60
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::scan_enters 54.12
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::advise_scan 29.02
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::scan 5
