@@ -619,7 +619,7 @@ impl Db {
             let run = name.starts_with("direct-") && name.ends_with(".tmp");
             let slot = MANIFEST_SLOTS.contains(&name.as_str());
             let range = Db::cov_range(&name).is_some();
-            let index = clear && name.starts_with("ord-");
+            let index = clear && name.ends_with(".oidx");
             if log || run || slot || range || index {
                 let p = dir.join(&name);
                 let taken = vault::from_device(&p).and_then(|written| match written {
