@@ -4505,12 +4505,21 @@ struct BlockRec {
     uncompressed: u32,
     cap: u32,
     crc: u32,
-    /// bit 0 solo, bit 1 chunked, bit 2 per-chunk checksums present.
+    /// bit 0 solo, bit 1 chunked, bit 2 per-chunk checksums present, bit 3
+    /// the entry's own checksum (`ENTRY_SUM`).
     flags: u8,
     _pad: [u8; 7],
 }
 
+/// The flag of an entry whose row's first word is the CRC-32C of the entry's
+/// own bytes, this flag among them. Every block without checksums a chunk
+/// has it, since its row holds nothing else. A reader from before the flag
+/// ignores both, and an entry without it says nothing of itself.
+const ENTRY_SUM: u8 = 8;
+
 const BLK_ENTRY: usize = std::mem::size_of::<BlockRec>();
+/// Where an entry's flags lie in it.
+const FLAGS_AT: usize = std::mem::offset_of!(BlockRec, flags);
 /// Bytes of per-chunk checksums stored per block.
 const CRC_ROW: usize = crate::block::MAX_CHUNK_CRCS * 4;
 
@@ -4562,8 +4571,11 @@ pub fn block_table_len(blocks: usize) -> usize {
 /// The checksums sit here rather than inside the blocks because a plain block
 /// is sliced straight out of the mapping and has to stay byte-for-byte what
 /// the extent offsets say it is. The row is fixed width so a block's
-/// checksums are at a computed offset with nothing to store per block; a block
-/// that has none carries a row of zeroes and its `chunk_crc` flag clear.
+/// checksums are at a computed offset with nothing to store per block. A block
+/// that has none has its `chunk_crc` flag clear, and in its row the checksum
+/// of its entry (`ENTRY_SUM`): such a block may be compressed, and how its
+/// bytes are read is decided by the entry's lengths, which the checksum of
+/// the bytes does not cover.
 pub fn encode_blocks(
     blocks: &[crate::block::BlockLoc],
     chunk_crcs: &[[u32; crate::block::MAX_CHUNK_CRCS]],
@@ -4576,14 +4588,21 @@ pub fn encode_blocks(
     out[4..8].copy_from_slice(&(BLK_ENTRY as u32).to_le_bytes());
     out[8..16].copy_from_slice(&(blocks.len() as u64).to_le_bytes());
     for (i, b) in blocks.iter().enumerate() {
-        let r = BlockRec::of(b);
+        let mut r = BlockRec::of(b);
+        if !b.chunk_crc {
+            r.flags |= ENTRY_SUM;
+        }
         // SAFETY: BlockRec is repr(C), Copy and all-integer, so its bytes are
         // its representation and its padding is explicit.
         let src =
             unsafe { std::slice::from_raw_parts(&r as *const BlockRec as *const u8, BLK_ENTRY) };
         let at = BLK_HEADER + i * BLK_ENTRY;
         out[at..at + BLK_ENTRY].copy_from_slice(src);
-        if let Some(row) = chunk_crcs.get(i) {
+        if !b.chunk_crc {
+            let sum = crate::block::crc32(src);
+            let at = crcs_off + i * CRC_ROW;
+            out[at..at + 4].copy_from_slice(&sum.to_le_bytes());
+        } else if let Some(row) = chunk_crcs.get(i) {
             for (j, c) in row.iter().enumerate() {
                 let at = crcs_off + i * CRC_ROW + j * 4;
                 out[at..at + 4].copy_from_slice(&c.to_le_bytes());
@@ -4638,18 +4657,13 @@ impl MappedBlocks {
         self.n
     }
 
-    /// The entry at `i`, read out of `sec`.
-    ///
-    /// Bounds are re-checked against the slice rather than trusted from
-    /// `parse`: the section comes from a mapping a corruption experiment
-    /// damages, and a shorter slice must be rejected rather than indexed.
-    #[inline]
     /// The stored checksum of chunk `j` of block `i`.
     ///
     /// `None` when the block has no per-chunk checksums, when the section is
     /// too short to hold the row, or when the chunk is out of range -- each a
     /// reason to fall back to the whole-block checksum rather than to accept
     /// an unverified read.
+    #[inline]
     pub fn chunk_crc<'a, S: Sect<'a>>(&self, sec: S, i: usize, j: usize) -> Option<u32> {
         if i >= self.n || j >= crate::block::MAX_CHUNK_CRCS {
             return None;
@@ -4661,6 +4675,26 @@ impl MappedBlocks {
         sec.u32_at(at)
     }
 
+    /// Whether the entry at `i` is the one its checksum was taken over
+    /// (`ENTRY_SUM`): so for an entry with none, and not for one that is
+    /// not there.
+    pub fn entry_holds<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> bool {
+        if i >= self.n {
+            return false;
+        }
+        let at = self.off + i * BLK_ENTRY;
+        let Some(entry) = sec.range(at, at + BLK_ENTRY) else {
+            return false;
+        };
+        entry[FLAGS_AT] & ENTRY_SUM == 0
+            || self.chunk_crc(sec, i, 0) == Some(crate::block::crc32(entry))
+    }
+
+    /// The entry at `i`, read out of `sec`.
+    ///
+    /// Bounds are re-checked against the slice rather than trusted from
+    /// `parse`: the section comes from a mapping a corruption experiment
+    /// damages, and a shorter slice must be rejected rather than indexed.
     pub fn get<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> Option<crate::block::BlockLoc> {
         if i >= self.n {
             return None;

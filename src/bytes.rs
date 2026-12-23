@@ -195,7 +195,7 @@ pub trait Bytes {
     /// lies in -- before it is lent. `Blob::open` reads this: over a source
     /// that lends by the piece it skips the key section's checksum row
     /// where the answer is yes, and verifies the row a piece at a time
-    /// where it is no. The ordered index (`OrdIndex::open`) skips its
+    /// where it is no. The ordered index (`OrdIndex::over`) skips its
     /// checksum over any source that lends by the piece without asking
     /// this, since its one such source is a paged mapping (`vault::map`),
     /// which answers yes. `false` is always a correct answer.
@@ -352,6 +352,18 @@ pub fn take<'a, B: Bytes + ?Sized>(
         // checker cannot see that the `Some` arm does not also need `scratch`.
         return Ok(src.slice_at(off, len).unwrap());
     }
+    copy_out(src, off, len, scratch)?;
+    Ok(&scratch[..])
+}
+
+/// Read `len` bytes at `off` into `scratch`, which holds them and nothing
+/// else after.
+pub(crate) fn copy_out<B: Bytes + ?Sized>(
+    src: &B,
+    off: u64,
+    len: usize,
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
     // Checked before the scratch is sized: `len` is a length out of the
     // file, and a source that would refuse the read must not be asked to
     // back it first. Off the borrowing path, which `slice_at` has checked.
@@ -359,12 +371,11 @@ pub fn take<'a, B: Bytes + ?Sized>(
         .checked_add(len as u64)
         .is_none_or(|end| end > src.len())
     {
-        return Err(crate::Error::from(short(off, len, src.len())));
+        return Err(short(off, len, src.len()));
     }
     scratch.clear();
     scratch.resize(len, 0);
-    src.read_at(off, scratch)?;
-    Ok(&scratch[..])
+    src.read_at(off, scratch)
 }
 
 pub(crate) fn short(off: u64, want: usize, have: u64) -> Error {

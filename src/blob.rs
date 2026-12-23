@@ -28,7 +28,7 @@
 //! writer. Leaving it out is what keeps the wasm build to a reader.
 
 use crate::block::{self, BlockLoc};
-use crate::bytes::{short, take, Bytes};
+use crate::bytes::{short, Bytes};
 use crate::flatindex::{self, FlatIndex, MappedBlocks, Pieces, Sect};
 use crate::index::{Ext, Exts};
 use std::cell::Cell;
@@ -1068,16 +1068,35 @@ pub struct Blob<B: Bytes> {
 /// place was served bytes nothing had decoded there (`tests/blob.rs`,
 /// `a_read_inside_a_read_leaves_every_later_read_right`).
 struct Scratch {
-    raw: Cell<Vec<u8>>,
+    raw: Cell<Fetched>,
     dec: Cell<Vec<u8>>,
     /// Reader id, block, and the chunk-aligned span decoded.
     dec_at: Cell<Option<(u64, u32, usize, usize)>>,
 }
 
+/// Bytes a source with none to lend was asked for, and what they are:
+/// reader `of.0`'s source from offset `of.1` on, and `None` for a buffer
+/// that holds nothing said. The keys of a block are read one after another,
+/// and each read's block or chunks are the last one's more often than not.
+#[derive(Default)]
+struct Fetched {
+    buf: Vec<u8>,
+    of: Option<(u64, u64)>,
+}
+
+/// The longest run whose read leaves its buffers with the thread. A run
+/// past it is most of what was fetched and decoded for it, so the buffers
+/// serve no other key, and kept they would hold the longest run each thread
+/// ever read for as long as the thread lives.
+const SCRATCH_KEEPS: usize = 1 << 20;
+
 thread_local! {
     static SCRATCH: Scratch = const {
         Scratch {
-            raw: Cell::new(Vec::new()),
+            raw: Cell::new(Fetched {
+                buf: Vec::new(),
+                of: None,
+            }),
             dec: Cell::new(Vec::new()),
             dec_at: Cell::new(None),
         }
@@ -2386,6 +2405,13 @@ impl<B: Bytes> Blob<B> {
             return Ok(());
         }
         let whole = |this: &Self| -> Result<()> {
+            // Only a plain block is verified as chunked by its entry, and a
+            // plain block is not chunked: its decoded length is damaged to
+            // its stored one, and what the checksum below covers is the
+            // compressed bytes.
+            if loc.chunked {
+                return Err(corrupt("a block's table entry is not as it was written"));
+            }
             if base != 0 || raw.len() != loc.stored as usize {
                 // A run of no bytes -- a key with no values the writer put
                 // in a block, as it does with nothing inline -- asks for no
@@ -2477,9 +2503,12 @@ impl<B: Bytes> Blob<B> {
         // `plan_exts` names the same bytes, which is what keeps a plan
         // exactly what the read after it touches.
         let (c0, c1) = chunk_span(&loc, &e);
-        let mut raw_buf = SCRATCH.with(|s| s.raw.take());
+        let mut fetched = None;
         let out = (|| -> Result<R> {
-            let raw = take(&self.src, block_at(&loc, c0), c1 - c0, &mut raw_buf)?;
+            let raw = match self.src.slice_at(block_at(&loc, c0), c1 - c0) {
+                Some(raw) => raw,
+                None => self.fetch(block_at(&loc, c0), c1 - c0, &mut fetched)?,
+            };
             if loc.is_plain() {
                 if a < c0 || b > c0 + raw.len() {
                     return Err(corrupt("extent runs past its block"));
@@ -2489,8 +2518,8 @@ impl<B: Bytes> Blob<B> {
             }
             let un = loc.uncompressed as usize;
             // The decode buffer is sized by the table's uncompressed length,
-            // which no checksum covers: held to what the stored bytes can
-            // decode to before it sizes anything.
+            // held to what the stored bytes can decode to, and to the
+            // entry's checksum, before it sizes anything.
             if b > un || un > raw.len().saturating_mul(block::LZ4_MAX_RATIO) {
                 return Err(corrupt("extent runs past its block"));
             }
@@ -2499,20 +2528,22 @@ impl<B: Bytes> Blob<B> {
             // is put back under.
             let mut held = None;
             let r = (|| -> Result<R> {
-                if dec.len() < un {
-                    dec.resize(un, 0);
-                    self.set_dec_at(None);
-                }
-                if loc.chunked {
-                    // Reuse when this extent falls inside the span the
-                    // buffer already holds for this block: the chunks a
-                    // decode says it decoded, at the block's own chunk
-                    // size, which is the directory's and not this reader's.
-                    let have = self.dec_at();
-                    let hit = matches!(have, Some((blk, l, h))
+                // Reuse when this extent falls inside the span the buffer
+                // already holds for this block: the chunks a decode says it
+                // decoded, at the block's own chunk size, which is the
+                // directory's and not this reader's; or the block whole. A
+                // read inside another's callback has a buffer of its own,
+                // which is shorter than the block until it has decoded one.
+                let hit = dec.len() >= un
+                    && matches!(self.dec_at(), Some((blk, l, h))
                         if blk == e.block && l <= a && b <= h);
-                    if !hit {
-                        self.set_dec_at(None);
+                if !hit {
+                    self.entry_holds(e.block, loc)?;
+                    if dec.len() < un {
+                        dec.resize(un, 0);
+                    }
+                    self.set_dec_at(None);
+                    if loc.chunked {
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
                         let (lo, hi) = block::read_chunked_range(
                             raw,
@@ -2524,12 +2555,8 @@ impl<B: Bytes> Blob<B> {
                             self.opts.verify_checksums,
                         )?;
                         self.set_dec_at(Some((e.block, lo, hi)));
-                    }
-                } else {
-                    self.verify(e.block, loc, raw, 0, 0, raw.len())?;
-                    let have = self.dec_at();
-                    if !matches!(have, Some((blk, 0, h)) if blk == e.block && h == un) {
-                        self.set_dec_at(None);
+                    } else {
+                        self.verify(e.block, loc, raw, 0, 0, raw.len())?;
                         self.decodes.fetch_add(1, AtomicOrdering::Relaxed);
                         block::decompress_into(raw, &mut dec, un)?;
                         self.set_dec_at(Some((e.block, 0, un)));
@@ -2538,12 +2565,68 @@ impl<B: Bytes> Blob<B> {
                 held = self.dec_at();
                 f(&dec[a..b])
             })();
+            if b - a > SCRATCH_KEEPS {
+                (dec, held) = (Vec::new(), None);
+            }
             SCRATCH.with(|s| s.dec.set(dec));
             self.set_dec_at(held);
             r
         })();
-        SCRATCH.with(|s| s.raw.set(raw_buf));
+        if let Some(fetched) = fetched {
+            if b - a <= SCRATCH_KEEPS {
+                SCRATCH.with(|s| s.raw.set(fetched));
+            }
+        }
         out
+    }
+
+    /// The `n` bytes at `at` of a source that lends none: out of the
+    /// thread's buffer where the last fetch holds them, else read into it.
+    /// The buffer is left in `lent`, for the caller to put back once it is
+    /// done with the bytes. Out of line, since a reader over a mapping never
+    /// comes here.
+    #[cold]
+    #[inline(never)]
+    fn fetch<'b>(&self, at: u64, n: usize, lent: &'b mut Option<Fetched>) -> Result<&'b [u8]> {
+        let held = lent.insert(SCRATCH.with(|s| s.raw.take()));
+        let skip = held
+            .of
+            .filter(|&(id, from)| id == self.id && from <= at)
+            .and_then(|(_, from)| usize::try_from(at - from).ok())
+            .filter(|&skip| skip.checked_add(n).is_some_and(|end| end <= held.buf.len()));
+        if let Some(skip) = skip {
+            return Ok(&held.buf[skip..skip + n]);
+        }
+        // Nothing is said of the buffer while a read that can fail fills it.
+        held.of = None;
+        crate::bytes::copy_out(&self.src, at, n, &mut held.buf)?;
+        held.of = Some((self.id, at));
+        Ok(&held.buf)
+    }
+
+    /// Whether a block that is not plain is as its table entry says: the
+    /// entry held to the checksum taken over it (`flatindex::encode_blocks`),
+    /// before the entry's lengths and flags say how the stored bytes are
+    /// read. The block's own checksums cover those bytes and not what they
+    /// decode to. Asked where a block is decoded and not where a decode is
+    /// used again.
+    #[cold]
+    #[inline(never)]
+    fn entry_holds(&self, id: u32, loc: BlockLoc) -> Result<()> {
+        if !self.opts.verify_checksums {
+            return Ok(());
+        }
+        let holds = match self.blk_sec() {
+            Ok(sec) => self.blocks.entry_holds(sec, id as usize),
+            Err(_) => self
+                .blk_pieces()
+                .is_some_and(|sec| self.blocks.entry_holds(sec, id as usize)),
+        };
+        // Checksums a chunk are a plain block's, whose two lengths are one.
+        if holds && !loc.chunk_crc {
+            return Ok(());
+        }
+        Err(corrupt("a block's table entry is not as it was written"))
     }
 
     // ------------------------------------------------------------ the API --

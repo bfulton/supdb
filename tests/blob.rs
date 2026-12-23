@@ -2213,6 +2213,123 @@ fn a_walk_over_a_compressed_block_decompresses_each_chunk_once() {
     );
 }
 
+/// A source that copies, that counts the bytes asked of it below `below`
+/// and spoils what the next of those asks answers, failing it, when told to.
+struct Counted {
+    bytes: Vec<u8>,
+    below: u64,
+    asked: std::sync::atomic::AtomicU64,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl Counted {
+    fn over(path: &std::path::Path, below: u64) -> std::sync::Arc<Counted> {
+        std::sync::Arc::new(Counted {
+            bytes: std::fs::read(path).unwrap(),
+            below,
+            asked: Default::default(),
+            fail: Default::default(),
+        })
+    }
+}
+
+struct CountedRef(std::sync::Arc<Counted>);
+
+impl Bytes for CountedRef {
+    fn len(&self) -> u64 {
+        self.0.bytes.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if off >= 4096 && off < self.0.below {
+            self.0.asked.fetch_add(dst.len() as u64, Relaxed);
+            if self.0.fail.swap(false, Relaxed) {
+                dst.fill(0xee);
+                return Err(std::io::Error::other("told to fail"));
+            }
+        }
+        dst.copy_from_slice(&self.0.bytes[off as usize..off as usize + dst.len()]);
+        Ok(())
+    }
+}
+
+/// Over a source that copies, a walk over the keys of a block asks for the
+/// block's bytes once and not once a key, compressed and plain. What it
+/// holds is said of the reader whose bytes they are, and a read that failed
+/// leaves nothing held.
+#[test]
+fn a_walk_over_a_source_that_copies_fetches_a_block_once() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for compress in [true, false] {
+        let dir = common::scratch(&format!("fetch-once-{compress}"));
+        // Two files alike in every place and different in every value.
+        let build = |name: &str, salt: usize| {
+            let path = dir.join(name);
+            let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+            w.set_compress(compress);
+            w.set_inline_max(0);
+            let mut want = Vec::new();
+            for i in 0..600usize {
+                let key = format!("key{i:04}").into_bytes();
+                let mut value = vec![(i + salt) as u8; 300];
+                value[..150].fill_with({
+                    let mut x = (i * 7919 + salt) as u32 | 1;
+                    move || {
+                        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (x >> 24) as u8
+                    }
+                });
+                w.begin(&key).unwrap();
+                w.value(&value);
+                w.end().unwrap();
+                want.push((key, value));
+            }
+            w.finish(1).expect("finish");
+            let blocks = stored_blocks(&path, &want);
+            let end = blocks.iter().map(|&(at, n)| at + n).max().unwrap() as u64;
+            let stored = end - blocks[0].0 as u64;
+            let src = Counted::over(&path, end);
+            let blob = Blob::open(CountedRef(src.clone())).expect("open");
+            (blob, src, want, stored)
+        };
+        let (blob, src, want, stored) = build("a.supdb", 0);
+        let (other, _, theirs, _) = build("b.supdb", 101);
+        assert!(!blob.zero_copy() && blob.blocks() >= 2);
+        let plain = want.iter().map(|(_, v)| v.len() as u64).sum::<u64>();
+        assert_eq!(stored < plain * 3 / 4, compress, "{stored} of {plain}");
+
+        let before = src.asked.load(Relaxed);
+        let mut got = Vec::new();
+        blob.scan(b"", 1000, |k, v| got.push((k.to_vec(), v.to_vec())))
+            .expect("scan");
+        assert!(got == want, "compress {compress}: the walk's answer");
+        let asked = src.asked.load(Relaxed) - before;
+        assert!(
+            asked >= stored / 2 && asked <= 2 * stored,
+            "compress {compress}: {asked} bytes asked for {stored} stored"
+        );
+
+        let get = |b: &Blob<CountedRef>, k: &[u8]| {
+            let mut out = Vec::new();
+            b.read_all(k, common::vf(&mut |v| out.push(v.to_vec())))
+                .map(|_| out)
+        };
+        // One reader and then the other, at one place of the two files.
+        for i in [0usize, 1, 2] {
+            assert_eq!(get(&blob, &want[i].0).unwrap(), [want[i].1.clone()]);
+            assert_eq!(get(&other, &theirs[i].0).unwrap(), [theirs[i].1.clone()]);
+        }
+        // A read that spoils the buffer and fails, and the same again.
+        get(&blob, &want[599].0).expect("the last block");
+        src.fail.store(true, Relaxed);
+        assert!(get(&blob, &want[0].0).is_err());
+        assert!(!src.fail.load(Relaxed), "the read asked, and failed");
+        for i in [599usize, 0] {
+            assert_eq!(get(&blob, &want[i].0).unwrap(), [want[i].1.clone()]);
+        }
+    }
+}
+
 /// The walk by the piece over the common record -- values of one width,
 /// inline -- answers as the mapping's for scans that cross several of its
 /// windows of ranks: each window moves the rank by what it walked, and a
@@ -2966,6 +3083,125 @@ fn a_block_whose_chunk_size_is_not_its_files_is_refused() {
                 r.get(&want[3].0).expect("another block"),
                 [want[3].1.clone()]
             );
+        }
+    }
+}
+
+/// A block's entry in the block table is held to what was written before
+/// the entry says how the block's bytes are read. The block's checksum
+/// covers its stored bytes and nothing covered the entry's decoded length,
+/// so a length that made a compressed chunk's place as long as its stored
+/// bytes, or the block's as long as the block's, had those handed out as
+/// values.
+///
+/// Both of those, and every bit of the entry of a block of each kind the
+/// table gives no checksums a chunk: a read is refused or is right.
+#[test]
+fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
+    let dir = common::scratch("block-entry");
+    let path = dir.join("segment.supdb");
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut noise = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect()
+    };
+    // A block of two chunks, the first key inside its stored length and the
+    // next two inside its length were the last chunk's place as long as its
+    // stored bytes; a run longer than a block's row of checksums, that
+    // compresses to nothing; and a block too short to chunk, that does.
+    let want = [
+        (b"a0".to_vec(), vec![3u8; 100]),
+        (b"a1".to_vec(), vec![7u8; 4200]),
+        (b"a2".to_vec(), vec![9u8; 200]),
+        (b"a3".to_vec(), noise(600)),
+        (b"b0".to_vec(), noise(70_000)),
+        (b"c0".to_vec(), vec![5u8; 2000]),
+    ];
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+    w.set_compress(true);
+    w.set_inline_max(0);
+    for (key, value) in &want {
+        w.begin(key).unwrap();
+        w.value(value);
+        w.end().unwrap();
+    }
+    w.finish(1).expect("finish");
+    let raw = std::fs::read(&path).unwrap();
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap()) as usize;
+    let slot = if u64_at(48) != 0 { 0 } else { 512 };
+    let table = u64_at(slot + 48);
+    assert_eq!(
+        (&raw[table..table + 4], u64_at(table + 8)),
+        (&b"SBLK"[..], 3)
+    );
+    let entry = |i: usize| table + 16 + 32 * i;
+    let kind = |i: usize| {
+        let at = entry(i);
+        (
+            u32_at(&raw, at + 8) == u32_at(&raw, at + 12),
+            raw[at + 24] & 2 != 0,
+            raw[at + 24] & 4 != 0,
+        )
+    };
+    assert_eq!(kind(0), (false, true, false), "chunked");
+    assert_eq!(
+        kind(1),
+        (true, false, false),
+        "plain, and too long for a row"
+    );
+    assert_eq!(kind(2), (false, false, false), "one stream");
+
+    let check = |bytes: &[u8], what: &str| -> usize {
+        let damaged = dir.join("damaged.supdb");
+        std::fs::write(&damaged, bytes).unwrap();
+        let readers = three_readers(&damaged).expect("a block is read at a read, not the open");
+        let mut refused = 0;
+        for r in readers.iter() {
+            for (key, value) in &want {
+                match r.get(key) {
+                    Err(_) => refused += 1,
+                    Ok(got) => assert!(
+                        got.len() == 1 && &got[0] == value,
+                        "{what}: {} hands out what was not written, with Ok",
+                        r.name()
+                    ),
+                }
+            }
+        }
+        refused
+    };
+    assert_eq!(check(&raw, "as written"), 0);
+
+    // The two lengths that made stored bytes a value.
+    let block = u64_at(entry(0));
+    let last = u32_at(&raw, block + 16) - u32_at(&raw, block + 12);
+    let stored = u32_at(&raw, entry(0) + 8);
+    assert!(
+        4096 + last >= 4500 && (100..4096).contains(&stored),
+        "{last} {stored}"
+    );
+    for len in [4096 + last, stored] {
+        let mut bytes = raw.clone();
+        bytes[entry(0) + 12..entry(0) + 16].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(
+            check(&bytes, &format!("a length of {len}")),
+            12,
+            "the block's four keys, through each reader"
+        );
+    }
+    for i in 0..3 {
+        // The reserve word (bytes 16 to 20) says nothing to a reader.
+        for bit in (0..32 * 8).filter(|b| !(128..160).contains(b)) {
+            let mut bytes = raw.clone();
+            bytes[entry(i) + bit / 8] ^= 1 << (bit % 8);
+            check(&bytes, &format!("block {i}, bit {bit} of its entry"));
         }
     }
 }
