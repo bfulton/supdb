@@ -1940,7 +1940,7 @@ impl Reader {
         let _e = self.entered();
         // The records of the partition are read below, which a store under
         // a cipher is told at a read's start.
-        if self.shared.pager.is_some() {
+        if attn_paged(self.attn.get()) {
             self.zcensus_begin(false);
         }
         let np = self.segs().partition_point(|s| s.level > 0);
