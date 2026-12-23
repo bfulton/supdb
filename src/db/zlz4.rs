@@ -243,7 +243,7 @@ impl Encoder {
             // in order, so each is searched once and after every position
             // before it is in its chain.
             'ahead: loop {
-                for k in 1..=e.lazy as usize {
+                for k in 1..=(e.lazy as usize).min(len) {
                     if s + k > last_start {
                         break 'ahead;
                     }
@@ -1722,6 +1722,34 @@ mod tests {
     #[test]
     fn every_case_decodes_to_its_input_under_every_effort() {
         let mut enc = Encoder::new();
+    /// However far ahead the lazy parse is told to look, what it writes
+    /// decodes: a block of short matches is where the look passed the match
+    /// taken and the next search met its own position.
+    #[test]
+    fn a_lazy_parse_that_looks_past_its_match_writes_a_block_that_decodes() {
+        let mut r = Rng(0x1A2);
+        let mut enc = Encoder::new();
+        for lazy in (1..=8).chain([64, u32::MAX]) {
+            for round in 0..if cfg!(miri) { 2 } else { 50 } {
+                let c: Vec<u8> = (0..300).map(|_| r.below(4) as u8).collect();
+                let mut out = vec![0u8; max_output(c.len())];
+                let e = Effort {
+                    lazy,
+                    ..Effort::SHIPPED
+                };
+                let n = enc.compress_into(&c, &mut out, e).unwrap();
+                assert!(n < c.len(), "lazy {lazy}: the case has matches");
+                let mut back = vec![0u8; c.len()];
+                assert_eq!(
+                    decompress_into(&out[..n], &mut back),
+                    Ok(c.len()),
+                    "lazy {lazy}, round {round}"
+                );
+                assert!(back == c, "lazy {lazy}, round {round}");
+            }
+        }
+    }
+
         for e in [
             Effort {
                 attempts: 0,
