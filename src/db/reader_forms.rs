@@ -1902,6 +1902,12 @@ impl Reader {
         // The log read and the batch settled first, which is the order a
         // snapshot may move in; then the snapshot brought current and
         // published, so the handle adopts it.
+        // Not inside a scan of the writer's own, whose callback made the
+        // handle: the scan holds the snapshot and a table of the forms for
+        // its walk. The handle makes its own of what it reads.
+        if self.fs().scan_keys.try_borrow_mut().is_err() {
+            return;
+        }
         let moved = self.sync_log();
         if moved && self.settle_pending().is_err() {
             return;
@@ -2119,16 +2125,21 @@ impl Reader {
     /// whether the block is held as a copy too, the entries reads have
     /// taken from it since it was written, and the cheap form's shape.
     /// `None` where this handle holds no table for the partition, and for
-    /// the partition a scan is walking, asked from inside its callback.
+    /// the partition a scan is walking, asked from inside its callback,
+    /// which has the forms in hand.
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
         let _e = self.entered();
-        self.zcensus_begin(false);
+        // The records of the partition are read below, which a store under
+        // a cipher is told at a read's start.
+        if attn_paged(self.attn.get()) {
+            self.zcensus_begin(false);
+        }
         let np = self.segs().partition_point(|s| s.level > 0);
         let at = self.segs()[..np]
             .partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key));
         let seg = self.segs()[..np].get(at)?;
         let (b, _) = self.cache_owner_of(seg, key, 0);
-        let tables = self.fs().tables.borrow();
+        let tables = self.fs().tables.try_borrow().ok()?;
         let held = tables.get(at)?.try_borrow().ok()?;
         let t = held.as_ref()?;
         if b >= t.slots.len() {

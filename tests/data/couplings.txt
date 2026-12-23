@@ -145,6 +145,12 @@ src/db.rs	Db::restart_cipher_peak	cipher	code	1	stays	public counter of the cach
 src/db.rs	Db::restart_cipher_peak	pager	code	1	stays	public counter of the cache, beside Db::cipher_counts
 src/db.rs	Db::restart_cipher_peak	vault (field or module word)	code	1	stays	public counter of the cache, beside Db::cipher_counts
 src/db.rs	Db::restart_cipher_peak	vault/pager method	code	2	stays	public counter of the cache, beside Db::cipher_counts
+src/db.rs	Db::hold_cipher_evictor	cipher	code	1	stays	a test's hold on the thread that gives the cache's units back, beside Db::restart_cipher_peak
+src/db.rs	Db::hold_cipher_evictor	pager	code	1	stays	a test's hold on the thread that gives the cache's units back, beside Db::restart_cipher_peak
+src/db.rs	Db::hold_cipher_evictor	vault (field or module word)	code	1	stays	a test's hold on the thread that gives the cache's units back, beside Db::restart_cipher_peak
+src/db.rs	Db::hold_cipher_evictor	vault/pager method	code	2	stays	a test's hold on the thread that gives the cache's units back, beside Db::restart_cipher_peak
+src/db.rs	PageHold::of	paged	code	1	stays	a cursor's page in a store under a cipher begins as an operation does: it waits a little for a cache far past its budget, as a scan does between two walks
+src/db.rs	PageHold::of	pager	code	1	stays	a cursor's page in a store under a cipher begins as an operation does: it waits a little for a cache far past its budget, as a scan does between two walks
 src/db.rs	Db::settle	pager	code	1	stays	a settle answers the failure a read under a cipher met, as every operation after it does (Pager::check)
 src/db.rs	Db::unwrite_run_batch	run logged	code	1	S4 (conditional; else stays)	RUN_LOGGED: a logged run's records take their sequence numbers as frames, which Wal::unstage gives back
 src/db.rs	Db::seal_table	vault::expect	code	1	stays	a seal's piece said to a store kept in one file where it is opened, so the piece is given the room it will fill; asked only of such a store (vault::one_under), nothing under a cipher
