@@ -364,8 +364,7 @@ def main(argv):
     own_bound = {}
     for f in exact | libhot:
         # A bound's line names a library function's monomorphs over the
-        # engine's types by the function's own name: the key's suffix has
-        # a space in it, which a line cannot carry.
+        # engine's types by the function's own name, or by the key itself.
         bs = [b for line, b in bounds if matches(line, f) or f == line + OVER]
         if bs:
             own_bound[f] = max(bs) * ops
