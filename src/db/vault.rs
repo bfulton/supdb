@@ -7252,6 +7252,17 @@ pub(crate) fn mapped<T>(made: Result<T>) -> Result<T> {
     made.map_err(|e| wanted(e, "shared mappings of its files (mmap)"))
 }
 
+/// `mapped` of the file at `path`: a directory standing where a file was is
+/// refused in the system's own words, since it says nothing of what is
+/// served here.
+#[inline]
+fn mapped_at<T>(path: &Path, made: Result<T>) -> Result<T> {
+    match made {
+        Err(e) if path.is_dir() => Err(e),
+        made => mapped(made),
+    }
+}
+
 /// Whether `e` is a failed sync or barrier (`SyncFailed`).
 pub(crate) fn is_sync_failure(e: &Error) -> bool {
     e.get_ref().is_some_and(|r| r.is::<SyncFailed>())
@@ -7658,16 +7669,17 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
-        Behind::Plain => mapped(MmapBytes::open_store(path)),
+        Behind::Plain => mapped_at(path, MmapBytes::open_store(path)),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => {
-            mapped(MmapBytes::open_store(&v.real().join(name)))
+            let path = v.real().join(name);
+            mapped_at(&path, MmapBytes::open_store(&path))
         }
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => mapped(MmapBytes::open_store(path)),
+            None => mapped_at(path, MmapBytes::open_store(path)),
         },
     }
 }
