@@ -1342,7 +1342,9 @@ impl One {
         }
         let mut at = 12;
         let count = u32::from_le_bytes(body.get(8..12).ok_or_else(torn)?.try_into().unwrap());
-        let mut rows = Vec::with_capacity(count as usize);
+        // A row is its name's length and the twenty bytes below at the
+        // least: a count past what the body holds sizes nothing.
+        let mut rows = Vec::with_capacity((count as usize).min(body.len() / 22));
         for _ in 0..count {
             let l = if wide {
                 let w = body.get(at..at + 4).ok_or_else(torn)?;
@@ -1402,10 +1404,15 @@ impl One {
         out
     }
 
+    /// Whether a section's head stands at the front of `buf`.
+    pub(crate) fn is_section(buf: &[u8]) -> bool {
+        buf.len() >= 16 && (&buf[..8] == SECTION || &buf[..8] == SECTION_WIDE)
+    }
+
     /// The bytes of a section at the front of `buf`, for a reader that
     /// finds it behind a manifest.
     pub(crate) fn section_len(buf: &[u8]) -> Option<usize> {
-        if buf.len() < 16 || (&buf[..8] != SECTION && &buf[..8] != SECTION_WIDE) {
+        if !One::is_section(buf) {
             return None;
         }
         let n = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;

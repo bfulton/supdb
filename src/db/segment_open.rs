@@ -658,11 +658,7 @@ impl Seg {
             Ok(ord) => return Ok((ord, false)),
             Err(e) => e,
         };
-        let mut b = crate::ordindex::Builder::new();
-        b.reserve(
-            blob.keys(),
-            blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
-        );
+        let mut b = Seg::ord_builder(blob);
         Seg::read_around(blob, random, || {
             Seg::for_each_key(blob, Walk::OrdRebuild, |k| b.push(k))
         })?;
@@ -674,6 +670,19 @@ impl Seg {
             )
         })?;
         Ok((ord, true))
+    }
+
+    /// The builder an open composes `blob`'s ordered index in again, with
+    /// room for its keys as if each were the first one's length, and for no
+    /// more than its records hold, each key being whole in its record: one
+    /// long key ahead of a million short ones asks for the segment's size
+    /// and not for the product.
+    fn ord_builder(blob: &Blob<MmapBytes>) -> crate::ordindex::Builder {
+        let mut b = crate::ordindex::Builder::new();
+        let first = blob.key_at(0).map_or(0, |k| k.len());
+        let keys = blob.keys().saturating_mul(first);
+        b.reserve(blob.keys(), keys.min(blob.record_region_bytes()));
+        b
     }
 
     /// The Bloom for a level-0 piece, whether any of its extents carries
@@ -689,11 +698,7 @@ impl Seg {
             return Ok(());
         };
         let blob = &seg.blob.0;
-        let mut b = crate::ordindex::Builder::new();
-        b.reserve(
-            blob.keys(),
-            blob.keys() * blob.key_at(0).map_or(0, |k| k.len()),
-        );
+        let mut b = Seg::ord_builder(blob);
         Seg::for_each_key(blob, Walk::WriteFacts, |k| b.push(k))?;
         let tombs = Tombs {
             any: seg.tombs,
