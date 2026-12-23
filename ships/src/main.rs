@@ -355,9 +355,8 @@ fn run(seed: u64, steps: u64, dir: &Path, seen: &mut Seen) -> Step<()> {
 fn main() {
     // The profile is a dependant's release build: this package's holds for
     // the engine it links.
-    let wraps = std::panic::catch_unwind(|| {
-        std::hint::black_box(u8::MAX) + std::hint::black_box(1)
-    });
+    let wraps =
+        std::panic::catch_unwind(|| std::hint::black_box(u8::MAX) + std::hint::black_box(1));
     if cfg!(debug_assertions) || wraps.is_err() {
         eprintln!(
             "ships: built with debug assertions or overflow checks, which a dependant's \

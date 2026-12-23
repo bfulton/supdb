@@ -102,7 +102,8 @@ fn a_child_that_exits_0_is_a_pass_and_was_handed_the_arguments_unchanged() {
 /// toolchain in `RUSTUP_TOOLCHAIN` for whatever it starts.
 #[test]
 fn a_child_is_not_handed_the_toolchain_cargos_proxy_chose() {
-    let refuse = "[ -z \"${RUSTUP_TOOLCHAIN:-}\" ] || { echo \"handed $RUSTUP_TOOLCHAIN\" >&2; exit 7; }";
+    let refuse =
+        "[ -z \"${RUSTUP_TOOLCHAIN:-}\" ] || { echo \"handed $RUSTUP_TOOLCHAIN\" >&2; exit 7; }";
     for (verb, script) in VERBS {
         let tree = Tree::new(&format!("toolchain-{verb}"));
         tree.script(script, &format!("{refuse}\n{}", ending(verb, "exit 0")));
