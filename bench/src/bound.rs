@@ -355,8 +355,14 @@ fn remove_tree(group: &Path) -> io::Result<()> {
 /// under which the kernel swaps none of a group's pages out at its limit.
 /// A group that can swap its anonymous memory keeps more of the store in
 /// the page cache than its bound allows, under a class that says the
-/// bound. Read back, since a kernel that did not take it is that group.
-fn forbid_swap(run: &Path, group: &Path, v2: bool) -> io::Result<()> {
+/// bound. Read back by `read`, since a kernel that did not take it is that
+/// group.
+fn forbid_swap(
+    run: &Path,
+    group: &Path,
+    v2: bool,
+    read: impl FnOnce(&Path) -> io::Result<u64>,
+) -> io::Result<()> {
     let name = if v2 {
         "memory.swap.max"
     } else {
@@ -367,7 +373,7 @@ fn forbid_swap(run: &Path, group: &Path, v2: bool) -> io::Result<()> {
     }
     let file = group.join(name);
     write_to(&file, "0")?;
-    match read_u64(&file)? {
+    match read(&file)? {
         0 => Ok(()),
         n => Err(io::Error::other(format!(
             "{} reads back {n} after writing 0: a group that can swap is not this bound",
@@ -645,7 +651,7 @@ impl Bound {
             }
             got
         };
-        forbid_swap(&self.group, &group, self.v2)?;
+        forbid_swap(&self.group, &group, self.v2, read_u64)?;
         let procs =
             std::ffi::CString::new(group.join("cgroup.procs").as_os_str().as_encoded_bytes())
                 .map_err(io::Error::other)?;
@@ -998,6 +1004,28 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
         }
     }
 
+    /// A kernel that takes the write and keeps its own number is refused by
+    /// the number it reads back, under both hierarchies, and one that has no
+    /// say of swap is asked for nothing.
+    #[test]
+    fn a_swap_limit_the_kernel_did_not_take_is_refused() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-bench-bound-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let group = root.join("pass-0");
+        std::fs::create_dir_all(&group).unwrap();
+        for (v2, name) in [(true, "memory.swap.max"), (false, "memory.swappiness")] {
+            forbid_swap(&root, &group, v2, |f| panic!("{} read", f.display())).unwrap();
+            std::fs::write(root.join(name), "60\n").unwrap();
+            forbid_swap(&root, &group, v2, read_u64).unwrap();
+            assert_eq!(std::fs::read_to_string(group.join(name)).unwrap(), "0");
+            let why = forbid_swap(&root, &group, v2, |_| Ok(60)).unwrap_err();
+            let why = why.to_string();
+            assert!(why.contains(name) && why.contains("reads back 60"), "{why}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A fake unified hierarchy: a directory of plain files for the group a
     /// wrapper started this process in, not delegated. The attach holds the
     /// group's limit to the bound and its swap to zero, each refusal naming
@@ -1207,7 +1235,7 @@ cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory
             // A file that takes the write and does not answer it: a kernel
             // that did not take the number is refused by what it reads.
             std::os::unix::fs::symlink("/dev/null", pass_dir.join("memory.swappiness")).unwrap();
-            assert!(forbid_swap(&group, &pass_dir, false).is_err());
+            assert!(forbid_swap(&group, &pass_dir, false, read_u64).is_err());
             std::fs::remove_file(pass_dir.join("memory.swappiness")).unwrap();
         }
         drop(p);

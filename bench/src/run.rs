@@ -10962,6 +10962,8 @@ mod tests {
         for keys in [KeyShape::Numbered, KeyShape::Ids] {
             let mut plan = Plan::new(Scale::Quick, vec!["supdb".into()], 10_000, 4);
             plan.keys = keys;
+            // Either way of running a pass, each with one of the shapes.
+            plan.fresh_process = keys == KeyShape::Ids;
             let row = row_of(
                 "20260101T000000Z",
                 "0123456789abcdef",
@@ -10975,6 +10977,7 @@ mod tests {
                 &[],
             );
             assert_eq!(row.keys, keys);
+            assert_eq!(row.fresh_process, Some(keys == KeyShape::Ids));
             assert_eq!(row.class().ends_with("/kids"), keys == KeyShape::Ids);
             // And of the binary's build, which `build.rs` stamps.
             assert!(
