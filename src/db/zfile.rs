@@ -45,7 +45,6 @@ use super::zpages::{
     stride_eps, stride_line, stride_page_crc, stride_row_crc, StrideSparse, KEY_KINDS,
     STRIDE_SAMPLE,
 };
-use super::zpages::{trailer_crc, trailer_magic};
 use crate::blob::{Blob, BlobOptions, Records, ZSource};
 use crate::bytes::{AskedRange, Bytes, MmapBytes};
 use crate::flatindex::{
@@ -2667,7 +2666,9 @@ struct Memo {
     misses: u64,
     /// E2's footprint (design 4.7): while the handle reads the compact form
     /// under the controller, one bit a page it touched, by form file, and
-    /// the distinct pages so far; off and empty otherwise. A list and not
+    /// the distinct pages so far; off and empty otherwise. The files are
+    /// those the handle's state names, held to it as the handle's window
+    /// closes (`ZMemo::footprint_of`). A list and not
     /// a map: a store has a few dozen form files and a walk opens group
     /// after group of one, so the open looks at the file it touched last
     /// before it looks at the rest, where a map hashed the file's identity
@@ -2677,6 +2678,9 @@ struct Memo {
     touched: Vec<(u64, Vec<u64>)>,
     touched_last: usize,
     distinct: u64,
+    /// The state the list was last held to, by its generation, and the
+    /// files it then had.
+    touched_of: Option<(u64, usize)>,
     /// The groups point reads decoded in part lately, a tag a slot
     /// (`Memo::admit`): made at the first ask.
     admit: Vec<u32>,
@@ -2836,6 +2840,7 @@ impl Memo {
             track: false,
             touched: Vec::new(),
             touched_last: 0,
+            touched_of: None,
             distinct: 0,
             admit: Vec::new(),
             keys: Vec::new(),
@@ -3130,6 +3135,9 @@ pub(super) struct ZMemo {
     /// through the form with the borrow, counted, against the three the
     /// flag costs.
     track: Cell<bool>,
+    /// The stretch of the form serving the footprint is of
+    /// (`ZGate::stretch`).
+    stretch: Cell<u64>,
     /// Whether this handle's scans ask for the pages they will cross after
     /// their first (`ZFile::ask_ahead`, the design's 3.5): the scans of
     /// its last census window that counted any took a fault in
@@ -3207,6 +3215,7 @@ impl ZMemo {
         ZMemo {
             memo: RefCell::new(memo),
             track: Cell::new(false),
+            stretch: Cell::new(0),
             ahead: Cell::new(false),
             point_part: false,
             point_keys: false,
@@ -3502,7 +3511,39 @@ impl ZMemo {
             m.touched = Vec::new();
             m.touched_last = 0;
             m.distinct = 0;
+            m.touched_of = None;
         }
+    }
+
+    pub(super) fn stretch(&self) -> u64 {
+        self.stretch.get()
+    }
+
+    pub(super) fn set_stretch(&self, stretch: u64) {
+        self.stretch.set(stretch);
+    }
+
+    /// The footprint held to the form files a state of generation `gen`
+    /// has, by their identities (`live`): the pages of a file it does not
+    /// have are dropped, with the file, or the list would keep an entry for
+    /// every file the store ever had and each first touch would walk them.
+    /// Looked at once for a state, and again where a file was touched for
+    /// the first time since.
+    pub(super) fn footprint_of(&self, gen: u64, live: impl FnOnce() -> Vec<u64>) {
+        let mut m = self.memo.borrow_mut();
+        let m = &mut *m;
+        if m.touched_of == Some((gen, m.touched.len())) {
+            return;
+        }
+        let live = live();
+        m.touched.retain(|(z, _)| live.contains(z));
+        m.distinct = m
+            .touched
+            .iter()
+            .flat_map(|(_, map)| map)
+            .map(|w| u64::from(w.count_ones()))
+            .sum();
+        m.touched_of = Some((gen, m.touched.len()));
     }
 
     /// The distinct compact pages touched since the footprint began.
@@ -5598,6 +5639,11 @@ impl ZFile {
             return (entry.count == 1).then_some((first, first + 1));
         }
         let p = entry.page as usize;
+        // The caller's exact seek opens the group, and the page is verified
+        // by it.
+        if p < self.n_pages && !bit(&self.verified, p) {
+            return None;
+        }
         let Some(v) = self.page_bytes(p).and_then(|page| self.view(p, page).ok()) else {
             self.fail(p);
             return None;
@@ -5640,11 +5686,6 @@ impl ZFile {
                 };
                 ZSeek::Served { rank, at, decoded }
             }
-        // The caller's exact seek opens the group, and the page is verified
-        // by it.
-        if p < self.n_pages && !bit(&self.verified, p) {
-            return None;
-        }
             other => other,
         }
     }
@@ -10950,6 +10991,7 @@ fn sample_of<I: Images>(
     s.resident_est = s
         .pages_est
         .saturating_mul(8 + mean_key)
+        .saturating_add(fence_tree_bytes(s.pages_est as usize))
         .saturating_add(filter_bytes(nkeys) as u64);
     s.w_z = s
         .pages_est
@@ -10979,6 +11021,9 @@ pub(super) struct FileFacts {
     pub bytes: u64,
     pub pages: u64,
     pub resident: u64,
+    /// Of the resident part, what is in no file: the word tree over the
+    /// fence (`zpages::fence_tree_bytes`), none for a stride file.
+    pub heap: u64,
     /// The file holds the stride body: no group to time a decode of
     /// (`time_file_decodes`), and a read of it decodes nothing.
     pub stride: bool,
@@ -10991,7 +11036,6 @@ pub(super) fn file_facts(
     end_seq: u64,
     advise: bool,
     stride: &StrideAttach,
-        .saturating_add(fence_tree_bytes(s.pages_est as usize))
 ) -> Option<FileFacts> {
     let map = super::vault::map_clear(path).ok()?;
     // The advice before the first read, as the attach's: under the kernel's
@@ -11016,18 +11060,17 @@ pub(super) fn file_facts(
             bytes: len,
             pages: lay.v_pages,
             resident: len - lay.res_off,
+            heap: 0,
             stride: true,
         });
     }
     let t = Trailer::decode(last).ok()?;
     if t.expected_file_len() != Some(len) {
-    /// Of the resident part, what is in no file: the word tree over the
-    /// fence (`zpages::fence_tree_bytes`), none for a stride file.
-    pub heap: u64,
         return None;
     }
     let facts = blob.z_source_facts()?;
     same_segment(&t.seg_ident(), &facts, id, end_seq).ok()?;
+    let heap = fence_tree_bytes(t.n_entries as usize);
     Some(FileFacts {
         bytes: len,
         pages: t.n_pages,
@@ -11061,7 +11104,6 @@ pub(super) fn time_file_decodes(
     blob: &Blob<MmapBytes>,
     id: u64,
     end_seq: u64,
-            heap: 0,
     pages: usize,
     own_decode: bool,
     advise: bool,
@@ -11071,7 +11113,6 @@ pub(super) fn time_file_decodes(
         map.advise_random();
     }
     let len = map.len();
-    let heap = fence_tree_bytes(t.n_entries as usize);
     if len < ZTRAILER as u64 || !len.is_multiple_of(ZPAGE as u64) {
         return None;
     }
@@ -11915,6 +11956,18 @@ mod tests {
         );
         let s = sample(&fx.blob, ID, END, 0, FillShape::default()).unwrap();
         assert!(s.resident_est > 0, "{s:?}");
+        // The word tree the attach makes over the fence is in both, and in
+        // no file.
+        let entries = fx.zfile().fence.len();
+        assert!(entries > 80, "a tree of levels: {entries}");
+        assert_eq!(f.heap, fence_tree_bytes(entries));
+        assert!(f.resident - f.heap < ZPAGE as u64 * 20 && f.resident > f.heap);
+        let est = s.pages_est;
+        assert_eq!(
+            s.resident_est,
+            (8 + 16) * est + fence_tree_bytes(est as usize) + filter_bytes(20_000) as u64,
+            "{s:?}"
+        );
         let ratio = f.resident as f64 / s.resident_est as f64;
         assert!(
             (0.5..2.0).contains(&ratio),
@@ -11956,18 +12009,6 @@ mod tests {
     /// refuses the file; none for another segment. Read as a block trailer,
     /// the file was missing to the controller's reading while the files'
     /// cover counted it on disk. It holds no group, and a decode timing of it
-        // The word tree the attach makes over the fence is in both, and in
-        // no file.
-        let entries = fx.zfile().fence.len();
-        assert!(entries > 80, "a tree of levels: {entries}");
-        assert_eq!(f.heap, fence_tree_bytes(entries));
-        assert!(f.resident - f.heap < ZPAGE as u64 * 20 && f.resident > f.heap);
-        let est = s.pages_est;
-        assert_eq!(
-            s.resident_est,
-            (8 + 16) * est + fence_tree_bytes(est as usize) + filter_bytes(20_000) as u64,
-            "{s:?}"
-        );
     /// is none, the block trailer's decode refusing its magic.
     #[test]
     fn a_stride_files_facts_are_its_trailers() {
@@ -12995,67 +13036,6 @@ mod tests {
         (blocks, multi)
     }
 
-    /// The point read's partial decode (`Options::zpages_point_part`): on
-    /// verified pages a group's first touch is decoded only as far as its
-    /// key and put nowhere, its second is the whole decode the memo takes,
-    /// and every probe answers as the segment answers it through both and
-    /// through the hits after. Off -- the memo's flag, or the engine's own
-    /// decoder -- no group is decoded in part.
-    #[test]
-    fn a_first_touched_group_is_decoded_in_part_and_the_memo_takes_it_at_its_second_touch() {
-        for (name, recs, inline) in [
-            ("part-suite", suite(3000, 11), 256),
-            ("part-shapes", shapes(), 1 << 20),
-        ] {
-            let fx = Fixture::new(name, recs, inline);
-            let mut zfile = fx.zfile();
-            zfile.own_decoder = true;
-            // Every page verified first, through a memo of its own: the
-            // partial decode is for a page this process has verified.
-            agree(&fx.memo, &zfile, &fx.blob, &fx.recs);
-            assert_eq!(fx.memo.take_point(), PointCounts::default(), "{name}");
-            let (blocks, _) = block_groups(&zfile);
-            let suite = name == "part-suite";
-            assert!(
-                !suite || blocks > 100,
-                "{name}: {blocks} block-coded groups"
-            );
-
-            let memo = ZMemo::new().point(true, false);
-            agree(&memo, &zfile, &fx.blob, &fx.recs);
-            let (hits, misses) = memo.take_counts();
-            let p = memo.take_point();
-            assert!(
-                p.parts >= blocks,
-                "{name}: every block-coded group's first touch is a partial decode: {p:?} of {blocks}"
-            );
-            assert!(p.part_bytes <= p.part_of, "{name}: {p:?}");
-            assert!(
-                misses <= p.admits,
-                "{name}: the memo takes a group only at an admission: {misses} puts, {p:?}"
-            );
-            assert!(blocks == 0 || hits > 0, "{name}: {hits} hits");
-            if suite {
-                // Two groups in one slot of the memo displace each other,
-                // and the displaced one's next touch is a first again: a
-                // few groups in a few hundred, so the counts are held to
-                // a tenth.
-                assert_eq!(misses, p.admits, "{name}: an admission a put");
-                assert!(
-                    misses >= blocks * 9 / 10 && misses <= blocks + blocks / 10,
-                    "{name}: every group read again is taken once: {misses} of {blocks}"
-                );
-                assert!(hits > misses, "{name}: and answers the reads after: {hits}");
-                assert!(
-                    p.part_bytes * 100 < p.part_of * 90,
-                    "{name}: a partial decode stops short of its group: {p:?}"
-                );
-            }
-            // Again: the groups read twice are the memo's now, and but for
-            // the displaced few nothing is decoded at all.
-            agree(&memo, &zfile, &fx.blob, &fx.recs);
-            if suite {
-                let (_, misses) = memo.take_counts();
     /// The owner's span is named by a page's directory only once the page is
     /// verified: a key of the directory damaged so that the page still
     /// parses would name the group before the key's own, and nothing is
@@ -13162,6 +13142,67 @@ mod tests {
         assert_eq!((listed(&m), m.footprint_pages()), (0, 0));
     }
 
+    /// The point read's partial decode (`Options::zpages_point_part`): on
+    /// verified pages a group's first touch is decoded only as far as its
+    /// key and put nowhere, its second is the whole decode the memo takes,
+    /// and every probe answers as the segment answers it through both and
+    /// through the hits after. Off -- the memo's flag, or the engine's own
+    /// decoder -- no group is decoded in part.
+    #[test]
+    fn a_first_touched_group_is_decoded_in_part_and_the_memo_takes_it_at_its_second_touch() {
+        for (name, recs, inline) in [
+            ("part-suite", suite(3000, 11), 256),
+            ("part-shapes", shapes(), 1 << 20),
+        ] {
+            let fx = Fixture::new(name, recs, inline);
+            let mut zfile = fx.zfile();
+            zfile.own_decoder = true;
+            // Every page verified first, through a memo of its own: the
+            // partial decode is for a page this process has verified.
+            agree(&fx.memo, &zfile, &fx.blob, &fx.recs);
+            assert_eq!(fx.memo.take_point(), PointCounts::default(), "{name}");
+            let (blocks, _) = block_groups(&zfile);
+            let suite = name == "part-suite";
+            assert!(
+                !suite || blocks > 100,
+                "{name}: {blocks} block-coded groups"
+            );
+
+            let memo = ZMemo::new().point(true, false);
+            agree(&memo, &zfile, &fx.blob, &fx.recs);
+            let (hits, misses) = memo.take_counts();
+            let p = memo.take_point();
+            assert!(
+                p.parts >= blocks,
+                "{name}: every block-coded group's first touch is a partial decode: {p:?} of {blocks}"
+            );
+            assert!(p.part_bytes <= p.part_of, "{name}: {p:?}");
+            assert!(
+                misses <= p.admits,
+                "{name}: the memo takes a group only at an admission: {misses} puts, {p:?}"
+            );
+            assert!(blocks == 0 || hits > 0, "{name}: {hits} hits");
+            if suite {
+                // Two groups in one slot of the memo displace each other,
+                // and the displaced one's next touch is a first again: a
+                // few groups in a few hundred, so the counts are held to
+                // a tenth.
+                assert_eq!(misses, p.admits, "{name}: an admission a put");
+                assert!(
+                    misses >= blocks * 9 / 10 && misses <= blocks + blocks / 10,
+                    "{name}: every group read again is taken once: {misses} of {blocks}"
+                );
+                assert!(hits > misses, "{name}: and answers the reads after: {hits}");
+                assert!(
+                    p.part_bytes * 100 < p.part_of * 90,
+                    "{name}: a partial decode stops short of its group: {p:?}"
+                );
+            }
+            // Again: the groups read twice are the memo's now, and but for
+            // the displaced few nothing is decoded at all.
+            agree(&memo, &zfile, &fx.blob, &fx.recs);
+            if suite {
+                let (_, misses) = memo.take_counts();
                 let parts = memo.take_point().parts;
                 assert!(
                     misses + parts <= blocks / 10,

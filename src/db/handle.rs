@@ -2020,6 +2020,11 @@ impl Drop for Reader {
                         .fetch_sub(1, AtomicOrdering::Release);
                 }
             }
+            // The pages this handle touched are no part of what the
+            // handles left read (`Maint::z_footprint`).
+            self.shared.readers.slots[slot]
+                .zcpages
+                .store(0, AtomicOrdering::Relaxed);
             // The slot's next handle holds no snapshot (`release` above
             // cleared it where one was held).
             self.shared.write_counts[slot]

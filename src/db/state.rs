@@ -406,8 +406,11 @@ impl Drop for State {
 /// to sleep takes the slow path it takes for any other gate, and wakes the
 /// thread there (`Reader::wake_idle_work`), at no instruction a read pays
 /// while the thread is awake. That read writes the line once a sleep.
+///
+/// Beside it, the stretches of the compact form serving so far, one begun
+/// at each move of the gate to the form (`ZGate::stretch`).
 #[repr(align(128))]
-pub(super) struct ZGate(pub(super) std::sync::atomic::AtomicU8);
+pub(super) struct ZGate(pub(super) std::sync::atomic::AtomicU8, AtomicU64);
 
 /// `ZGate`'s words: the raw gate with the segment work asleep, the raw
 /// gate, and the compact form's.
@@ -446,10 +449,11 @@ impl WriteCount {
 
 impl ZGate {
     pub(super) fn new(zpages: ZPages) -> ZGate {
-        ZGate(std::sync::atomic::AtomicU8::new(match zpages {
+        let word = match zpages {
             ZPages::Always => ZGATE_Z,
             ZPages::Off | ZPages::Auto => ZGATE_RAW,
-        }))
+        };
+        ZGate(std::sync::atomic::AtomicU8::new(word), AtomicU64::new(0))
     }
 
     /// The gate (`zselect::GATE_*`), the raw one while the segment work
@@ -477,8 +481,22 @@ impl ZGate {
         self.word() <= ZGATE_RAW
     }
 
+    /// The gate moved, by the controller's tick alone or a test's seam. A
+    /// move to the compact form begins a stretch, counted before the gate
+    /// shows it.
     pub(super) fn store(&self, gate: u8) {
+        if gate == zselect::GATE_Z && !self.is_z() {
+            self.1.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         self.0.store(gate + 1, AtomicOrdering::Release);
+    }
+
+    /// The stretch of the compact form serving now, or the last there was:
+    /// what a handle's count of the pages it touched is a count of
+    /// (`Reader::zfootprint_track`), since a handle that did nothing while
+    /// the raw form served in between has not seen its stretch end.
+    pub(super) fn stretch(&self) -> u64 {
+        self.1.load(AtomicOrdering::Relaxed)
     }
 
     /// The segment work's, as it goes to sleep with no deadline: the raw

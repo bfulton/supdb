@@ -3429,7 +3429,7 @@ impl ZFence {
                 hi = mid;
             }
         }
-        None
+        Some(lo)
     }
 
     /// [`entry_of`](ZFence::entry_of) by a binary search over the keys: the
@@ -6868,8 +6868,9 @@ mod tests {
         random.sort();
         random.dedup();
         fences.push(random);
-        // Every word the same: the whole fence one tie, told apart by the
-        // tail.
+        // Every word but the first the same: a tie across nodes of the
+        // tree, told apart by the tail. The first key ends the bytes the
+        // rest share, which would be no part of their words.
         let mut tied: Vec<Vec<u8>> = (0..300)
             .map(|i| {
                 let mut k = b"shared-prefix-ABCDEFGH".to_vec();
@@ -6878,10 +6879,10 @@ mod tests {
             })
             .collect();
         tied.sort();
-        fences.push(tied);
         tied.insert(0, b"a".to_vec());
-        // Words from a small alphabet, so some tie and most do not.
+        fences.push(tied);
         let tied_at = fences.len() - 1;
+        // Words from a small alphabet, so some tie and most do not.
         let mut mixed: Vec<Vec<u8>> = (0..1500)
             .map(|_| {
                 let mut k = b"pre/".to_vec();
@@ -6908,14 +6909,14 @@ mod tests {
             }
             let mut fw = f.clone();
             fw.index_words();
-            assert_eq!(fw.worded(), !keys.is_empty());
             if at == tied_at {
                 let word = |i: usize| fence_word(&keys[i], fw.shared.len());
                 assert!((1..keys.len()).all(|i| word(i) == word(1)), "one tie");
             }
+            assert_eq!(fw.worded(), !keys.is_empty());
             if !keys.is_empty() {
-                // The least height with room for every entry, and the
-                // tree's slots exactly that height's.
+                // The least height with room for every entry, and the last
+                // level's nodes those that hold one.
                 let h = usize::from(fw.words_h);
                 let slots = |h: u32| 9usize.pow(h) - 1;
                 assert!(h >= 1 && keys.len() <= slots(h as u32));

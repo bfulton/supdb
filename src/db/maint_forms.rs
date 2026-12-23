@@ -2370,11 +2370,12 @@ impl Maint {
     /// caller's pin.
     pub(super) fn z_footprint(&self) -> Option<u64> {
         let shared = self.shared.clone();
-        let pages = shared.readers.stat(|s| &s.zcpages);
+        let pages = shared.readers.footprint(shared.zgate.stretch());
         if pages == 0 {
             return None;
         }
         let (mut hash, mut records, mut nkeys, mut n_pages) = (0u64, 0u64, 0u64, 0u64);
+        let mut blocks = 0u64;
         // A partition the hot-raw policy holds raw is raw footprint whole,
         // and so is one a stride file serves: its reads touch no page the
         // handles count (`zfile::ZFile::stride`), and its value pages hold
@@ -2400,6 +2401,7 @@ impl Maint {
             records = records.saturating_add(r);
             nkeys = nkeys.saturating_add(s.blob.keys() as u64);
             n_pages = n_pages.saturating_add(z.pages() as u64);
+            blocks += 1;
         }
         if n_pages == 0 {
             return None;
@@ -2408,9 +2410,14 @@ impl Maint {
         let keys_per_page = nkeys.div_ceil(n_pages).max(1);
         let record_pages = records.div_ceil(n_pages).div_ceil(page) + 1;
         let hash_part = hash.min(pages.saturating_mul(keys_per_page).saturating_mul(page));
-        let bound = hash_part
-            .saturating_add(pages.saturating_mul(record_pages).saturating_mul(page))
-            .saturating_add(held);
+        // No more record pages than the partitions have, one more each for
+        // its records not beginning on a page, however many handles touched
+        // the same ones.
+        let record_part = pages
+            .saturating_mul(record_pages)
+            .saturating_mul(page)
+            .min(records.saturating_add(blocks.saturating_mul(page)));
+        let bound = hash_part.saturating_add(record_part).saturating_add(held);
         self.shared
             .z
             .footprint_pages

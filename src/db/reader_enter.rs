@@ -685,13 +685,19 @@ impl Reader {
 
     /// The footprint kept or dropped as the form starts or stops serving
     /// this handle: a switch of the memo's bitmap, and the slot's word
-    /// cleared with it, since the tick sums the words.
+    /// cleared with it, since the tick sums the words. Begun again where
+    /// the form stopped and started while the handle read nothing.
     #[inline]
     pub(super) fn zfootprint_track(&self, on: bool) {
-        if self.zmemo.tracking() == on {
+        let stretch = self.shared.zgate.stretch();
+        if self.zmemo.tracking() == on && (!on || self.zmemo.stretch() == stretch) {
             return;
         }
-        self.zmemo.track(on);
+        self.zmemo.track(false);
+        if on {
+            self.zmemo.set_stretch(stretch);
+            self.zmemo.track(true);
+        }
         if !on && self.zcensus_slot().is_some() {
             self.own().zcpages.store(0, AtomicOrdering::Relaxed);
         }
@@ -813,8 +819,19 @@ impl Reader {
         bump(&s.zcwindows, 1);
         bump(&s.zcstamped, stamped);
         if gate == zselect::GATE_Z {
-            s.zcpages
-                .store(self.zmemo.footprint_pages(), AtomicOrdering::Relaxed);
+            // The files a merge or a conversion has replaced since the last
+            // look are no part of what the handle reads now.
+            self.zmemo.footprint_of(self.state().gen, || {
+                self.segs()
+                    .iter()
+                    .filter_map(|s| s.z.get())
+                    .map(|z| z.id())
+                    .collect()
+            });
+            s.zcpages.store(
+                footprint_word(self.zmemo.stretch(), self.zmemo.footprint_pages()),
+                AtomicOrdering::Relaxed,
+            );
         }
         if (self.state().gen, self.mem().committed_log()) != w.commit {
             bump(&s.zccommit, 1);

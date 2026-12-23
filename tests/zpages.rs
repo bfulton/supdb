@@ -9105,6 +9105,114 @@ fn the_footprint_counts_the_compact_pages_a_handle_touched() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The footprint is of the form files the store has: a handle that read
+/// every partition counts no page of the files its rewrites retired, so the
+/// raw bound is never of more pages than there are.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_footprint_drops_the_pages_of_files_a_merge_retired() {
+    let (dir, mut db, mut model, inject, r, keys, _) =
+        compact_store_with("auto-footprint-churn", 1 << 20, |o| {
+            o.l0_trigger = 1;
+            o.zpages_build_at_finish = true;
+        });
+    // A key in twenty is one on every page.
+    let spread: Vec<Vec<u8>> = keys.iter().step_by(20).cloned().collect();
+    hot_reads(&db, &r, &spread, &inject, 8, 0);
+    let first = db.zpage_counts();
+    assert!(
+        first.footprint_pages > first.pages / 2 && first.footprint_pages <= first.pages,
+        "the store read whole: {first:?}"
+    );
+    for round in 0..2u8 {
+        let merges = db.seal_waits().merges;
+        for batch in keys.chunks(250) {
+            for k in batch {
+                let mut v = model[k][0].clone();
+                v[0] ^= round + 1;
+                db.put(k, &v);
+                model.insert(k.clone(), vec![v]);
+            }
+            db.commit().unwrap();
+        }
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert!(
+            tick_until_built(&db, |c| c.form_files == c.partitions && !building(c)),
+            "{:?}",
+            db.zpage_counts()
+        );
+        let c = db.zpage_counts();
+        assert!(db.seal_waits().merges > merges, "rewritten: {c:?}");
+        assert_eq!((c.phase, c.gate), (3, 2), "the form serves: {c:?}");
+        hot_reads(&db, &r, &spread, &inject, 8, 0);
+        let c = db.zpage_counts();
+        assert!(
+            c.footprint_pages > c.pages / 4 && c.footprint_pages <= c.pages,
+            "round {round}: {c:?}"
+        );
+    }
+    check(&db, &model, &keys[..300], "rewritten");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The footprint is of the handles there are and of the stretch of the form
+/// that serves: a handle dropped takes its count with it, and one that read
+/// nothing while the raw form served in between leaves the count of the
+/// stretch before out of the next one's, before it reads again and after.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_footprint_leaves_out_a_dropped_handle_and_an_earlier_stretch() {
+    let (dir, db, _model, inject, r, keys, _) = compact_store("auto-footprint-left");
+    // A key in twenty is one on every page.
+    let spread: Vec<Vec<u8>> = keys.iter().step_by(20).cloned().collect();
+    // The count begun again for the store's one handle, on one key.
+    db.zgate_set(1);
+    r.count(&keys[0]).unwrap();
+    wait_steps(&db, 1);
+    db.zgate_set(2);
+    hot_reads(&db, &r, &keys[..1], &inject, 2, 0);
+    let one = db.zpage_counts();
+    assert_eq!(one.footprint_pages, 1, "one key, one page: {one:?}");
+    let wide = db.reader().unwrap();
+    hot_reads(&db, &wide, &spread, &inject, 8, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages > c.pages / 2, "both handles': {c:?}");
+    drop(wide);
+    hot_reads(&db, &r, &keys[..1], &inject, 2, 0);
+    let c = db.zpage_counts();
+    assert_eq!(c.footprint_pages, 1, "the dropped handle's gone: {c:?}");
+    // Now a handle idle through a stretch of the raw form.
+    let idle = db.reader().unwrap();
+    hot_reads(&db, &idle, &spread, &inject, 8, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages > c.pages / 2, "both handles': {c:?}");
+    db.zgate_set(1);
+    wait_steps(&db, 1);
+    db.zgate_set(2);
+    hot_reads(&db, &r, &keys[..1], &inject, 2, 0);
+    let c = db.zpage_counts();
+    assert_eq!(c.footprint_pages, 1, "the idle handle's left out: {c:?}");
+    hot_reads(&db, &idle, &keys[..1], &inject, 2, 0);
+    let c = db.zpage_counts();
+    assert_eq!(c.footprint_pages, 2, "and begun again, a page each: {c:?}");
+    // Two handles over the same pages: their sum bounds the hash part and
+    // the record part each by what the partitions have.
+    hot_reads(&db, &r, &spread, &inject, 8, 0);
+    hot_reads(&db, &idle, &spread, &inject, 8, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages > c.pages, "a sum of both: {c:?}");
+    assert!(
+        c.footprint_bytes <= c.model_hash_bytes + c.model_record_bytes + 4096 * c.partitions,
+        "{c:?}"
+    );
+    drop((r, idle));
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The trial judges the refilled state: a hot set whose raw form fits
 /// with room passes E2's measures, the trial runs raw through the gate
 /// with the cells kept, and once the refill's wall has passed the reads
@@ -14706,7 +14814,7 @@ fn form_files_the_cache_cannot_hold_are_not_asked_for() {
         bytes > 1 << 20,
         "past the budget the store runs at: {bytes}"
     );
-    let mut quiet_then_a_scan = |budget: u64| {
+    let quiet_then_a_scan = |budget: u64| {
         inject.set_budget(budget);
         for p in form_files(&dir) {
             unmap_pages(&p);
