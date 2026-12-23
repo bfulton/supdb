@@ -6,7 +6,7 @@ Supdb is an embedded key-value storage engine for Rust: a log-structured merge-t
 
 <!-- printed: what it is worth -->
 
-In memory it answers point reads at 2.2x LMDB's rate, 8.7x RocksDB's and 1.2x FASTER's, and scans at 1.7x LMDB's and 16x RocksDB's. FASTER, which has no scans, is over 5% ahead of it on average in 3 of the 7 workloads [compared](#results). Once a store is about as large as its memory limit, the layout it picks reads at 15x the rate of the one it started with, and scans at 17x. It pays in stored bytes, in [bytes written](docs/design.md#amplification) under random writes, in reopen time and in code.
+In memory it answers point reads at 2.2x LMDB's rate, 8.7x RocksDB's and 1.2x FASTER's, and scans at 1.7x LMDB's and 16x RocksDB's. FASTER, which has no scans, is over 5% ahead of it on average in 3 of the 7 workloads [compared](#results). Once a store of [numbered keys](bench/README.md#what-the-readme-counts) is about as large as its memory limit, the layout it picks reads at 15x the rate of the one it started with, and scans at 17x. It pays in stored bytes, in [bytes written](docs/design.md#amplification) under random writes, in reopen time and in code.
 
 <!-- /printed -->
 
@@ -88,7 +88,7 @@ Supdb's rate over the competitor's, so that under 1x is behind:
 | Reads beside a writer | 1.6x (1.2 to 2.2) | 2.6x (1.7 to 4.0) | 2.6x (1.7 to 4.0) | 1.2x (0.80 to 1.8) |
 | Updates beside a reader | 41x (35 to 48) | 2.1x (2.0 to 2.2) | 2.2x (2.1 to 2.2) | 0.62x (0.57 to 0.67) |
 
-Each is the geometric mean over sizes, limits and threads, with the range after it, an open being its time turned over. Commits are synced, but beside FASTER, which keeps no log. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. At 3M keys, 0.26 and 0.32 of the memory limit, these fall behind, to less than half of their factor in memory: shuffled load (0.47x of FASTER's) and reads beside a writer (0.062x of LMDB's).
+Each is the geometric mean over sizes, limits and threads, with the range after it, an open being its time turned over. Commits are synced, but beside FASTER, where nothing is durable until a checkpoint of its or a `sync` of Supdb's. Mixes draw their keys as [YCSB](https://github.com/brianfrankcooper/YCSB) does and commit 100 updates at a time, where YCSB commits each. At 3M keys, 0.26 and 0.32 of the memory limit, these fall behind, to less than half of their factor in memory: shuffled load (0.47x of FASTER's) and reads beside a writer (0.062x of LMDB's); and these are behind a competitor that no row in memory holds: reads beside a writer (0.72x of RocksDB with LZ4's) and updates beside a reader (0.74x of RocksDB with LZ4's).
 
 <!-- /printed -->
 
@@ -102,13 +102,13 @@ Each is the geometric mean over sizes, limits and threads, with the range after 
 | [LMDB](https://github.com/LMDB/lmdb) | its process's death | 216 | 26 | 9 | 10 | 53 | 2.2x | 3.5x |
 | [FASTER](https://github.com/microsoft/FASTER) | nothing until a checkpoint | 145 | 55 | 82 | 40 | 124 | 1.9x | 2.0x |
 
-Against FASTER Supdb keeps no log either, and 72 of those 446 cells are of threads that write through handles of their own, a mode the crate marks as an experiment.
+Against FASTER nothing of Supdb's is durable until a `sync`, and 72 of those 446 cells are of threads that write through handles of their own, a mode the crate marks as an experiment.
 
 <!-- /printed -->
 
 <!-- printed: what a cell rests on -->
 
-A cell is one measure of one workload at one size against one competitor. It is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs and 16 GB of memory, and rests on those rounds: the cells of one round move together. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A pass makes its count of operations and goes on until it has lasted 0.1 s. Half of the rates and latencies rest on a pass of Supdb's of 0.12 s or less, and the longest, in the shuffled load of 10M keys, takes 24 s. [How the rows were run and are read](bench/README.md#what-the-readme-counts) is a page of its own.
+A cell is one measure of one workload at one size against one competitor. It is won when Supdb is more than 5% ahead on average and more than 5% behind in no round. The 2,614 cells are 1,164 different measurements, counted again for each durability, configuration of the competitor and memory limit. Each is over 3 to 7 rounds, on virtual machines of 4 CPUs and 16 GB of memory, and rests on those rounds: the cells of one round move together. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A pass makes its count of operations and goes on until it has lasted 0.1 s, but for a burst of updates and a cold read, which end at their count, and an open and the first read after it, which are one event. Of the 1,846 rates and latencies with a pass's time recorded, half rest on a pass of Supdb's of 0.12 s or less, and the longest, in the shuffled load of 10M keys, takes 24 s. [How the rows were run and are read](bench/README.md#what-the-readme-counts) is a page of its own.
 
 <!-- /printed -->
 
@@ -160,8 +160,11 @@ What a choice is worth is Supdb's rate over its own with the choice taken away, 
 |  | Shuffled load | 0.97x (0.88 to 1.10) | 0.98x (0.94 to 1.03) | 0.87x (0.77 to 0.97) |
 | The cache of merged scans | Scans after a burst of updates | 2.2x (0.84 to 17) | 3.0x (0.88 to 15) | 0.98x (0.78 to 1.11) |
 |  | Updates in the burst | 0.73x (0.48 to 1.08) | 0.50x (0.36 to 0.83) | 0.98x (0.73 to 1.20) |
+|  | Mixes A to F | 1.17x (0.76 to 5.3) | 0.99x (0.48 to 2.6) | 1.03x (0.76 to 1.49) |
+|  | Reads beside a writer | 1.03x (0.94 to 1.11) | 0.041x (0.012 to 0.14) | 1.01x (0.89 to 1.16) |
+|  | Updates beside a reader | 0.40x (0.20 to 0.90) | 0.39x (0.38 to 0.39) | 0.98x (0.95 to 1.01) |
 
-The mixes are those that draw their keys as YCSB does. In memory no second layout is built, and a store given one there reads slower ([measured](docs/measurements.md#the-hot-partitions-served-raw)). Against the best of every arm with a choice held fixed, picked for each of 513 cells on the other rounds than the one compared, the default takes 1.04x the time at the median and 1.43x at the 90th percentile.
+The mixes are those that draw their keys as YCSB does. In memory no second layout is built, and a store given one there reads slower ([measured](docs/measurements.md#the-hot-partitions-served-raw)). Against the best of the arms that hold a layout or the cache fixed, picked for each of 513 cells on the other rounds than the one compared, the default takes 1.04x the time at the median and 1.43x at the 90th percentile.
 
 <!-- /printed -->
 

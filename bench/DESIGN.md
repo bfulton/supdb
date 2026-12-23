@@ -1185,9 +1185,10 @@ one differs from its rows. The commit that banks a row redraws them.
 
 The overview is the durable engines over the ladder, a panel a workload, from
 the newest full row that holds every rung for each of them, so it is of one
-machine and one sitting. Its mixes are YCSB's own workloads (`ycsb1-*`) where
-the row holds them whole, and otherwise the mixes drawn as YCSB draws
-(`mix100s-*`). Its second line says what a commit holds:
+machine and one sitting. A size measured in a row of its own is not in it. Its
+mixes are YCSB's own workloads (`ycsb1-*`) where the row holds them whole, and
+otherwise the mixes drawn as YCSB draws (`mix100s-*`). Its second line says
+what a commit holds:
 
 ![Supdb, LMDB and RocksDB over the ladder, every commit durable](../docs/figures/full/latest/full-overview.svg)
 
@@ -1202,10 +1203,11 @@ pictures' RocksDB panels is that before it is the keys:
 ![Supdb, LMDB and RocksDB over the ladder of random ids, every commit durable](../docs/figures/full/latest-ids/full-overview.svg)
 
 One figure is drawn across rows: a bounded point read against the store's
-records over its bound (`figures::render_ratios`), from the rows of one
-machine, one shape of keys and values and one commit, which its caption
-names. A row's bound is its class, so its rungs reach a ratio or two and the
-bounds of a set of rows reach the rest. The store is at 0.26 to 1.08 times
+records over its bound (`figures::render_ratios`), from the rows of one class
+of machine, one shape of keys and values and one commit, which its caption
+names. A line joins the sizes of one row and never two rows, which may be of
+two machines of the class, so marks with no line between them are compared
+within a row alone. Where two rows hold a size, the newer's is drawn. The store is at 0.26 to 1.08 times
 its bound here, and no row of values that do not compress is banked:
 
 ![Point reads against the store's ratio to its bound](../docs/figures/ooc/latest/ooc-read-reads_per_s-by-ratio.svg)

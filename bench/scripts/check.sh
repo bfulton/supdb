@@ -125,6 +125,7 @@ for g in $groups; do
       python3 scripts/alternate.py --self-test
       python3 scripts/duet.py --self-test
       python3 scripts/comparators.py --self-test
+      python3 scripts/final_rows.py --self-test
       sh scripts/pair-gate.sh --self-test
       sh scripts/target.sh --self-test
       python3 scripts/rocksdb_platform.py
