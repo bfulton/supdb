@@ -905,14 +905,12 @@ impl GroupBuf {
         }
     }
 
-    /// Whether the buffer's own words hold more than a page past `n` bytes.
-    /// A slab's cell never does: the slab is one block of a size fixed
-    /// before its first group, whatever each cell holds.
+    /// Whether the buffer's own words hold more than a page. A slab's cell
+    /// never does: the slab is one block of a size fixed before its first
+    /// group, whatever each cell holds.
     #[inline]
-    pub(crate) fn past_a_page_over(&self, n: usize) -> bool {
-        // The first compare answers for a buffer of a page at most, which
-        // most are.
-        self.words.len() > ZPAGE / 8 && self.words.len() > (n + ZPAGE) / 8
+    pub(crate) fn past_a_page(&self) -> bool {
+        self.words.len() > ZPAGE / 8
     }
 
     /// Whether a slab's cell holds the bytes (`in_cell`).
