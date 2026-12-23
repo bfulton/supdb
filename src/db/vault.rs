@@ -2175,9 +2175,9 @@ pub(crate) struct Registered(
     #[cfg(feature = "cipher")] MutexGuard<'static, Vec<std::sync::Weak<Pager>>>,
 );
 
-/// The lists held, in the order a thread that holds one takes another
-/// (`LEFT`). No thread that holds one waits for
-/// `db::forked`'s list of the stores open, which is taken before them.
+/// The lists held, `LEFT` behind `REGISTRY`, as whoever takes both does. No
+/// thread that holds one waits for `db::forked`'s list of the stores open,
+/// which is taken before them.
 pub(crate) fn hold_registered() -> Registered {
     Registered(
         lock(&REGISTRY),
@@ -2192,8 +2192,13 @@ impl Registered {
     /// was is its parent's, so one the child opens is found by its own
     /// registration alone. Nothing is freed, which a child may not do as it
     /// is forked: what the lists held is leaked with the stores they are of.
-    /// A closed store's cache that a handle of the parent's reads through is
-    /// the parent's to steer, whose memory it is.
+    ///
+    /// The caches of closed stores go with them, and emptying their list
+    /// gives none of their pages back: the memory files a cache lends from
+    /// are shared across the fork, so in the child those pages are its
+    /// parent's still, which a handle there reads on through. Left on the
+    /// list, a cache the child may not read was counted against the room of
+    /// the stores the child opens.
     pub(crate) fn left_to_parent(mut self) {
         // SAFETY: none of what is dropped from the lists is read again.
         unsafe {
@@ -10347,6 +10352,41 @@ pub(crate) mod tests {
         assert_eq!(counted(), 1, "dropped from the count under a handle");
         p.leave();
         assert_eq!(counted(), 0, "counted with nobody reading through it");
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
+    /// The cache of a store closed under a handle is its parent's in a child
+    /// the process forked: the child counts no cache among those that share
+    /// its room, and the parent counts it as before.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_forked_child_follows_no_cache_its_parent_left_under_a_handle() {
+        let real = dir("left-forked");
+        let held = Vault::create(&real, &cipher(1)).unwrap();
+        assert!(held.vault().follows(), "the premise: it follows the room");
+        let p = held.vault().pager().clone();
+        p.enter();
+        drop(held);
+        let counted = || followers().iter().filter(|f| Arc::ptr_eq(f, &p)).count();
+        assert_eq!(counted(), 1, "the premise: on the list under a handle");
+        // SAFETY: the child asks for the door's lists, whose locks the fork
+        // left free (`hold_registered`), and leaves by `_exit`, or by the
+        // alarm's signal where a lock was not free.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            // SAFETY: as above.
+            unsafe { libc::alarm(20) };
+            let n = followers().len().min(99) as i32;
+            // SAFETY: as above.
+            unsafe { libc::_exit(n) };
+        }
+        let mut status = 0;
+        // SAFETY: a wait for the child just made.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "the child follows a cache of its parent's");
+        assert_eq!(counted(), 1, "the parent's own count");
+        p.leave();
         let _ = std::fs::remove_dir_all(&real);
     }
 

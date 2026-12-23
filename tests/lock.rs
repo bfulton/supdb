@@ -452,6 +452,82 @@ fn a_forked_child_opens_a_store_its_parent_has_closed() {
     }
 }
 
+/// A child forked while its parent reads a closed store through a handle, all
+/// under a cipher, makes, closes and opens stores of its own, and the
+/// parent's handle reads what it read before.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one() {
+    if !alone("a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one") {
+        return;
+    }
+    let (d, own) = (
+        common::scratch("fork-handle"),
+        common::scratch("fork-handle-own"),
+    );
+    let key = |i: u32| format!("k{i:04}").into_bytes();
+    let fill = |d: &std::path::Path, b: u8| {
+        let mut db = Db::create(d, opts(true)).unwrap();
+        for i in 0..2_000 {
+            db.put(&key(i), &[b; 400]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db
+    };
+    let whole = |r: &supdb::Reader, b: u8| {
+        for i in 0..2_000 {
+            let mut got = Vec::new();
+            r.read_all(
+                &key(i),
+                common::vf(&mut |v: &[u8]| got.extend_from_slice(v)),
+            )
+            .unwrap();
+            assert_eq!(got, [b; 400], "key {i}");
+        }
+    };
+    let db = fill(&d, 1);
+    let r = db.reader().unwrap();
+    db.close().unwrap();
+    whole(&r, 1);
+    // SAFETY: the child keeps stores of its own and leaves by `_exit`, or by
+    // the alarm's signal where one of its calls does not end.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        // SAFETY: as above.
+        unsafe { libc::alarm(60) };
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fill(&own, 2).close().unwrap();
+            for _ in 0..3 {
+                let db = Db::open(&own, opts(true)).unwrap();
+                let r = db.reader().unwrap();
+                whole(&r, 2);
+                drop(r);
+                db.close().unwrap();
+            }
+            let e = r.read_all(&key(0), common::vf(&mut |_: &[u8]| {}));
+            assert!(e.is_err(), "the parent's handle read in the child");
+        }));
+        // SAFETY: as above.
+        unsafe { libc::_exit(if ran.is_ok() { 0 } else { 99 }) };
+    }
+    whole(&r, 1);
+    let mut status = 0;
+    // SAFETY: this test's own child, waited for once.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(status, 0, "the child's end");
+    whole(&r, 1);
+    drop(r);
+    let db = Db::open(&own, opts(true)).unwrap();
+    whole(&db.reader().unwrap(), 2);
+    db.close().unwrap();
+    for d in [&d, &own] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// A forked child's copy of a segment's writer writes nothing to its
 /// parent's file, in a process that has opened no store: the writer itself
 /// asks to be told of a fork.
