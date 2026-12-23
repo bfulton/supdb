@@ -1010,3 +1010,48 @@ fn a_job_found_on_the_way_to_a_sleep_leaves_no_plan_owed() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A partition nobody writes to, damaged, among small ones that a join
+/// would take: no flush answers for it, the partitions beside it are
+/// joined, and it is refused by its name to the first write over it.
+#[test]
+fn a_damaged_partition_a_join_meets_fails_no_flush() {
+    let d = scratch("join-damaged");
+    let mut model = Model::new();
+    let apart = Options {
+        join_partitions: false,
+        partition_bytes: Some(1 << 20),
+        ..opts()
+    };
+    let mut db = Db::create(&d, apart.clone()).unwrap();
+    for r in 0..12 {
+        write(&mut db, &mut model, r * 100..r * 100 + 10, 0);
+        db.flush().unwrap();
+    }
+    assert_eq!(db.levels(), (12, 0), "premise");
+    let cold = live(&db)[5].clone();
+    drop(db);
+    damage(&d, &cold);
+    let o = Options {
+        join_partitions: true,
+        ..apart
+    };
+    let mut db = Db::open(&d, o).unwrap();
+    for r in 0..30 {
+        write(&mut db, &mut model, 1100..1110, r + 1);
+        db.flush().unwrap_or_else(|e| panic!("flush {r}: {e}"));
+        db.commit().unwrap_or_else(|e| panic!("commit {r}: {e}"));
+    }
+    let refused = db
+        .with_maint(|m| Ok(m.refused.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()))
+        .unwrap();
+    assert_eq!(refused, [cold.clone()], "premise: a join met the damage");
+    assert!(live(&db).contains(&cold));
+    assert!(db.levels().0 <= 4, "{:?}", db.levels());
+    assert_eq!(strays(&db), Vec::<String>::new());
+    write(&mut db, &mut model, 500..510, 31);
+    let e = db.flush().expect_err("a write over it").to_string();
+    assert!(e.contains(&cold), "{e}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

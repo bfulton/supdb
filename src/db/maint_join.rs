@@ -8,12 +8,17 @@ use super::*;
 /// is held to (`Maint::start_compact`).
 const PART_FLOOR: usize = 4 << 20;
 
-/// A small partition is one whose keys and values take under this share of
-/// a partition's target, or of a table's where that is less
-/// (`Maint::join_ranges`): a table's seal lands promoted, so an ascending
-/// load that fills its tables makes no small partition and is rewritten by
-/// no join.
+/// A small partition's file is under this share of what a young store's
+/// seal is of, the least a full table lands (`SEAL_CAP_FLOOR`), or of a
+/// partition's target or a table's where that is less; and under a
+/// `JOIN_PARTS`th of the store where that is more, up to the same share of
+/// the target. So a load that fills its tables is rewritten by no join
+/// while its store holds fewer than `JOIN_PARTS` partitions of that size.
 const JOIN_SMALL: u64 = 8;
+
+/// The partitions a store is held to by joining the small ones, each two
+/// files and two mappings, however large it is.
+const JOIN_PARTS: u64 = 4096;
 
 /// A join's partitions hold together this many times what the largest of
 /// them does, so each join leaves every byte it writes in a partition that
@@ -61,16 +66,19 @@ impl Maint {
     /// One step towards no more partitions than the store's bytes call for,
     /// and whether one was taken. A promotion makes a partition of every
     /// piece above the last, however small, and a merge writes one for a
-    /// range it left no key, so a store appended to and flushed in small
-    /// batches, or a queue, gained a partition, two files and two mappings
-    /// a flush for its whole life.
+    /// range it left no key; so the empty partitions that lie side by side
+    /// are made one by a rename, or where there are none the small ones
+    /// merged into one (`join_run`).
     ///
-    /// Neighbours that hold no key are made one by a rename, and small
-    /// ones merged into one (`join_run`). Taken only where no seal or merge
-    /// is in flight and no piece lies over them, since a piece cut at a
-    /// fence a join takes away is aligned to no partition.
-    #[inline(never)]
-    pub(super) fn join_ranges(&mut self) -> Result<bool> {
+    /// A join is optional work. It is begun only where no seal or merge is
+    /// in flight, over ranges no piece lies over, and never answers a
+    /// failure but a sync's: what failed is kept out of the plans as any
+    /// merge's inputs are (`merge_failed`). Without `last`, as beside a
+    /// load, it leaves the last partition out: the pieces of ascending keys
+    /// are cut at its lower fence, and promoted only while that stands. And
+    /// it leaves fewer partitions than it took (`start_compact`), so the
+    /// joins that landings start end.
+    pub(super) fn join_ranges(&mut self, last: bool) -> Result<bool> {
         if !(self.opts.join_partitions() && self.opts.compact() && self.opts.promote())
             || !self.compacting.is_empty()
             || !self.sealing.is_empty()
@@ -81,19 +89,37 @@ impl Maint {
         let out = self.names_kept_out();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
-        let pb = self.opts.partition_bytes.unwrap_or(self.opts.seal_bytes);
-        let small = (pb.min(self.opts.seal_bytes) as u64 / JOIN_SMALL).max(1);
-        // Each partition's bytes where it may be joined.
+        let pb = self.opts.partition_bytes.unwrap_or(self.opts.seal_bytes) as u64;
+        let most = pb.min(self.opts.seal_bytes as u64);
+        let held: u64 = segs[..np].iter().map(|p| p.data).sum();
+        let least = most.min(SEAL_CAP_FLOOR as u64);
+        let small = (held / JOIN_PARTS).clamp(least / JOIN_SMALL, most / JOIN_SMALL);
+        // Each partition's file's bytes where it may be joined, none for one
+        // of no key: what a merge's cut goes by, and not its keys and
+        // values, of which a file of short ones is many times the bytes.
         let sizes: Vec<Option<u64>> = segs[..np]
             .iter()
-            .map(|p| {
-                let bytes = if p.blob.keys() == 0 { 0 } else { p.data.max(1) };
+            .enumerate()
+            .map(|(i, p)| {
                 let free = || {
                     !segs[np..]
                         .iter()
                         .any(|s| fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi))
                 };
-                (bytes < small && !p.bare && !out.contains(&p.name) && free()).then_some(bytes)
+                let empty = p.blob.keys() == 0;
+                if (i + 1 == np && !last)
+                    || (!empty && p.data >= small)
+                    || p.bare
+                    || out.contains(&p.name)
+                    || !free()
+                {
+                    return None;
+                }
+                if empty {
+                    return Some(0);
+                }
+                let bytes = vault::len(self.dir.join(&p.name)).ok()?;
+                (bytes < small).then_some(bytes.max(1))
             })
             .collect();
         if !sizes.windows(2).any(|w| w[0].is_some() && w[1].is_some()) {
@@ -111,21 +137,30 @@ impl Maint {
             i += n.max(1);
         }
         if !gone.is_empty() {
-            match self.promote(renames, &gone, (0, 0))? {
+            let due = self.promotion_due.take();
+            let made = self.promote(renames, &gone, (0, 0));
+            self.promotion_due = due;
+            match made? {
                 Promotion::Made => return Ok(true),
                 Promotion::Left => return Ok(false),
                 // Merged below, as the small ones are.
                 Promotion::NoLinks => {}
             }
         }
-        let Some(run) = join_run(&sizes, pb as u64 / 2) else {
+        let Some(run) = join_run(&sizes, pb / 2) else {
             return Ok(false);
         };
-        let fences = self.segs()[run]
+        let (names, fences): (Vec<String>, Vec<Fence>) = self.segs()[run]
             .iter()
-            .map(|s| (s.lo.clone(), s.hi.clone()))
-            .collect();
-        self.start_compact(Some(fences), true)?;
+            .map(|s| (s.name.clone(), (s.lo.clone(), s.hi.clone())))
+            .unzip();
+        match self.start_compact(Some(fences), true) {
+            Err(e) if vault::is_sync_failure(&e) => return Err(e),
+            Err(_) => self.not_yet_again(names),
+            Ok(()) => {}
+        }
+        // A thread the system refused is asked for at a later landing.
+        self.merge_unstarted = None;
         Ok(!self.compacting.is_empty())
     }
 
@@ -506,6 +541,12 @@ impl Maint {
         let max_keys = ((pb as f64 / per_key) as usize)
             .max(floor)
             .min(recs_keys.max(1));
+        // A join is of what one output holds, by the count the output is
+        // cut at: cut back into as many as it took, it would be due again
+        // at its own landing, and the merges of a store at rest never end.
+        if join && live_keys > max_keys {
+            return Ok(());
+        }
         // A merge from every key is cut by its parts alone
         // (`Slicer::finish`), so the limit is held there by their count:
         // parts enough that none holds more keys than a range's slice may.
@@ -618,6 +659,7 @@ impl Maint {
             fences: kept_fences,
             handle,
             why: self.merge_why,
+            join,
             began,
             taken,
             ended,
@@ -923,6 +965,7 @@ impl Maint {
             began,
             why,
             taken,
+            join,
             ..
         } = self.compacting.remove(i);
         self.z_cancel_inputs(&inputs);
@@ -940,10 +983,24 @@ impl Maint {
             self.flush_merge = false;
         }
         let t = std::time::Instant::now();
-        let merged = match self.merged_set(handle, &inputs, began, why) {
+        let ran = self.r.unlent(|| handle.join());
+        let panicked = ran.is_err();
+        let merged = match self.merged_set(ran, &inputs, began, why) {
             Ok(merged) => merged,
-            Err(e) => return Err(self.merge_failed(inputs, &taken, e)),
+            Err(e) => {
+                let e = self.merge_failed(inputs, &taken, e);
+                // A join nobody asked for answers nobody (`join_ranges`).
+                if join && !vault::is_sync_failure(&e) && !panicked {
+                    return Ok(());
+                }
+                return Err(e);
+            }
         };
+        debug_assert!(
+            !join || merged.len() < self.segs().len(),
+            "a join of {} partitions left as many",
+            inputs.len()
+        );
         self.publish_segs(merged);
         self.publish()?;
         // The outputs' files built at their finish
@@ -961,20 +1018,17 @@ impl Maint {
         Ok(())
     }
 
-    /// The live set with the outputs of the merge `handle` ran in its
+    /// The live set with the outputs of the merge that `ran` in its
     /// inputs' place, each opened, up to its publish.
     #[inline(always)]
     pub(super) fn merged_set(
         &mut self,
-        handle: MergeHandle,
+        ran: std::thread::Result<Result<MergeOut>>,
         inputs: &[String],
         began: Option<std::time::Instant>,
         why: (usize, bool),
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
-        let joined = self
-            .r
-            .unlent(|| handle.join())
-            .map_err(|_| std::io::Error::other("compaction thread panicked"))?;
+        let joined = ran.map_err(|_| std::io::Error::other("compaction thread panicked"))?;
         let MergeOut {
             names: outputs,
             kept_keys,

@@ -578,8 +578,8 @@ fn a_store_whose_links_are_refused_merges_what_it_would_promote() {
 }
 
 /// The partitions a store's deletes left empty are made one by links, or
-/// by a merge where the filesystem takes none; a link that fails is told
-/// once, leaves every partition as it was and is not asked for again at
+/// by a merge where the filesystem takes none; a link that fails fails no
+/// flush, leaves every partition as it was and is not asked for again at
 /// once, and the next flush makes the one.
 #[test]
 fn empty_partitions_are_made_one_whatever_their_links_answer() {
@@ -620,22 +620,20 @@ fn empty_partitions_are_made_one_whatever_their_links_answer() {
         sh.refuse_links.0.store(code, AtomicOrdering::Release);
         let flushed = db.flush();
         assert_eq!(asked() > 0, code != 0, "premise, {what}");
+        flushed.unwrap_or_else(|e| panic!("{what}: {e}"));
         if code == libc::EIO {
-            flushed.expect_err("a failed link told");
             assert!(db.levels().0 >= 4, "{what}: {:?}", db.levels());
             assert_eq!(live(&db), named(&d, false), "{what}");
             let before = asked();
             db.with_maint(|m| {
                 let _op = m.op();
-                assert!(!m.join_ranges()?, "{what}: joined");
+                assert!(!m.join_ranges(true)?, "{what}: joined");
                 Ok(())
             })
             .unwrap();
             assert_eq!(asked(), before, "{what}: asked again at once");
             sh.refuse_links.0.store(0, AtomicOrdering::Release);
             db.flush().unwrap();
-        } else {
-            flushed.unwrap_or_else(|e| panic!("{what}: {e}"));
         }
         assert_eq!(live(&db), named(&d, false), "{what}");
         {

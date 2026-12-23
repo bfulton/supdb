@@ -344,18 +344,19 @@ impl Maint {
                 && !self.shared.zgate.is_raw()
                 && self.forms_uncovered();
             let base = self.opts.l0_trigger.max(1);
-            if self.opts.merge_chains()
+            let plans = self.opts.merge_chains()
                 && self.opts.compact()
-                && (reads || writes || self.range_behind(base.saturating_mul(2)))
-            {
+                && (reads || writes || self.range_behind(base.saturating_mul(2)));
+            if plans {
                 self.merge_why.1 = true;
                 done = self.plan_merges(base);
                 self.merge_why.1 = false;
                 SealCounts::add(&self.shared.seal_counts.plans, 1);
                 self.plan_made();
             }
-            if done.is_ok() {
-                done = self.join_ranges().map(|_| ());
+            // Behind every merge that is due.
+            if done.is_ok() && (plans || !self.range_behind(base)) {
+                done = self.join_ranges(false).map(|_| ());
             }
         }
         // A merge landed with no plan after it, or one that failed: the
@@ -2104,7 +2105,7 @@ impl Maint {
         self.refused_due = None;
         if self.opts.compact() {
             self.maybe_compact()?;
-            self.join_ranges()?;
+            self.join_ranges(false)?;
         }
         self.chain_life = self.scan_life();
         SealCounts::add(&self.shared.seal_counts.plans, 1);
@@ -2256,7 +2257,7 @@ impl Maint {
         // And its small neighbours joined, a step at a time while each
         // leaves fewer partitions than it found.
         let mut parts = usize::MAX;
-        while self.join_ranges()? {
+        while self.join_ranges(true)? {
             self.join_compact()?;
             let now = self.segs().iter().filter(|s| s.level > 0).count();
             if now >= parts {

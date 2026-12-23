@@ -3694,3 +3694,101 @@ fn the_merge_over_a_piece_below_its_fence_holds_at_each_crash_window() {
     }
     let _ = std::fs::remove_dir_all(&s.d);
 }
+
+/// A store at rest merges nothing, whatever its files weigh beside its keys
+/// and values: a join leaves fewer partitions than it takes, so the joins
+/// a landing starts end.
+#[test]
+fn a_store_at_rest_is_joined_by_nothing() {
+    for (key, value, n, pb) in [
+        (4usize, 0usize, 400_000u64, 1usize << 20),
+        (4, 1, 400_000, 1 << 20),
+        (8, 0, 200_000, 1 << 20),
+        (60, 0, 60_000, 1 << 20),
+        (16, 8, 100_000, 256 << 10),
+        (4, 900, 6_000, 256 << 10),
+    ] {
+        let what = format!("keys of {key}, values of {value}");
+        let d = scratch(&format!("join-rest-{key}-{value}"));
+        let opts = Options {
+            partition_bytes: Some(pb),
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        let v = vec![b'v'; value];
+        let name = |i: u64| {
+            let mut k = ((i * 7_919 % n) as u32 * 7).to_be_bytes().to_vec();
+            k.resize(key, b'k');
+            k
+        };
+        for i in 0..n {
+            db.append(&name(i), &v);
+            if i % 1_000 == 999 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let parts = db.levels().0;
+        assert!(parts >= 4, "premise, {what}: {parts} partitions");
+        // A flush of one key merges the range it is of.
+        let before = db.seal_waits().merges;
+        db.append(&name(0), &v);
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let merged = db.seal_waits().merges - before;
+        assert!(merged <= 1, "{what}: {merged} merges of a flush of a key");
+        // And a seal, with every turn of the segment work after it.
+        db.append(&name(1), &v);
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        let before = db.seal_waits().merges;
+        for _ in 0..20 {
+            db.commit().unwrap();
+            db.settle().unwrap();
+        }
+        let merged = db.seal_waits().merges - before;
+        assert_eq!(merged, 0, "{what}: merges of a store at rest");
+        assert!(db.levels().0 <= parts, "{what}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// An ascending load over a small store is promoted alone, whichever way
+/// its tables reach their files: the seals of a young store are of a tenth
+/// of it, and no join takes what they land beside, nor the last partition,
+/// whose lower fence the pieces of the load are cut at.
+#[test]
+fn an_ordered_load_over_a_small_store_is_joined_by_no_merge() {
+    for direct in [true, false] {
+        let mut wrote = Vec::new();
+        for join in [false, true] {
+            let d = scratch(&format!("join-young-{direct}-{join}"));
+            let opts = Options {
+                direct_ingest: direct,
+                join_partitions: join,
+                memory_budget: Some(4 << 30),
+                ..Options::default()
+            };
+            let mut db = Db::create(&d, opts).unwrap();
+            for i in 0..2_000_000u32 {
+                db.append(format!("key-{i:012}").as_bytes(), &[b'v'; 100]);
+                if i % 1_000 == 999 {
+                    db.commit().unwrap();
+                }
+                if i == 39_999 {
+                    db.flush().unwrap();
+                }
+            }
+            db.flush().unwrap();
+            db.settle().unwrap();
+            wrote.push((db.seal_waits().merges, db.levels()));
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        assert_eq!(wrote[0].0, 0, "premise, direct {direct}: {wrote:?}");
+        assert_eq!(wrote[1], wrote[0], "direct {direct}");
+    }
+}
