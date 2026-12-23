@@ -6888,8 +6888,9 @@ pub(crate) fn drop_pages_but(path: impl AsRef<Path>, head: u64, from: u64) -> Re
     let len = f.len()?;
     // A range that ends or begins inside a folio, the run of pages the
     // cache holds as one, leaves the folio whole, and a folio is aligned to
-    // its own size: where the count finds pages held, the range is taken to
-    // wider boundaries, and the file whole at the last.
+    // its own size: where the count finds pages held once they are written
+    // back, the range is taken to wider boundaries, and the file whole at
+    // the last.
     let steps = [f.block(), 128 << 10, 2 << 20, u64::MAX];
     let parts = |step: u64| {
         let (upto, from) = match head {
@@ -6902,8 +6903,9 @@ pub(crate) fn drop_pages_but(path: impl AsRef<Path>, head: u64, from: u64) -> Re
             false => [Some((0, upto.min(len))), (from < len).then_some((from, 0))],
         }
     };
+    let twice = steps.into_iter().flat_map(|s| [s, s]);
     let whole = std::iter::repeat_n(u64::MAX, DROP_ASKS as usize);
-    for step in steps.into_iter().chain(whole) {
+    for step in twice.chain(whole) {
         let mut out = true;
         for (at, n) in parts(step).into_iter().flatten() {
             f.drop_range(at, n);
@@ -8748,6 +8750,45 @@ pub(crate) mod tests {
     #[cfg(feature = "cipher")]
     fn put(path: &Path, bytes: &[u8]) {
         create(path).unwrap().write_all(bytes).unwrap();
+    }
+
+    /// A range given back of a file whose rest a sync covered leaves the
+    /// rest, dirty as it was, and none of its own: at a place inside a folio
+    /// too, which the kernel keeps whole for an ask that ends in it (on a
+    /// filesystem that makes any: the count of a bare ask says).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_range_is_given_back_whole_and_the_rest_left_where_it_can_be() {
+        let d = dir("range-back");
+        let p = d.join("f");
+        const LEN: u64 = 6 << 20;
+        // Written a page at a time, each its own folio, and dirty.
+        let mut f = std::fs::File::create(&p).unwrap();
+        for i in 0..(LEN / 4096) {
+            use std::io::Write as _;
+            f.write_all(&[i as u8; 4096]).unwrap();
+        }
+        let at = LEN - 3 * 4096;
+        assert!(!drop_pages_but(&p, 4096, at + 5).unwrap(), "given back");
+        let g = open(&p).unwrap();
+        assert_eq!(g.cached_pages(at, 0), Some(0), "the range");
+        assert_eq!(g.cached_pages(0, 4096), Some(0), "the head");
+        let left = g.cached_pages(4096, at - 4096).unwrap();
+        assert!(left * 4096 > LEN / 2, "the rest is left: {left} pages");
+        // Written at once, in what folios the filesystem makes.
+        for from in [LEN - 5 * 4096 + 9, LEN / 2 + 4096 * 3, 4096 * 2] {
+            std::fs::write(&p, vec![7; LEN as usize]).unwrap();
+            f = std::fs::File::open(&p).unwrap();
+            f.sync_all().unwrap();
+            assert!(
+                !drop_pages_but(&p, 4096, from).unwrap(),
+                "{from}: given back"
+            );
+            let g = open(&p).unwrap();
+            assert_eq!(g.cached_pages(from - from % 4096, 0), Some(0), "{from}");
+            assert_eq!(g.cached_pages(0, 4096), Some(0), "{from}: the head");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// A file whose pages something maps is copied to a new one for an open

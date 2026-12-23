@@ -1099,10 +1099,11 @@ impl Db {
     /// and the open replays the log that holds their writes and recovers a
     /// run's from its temp name.
     ///
-    /// The manifest's slots, the log and the runs are read from the device,
-    /// since the page cache keeps what a failed write to the device lost:
-    /// the open gives their pages back before it reads them, which waits for
-    /// those a killed process left to be written. A file whose pages the
+    /// The manifest's slots, and what the log and the runs do not say a sync
+    /// had covered, are read from the device, since the page cache keeps what
+    /// a failed write to the device lost: the open gives those pages back
+    /// before it reads them, which waits for those a killed process left to
+    /// be written. A file whose pages the
     /// kernel keeps all the same, another process having it mapped or the
     /// system giving no such advice, is read as it is and copied to a new
     /// file under its name once the open has decided, which takes its size in

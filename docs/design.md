@@ -532,9 +532,9 @@ version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses, every file
 left as found. Then it removes what the manifest does not name, and replays
 log and runs as one history past the manifest's sequence, under a cipher
-from the place the slot names. It reads them from the device, since the page
-cache keeps what a failed writeback lost, and under `SyncPolicy::Always`
-syncs them.
+from the place the slot names. What they do not say was synced it reads from
+the device, since the page cache keeps what a failed writeback lost, and
+under `SyncPolicy::Always` syncs.
 
 A commit that returns `Err` has committed none of its batch, unless what
 failed is a sync, after which what the device holds is not known. Such a

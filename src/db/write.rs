@@ -637,16 +637,16 @@ impl Db {
         Ok(())
     }
 
-    /// Every file of `dir` whose bytes an open trusts because it reads them,
+    /// The files of `dir` whose bytes an open trusts because it reads them,
     /// and syncs or builds on, read from the device from here
-    /// (`vault::drop_pages`): the manifest's slots, the log's files, the runs
-    /// of ordered ingest, the ranges an open noted and, in the clear, the
-    /// segments' ordered indexes, which are written unsynced
+    /// (`vault::drop_pages`): the log's files, the runs of ordered ingest,
+    /// the ranges an open noted and, in the clear, the segments' ordered
+    /// indexes, which are written unsynced
     /// (`Options::ord_durable`) and held to their checksum once, where the
     /// open maps them. A sync or a writeback of any may have failed in a life
-    /// before this one. The names of those whose pages the kernel keeps, for
-    /// the open to copy once it has decided (`Db::copy_held`): a guard whose
-    /// file is not there by the name it gives back.
+    /// before this one. Those whose pages the kernel keeps are added to `kept`,
+    /// for the open to copy once it has decided (`Db::copy_held`): a guard
+    /// whose file is not there by the name it gives back.
     ///
     /// A segment a slot names is none of them: it was named once its fsync
     /// had returned, and one named before (`Options::manifest_pending`) is

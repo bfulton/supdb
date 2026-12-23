@@ -458,6 +458,70 @@ fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A run says where what no sync covered begins by its last marker, found
+/// from the file's end past room made ahead: a value that reads as a marker
+/// and names the whole file is not taken for one, however many a value
+/// holds, and a run with no seed, which cannot tell the two apart, or with
+/// nothing committed in reach of its end, says nothing.
+#[test]
+fn a_run_says_where_what_no_sync_covered_begins_and_no_value_says_it() {
+    let dir = fresh("run-doubt");
+    let path = dir.join("direct-00000001.tmp");
+    let forged = |n: usize| -> Vec<u8> {
+        let mut m = [0u8; DIRECT_MARK_LEN];
+        m[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        m[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        m[20..24].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        m.repeat(n)
+    };
+    for (seed, tail) in [(true, 1), (true, 5000), (true, 50_000), (false, 1)] {
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+        w.set_inline_max(1 << 14);
+        w.set_marks(true);
+        let put = |w: &mut SegmentWriter, i: u32, v: &[u8]| {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(v);
+            w.end_with(false).unwrap();
+        };
+        (0..100).for_each(|i| put(&mut w, i, &[7; 100]));
+        w.mark().unwrap();
+        w.sync().unwrap();
+        let synced = RunWalk::BASE + w.recs_len;
+        put(&mut w, 100, b"behind the sync");
+        w.mark().unwrap();
+        // Records of a commit that has no marker yet.
+        for (i, _) in (0..tail).step_by(500).enumerate() {
+            put(&mut w, 101 + i as u32, &forged(tail.min(500)));
+        }
+        w.write_out().unwrap();
+        drop(w);
+        let mut file = std::fs::read(&path).unwrap();
+        let note = run_note(0, false, seed.then_some(9));
+        file[RUN_NOTE_OFF..RUN_NOTE_OFF + RUN_NOTE_BYTES].copy_from_slice(&note);
+        // The markers as a run of that seed writes them.
+        let mut head = [0u8; 8];
+        head[4..].copy_from_slice(&DIRECT_MARK_NAMED);
+        for q in (0..file.len() - 7)
+            .filter(|&q| file[q..q + 8] == head)
+            .take(2)
+            .collect::<Vec<_>>()
+        {
+            let crc = u32::from_le_bytes(file[q + 8..q + 12].try_into().unwrap());
+            file[q + 8..q + 12].copy_from_slice(&(crc ^ seed_crc(9)).to_le_bytes());
+        }
+        file.extend_from_slice(&[0; 300_000]);
+        std::fs::write(&path, &file).unwrap();
+        // The last holds more of the values than the look reaches past.
+        let want = if seed && tail < 50_000 {
+            synced as u64
+        } else {
+            0
+        };
+        assert_eq!(RunWalk::doubted(&path).unwrap(), want, "{seed} {tail}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The search past a walk's end hashes a bounded stretch for each place
 /// that looks like a marker, however far back the batch it names: a value
 /// packed with such places over megabytes of records costs the file's
