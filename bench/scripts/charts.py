@@ -15,13 +15,13 @@ FASTER is not drawn, nor any arm not named here; `bench cells` counts every
 comparator a row holds.
 
 Arms: supdb, lmdb, rocksdb-tuned are the durable three; supdb-ingest,
-lmdb-nosync, rocksdb-tuned-nosync the buffered three (a row whose buffered
+lmdb-nosync-writemap, rocksdb-tuned-nosync the buffered three (a row whose buffered
 RocksDB is the untuned rocksdb-nosync is drawn without it). A row without one of them
 leaves its lines out. The set is made for a full row with
 `--companion` a quick row, both of those six arms on an otherwise idle
 machine, the quick one first:
 
-    A=supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync,rocksdb-tuned-nosync
+    A=supdb,lmdb,rocksdb-tuned,supdb-ingest,lmdb-nosync-writemap,rocksdb-tuned-nosync
     bench run --scale quick --arms $A --out OUT
     bench run --scale full --top 3000000 --arms $A --out OUT
 
@@ -89,15 +89,15 @@ def median_ci(vals, conf=0.95):
 # ---------------------------------------------------------------- the row
 
 # Each engine and guarantee is drawn from one arm: the first of its
-# candidates the row holds -- the roster's (LMDB as it opens, which in
-# memory is how its documentation configures it; RocksDB tuned in both
-# groups), then a bounded row's LMDB with its readahead off.
+# candidates the row holds -- the roster's, then a bounded row's LMDB with
+# its readahead off, and the buffered LMDB of a row from before it wrote
+# through its map.
 SLOTS = {
     ("supdb", "durable"): ["supdb"],
     ("LMDB", "durable"): ["lmdb", "lmdb-nordahead"],
     ("RocksDB", "durable"): ["rocksdb-tuned"],
     ("supdb", "buffered"): ["supdb-ingest"],
-    ("LMDB", "buffered"): ["lmdb-nosync"],
+    ("LMDB", "buffered"): ["lmdb-nosync-writemap", "lmdb-nosync"],
     ("RocksDB", "buffered"): ["rocksdb-tuned-nosync"],
 }
 # A row whose only buffered RocksDB arm is RocksDB as it ships is drawn
@@ -107,7 +107,8 @@ ARM_TEXT = {
     "lmdb": "LMDB as it opens by default",
     "lmdb-nordahead": "LMDB with readahead off",
     "lmdb-nosync": "LMDB nosync",
-    "rocksdb-tuned": "RocksDB tuned (256 MB block cache, Bloom filters, bulk-load write buffers)",
+    "lmdb-nosync-writemap": "LMDB nosync, writing through its map",
+    "rocksdb-tuned": "RocksDB tuned (bench/ARMS.md)",
     "rocksdb-tuned-nosync": "RocksDB with the same tuning, nosync",
     "rocksdb-nosync": "RocksDB nosync as it ships (untuned)",
 }

@@ -13700,7 +13700,7 @@ mod tests {
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         plan.passes = Passes::parse("load,mixes,scan-mixed,mixes-scrambled,lag").unwrap();
         #[allow(unused_mut)]
-        let mut arms = vec!["supdb", "lmdb-nosync"];
+        let mut arms = vec!["supdb", "lmdb-nosync-writemap"];
         #[cfg(faster)]
         arms.push("faster");
         for arm in arms {
@@ -13806,7 +13806,7 @@ mod tests {
         let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
         let payload = Payload::new(plan.value_size, plan.compress, 0xE2);
         plan.passes = Passes::parse("load,lag").unwrap();
-        for arm in ["supdb", "lmdb-nosync"] {
+        for arm in ["supdb", "lmdb-nosync-writemap"] {
             let one = one_pass(arm, &root.join(arm), 2_000, 1, &plan, &payload, None).unwrap();
             // Off Linux there is no `/proc` to read what a hold kept from.
             if !cfg!(target_os = "linux") {

@@ -27,7 +27,15 @@ scattered ones at ten thousand keys, in every round of two sittings, and
 2.81x and split at a hundred thousand (`bench ab --arms
 rocksdb-tuned,rocksdb-tuned-smallbuffers --size N --passes
 mixes,mixes-scrambled`, at `92e93ad8`). The buffered arm's are paired apart,
-its `sync` writing no log: `rocksdb-tuned-nosync-smallbuffers` prices them.
+its `sync` writing no log: small buffers over RocksDB's own, at ten
+thousand, a hundred thousand and a million keys, load in order 0.92x-0.98x,
+1.27x-1.30x and 1.20x-1.54x and shuffled 1.17x-1.23x, 1.76x-1.97x and
+1.87x-1.98x, update beside a reader 1.42x-2.22x and read beside that writer
+0.37x-0.80x, run mix E at 4.6x-4.8x, 2.0x-5.2x and 0.67x-0.76x, and scan
+level at the first and 0.70x-0.89x above it (`bench/scripts/pair.sh
+rocksdb-tuned-nosync rocksdb-tuned-nosync-smallbuffers SIZE --passes
+load,read,read-threaded,scan,mixes,beside`, `--reps 5`, `5` and `3`, at
+`90c9c0a5c`).
 
 **Level 0 and the level sizes**, of the arms of small buffers. At three
 million keys, ordered and shuffled loads of both arms, six rounds a sitting,
@@ -51,14 +59,15 @@ buffered, so the tuned arm keeps four (`bench/scripts/pair.sh rocksdb-tuned
 rocksdb-tuned-l0eight 3000000 --passes load,read,read-threaded,scan,mixes`,
 at `92e93ad8`).
 
-**The pin of level 0's index and filter blocks.** With it over without:
-RocksDB's single-threaded point reads 1.08x, its threaded reads 1.19x-1.27x
-and the mixes B, C and D 1.10x-1.17x, its ordered and shuffled loads
-0.93x-0.94x in one sitting and level in the other (`bench run --scale quick
---reps 1 --passes load,read,read-threaded,mixes --arms
-rocksdb-tuned,rocksdb-tuned-nosync` against the same with
-`SUPDB_ROCKS_NOPIN=1`, six alternated rounds in each of two sittings, at
-`f9449a3c`). `rocksdb-tuned-nopin` is the arm without it.
+**The pin of level 0's index and filter blocks.** With it over without: at a
+hundred thousand and a million keys, two sittings each, reads on three
+threads 1.22x-1.45x at the first and 1.18x-1.41x at the second, on two
+1.09x-1.54x and 0.99x-1.23x, and mixes B, C and D 1.06x-1.22x at the first.
+It costs at a million: scans 0.68x and 0.89x, the ordered load 0.88x and
+0.98x and mix A 0.86x and 0.87x (`bench/scripts/pair.sh rocksdb-tuned
+rocksdb-tuned-nopin SIZE --passes load,read,read-threaded,scan,mixes`,
+`--reps 5` and `3`, at `90c9c0a5c`). The arm keeps it for the reads, and
+`rocksdb-tuned-nopin` is the arm without it.
 
 **Blocks of 16 KiB** over 4 KiB, at a hundred thousand and a million keys:
 reads on two threads 1.03x-1.22x in every sitting, scans 0.95x-1.47x and
@@ -95,7 +104,18 @@ and 1.06x at a million. One kept over four, durable, reads level: 1.02x and
 0.99x twice and 1.01x and 1.02x at a million, and YCSB's workloads split
 between the sittings (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-ARM
 SIZE --passes load`, with `norecyclelog` and `recycle1`, at `0dcba0bae`,
-whose `rocksdb-tuned` keeps four). So the arm keeps one.
+whose `rocksdb-tuned` keeps four). So the arm keeps one. None kept over that
+one, at a million keys, durable: YCSB's A 0.76x and 0.69x, B 0.77x and
+0.79x, D 0.54x and 0.61x, E 0.84x and 0.81x and F 0.58x and 0.55x, C level,
+and the loads 0.96x and 0.89x in order and 1.03x and 0.99x shuffled
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-norecyclelog 1000000
+--passes load,ycsb --reps 4`, at `90c9c0a5c`). The buffered arm keeps none,
+since it writes no log: with one kept a load writes one, 2.02 bytes a byte
+against 1.00 at a hundred thousand keys and 1.54 against 0.99 at a million,
+and its rates are 1.07x-1.11x in order and 1.00x-1.08x shuffled at the first
+and 0.93x-1.01x and 0.97x-1.03x at the second (`bench/scripts/pair.sh
+rocksdb-tuned-nosync rocksdb-tuned-nosync-recycle1 SIZE --passes load`,
+`--reps 9` and `7`, at `90c9c0a5c`).
 
 **HyperClockCache** over the LRU cache, sized by itself: points 1.14x-1.36x
 on two and three threads in every sitting, both guarantees, at a hundred

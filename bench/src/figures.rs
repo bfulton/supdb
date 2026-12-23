@@ -48,7 +48,7 @@ fn style(arm: &str) -> (&'static str, &'static str) {
         "supdb" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes" | "supdb-heldpart" => {
             (BLUE, "")
         }
-        "lmdb" | "lmdb-nosync" | "lmdb-nordahead" => (ORANGE, "7,3"),
+        "lmdb" | "lmdb-nosync" | "lmdb-nosync-writemap" | "lmdb-nordahead" => (ORANGE, "7,3"),
         "lmdb-writemap" => (ORANGE, "1,3"),
         "rocksdb-tuned" | "rocksdb-tuned-nosync" | "rocksdb-nosync" => (GREEN, "2,3"),
         "rocksdb-tuned-lz4" => (GREEN, "7,3,2,3"),
@@ -56,6 +56,7 @@ fn style(arm: &str) -> (&'static str, &'static str) {
         "rocksdb-tuned-lz4-block4k" => (GREEN, "1,3"),
         "rocksdb-plain" => (GREEN, "7,3"),
         "faster" => (MAGENTA, "7,3"),
+        "faster-readcache" => (MAGENTA, "2,3"),
         _ => (GREY, "2,3"),
     }
 }
@@ -85,6 +86,7 @@ fn pretty(arm: &str) -> &'static str {
         "lmdb" => "LMDB",
         "lmdb-nordahead" => "LMDB (no readahead)",
         "lmdb-nosync" => "LMDB (nosync)",
+        "lmdb-nosync-writemap" => "LMDB (nosync, writemap)",
         "rocksdb-tuned" => "RocksDB",
         "rocksdb-tuned-nosync" => "RocksDB (nosync)",
         "rocksdb-tuned-lz4" => "RocksDB (LZ4)",
@@ -95,6 +97,7 @@ fn pretty(arm: &str) -> &'static str {
         "lmdb-writemap" => "LMDB (writemap)",
         "rocksdb-nosync" => "RocksDB (untuned, nosync)",
         "faster" => "FASTER",
+        "faster-readcache" => "FASTER (read cache)",
         _ => "?",
     }
 }

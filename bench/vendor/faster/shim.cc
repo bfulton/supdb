@@ -36,14 +36,47 @@
 //   `sync` takes a full checkpoint, index and log. FASTER writes with
 //   `O_DIRECT` and asks the device for no flush, so what a drive holds in
 //   a volatile cache is its own.
+// - Its index, its log's pages and its overflow buckets are on pages of
+//   2 MiB, as Supdb's shared table is: FASTER takes each from `aligned_alloc`
+//   and asks for no such page, so the call is named here and a block of
+//   2 MiB or more is aligned to one and advised (`fkv_huge_pages`).
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include <sys/mman.h>
+
+static constexpr size_t kHugePage = 2u << 20;
+/// Whether blocks taken from here on are advised: the last call's word, for
+/// every store of the process.
+static std::atomic<bool> huge_pages{ true };
+
+/// `aligned_alloc`, a block of a huge page or more on huge pages. Freed by
+/// `free`, as the other is. Out of line and declared to hand out fresh
+/// memory, which the compiler knows of the other: FASTER makes a page of 64
+/// MiB of buckets where it is allocated (`FixedPageArray::AddPage`), and in
+/// memory another pointer might reach the compiler makes it on the stack
+/// first.
+__attribute__((noinline, malloc, alloc_align(1), alloc_size(2)))
+static void* aligned_alloc_paged(size_t alignment, size_t size) {
+  if (size < kHugePage || !huge_pages.load(std::memory_order_relaxed)) {
+    return ::aligned_alloc(alignment, size);
+  }
+  const size_t whole = (size + kHugePage - 1) / kHugePage * kHugePage;
+  void* p = ::aligned_alloc(alignment < kHugePage ? kHugePage : alignment, whole);
+  // Refused where the kernel has no such pages: the block is as good.
+  if (p != nullptr) ::madvise(p, whole, MADV_HUGEPAGE);
+  return p;
+}
+
+// FASTER's own headers name the call after this: `core::aligned_alloc`, and
+// the global one it makes.
+#define aligned_alloc aligned_alloc_paged
 #include "core/faster.h"
 #include "device/file_system_disk.h"
 
@@ -290,6 +323,9 @@ extern "C" {
 /// it. `cache_bytes` more hold FASTER's read cache, the records last read
 /// from the device, in pages as the log's; with none it is off, FASTER's
 /// default. Null on failure.
+/// Whether the blocks FASTER takes from here on are advised onto huge pages.
+void fkv_huge_pages(int on) { huge_pages.store(on != 0, std::memory_order_relaxed); }
+
 void* fkv_open(const char* dir, uint64_t table_size, uint64_t log_bytes,
                double mutable_fraction, int pre_allocate, uint64_t cache_bytes) {
   try {

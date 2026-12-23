@@ -1077,6 +1077,9 @@ fn absent(rows: &[Row]) -> Result<Option<String>, String> {
         }
         out.push(match arm {
             "rocksdb-plain" => "RocksDB's PlainTable".to_string(),
+            "lmdb-nosync-writemap" => {
+                "LMDB's writable map where commits are not synced".to_string()
+            }
             a => return Err(format!("the README has no words for the comparator {a}")),
         });
     }

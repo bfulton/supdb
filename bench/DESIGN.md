@@ -402,9 +402,9 @@ otherwise pick, and every comparison is of one guarantee.
 
 | guarantee | a commit survives | supdb | comparators |
 |---|---|---|---|
-| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4`, `rocksdb-tuned-lz4-block4k` |
-| buffered | its process's death | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync`, `rocksdb-tuned-nosync-smallbuffers` |
-| in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster` |
+| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-tuned-lz4`, `rocksdb-tuned-lz4-block4k` |
+| buffered | its process's death | `supdb-ingest` | `lmdb-nosync-writemap`, `rocksdb-tuned-nosync`, `rocksdb-tuned-nosync-smallbuffers` |
+| in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster`; bounded: `faster-readcache` |
 
 [`ARMS.md`](ARMS.md) has each arm's configuration, the reason or the
 measurement behind each setting, what each engine verifies, and the arms that
@@ -420,16 +420,18 @@ cell in those workloads. Block checksums are matched downward, since LMDB has
 none: every arm that can leave them off at a read does.
 
 **A comparator runs one stated configuration**, the same in both groups but
-for the sync and what only a sync makes worth doing. LMDB runs as it opens, and loads in order with `MDB_APPEND`.
+for the sync and what a sync decides. LMDB runs as it opens, writing through
+its map where commits are not synced, and loads in order with `MDB_APPEND`.
 RocksDB runs at its defaults except where its own tuning guide, or a pairing
 in the suite's shape, says it does better. Where one setting serves its
 loads and another its reads, as its write buffers' size does, an arm beside
 it in the row runs the other. FASTER runs at its own benchmark's index and a
 log of four times the records, more than its benchmark's 2.9, and under a
-bound its index, its overflow and its log divide it. Every engine is asked
+bound its index, its overflow and its log divide it, with an arm beside it
+that gives a third of the log's memory to its read cache. Every engine is asked
 one operation at a time on each thread, so FASTER's asynchronous reads of the
-device are waited for one by one. Its read cache and its log compaction are
-off, as it ships them, and F2 is not run.
+device are waited for one by one. `faster`'s read cache and log compaction
+are off, as it ships them, and F2 is not run.
 `rocksdb-plain` is RocksDB's own form for a store that is all in memory,
 PlainTable files. `lmdb` alone stands for LMDB there.
 
@@ -503,12 +505,12 @@ The roster is the default, the options whose difference is what a read past
 the page cache costs (`supdb-nocache`, `supdb-cache256tofit`,
 `supdb-noadvice`), the raw form alone (`supdb-nozpages`), LMDB with its
 readahead off, which its documentation says may help a store larger than
-memory,
-RocksDB tuned, with and without LZ4, and FASTER beside `supdb-heldpart`. It
-runs under 1.25 GiB at three and ten million keys, and under 1 GiB at ten
-million: under the first LMDB's file at ten million keys is at the edge of
-fitting, where a few megabytes move its rates by half, and under the second
-it is clearly out of core.
+memory, RocksDB tuned, with write buffers sized to the store, and with LZ4
+under blocks of 16 and 4 KiB, and FASTER with and without its read cache
+beside `supdb-heldpart`. It runs under 1.25 GiB at three and ten
+million keys, and under 1 GiB at ten million: under the first LMDB's file at
+ten million keys is at the edge of fitting, where a few megabytes move its
+rates by half, and under the second it is clearly out of core.
 
 Where the store is many times its bound, the full rewrite's burst runs at the
 merges' pace ([Acceptable losses](#acceptable-losses)).
@@ -1124,9 +1126,9 @@ size: a bar hides the knee, and the knee is the finding.
   nothing in is level.
 - The README's counts, and the shares `bench cells` prints, are against the
   arms that stand for their engine (`cells::stands_for_engine`). An arm that
-  prices one setting of a comparator, as `rocksdb-tuned-smallbuffers` and
-  `rocksdb-tuned-lz4-block4k` do, is in the roster as a price: `bench cells`
-  reads it a line of its own and no count holds it.
+  prices one setting of a comparator, as `rocksdb-tuned-smallbuffers`,
+  `rocksdb-tuned-lz4-block4k` and `faster-readcache` do, is in the roster as
+  a price: `bench cells` reads it a line of its own and no count holds it.
 - A figure is a comparison: in the memory guarantee, whose two arms do
   not run the same workloads, a cell one arm has alone is drawn nowhere.
 - One typeface, two sizes. Black on white. A palette that reads in
@@ -1158,7 +1160,12 @@ is of one machine and one sitting. Its mixes are YCSB's own workloads
 ![Supdb, LMDB and RocksDB over the ladder, every commit durable](../docs/figures/full/latest/full-overview.svg)
 
 The same panels over random ids, from the newest such row of theirs, drawn
-into `latest-ids/`:
+into `latest-ids/`. A picture is of its row's commit, and the two are of
+different ones: the ids row's RocksDB had four write buffers of 128 MiB and
+no flush after a load, so up to a million keys its reads are of its memtable
+and its open after a crash replays the whole load, where the numbered row's
+had buffers sized to the store and flushed. What differs between the
+pictures' RocksDB panels is that before it is the keys:
 
 ![Supdb, LMDB and RocksDB over the ladder of random ids, every commit durable](../docs/figures/full/latest-ids/full-overview.svg)
 

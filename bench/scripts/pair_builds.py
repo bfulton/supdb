@@ -28,7 +28,7 @@ def row(binary, size, options, env):
         ran = subprocess.run(cmd, env=env, capture_output=True, text=True)
         if ran.returncode != 0:
             sys.exit(f"pair_builds: {binary} exited {ran.returncode}\n{ran.stderr[-2000:]}")
-        rows = glob.glob(f"{out}/quick/*.json")
+        rows = glob.glob(f"{out}/**/quick/*.json", recursive=True)
         if len(rows) != 1:
             sys.exit(f"pair_builds: {binary} left {len(rows)} rows")
         measured = json.load(open(rows[0]))["measurements"]

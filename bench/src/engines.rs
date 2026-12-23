@@ -19,8 +19,8 @@
 //!     and fails it if two differ on durability, checksums, reading their own
 //!     writes, ordered scans or reopening, but for the gaps `ALLOWED_GAPS`
 //!     names by arm and axis. `supdb` and `lmdb` sync each commit;
-//!     `supdb-ingest` and `lmdb-nosync` do not. Checksums are matched downward,
-//!     since LMDB has none to turn on. `transactions` is reported and not
+//!     `supdb-ingest` and `lmdb-nosync-writemap` do not. Checksums are matched
+//!     downward, since LMDB has none to turn on. `transactions` is reported and not
 //!     matched: a batch is atomic in every arm but FASTER's and those whose
 //!     handles write a key at a time.
 
@@ -7688,7 +7688,7 @@ enum Tuned {
 
 /// The arms that price one setting of the tuned RocksDB: the arm, the one
 /// it differs from, and the setting it moves. The rosters hold
-/// `-smallbuffers` in core and `rocksdb-tuned-lz4-block4k` under a bound.
+/// `-smallbuffers` everywhere and `rocksdb-tuned-lz4-block4k` under a bound.
 const ROCKS_PRICED: [(&str, Tuned, Moved); 22] = [
     (
         "rocksdb-tuned-smallbuffers",
@@ -8851,12 +8851,13 @@ impl Lmdb {
         Lmdb::with_flags(path, map_gb, true, heed::EnvFlags::empty())
     }
 
-    /// Matched to Supdb's default: a commit that does not reach the device.
+    /// The durable arm with commits that do not reach the device, and
+    /// nothing else moved: what `lmdb-nosync-writemap` is paired against.
     pub fn create_nosync(path: &Path, map_gb: usize) -> Res<Lmdb> {
         Lmdb::with_flags(path, map_gb, false, heed::EnvFlags::empty())
     }
 
-    /// The buffered arm writing through its map, as LMDB's own report of
+    /// The buffered group's LMDB: `lmdb-nosync` writing through its map, as LMDB's own report of
     /// stores in memory runs it: a commit clears the pages' marks and
     /// copies none to the file. After a power failure the file may be
     /// neither the store before a commit nor after it, as without a sync it
@@ -9454,6 +9455,7 @@ mod faster_ffi {
             pre_allocate: c_int,
             cache_bytes: u64,
         ) -> *mut c_void;
+        pub fn fkv_huge_pages(on: c_int);
         pub fn fkv_close(h: *mut c_void);
         pub fn fkv_start_session(h: *mut c_void);
         pub fn fkv_stop_session(h: *mut c_void);
@@ -9501,11 +9503,25 @@ mod faster_ffi {
 /// in-memory scales run stays in memory. A `sync` is a fold-over checkpoint,
 /// which makes every record then in the log read-only: the first update of
 /// a key after it is a copy to the tail, and the later ones are in place.
+/// Both are on pages of 2 MiB, which FASTER does not ask for and a pairing
+/// reads it faster on (`ARMS.md`).
 #[cfg(faster)]
 pub struct Faster {
     h: FasterHandle,
     path: PathBuf,
-    read_cache: bool,
+    shape: FasterShape,
+}
+
+/// The one setting a FASTER arm is opened with away from `faster`'s.
+#[cfg(faster)]
+#[derive(Clone, Copy, PartialEq)]
+enum FasterShape {
+    /// None: `faster`.
+    Roster,
+    /// Its read cache, `faster-readcache`.
+    ReadCache,
+    /// The pages its allocator gives it, `faster-smallpages`.
+    SmallPages,
 }
 
 /// The store's handle, which every session's thread uses: FASTER's store is
@@ -9544,7 +9560,7 @@ thread_local! {
 #[cfg(faster)]
 impl Faster {
     pub fn create(path: &Path) -> Res<Faster> {
-        Faster::with_cache(path, false)
+        Faster::with(path, FasterShape::Roster)
     }
 
     /// `faster` with its read cache, which it ships off: under a bound a
@@ -9552,10 +9568,16 @@ impl Faster {
     /// from the device (`faster_cache_sizes`). In core no read is of the
     /// device, and the arm is `faster`.
     pub fn create_readcache(path: &Path) -> Res<Faster> {
-        Faster::with_cache(path, true)
+        Faster::with(path, FasterShape::ReadCache)
     }
 
-    fn with_cache(path: &Path, read_cache: bool) -> Res<Faster> {
+    /// `faster` with its index and its log on the pages the allocator gives
+    /// them, 4 KiB under the kernel's `madvise` policy, as FASTER ships.
+    pub fn create_smallpages(path: &Path) -> Res<Faster> {
+        Faster::with(path, FasterShape::SmallPages)
+    }
+
+    fn with(path: &Path, shape: FasterShape) -> Res<Faster> {
         std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         let keys = match sizing().keys {
             0 => 1 << 20,
@@ -9563,13 +9585,14 @@ impl Faster {
         };
         let mut sizes = faster_sizes(keys, sizing().bound)?;
         let mut cache = 0;
-        if read_cache && sizing().bound.is_some() {
+        if shape == FasterShape::ReadCache && sizing().bound.is_some() {
             (sizes, cache) = faster_cache_sizes(sizes)?;
         }
         let (table, log, mutable) = sizes;
         let dir =
             std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let whole = sizing().log_whole as std::os::raw::c_int;
+        unsafe { faster_ffi::fkv_huge_pages((shape != FasterShape::SmallPages).into()) };
         let h = unsafe { faster_ffi::fkv_open(dir.as_ptr(), table, log, mutable, whole, cache) };
         if h.is_null() {
             return Err(format!(
@@ -9581,7 +9604,7 @@ impl Faster {
         let f = Faster {
             h: FasterHandle(h),
             path: path.to_path_buf(),
-            read_cache,
+            shape,
         };
         if unsafe { faster_ffi::fkv_checkpoint_index(h) } != 0 {
             return Err("FASTER's index checkpoint failed".to_string());
@@ -9713,10 +9736,10 @@ impl Drop for FasterWriter {
 #[cfg(faster)]
 impl Engine for Faster {
     fn name(&self) -> &'static str {
-        if self.read_cache {
-            "faster-readcache"
-        } else {
-            "faster"
+        match self.shape {
+            FasterShape::Roster => "faster",
+            FasterShape::ReadCache => "faster-readcache",
+            FasterShape::SmallPages => "faster-smallpages",
         }
     }
     fn features(&self) -> Features {
@@ -10060,7 +10083,9 @@ use crate::row::Guarantee;
 /// configures it, with write buffers sized to the store, and on PlainTable
 /// files, the form its own documentation names for a store that fits in
 /// memory, which is in no bounded roster, where the store does not fit.
-/// LMDB's flag for one, `lmdb-writemap`, is opened by name (`ARMS.md`).
+/// LMDB's flag for one is the buffered arm's, where a pairing reads it
+/// faster, and `lmdb-writemap`, its durable form, is opened by name
+/// (`ARMS.md`).
 ///
 /// `faster` is last, and in the roster where it is built (`cfg(faster)`,
 /// Linux x86-64): the store a user would otherwise pick for point gets and
@@ -10086,7 +10111,7 @@ macro_rules! roster {
             "rocksdb-tuned-smallbuffers",
             "rocksdb-plain",
             "supdb-ingest",
-            "lmdb-nosync",
+            "lmdb-nosync-writemap",
             "rocksdb-tuned-nosync",
             "rocksdb-tuned-nosync-smallbuffers",
             $($also),*
@@ -10113,7 +10138,8 @@ pub const ARMS_EVERYWHERE: [&str; 17] = roster!("supdb-heldnoframes", "faster");
 /// comparators, LMDB with its readahead off,
 /// which LMDB's documentation says may help a store larger than memory, and
 /// RocksDB tuned, with its guide's blocks, which its scans
-/// want, with those under LZ4, and under LZ4 with the 4 KiB ones it ships,
+/// want, with write buffers sized to the store, which its shuffled load
+/// wants, with its guide's blocks under LZ4, and under LZ4 with the 4 KiB ones it ships,
 /// which its point reads want. The cache arm whose budget counts contents
 /// (`supdb-cache256`) ran here until a bound killed it: its budget is kept
 /// only where a scan builds a block, so the lag sweep's full rewrite
@@ -10132,8 +10158,9 @@ pub const ARMS_EVERYWHERE: [&str; 17] = roster!("supdb-heldnoframes", "faster");
 /// is made for, its tail in memory and the rest read from the device past
 /// the page cache, so its reads past the bound are a different engine's
 /// answer to the same question, with its index and the in-memory part of
-/// its log divided from the bound
-/// (`faster_sizes`). `--arms` overrides it as it does `ARMS`.
+/// its log divided from the bound (`faster_sizes`), and beside it with a
+/// third of that log's memory in its read cache, which reads skewed keys
+/// faster and the newest ones slower. `--arms` overrides it as it does `ARMS`.
 macro_rules! ooc_roster {
     ($($also:literal),*) => {
         [
@@ -10144,6 +10171,7 @@ macro_rules! ooc_roster {
             "supdb-nozpages",
             "lmdb-nordahead",
             "rocksdb-tuned",
+            "rocksdb-tuned-smallbuffers",
             "rocksdb-tuned-lz4",
             "rocksdb-tuned-lz4-block4k",
             $($also),*
@@ -10151,12 +10179,13 @@ macro_rules! ooc_roster {
     };
 }
 #[cfg(faster)]
-pub const OOC_ARMS: [&str; 11] = OOC_ARMS_EVERYWHERE;
+pub const OOC_ARMS: [&str; 13] = OOC_ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const OOC_ARMS: [&str; 9] = ooc_roster!();
+pub const OOC_ARMS: [&str; 10] = ooc_roster!();
 /// `OOC_ARMS` as a host that builds FASTER has it, as `ARMS_EVERYWHERE` is
 /// `ARMS`.
-pub const OOC_ARMS_EVERYWHERE: [&str; 11] = ooc_roster!("supdb-heldpart", "faster");
+pub const OOC_ARMS_EVERYWHERE: [&str; 13] =
+    ooc_roster!("supdb-heldpart", "faster", "faster-readcache");
 
 /// The stores encrypted at rest, each beside the plain store it is the
 /// encryption of: the engine under a cipher of the caller's
@@ -10458,7 +10487,8 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-heldfiles"
         | "proto-shared"
         | "faster"
-        | "faster-readcache" => Guarantee::Memory,
+        | "faster-readcache"
+        | "faster-smallpages" => Guarantee::Memory,
         _ => return None,
     })
 }
@@ -11647,6 +11677,8 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         "faster" => Box::new(Faster::create(dir)?),
         #[cfg(faster)]
         "faster-readcache" => Box::new(Faster::create_readcache(dir)?),
+        #[cfg(faster)]
+        "faster-smallpages" => Box::new(Faster::create_smallpages(dir)?),
         // The probe's live table shared by every writer thread, over a
         // read-only base (`proto::Shared`): what a shared live table
         // costs the threaded writers' mixes, beside FASTER's.
@@ -11655,7 +11687,7 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             n => n,
         })),
         #[cfg(not(faster))]
-        "faster" | "faster-readcache" => return Err(
+        "faster" | "faster-readcache" | "faster-smallpages" => return Err(
             "faster: FASTER's C++ store is built on Linux x86-64 alone, under the feature faster"
                 .into(),
         ),
@@ -11687,6 +11719,7 @@ const ALLOWED_GAPS: &[(&str, &[&str])] = &[
     ("rocksdb-plain", &["ordered_scan"]),
     ("faster", &["ordered_scan", "reopen_for_write"]),
     ("faster-readcache", &["ordered_scan", "reopen_for_write"]),
+    ("faster-smallpages", &["ordered_scan", "reopen_for_write"]),
     ("supdb-v0", &["reopen_for_write"]),
     ("supdb-v0held", &["reopen_for_write"]),
 ];
@@ -12404,7 +12437,7 @@ mod tests {
             "supdb-heldnoframes",
             // And the same store with its table the one writer's.
             "supdb-heldnoshare",
-            "lmdb-nosync",
+            "lmdb-nosync-writemap",
             "rocksdb-tuned-nosync",
         ] {
             let mut e = open(arm, &root.join(arm), 1).unwrap();
@@ -13640,10 +13673,13 @@ mod tests {
             assert_eq!(arm.contains("-nosync-"), !sync, "{arm}");
             assert!(crate::gate::is_comparator(arm), "{arm}");
             // The two that show a setting's other answer are rostered: the
-            // write side's in core, the blocks' under a bound and LZ4.
+            // write side's, and the blocks' under a bound and LZ4.
             let shown = moved == Moved::SmallBuffers;
             assert_eq!(ARMS.contains(&arm), shown, "{arm} in the roster");
-            let shown = moved == Moved::Block4k && of == Tuned::Lz4;
+            let shown = matches!(
+                (moved, of),
+                (Moved::Block4k, Tuned::Lz4) | (Moved::SmallBuffers, Tuned::Durable)
+            );
             assert_eq!(OOC_ARMS.contains(&arm), shown, "{arm} under a bound");
             let third = crate::env::memory_bytes().unwrap() / 3;
             let want = if moved == Moved::Cache256 {
@@ -13671,7 +13707,8 @@ mod tests {
     /// The buffered comparators are the durable ones with commits that do
     /// not reach the device, and nothing else: `rocksdb-tuned-nosync` is
     /// `rocksdb-tuned` in every option but the sync, and `lmdb-nosync` is
-    /// `lmdb` with `NO_SYNC` over its flags. The buffered RocksDB the
+    /// `lmdb` with `NO_SYNC` over its flags. The roster's LMDB writes through
+    /// its map as well, which only a commit with no sync gains by. The buffered RocksDB the
     /// roster ran before was RocksDB as it ships beside a tuned durable
     /// one: a difference that was not the one the group is for, and the
     /// roster holds the tuned one now.
@@ -13710,6 +13747,15 @@ mod tests {
         assert_eq!(m.name(), "lmdb-nosync-writemap");
         assert_eq!(m.env_flags() ^ b.env_flags(), heed::EnvFlags::WRITE_MAP);
         assert_eq!(guarantee(m.name()), Some(Guarantee::Buffered));
+        assert!(ARMS.contains(&m.name()) && !ARMS.contains(&b.name()));
+        // It writes pages where they are mapped and makes no call for them.
+        assert_eq!(
+            Features {
+                write_calls: true,
+                ..m.features()
+            },
+            b.features()
+        );
         drop(m);
         drop((durable, buffered, d, b));
         let _ = std::fs::remove_dir_all(&root);
@@ -14074,7 +14120,10 @@ mod tests {
                 .copied()
                 .filter(|a| !takes_record(a, key, value))
                 .collect();
-            assert!(refused.iter().all(|a| *a == "faster"), "{refused:?}");
+            assert!(
+                refused.iter().all(|a| a.starts_with("faster")),
+                "{refused:?}"
+            );
             let said = left_out(key, value);
             assert_eq!(
                 said.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),

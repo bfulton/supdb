@@ -228,8 +228,9 @@ once.
 On one thread a get takes 184-191 ns, a put 204-209 and an RMW 200-271,
 against FASTER's 210-217, 224-233 and 228-240; with the record not asked
 ahead 210-216, 235-242 and 212-227; through the layered path 334-340,
-266-269 and 285-296. FASTER's log and index are on pages of 4 KiB, the
-kernel's `madvise` policy giving 2 MiB pages to what asks for them.
+266-269 and 285-296. FASTER's log and index are on pages of 4 KiB
+there, the kernel's `madvise` policy giving 2 MiB pages to what asks for
+them, as its arm does (`bench/ARMS.md`).
 `shared_ops ARMS 300000 15 zipf`, three sittings, at `c75da23`.
 They count 442, 464 and 488 instructions, the layered path 1,521, 729 and
 912, FASTER 378, 416 and 483 (callgrind toggled on `shared_ops::phase_gets`,

@@ -245,6 +245,7 @@ pub fn is_comparator(arm: &str) -> bool {
             | "rocksdb-tuned-nosync-enc"
             | "faster"
             | "faster-readcache"
+            | "faster-smallpages"
     ) || crate::engines::prices_rocksdb(arm)
 }
 
@@ -846,11 +847,13 @@ pub fn history(row: &Row, runs: &Path) -> io::Result<Vec<Row>> {
     Ok(rows)
 }
 
-/// The tuned RocksDB's arms that `row` opened with write buffers sized to
-/// the store and blocks of 4 KiB, under the names the arms have at
+/// The tuned RocksDB's arms that `row` opened with write buffers other than
+/// RocksDB's own and blocks of 4 KiB, under the names the arms have at
 /// RocksDB's own buffers and its guide's blocks: every one of them but
 /// those the row records at the 64 MiB RocksDB ships
-/// (`write_buffer_bytes`).
+/// (`write_buffer_bytes`). What the buffers were is the row's commit's to
+/// say: four of 128 MiB with no flush at a `sync`, or buffers sized to the
+/// store, which a row records.
 pub(crate) fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
     let shipped = |arm: &str| {
         row.measurements.iter().any(|m| {
@@ -883,7 +886,7 @@ impl SeriesArms {
         let mut opened: HashMap<String, String> = row.rocksdb.iter().cloned().collect();
         if opened.is_empty() {
             for arm in small_buffered(row) {
-                opened.insert(arm, "buffers of the store's size".into());
+                opened.insert(arm, "the buffers its commit set".into());
             }
         }
         SeriesArms { opened }

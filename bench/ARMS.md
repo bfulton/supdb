@@ -36,12 +36,21 @@ thread and three, at 0.98x-1.02x and 0.98x-1.10x (`bench run --scale quick`,
 medians, both machines of the hosted run `51272641715`, at `5dfd819ca`). So
 `lmdb` alone stands for LMDB where commits are durable.
 
-LMDB's own report of stores in memory runs the writable map; what it does
-where commits are not synced is `lmdb-nosync-writemap`'s to show, by name.
+Where commits are not synced the map is LMDB's faster form, as its author's
+report of stores in memory runs it, and the buffered arm is
+`lmdb-nosync-writemap`: `MDB_NOSYNC` and `MDB_WRITEMAP`. Over `lmdb-nosync`,
+which has the first alone and is opened by name, at ten thousand, a hundred
+thousand and a million keys: the shuffled load 1.17x-1.20x, 1.71x-1.74x and
+2.15x-2.47x, mix A 1.30x-1.35x, 1.61x-1.75x and 1.50x-1.64x, mix F
+1.26x-1.33x, 1.66x-2.07x and 1.70x-1.74x, and the ordered load, the reads,
+the scans and mix C level; its file is 1.08x as large at ten thousand keys
+and level above (`bench/scripts/pair.sh lmdb-nosync lmdb-nosync-writemap
+SIZE --passes load,read,scan,mixes`, at `90c9c0a5c`). A process that is
+killed loses nothing by it, its commits being in the page cache either way.
 
 A comparator runs one stated configuration in both groups, the two
-differing in the sync and in what only a sync makes worth doing (RocksDB's
-recycled logs, below): RocksDB at its defaults but where a quote of its own
+differing in the sync and in what a sync decides (LMDB's writable map above
+and RocksDB's recycled logs below): RocksDB at its defaults but where a quote of its own
 pages or a pairing in the suite's shape says otherwise (`rocksdb-tuned`,
 `rocksdb-tuned-nosync`), and LMDB as it opens. Under a bound the durable LMDB
 is `lmdb-nordahead`, with `MDB_NORDAHEAD`, which `lmdb.h` says "may help
@@ -66,7 +75,11 @@ is ingested, and the load commits every thousand records.
 
 `load` times the arm's `sync` inside its window, and the engines' do not
 wait for the same work there. RocksDB's flushes its memtables and waits for
-the compactions its writes queued. Supdb's waits for its seals: `supdb`
+the compactions its writes queued, a wait that costs its loads nothing the
+pairing resolves: without it they read 0.98x-1.06x at three million keys, both
+guarantees, in order and shuffled (`bench/scripts/pair.sh rocksdb-tuned
+rocksdb-tuned-nowait 3000000 --passes load --reps 5`, and the same of
+`rocksdb-tuned-nosync`, at `90c9c0a5c`). Supdb's waits for its seals: `supdb`
 partitions what it sealed before it answers (`Options::partition_on_flush`),
 and `supdb-ingest` does not, and leaves a merge in flight whose work is after
 the window. LMDB has no background work. Each pass at an offered rate begins
@@ -129,15 +142,24 @@ level 0 compacted at eight files, slowed at 24 and stopped at 40. Where
 commits are durable they load faster than RocksDB's own buffers, and scan
 and read beside a writer slower. Each is the worse somewhere, so the tuned
 arms keep RocksDB's default, and the arms of small buffers stand beside them
-in every in-core row, where a load is read against both. Under a bound of 1
-GiB at ten million keys they read no cell but the shuffled load better in
-both sittings, and are in no bounded roster.
+in every row, where a load is read against both. Past memory neither is the
+better on every cell: at ten million keys under 1.25 GiB small buffers over
+RocksDB's own load shuffled 1.17x and 1.10x and scan 1.35x and 1.23x, and
+run mix E at 0.78x and 0.98x, one repetition a sitting
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-smallbuffers 10000000
+--bound 1342177280 --ops-div 10 --passes load,read,scan,mixes,beside --reps
+1`, at `90c9c0a5c`). So the durable one is in the bounded roster too.
 
 **The blocks under a bound.** No one size serves RocksDB's point reads and
 its scans there. Uncompressed, at ten million keys under 1 GiB, blocks of 4
-KiB read points 1.36x-1.61x and scans 0.61x and 0.62x. LZ4 has the two sizes
-in the roster, being the RocksDB a deployment past memory runs. The tuned
-arms keep the guide's 16 KiB, and `rocksdb-tuned-lz4-block4k` stands beside
+KiB read points 1.36x-1.61x and scans 0.61x and 0.62x. Over
+`rocksdb-tuned-lz4` at ten million keys under 1 GiB, LZ4 with 4 KiB blocks
+reads 1.06x and 1.06x on one thread, 1.39x and 1.52x on two and 1.33x and
+1.47x on three, and its scans read 0.62x in one sitting and 1.06x in the
+other, which settles nothing (`bench/scripts/pair.sh rocksdb-tuned-lz4
+rocksdb-tuned-lz4-block4k 10000000 --bound 1073741824 --ops-div 10 --passes
+load,read,read-threaded,scan --reps 2`, at `90c9c0a5c`). The tuned arms keep
+the guide's 16 KiB, and `rocksdb-tuned-lz4-block4k` stands beside
 `rocksdb-tuned-lz4` in the bounded roster.
 
 **Recycled logs.** `recycle_log_file_num` keeps retired log files to be
@@ -197,8 +219,16 @@ documentation has an application issue many and complete them together. Its
 read cache and its log compaction are off, as it ships them, and its tuning
 page recommends the cache "if you need to frequently read disk-resident
 records". `faster-readcache` gives a third of the log's memory to it, six
-pages of 32 MiB at the least. F2, the store its authors made for skewed data
-larger than memory, is not run.
+pages of 32 MiB at the least. Over `faster` at ten million keys under 1 GiB
+it runs mix C at 2.29x and 2.30x where the hot keys are side by side and
+1.24x and 1.27x where they are scattered, and mix B at 1.60x and 1.30x and
+at 1.18x and 1.11x; it runs mix D at 0.77x and 0.78x and at 0.63x and 0.61x,
+reads uniform keys on one thread at 0.93x and 0.87x and loads at 0.84x-0.98x
+(`bench/scripts/pair.sh faster faster-readcache 10000000 --bound 1073741824
+--ops-div 10 --passes load,read,read-threaded,mixes,mixes-scrambled --reps
+2`, at `90c9c0a5c`). Each is the worse somewhere, so both stand in the
+bounded roster. In core no read is of the device, and the two are one. F2,
+the store its authors made for skewed data larger than memory, is not run.
 
 The store is not a crate. `scripts/faster.sh` fetches its sources at the
 commit `vendor/faster/PIN` names and installs the libraries they link, and
@@ -234,8 +264,9 @@ store for those workloads is opened with its log allocated and zeroed whole
 (`Sizing::log_whole`, FASTER's own `pre_allocate_log`), for the same reason:
 left to itself it takes each 32 MiB page as its tail comes near, on the
 thread that moves it. Supdb's shared table asks the kernel for pages of 2
-MiB, and FASTER's log and index are on pages of 4 KiB under the kernel's
-`madvise` policy. Everywhere else FASTER's log grows inside the clock of the
+MiB. FASTER asks for none, and its arm's shim asks for its index, its log
+and its overflow buckets. `faster-smallpages`, opened by name, is the arm
+without that ask. Everywhere else FASTER's log grows inside the clock of the
 load that fills it, as supdb's table does. `supdb-heldnoshare` is that arm
 with the table the one writer's whoever writes, its threads taking the
 writer in turn; and `supdb-heldsharedbig` is the arm whose every table is

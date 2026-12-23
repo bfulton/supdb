@@ -79,11 +79,12 @@ pub const ENCRYPTED: [(&str, [&str; 3]); 2] = [
 ];
 
 /// The comparators a cell is read against, in the order they are said.
-pub const COMPARATORS: [&str; 13] = [
+pub const COMPARATORS: [&str; 15] = [
     "lmdb",
     "lmdb-nordahead",
     "lmdb-writemap",
     "lmdb-nosync",
+    "lmdb-nosync-writemap",
     "rocksdb-tuned",
     "rocksdb-tuned-smallbuffers",
     "rocksdb-tuned-lz4",
@@ -93,6 +94,7 @@ pub const COMPARATORS: [&str; 13] = [
     "rocksdb-tuned-nosync-smallbuffers",
     "rocksdb-nosync",
     "faster",
+    "faster-readcache",
 ];
 
 /// What the rounds' mean factor has to be over for the cell to be won.
@@ -476,7 +478,8 @@ pub fn percent(n: usize, of: usize) -> usize {
 /// Whether a comparator arm stands for its engine in the counts: every one
 /// but those that price a setting of it, which are read beside it.
 pub fn stands_for_engine(comparator: &str) -> bool {
-    comparator != "lmdb-writemap" && !crate::engines::prices_rocksdb(comparator)
+    !["lmdb-writemap", "faster-readcache"].contains(&comparator)
+        && !crate::engines::prices_rocksdb(comparator)
 }
 
 /// The shares of `cells` (`Shares`), of the comparators that stand for
@@ -1423,10 +1426,12 @@ mod tests {
             "rocksdb-tuned-smallbuffers",
             "rocksdb-tuned-lz4-block4k",
             "rocksdb-tuned-nosync-smallbuffers",
+            "faster-readcache",
         ];
         for c in COMPARATORS {
             let stands = main.contains(&c) || more.contains(&c);
-            let stands = stands || ["rocksdb-nosync", "faster"].contains(&c);
+            let stands =
+                stands || ["lmdb-nosync-writemap", "rocksdb-nosync", "faster"].contains(&c);
             assert_eq!(stands_for_engine(c), stands, "{c}");
             assert_eq!(!stands, prices.contains(&c), "{c}");
         }
