@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// The keys of a segment on their way into an ordered index, counted
+/// against the bytes its records hold (`Seg::keys_within`).
+pub(super) struct KeysWithin {
+    pub(super) b: crate::ordindex::Builder,
+    pub(super) bytes: usize,
+    pub(super) room: usize,
+}
+
+impl KeysWithin {
+    pub(super) fn new(records: usize) -> KeysWithin {
+        KeysWithin {
+            b: crate::ordindex::Builder::new(),
+            bytes: 0,
+            // The builder's offsets are of four bytes.
+            room: records.min(u32::MAX as usize),
+        }
+    }
+
+    pub(super) fn push(&mut self, k: &[u8]) {
+        self.bytes = self.bytes.saturating_add(k.len());
+        if self.bytes <= self.room {
+            self.b.push(k);
+        }
+    }
+}
+
 impl Seg {
     /// What this segment's values alone come to where its keys are of its
     /// first key's width: its payload, keys and values, less a key of that
@@ -691,17 +717,10 @@ impl Seg {
         records: usize,
         walk: impl FnOnce(&mut dyn FnMut(&[u8])) -> Result<()>,
     ) -> Result<crate::ordindex::Builder> {
-        // The builder's offsets are of four bytes.
-        let room = records.min(u32::MAX as usize);
-        let mut b = crate::ordindex::Builder::new();
-        b.reserve(n, n.saturating_mul(first).min(room));
-        let mut bytes = 0usize;
-        walk(&mut |k| {
-            bytes = bytes.saturating_add(k.len());
-            if bytes <= room {
-                b.push(k);
-            }
-        })?;
+        let mut keys = KeysWithin::new(records);
+        keys.b.reserve(n, n.saturating_mul(first).min(keys.room));
+        walk(&mut |k| keys.push(k))?;
+        let KeysWithin { b, bytes, room } = keys;
         if bytes > room {
             return Err(err(&format!(
                 "the segment's keys come to {bytes} bytes and its records hold {records}: \

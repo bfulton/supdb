@@ -1,3 +1,4 @@
+use super::segment_open::KeysWithin;
 use super::*;
 
 /// A form build verifies through the segment's checks while pieces
@@ -83,6 +84,10 @@ fn an_index_is_not_composed_of_more_than_its_records() {
         })
     };
     assert_eq!(walked(3, 180_000).unwrap().len(), 3);
+    let mut keys = KeysWithin::new(130_000);
+    (0..9).for_each(|_| keys.push(&long));
+    assert_eq!(keys.b.len(), 2, "a key past the room is kept");
+    assert_eq!(KeysWithin::new(usize::MAX).room, u32::MAX as usize);
     for (times, records) in [(4, 180_000), (2, 119_999)] {
         let e = walked(times, records).err().expect("more than the records");
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
