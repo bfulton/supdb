@@ -20,7 +20,8 @@ A tracked Markdown file cites more: any path in backticks that `at` and a
 commit follow at once, and a command, which is spans in backticks with the
 commit it ran at after them in the same paragraph. The commit is held to the
 same, the path to its tree, every arm a command names to the suite's roster
-in that tree (`bench/src/engines.rs`), and every script to a file of it.
+in that tree (`bench/src/engines.rs`), and every script and every example it
+runs to a file of it.
 `pair.sh` is let off before the commit that brought it (`PAIR_SINCE`): the
 documents say to run today's over that commit's `bench`.
 
@@ -48,6 +49,7 @@ PATH_AT = re.compile(r"`([\w.-]+(?:/[\w.-]+)+/?)`,? at `([0-9a-f]{7,40})`")
 SPAN = re.compile(r"`([^`]+)`")
 COMMIT = re.compile(r"[0-9a-f]{7,40}")
 ARM = re.compile(r"(?<![\w./-])(?:supdb|lmdb|rocksdb|faster)(?:-[a-z0-9]+)+(?![\w./-])")
+EXAMPLE = re.compile(r"--example[ =]([\w-]+)")
 SCRIPT = re.compile(r"(?<![\w./-])((?:[\w-]+/)*[\w-]+\.(?:sh|py))(?![\w/])")
 PAIR_SINCE = "00c5af0b"
 ROSTER = "bench/src/engines.rs"
@@ -75,8 +77,8 @@ def citations(name, text):
 
 def commands(name, text):
     """(file, thing, commit) for what a Markdown file's paragraphs cite at a
-    commit: a path as `citations` gives it, an arm as `arm NAME` and a script
-    as `script NAME`. What stands after a paragraph's last commit, or in a
+    commit: a path as `citations` gives it, an arm as `arm NAME`, a script as
+    `script NAME` and an example as the script `examples/NAME.rs`. What stands after a paragraph's last commit, or in a
     paragraph with none, is of the tree as it is and cites nothing."""
     out = []
     for para in re.split(r"\n\s*\n", re.sub(r"^```[\s\S]*?^```", "", text, flags=re.M)):
@@ -94,6 +96,7 @@ def commands(name, text):
             # stands before it ("A each of `...`"), and a mention otherwise.
             if " " in span:
                 waiting += ["script " + x for x in SCRIPT.findall(span)] + [""]
+                waiting += [f"script examples/{x}.rs" for x in EXAMPLE.findall(span)]
             if waiting:
                 waiting += ["arm " + a for a in ARM.findall(span)]
     return out
@@ -198,6 +201,8 @@ def red():
         ("an arm named after its command", f"`pair.sh A lmdb 1`, A `supdb-nosuch`, at `{head}`", 2, 1, None),
         ("an arm no command stands before", f"`supdb-nosuch` came at `{head}`", 0, 0, None),
         ("a script its commit does not hold", f"`python3 scripts/nosuch.py x` at `{head}`", 1, 1, None),
+        ("an example its commit does not hold", f"`cargo run --example nosuch -- 1`, at `{head}`", 1, 1, None),
+        ("an example of the tree", f"`cargo run --release --example crypt -- x`, at `{head}`", 1, 0, None),
         ("a command of the paragraph before", f"`bench ab --arms supdb-nosuch`\n\nThen, at `{head}`", 0, 0, None),
         ("a file at a commit no ref reaches", f"`docs/design.md` at `{orphan}`", 1, 1, None),
         ("two commands, each at its own commit", f"`pair.sh supdb-ingest lmdb 1` at `{head}`, `pair.sh faster lmdb 1` at `{head}`", 3, 0, None),

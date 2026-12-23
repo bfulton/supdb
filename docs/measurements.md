@@ -35,8 +35,8 @@ The open reads the whole key section, and one CRC stream leaves the core's
 multiplier idle, so its 16 KiB pieces are checked four at a time
 (`block::crc32_x4`). Over 418 MB of key section in memory that takes 38 ms
 against 70-71 a piece at a time.
-`cargo run --release --example verify_rate -- 3000000 9`, at `b3a043d` and at
-`5091257`.
+`cargo run --release --example verify_rate -- 3000000 9`, at `5091257`; a
+piece at a time is the same example built over the engine at `b3a043d`.
 
 ## Writing
 
@@ -177,9 +177,10 @@ three million every pass reads 1.13-1.80x and the bursts 1.05-1.11x.
 
 A merge's landing plans the next (`Options::merge_chains`), through a burst's
 writes too (`Options::merge_chains_writes`), so a full rewrite leaves few pieces
-for the pass after it: 33-36 against 104. That pass reads 3.12x and the burst
-pays 0.74x; undivided (`--ops-div 1`) the pass reads 1.47x and the sweep's
-weighted sum is level.
+for the pass after it: 33-36 against 104. In one sitting of each command that
+pass reads 3.12x and the burst pays 0.74x; over the row's whole order (`$ROW,lag`)
+they read 2.95x and 0.68x; and undivided (`--ops-div 1`) the pass reads 1.47x,
+the burst 0.73x, and the sweep's weighted sum is level.
 `bench ab --arms supdb,supdb-chainwrites --size 10000000 --bound 1342177280
 --passes load,lag --ops-div 10 --reps 2`, at `05008c0`.
 
@@ -339,9 +340,10 @@ reads (`Options::settle_seek_ahead`), the form's header
 (`settle_form_ahead`), a copy's patch by the key's cut (`settle_patch_at_cut`),
 the value's lines (`settle_value_ahead`) and the block table's
 (`settle_table_ahead`). Together they take its step from 7.8-8.2 s to 4.9-5.0 at
-three million keys under 1.25 GiB, and the bursts read 1.12-1.21x. Alone, the
-search's ask reads the burst 1.07x, the patch's 1.02-1.03x, and the other three
-do not resolve.
+three million keys under 1.25 GiB, and the bursts read 1.12-1.21x in both
+orders. Taken away alone, none moves the burst by a tenth, which one pairing does
+not resolve: 1.07x for the search's ask, 1.02-1.03x for the patch's, and less for
+the other three.
 `bench ab --arms supdb,supdb-settlenoahead --size 3000000 --bound 1342177280
 --passes load,lag --ops-div 10 --reps 5`, swapped, at `4b8ff45`.
 
@@ -484,7 +486,7 @@ second form pays only if the other paths leave the records alone.
 
 ### The controller
 
-`ZPages::Auto`, the default, reads no clock. It models whether the raw form fits
+`ZPages::Auto`, the default, is handed the time and what it measures. It models whether the raw form fits
 the memory the platform gives the store, counts the major faults of its handles
 only where it may not, and buys the form when the faults it would save have paid
 for the build.
@@ -507,7 +509,8 @@ an attach (`Options::zpages_attach_eager`).
 
 - At five million keys under 640 MiB the form is in 2.2 s after the load against
   40-80: the read pass reads 1.31-1.39x, threaded reads 6.3-7.9x and scans
-  7.9-8.8x, and the ordered load pays 0.85-0.89x. `pair.sh A B 5000000 --reps 3
+  7.9-8.8x. The ordered load pays 0.85-0.89x, and the shuffled one reads
+  0.99-1.04x. `pair.sh A B 5000000 --reps 3
   --bound 671088640 --passes load,read,read-threaded,scan,scan-threaded,mixes
   --ops-div 10`, over the arms that take one option away each, at `5971f16`.
 - Waiting while scans are near reads the pass after ten percent 2.2x and 1.4x at
@@ -542,7 +545,8 @@ the same two steps.
   1.08-1.22x. `bench ab --arms supdb,supdb-znohotraw --size 10000000 --bound
   1342177280 --passes load,read,read-threaded,scan,scan-threaded,mixes --ops-div
   10 --reps 2`, at `b23ee73`.
-- Going back in two steps reads the scrambled E 1.72x. `bench ab --arms
+- Going back in two steps reads the scrambled E 1.72x, and 1.21x in a second
+  sitting with the arms swapped and the lag sweep after the mixes. `bench ab --arms
   supdb,supdb-zbacknow --size 10000000 --bound 1342177280 --passes $ROW --ops-div
   10 --reps 2`, at `05008c0`.
 
@@ -586,7 +590,7 @@ controller does not change a file it serves.
   supdb-cache64tofitautozpages 5000000 --reps 5 --bound N --passes
   read,read-threaded,scan,scan-threaded,mixes --ops-div 10`, N 671088640,
   754974720 and 771751936, at `04f1808`.
-- Coding hot partitions again reads E 0.87x. `bench ab --arms
+- Coding hot partitions again reads E 0.87x, in one sitting. `bench ab --arms
   supdb,supdb-zrecodeauto --size 10000000 --bound 1342177280 --passes load,mixes
   --ops-div 1 --reps 2`, at `bd6d9f4`.
 
@@ -905,7 +909,7 @@ The compact form keeps the keys that point reads touch in the page cache, where
 FASTER reads each miss of its in-memory tail from the device. Under 1 GiB at ten
 million keys FASTER holds a 256 MiB index and a 448 MiB tail of 1.36 GB of
 records. It takes the shuffled load and the update bursts, which cost it an append
-and no merge.
+and no merge, and trails on the ordered load.
 `bench ab --arms supdb-heldpart,faster --size 10000000 --bound 1073741824
 --ops-div 10 --reps 2 --passes load,read,read-threaded,mixes,mixes-scrambled,lag`,
 at `49db8b5`.
@@ -913,9 +917,8 @@ at `49db8b5`.
 ### Beside LMDB out of core, numbered keys
 
 LMDB runs with its readahead off (`lmdb-nordahead`), as its documentation advises
-for a store larger than memory. The bounded rows hold these cells. The one they
-read behind at ten million keys, the pass after a full rewrite, is a target in
-[`ROADMAP.md`](../ROADMAP.md).
+for a store larger than memory. The bounded rows hold these cells, and those they
+read behind are targets in [`ROADMAP.md`](../ROADMAP.md).
 
 ### Beside LMDB and RocksDB at four times the bound
 

@@ -310,7 +310,7 @@ losses](DESIGN.md#acceptable-losses), which say what each buys.
   under `Always`, 2,000 commits of a hundred keys read 0.93x-1.06x with the
   second sync, beside 0.95x-1.14x for the shuffled load, which makes none
   (`cargo run --release --example second_sync -- 2000 9 ordered`, and
-  `shuffled`, at 243d2b08, beside the example's build at 786db0ad).
+  `shuffled`, at `243d2b08`, beside the example's build at `786db0ad`).
 - **The long keys' fence search.** A search that compared the bytes every
   fence shares once, and then words, reads 50.7 instructions fewer a read and
   a count over twenty partitions of keys behind a namespace of 48 bytes (`sh
