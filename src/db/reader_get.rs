@@ -3961,6 +3961,9 @@ impl Reader {
     /// are of: carried where they stand in it, dropped where they do not.
     #[inline(never)]
     pub(super) fn log_moved(&self, st: &State) {
+        // The keys kept for scans inside a scan are the old state's,
+        // whatever else is carried.
+        *self.fs().nested_keys.borrow_mut() = None;
         if self.rebase_tables(st) {
             return;
         }
@@ -3971,8 +3974,6 @@ impl Reader {
         // A new state counts its own scans from zero, so the count
         // this handle last maintained at belongs to the old one.
         self.fs().scans_seen.set(0);
-        // The keys kept for scans inside a scan are the old state's.
-        *self.fs().nested_keys.borrow_mut() = None;
         if !stands {
             self.fs().log_seen.set(0);
             self.fs().snap_entries.set(0);

@@ -300,6 +300,61 @@ fn a_landing_leaves_the_handles_one_list_between_them() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The writer's order of the unsealed keys for a scan inside a scan goes at
+/// its first look at a later state, though its other tables are carried to
+/// it (`rebase_tables`).
+#[test]
+fn the_writers_order_for_scans_inside_goes_with_its_state() {
+    let dir = scratch("kept-nested");
+    let opts = Options {
+        memory_budget: Some(256 << 20),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let put = |db: &mut Db, keys: std::ops::Range<usize>| {
+        for i in keys {
+            db.put(&key(i), b"v");
+        }
+        db.commit().unwrap();
+    };
+    let count = |db: &Db| db.scan(b"", usize::MAX, |_, _| {}).unwrap();
+    put(&mut db, 0..3_000);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    put(&mut db, 0..500);
+    assert_eq!(count(&db), 3_000);
+    assert_eq!(count(&db), 3_000);
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while db.seals_at_landing_hold() == 0 {
+        assert!(std::time::Instant::now() < end, "premise: a seal held");
+        std::thread::yield_now();
+    }
+    put(&mut db, 0..100);
+    let mut inner = 0;
+    db.scan(b"", 1, |_, _| inner = count(&db)).unwrap();
+    assert_eq!(inner, 3_000);
+    let kept = {
+        let k = db.r.fs().nested_keys.borrow();
+        std::sync::Arc::downgrade(&k.as_ref().expect("premise: an order").1)
+    };
+    let refusals = |db: &Db| {
+        let by = db.shared.rebase_refusals.iter();
+        by.map(|n| n.load(AtomicOrdering::Relaxed)).sum::<u64>()
+    };
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    let refused = refusals(&db);
+    put(&mut db, 0..1);
+    assert_eq!(count(&db), 3_000);
+    assert_eq!(refusals(&db), refused, "premise: the tables were carried");
+    assert_eq!(kept.strong_count(), 0, "an order of a state that is gone");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Values past an arena's block, each of a length no table asks for again,
 /// do not keep the pool of given-back blocks from the tables after them:
 /// of two ordinary tables the second takes its arena's blocks from what the
