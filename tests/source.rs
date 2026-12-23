@@ -6244,6 +6244,7 @@ case "$name $STAND_IN" in
   *red_for_miri*) echo "error: Undefined Behavior: a read past the end"; exit 1 ;;
   *::b" fails") echo "test $name ... FAILED"; exit 101 ;;
   *::b" is stopped") echo "error: Undefined Behavior: a stray read"; echo " --> src/a.rs"; exit 1 ;;
+  *::b" ends badly") echo "test result: ok. 1 passed; 0 failed"; exit 1 ;;
   *::b" ran none") echo "test result: ok. 0 passed; 0 failed" ;;
   *) echo "test result: ok. 1 passed; 0 failed" ;;
 esac
@@ -6278,6 +6279,7 @@ esac
         ("fails", "  | test flatindex::tests::b ... FAILED"),
         ("is stopped", "  |  --> src/a.rs"),
         ("ran none", "failed: flatindex::tests::b: exit 0"),
+        ("ends badly", "failed: flatindex::tests::b: exit 1"),
     ] {
         let (code, said) = run(how);
         assert_eq!(code, Some(1), "{how}: {said}");
