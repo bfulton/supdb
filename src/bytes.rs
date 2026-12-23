@@ -674,6 +674,62 @@ pub(crate) struct BaseAddressToken(());
 #[cfg(not(target_family = "wasm"))]
 pub const WILLNEED_PIECE: usize = 128 << 10;
 
+/// The refusal of what stands at `path`, a name of a store's: damage, as a
+/// file's bytes can be.
+#[cold]
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn not_of_a_store(path: &std::path::Path, what: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{} is {what}, not a file of a store", path.display()),
+    )
+}
+
+/// A file of a store opened by `how`: what every open of one by its name
+/// goes through, a creation's included.
+///
+/// A final symlink is not followed: a store makes none, so a name of its
+/// own that is one was put there by someone who can write the directory, to
+/// point a read or a write of the store's at a file outside it. The names
+/// the store joins are each a plain file of the directory
+/// (`db::vault::plain_name`), so an open cannot leave it by a name; this is
+/// the other way out. And nothing opened waits: an open
+/// of a pipe waits for its other end, for good where none comes, so it is
+/// opened without waiting and refused by what it is.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn store_open(
+    how: &mut std::fs::OpenOptions,
+    path: &std::path::Path,
+) -> Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match how
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(match e.raw_os_error() {
+                    Some(libc::ELOOP) => not_of_a_store(path, "a symbolic link"),
+                    // A pipe with no reader, or a socket.
+                    Some(libc::ENXIO) => not_of_a_store(path, "a pipe or a socket"),
+                    _ => e,
+                });
+            }
+        };
+        // A directory opens and answers every read with the system's own
+        // refusal, so it is left to that.
+        let kind = file.metadata()?.file_type();
+        if !kind.is_file() && !kind.is_dir() {
+            return Err(not_of_a_store(path, "a pipe or a device"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    how.open(path)
+}
+
 #[cfg(not(target_family = "wasm"))]
 impl MmapBytes {
     /// The file at `path`, mapped for reading.
@@ -697,14 +753,7 @@ impl MmapBytes {
     /// named never again, and another process's change is the host's to
     /// keep from it (`docs/rust.md`).
     ///
-    /// Opened without following a final symlink (`O_NOFOLLOW`): a store
-    /// makes no symlink, so a store file that is one was put there by
-    /// someone who can write the directory, to point a read of the store's
-    /// own at a file outside it. The names the store joins are each a plain
-    /// file of the directory (`db::vault::plain_name`), so a read cannot
-    /// leave the directory by a name; this is the other way out, closed on
-    /// the one path a segment, an index or a form file is mapped through
-    /// (`vault::map`).
+    /// Opened as every file of a store is (`store_open`).
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
         MmapBytes::open_store_or(path, |e| e)
     }
@@ -715,16 +764,7 @@ impl MmapBytes {
     where
         F: FnOnce(std::io::Error) -> std::io::Error,
     {
-        #[cfg(unix)]
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(path)?
-        };
-        #[cfg(not(unix))]
-        let file = std::fs::File::open(path)?;
+        let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the store's contract, above.
         let map = unsafe { memmap2::Mmap::map(&file) }.map_err(refused)?;
         Ok(MmapBytes::from_map(map))

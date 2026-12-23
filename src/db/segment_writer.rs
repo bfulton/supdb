@@ -103,6 +103,10 @@ pub(super) struct AlignedWriter {
     /// `SegmentOptions::helper_fault`, handed to the helper and asked by
     /// the writer's syncs (`RUN_FAULT_WB`).
     pub(super) helper_fault: Option<std::sync::Arc<HelperFault>>,
+    /// The forks behind the process that made the writer: a child of it
+    /// writes nothing to the file, which a batch the child never commits
+    /// would otherwise reach (`db::forked`).
+    pub(super) forks: u64,
 }
 
 /// The pieces of the key section the helper hashed: `crcs[i]` is the CRC
@@ -114,14 +118,19 @@ pub(super) struct HelperRow {
     pub(super) crcs: Vec<u32>,
 }
 
+/// The most a writer's piece may be (`SegmentOptions::write_piece`): each
+/// file being written holds a buffer of a piece.
+pub(super) const WRITE_PIECE_MOST: usize = 64 << 20;
+
 impl AlignedWriter {
     pub(super) fn new(
         file: vault::File,
         piece: usize,
         ahead: u64,
         maps: blocks::PieceMaps,
-    ) -> AlignedWriter {
-        let piece = piece.max(4096);
+    ) -> Result<AlignedWriter> {
+        let forks = forked::forks()?;
+        let piece = piece.clamp(4096, WRITE_PIECE_MOST);
         // A file of a store's data file says so in the byte every write
         // and sync of the writer asks (`RUN_FILE_PLACED`), and hands its
         // own writes to the device where the writer would have after each
@@ -130,7 +139,7 @@ impl AlignedWriter {
         if placed {
             file.hint_writes(true);
         }
-        AlignedWriter {
+        Ok(AlignedWriter {
             file,
             buf: blocks::PieceBuf::with_capacity(piece, blocks::Site::WriterBuf, maps),
             written: 0,
@@ -158,8 +167,9 @@ impl AlignedWriter {
             fault: if placed { RUN_FILE_PLACED } else { 0 },
             fail_helper: None,
             helper_fault: None,
+            forks,
             held_err: None,
-        }
+        })
     }
 
     /// The buffer written at `at` by a writer with something to answer
@@ -743,6 +753,9 @@ impl AlignedWriter {
     /// hint over the head alone wrote its page to the device once early
     /// and again at the finish's patch.
     pub(super) fn write_buf_with(&mut self, hint: bool) -> std::io::Result<()> {
+        if self.forks != forked::forks_now() {
+            return Err(forked::refusal());
+        }
         let at = self.written;
         let held = self.stream_held();
         if held > 0 {
@@ -1987,7 +2000,7 @@ impl SegmentWriter {
         // compute the key section's checksum row.
         let file = vault::create_rw(path)?;
         let mut out =
-            AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.piece_maps());
+            AlignedWriter::new(file, opts.write_piece, opts.sync_ahead, opts.piece_maps())?;
         // The writer hashes the section's pieces itself until the helper
         // runs, as their bytes are buffered and hot.
         out.own_on = true;
@@ -2222,10 +2235,10 @@ impl SegmentWriter {
         value_len: u32,
     ) -> Result<()> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(misuse("segment writer: begin while a key is open"));
         }
         if key.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(misuse("segment writer: key longer than 65,535 bytes"));
         }
         let below_last = match self.deferred {
             Some(n) => n > 0 && key <= self.last_key.as_slice(),
@@ -2235,12 +2248,12 @@ impl SegmentWriter {
             },
         };
         if below_last {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: keys must arrive in strictly increasing order",
             ));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a streamed record needs the records-first layout",
             ));
         }
@@ -2265,7 +2278,7 @@ impl SegmentWriter {
         }
         self.recs_len += rec_len;
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(RECS_REFUSED));
+            return Err(misuse(RECS_REFUSED));
         }
         Ok(())
     }
@@ -2296,7 +2309,7 @@ impl SegmentWriter {
             return Ok(());
         }
         if self.open_key.is_some() {
-            return Err(err("segment writer: begin while a key is open"));
+            return Err(misuse("segment writer: begin while a key is open"));
         }
         let Some(had) = self.deferred else {
             return Err(err(
@@ -2304,17 +2317,17 @@ impl SegmentWriter {
             ));
         };
         if first.len() > u16::MAX as usize || last.len() > u16::MAX as usize {
-            return Err(err("segment writer: key longer than 65,535 bytes"));
+            return Err(misuse("segment writer: key longer than 65,535 bytes"));
         }
         if (had > 0 && first <= self.last_key.as_slice())
             || if n == 1 { first != last } else { first >= last }
         {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: keys must arrive in strictly increasing order",
             ));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a streamed record needs the records-first layout",
             ));
         }
@@ -2335,7 +2348,7 @@ impl SegmentWriter {
         self.deferred = Some(had + n);
         self.recs_len += rec_bytes;
         if self.recs_len > flatindex::MAX_RECS {
-            return Err(err(RECS_REFUSED));
+            return Err(misuse(RECS_REFUSED));
         }
         Ok(())
     }
@@ -2361,15 +2374,15 @@ impl SegmentWriter {
     /// byte for byte.
     pub(super) fn mark_stream(&mut self, w: Writing<'_>, src: &ByteArena) -> Result<()> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: mark while a key is open"));
+            return Err(misuse("segment writer: mark while a key is open"));
         }
         if self.layout()? != Layout::RecordsFirst {
-            return Err(err(
+            return Err(misuse(
                 "segment writer: a marker needs the records-first layout",
             ));
         }
         if !self.marks {
-            return Err(err("segment writer: mark on a writer not set to mark"));
+            return Err(misuse("segment writer: mark on a writer not set to mark"));
         }
         debug_assert!(
             self.batch_buf.is_empty(),
@@ -2800,7 +2813,7 @@ impl SegmentWriter {
         // No helper thread and no row kept as the bytes land: the records
         // were written by another process, so the finish reads the
         // section back for its checksum row (`row_for`).
-        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.piece_maps());
+        let mut out = AlignedWriter::new(file, opts.write_piece, 0, opts.piece_maps())?;
         out.written = run.end;
         let mut w = SegmentWriter::over(out, opts);
         w.pos = run.end;
@@ -4323,7 +4336,8 @@ pub struct SegmentOptions {
     /// 2 MB folio takes a whole free 2 MB block, which a guest whose
     /// balloon reports free memory has handed back to its host, and the
     /// write pays the host's fault for every page of it. `supdb-pmd` and
-    /// `supdb-ingestpmd` price 2 MB.
+    /// `supdb-ingestpmd` price 2 MB. Taken as 4 KiB where it is less, and
+    /// as 64 MiB where it is more.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long
     /// (`WriterHelper`): it syncs the file for every this many bytes the

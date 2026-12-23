@@ -1238,6 +1238,10 @@ impl Db {
         if let Some(l) = &self.lost {
             return Err(crate::Error::from(kept_copy(l)));
         }
+        // No join answers in a child the store's process forked.
+        if self.shared.forked.here() {
+            return Err(crate::Error::from(self.keep_wedged()));
+        }
         // A failed fdatasync of the open run's file by the writer's helper,
         // which the writer hears at its next sync of the run and a settle
         // syncs nothing of: kept here as that sync keeps it (`run_failed`).
@@ -1335,6 +1339,24 @@ impl Db {
             && !self.mem().is_empty()
         {
             self.hand_tail()?;
+        }
+        self.name_covered()
+    }
+
+    /// The live log told of what a slot on the device covers past what the
+    /// log's last page names (`Wal::name_covered`), as every call returns
+    /// whose `Ok` is durability (`sync`, `flush`, `close`, and a checkpoint
+    /// by its flush): where the log holds none of the commits -- one that
+    /// drops what a slot covers, a run's records in the clear -- that slot
+    /// says those commits were durable, and an open that finds it damaged
+    /// is to refuse the slot before it and not answer the store without
+    /// them. The slot an open took is one, which that open synced itself
+    /// (`Shared::log_covered`): what the page an earlier process left names
+    /// is not known, so the first `sync` after an open writes the word.
+    pub(super) fn name_covered(&mut self) -> crate::Result<()> {
+        let covered = self.shared.log_covered.load(AtomicOrdering::Acquire);
+        if covered > self.wal.named.1 || self.wal.named.0 == u64::MAX {
+            self.wal.name_covered(covered)?;
         }
         Ok(())
     }
@@ -1503,7 +1525,7 @@ impl Db {
         // Every commit so far is in a segment a slot on the device names:
         // what a mark may say (`cipher_mark`).
         self.flushed = self.flushed.max(self.wal.seq);
-        Ok(())
+        self.name_covered()
     }
 
     /// `flush`'s drain, whose `Ok` makes every commit before it durable.
@@ -1633,7 +1655,10 @@ impl Db {
     /// `dest` must not exist, and its parent must. It is absent or a whole
     /// store at every instant: a crash before the rename leaves a
     /// directory named `<dest>.checkpoint-tmp`, which the next checkpoint
-    /// to `dest` removes.
+    /// to `dest` removes. A checkpoint that fails leaves neither, or says in
+    /// its error that `dest` stands and could not be taken back. One to a
+    /// `dest` another checkpoint is being made at is refused with
+    /// `ErrorKind::Locked`.
     ///
     /// A checkpoint is of a store in the clear: under either encryption it
     /// is refused with `ErrorKind::Unsupported` before the store is flushed
@@ -1654,6 +1679,8 @@ impl Db {
                  checkpoint would write it out as it is read",
             )));
         }
+        // Made on the segment work's thread: a relative one resolved here.
+        let dest = &std::path::absolute(dest)?;
         if dest.symlink_metadata().is_ok() {
             return Err(crate::Error::from(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1684,6 +1711,7 @@ impl Db {
                 "a checkpoint is of a drained store, and the flush left {unsealed} keys unsealed"
             ))));
         }
+        let _op = self.op();
         self.maint_request(MaintAsk::Checkpoint(dest.to_path_buf()))
             .map_err(crate::Error::from)
     }

@@ -102,6 +102,7 @@ mod build;
 mod db_log;
 mod db_seams;
 mod flush;
+mod forked;
 mod handle;
 mod maint;
 mod maint_forms;
@@ -133,7 +134,7 @@ mod write;
 use ahead::*;
 pub(crate) use block_cache::*;
 use build::*;
-pub use db_seams::*;
+use db_seams::*;
 pub use handle::*;
 pub use manifest::*;
 pub use memtable::*;
@@ -412,21 +413,68 @@ fn checkpoint_tmp(dest: &Path) -> Result<PathBuf> {
     Ok(dest.with_file_name(tmp))
 }
 
+/// The directory a checkpoint to `dest` is built in, made empty at `tmp`
+/// and held by its `LOCK` until the checkpoint is durable or taken back: a
+/// second checkpoint to `dest` meanwhile, whose files would mix with this
+/// one's, is refused with nothing removed. What a process that died left
+/// at `tmp` is held first and then removed.
+// The door (tests/data/door.txt): the caller's destination, as `Maint::checkpoint_into`'s.
+#[allow(clippy::disallowed_methods)]
+fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
+    let elsewhere = |e: std::io::Error| match e.kind() {
+        // A directory gone from under the take is another checkpoint's
+        // removal of what it read as left over.
+        std::io::ErrorKind::WouldBlock
+        | std::io::ErrorKind::AlreadyExists
+        | std::io::ErrorKind::NotFound => std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("a checkpoint to {} is being made elsewhere", dest.display()),
+        ),
+        _ => e,
+    };
+    match std::fs::symlink_metadata(tmp) {
+        Ok(m) if m.is_dir() => {
+            let left = StoreLock::take(tmp).map_err(elsewhere)?;
+            std::fs::remove_dir_all(tmp)?;
+            drop(left);
+        }
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "a checkpoint is built at {}, where something else stands",
+                    tmp.display()
+                ),
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::create_dir(tmp).map_err(elsewhere)?;
+    StoreLock::take(tmp).map_err(elsewhere)
+}
+
 /// One file of a checkpoint: `name` in `from` made `name` in `to`, by a
 /// hard link where the two are on one filesystem that has them -- the
 /// file is immutable once it has its name, every one a store keeps being
 /// written under a temp name and renamed or linked into place, so a link
 /// is a copy that shares its blocks -- and by a copy, synced, where a
 /// link is refused. A companion (`required` false) that is not there is
-/// left out.
+/// left out, and one already in `to` is left as it stands: two partitions
+/// of one id and end sequence share one companion's name, and an open
+/// checks whose it is. A segment already in `to` is an error.
 fn checkpoint_file(from: &Path, to: &Path, name: &str, required: bool) -> Result<()> {
     let (src, dst) = (from.join(name), to.join(name));
     let missing = |e: &std::io::Error| !required && e.kind() == std::io::ErrorKind::NotFound;
+    let standing = |e: &std::io::Error| !required && e.kind() == std::io::ErrorKind::AlreadyExists;
     match vault::hard_link(&src, &dst) {
         Ok(vault::Linked::Made) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return if required { Err(e) } else { Ok(()) };
         }
+        Err(e) if standing(&e) => return Ok(()),
+        // Never copied over: the name may be a link to a live store's file.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
         // Another filesystem, one with no links, or a link that failed:
         // copied below.
         Ok(vault::Linked::NoLinks(_)) | Err(_) => {}
@@ -441,7 +489,7 @@ fn checkpoint_file(from: &Path, to: &Path, name: &str, required: bool) -> Result
     // destination, made durable by the parent's fsync, are done.
     match vault::copy_synced(&src, &dst) {
         Ok(_) => Ok(()),
-        Err(e) if missing(&e) => Ok(()),
+        Err(e) if missing(&e) || standing(&e) => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -614,6 +662,10 @@ mod wakes;
 #[cfg(test)]
 #[path = "db/tests/a_cuts_fresh_key.rs"]
 mod a_cuts_fresh_key;
+
+#[cfg(test)]
+#[path = "db/tests/checkpoint_files.rs"]
+mod checkpoint_files;
 
 #[cfg(test)]
 #[path = "db/tests/an_older_releases_twin_ids.rs"]

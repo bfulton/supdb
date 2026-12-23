@@ -167,6 +167,12 @@ fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `LIVE` held, for a test of a child forked while another thread had it.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hold_live() -> impl Sized {
+    live()
+}
+
 /// The stores' block pools, for the census to ask which blocks they hold
 /// idle (`by_length`), each joined where it is made (`BlockPool::joined`).
 /// Asked at the census alone: a pool's give and take touch nothing of it,
@@ -821,6 +827,12 @@ impl BlockPool {
             self.misses.load(Ordering::Relaxed),
             self.missed_bytes.load(Ordering::Relaxed),
         )
+    }
+
+    /// The pool's lock held, as `hold_live` holds the list's.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn hold(&self) -> impl Sized + '_ {
+        self.held()
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, Held> {

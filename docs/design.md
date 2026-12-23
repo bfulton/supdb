@@ -533,17 +533,17 @@ version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses and leaves every
 file as found. Then it removes what the manifest does not name, and replays
 the log and the runs of ordered ingest as one history past the manifest's
-sequence. Under `SyncPolicy::Always` it makes what it replayed durable
-before it returns.
+sequence. It reads them from the device, since the page cache keeps
+what a failed writeback lost, and under `SyncPolicy::Always` syncs them.
 
 A commit that returns `Err` has committed none of its batch, unless what
-failed is a sync, after which it is not known what the device holds. Such
-a failure is kept, never retried. Linux reports a writeback error
+failed is a sync, after which the device's bytes are unknown. Such a failure
+is kept, never retried. Linux reports a writeback error
 once and marks the pages clean, so a second sync would answer `Ok` over
-bytes the device never took. A failed sync, a seal that fails, and a write
+bytes never written. A failed sync, a failed seal, and a write
 that cannot be put back are kept (`Db::lost`): no manifest is written
 after them, and every later commit, `sync`, `flush` and `settle` answers the
-first failure until the store is reopened. Reads go on.
+first until a reopen; reads go on.
 
 The tests hold the store to this by cutting its history. A file layer under
 the whole test binary (`tests/cutfs`) keeps only what a sync covered, drops
@@ -653,7 +653,7 @@ records one format version for the store: 4 for a store of files
 (`STORE_FORMAT`) and 5 for one kept in one file (`STORE_FORMAT_ONE`). An
 open also reads versions 2 and 3, the same two kinds, and rewrites their
 slots at the current version. It refuses any other before it changes
-anything, with an error that names both versions.
+anything, naming both versions.
 
 A magic moves when an older reader would misread the file, and not when that
 reader would refuse it anyway or skip what is new.
@@ -721,7 +721,7 @@ The browser reader is under `web/` and the suite under `bench/`.
 | `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
 | `src/db/merge.rs` | a merge's plan and walk |
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |
-| `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs` | the published state, the two handles, a transaction |
+| `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs`, `src/db/forked.rs` | the published state, the two handles, a transaction, a fork |
 | `src/db/reader_enter.rs`, `src/db/reader_get.rs`, `src/db/reader_scan.rs` | reads |
 | `src/db/block_cache.rs`, `src/db/reader_forms.rs`, `src/db/build.rs`, `src/db/ahead.rs` | the block cache and what builds it |
 | `src/db/write.rs`, `src/db/flush.rs` | writes, commits and runs; seals and checkpoints |

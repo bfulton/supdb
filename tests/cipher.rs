@@ -3694,6 +3694,71 @@ fn a_store_handed_to_another_key_opens_under_that_one() {
     holds(&Db::open(&dir, under(9)).unwrap(), n);
 }
 
+/// The directory's lock, which the marker's writers take turns by and
+/// anyone who can read the directory can take, held by someone else for
+/// good: an open that has no marker to write is not held up by it and
+/// leaves the temporary name a writer may be at, a rewrap and an open that
+/// has one to write answer an error that names the directory, and the
+/// marker is as it was.
+#[test]
+fn the_directorys_lock_held_elsewhere_holds_up_no_open_for_good() {
+    let dir = common::scratch("dir-locked");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, 100);
+    }
+    let marker = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    let tmp = dir.join("supdb.cipher.tmp");
+    std::fs::write(&tmp, b"another's").unwrap();
+    let theirs = std::fs::File::open(&dir).unwrap();
+    theirs.lock().unwrap();
+    // On threads of their own, so that a wait with no end is this test's
+    // failure and not its hang.
+    let within = |what: &str, f: Box<dyn FnOnce() -> supdb::Result<()> + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f().map_err(|e| e.to_string())));
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{what}: waits for good"))
+    };
+    let d = dir.clone();
+    within(
+        "the open",
+        Box::new(move || {
+            holds(&Db::open(&d, under(8))?, 100);
+            Ok(())
+        }),
+    )
+    .unwrap();
+    assert!(tmp.exists(), "a name a writer may be at");
+    let d = dir.clone();
+    let e = within(
+        "the rewrap",
+        Box::new(move || supdb::cipher_rewrap(&d, &cipher(8), &cipher(9))),
+    )
+    .expect_err("the lock is another's");
+    assert!(
+        e.contains("is locked") && e.contains(dir.to_str().unwrap()),
+        "{e}"
+    );
+    assert_eq!(std::fs::read(dir.join("supdb.cipher")).unwrap(), marker);
+
+    marker_as_v2(&dir, &Gcm::new(&[8; 32]));
+    let marker = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    let d = dir.clone();
+    let e = within(
+        "the open that writes a marker",
+        Box::new(move || Db::open(&d, under(8)).map(drop)),
+    )
+    .expect_err("the lock is another's");
+    assert!(e.contains("is locked"), "{e}");
+    assert_eq!(std::fs::read(dir.join("supdb.cipher")).unwrap(), marker);
+
+    drop(theirs);
+    holds(&Db::open(&dir, under(8)).unwrap(), 100);
+    assert!(!tmp.exists(), "swept once nobody holds the lock");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A caller's key that a test parks a call inside: the test cipher, with a
 /// call the test gives made once from inside its next wrap or its next
 /// unwrap, on the thread the store asked it on -- between the store's read
@@ -5977,6 +6042,120 @@ fn holds_rounds(db: &Db, r: u32) {
             .unwrap();
         assert_eq!(got.last(), Some(&v(i, r)), "key {i}");
     }
+}
+
+/// The store v0.1.0 made under a cipher (`tests/data/v0.1.0/files-cipher`,
+/// under key 7), in a directory of the test's own.
+fn v010_store(name: &str) -> PathBuf {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/v0.1.0/files-cipher/store");
+    let dir = common::scratch_name(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(&fixture).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_file() && e.file_name() != "expected.txt" {
+            std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+        }
+    }
+    assert_eq!(marker_bound(&dir).0, 2, "the premise: v0.1.0's marker");
+    let logs: Vec<String> = dir_names(&dir)
+        .into_iter()
+        .filter(|n| n.starts_with("wal-"))
+        .collect();
+    assert_eq!(logs, ["wal-00000002"], "the premise: one log file");
+    dir
+}
+
+/// Every key and value of the store in `dir`, opened under key `n`.
+fn dumped(dir: &Path, n: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let db = Db::open(dir, under(n)).unwrap();
+    let mut out = Vec::new();
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))),
+    )
+    .unwrap();
+    out
+}
+
+/// A store v0.1.0 made is handed to another key only while it is closed:
+/// the marker written names the first log file of this layout, and a
+/// running v0.1.0, which holds the store's `LOCK`, would begin that file in
+/// its own. Refused with nothing written while the lock is held, here by
+/// the test in its place, and made once it is given up. A store of this
+/// layout is handed on while it is open.
+#[test]
+fn a_rewrap_of_an_older_releases_store_waits_for_its_close() {
+    let untouched = v010_store("rewrap-v010-whole");
+    let want = dumped(&untouched, 7);
+    assert!(!want.is_empty());
+    let dir = v010_store("rewrap-v010");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("LOCK"))
+        .unwrap();
+    lock.lock().unwrap();
+    let found = snapshot(&dir);
+    let e = supdb::cipher_rewrap(&dir, &cipher(7), &cipher(9)).unwrap_err();
+    assert_eq!(e.kind(), supdb::ErrorKind::Locked, "{e}");
+    assert_eq!(snapshot(&dir), found, "a refused rewrap wrote");
+    drop(lock);
+    supdb::cipher_rewrap(&dir, &cipher(7), &cipher(9)).unwrap();
+    assert_eq!(marker_bound(&dir), (3, 3));
+    let db = Db::open(&dir, under(9)).unwrap();
+    supdb::cipher_rewrap(&dir, &cipher(9), &cipher(8)).unwrap();
+    drop(db);
+    assert_eq!(dumped(&dir, 8), want);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&untouched);
+}
+
+/// The first log file of this layout is taken past every file v0.1.0 began
+/// before it closed the store, one it began while the caller's key was
+/// being asked to wrap the new marker included: by a rewrap and by an open.
+/// Named as that file, the marker refused the store's own log at every open
+/// after. v0.1.0's rotation and exit are made from inside the wrap.
+#[test]
+fn a_log_file_an_older_release_begins_under_the_wrap_is_below_the_bound() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let untouched = v010_store("bound-raced-whole");
+    let want = dumped(&untouched, 7);
+    for rewrap in [true, false] {
+        let dir = v010_store(&format!("bound-raced-{rewrap}"));
+        // The directory as it stood before the rotation.
+        let log = std::fs::read(dir.join("wal-00000002")).unwrap();
+        std::fs::remove_file(dir.join("wal-00000002")).unwrap();
+        std::fs::write(dir.join("wal-00000001"), b"").unwrap();
+        let (svc, to) = (Parked::new(7), Parked::new(9));
+        let landed = std::sync::Arc::new(AtomicBool::new(false));
+        let (d, l) = (dir.clone(), landed.clone());
+        let seam = if rewrap { &to.at_wrap } else { &svc.at_wrap };
+        *seam.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(d.join("wal-00000002"), &log).unwrap();
+            std::fs::remove_file(d.join("wal-00000001")).unwrap();
+            l.store(true, Ordering::SeqCst);
+        }));
+        let key = if rewrap {
+            supdb::cipher_rewrap(&dir, &svc.cipher(), &to.cipher()).unwrap();
+            9
+        } else {
+            let opts = Options {
+                encryption: Encryption::Cipher(svc.cipher()),
+                ..small()
+            };
+            drop(Db::open(&dir, opts).expect("the open the rotation ran beside"));
+            7
+        };
+        assert!(landed.load(Ordering::SeqCst), "premise: the rotation ran");
+        assert_eq!(marker_bound(&dir), (3, 3), "rewrap {rewrap}");
+        assert_eq!(dumped(&dir, key), want, "rewrap {rewrap}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = std::fs::remove_dir_all(&untouched);
 }
 
 /// A log file of v0.1.0's form at or past the first file of this layout

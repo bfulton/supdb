@@ -2867,18 +2867,6 @@ pub(super) struct ZAttachLines {
 /// for.
 pub(super) const ZSETTLE_ROUNDS: usize = 4;
 
-/// Where in a round of `Db::zpages_settle_with` its seam is called.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ZRound {
-    /// The partitions the round will give form files are listed and none is
-    /// built: what lands now retires a partition before its build opens it.
-    Listed,
-    /// They are built and attached, and the segment work has not been joined
-    /// again: what lands now retires a partition whose form file is made.
-    Built,
-}
-
 /// The second form's building and attaching (`Options::zpages`), on the
 /// calling thread: there is no builder thread, no controller and nothing
 /// that retires a form file before its segment goes.
@@ -3163,19 +3151,6 @@ impl Db {
     /// arm would measure the raw form.
     #[doc(hidden)]
     pub fn zpages_settle(&mut self) -> crate::Result<()> {
-        self.zpages_settle_with(&mut |_, _| {})
-    }
-
-    /// `zpages_settle`, with `between` called on the store at two points of
-    /// every round that has a partition to give a form file (`ZRound`): a
-    /// test's seam for what lands between the steps of a round, which no
-    /// schedule of the segment work makes happen on purpose. It is not
-    /// called by a round that has nothing to give.
-    #[doc(hidden)]
-    pub fn zpages_settle_with(
-        &mut self,
-        between: &mut dyn FnMut(&mut Db, ZRound),
-    ) -> crate::Result<()> {
         if self.opts.zpages != ZPages::Always {
             // Nothing is forced, and a failure the store keeps, one the
             // writer has not heard yet too, is this call's answer as it is
@@ -3187,8 +3162,7 @@ impl Db {
         }
         // Where the segment work has a thread of its own, the builds are
         // its (`Maint::z_step`): this waits for every partition to have
-        // its form file or its reason, and the seams below are the inline
-        // home's alone.
+        // its form file or its reason.
         if matches!(self.maint, MaintHome::Away(_)) {
             self.settle()?;
             self.maint_request(MaintAsk::ZSettle)?;
@@ -3234,7 +3208,6 @@ impl Db {
                 }
                 break;
             }
-            between(self, ZRound::Listed);
             for seg in &todo {
                 let ev = &self.shared.z;
                 if seg.z.get().is_some_and(|z| z.damaged()) {
@@ -3269,7 +3242,6 @@ impl Db {
                     self.z_give(seg);
                 }
             }
-            between(self, ZRound::Built);
             self.settle()?;
             let live: Vec<String> = {
                 let _op = self.op();

@@ -1417,7 +1417,7 @@ impl Back {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
         super::vault::door("opens an envelope");
-        let file = File::open(path)?;
+        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
         let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })?;

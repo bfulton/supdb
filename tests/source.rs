@@ -201,6 +201,9 @@ const DOOR: &[&str] = &[
     "is_at",
     "sync_file",
     "sync_slot",
+    "sync_made",
+    "from_device",
+    "try_exists",
     "hold_one",
     "one_under",
     "one_of",
@@ -2144,7 +2147,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     )
     .expect_err("impl super::Db in the vault");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 5 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 8 > 7"),
         "{e}"
     );
     assert!(
@@ -2157,7 +2160,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     });
     let e = check(&src, &listed).expect_err("use super::{Options, Shared}");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 6 > 4"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 9 > 7"),
         "{e}"
     );
     // A method given to a seam type by the pager, named by a form.

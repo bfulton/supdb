@@ -500,6 +500,8 @@ src/db.rs	Db::copy_run	vault::copy_synced	code	1	stays	the copy a run's segment 
 src/db.rs	checkpoint_file	vault::copy_synced	code	1	stays	a checkpoint's copy of a file the store renames, its bytes and its sync through the one description that wrote them (vault::copy_synced), where a copy then a sync by name answered Ok over a writeback the copy's own description was told
 src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	MergeRest/NoRest	test	1	R4	the test drives a merge's emitter directly over a store in the clear, whose walk rests on nothing (NoRest)
 src/db.rs	Db::create	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
+src/db.rs	Db::drop_in_child	vault (field or module word)	code	1	stays	the child's drop leaks the parent's vault: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
+src/db.rs	Db::from_device	vault::under	code	1	stays	an open takes an ordered index from the device in a store in the clear alone: under a cipher its envelope is synced, and each chunk held to its tag
 src/db.rs	Db::open	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	dead_record_behind_a_hole	sealed log/manifest	test	1	stays	the sealed log's open: the next file's records zeroed behind its header, the power cut that took them (cipher_holes)
 src/db.rs	dead_record_behind_a_hole	cipher	test	2	stays	the sealed log's open: a look past a hole in a file before the live one, ended where the next file's link names the record before the hole (cipher_holes)
@@ -513,6 +515,8 @@ src/db.rs	a_store_an_old_look_appended_behind_a_hole_opens_to_what_it_held	vault
 src/db.rs	a_store_an_old_look_appended_behind_a_hole_opens_to_what_it_held	vault::OLD_LOOK	test	2	stays	the sealed log's open: a look past a hole in the live log, held to what it found before a later life appended (cipher_holes)
 src/db.rs	opts	vault::tests	test	1	stays	the sealed log's open: a look past a hole in the live log, held to what it found before a later life appended (cipher_holes)
 src/db/vault.rs	LogCipher::by_nonce_whole_each	log record	test	2	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
+src/db/vault.rs	Nonces::new	path out of the encryption modules	code	1	stays	a forked child draws no nonce of its parent's: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
+src/db/vault.rs	Nonces::take	path out of the encryption modules	code	1	stays	a forked child draws no nonce of its parent's: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
 src/db/vault.rs	a_look_past_a_hole_finds_what_it_found_before_later_lives_appended	log record	test	6	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
 src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	cipher	test	4	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	crypt	test	2	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
@@ -521,9 +525,15 @@ src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pi
 src/db.rs	Maint::merged_set	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::unlink_promoted	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
 src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	a_copy_is_made_under_a_new_name_alone	vault::copy_synced	test	2	stays	a checkpoint's copy is made under a new name alone: the test calls the door's copy
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	kind of form file	test	2	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	seg/ord/form ident	test	10	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+src/db/vault.rs	const HELD	file name prefix/suffix	code	1	stays	the temp name a held file is copied under is a seal's, which an open sweeps
+src/db/vault.rs	from_device	passes(	code	1	stays	an open takes a file from the device by its envelope, or by itself where the store keeps it as it is
+src/db/vault.rs	rewrap	path out of the encryption modules	code	1	stays	a rewrap holds the store's lock against a live store of an older release
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cipher	test	4	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	crypt	test	2	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	vault::tests	test	1	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
+src/db.rs	before	vault::hold_registered	code	1	stays	the door's lists held across a fork: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
+src/db.rs	type Lists	vault::Registered	code	1	stays	the door's lists held across a fork: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)

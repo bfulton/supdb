@@ -318,6 +318,37 @@ fn a_checkpoint_left_half_made_is_never_under_its_name_and_the_next_removes_it()
     let _ = std::fs::remove_dir_all(root_of(&d));
 }
 
+/// A second checkpoint to a path one is being made at is refused, naming
+/// it, and touches nothing of the first's: the first holds the `LOCK` of
+/// the directory it builds in, held here by the test in its place.
+#[test]
+fn a_checkpoint_beside_another_to_its_path_is_refused_and_leaves_it_alone() {
+    let (d, c) = dirs("beside");
+    let mut db = a_store_with_everything(&d, small(true));
+    let tmp = checkpoint_tmp(&c);
+    std::fs::create_dir(&tmp).unwrap();
+    std::fs::write(tmp.join("theirs"), b"the other's file").unwrap();
+    let lock = std::fs::File::create(tmp.join("LOCK")).unwrap();
+    lock.try_lock().unwrap();
+    let e = db.checkpoint(&c).unwrap_err();
+    assert_eq!(e.kind(), supdb::ErrorKind::Locked, "{e}");
+    assert!(e.to_string().contains("is being made elsewhere"), "{e}");
+    assert!(!c.exists());
+    assert_eq!(
+        std::fs::read(tmp.join("theirs")).unwrap(),
+        b"the other's file"
+    );
+    // Given up, as a death gives it up: a leftover, removed.
+    drop(lock);
+    db.checkpoint(&c).unwrap();
+    assert!(!tmp.exists() && !c.join("theirs").exists());
+    let ck = Db::open(&c, small(true)).unwrap();
+    assert_eq!(dump(&ck), dump(&db));
+    drop(ck);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(root_of(&d));
+}
+
 /// A checkpoint beside a handle that writes, its put landing in the table
 /// the flush leaves live: the checkpoint holds every write made before the
 /// call, the handle's and the writer's, and not the one made during it,
