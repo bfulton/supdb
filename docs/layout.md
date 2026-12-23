@@ -340,7 +340,7 @@ The first 16 bytes are always `53 55 50 44 42 4f 4e 45 01 00 00 00 ef ac a7 c1`.
 | `0x14` | `WAL_CHAINED` (4), paged | Every frame before this file was synced when it began. A gap is a lost record, and the open refuses. |
 | `0x15` | `WAL_LOOSE` (5), paged | The previous file held unsynced frames. A gap ends the log, except in the first file of the chain, which reads kind 5 as kind 4. |
 | `0x16` | `WAL_LOOSE_RUN` (6), paged | A run closed before this file with records no sync covered. A gap no run fills ends the log, even in the first file. |
-| `0x04`, `0x05`, `0x06` | the same kinds, unpaged | No page headers; frames start at byte 8. Never written for a new file. |
+| `0x04`, `0x05`, `0x06` | the same kinds, unpaged | No release writes one in a file; the open refuses it. |
 
 Any other byte 7 makes the open fail. A file shorter than 8 bytes whose bytes are a prefix of `SUPDBWL` is an empty log.
 
@@ -414,7 +414,7 @@ The file may end at the last frame. It may also go on with zeros, which read as 
 
 1. If the file is missing or empty, the log is empty.
 2. If the first `min(len, 512)` bytes are all zero, the log is empty.
-3. Check the header (section 5.1). Frames start at stream byte 0, which is file offset 24 in a paged file and 8 in an unpaged one.
+3. Check the header (section 5.1). Frames start at stream byte 0, which is file offset 24.
 4. Read the 8-byte frame header, gathering across a page header if one splits it. Stop if the file ends first.
 5. Stop if `len < 9`, or if fewer stream bytes remain than `len`.
 6. For a commit frame (kind 2, `len` 13): stop if its `crc` fails, or if `batch_crc` fails. Otherwise the batch is whole. Its frames with a sequence below the file's start sequence (below) are passed over. The rest must run on from the walk's next sequence, with no gap but one the table below allows. Apply each such record. The next sequence becomes the commit's sequence plus 1. The next batch starts after the commit.
@@ -1180,7 +1180,6 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 - A segment with no extension, or one whose extension words 10 to 18 are zero: read. A zero in words 10 to 18 reads as absent (section 6.2).
 - A run with an unseeded note: kinds `0x5355504452554E31` and `…4E32`, 24 bytes at 2048 only (`kind ‖ start ‖ crc32c(bytes 0..16)` as `u64`), and no copy at 3072.
 - A run with `SUPD` markers: `0 u32 ‖ "SUPD" ‖ crc32c(batch) u32 ‖ len u32 ‖ count u64`, with no seed.
-- An unpaged log (byte 7 `0x04`-`0x06`): frames from byte 8, with no page headers.
 - Ordered index `SUPDORD1`, block form `ZPG1` or version 1: refused, and rebuilt from the segment.
 
 ## 12. What a later release reads

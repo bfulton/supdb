@@ -17627,6 +17627,68 @@ fn a_fallback_past_a_slot_whose_log_retired_is_refused() {
     let _ = std::fs::remove_dir_all(&c);
 }
 
+/// A store of three commits in its first log file and nothing sealed, as a
+/// crash leaves it: the options it was made with.
+fn young(d: &Path) -> Options {
+    let opts = common::files(base());
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    for k in 0..3u32 {
+        db.put(key(k).as_bytes(), b"v0");
+        db.commit().unwrap();
+    }
+    db.crash();
+    opts
+}
+
+/// The files of `d` with their bytes, the lock's aside.
+fn log_dir_of(d: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .map(|e| (e.file_name().into_string().unwrap(), e.path()))
+        .filter(|(n, _)| n != "LOCK")
+        .map(|(n, p)| (n, std::fs::read(p).unwrap()))
+        .collect()
+}
+
+/// Every bit of a log file's name and kind, changed one at a time under a
+/// young store: the open refuses with the directory as found, or reads
+/// every commit. The bit that says the file is in pages, cleared, had the
+/// file read as holding nothing and cut to its header.
+#[test]
+fn a_changed_bit_in_a_logs_first_bytes_loses_no_commit() {
+    let d = scratch("head-bits");
+    let opts = young(&d);
+    let good = log_dir_of(&d);
+    let (mut refused, mut read) = (0, 0);
+    for bit in 0..64 {
+        for (n, b) in &good {
+            std::fs::write(d.join(n), b).unwrap();
+        }
+        let mut log = good["wal-00000000"].clone();
+        log[bit / 8] ^= 1 << (bit % 8);
+        std::fs::write(d.join("wal-00000000"), &log).unwrap();
+        let before = log_dir_of(&d);
+        match Db::open(&d, opts.clone()) {
+            Err(_) => {
+                assert_eq!(log_dir_of(&d), before, "bit {bit}: the refusal wrote");
+                refused += 1;
+            }
+            Ok(db) => {
+                for k in 0..3u32 {
+                    assert_eq!(db.count(key(k).as_bytes()).unwrap(), 1, "bit {bit}: {k}");
+                }
+                db.crash();
+                read += 1;
+            }
+        }
+    }
+    // Chained read as either loose kind says less of what came before the
+    // file, and nothing came before this one.
+    assert_eq!((refused, read), (62, 2));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The pause a live store's copy is taken under (`copy_live`): while the
 /// segment work is paused nothing lands, so a merge let go under it
 /// finishes and waits, its slot unwritten and its inputs in place, and it

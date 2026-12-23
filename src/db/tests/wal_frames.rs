@@ -581,6 +581,21 @@ fn a_log_of_a_kind_this_release_does_not_read_is_refused_as_maybe_a_newer_releas
         256 - 6,
         "every kind but the three and their paged three"
     );
+    // Nor one of a kind it does read without the bit that says the file is
+    // laid in pages, which every log file has: read as a plain stream, it
+    // held nothing and was cut to its header.
+    let whole = log_of(&path, &[&[(WAL_PUT, b"a", b"v")]]);
+    assert_eq!(replayed(&path, 0).unwrap(), ["a=v"], "the premise");
+    for kind in [WAL_CHAINED, WAL_LOOSE, WAL_LOOSE_RUN] {
+        let mut bytes = whole.clone();
+        bytes[WAL_HEAD.len()] = kind;
+        std::fs::write(&path, &bytes).unwrap();
+        let e = replayed(&path, 0).expect_err("a log said to be in no pages");
+        assert!(
+            e.to_string().contains(&format!("header is of kind {kind}")),
+            "kind {kind}: in words: {e}"
+        );
+    }
     std::fs::write(&path, b"NOTALOG!and more bytes behind it").unwrap();
     let e = replayed(&path, 0).expect_err("bytes that are no log's");
     assert!(e.to_string().contains("not a supdb WAL"), "in words: {e}");
@@ -591,10 +606,12 @@ fn a_log_of_a_kind_this_release_does_not_read_is_refused_as_maybe_a_newer_releas
 type Frame<'a> = (u8, &'a [u8], &'a [u8]);
 
 /// A log file of id 7 at `path` holding `batches`, each its frames as
-/// `(kind, key, value)` and its commit frame, numbered from zero.
+/// `(kind, key, value)` and its commit frame, numbered from zero, in the
+/// file's first page.
 fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
     let seed = wal_seed(7);
-    let mut buf = WAL_MAGIC.to_vec();
+    let mut buf = wal_header(WAL_CHAINED | WAL_PAGED).to_vec();
+    buf.extend_from_slice(&wal_page_header(7, 0, 0));
     let mut seq = 0;
     for b in batches {
         let at = buf.len();
@@ -655,7 +672,7 @@ fn a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch() {
     // put's frame of twenty bytes and its commit frame) and the put
     // before it in its own batch, past its length, CRC word, sequence,
     // kind and key length.
-    let key = WAL_MAGIC.len() + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
+    let key = WAL_MAGIC.len() + WAL_PAGE_HEAD + (20 + FRAME_HEADER + WAL_COMMIT_BODY) + 20 + 18;
     assert_eq!(buf[key], b'n', "premise: the newer frame's key");
     buf[key] ^= 1;
     std::fs::write(&path, &buf).unwrap();
