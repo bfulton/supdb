@@ -353,9 +353,6 @@ scan_at_probe::scans
 # (`Db::id_named`), asked of each name a listing of the directory gives: a
 # stranger's file is never taken for the store's own.
 +merge: supdb::db::Db::id_named 0.035
-# `Db::create` holds a closure of its own inline that was a function beside it,
-# and pays 40 instructions a creation for the two together.
-+load_durable,load_buffered: supdb::db::Db::create 0.015
 # A landing's walk of a segment lent by the piece asks for each record by the
 # record's own length, so that one longer than any window reads whole, and
 # answers a rank whose record does not read as damage and not as a key with no
