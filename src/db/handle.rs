@@ -259,6 +259,12 @@ pub struct Reader {
     /// verified (`Reader::lazy_end`), where the handle's reads return to
     /// the code of a store that verified at its open.
     pub(super) attn: std::cell::Cell<u8>,
+    /// The generation of a state at which an outermost operation of this
+    /// handle ends with nothing to do behind the two bytes: under
+    /// `ATTN_LISTS` alone, the one it last looked over its orders of the
+    /// unsealed keys at. `LISTS_LOOK`, no state's, where there is anything
+    /// else (`Reader::lists_looked`), so that the end asks this and no more.
+    pub(super) lists_at: std::cell::Cell<u64>,
 }
 
 /// `Reader::attn`'s census bit, and `Reader::attn_open`'s open window.
@@ -270,6 +276,10 @@ pub(super) const ATTN_OPEN: u8 = 1;
 /// is under one: every test of it reads a constant there, and the branch
 /// behind it is removed.
 pub(super) const ATTN_PAGED: u8 = 2;
+
+/// What the end of an outermost operation has work for beside the lists
+/// (`ATTN_LISTS`): a census window that counts it, and the cache's looks.
+pub(super) const ATTN_ENDS: u8 = ATTN_COUNTING | ATTN_PAGED;
 
 /// Whether `attn` holds `ATTN_PAGED`: never in a build without the cipher
 /// (`cipher`), where no store is paged and the question folds away.
@@ -287,6 +297,17 @@ pub(super) const ATTN_COUNTING: u8 = 4;
 /// open verified every section, or that was created, has neither bit, and
 /// pays nothing for the check at first read.
 pub(super) const ATTN_LAZY: u8 = 8;
+/// The handle keeps an order of unsealed keys (`FormsState::scan_keys`,
+/// `FormsState::nested_keys`), in both, from the scan that makes the first
+/// (`Reader::keeps_list`), which every scan inside a scan is inside. Its
+/// operations begin as they did, and the outermost ends with a compare of
+/// two generations (`Reader::lists_stand`), which says whether the store has
+/// moved on: then a list of the state it left goes (`Reader::lists_end`). A
+/// handle's with a slot alone, since the writer's own is kept current by its
+/// commits; one that keeps none has neither bit and pays nothing.
+pub(super) const ATTN_LISTS: u8 = 16;
+/// `Reader::lists_at` of no state: the end looks (`Reader::leave_slow`).
+pub(super) const LISTS_LOOK: u64 = u64::MAX;
 
 /// How long a turn of the segment work verifies pieces ahead of the reads
 /// (`Maint::key_check_step`), a batch of `KEY_CHECK_BATCH` at a time: short
@@ -2047,7 +2068,7 @@ impl<'a> Entered<'a> {
         let rd = self.r;
         std::mem::forget(self);
         let r = if rd.attn.get() != 0
-            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY) != 0
+            && rd.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED | ATTN_LAZY | ATTN_LISTS) != 0
         {
             rd.end_slow(r)
         } else {

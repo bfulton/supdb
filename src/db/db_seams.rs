@@ -83,6 +83,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(0),
             slot: None,
             pin_slot,
@@ -148,6 +149,7 @@ impl Reader {
                 zmemo: self.opts.handle_memo(),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(bits),
+                lists_at: std::cell::Cell::new(LISTS_LOOK),
                 attn: std::cell::Cell::new(bits),
                 slot: Some(slot),
                 pin_slot: None,
@@ -287,6 +289,7 @@ impl Reader {
             zmemo: self.opts.handle_memo(),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(u8::from(
                 counted && self.opts.zpages == ZPages::Auto && !z_auto_inert(&self.opts),
             )),

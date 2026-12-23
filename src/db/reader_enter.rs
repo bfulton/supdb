@@ -240,13 +240,19 @@ impl Reader {
                 self.sweep_at_leave();
             }
         }
-        if census
-            && self.attn.get() != 0
-            && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0
-        {
-            self.leave_slow();
-        }
-        if let Some(slot) = self.slot {
+        // Asked in each arm of the handle's test and not before it: the
+        // compare is a handle's, whose operation holds its state here, and
+        // the writer's has given it up above. The slot's number is read
+        // where it is used: kept across the call here, it took a register
+        // saved and restored at every operation's end, five instructions.
+        if self.slot.is_some() {
+            if census
+                && self.attn.get() != 0
+                && self.attn_open.get() & (ATTN_ENDS | ATTN_LISTS) != 0
+                && !self.lists_stand()
+            {
+                self.leave_slow();
+            }
             if self.isolation.get() != Isolation::Snapshot {
                 self.held
                     .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
@@ -254,8 +260,16 @@ impl Reader {
             } else if self.snap_owed.get() {
                 // A snapshot taken inside this operation: from here its
                 // pin is the snapshot's alone.
-                self.snapshot_settle(slot);
+                if let Some(slot) = self.slot {
+                    self.snapshot_settle(slot);
+                }
             }
+        } else if census && self.attn_open.get() & ATTN_ENDS != 0 {
+            // `attn` is not asked: neither bit is open with it zero, and
+            // asked in both arms it was loaded before either, an
+            // instruction a read.
+            debug_assert!(self.attn.get() != 0, "a bit open that is not looked for");
+            self.leave_slow();
         }
     }
 
@@ -273,8 +287,8 @@ impl Reader {
     /// plain store's read three instructions for a branch it never takes.
     #[inline(never)]
     pub(super) fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
-        if self.depth_plain() == 1
-            && (self.page_snap.get() || self.attn_open.get() & ATTN_COUNTING != 0)
+        if self.outermost()
+            && (self.page_snap.get() || self.attn_open.get() & (ATTN_COUNTING | ATTN_LISTS) != 0)
         {
             self.leave_slow();
         }
@@ -300,6 +314,9 @@ impl Reader {
     /// (`paged_begin`), which the slot's own word says.
     #[inline(never)]
     pub(super) fn leave_slow(&self) {
+        if self.attn_open.get() & ATTN_LISTS != 0 && self.fs().log_gen.get() != self.state().gen {
+            self.lists_end();
+        }
         if self.attn.get() & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
             self.zcensus_end();
         }
@@ -308,6 +325,62 @@ impl Reader {
             && !self.shared.readers.page_is_idle_at(self.own())
         {
             self.shared.readers.page_idle_at(self.own());
+        }
+        self.lists_looked();
+    }
+
+    /// This handle keeps an order of the unsealed keys from here
+    /// (`ATTN_LISTS`).
+    pub(super) fn keeps_list(&self) {
+        if self.slot.is_some() {
+            self.attn.set(self.attn.get() | ATTN_LISTS);
+            self.attn_open.set(self.attn_open.get() | ATTN_LISTS);
+            self.lists_looked();
+        }
+    }
+
+    /// What the next end is to compare with (`Reader::lists_at`), once this
+    /// one's look is made: the state in hand, where the lists are all there
+    /// is to look at.
+    fn lists_looked(&self) {
+        let open = self.attn_open.get() & (ATTN_ENDS | ATTN_LISTS);
+        self.lists_at.set(if open == ATTN_LISTS {
+            self.state().gen
+        } else {
+            LISTS_LOOK
+        });
+    }
+
+    /// Whether the outermost operation of a handle, at its end, read the
+    /// state the handle's lists were last looked over at, and has nothing
+    /// else to look at (`Reader::lists_at`).
+    #[inline(always)]
+    fn lists_stand(&self) -> bool {
+        let held = self.held.load(AtomicOrdering::Relaxed);
+        debug_assert!(!held.is_null(), "an operation of a handle holds its state");
+        // SAFETY: the operation in progress holds the state pinned.
+        let stand = unsafe { &*held }.gen == self.lists_at.get();
+        debug_assert!(
+            !stand || self.attn_open.get() & ATTN_ENDS == 0,
+            "an end with more than the lists to look at"
+        );
+        stand
+    }
+
+    /// The end of the outermost operation over a state published since the
+    /// orders of the unsealed keys this handle keeps were made: the
+    /// handle's note moves to it as its next scan's log read would move it
+    /// (`log_moved`), which keeps of them what stands there and drops the
+    /// rest, the copies of the tables that have landed with it. Left to
+    /// the next scan, a handle that made none held whole tables' copies
+    /// for its life.
+    #[cold]
+    #[inline(never)]
+    fn lists_end(&self) {
+        self.log_moved(self.state());
+        if self.fs().scan_keys.borrow().is_none() && self.fs().nested_keys.borrow().is_none() {
+            self.attn.set(self.attn.get() & !ATTN_LISTS);
+            self.attn_open.set(self.attn_open.get() & !ATTN_LISTS);
         }
     }
 
@@ -427,7 +500,7 @@ impl Reader {
         // arm for it, whose call alone cost a scan nine instructions of
         // moves about its registers.
         let slow = self.attn.get() != 0
-            && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW);
+            && (self.attn_open.get() & !ATTN_LISTS != 0 || self.shared.zgate.word() != ZGATE_RAW);
         slow && self.begin_slow::<CURSOR>(scan) && cfg!(feature = "cipher")
     }
 
@@ -571,6 +644,7 @@ impl Reader {
         }
         if w.counting {
             self.attn_open.set(self.attn_open.get() | ATTN_COUNTING);
+            self.lists_at.set(LISTS_LOOK);
         } else {
             self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         }
@@ -1026,9 +1100,8 @@ impl Reader {
     /// before the table that has them is live (`MemTable::leaving`), so a
     /// position taken in it may be short of them: the state is read again
     /// until that table is, which is the writer's own few steps to its
-    /// publish, none of which can fail or wait for a reader. The length is
-    /// loaded first, and the writer sets the word before the cut, so a
-    /// length that is short is met with the word set.
+    /// publish, none of which can fail or wait for a reader
+    /// (`unless_leaving`, `cut_leaving`).
     #[cold]
     #[inline(never)]
     fn dirty_at(&self) -> (*mut State, (usize, usize, u64)) {
@@ -1037,8 +1110,7 @@ impl Reader {
             // SAFETY: the handle's slot is pinned, from before this load,
             // so the state is not freed under it.
             let mem = &unsafe { &*p }.mem;
-            let at = mem.written_at();
-            if !mem.leaving.load(AtomicOrdering::Acquire) {
+            if let Some(at) = unless_leaving(&mem.leaving, || mem.written_at()) {
                 return (p, at);
             }
             #[cfg(test)]

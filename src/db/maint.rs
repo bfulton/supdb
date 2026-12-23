@@ -2,6 +2,20 @@
 
 use super::*;
 
+/// A spare log file held to about what a log grows to before it is rotated
+/// (`Db::rotate_wal_by_size`): one more than twice as long, which a batch
+/// far past that size left, is cut to `seal` bytes in whole pages. A
+/// recycled file keeps its length and is recycled again, so without the cut
+/// the longest log ever written was the store's for the life of the process.
+/// A file a small batch carried past the size keeps its length, so that a
+/// store of ordinary batches cuts none.
+pub(super) fn hold_spare(spare: &Path, seal: u64) -> Result<()> {
+    if vault::len(spare)? > seal.saturating_mul(2) {
+        vault::open_write(spare)?.set_len(seal.next_multiple_of(zselect::PAGE))?;
+    }
+    Ok(())
+}
+
 impl Maint {
     /// What a dead process holds no longer, given up at a crash
     /// (`Db::crash`) with no owner's drop run: this work's description of
@@ -2087,7 +2101,11 @@ impl Maint {
                 let id = Db::wal_id_of(&old).unwrap_or(0);
                 let spare = Db::spare_path(&self.dir, id);
                 if vault::rename(&old, &spare).is_ok() {
-                    self.shared.offer_spare(spare);
+                    if hold_spare(&spare, self.opts.seal_bytes as u64).is_ok() {
+                        self.shared.offer_spare(spare);
+                    } else {
+                        let _ = vault::remove_file(spare);
+                    }
                     continue;
                 }
             }

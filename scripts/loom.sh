@@ -71,6 +71,11 @@
 #                     unset, and the slot is empty behind it;
 #   the stop's order  the answer swapped in before the flag is raised: a
 #                     commit takes the answer and reads the flag unset;
+#   leaving           the word set after the cut (`cut_leaving`): a read under
+#                     `Isolation::Dirty` loads the cut length and then the
+#                     word not yet set;
+#   leaving-read      the word read before the length (`unless_leaving`): the
+#                     cut comes between the two;
 #   the telling       the fence before a fill's telling gone
 #                     (`pager::tell`): the fill reads the flag still set
 #                     while the evictor's look reads the count without it;
@@ -149,6 +154,7 @@ db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
+db::loom_models::a_read_beside_a_runs_cut_is_not_short
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
 "
@@ -193,7 +199,11 @@ ran=$(grep -c '^test db::\(pager::\)\{0,1\}loom_models::.* \.\.\. ok$' "$log")
 # stdin, read by red() below.
 red() {
   name=$1; file=$2; model=$3; words=$4
-  copy="$(mktemp -d "$work/red.XXXXXX")" || fail "no temporary directory"
+  # One place for every copy, by which cargo knows the crate: what a mutant
+  # does not touch is the last copy's build of it (the profile is
+  # incremental), and not the whole library's again.
+  copy="$work/red"
+  rm -rf "$copy" && mkdir "$copy" || fail "no place for a copy"
   cp -R "$root/src" "$root/tests" "$root/examples" "$root/Cargo.toml" "$root/Cargo.lock" "$copy/" ||
     fail "copy"
   python3 -c '
@@ -205,9 +215,26 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
 ' "$root" "$copy/$file" || fail "the red input $name did not apply"
   rlog="$work/red-$name.log"
   # A target directory of its own: one shared with the tree's took the
-  # tree's build of the crate for the copy's.
-  run "$copy" "$work/target-red" "$rlog" "$model" -- --exact
-  [ $? != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
+  # tree's build of the crate for the copy's. The library is not optimised
+  # and what it is explored by is (`--config`): each copy is built for one
+  # model, whose time is loom's. Explored under one preemption first, then
+  # two, then the model's own bound, the first that fails: an interleaving a
+  # smaller bound has, the model's has too, and under its own a model may be
+  # minutes on its way to one.
+  began=$(date +%s)
+  for bound in 1 2 ""; do
+    (export CARGO_INCREMENTAL=1 CARGO_PROFILE_CHECKED_OPT_LEVEL=0
+      [ -z "$bound" ] || export SUPDB_LOOM_PREEMPTIONS="$bound"
+      run "$copy" "$work/target-red" "$rlog" \
+        --config 'profile.checked.package."*".opt-level=3' "$model" -- --exact)
+    code=$?
+    # Its own build and not the copy's before it, whose files lay in the
+    # same place.
+    [ "$bound" != 1 ] || grep -q "^ *Compiling supdb v" "$rlog" ||
+      fail "the red input $name: the copy was not built ($rlog)"
+    [ "$code" = 0 ] || break
+  done
+  [ "$code" != 0 ] || fail "the red input $name: $model passed over its mutant ($rlog)"
   grep -q "^test $model \.\.\. FAILED$" "$rlog" ||
     {
       show "$rlog"
@@ -220,7 +247,8 @@ edit.replace(sys.argv[2], a, b.rstrip("\n"))
     }
   rm -rf "$copy"
   copy=""
-  echo "loom: the red input $name fails $model"
+  echo "loom: the red input $name fails $model ($(($(date +%s) - began)) s, $(
+    sed -n 's/^test result: .* finished in \(.*\)$/\1/p' "$rlog") of it the model, preemptions ${bound:-its own})"
 }
 
 red pin src/db.rs db::loom_models::a_pin_holds_what_it_read_past_a_publish \
@@ -434,6 +462,25 @@ red stop-order src/db.rs db::loom_models::a_stop_beside_an_error_that_waits_is_h
     let over = slot.swap(answer(), AtomicOrdering::AcqRel);
     stopped.store(true, AtomicOrdering::Release);
     over
+EOF
+
+red leaving src/db.rs db::loom_models::a_read_beside_a_runs_cut_is_not_short \
+  "a position short of the staged entry" <<'EOF'
+    leaving.store(true, AtomicOrdering::Release);
+    cut();
+=>
+    cut();
+    leaving.store(true, AtomicOrdering::Release);
+EOF
+
+red leaving-read src/db.rs db::loom_models::a_read_beside_a_runs_cut_is_not_short \
+  "a position short of the staged entry" <<'EOF'
+    let at = read();
+    (!leaving.load(AtomicOrdering::Acquire)).then_some(at)
+=>
+    let stands = !leaving.load(AtomicOrdering::Acquire);
+    let at = read();
+    stands.then_some(at)
 EOF
 
 red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \

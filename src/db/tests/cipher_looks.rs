@@ -2339,3 +2339,14 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
     }
     assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
 }
+
+/// A handle of a paged store has its looks at every outermost end, so a
+/// list it keeps spares none (`ends_beside_a_list`).
+#[test]
+fn a_kept_list_keeps_no_end_from_its_looks() {
+    let mut db = store_of_keys("kept-looks", 2_000);
+    super::kept_memory::ends_beside_a_list(&mut db, &rest_key(7), true);
+    drop(db);
+    let dir = format!("supdb-next-keys-kept-looks-{}", std::process::id());
+    std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
+}

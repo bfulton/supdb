@@ -383,6 +383,37 @@ scan_at_probe::scans
 # (`Db::id_named`), asked of each name a listing of the directory gives: a
 # stranger's file is never taken for the store's own.
 +merge: supdb::db::Db::id_named 0.035
+# A read-modify-write's closure runs once the put is made and nothing is held,
+# so it may read or write the key, flush, or wait for a thread that does. What
+# the put is written over is copied out first, and `Reader::rmw` takes in the
+# put `MemTable::rewrite_in_place` made: 24.0 an operation in all where the
+# value keeps its length, and 46.3 and 32.9 fewer where it does not and over a
+# key appended to.
++shared_rmw: supdb::db::Reader::rmw 5
++shared_rmw: __memcpy_avx_unaligned_erms 22
++shared_rmw_resized: supdb::db::Reader::rmw 34
++shared_rmw_appended: __memcpy_avx_unaligned_erms 8.1
+# The first lengths of a writer's ranges are walked in place of a tree looked
+# through twice, so a writer whose values change length reuses what it leaves.
++shared_rmw_appended: supdb::db::MemTable::chunks_shared 0.64
+# A handle that scanned lets the lists of the state it scanned go at the end
+# of a read once the store has moved on: the move of a handle's note to a new
+# state is a function of its own, out of `Reader::sync_log`, which loses more.
++scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Reader::log_moved 0.165
++land: supdb::db::Reader::log_moved 0.0035
+# A partition's bounds hold the cuts of its own keys alone, found by their
+# place past the first: a subtraction a key, where each bounds had a word for
+# every unsealed key of the store.
++land: supdb::db::SnapBounds::cuts_of 0.39
++land: supdb::db::BuildCtx::snap_bounds 0.056
++land: supdb::db::BuildCtx::materialize 0.024
+# A block given back to a full pool takes the place of longer ones: the keeping
+# is one function for both ways in, which `BlockPool::give` had in it.
++land,merge: supdb::db::blocks::Held::give 0.0165
+# A handle that keeps a list of the unsealed keys lets it go at the first
+# read's end past the state it is of: a compare of two generations there
+# (`Reader::lists_stand`), and none for a handle that keeps no list.
++shared_read_scanned: supdb::db::Reader::leave 5
 # A landing's walk of a segment lent by the piece asks for each record by the
 # record's own length, so that one longer than any window reads whole, and
 # answers a rank whose record does not read as damage and not as a key with no
@@ -402,3 +433,11 @@ scan_at_probe::scans
 # open that takes flags: 26 instructions a file, in a function of its own.
 +merge: supdb::bytes::MmapBytes::open_store 0.02
 +land: supdb::bytes::MmapBytes::open_store 0.0105
+# A handle's memo is held to its cap by the bytes its buffers have, where it
+# was held by the count of its slots, thirty times the cap by arithmetic: at
+# each group it takes, one compare of the buffer's length with a page and its
+# branch. A buffer grows inside the decode, which knows no memo; told of it by
+# a word in the buffer, every read's buffer was longer and cost more.
++read_z: supdb::db::zfile::ZFile::open_group_with 2.7
++scan_z: supdb::db::zfile::ZFile::open_group_with 7.7
++scan_long_z: supdb::db::zfile::ZFile::open_group_with 306

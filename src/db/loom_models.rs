@@ -22,16 +22,16 @@
 //! memory.
 
 use super::{
-    asleep_seen, close_to_writes, look_lives, look_stands, publish_over, put_where_empty,
-    raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
-    seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over, sweep_quiet_lists,
-    take_waiting, write_begins, write_is_out, write_nests, write_reads_closed, QuietEnd, QuietList,
-    Readers, RetireList,
+    asleep_seen, close_to_writes, cut_leaving, look_lives, look_stands, publish_over,
+    put_where_empty, raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin,
+    seq_kept, seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over,
+    sweep_quiet_lists, take_waiting, unless_leaving, write_begins, write_is_out, write_nests,
+    write_reads_closed, QuietEnd, QuietList, Readers, RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 
 /// What readers follow: a payload whose cell is 1 while it stands and 0
 /// once a sweep has freed it.
@@ -264,7 +264,11 @@ impl Drop for World {
 
 fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
     let mut b = loom::model::Builder::new();
-    b.preemption_bound = Some(threads_preempted);
+    // A red input is explored under a smaller bound first (`scripts/loom.sh`):
+    // what fails there is an interleaving this bound has as well.
+    let most = std::env::var("SUPDB_LOOM_PREEMPTIONS").ok();
+    let most = most.map_or(threads_preempted, |m| m.parse().expect("a count"));
+    b.preemption_bound = Some(threads_preempted.min(most));
     b.max_branches = 100_000;
     b.check(f);
 }
@@ -734,5 +738,24 @@ fn a_stop_beside_an_error_that_waits_is_heard() {
             "a stopped queue that no commit hears of"
         );
         assert!(over.is_null() || over == merges);
+    });
+}
+
+/// A read under `Isolation::Dirty` beside the writer that leaves a run
+/// (`cut_leaving`, `unless_leaving`, as `Db::close_direct_under` and
+/// `Reader::dirty_at` make them), the run of one committed entry and one
+/// staged: the read waits, or its position has both.
+#[test]
+fn a_read_beside_a_runs_cut_is_not_short() {
+    model(2, || {
+        let leaving = Arc::new(AtomicBool::new(false));
+        let len = Arc::new(AtomicU64::new(2));
+        let (l, n) = (leaving.clone(), len.clone());
+        let writer = loom::thread::spawn(move || {
+            cut_leaving(&l, || n.store(1, Release));
+        });
+        let at = unless_leaving(&leaving, || len.load(Acquire));
+        assert!(at != Some(1), "a position short of the staged entry");
+        writer.join().unwrap();
     });
 }
