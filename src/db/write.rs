@@ -2387,7 +2387,7 @@ impl Db {
         // The fresh table and its copy need blocks: one the kernel or the
         // allocator will not give leaves the batch where it is, and is
         // kept as any batch that cannot be dropped is (`rollback`).
-        let fresh = match MemTable::new(self.opts.block_shape(&self.shared.table_pool)) {
+        let mut fresh = match MemTable::new(self.opts.block_shape(&self.shared.table_pool)) {
             Ok(f) => f,
             Err(e) => return Err(self.keep_lost(e)),
         };
@@ -2428,6 +2428,7 @@ impl Db {
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
         self.drop_blocks_for(10);
+        fresh.born = self.shared.readers.birth();
         self.set_mem(std::sync::Arc::new(fresh));
         self.mem_bytes = bytes;
         self.recount_max_key();

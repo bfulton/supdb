@@ -1655,10 +1655,10 @@ impl Reader {
     pub(super) fn recut_sparse(
         &self,
         seg: &Seg,
-        b: usize,
+        (p, b): (usize, usize),
         form: &mut std::sync::Arc<Cached>,
     ) -> bool {
-        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(self.fbytes(form)) {
+        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(p, b, form) {
             return false;
         }
         let Cached::Sparse(sb) = std::sync::Arc::make_mut(form) else {

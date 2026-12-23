@@ -268,7 +268,12 @@ impl Reader {
                 *cell.borrow_mut() = from.borrow_mut().take();
             }
         }
-        drop(old);
+        // The tables of partitions the state has rewritten.
+        for cell in old {
+            if let Some(t) = cell.into_inner() {
+                self.leave_table(usize::MAX, &t);
+            }
+        }
 
         // Every overlaid block holds a form only where every partition has
         // a table: one a publish added -- a promotion's -- has none yet.
@@ -309,7 +314,7 @@ impl Reader {
                 if rebased
                     && sparse
                     && self.opts.rebase_recuts_sparse()
-                    && self.recut_sparse(seg, b, t.slots[b].as_mut().expect("a sparse form"))
+                    && self.recut_sparse(seg, (p, b), t.slots[b].as_mut().expect("a sparse form"))
                 {
                     sparse = false;
                 }
@@ -318,6 +323,9 @@ impl Reader {
                         complete = false;
                     }
                     if let Some(f) = t.slots[b].take() {
+                        if std::sync::Arc::strong_count(&f) > 1 {
+                            self.leave_form(p, b, &f);
+                        }
                         self.note_freed(self.fbytes(&f));
                     }
                     t.dirty[b] = false;
@@ -845,8 +853,11 @@ impl Reader {
     pub(super) fn drop_blocks(&self) {
         self.shared.forms_events[0].fetch_add(1, AtomicOrdering::Relaxed);
         self.note_freed(self.fs().cache_bytes.get());
-        for t in self.fs().tables.borrow().iter() {
-            *t.borrow_mut() = None;
+        for (p, t) in self.fs().tables.borrow().iter().enumerate() {
+            let held = t.borrow_mut().take();
+            if let (Some(t), None) = (&held, self.slot) {
+                self.leave_table(p, t);
+            }
         }
         // The writer's forms go, and with them what the state publishes
         // of them: a block the writer holds no form for has none
@@ -1789,7 +1800,9 @@ impl Reader {
     /// Whether the forms kept for pins alone come to more than a quarter of
     /// the cache's budget, as given or as the store opened with and not as
     /// it has grown since into room that comes and goes
-    /// (`grow_auto_budget`): the replaced ones that wait, and, where a
+    /// (`grow_auto_budget`), or, where there is none, of what the writer's
+    /// cache holds and no less than `HELD_FORMS_LEAST`: the replaced ones
+    /// that wait, and, where a
     /// caller's pin stands that will hold them, the published ones the
     /// writer has replaced in its own table since its last publish
     /// (`Shared::forms_over`), which that publish retires. Past it nothing
@@ -1801,35 +1814,70 @@ impl Reader {
     /// cursor's or a long scan's, costs that and the forms it found,
     /// however long it stands beside commits, and nobody waits for it.
     pub(super) fn held_forms_past(&self) -> bool {
-        let most = self.opts.scan_cache_bytes.max(self.shared.auto_cache_bytes) / 4;
+        let given = self.opts.scan_cache_bytes.max(self.shared.auto_cache_bytes);
+        let most = match given {
+            0 => HELD_FORMS_LEAST.max(self.fs().cache_bytes.get() / 4),
+            given => given / 4,
+        };
         let retired = self
             .shared
             .retired_forms
             .bytes
             .load(AtomicOrdering::Relaxed);
         let over = self.shared.forms_over.load(AtomicOrdering::Relaxed);
-        most > 0
-            && retired + over > most
-            && (retired > most || self.shared.readers.a_caller_stands())
+        retired + over > most && (retired > most || self.shared.readers.a_caller_stands())
     }
 
-    /// A form of the writer's about to be replaced by a copy of `bytes`
-    /// while the state, or a reader, holds it: refused past the bound
-    /// (`held_forms_past`), and counted toward it otherwise. A caller's
-    /// handle's copies are its own share's.
+    /// `form`, the writer's own for block `b` of partition `p`, about to be
+    /// replaced by a copy while the state, or a reader, holds it: refused
+    /// past the bound (`held_forms_past`), and counted toward it otherwise,
+    /// until the publish that retires it, or as retired here where the
+    /// state publishes another or none. A caller's handle's copies are its
+    /// own share's.
     #[cold]
     #[inline(never)]
-    pub(super) fn copy_refused(&self, bytes: usize) -> bool {
+    pub(super) fn copy_refused(&self, p: usize, b: usize, form: &std::sync::Arc<Cached>) -> bool {
         if self.slot.is_some() || !self.opts.commit_forms() {
             return false;
         }
         if self.held_forms_past() {
             return true;
         }
-        self.shared
-            .forms_over
-            .fetch_add(bytes, AtomicOrdering::Relaxed);
+        if !self.leave_form(p, b, form) {
+            self.shared
+                .forms_over
+                .fetch_add(self.fbytes(form), AtomicOrdering::Relaxed);
+        }
         false
+    }
+
+    /// `form`, which the writer lets go of and others hold, retired where
+    /// the state does not publish it for block `b` of partition `p`: a
+    /// freeze's state publishes no form, and one that lands a merge none of
+    /// the partitions it rewrote, so what is left is a replaced state's
+    /// alone and no publish retires it. False where the state publishes it.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn leave_form(&self, p: usize, b: usize, form: &std::sync::Arc<Cached>) -> bool {
+        let at = self.state().forms.get(p).and_then(|f| f.get(b));
+        let at = at.map_or(std::ptr::null_mut(), |s| s.load(AtomicOrdering::Acquire));
+        // SAFETY: as in `canonical`.
+        if !at.is_null() && std::sync::Arc::ptr_eq(&unsafe { &*at }.form, form) {
+            return false;
+        }
+        let left = Box::into_raw(Box::new(CanonicalForm {
+            form: form.clone(),
+            bytes: self.fbytes(form),
+            at: 0,
+        }));
+        retire_bumped(
+            &self.shared.readers,
+            &self.shared.retired_forms,
+            REACHED_OPEN,
+            RetiredForm(left),
+        );
+        self.shared.owe();
+        true
     }
 
     /// The forms published for a handle just claimed, when
@@ -1952,6 +2000,22 @@ impl Reader {
                 RetiredForm(old),
             );
             self.shared.owe();
+        }
+    }
+
+    /// `leave_form` for every form of a table the writer drops whole, the
+    /// one of partition `p` in the state or of none: where a caller's pin
+    /// stands, since with none what a replaced state holds goes at once.
+    pub(super) fn leave_table(&self, p: usize, t: &BlockTable) {
+        if !self.opts.commit_forms() || !self.shared.readers.a_caller_stands() {
+            return;
+        }
+        for (b, form) in t.slots.iter().enumerate() {
+            if let Some(form) = form {
+                if std::sync::Arc::strong_count(form) > 1 && !matches!(**form, Cached::Clean) {
+                    self.leave_form(p, b, form);
+                }
+            }
         }
     }
 
@@ -3402,12 +3466,12 @@ impl Reader {
         true
     }
 
-    /// `short_of_room` asked again for a block walked for want of room: by a
-    /// caller's handle at one walk in `SHARE_TURNS`, which the sum over the
-    /// handles is made at.
+    /// `short_of_room` asked again for a block walked for want of room, at
+    /// one walk in `SHARE_TURNS`, since a caller's handle sums over the
+    /// handles for it.
     pub(super) fn room_now(&self) -> bool {
         let turn = self.fs().short_turns.get() + 1;
-        if self.counted && turn < SHARE_TURNS {
+        if turn < SHARE_TURNS {
             self.fs().short_turns.set(turn);
             return false;
         }
@@ -3787,6 +3851,9 @@ impl Reader {
         // Whatever was published for the block is not this handle's to
         // keep current any more: a reader builds it for itself.
         if retract && self.opts.commit_forms() && self.slot.is_none() {
+            if std::sync::Arc::strong_count(&c) > 1 && !matches!(*c, Cached::Clean) {
+                self.leave_form(p, b, &c);
+            }
             self.publish_marker(p, b);
         }
         let bytes = self.fbytes(&c);
@@ -4717,7 +4784,7 @@ impl Reader {
             return Ok(());
         };
         // Past the slot's and the one here, the state's or a reader's.
-        if std::sync::Arc::strong_count(&form) > 2 && self.copy_refused(self.fbytes(&form)) {
+        if std::sync::Arc::strong_count(&form) > 2 && self.copy_refused(at, b, &form) {
             return Ok(());
         }
         let np = self.segs().partition_point(|s| s.level > 0);
@@ -5030,7 +5097,9 @@ impl Reader {
             .as_ref()
             .is_some_and(|a| std::sync::Arc::strong_count(a) > 1 && !matches!(**a, Cached::Clean));
         if cloned {
-            if self.copy_refused(before) {
+            let form = table.slots[b].clone().expect("a clone's original");
+            if self.copy_refused(at, b, &form) {
+                drop(form);
                 self.unlist(at, b, table);
                 return Ok(());
             }
