@@ -1938,6 +1938,7 @@ fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
             m.append(&mut db, &key(k), "old");
         }
         db.commit().unwrap();
+        wait_for("the pass at its hold", || db.upkeep_holding());
         db.seal().unwrap();
         for &k in keys.iter().rev().take(1000) {
             m.delete(&mut db, &key(k));
@@ -2007,6 +2008,9 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
         m.append(&mut db, &key(k), "old");
     }
     db.commit().unwrap();
+    // The thread has this commit's hand-over, and not the next one's, before
+    // the table it is about is frozen.
+    wait_for("the pass at its hold", || db.upkeep_holding());
     db.seal().unwrap();
     for &k in keys.iter().rev().take(1000) {
         m.delete(&mut db, &key(k));
