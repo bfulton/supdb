@@ -307,8 +307,8 @@ make that cheap:
   a record only where two keys tie.
 - The **block cache** holds merged results, not disk blocks. For each
   stretch of 64 partition records that a scan reads beneath unsealed
-  writes, it keeps one sorted, merged copy, so the next scan walks that
-  where it would merge again. The copies are kept current with each commit.
+  writes, unless its values are long, it keeps one merged copy, so the next
+  scan walks that instead. The copies are kept current with each commit.
 
 ## Amplification
 

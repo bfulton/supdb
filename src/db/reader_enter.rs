@@ -1547,6 +1547,23 @@ impl Reader {
         self.state().has_tombstones()
     }
 
+    /// Whether a read asks its sources for a tombstone, newest first, before
+    /// it hands a value of any over: where the store holds one, and in a
+    /// read of a live table that takes writes under it. A read bounded to a
+    /// commit sees no tombstone the store lacked as it began, and the
+    /// writer's own reads have its writes wait for them.
+    #[inline]
+    pub(super) fn cuts(&self) -> bool {
+        self.has_tombstones() || self.unbounded()
+    }
+
+    /// Whether a write may land in what this read sees while it reads: a
+    /// handle's under `Isolation::Dirty`, and any of a shared table.
+    #[inline]
+    pub(super) fn unbounded(&self) -> bool {
+        self.mem().shared.is_some() || (self.wm() == SEE_ALL && self.slot.is_some())
+    }
+
     /// The fences a range merge should rewrite now, or `None` when the store
     /// is not partitioned yet (the first partitioning takes every key). A
     /// piece that is not aligned to a live range selects every range it

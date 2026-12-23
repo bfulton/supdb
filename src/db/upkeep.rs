@@ -558,7 +558,7 @@ mod copy_build_tests {
     /// feed one: an entry opened at a key, its values pushed, and closed at
     /// the next key or the end.
     fn build(entries: &[(&[u8], &[&[u8]])], packed: bool) -> CachedBlock {
-        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed);
+        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed, usize::MAX);
         let mut open = false;
         for (k, vals) in entries {
             if open {
@@ -573,7 +573,7 @@ mod copy_build_tests {
         if open {
             b.end();
         }
-        b.finish()
+        b.finish().expect("no bound to pass")
     }
 
     /// What a copy holds, read through the accessors either shape answers.
@@ -734,13 +734,12 @@ mod pace_runs_tests {
         );
     }
 }
-/// The steps a pass on the upkeep thread reads and settles in where it
-/// yields (`Options::upkeep_yields`): entries of the live log a step, and
-/// writes of the frozen tables' carried tails a step. A step is what a
-/// writer waits for, read at about a tenth of a microsecond an entry and
-/// settled at half to one and a half a write: a few milliseconds here.
+/// The entries of the live log a pass on the upkeep thread reads and
+/// settles in a step where it yields (`Options::upkeep_yields`). A step is
+/// what a writer waits for, read at about a tenth of a microsecond an entry
+/// and settled at half to one and a half a write: a few milliseconds here.
+/// The first step also settles whatever frozen tables left unsettled.
 pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
-pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
 
 impl Lend {
     /// `fs` handed over, to be brought to `to`.

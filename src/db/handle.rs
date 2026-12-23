@@ -1644,6 +1644,8 @@ pub struct Cursor<'a> {
     pub(super) left: usize,
     /// The whole scan's length, by which each page's walk is advised.
     pub(super) span: usize,
+    /// The most keys the next page takes (`fill`).
+    pub(super) page: usize,
     /// The page's copies.
     pub(super) bufs: CursorBufs,
     /// The next item `next_value` hands over.
@@ -1663,6 +1665,13 @@ pub(super) struct CursorBufs {
 /// The last pages a cursor on this thread gave back, if they are not too
 /// large to keep: a cursor is the thread's that made it.
 pub(super) const CURSOR_BUFS_KEPT: usize = 1 << 20;
+
+/// The keys a cursor's page takes where `keys` of them take `bytes`.
+#[inline]
+pub(super) fn page_of(bytes: usize, keys: usize) -> usize {
+    let mean = bytes / keys.max(1);
+    (CURSOR_BUFS_KEPT / mean.max(1)).clamp(1, SCAN_REST)
+}
 
 std::thread_local! {
     static CURSOR_BUFS: std::cell::Cell<Option<CursorBufs>> =
@@ -1732,7 +1741,12 @@ impl Cursor<'_> {
     }
 
     /// The next page, walked in the cursor's state: at most `SCAN_REST`
-    /// keys, as a long scan under a cipher walks between its rests. The
+    /// keys, as a long scan under a cipher walks between its rests, and the
+    /// keys whose values come to about the buffer a thread keeps
+    /// (`CURSOR_BUFS_KEPT`) where that is fewer: by what a key takes in the
+    /// store for the first page (`Reader::cursor_page`), and in the page
+    /// before for each after it, which takes no more than twice as many. A
+    /// key's values are one page's whatever they come to. The
     /// read ends at the call after the page that reached the scan's end or
     /// its limit, which finds nothing left, and at an error.
     pub(super) fn fill(&mut self) -> Result<()> {
@@ -1759,7 +1773,7 @@ impl Cursor<'_> {
             r.set_view(self.view);
             was
         });
-        let want = self.left.min(SCAN_REST);
+        let want = self.left.min(self.page);
         let CursorBufs { buf, items } = &mut self.bufs;
         // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
         // 32-bit one (`MAX_VALUE_LEN`).
@@ -1802,6 +1816,10 @@ impl Cursor<'_> {
             }
         };
         self.left -= n;
+        let bytes = self.bufs.buf.len();
+        if bytes > CURSOR_BUFS_KEPT || self.page < SCAN_REST {
+            self.page = page_of(bytes, n).min(self.page * 2);
+        }
         if n < want || self.left == 0 {
             if borrowed {
                 r.shared.readers.page_idle_at(r.own());
@@ -1821,6 +1839,14 @@ impl Cursor<'_> {
             r.shared.readers.page_idle_at(r.own());
         }
         Ok(())
+    }
+
+    /// A test's: the bytes the cursor holds copied, the page its next
+    /// value comes from.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn page_bytes(&self) -> usize {
+        self.bufs.buf.len()
     }
 
     /// The cursor's read ended with `r`, the walk's answer: the state and
@@ -1991,6 +2017,8 @@ impl Drop for Reader {
         // segment work, gone quiet with only snapshots' pins holding what
         // waits, sleeps with no deadline on that sweep.
         self.release();
+        // Its forms go with it, and leave the count of the handles'.
+        self.set_cache_bytes(0);
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
         }

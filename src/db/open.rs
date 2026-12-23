@@ -673,6 +673,10 @@ impl Db {
                 snap_sealed: AtomicU64::new(0),
                 snap_on_table: AtomicU64::new(0),
                 apply_abandons: AtomicU64::new(0),
+                #[cfg(feature = "testing")]
+                settle_run_bytes: AtomicU64::new(0),
+                #[cfg(feature = "testing")]
+                forms_refused: AtomicU64::new(0),
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
                 upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
@@ -684,6 +688,7 @@ impl Db {
                 seal_div: Db::seal_div_of(&opts),
                 auto_cache_bytes: AtomicUsize::new(Db::resolve_auto_cache(&opts, platform)),
                 tables_bytes: Default::default(),
+                handles_bytes: AtomicUsize::new(0),
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
                 cache_growths: AtomicU64::new(0),
@@ -2660,6 +2665,10 @@ impl Db {
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
             apply_abandons: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            settle_run_bytes: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
+            forms_refused: AtomicU64::new(0),
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
@@ -2669,6 +2678,7 @@ impl Db {
             seal_div: Db::seal_div_of(&opts),
             auto_cache_bytes: AtomicUsize::new(Db::resolve_auto_cache(&opts, platform)),
             tables_bytes: Default::default(),
+            handles_bytes: AtomicUsize::new(0),
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
             cache_growths: AtomicU64::new(0),

@@ -261,6 +261,7 @@ pub(super) static NEWER_FORM: Cached = Cached::Wide(WideBlock {
     covered: false,
     walks: 0,
     rent_keys: 0,
+    heavy: false,
 });
 
 /// A block form the writer keeps current at every commit,
@@ -343,6 +344,7 @@ impl State {
                         covered: false,
                         walks: 0,
                         rent_keys: 0,
+                        heavy: false,
                     }))
                 } else {
                     form.clone()
@@ -1232,6 +1234,13 @@ pub(super) struct Shared {
     /// Asks to give the forms up a settle heard between the writes it
     /// applies (`Options::settle_apply_looks`); for a test.
     pub(super) apply_abandons: AtomicU64,
+    /// The bytes of the runs settles wrote into forms, counted where a
+    /// test reads them, and the values builds and settles were handed past
+    /// what a form holds (`Reader::form_bounds`).
+    #[cfg(feature = "testing")]
+    pub(super) settle_run_bytes: AtomicU64,
+    #[cfg(feature = "testing")]
+    pub(super) forms_refused: AtomicU64,
     /// A test's (`Reader::move_forms_at_resume`).
     pub(super) resume_forms: std::sync::atomic::AtomicBool,
     /// The writer's upkeep while it is lent to the upkeep thread; see
@@ -1267,6 +1276,10 @@ pub(super) struct Shared {
     /// (`TableCharge`), which a caller's handle claimed past the cache's
     /// budget does not add to (`Reader::tables_refused`).
     pub(super) tables_bytes: std::sync::Arc<AtomicU64>,
+    /// The bytes every caller's handle holds in built blocks
+    /// (`Reader::set_cache_bytes`), which each one's budget is less the
+    /// others' part of (`Reader::cache_budget`).
+    pub(super) handles_bytes: AtomicUsize,
     /// Caller's handles claimed with no block tables (`tables_refused`).
     pub(super) tables_refusals: AtomicU64,
     /// The times a handle's automatic budget bound.

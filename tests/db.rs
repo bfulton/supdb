@@ -414,6 +414,70 @@ fn ckey(i: u32) -> Vec<u8> {
     format!("c{i:06}").into_bytes()
 }
 
+/// A cursor copies no more ahead of its caller than a page's bytes, whatever
+/// its values' size and wherever they lie: large values alone, in the live
+/// table and in a segment, and large ones after small, where a page takes
+/// twice the last's keys at the most and the next is cut to what they came
+/// to.
+#[test]
+fn a_cursors_page_is_bounded_by_its_bytes() {
+    const PAGE: usize = 1 << 20;
+    let big = vec![b'v'; 128 << 10];
+    let mut db = Db::create(&scratch("cursorpage"), common::options()).unwrap();
+    for i in 0..200 {
+        db.append(&ckey(i), &big);
+    }
+    db.commit().unwrap();
+    for at in ["the live table", "a segment"] {
+        let mut c = db.cursor(b"", usize::MAX);
+        let (mut n, mut most) = (0, 0);
+        while let Some((k, v)) = c.next_value().unwrap() {
+            assert_eq!((k, v), (&ckey(n)[..], &big[..]), "{at}");
+            n += 1;
+            most = most.max(c.page_bytes());
+        }
+        assert_eq!(n, 200, "{at}");
+        assert!(
+            most > PAGE / 2 && most <= PAGE + PAGE / 8,
+            "{at}: a page of {most} bytes"
+        );
+        drop(c);
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    // Small values by the thousand before larger ones, the large, and as
+    // many small ones: a page is past the bound where it comes to larger
+    // values than the page before held, and those after it are not.
+    for i in 0..100_000 {
+        db.append(format!("a{i:06}").as_bytes(), b"s");
+    }
+    for i in 0..100_000 {
+        db.append(format!("d{i:06}").as_bytes(), b"s");
+    }
+    for i in 0..3000 {
+        db.append(format!("b{i:06}").as_bytes(), &big[..4096]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let mut c = db.cursor(b"", usize::MAX);
+    let (mut at, mut small) = (BTreeMap::new(), 0);
+    while let Some((k, _)) = c.next_value().unwrap() {
+        let k = k.to_vec();
+        if k == b"b002000" || k == ckey(199) {
+            at.insert(k, c.page_bytes());
+        } else if k == b"d050000" {
+            small = c.page_bytes();
+        }
+    }
+    assert_eq!(at.len(), 2);
+    for (k, page) in at {
+        assert!(page <= PAGE + PAGE / 8, "{k:?} in a page of {page} bytes");
+    }
+    // Small ones after the large take a long page's keys again.
+    assert_eq!(small, 1024 * 8, "the small ones' page");
+}
+
 /// A cursor hands over what the scan hands its callback, value for value,
 /// in every shape a store is read in -- the live table alone, segments with
 /// the table over them, several values a key, deletes, the empty key and a
@@ -1698,6 +1762,79 @@ fn a_pass_the_writer_wants_its_upkeep_back_from_yields_at_its_next_step() {
         cut_off, 0,
         "without the yield no pass is cut: waited {wait_off} us"
     );
+}
+
+/// Where a pass yields (`Options::upkeep_yields`), a key written in a table
+/// frozen since and again in the live one is filed in that order: a scan
+/// answers its newest value, as a get does. Five thousand puts are frozen
+/// with no pass over them, the last thousand made again in the live table,
+/// and the thread's pass files the two together.
+#[test]
+fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
+    for yields in [true, false] {
+        let mut db = Db::create(
+            &scratch("yield-order"),
+            Options {
+                upkeep: supdb::Upkeep::Background(1),
+                upkeep_yields: yields,
+                sync: supdb::SyncPolicy::Explicit,
+                partition_bytes: Some(256 << 10),
+                seal_max_pct: 0,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let mut m = ScanModel::default();
+        let key = |k: u32| format!("key-{k:06}");
+        for k in 0..20_000 {
+            m.append(&mut db, &key(k), "0");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        m.flushed();
+        m.append(&mut db, &key(0), "1");
+        db.commit().unwrap();
+        m.check_one(&db, b"", usize::MAX, "the forms made");
+        let h = db.reader().unwrap();
+        m.check_one(&h, b"", usize::MAX, "the handle's");
+        // The writes' passes wait until both tables hold them, and the
+        // frozen table stays one a read sees.
+        db.hold_seal_landing(true);
+        db.hold_upkeep_pass(true);
+        // Scattered over the partitions, each key once.
+        let keys: Vec<u32> = (0..5000).map(|i| (i * 7919) % 20_000).collect();
+        for &k in &keys {
+            m.delete(&mut db, &key(k));
+            m.append(&mut db, &key(k), "old");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        for &k in keys.iter().rev().take(1000) {
+            m.delete(&mut db, &key(k));
+            m.append(&mut db, &key(k), "new");
+        }
+        db.commit().unwrap();
+        // The pass that waited ends at once, the table it was lent for no
+        // longer the live one; the next commit worth a wake files what both
+        // hold.
+        let before = db.upkeep_counts();
+        db.hold_upkeep_pass(false);
+        wait_for("the held pass", || db.upkeep_counts()[0] > before[0]);
+        for k in 0..300 {
+            m.append(&mut db, &key(k), "2");
+        }
+        db.commit().unwrap();
+        wait_for("the pass that files", || {
+            let c = db.upkeep_counts();
+            c[0] - c[7] > before[0] - before[7]
+        });
+        let what = format!("yields {yields}");
+        m.check_one(&h, b"", usize::MAX, &what);
+        m.check_one(&db, b"", usize::MAX, &what);
+        db.hold_seal_landing(false);
+        drop(h);
+    }
 }
 
 /// The builder ahead builds a partition's blocks only where the page cache
@@ -6213,6 +6350,93 @@ fn an_advising_store_advises_the_ordered_companions_too() {
     assert_eq!(advised, 0, "{advised} of {total} advised under Normal");
 }
 
+/// A scan with an end asks for readahead by what it has walked: a long range
+/// or prefix gives the random advice up on its way, asked with a limit or
+/// without one, and one that ends after a key keeps it however high its
+/// limit.
+#[test]
+fn a_long_range_gives_up_the_random_advice_and_a_short_one_keeps_it() {
+    let mut db = Db::create(
+        &scratch("range-advice"),
+        Options {
+            seal_bytes: 256 << 10,
+            partition_bytes: Some(512 << 10),
+            scan_readahead_bytes: 256 << 10,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    for k in 0u32..12_000 {
+        db.append(format!("key-{k:06}").as_bytes(), &[b'z'; 60]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for (what, long, limit) in [
+        ("a range", true, usize::MAX),
+        ("a range with a limit", true, 11_000),
+        ("a prefix", false, usize::MAX),
+    ] {
+        db.read_all(b"key-000001", vf(&mut |_| {})).unwrap();
+        assert!(db.advice_random(), "a point read advises random");
+        let n = if long {
+            db.scan_range(b"key-000000", b"key-999999", limit, kv(&mut |_, _| {}))
+        } else {
+            db.scan_prefix(b"key-", limit, kv(&mut |_, _| {}))
+        }
+        .unwrap();
+        assert_eq!(n, limit.min(12_000), "{what}");
+        assert!(!db.advice_random(), "{what} asked for no readahead");
+        db.read_all(b"key-000001", vf(&mut |_| {})).unwrap();
+        let n = db
+            .scan_prefix(b"key-000001", usize::MAX, kv(&mut |_, _| {}))
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(
+            db.advice_random(),
+            "a prefix of one key asked for readahead"
+        );
+    }
+}
+
+/// The span a scan's readahead is asked from counts the values a segment
+/// keeps in blocks: a thousand keys of four kilobytes, sixteen times the
+/// span, give the random advice up, and eight keys, an eighth of it, keep
+/// it; in the store that wrote them and in one opened over them.
+#[test]
+fn a_scan_over_values_in_blocks_counts_them_toward_readahead() {
+    let d = scratch("block-advice");
+    let opts = || Options {
+        seal_bytes: 4 << 20,
+        scan_readahead_bytes: 256 << 10,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    for k in 0u32..5_000 {
+        db.append(format!("key-{k:06}").as_bytes(), &[b'b'; 4096]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for opened in [false, true] {
+        assert_eq!(db.levels().1, 0, "partitions alone");
+        for (limit, random) in [(1000, false), (8, true)] {
+            db.read_all(b"key-000001", vf(&mut |_| {})).unwrap();
+            assert!(db.advice_random(), "a point read advises random");
+            db.scan(b"", limit, kv(&mut |_, _| {})).unwrap();
+            assert_eq!(
+                db.advice_random(),
+                random,
+                "opened {opened}: a scan of {limit} keys of 4 KiB"
+            );
+        }
+        if !opened {
+            drop(db);
+            db = Db::open(&d, opts()).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_short_scan_keeps_the_random_advice_and_a_long_one_gives_it_up() {
     // `Adaptive` put the segments on the kernel's default for every scan,
@@ -9185,6 +9409,133 @@ fn a_raw_partitions_settle_files_a_key_under_the_block_its_samples_name() {
     }
 }
 
+/// Memory the caller states (`Options::memory_budget`) holds the block cache
+/// as the platform's reading would: the room the cache grows into is what the
+/// partitions, the memtables and the cache itself leave of it, so a store
+/// written until its blocks' copies pass that binds the cache inside it. 80
+/// MiB stated is 16 of page cache past the margin.
+#[test]
+fn the_caches_own_budget_grows_inside_the_memory_stated() {
+    const PAGES: u64 = 16 << 20;
+    let mut db = Db::create(
+        &scratch("cache-stated"),
+        Options {
+            memory_budget: Some(80 << 20),
+            seal_bytes: 256 << 20,
+            scan_cache_ahead: false,
+            forms_settle_backlog_pct: 0,
+            scan_cache_copies_fit: false,
+            upkeep: supdb::Upkeep::Inline,
+            zpages: supdb::ZPages::Off,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: usize| format!("key-{i:06}").into_bytes();
+    let n = 60_000;
+    for i in 0..n {
+        db.append(&key(i), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (_, _, room, auto) = db.cache_place(PAGES);
+    assert!(
+        room > 1 << 20 && (auto as u64) < PAGES,
+        "the fixture: room {room}, budget {auto}"
+    );
+    let mut held = 0;
+    for round in 0..5 {
+        for i in 0..n {
+            db.append(&key(i), &[b'w'; 20]);
+        }
+        db.commit().unwrap();
+        if round == 0 {
+            // What stands is out of the memory stated, to the byte.
+            db.scan(b"", 5000, kv(&mut |_, _| {})).unwrap();
+            let census: BTreeMap<String, u64> = db.memory_census().into_iter().collect();
+            let (forms, vectors) = (db.block_cache_bytes() as u64, db.tables_held().0);
+            assert!(forms > 0 && vectors > 0 && census["mem_charged"] > 0);
+            assert_eq!(
+                db.cache_page().unwrap() + forms + vectors + census["mem_charged"],
+                PAGES
+            );
+        }
+        let got = db.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+        assert_eq!(got, n);
+        held = db.block_cache_bytes();
+        let budget = db.cache_place(PAGES).3;
+        assert!(
+            budget as u64 <= PAGES && held as u64 <= PAGES + 2 * db.block_cache_largest() as u64,
+            "round {round}: {held} bytes of forms, a budget of {budget}, under {PAGES}"
+        );
+    }
+    assert!(
+        db.block_cache_binds(),
+        "the cache never bound: {held} bytes"
+    );
+}
+
+/// The memory stated is the callers' handles' together
+/// (`Options::memory_budget`): each grows its cache into the room the
+/// others, the memtables and the partitions leave of it, so the first few
+/// hold every form they built and are not bound by what the rest hold, and
+/// the last are bound before the whole passes it. 136 MiB stated is 72 of
+/// page cache past the margin.
+#[test]
+fn the_handles_caches_grow_inside_the_memory_stated_together() {
+    const PAGES: usize = 72 << 20;
+    let mut db = Db::create(
+        &scratch("handles-stated"),
+        Options {
+            memory_budget: Some(136 << 20),
+            seal_bytes: 256 << 20,
+            scan_cache_ahead: false,
+            scan_cache_copies_fit: false,
+            upkeep: supdb::Upkeep::Inline,
+            zpages: supdb::ZPages::Off,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: usize| format!("key-{i:06}").into_bytes();
+    let n = 60_000;
+    for i in 0..n {
+        db.append(&key(i), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // A seal the store starts on its own lands after the last look.
+    db.hold_seal_landing(true);
+    for i in 0..n {
+        db.append(&key(i), &[b'w'; 20]);
+    }
+    db.commit().unwrap();
+    let census: BTreeMap<String, u64> = db.memory_census().into_iter().collect();
+    let tables = census["mem_charged"] as usize;
+    let parts = PAGES - db.cache_place(PAGES as u64).2 as usize;
+    let handles: Vec<_> = (0..12).map(|_| db.reader().unwrap()).collect();
+    let mut held = Vec::new();
+    for h in &handles {
+        h.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+        held.push((h.block_cache_bytes(), h.block_cache_binds()));
+    }
+    let what = format!("{held:?} beside {tables} of tables and {parts} of partitions");
+    let whole = held.iter().take_while(|&&(b, _)| b == held[0].0).count();
+    assert!(held[0].0 > 4 << 20, "{what}");
+    assert!(whole >= 2 && held[..whole].iter().all(|h| !h.1), "{what}");
+    let sum: usize = held.iter().map(|h| h.0).sum();
+    let all = sum + tables + parts;
+    let block = handles[0].block_cache_largest();
+    assert!(
+        all <= PAGES + handles.len() * block && all > PAGES * 3 / 4,
+        "{all} bytes under {PAGES}: {what}"
+    );
+    assert!(held[11].1, "the last bound: {what}");
+    db.hold_seal_landing(false);
+}
+
 /// And a budget the cache never reaches keeps the unbounded shape: the
 /// same blocks built over the same model as the store with none.
 #[test]
@@ -11808,6 +12159,314 @@ fn a_hot_wide_block_is_copied_and_kept_past_the_bound() {
         } else {
             assert_eq!(db.block_cache_wide(), 1, "{state}: still wide");
         }
+    }
+}
+
+/// A store of 200 keys of one hundred-byte value in one partition, all but
+/// `long`, whose values come to `bytes` in values of `each`.
+fn long_run_store(name: &str, long: &[u32], bytes: usize, each: usize) -> (Db, ScanModel) {
+    let opts = Options {
+        seal_bytes: 1 << 28,
+        partition_bytes: Some(1 << 30),
+        scan_block_cache: true,
+        scan_cache_ahead: false,
+        forms_settle_backlog_pct: 0,
+        upkeep: supdb::Upkeep::Inline,
+        ..common::options()
+    };
+    let mut db = Db::create(&scratch(name), opts).unwrap();
+    let mut m = ScanModel::default();
+    let val = "v".repeat(each);
+    for k in 0..200u32 {
+        if long.contains(&k) {
+            for _ in 0..bytes / each {
+                m.append(&mut db, &format!("key-{k:05}"), &val);
+            }
+        } else {
+            m.append(&mut db, &format!("key-{k:05}"), &"s".repeat(100));
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    m.flushed();
+    assert_eq!(db.levels(), (1, 0), "one partition and nothing over it");
+    (db, m)
+}
+
+/// A block's form copies no run past a bound: a scan of one key beside a
+/// list of twenty megabytes copies none of the list, and an append to the
+/// list writes none of it again, whether the block has one key over the
+/// partition (deltas), twenty (a copy) or a form from before the write. The
+/// block is walked in its sources, by the writer and by a handle, however
+/// many walks it has taken.
+#[test]
+fn a_long_run_is_walked_in_its_sources_and_copied_into_no_form() {
+    for dense in [false, true] {
+        let state = format!("dense {dense}");
+        let (mut db, mut m) = long_run_store("long-run", &[5], 20 << 20, 1000);
+        let r = db.reader().unwrap();
+        let key = |k: u32| format!("key-{k:05}");
+        // The other keys' own values and room for their forms.
+        let small = 1 << 20;
+        m.append(&mut db, &key(5), "first");
+        if dense {
+            for k in 10..30 {
+                m.append(&mut db, &key(k), "over");
+            }
+        }
+        db.commit().unwrap();
+        for (h, who) in [(&*db, "the writer"), (&r, "a handle")] {
+            for walk in 0..4 {
+                m.check_one(h, key(4).as_bytes(), 1, &state);
+                assert!(
+                    h.block_cache_bytes() < small,
+                    "{state}, {who}: {} bytes of forms at walk {walk}",
+                    h.block_cache_bytes()
+                );
+                m.check_one(h, key(3).as_bytes(), 4, &state);
+            }
+            assert_eq!(h.block_cache_wide(), 1, "{state}, {who}: the block is wide");
+        }
+        let (base, filed) = (db.form_bounds().0, db.forms_position());
+        for i in 0..30 {
+            m.append(&mut db, &key(5), &format!("more {i}"));
+            m.append(&mut db, &key(150), &format!("beside {i}"));
+            db.commit().unwrap();
+            m.check_one(&r, key(4).as_bytes(), 1, &state);
+            m.check_one(&db, key(4).as_bytes(), 1, &state);
+            assert!(db.block_cache_bytes() < small && r.block_cache_bytes() < small);
+        }
+        assert_ne!(db.forms_position(), filed, "{state}: the writes were filed");
+        let wrote = db.form_bounds().0 - base;
+        assert!(wrote > 0, "{state}: the short run beside it is in a form");
+        assert!(
+            wrote < 30 * 2000,
+            "{state}: thirty appends wrote {wrote} bytes of runs into forms"
+        );
+        assert_eq!(
+            db.form_bounds().1,
+            0,
+            "{state}: the list is refused by its length, no value of it read"
+        );
+        m.check(&db, &state);
+        m.check(&r, &state);
+        held(&db, 0);
+    }
+}
+
+/// A long run a level-0 piece holds, and one the live table does, are no
+/// form's either: the piece's found by its length with none of it read,
+/// and the table's chain read no further than a form could hold.
+#[test]
+fn a_long_run_above_the_partition_is_copied_into_no_form() {
+    for sealed in [true, false] {
+        for over in [0, 20] {
+            let state = format!("sealed {sealed}, {over} keys over the partition beside it");
+            let (mut db, mut m) = long_run_store("long-above", &[], 0, 1);
+            let r = db.reader().unwrap();
+            let key = |k: u32| format!("key-{k:05}");
+            // A form of the block first, which the long run then outgrows.
+            m.append(&mut db, &key(5), "first");
+            db.commit().unwrap();
+            m.check_one(&db, key(4).as_bytes(), 1, &state);
+            for _ in 0..600 {
+                m.append(&mut db, &key(5), &"a".repeat(1000));
+            }
+            for k in 10..10 + over {
+                m.append(&mut db, &key(k), "over");
+            }
+            db.commit().unwrap();
+            if sealed {
+                db.seal().unwrap();
+                db.settle().unwrap();
+                assert_eq!(db.levels(), (1, 1), "{state}: a piece over the partition");
+                m.append(&mut db, &key(5), "live");
+                db.commit().unwrap();
+            }
+            let base = db.form_bounds().1;
+            for _ in 0..3 {
+                m.check_one(&db, key(4).as_bytes(), 40, &state);
+                m.check_one(&r, key(4).as_bytes(), 40, &state);
+            }
+            assert_eq!(db.block_cache_wide(), 1, "{state}: the block is wide");
+            assert!(db.block_cache_bytes() < 1 << 20, "{state}");
+            if sealed {
+                assert_eq!(db.form_bounds().1, base, "{state}: no value read");
+            }
+            // Walked however often, it is not tried for a copy again.
+            let base = db.form_bounds().1;
+            for _ in 0..200 {
+                m.check_one(&db, key(4).as_bytes(), 40, &state);
+            }
+            assert_eq!(db.form_bounds().1, base, "{state}: no copy begun");
+            m.append(&mut db, &key(5), "last");
+            db.commit().unwrap();
+            m.check(&db, &state);
+            m.check(&r, &state);
+            held(&db, 0);
+        }
+    }
+}
+
+/// A run that grows past what a form copies takes its block out of the form
+/// that held it: from deltas, and from a copy.
+#[test]
+fn a_run_that_outgrows_its_form_takes_the_block_wide() {
+    for (dense, masked) in [(false, false), (true, false), (false, true), (true, true)] {
+        let state = format!("dense {dense}, over a delete {masked}");
+        // Four appends of a thousand bytes under the 256 KiB a form copies,
+        // the partition's or the live table's after a delete.
+        let (mut db, mut m) = long_run_store("run-grows", &[5], 254_000, 1000);
+        let r = db.reader().unwrap();
+        let key = |k: u32| format!("key-{k:05}");
+        if masked {
+            m.delete(&mut db, &key(5));
+            for _ in 0..254 {
+                m.append(&mut db, &key(5), &"q".repeat(1000));
+            }
+        }
+        m.append(&mut db, &key(5), &"a".repeat(1000));
+        if dense {
+            for k in 10..30 {
+                m.append(&mut db, &key(k), "over");
+            }
+        }
+        db.commit().unwrap();
+        m.check(&db, &state);
+        let (_, sparse, copies, wide) = db.block_cache_kinds();
+        assert_eq!(
+            (sparse, copies, wide),
+            if dense { (0, 1, 0) } else { (1, 0, 0) },
+            "{state}: the block has a form"
+        );
+        for _ in 0..12 {
+            let wrote = db.form_bounds().0;
+            m.append(&mut db, &key(5), &"b".repeat(1000));
+            db.commit().unwrap();
+            let wrote = db.form_bounds().0 - wrote;
+            assert!(wrote <= 256 << 10, "{state}: a run of {wrote} bytes");
+            m.check_one(&db, key(3).as_bytes(), 40, &state);
+            m.check_one(&r, key(3).as_bytes(), 40, &state);
+        }
+        assert_eq!(db.block_cache_wide(), 1, "{state}: the block is wide");
+        assert!(db.block_cache_bytes() < 1 << 20);
+        m.check(&db, &state);
+        m.check(&r, &state);
+        held(&db, 0);
+    }
+}
+
+/// A write to a long record of the partition's, in a block whose form is of
+/// other keys, reads none of the record to find that no form takes it.
+#[test]
+fn a_write_to_a_long_record_reads_none_of_it_for_a_form() {
+    let (mut db, mut m) = long_run_store("long-patched", &[5], 1 << 20, 1000);
+    let key = |k: u32| format!("key-{k:05}");
+    m.append(&mut db, &key(9), "over");
+    db.commit().unwrap();
+    m.check_one(&db, key(4).as_bytes(), 1, "deltas");
+    let (_, sparse, copies, wide) = db.block_cache_kinds();
+    assert_eq!((sparse, copies, wide), (1, 0, 0), "the block has a form");
+    m.append(&mut db, &key(5), "last");
+    db.commit().unwrap();
+    m.check_one(&db, key(4).as_bytes(), 1, "written");
+    assert_eq!(db.block_cache_wide(), 1, "the block is wide");
+    assert_eq!(db.form_bounds().1, 0, "no value of the record read");
+    m.check(&db, "written");
+    held(&db, 0);
+}
+
+/// A form grown by writes, every run of it short enough, is dropped once it
+/// passes twice what one is built to hold, and stands until then.
+#[test]
+fn a_form_writes_grew_past_twice_its_room_is_dropped() {
+    let (mut db, mut m) = long_run_store("form-grows", &[], 0, 1);
+    let key = |k: u32| format!("key-{k:05}");
+    for k in 10..30 {
+        m.append(&mut db, &key(k), "over");
+    }
+    db.commit().unwrap();
+    m.check_one(&db, key(4).as_bytes(), 1, "copy");
+    assert_eq!(db.block_cache_kinds().2, 1, "the block is copied");
+    // A new key of two hundred kilobytes a turn, which leaves nothing of the
+    // form behind: past the two megabytes a form is built to hold in the
+    // eleventh, past four in the twenty-first.
+    for turn in 1..=24 {
+        m.append(
+            &mut db,
+            &format!("key-00010-{turn:02}"),
+            &"g".repeat(200_000),
+        );
+        db.commit().unwrap();
+        let copies = db.block_cache_kinds().2;
+        if turn <= 18 {
+            assert_eq!(copies, 1, "turn {turn}: the copy stands");
+        }
+    }
+    assert_eq!(db.block_cache_kinds().2, 0, "the copy is dropped");
+    m.check_one(&db, key(4).as_bytes(), 1, "grown");
+    assert_eq!(db.block_cache_wide(), 1, "the block is wide");
+    m.check(&db, "grown");
+    held(&db, 0);
+}
+
+/// The runs of a block are bounded together too: twenty keys of two hundred
+/// thousand bytes each, every one short enough for a form, are a block no
+/// form copies, whichever of the block's keys are written -- the long ones
+/// into deltas, short ones into a copy that would take the long records
+/// with it, or deltas converted to that copy -- and wherever the long runs
+/// lie, in the partition or in the live table.
+#[test]
+fn a_block_of_many_long_runs_is_walked_in_its_sources() {
+    let long: Vec<u32> = (0..20).collect();
+    let over: [(&str, Vec<u32>); 4] = [
+        ("long deltas", (0..12).collect()),
+        ("long chains", (0..12).collect()),
+        ("short keys in a copy", (30..50).collect()),
+        ("deltas converted", Vec::new()),
+    ];
+    for (state, over) in over {
+        let chains = state == "long chains";
+        let parted: &[u32] = if chains { &[] } else { &long };
+        let (mut db, mut m) = long_run_store("many-long", parted, 200_000, 1000);
+        let r = db.reader().unwrap();
+        let key = |k: u32| format!("key-{k:05}");
+        for &k in over.iter().filter(|_| chains) {
+            for _ in 0..200 {
+                m.append(&mut db, &key(k), &"c".repeat(1000));
+            }
+        }
+        for &k in &over {
+            m.append(&mut db, &key(k), "over");
+        }
+        db.commit().unwrap();
+        if over.is_empty() {
+            // A few keys at a time, so the form is deltas until a settle
+            // takes it to a copy's count.
+            for k in 30..50 {
+                m.append(&mut db, &key(k), "over");
+                db.commit().unwrap();
+                m.check_one(&db, key(30).as_bytes(), 30, state);
+                m.check_one(&r, key(30).as_bytes(), 30, state);
+            }
+        }
+        for _ in 0..3 {
+            m.check_one(&db, b"", usize::MAX, state);
+            m.check_one(&r, b"", usize::MAX, state);
+        }
+        assert_eq!(db.block_cache_wide(), 1, "{state}: the block is wide");
+        if !chains {
+            assert_eq!(db.form_bounds().1, 0, "{state}: by their lengths alone");
+        }
+        assert!(
+            db.block_cache_bytes() < 1 << 20,
+            "{state}: {} bytes of forms",
+            db.block_cache_bytes()
+        );
+        m.check(&db, state);
+        m.check(&r, state);
+        held(&db, 0);
     }
 }
 
@@ -19786,6 +20445,67 @@ fn a_handles_tables_are_held_to_the_cache_budget_to_the_byte() {
         let (_, r1) = db.tables_held();
         assert_eq!(r1 - r0, u64::from(refused), "{name}");
     }
+}
+
+/// The callers' handles hold the block cache's budget together and not each
+/// (`Options::scan_cache_bytes`): eight of them, claimed before any scans,
+/// so that none is refused its tables, and each scanning a store whose every
+/// block a write overlays, twice round. What the first hold leaves the last
+/// is a block, and a handle dropped gives its part back to the others.
+#[test]
+fn the_handles_hold_the_caches_budget_together() {
+    const BUDGET: usize = 1 << 20;
+    let mut db = Db::create(
+        &scratch("handles-budget"),
+        Options {
+            scan_cache_bytes: BUDGET,
+            scan_cache_ahead: false,
+            upkeep: supdb::Upkeep::Inline,
+            seal_bytes: 64 << 20,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: usize| format!("key-{i:06}").into_bytes();
+    for i in 0..40_000 {
+        db.append(&key(i), &[b'v'; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for i in (0..40_000).step_by(10) {
+        db.append(&key(i), &[b'w'; 100]);
+    }
+    db.commit().unwrap();
+    let mut handles: Vec<_> = (0..8).map(|_| db.reader().unwrap()).collect();
+    let mut largest = 0;
+    for round in 0..2 {
+        for i in 0..handles.len() {
+            let n = handles[i]
+                .scan(b"", usize::MAX, kv(&mut |_, _| {}))
+                .unwrap();
+            assert_eq!(n, 40_000);
+            assert!(handles[i].block_cache_bytes() > 0, "handle {i} built");
+            largest = largest.max(handles[i].block_cache_largest());
+            let held: usize = handles.iter().map(|h| h.block_cache_bytes()).sum();
+            assert!(
+                held <= BUDGET + 8 * largest,
+                "round {round}, handle {i}: {held} bytes held of {BUDGET}, a block {largest}"
+            );
+        }
+    }
+    let last = handles.pop().unwrap();
+    assert!(
+        last.block_cache_bytes() <= BUDGET / 4,
+        "the last has the rest"
+    );
+    drop(handles);
+    last.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    let held = last.block_cache_bytes();
+    assert!(
+        held > BUDGET / 2 && held <= BUDGET + largest,
+        "alone, it has the budget: {held}"
+    );
 }
 
 /// A handle refused its tables (`Reader::tables_refused`) is no reader of

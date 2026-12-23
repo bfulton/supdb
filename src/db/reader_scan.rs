@@ -332,7 +332,7 @@ impl Reader {
                 let mut wide_copy = false;
                 let mut wide_rent: Option<u64> = None;
                 let hot_wide = self.opts.forms_copy_hot_wide()
-                    && matches!(table.slots[b].as_deref(), Some(Cached::Wide(w)) if !w.covered);
+                    && matches!(table.slots[b].as_deref(), Some(Cached::Wide(w)) if !w.covered && !w.heavy);
                 // The copy's merge: every source's run over the block and
                 // the block's records.
                 let entries = if hot_wide {
@@ -390,9 +390,7 @@ impl Reader {
                         let grew = (merged.len() - w.sorted.len()) * 8;
                         w.sorted = merged;
                         w.seen = filed.len();
-                        self.fs()
-                            .cache_bytes
-                            .set(self.fs().cache_bytes.get() + grew);
+                        self.set_cache_bytes(self.fs().cache_bytes.get() + grew);
                     }
                 }
                 // This block's cold lines, and the next block's when the
@@ -677,10 +675,6 @@ impl Reader {
         Ok(seen)
     }
 
-    /// PROTOTYPE: the cache's blocks by kind, for a measurement: clean,
-    /// sparse, copies, wide.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
     /// A test's: which sources hold a record of `key`, whatever its values,
     /// for this handle -- the live or a frozen table, a level-0 piece, a
     /// partition.
@@ -864,11 +858,27 @@ impl Reader {
         out
     }
 
+    /// This handle's block tables, for a count of what they hold. A table a
+    /// scan's walk holds, where the count is asked from its callback, is
+    /// left out.
+    #[cfg(feature = "testing")]
+    fn each_table(&self, mut f: impl FnMut(&BlockTable)) {
+        for cell in self.fs().tables.borrow().iter() {
+            if let Ok(Some(t)) = cell.try_borrow().as_deref().map(Option::as_ref) {
+                f(t);
+            }
+        }
+    }
+
+    /// PROTOTYPE: the cache's blocks by kind, for a measurement: clean,
+    /// sparse, copies, wide.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn block_cache_kinds(&self) -> (usize, usize, usize, usize) {
         let _e = self.entered();
         let (mut clean, mut sparse, mut copies, mut wide) = (0usize, 0usize, 0usize, 0usize);
-        for t in self.fs().tables.borrow().iter() {
-            for c in t.borrow().iter().flat_map(|t| t.slots.iter()).flatten() {
+        self.each_table(|t| {
+            for c in t.slots.iter().flatten() {
                 match &**c {
                     Cached::Clean => clean += 1,
                     Cached::Sparse(_) => sparse += 1,
@@ -876,13 +886,10 @@ impl Reader {
                     Cached::Wide(_) => wide += 1,
                 }
             }
-        }
+        });
         (clean, sparse, copies, wide)
     }
 
-    /// A test's: the writer's copies that claim their entries are their
-    /// partition's records, and of those the ones whose claim is of the
-    /// partition their table now stands over (`CachedBlock::identity_for`).
     /// A test's: the writer's copies held as one stream of fixed-size
     /// records, and its copies (`Options::copy_packed`).
     #[cfg(feature = "testing")]
@@ -890,32 +897,33 @@ impl Reader {
     pub fn block_cache_packed(&self) -> (usize, usize) {
         let _e = self.entered();
         let (mut packed, mut copies) = (0usize, 0usize);
-        for t in self.fs().tables.borrow().iter() {
-            for c in t.borrow().iter().flat_map(|t| t.slots.iter()).flatten() {
+        self.each_table(|t| {
+            for c in t.slots.iter().flatten() {
                 if let Cached::Block(b) = &**c {
                     copies += 1;
                     packed += b.fixed.is_some() as usize;
                 }
             }
-        }
+        });
         (packed, copies)
     }
 
+    /// A test's: the writer's copies that claim their entries are their
+    /// partition's records, and of those the ones whose claim is of the
+    /// partition their table now stands over (`CachedBlock::identity_for`).
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_identity(&self) -> (usize, usize) {
         let _e = self.entered();
         let (mut claimed, mut holds) = (0usize, 0usize);
-        for t in self.fs().tables.borrow().iter() {
-            for t in t.borrow().iter() {
-                for c in t.slots.iter().flatten() {
-                    if let Cached::Block(b) = &**c {
-                        claimed += b.identity as usize;
-                        holds += b.identity_for(t.keyseq) as usize;
-                    }
+        self.each_table(|t| {
+            for c in t.slots.iter().flatten() {
+                if let Cached::Block(b) = &**c {
+                    claimed += b.identity as usize;
+                    holds += b.identity_for(t.keyseq) as usize;
                 }
             }
-        }
+        });
         (claimed, holds)
     }
 
@@ -937,7 +945,7 @@ impl Reader {
             *t.borrow_mut() = None;
         }
         self.note_freed(self.fs().cache_bytes.get());
-        self.fs().cache_bytes.set(0);
+        self.set_cache_bytes(0);
         self.fs().built.borrow_mut().clear();
         self.fs().dirty_any.set(false);
         self.fs().tables_complete.set(false);
@@ -946,20 +954,21 @@ impl Reader {
 
     /// PROTOTYPE: the cache's size, for a measurement: blocks held and
     /// bytes of keys and values in them.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn block_cache_size(&self) -> (usize, usize) {
         let _e = self.entered();
-        let (mut clean, mut sparse, mut copies, mut wide, mut bytes) =
-            (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut blocks, mut bytes) = (0usize, 0usize);
         // The bytes the cache counts itself holding are the contents', or
         // with `Options::forms_to_fit` the buffers'; the walk adds up the
         // same by its own arithmetic.
         let fit = self.opts.counts_capacity();
-        for t in self.fs().tables.borrow().iter() {
-            for c in t.borrow().iter().flat_map(|t| t.slots.iter()).flatten() {
+        self.each_table(|t| {
+            for c in t.slots.iter().flatten() {
+                blocks += 1;
                 match &**c {
-                    Cached::Clean => clean += 1,
+                    Cached::Clean => {}
                     Cached::Sparse(b) => {
-                        sparse += 1;
                         bytes += if fit {
                             b.keys.capacity() + b.ents.capacity() * 24 + b.vals.capacity()
                         } else {
@@ -967,7 +976,6 @@ impl Reader {
                         };
                     }
                     Cached::Block(b) => {
-                        copies += 1;
                         bytes += if fit {
                             b.keys.capacity() + b.vals.capacity() + b.ents.capacity() * 16
                         } else {
@@ -975,7 +983,6 @@ impl Reader {
                         };
                     }
                     Cached::Wide(w) => {
-                        wide += 1;
                         bytes += if fit {
                             w.sorted.capacity() * 8
                         } else {
@@ -984,12 +991,8 @@ impl Reader {
                     }
                 }
             }
-        }
-        eprintln!(
-            "  cache: {clean} clean, {sparse} sparse, {copies} copies, {wide} wide; {bytes} B walked, {} B counted",
-            self.fs().cache_bytes.get()
-        );
-        (clean + sparse + copies + wide, bytes)
+        });
+        (blocks, bytes)
     }
 
     /// A test's: the shares of the partitions' record regions and of their
@@ -1040,6 +1043,15 @@ impl Reader {
         )
     }
 
+    /// A test's: the page cache's budget the cache's room is reckoned from
+    /// (`Reader::cache_page_budget`), `None` where nothing says.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn cache_page(&self) -> Option<u64> {
+        let _e = self.entered();
+        self.cache_page_budget()
+    }
+
     /// The store's own cache budget as resolved at open, zero for none.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -1057,6 +1069,8 @@ impl Reader {
         self.fs().tables_complete.get()
     }
 
+    /// The bytes this handle's block cache holds in the blocks it has built,
+    /// which its budget (`Options::scan_cache_bytes`) is of.
     pub fn block_cache_bytes(&self) -> usize {
         let _e = self.entered();
         self.fs().cache_bytes.get()
@@ -1074,44 +1088,38 @@ impl Reader {
 
     /// PROTOTYPE: the most bytes any one built block holds, the slack a
     /// budget allows since the block in hand is never shed.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn block_cache_largest(&self) -> usize {
         let _e = self.entered();
-        self.fs()
-            .tables
-            .borrow()
-            .iter()
-            .map(|t| {
-                t.borrow().as_ref().map_or(0, |t| {
-                    t.slots
-                        .iter()
-                        .flatten()
-                        .map(|c| self.fbytes(c))
-                        .max()
-                        .unwrap_or(0)
-                })
-            })
-            .max()
-            .unwrap_or(0)
+        let mut most = 0;
+        self.each_table(|t| {
+            for c in t.slots.iter().flatten() {
+                most = most.max(self.fbytes(c));
+            }
+        });
+        most
+    }
+
+    /// The bytes of the runs settles have written into the store's forms,
+    /// and the values builds and settles read of a run past what a form
+    /// holds, for a test to hold a write's cost and a build's to a bound.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn form_bounds(&self) -> (u64, u64) {
+        let ld = |c: &AtomicU64| c.load(AtomicOrdering::Relaxed);
+        (
+            ld(&self.shared.settle_run_bytes),
+            ld(&self.shared.forms_refused),
+        )
     }
 
     /// PROTOTYPE: how many blocks the cache holds as wide, for a test to
     /// hold the count that makes one to its definition.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn block_cache_wide(&self) -> usize {
-        let _e = self.entered();
-        self.fs()
-            .tables
-            .borrow()
-            .iter()
-            .map(|t| {
-                t.borrow().as_ref().map_or(0, |t| {
-                    t.slots
-                        .iter()
-                        .flatten()
-                        .filter(|c| matches!(&***c, Cached::Wide(_)))
-                        .count()
-                })
-            })
-            .sum()
+        self.block_cache_kinds().3
     }
 
     /// A census of what the process holds for this handle's forms and for
@@ -1156,7 +1164,12 @@ impl Reader {
                 out.push(format!("p{i} id {id} notable rec {rec:.2} ord {ord:.2}"));
                 continue;
             };
-            let held = cell.borrow();
+            // A table a scan's walk holds, where the listing is asked from
+            // its callback.
+            let Ok(held) = cell.try_borrow() else {
+                out.push(format!("p{i} id {id} walked rec {rec:.2} ord {ord:.2}"));
+                continue;
+            };
             let Some(t) = held.as_ref() else {
                 out.push(format!("p{i} id {id} none rec {rec:.2} ord {ord:.2}"));
                 continue;
@@ -1712,7 +1725,7 @@ impl Reader {
                         break;
                     }
                 }
-                let tombs = *tombs.get_or_insert_with(|| self.has_tombstones());
+                let tombs = *tombs.get_or_insert_with(|| self.cuts());
                 let answered = self.emit_unsealed(
                     &mut f,
                     &mut scratch,
@@ -1737,7 +1750,7 @@ impl Reader {
             let Some((uk, sk)) = unsealed.peek(mc) else {
                 break;
             };
-            let tombs = *tombs.get_or_insert_with(|| self.has_tombstones());
+            let tombs = *tombs.get_or_insert_with(|| self.cuts());
             let answered =
                 self.emit_unsealed(&mut f, &mut scratch, tombs, (uk, &sk), None, unsealed)?;
             unsealed.advance(&mut mc);
@@ -1788,7 +1801,7 @@ impl Reader {
                     break;
                 }
             }
-            let tombs = *tombs.get_or_insert_with(|| self.has_tombstones());
+            let tombs = *tombs.get_or_insert_with(|| self.cuts());
             let answered = self.emit_unsealed(
                 f,
                 scratch,
@@ -1839,15 +1852,13 @@ impl Reader {
         let live_run = uk.mem != u32::MAX
             && uk.lrun != NO_RUN
             && !self.fs().snap_stale.borrow().contains(&uk.mem);
+        let look = (uk.mem != u32::MAX && !live_run)
+            .then(|| self.mem().look(self.mem().entry(uk.mem as usize)));
         let mut start = 0usize;
         if tombs {
-            let live_tomb = if uk.mem == u32::MAX {
-                false
-            } else if live_run {
-                snap.run_has_tomb(uk.lrun, self.wm())
-            } else {
-                self.mem()
-                    .has_tomb(self.mem().entry(uk.mem as usize), self.wm())
+            let live_tomb = match &look {
+                Some(l) => self.mem().look_tomb(l, self.wm()),
+                None => live_run && snap.run_has_tomb(uk.lrun, self.wm()),
             };
             if live_tomb {
                 start = 1 + nf;
@@ -1895,15 +1906,10 @@ impl Reader {
                 }
             }
         }
-        if uk.mem != u32::MAX {
-            if live_run {
-                snap.run_values(uk.lrun, self.wm(), |v| f(key, v));
-            } else {
-                let e = self.mem().entry(uk.mem as usize);
-                let mut copy = ChainCopy::default();
-                self.mem()
-                    .live_values(e, self.wm(), scratch, &mut copy, |v| f(key, v));
-            }
+        if let Some(l) = &look {
+            self.mem().look_values(l, self.wm(), scratch, |v| f(key, v));
+        } else if live_run {
+            snap.run_values(uk.lrun, self.wm(), |v| f(key, v));
         }
         Ok(answered)
     }
@@ -1980,7 +1986,7 @@ impl Reader {
             pi += 1;
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
-        let tombs = self.has_tombstones();
+        let tombs = self.cuts();
         let mut scratch: Vec<usize> = Vec::new();
         let mut seen = 0usize;
         let mut padv = false;
@@ -2032,13 +2038,15 @@ impl Reader {
             // oldest source whose values are live.
             let frozen = self.frozen();
             let nf = frozen.len();
+            let look = snap
+                .filter(|sk| in_unsealed && sk.mem != u32::MAX)
+                .map(|sk| self.mem().look(self.mem().entry(sk.mem as usize)));
             let mut start = 0usize;
             if tombs {
                 if let Some(sk) = snap.filter(|_| in_unsealed) {
-                    if sk.mem != u32::MAX
-                        && self
-                            .mem()
-                            .has_tomb(self.mem().entry(sk.mem as usize), self.wm())
+                    if look
+                        .as_ref()
+                        .is_some_and(|l| self.mem().look_tomb(l, self.wm()))
                     {
                         start = nc + 1 + nf;
                     } else {
@@ -2104,11 +2112,9 @@ impl Reader {
                         }
                     }
                 }
-                if sk.mem != u32::MAX && nc + 1 + nf >= start {
-                    let e = self.mem().entry(sk.mem as usize);
-                    let mut copy = ChainCopy::default();
+                if let Some(l) = &look {
                     self.mem()
-                        .live_values(e, self.wm(), &mut scratch, &mut copy, &mut emit);
+                        .look_values(l, self.wm(), &mut scratch, &mut emit);
                 }
                 unsealed.advance(&mut mc);
             }
@@ -2160,7 +2166,7 @@ impl Reader {
         };
         let l0 = st.pieces_over(np, at);
         let part_z = self.opts.zpages != ZPages::Off && self.z_on();
-        let tombs = st.has_tombstones();
+        let tombs = self.cuts();
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -2191,6 +2197,8 @@ impl Reader {
                 }
             }
         }
+        #[cfg(test)]
+        race_held::count_of_partition();
         for (i, seg) in l0.iter().enumerate() {
             if 1 + i < start {
                 continue;
@@ -2224,10 +2232,15 @@ impl Reader {
         if mem_ix >= start && !mem_empty {
             let got = match probed.mem {
                 Some(got) => got,
-                None => mem.get_with(hash, key, self.len_bound.get()),
+                None => mem
+                    .get_with(hash, key, self.len_bound.get())
+                    .map(|e| mem.look(e)),
             };
-            if let Some(e) = got {
-                n += mem.live_chain(e, self.wm()).0.len() as u64;
+            if let Some(l) = got {
+                n += match &l.copy {
+                    Some(c) => c.0.len() as u64,
+                    None => mem.live_chain(l.e, self.wm()).0.len() as u64,
+                };
             }
         }
         Ok(n)
