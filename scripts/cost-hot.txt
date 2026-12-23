@@ -144,8 +144,6 @@ supdb::db::zlz4::
 # the run's eight landings of each.
 ~land: supdb::db::Maint::land_front_readable_as 0.013
 ~land: supdb::db::Maint::land_front 0.0037
-# The segment writer's look at its helper thread in the commit probes.
-~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
 # counts follow the heap the run has left and the addresses that gives its

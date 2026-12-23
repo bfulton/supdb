@@ -156,9 +156,16 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     scan_s) echo "1000|$SCAN|lag0_probe|supdb-nocachezstride 100000 1" ;;
     scan_long_s) echo "1000|$SCAN|lag0_probe|supdb-nocachezstride 100000 1 2000" ;;
     load_durable) echo "100000||load_only|supdb 100000 1" ;;
-    load_buffered) echo "100000||load_only|supdb-ingest 100000 1" ;;
+    # The buffered arm's load ends before 8 MiB of its run's file stand
+    # unsynced (`SegmentOptions::sync_ahead`), where the writer's helper
+    # thread begins to sync it. A block leaves memory once a sync has covered
+    # it, so past that the device says at which commit each block goes, which
+    # block the next takes and which records are read from the file: at
+    # 100,000 keys one tree counted against itself was red. The durable arm
+    # syncs every commit itself, and counts the blocks' leaving.
+    load_buffered) echo "60000||load_only|supdb-ingest 60000 1" ;;
     commit_durable) echo "100000|$WB|load_only|supdb 100000 1" ;;
-    commit_buffered) echo "100000|$WB|load_only|supdb-ingest 100000 1" ;;
+    commit_buffered) echo "60000|$WB|load_only|supdb-ingest 60000 1" ;;
     work) echo "300000||work_probe|100000 whole" ;;
     # Two probes of keys behind a namespace of forty-eight bytes, whose
     # partitions' names carry fences past what a directory takes: the point
