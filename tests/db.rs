@@ -8497,6 +8497,39 @@ fn a_cache_bound_after_its_tables_were_complete_reads_no_shed_block_as_clean() {
     );
 }
 
+/// A stated memory (`Options::memory_budget`) sizes the store in the
+/// platform's place: the scan cache's share and the frozen tables' bound
+/// are an eighth of it at an open that makes the store and at one that
+/// reads it, for two budgets, one of which the machine is not.
+#[test]
+fn a_stated_memory_budget_sizes_the_store() {
+    for gib in [1u64, 8] {
+        let d = scratch(&format!("stated-{gib}"));
+        let opts = || Options {
+            memory_budget: Some(gib << 30),
+            ..common::options()
+        };
+        assert_eq!(
+            (opts().scan_cache_bytes, opts().frozen_bytes),
+            (0, 0),
+            "the premise: neither is given a size of its own"
+        );
+        let sized = |db: &Db, at: &str| {
+            assert_eq!(
+                (db.auto_cache_bytes() as u64, db.frozen_bytes_held().1),
+                (gib << 27, gib << 27),
+                "{gib} GiB stated, {at}: the scan cache's share and the frozen tables' bound"
+            );
+        };
+        let mut db = Db::create(&d, opts()).unwrap();
+        sized(&db, "created");
+        db.append(b"k", b"v");
+        db.commit().unwrap();
+        db.close().unwrap();
+        sized(&Db::open(&d, opts()).unwrap(), "reopened");
+    }
+}
+
 /// The store's own budget, crossed, grows into the room the partitions
 /// leave of the page cache's budget instead of binding
 /// (`Options::scan_cache_auto_room`): with a page-cache budget past the

@@ -283,7 +283,9 @@ pub struct Options {
     /// refaults where it counts them, at the open and again as the store
     /// runs. Stated, the store reads none of it: every quantity it sizes by
     /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget) is sized by this, with no
+    /// tables' bound, the compact form's budget, the plaintext a store
+    /// under a cipher holds where `StoreCipher::cache_bytes` is unset) is
+    /// sized by this, with no
     /// anonymous memory charged against it and no refaults counted. For a
     /// caller that knows its memory better than the platform says, and for
     /// a measurement that has to read the same in two runs.

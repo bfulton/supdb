@@ -295,6 +295,7 @@ impl Db {
                 Encryption::Cipher(cipher) => {
                     lock = Some(go_ahead(dir)?);
                     cipher_controller(&mut opts);
+                    let cipher = cipher.within(opts.memory_budget);
                     held = Some(vault::Vault::create(dir, &cipher)?);
                 }
             }
@@ -1076,6 +1077,7 @@ impl Db {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
+                let cipher = cipher.within(opts.memory_budget);
                 Some(vault::Vault::open(dir, &cipher)?)
             }
         };
