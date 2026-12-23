@@ -141,12 +141,11 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
                                     let s = std::str::from_utf8(v).expect("a value of one write");
                                     assert!(s.starts_with("common-"), "a value torn: {s:?}");
                                     seen += 1;
-                                    read_one.store(true, std::sync::atomic::Ordering::Release);
                                 }),
                             )
                             .unwrap();
-                    beside.read(0, seen);
                     }
+                    beside.read(0, seen);
                 }
                 seen
             })
@@ -186,18 +185,15 @@ fn handles_on_threads_write_one_live_table_and_every_write_lands() {
                             assert!(handle_values(&r, &k).is_empty(), "{t}-{i}: its delete");
                         }
                         let c = common_key((i * 7 + t) % COMMON);
+                        write(db, || r.put(&c, format!("common-{t}-{i}").as_bytes()));
                         if (i + 1).is_multiple_of(OWN / 10) {
                             beside.through();
                         }
-                        write(db, || r.put(&c, format!("common-{t}-{i}").as_bytes()));
                     }
                 })
             })
             .collect();
         let done: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
-        while !read_one.load(std::sync::atomic::Ordering::Acquire) && !watcher.is_finished() {
-            std::thread::yield_now();
-        }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let seen = watcher.join();
         for d in done {
@@ -329,11 +325,11 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
     let index = |k: &[u8]| -> usize { std::str::from_utf8(&k[8..13]).unwrap().parse().unwrap() };
     let rewrites: u64 = std::thread::scope(|s| {
         let mut handles = handles.into_iter();
-                let _reading = beside.reader(0, stop);
         let reader = handles.next().unwrap();
         let watcher = {
             let (stop, beside, on) = (&stop, &beside, &on);
             s.spawn(move || {
+                let _reading = beside.reader(0, stop);
                 let mut seen = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     for i in 0..KEYS {
@@ -347,7 +343,6 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                                             "key {j}: a read met a value torn: {v:?}"
                                         );
                                         seen += 1;
-                                        read_one.store(true, std::sync::atomic::Ordering::Release);
                                     }),
                                 )
                                 .unwrap();
@@ -362,12 +357,12 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                                     whole(index(k), v),
                                     "a scan met {}'s value torn",
                                     String::from_utf8_lossy(k)
-                    beside.read(0, seen);
                                 );
                                 seen += 1;
                             }),
                         )
                         .unwrap();
+                    beside.read(0, seen);
                 }
                 seen
             })
@@ -386,21 +381,18 @@ fn handles_overwrite_in_place_beside_reads_and_scans_and_every_value_is_whole() 
                             write(db, || r.put(&key(i), &v));
                         }
                         // A freeze a round, beside the others' writes: the
-                        beside.through();
                         // key set fits a table, which overwrites in place do
                         // not grow.
                         if t == 0 {
                             db.lock().unwrap().seal().unwrap();
                         }
+                        beside.through();
                     }
                     r.rewrites_made()
                 })
             })
             .collect();
         let made: Vec<_> = writers.into_iter().map(|h| h.join()).collect();
-        while !read_one.load(std::sync::atomic::Ordering::Acquire) && !watcher.is_finished() {
-            std::thread::yield_now();
-        }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let seen = watcher.join();
         let made: u64 = made
@@ -2751,7 +2743,14 @@ fn a_callback_asks_anything_of_the_store_and_waits_for_nothing() {
                 db.settle().unwrap();
                 db.sync().unwrap();
                 other.release();
-                db.checkpoint(&copies.join(call)).unwrap();
+                // Refused in a store under a cipher, and at once.
+                match db.checkpoint(&copies.join(call)) {
+                    Ok(()) => assert!(!what.contains("cipher"), "{what}"),
+                    Err(e) => assert!(
+                        what.contains("cipher") && e.kind() == supdb::ErrorKind::Unsupported,
+                        "{what}: {e}"
+                    ),
+                }
                 std::thread::scope(|s| {
                     let (other, db) = (db.reader().unwrap(), &mut db);
                     let (k, what) = (&k, &what);
