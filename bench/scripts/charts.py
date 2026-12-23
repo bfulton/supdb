@@ -120,6 +120,7 @@ TODAY = {
     ("read", "reads_per_s"): ("read", "reads_per_s_1t"),
     ("read", "p99_us"): ("read-latency", "p99_us"),
     **{(f"ycsb{s}-{x}", "ops_per_s"): (f"mix100{s}-{x}", "ops_per_s") for x in "ABCDEF" for s in ("", "s")},
+    **{("scan-lag", f"{q}_per_s_lag{p}pct"): ("scan-lag", f"{q}_per_s_upd{p}pct") for q in ("entries", "updates") for p in (0, 1, 10, 100)},
 }
 
 
@@ -484,10 +485,10 @@ SUMMARY_ROWS = [
     ("Scans", "scan", "entries_per_s"),
     ("Scans, 3 threads", "scan", "entries_per_s_3t"),
     ("Scans after the mixes, 3 thr.", "scan-mixed", "entries_per_s_3t"),
-    ("Scans after a 1% burst", "scan-lag", "entries_per_s_lag1pct"),
-    ("Scans after a 10% burst", "scan-lag", "entries_per_s_lag10pct"),
-    ("Scans after a 100% burst", "scan-lag", "entries_per_s_lag100pct"),
-    ("The 100% burst itself", "scan-lag", "updates_per_s_lag100pct"),
+    ("Scans after a 1% burst", "scan-lag", "entries_per_s_upd1pct"),
+    ("Scans after a 10% burst", "scan-lag", "entries_per_s_upd10pct"),
+    ("Scans after a 100% burst", "scan-lag", "entries_per_s_upd100pct"),
+    ("The 100% burst itself", "scan-lag", "updates_per_s_upd100pct"),
     ("Mix A, 100 writes a commit", "mix100-A", "ops_per_s"),
     ("Mix B, 100 writes a commit", "mix100-B", "ops_per_s"),
     ("Mix C, 100 writes a commit", "mix100-C", "ops_per_s"),
@@ -895,10 +896,10 @@ FIGURES = [
         title="Scans against merge lag",
         grid=two_rows(
             [
-                dict(workload="scan-lag", quantity="entries_per_s_lag0pct", title="Scans, drained", sub="the store just loaded"),
-                dict(workload="scan-lag", quantity="entries_per_s_lag1pct", title="After a 1% burst", sub="before the engine catches up"),
-                dict(workload="scan-lag", quantity="entries_per_s_lag10pct", title="After a 10% burst", sub="of updates"),
-                dict(workload="scan-lag", quantity="entries_per_s_lag100pct", title="After a 100% burst", sub="every key rewritten"),
+                dict(workload="scan-lag", quantity="entries_per_s_upd0pct", title="Scans, drained", sub="the store just loaded"),
+                dict(workload="scan-lag", quantity="entries_per_s_upd1pct", title="After a 1% burst", sub="before the engine catches up"),
+                dict(workload="scan-lag", quantity="entries_per_s_upd10pct", title="After a 10% burst", sub="of updates"),
+                dict(workload="scan-lag", quantity="entries_per_s_upd100pct", title="After a 100% burst", sub="as many updates as keys"),
             ],
             "entries / s",
         ),
@@ -908,9 +909,9 @@ FIGURES = [
         title="The update bursts of the lag sweep",
         grid=two_rows(
             [
-                dict(workload="scan-lag", quantity="updates_per_s_lag1pct", title="The 1% burst", sub="1% of the keys rewritten"),
-                dict(workload="scan-lag", quantity="updates_per_s_lag10pct", title="The 10% burst", sub="10% of the keys"),
-                dict(workload="scan-lag", quantity="updates_per_s_lag100pct", title="The 100% burst", sub="every key"),
+                dict(workload="scan-lag", quantity="updates_per_s_upd1pct", title="The 1% burst", sub="as many updates as 1% of the keys"),
+                dict(workload="scan-lag", quantity="updates_per_s_upd10pct", title="The 10% burst", sub="up to 10% of the keys"),
+                dict(workload="scan-lag", quantity="updates_per_s_upd100pct", title="The 100% burst", sub="up to as many as keys"),
             ],
             "updates / s",
         ),
@@ -939,13 +940,13 @@ QUANTITY_TEXT = {
     "entries_per_s": "entries / s",
     "entries_per_s_2t": "entries / s, 2 threads",
     "entries_per_s_3t": "entries / s, 3 threads",
-    "entries_per_s_lag0pct": "entries / s, drained",
-    "entries_per_s_lag1pct": "entries / s after a 1% burst",
-    "entries_per_s_lag10pct": "entries / s after a 10% burst",
-    "entries_per_s_lag100pct": "entries / s after a 100% burst",
-    "updates_per_s_lag1pct": "burst updates / s (1%)",
-    "updates_per_s_lag10pct": "burst updates / s (10%)",
-    "updates_per_s_lag100pct": "burst updates / s (100%)",
+    "entries_per_s_upd0pct": "entries / s, drained",
+    "entries_per_s_upd1pct": "entries / s after a 1% burst",
+    "entries_per_s_upd10pct": "entries / s after a 10% burst",
+    "entries_per_s_upd100pct": "entries / s after a 100% burst",
+    "updates_per_s_upd1pct": "burst updates / s (1%)",
+    "updates_per_s_upd10pct": "burst updates / s (10%)",
+    "updates_per_s_upd100pct": "burst updates / s (100%)",
     "bytes_on_disk_per_byte": "bytes on disk per byte stored",
     "device_bytes_per_byte": "device bytes written per byte stored",
 }
@@ -973,13 +974,13 @@ def captions(cells, top, groups):
         "fig3b-scans-after-mixes": "Threaded scans on the store the six mixes leave: a sixth of the keys rewritten and in the memtable or level 0. "
         f"At {T} keys, 3 threads, durable: {r('scan-mixed', 'entries_per_s_3t', 'durable', 'LMDB')} LMDB, "
         f"{r('scan-mixed', 'entries_per_s_3t', 'durable', 'RocksDB')} RocksDB.",
-        "fig4-scan-lag": "Scans against merge lag: a burst of updates over 1%, 10% or 100% of the keys, then a pass of scans before "
+        "fig4-scan-lag": "Scans against merge lag: updates until they number 1%, 10% or 100% of the keys, then a pass of scans before "
         "the engine has caught up. The drained point is the store just after its load. "
-        f"At {T} keys after the full rewrite, durable: {r('scan-lag', 'entries_per_s_lag100pct', 'durable', 'LMDB')} LMDB, "
-        f"{r('scan-lag', 'entries_per_s_lag100pct', 'durable', 'RocksDB')} RocksDB.",
-        "fig4b-bursts": "The lag sweep's bursts themselves: update rates while rewriting 1%, 10% and 100% of the keys of a loaded store. "
-        f"At {T} keys the full rewrite, durable: {r('scan-lag', 'updates_per_s_lag100pct', 'durable', 'LMDB')} LMDB, "
-        f"{r('scan-lag', 'updates_per_s_lag100pct', 'durable', 'RocksDB')} RocksDB.",
+        f"At {T} keys after the 100% burst, durable: {r('scan-lag', 'entries_per_s_upd100pct', 'durable', 'LMDB')} LMDB, "
+        f"{r('scan-lag', 'entries_per_s_upd100pct', 'durable', 'RocksDB')} RocksDB.",
+        "fig4b-bursts": "The lag sweep's bursts themselves: update rates up to 1%, 10% and 100% of the keys of a loaded store. "
+        f"At {T} keys the 100% burst, durable: {r('scan-lag', 'updates_per_s_upd100pct', 'durable', 'LMDB')} LMDB, "
+        f"{r('scan-lag', 'updates_per_s_upd100pct', 'durable', 'RocksDB')} RocksDB.",
     }
     def vs(wl, q, g):
         have = [(c, advantage(cells, wl, q, g, c, top)[0]) for c in ("LMDB", "RocksDB")]

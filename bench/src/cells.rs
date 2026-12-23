@@ -113,7 +113,7 @@ pub struct Standing {
 /// every thread, the background's included. A bounded row records it as
 /// two counts, the operating threads' own and the rest of the process's
 /// (`READ_PARTS`, `run::COUNTS`), and this is their sum round by round,
-/// under the parts' own suffix (`_3t`, `_lag10pct`): derived where a row
+/// under the parts' own suffix (`_3t`, `_upd10pct`): derived where a row
 /// is read (`figures::comparisons`), so every row gives it one way.
 pub const READ_AMPLIFICATION: &str = "device_read_bytes_per_op";
 
@@ -135,18 +135,14 @@ pub const AMPLIFICATIONS: [&str; 3] = [
 ];
 
 /// A quantity's name less the suffix of its threads (`_3t`) or of its lag
-/// (`_lag10pct`).
+/// (`_upd10pct`, `run::lag_suffix`).
 fn base(quantity: &str) -> &str {
     let Some((head, tail)) = quantity.rsplit_once('_') else {
         return quantity;
     };
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let threads = tail.strip_suffix('t').is_some_and(number);
-    let lag = tail
-        .strip_prefix("lag")
-        .and_then(|s| s.strip_suffix("pct"))
-        .is_some_and(number);
-    if threads || lag {
+    if threads || crate::run::is_lag_suffix(tail) {
         head
     } else {
         quantity
@@ -935,6 +931,7 @@ mod tests {
             "bg_read_bytes_per_op_3t",
             "majfaults_per_op",
             "refaults_per_op_lag10pct",
+            "refaults_per_op_upd10pct",
             "read_us_per_io",
         ] {
             assert!(diagnostic(q), "{q}");
@@ -974,6 +971,7 @@ mod tests {
         for q in [
             "ops_per_s_1t",
             "entries_per_s_lag100pct",
+            "entries_per_s_upd100pct",
             "updates_per_s",
             "p50_us",
             "p999_us",
@@ -993,6 +991,7 @@ mod tests {
             "bytes_on_disk_per_byte",
             READ_AMPLIFICATION,
             "device_read_bytes_per_op_lag1pct",
+            "device_read_bytes_per_op_upd1pct",
         ] {
             assert!(!up(q), "{q}");
         }

@@ -66,7 +66,7 @@ bytes unless a row says otherwise.
 | `mix100s-A..F` | the same mixes with YCSB's key distributions | ops/s for each mix |
 | `read-cold` | point reads with every core's caches emptied first ([Warm and cold reads](#warm-and-cold-reads)) | reads/s |
 | `threads` | gets and updates (`A`) or read-modify-writes (`RMW`) from several threads, scrambled Zipfian or uniform | ops/s for each thread count |
-| `scan-lag` | 0, 1, 10 and 100% of the store updated in a burst, then scans, with nothing merged between | entries/s of each point's scans; updates/s of its burst |
+| `scan-lag` | a burst of updates until 0, 1, 10 and 100% of the keys have been written again, none twice, then scans at each, with no sync between | entries/s of each point's scans; updates/s of its burst |
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
 | `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
 | `beside` | one thread reads while the writer updates the whole store | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit |
@@ -259,7 +259,12 @@ bound.
 
 `scan-lag` times each burst beside the scans after it. One engine converts a
 burst's writes into the form its scans read while it takes them, and another
-leaves that to its scans. Either quantity alone would hide the work.
+leaves that to its scans. Either quantity alone would hide the work. The keys
+come in a random order that repeats none, so a point's share is exact and the
+last has written every key. What an engine merges during a burst or a scan is
+its own. A row whose points are named `_lag<N>pct` drew its updates with
+repeats, and its last point left more than a third of the keys as they were:
+those are cells of their own.
 
 `snapshot-hold` runs in core, on Linux, for the arms that have a snapshot. It
 is what the held rewrite grew the store and the process by, less what the

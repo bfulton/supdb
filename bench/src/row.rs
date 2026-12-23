@@ -178,7 +178,7 @@ pub struct Kill {
     pub size: u64,
     pub rep: usize,
     /// The last phase the pass completed, as the row names it
-    /// (`load-shuffled`, `read_2t`, `scan-lag_lag10pct`), or none when
+    /// (`load-shuffled`, `read_2t`, `scan-lag_upd10pct`), or none when
     /// it died in its first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_phase: Option<String>,
@@ -360,6 +360,15 @@ impl Row {
         for name in names.chain(row.cut.iter_mut().map(|c| &mut c.phase)) {
             if let Some(today) = mix_today(name) {
                 *name = today;
+            }
+        }
+        // The drained point of the lag sweep, which writes nothing, is the
+        // cell it was; the points after it are not (`run::lag_suffix`).
+        for m in &mut row.measurements {
+            if m.workload == "scan-lag" {
+                if let Some(base) = m.quantity.strip_suffix("_lag0pct") {
+                    m.quantity = format!("{base}{}", crate::run::lag_suffix(0));
+                }
             }
         }
         Ok(row)
@@ -609,6 +618,12 @@ mod tests {
             .measurements
             .iter()
             .any(|m| m.workload.starts_with("ycsb")));
+        let lag = |q: &str| {
+            let mut points = row.measurements.iter().filter(|m| m.workload == "scan-lag");
+            points.any(|m| m.quantity == q)
+        };
+        assert!(lag("entries_per_s_upd0pct") && !lag("entries_per_s_lag0pct"));
+        assert!(lag("entries_per_s_lag1pct") && !lag("entries_per_s_upd1pct"));
     }
 
     /// The keys' shape is a class of its own, after the bound: a row of

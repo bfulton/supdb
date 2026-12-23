@@ -147,9 +147,7 @@ pub fn is_ops(quantity: &str) -> bool {
         || quantity.strip_prefix("ops_").is_some_and(|s| {
             s.strip_suffix('t')
                 .is_some_and(|n| n.parse::<usize>().is_ok())
-                || s.strip_prefix("lag")
-                    .and_then(|s| s.strip_suffix("pct"))
-                    .is_some_and(|n| n.parse::<u64>().is_ok())
+                || is_lag_suffix(s)
         })
 }
 
@@ -164,7 +162,7 @@ pub fn is_secs(quantity: &str) -> bool {
 }
 
 /// The phase a lag point's burst is timed under (`lag_sweep`): its rate is
-/// the point's `updates_per_s_lag<N>pct` under `scan-lag`, its operations
+/// the point's `updates_per_s_upd<N>pct` under `scan-lag`, its operations
 /// and its seconds under this name.
 pub const LAG_BURST: &str = "lag-burst";
 
@@ -215,8 +213,8 @@ pub fn min_pass_governs(workload: &str) -> bool {
 }
 
 /// The count a quantity's name is, under a thread suffix (`_3t`) or a lag
-/// suffix (`_lag10pct`) or none, or `None` for a quantity that is not one
-/// of the five. The suffixes are the ones the rates on the same workloads
+/// suffix (`_upd10pct`, `lag_suffix`) or none, or `None` for a quantity that
+/// is not one of the five. The suffixes are the ones the rates on the same workloads
 /// carry, so a count sits beside the rate it was taken around.
 pub fn count_of(quantity: &str) -> Option<&'static str> {
     let base = COUNTS.iter().map(|(b, _)| *b).find(|b| {
@@ -227,12 +225,27 @@ pub fn count_of(quantity: &str) -> Option<&'static str> {
                 .is_some_and(|s| {
                     s.strip_suffix('t')
                         .is_some_and(|n| n.parse::<usize>().is_ok())
-                        || s.strip_prefix("lag")
-                            .and_then(|s| s.strip_suffix("pct"))
-                            .is_some_and(|n| n.parse::<u64>().is_ok())
+                        || is_lag_suffix(s)
                 })
     })?;
     Some(base)
+}
+
+/// The suffix of a lag point's quantities, `pct` of the store's keys written
+/// again before it. A banked row's is `_lag<N>pct`, whose updates were drawn
+/// with repeats and left more than a third of the keys as they were at a
+/// hundred: a cell of its own, but for the drained point's (`Row::read`).
+pub fn lag_suffix(pct: u64) -> String {
+    format!("_upd{pct}pct")
+}
+
+/// Whether `s` is a lag point's suffix less its underscore, today's or a
+/// banked row's.
+pub fn is_lag_suffix(s: &str) -> bool {
+    s.strip_prefix("upd")
+        .or_else(|| s.strip_prefix("lag"))
+        .and_then(|s| s.strip_suffix("pct"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A count's unit, by its base name.
@@ -949,11 +962,10 @@ fn mix_ops_of(size: u64) -> u64 {
     (size / 6).max(1_000)
 }
 
-/// The store updated by this much of itself, as a percentage, before the
-/// scans at each point of the lag sweep. Zero is the drained store, and
-/// a hundred is every key written once with nothing merged since, which
-/// at the ladder's top rung is past the seal and so is one or more
-/// unmerged pieces -- which is what lag is. The points are fractions
+/// How much of the store has been written again before the scans at each
+/// point of the lag sweep, as a percentage of its keys, none of them twice
+/// (`lag_sweep`). Zero is the drained store and a hundred is every key; no
+/// point syncs, and what an engine merges meanwhile is its own. The points are fractions
 /// rather than counts so a quantity means the same thing at every rung.
 const LAG_PCT: [u64; 4] = [0, 1, 10, 100];
 
@@ -2154,11 +2166,11 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         one.read_cold_s,
     );
     for (pct, v) in &one.scan_lag {
-        let q = format!("entries_per_s_lag{pct}pct");
+        let q = format!("entries_per_s{}", lag_suffix(*pct));
         s.push("scan-lag", sz, arm, g, (q.as_str(), "entries/s"), *v);
     }
     for (pct, v) in &one.burst_lag {
-        let q = format!("updates_per_s_lag{pct}pct");
+        let q = format!("updates_per_s{}", lag_suffix(*pct));
         s.push("scan-lag", sz, arm, g, (q.as_str(), "ops/s"), *v);
     }
     for (threads, v) in &one.reads_s_threaded {
@@ -2992,7 +3004,7 @@ pub struct OnePass {
     cut: Vec<(String, u64, u64, f64)>,
     /// A bounded pass's counts around each timed phase (`PhaseCounts`):
     /// the phase's workload, the suffix its quantities carry (`_3t`,
-    /// `_lag10pct`, or none), and the counts. Empty unbounded.
+    /// `_upd10pct`, or none), and the counts. Empty unbounded.
     phase_counts: Vec<(String, String, PhaseCounts)>,
     /// Every timed phase's operations (`Counting::ops`), in the row under
     /// the phase's workload as `ops` with the phase's suffix.
@@ -3379,10 +3391,10 @@ impl OnePass {
             }
         }
         for (pct, x) in &self.scan_lag {
-            v.push((format!("scan-lag entries_per_s_lag{pct}pct"), *x));
+            v.push((format!("scan-lag entries_per_s{}", lag_suffix(*pct)), *x));
         }
         for (pct, x) in &self.burst_lag {
-            v.push((format!("scan-lag updates_per_s_lag{pct}pct"), *x));
+            v.push((format!("scan-lag updates_per_s{}", lag_suffix(*pct)), *x));
         }
         for (t, x) in &self.reads_s_threaded {
             v.push((format!("read reads_per_s_{t}t"), *x));
@@ -6512,9 +6524,9 @@ fn recover_store(
 /// The lag sweep, on the store the shuffled load just left, so it
 /// costs no load of its own: the same scans as the scan workload, at
 /// each depth of unmerged writes. The first point is the drained
-/// store; each point after it writes another slice of the store and
-/// scans without merging in between, so the curve is scan throughput
-/// against merge lag rather than one number at whatever lag a
+/// store; each point after it writes another slice of the store, keys no
+/// point before it wrote (`LAG_PCT`), and scans with no `sync` between, so
+/// the curve is scan throughput against merge lag rather than one number at whatever lag a
 /// workload happened to leave. The bursts are never divided: a store is
 /// updated by its slice whole or the point is another store's. Each
 /// point's scans are counted around under `scan-lag` and its burst
@@ -6539,11 +6551,11 @@ fn lag_sweep_w<const N: usize>(
     let km = plan.keymap(size);
     let mut vrng = Rng::new(0x1A5);
     let mut updated = 0u64;
-    let mut ug = KeyGen::new(KeyDist::Uniform, size, 0x1A6);
+    let order = Permutation::new(size, 0x1A6);
     let mut buf = Batch::with_capacity(plan.batch, payload.value_size());
     for pct in LAG_PCT {
         let want = size * pct / 100;
-        let suffix = format!("_lag{pct}pct");
+        let suffix = lag_suffix(pct);
         // The burst is timed as well as the scans after it: an engine can
         // make its scans fast by converting the burst's writes while it
         // takes them, and a point that times only the scans would credit
@@ -6581,7 +6593,7 @@ fn lag_sweep_w<const N: usize>(
         let burst_cpu0 = thread_cpu_us();
         let tw = Instant::now();
         while updated < want {
-            km.key_into(ug.next(), &mut kb);
+            km.key_into(order.at(updated), &mut kb);
             buf.push_key(&kb, payload.get(&mut vrng));
             updated += 1;
             if buf.len() == plan.batch {
@@ -7313,8 +7325,8 @@ pub fn ab(
     let mut total: Vec<(f64, f64)> = Vec::new();
     for w in LAG_PCT.windows(2) {
         let (prev, pct) = (w[0], w[1]);
-        let e = pairs.get(&format!("scan-lag entries_per_s_lag{pct}pct"));
-        let u = pairs.get(&format!("scan-lag updates_per_s_lag{pct}pct"));
+        let e = pairs.get(&format!("scan-lag entries_per_s{}", lag_suffix(pct)));
+        let u = pairs.get(&format!("scan-lag updates_per_s{}", lag_suffix(pct)));
         let (Some(e), Some(u)) = (e, u) else { continue };
         let wrote = (size * (pct - prev) / 100) as f64;
         let ms = |u: f64, e: f64| 1e3 * (wrote / u + READ_WEIGHT * entries / e);
@@ -7331,10 +7343,10 @@ pub fn ab(
                 t.1 += x.1;
             }
         }
-        pairs.insert(format!("scan-lag weighted_ms_lag{pct}pct"), j);
+        pairs.insert(format!("scan-lag weighted_ms{}", lag_suffix(pct)), j);
     }
     if !total.is_empty() {
-        pairs.insert("scan-lag weighted_ms_lagall".into(), total);
+        pairs.insert("scan-lag weighted_ms_updall".into(), total);
     }
     Ok((
         pairs
@@ -10619,6 +10631,7 @@ mod tests {
             "read_seal_in_flight",
             "ops",
             "ops_3t",
+            "ops_upd10pct",
             "ops_lag10pct",
             "commits",
             "reads",
@@ -11226,7 +11239,7 @@ mod tests {
                 &mut bursts,
                 false,
             );
-            refused("scan-lag_", got.map(|_| ()));
+            refused("scan-lag_upd0pct ", got.map(|_| ()));
             assert_eq!(scans.is_empty(), short > 0, "no rate for a wrong answer");
         }
         assert_eq!(scan_bytes(&plan, 1_000), 100 * 100);
@@ -11238,6 +11251,52 @@ mod tests {
         // More than the store holds is another store's answer as much as less.
         assert!(answered("a", 1, "scan-mixed", 101, 100).is_err());
         assert!(answered("a", 1, "scan-mixed", 100, 100).is_ok());
+    }
+
+    /// The bursts of the lag sweep write the share of the keys their points
+    /// name, no key twice, and between them every key of the store.
+    #[test]
+    fn the_lag_sweeps_bursts_write_each_key_once() {
+        let mut plan = Plan::new(Scale::Quick, vec![], 1_000, 4);
+        plan.min_pass_secs = 0.0;
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+        let size = 5_000u64;
+        let mut e = Recording::loaded(size, &KeyMap::numbered(), None);
+        let mut counting = Counting::new(None, Path::new("."), None).unwrap();
+        let (mut scans, mut bursts) = (Vec::new(), Vec::new());
+        lag_sweep(
+            &mut e,
+            "recording",
+            Path::new("."),
+            size,
+            10,
+            size - plan.scan_len as u64,
+            &plan,
+            &payload,
+            &mut counting,
+            &mut scans,
+            &mut bursts,
+            false,
+        )
+        .unwrap();
+        // The keys written by the time of each point's scans, and how many.
+        let mut written = std::collections::BTreeSet::new();
+        let (mut updates, mut points) = (0, Vec::new());
+        for ev in &e.events {
+            match ev {
+                Ev::Batch(keys) => {
+                    updates += keys.len();
+                    written.extend(keys.iter().copied());
+                }
+                _ => points.push((written.len(), updates)),
+            }
+        }
+        points.dedup();
+        assert_eq!(points, [(0, 0), (50, 50), (500, 500), (5_000, 5_000)]);
+        assert!(written.iter().all(|&k| k < size));
+        let named: Vec<u64> = scans.iter().map(|(p, _)| *p).collect();
+        assert_eq!(named, LAG_PCT);
+        assert_eq!(bursts.len(), 3, "the drained point writes nothing");
     }
 
     /// The shuffled load asks, after it, whether a forced arm's form covers
@@ -13088,6 +13147,8 @@ mod tests {
             assert_eq!(count_of(base), Some(base));
             assert_eq!(count_of(&format!("{base}_2t")), Some(base));
             assert_eq!(count_of(&format!("{base}_lag0pct")), Some(base));
+            assert_eq!(count_of(&format!("{base}_upd100pct")), Some(base));
+            assert_eq!(count_of(&format!("{base}_updpct")), None);
             assert_eq!(count_of(&format!("{base}_lagpct")), None);
             assert_eq!(count_of(&format!("{base}_t")), None);
             assert_eq!(count_of(&format!("{base}2t")), None);

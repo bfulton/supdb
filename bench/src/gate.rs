@@ -76,6 +76,9 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "entries_per_s_lag0pct" | "entries_per_s_lag1pct" => true,
         "entries_per_s_lag10pct" | "entries_per_s_lag100pct" => true,
         "updates_per_s_lag1pct" | "updates_per_s_lag10pct" | "updates_per_s_lag100pct" => true,
+        "entries_per_s_upd0pct" | "entries_per_s_upd1pct" => true,
+        "entries_per_s_upd10pct" | "entries_per_s_upd100pct" => true,
+        "updates_per_s_upd1pct" | "updates_per_s_upd10pct" | "updates_per_s_upd100pct" => true,
         "p50_us" | "p99_us" | "device_bytes_per_byte" | "bytes_on_disk_per_byte" => false,
         // The tails beside the segment work and of the loads' commits, and
         // the rewrite's own rate.
@@ -2159,6 +2162,7 @@ mod tests {
                 base.to_string(),
                 format!("{base}_3t"),
                 format!("{base}_lag100pct"),
+                format!("{base}_upd100pct"),
             ] {
                 assert_eq!(higher_is_better(&q), Some(false), "{q}");
                 assert!(machine_dependent(&q), "{q}");
@@ -2204,10 +2208,10 @@ mod tests {
             cell("read", "secs_1t", vec![min; 5]),
             cell("read", "reads_per_s_3t", vec![1.0; 5]),
             cell("read", "secs_3t", vec![2.0 * min; 5]),
-            cell("scan-lag", "entries_per_s_lag1pct", vec![1.0; 5]),
-            cell("scan-lag", "secs_lag1pct", vec![min; 5]),
-            cell("scan-lag", "updates_per_s_lag1pct", vec![1.0; 5]),
-            cell("lag-burst", "secs_lag1pct", vec![min / 100.0; 5]),
+            cell("scan-lag", "entries_per_s_upd1pct", vec![1.0; 5]),
+            cell("scan-lag", "secs_upd1pct", vec![min; 5]),
+            cell("scan-lag", "updates_per_s_upd1pct", vec![1.0; 5]),
+            cell("lag-burst", "secs_upd1pct", vec![min / 100.0; 5]),
             cell("multi", "ops_per_s", vec![1.0; 5]),
             cell("multi-append", "secs", vec![min; 5]),
             cell("multi", "reads_per_s_1t", vec![1.0; 5]),
@@ -2281,12 +2285,12 @@ mod tests {
             Some("scan-mixed secs_2t")
         );
         assert_eq!(
-            cell("scan-lag", "entries_per_s_lag10pct").as_deref(),
-            Some("scan-lag secs_lag10pct")
+            cell("scan-lag", "entries_per_s_upd10pct").as_deref(),
+            Some("scan-lag secs_upd10pct")
         );
         assert_eq!(
-            cell("scan-lag", "updates_per_s_lag10pct").as_deref(),
-            Some("lag-burst secs_lag10pct")
+            cell("scan-lag", "updates_per_s_upd10pct").as_deref(),
+            Some("lag-burst secs_upd10pct")
         );
         assert_eq!(
             cell("threads-RMW", "ops_per_s_3t").as_deref(),
@@ -2314,7 +2318,7 @@ mod tests {
         );
         assert_eq!(cell("read-latency", "p99_us"), None);
         assert_eq!(cell("audit", "ops_div"), None);
-        for q in ["secs", "secs_3t", "secs_lag100pct"] {
+        for q in ["secs", "secs_3t", "secs_lag100pct", "secs_upd100pct"] {
             assert!(crate::run::is_secs(q), "{q}");
             assert_eq!(higher_is_better(q), Some(true), "{q}");
             assert!(judged_by_nothing(q), "{q}");

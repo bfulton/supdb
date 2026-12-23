@@ -495,7 +495,7 @@ def self_test():
     assert verdict("recover replayed_log_bytes", [-0.02, -0.5] * 9) == "slower"
     assert verdict("load handed_bytes_per_byte", [0.0] * 8) == "clear"
     assert verdict("load handed_bytes_per_byte", [0.0, -0.02, -0.02, -0.02, -0.02]) == "clear"
-    assert judged("scan-lag entries_per_s_lag1pct") and not judged("scan-lag updates_per_s_lag1pct")
+    assert judged("scan-lag entries_per_s_upd1pct") and not judged("scan-lag updates_per_s_upd1pct")
     assert judged("beside updates_per_s") and not judged("beside reads_per_s")
     # A total over as many loads as the run made, and the device's own.
     assert not judged("load secs") and not judged("load commits")
