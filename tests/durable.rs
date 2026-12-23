@@ -13142,8 +13142,8 @@ fn an_open_finds_no_merge_past_its_slot_beside_a_pending_name() {
 /// before its landing as it stood at the store's birth, naming nothing,
 /// and the newest slot damaged. The open refuses by the output's keys. The
 /// note is what it reads: the same outputs with their notes taken out --
-/// a merge's output an engine from before the note wrote -- are swept as a
-/// seal's are, and the open answers over a store without the run.
+/// a merge's output an engine from before the note wrote -- are a seal's to
+/// it, and what refuses is the word the flush left in the log.
 #[test]
 fn a_merge_output_past_the_slot_is_held_by_its_last_key() {
     let OoMerged {
@@ -13171,12 +13171,12 @@ fn a_merge_output_past_the_slot_is_held_by_its_last_key() {
         b[2048..2048 + 24].fill(0);
         std::fs::write(k.join(n), &b).unwrap();
     }
-    let db = Db::open(&k, opts.clone()).expect("outputs without the note are swept as seals'");
-    assert!(
-        read_vec(&db, key(0).as_bytes()).is_empty(),
-        "the control: the swept outputs' keys are gone"
+    oo_refused(
+        &k,
+        &opts,
+        "the log's history ends",
+        "outputs without a note",
     );
-    drop(db);
     let _ = std::fs::remove_dir_all(&k);
     std::fs::write(&newest, &saved).unwrap();
     let db = Db::open(&c, opts).expect("the store with its slot put back opens");

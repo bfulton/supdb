@@ -703,13 +703,14 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
         commit(&mut w, "c");
         assert!(named(&w) >= if again { covered } else { before });
         assert_eq!(replayed(&path, 0).unwrap(), ["a=v", "b=v", "c=v"]);
-        // A slot that covers less than the log's own syncs do takes nothing
-        // back: the page names the farther of the two.
+        // A slot that covers less than the page names takes nothing back,
+        // and what a sync covered since is the next write's to name.
         w.sync().unwrap();
-        let synced = w.durable;
-        assert!(synced > 1, "premise");
+        let (says, synced) = (named(&w), w.durable);
+        assert!(says > 1, "premise");
+        assert!(again || synced > says, "premise: the sync covered more");
         w.name_covered(1).unwrap();
-        assert_eq!((named(&w), w.durable), (synced, synced));
+        assert_eq!((named(&w), w.durable), (says, synced));
         drop(w);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
