@@ -1640,9 +1640,6 @@ impl Db {
         }
         // The store is what the slot taken names: from here the open
         // removes what nothing names and writes what it owes.
-        if let Some(one) = vault::one_of(dir) {
-            one.zero_held();
-        }
         // A slot file made where a life under the shape before the slots
         // left one, the directory fsynced before it is made and after,
         // before anything is removed: the first fsync is what makes that
@@ -2447,6 +2444,13 @@ impl Db {
             }
             #[cfg(not(feature = "testing"))]
             let _ = again;
+        }
+        // The log is replayed and every segment open, so nothing of what the
+        // store holds is refused from here: the free room of its data file
+        // whose pages the last life left is zeroed. What the open itself
+        // wrote before this went to other room.
+        if let Some(one) = vault::one_of(dir) {
+            one.zero_held();
         }
         // A walk that found every partition clean is said in a slot, once,
         // at the first open after a slot that said nothing of them, so that

@@ -2753,7 +2753,7 @@ fn an_open_that_refuses_zeroes_no_room_of_the_data_file() {
     let seg = names.iter().find(|n| n.ends_with(".sup"));
     let seg = seg.expect("premise: a segment in the data file");
     let place = Db::one_place(&d, seg);
-    let (at, _) = place.expect("premise: it has a place");
+    let (at, len) = place.expect("premise: it has a place");
     batch(&mut db, 1).unwrap();
     s.fault(Box::new(|w: &str, p: &Path| {
         (w == "fdatasync" && named(p, "store.one")).then_some(libc::EIO)
@@ -2765,13 +2765,23 @@ fn an_open_that_refuses_zeroes_no_room_of_the_data_file() {
     s.keep_pages();
     let path = d.join("store.one");
     let f = std::fs::File::options().write(true).open(&path).unwrap();
-    std::os::unix::fs::FileExt::write_all_at(&f, &[0xa5; 64], at).unwrap();
-    let was = std::fs::read(&path).unwrap();
-    let e = Db::open(&d, opts)
-        .err()
-        .expect("a damaged segment is refused");
-    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
-    assert!(std::fs::read(&path).unwrap() == was, "no byte changed: {e}");
+    let write = |b: &[u8], at: u64| {
+        std::os::unix::fs::FileExt::write_all_at(&f, b, at).unwrap();
+    };
+    // Its first page, which the slot's row is held to before anything is
+    // done, then a page of its keys, which its own open alone reads.
+    for (what, at) in [("head", at), ("keys", at + len - 4096)] {
+        let whole = std::fs::read(&path).unwrap();
+        write(&[0xa5; 64], at);
+        let was = std::fs::read(&path).unwrap();
+        let e = Db::open(&d, opts.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{what}: a damaged segment is refused"));
+        assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{what}: {e}");
+        let now = std::fs::read(&path).unwrap();
+        assert!(now == was, "{what}: no byte changed: {e}");
+        write(&whole[at as usize..at as usize + 64], at);
+    }
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }

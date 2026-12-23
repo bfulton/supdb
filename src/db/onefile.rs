@@ -1914,8 +1914,9 @@ impl One {
     /// The ranges `still_held` found zeroed where they lie, and free from
     /// here: the filesystem takes their pages itself, a mapped one too, and
     /// marks their blocks as none written, so that a file written there is
-    /// written as on new room. Called once the open has taken the store: an
-    /// open that refuses has changed no byte of the data file. A range the
+    /// written as on new room. Called once the open has replayed the log and
+    /// opened every segment: one that refuses for either has changed no byte
+    /// of the data file. A range the
     /// filesystem will not zero is given to no file in this life.
     pub(crate) fn zero_held(&self) {
         self.zero(&mut self.s());
