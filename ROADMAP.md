@@ -17,6 +17,14 @@ such citation to its commit.
 
 ### Correctness and durability
 
+- [ ] **A partition's form history is lost when its segment returns to the
+  plain mapping.** Under `KeyCheck::AtFirstRead`, once every piece is
+  verified `Maint::key_check_return` publishes a new segment and attaches its
+  form file again: the file's attach and any damage met in it are counted
+  twice, and the partition's rebuild count and its decline start over, so
+  the cap of `ZREBUILDS` rebuilds is not held across the return. Done when
+  that state is carried or the return waits for it, and the form tests of
+  `tests/zpages.rs` pass with the check at first read as the default.
 - [ ] **A read-modify-write inside a read-modify-write's closure, through
   another handle, leaves the thread waiting on its own hold.**
   (`Options::shared_writers`, experimental.) A thread says which stripe it
@@ -558,6 +566,19 @@ such citation to its commit.
 
 ### Performance past memory
 
+- [ ] **An open reads every segment whole.** Under the default
+  (`KeyCheck::AtOpen`) the open's time follows the store's size, behind LMDB
+  and RocksDB. The check at first read opens three to eleven times faster at
+  ten million keys under a 256 MiB bound, and then reads at 0.88 to 0.91 of
+  the default's rate, and at 0.70 to 0.73 on the scrambled mixes A, B and C
+  (`sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000
+  --reps 3 --arms supdb,supdb-keyatopen --passes
+  read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled,recover` at
+  `a863b79`, where the check at first read was the default). Candidates: reads
+  verified from what the background verify read ahead; an open that checks
+  the key section's headers and leaves the rest to a verify paced behind the
+  reads. Done when the open is level with the comparators with the passes
+  after it no slower.
 - [ ] **The first read pass past memory beside the load's builds.** At 4.3
   times the bound the first pass of reads runs while the store finishes the
   form builds its load left, reading 260 to 900 MB in the background: its
