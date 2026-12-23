@@ -665,7 +665,7 @@ Example, a block extent of block 0 at offset 8 holding `x`, `yy`, `zzz`: `000000
 - The blob follows the offsets directly: the keys of rank 0, stride, 2·stride and so on, concatenated with no padding.
 - Fence key `i` = `blob[offs[i] : offs[i + 1]]`.
 
-A reader drops the fence and searches the whole directory when any of these fails: `fence_n` ≠ 0, `fence_n` ≤ `nkeys`, `fence_n` = ⌈nkeys / stride⌉, the arrays lie in the section, and they overlap no other region.
+A reader drops the fence and searches the whole directory when any of these fails: `fence_n` ≠ 0, `fence_n` ≤ `nkeys`, `fence_n` = ⌈nkeys / stride⌉, the arrays lie in the section, and they overlap no other region. A reader that reads the section by range refuses a segment whose `fence_offs_off` lies outside the section.
 
 ### 6.9 Hash table
 

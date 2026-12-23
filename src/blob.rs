@@ -282,16 +282,7 @@ impl Super {
         if magic != MAGIC && magic != MAGIC_FNV {
             return None;
         }
-        // FNV-1a over the fields and the magic, exactly as the writer computes
-        // it. Enough to reject a torn or never-written slot.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for v in f.iter().chain(std::iter::once(&magic)) {
-            for b in v.to_le_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x1000_0000_01b3);
-            }
-        }
-        if u64::from_le_bytes(buf[SB_FIELDS * 8 + 8..SB_BYTES].try_into().unwrap()) != h {
+        if !Super::holds(buf) {
             return None;
         }
         // The section lengths are taken as `usize` where they size or bound
@@ -316,6 +307,37 @@ impl Super {
             flags: f[crate::format::SB_FLAGS],
         })
     }
+
+    /// FNV-1a over the slot's fields and magic, exactly as the writer
+    /// computes it. Enough to reject a torn or never-written slot.
+    fn holds(buf: &[u8]) -> bool {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &buf[..SB_FIELDS * 8 + 8] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        buf[SB_FIELDS * 8 + 8..SB_BYTES] == h.to_le_bytes()
+    }
+}
+
+/// Neither slot of `head` is a checkpoint this reader reads: a slot that
+/// holds under supdb's magic of another version is another release's, and
+/// anything else is damage.
+#[cold]
+#[inline(never)]
+fn no_checkpoint(head: &[u8]) -> Error {
+    for slot in [0, SLOT as usize] {
+        let buf = &head[slot..slot + SB_BYTES];
+        let magic = u64::from_le_bytes(buf[SB_FIELDS * 8..SB_FIELDS * 8 + 8].try_into().unwrap());
+        let version = magic & 0xffff;
+        if magic >> 16 == MAGIC >> 16 && !(7..=8).contains(&version) && Super::holds(buf) {
+            return Error::new(
+                ErrorKind::Unsupported,
+                format!("supdb: the segment is of format {version}, and this reader reads 7 and 8"),
+            );
+        }
+    }
+    corrupt("no valid supdb checkpoint")
 }
 
 /// A key index of the hash its superblock's magic names: a keyed one under
@@ -359,7 +381,7 @@ fn pick_super(head: &[u8], object_len: u64) -> Result<Super> {
         }
         (Some(x), None) => x,
         (None, Some(y)) => y,
-        (None, None) => return Err(corrupt("no valid supdb checkpoint")),
+        (None, None) => return Err(no_checkpoint(head)),
     };
     // A flag is under the FNV, so an unknown one is a newer writer's, about
     // a file this reader would misread: refused, never read past.
@@ -1586,7 +1608,8 @@ impl<B: Bytes> Blob<B> {
         self.blocks.len()
     }
 
-    /// (generation, milliseconds) of the checkpoint this reader opened.
+    /// The generation of the checkpoint this reader opened, and when it was
+    /// written, in seconds since the Unix epoch.
     pub fn version(&self) -> (u64, u64) {
         (self.generation, self.timestamp)
     }
@@ -4565,6 +4588,8 @@ impl<B: Bytes> SparseBlob<B> {
         let buf = self.checked((abs - self.sp().off) as usize, len, &mut room)?;
         let mut out = 0usize;
         let mut prev: Option<&[u8]> = None;
+        // The fence says the window's first key is below `lo`: one that is
+        // not is another rank's, and the keys before it would go unsaid.
         for r in r0..r1 {
             let off = (d[r - r0] as usize)
                 .checked_sub(base)
@@ -4579,6 +4604,11 @@ impl<B: Bytes> SparseBlob<B> {
             prev = Some(key);
             if key < lo {
                 continue;
+            }
+            if r == r0 && r0 > 0 {
+                return Err(crate::Error::from(corrupt(
+                    "the fence names a key its rank does not hold",
+                )));
             }
             if hi.is_some_and(|h| key >= h) {
                 break;
