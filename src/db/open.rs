@@ -1576,21 +1576,24 @@ impl Db {
         // before anything is removed: the first fsync is what makes that
         // life's renames durable before the file is there to say they are.
         manifest_make_slots(dir, opts.fail_open_dir_sync(), true)?;
-        // Under a cipher the segments the directory holds are known by the
-        // slots that name them, and an envelope neither slot names is
-        // nobody's and goes here, with a temp name of the marker's that a
-        // creation's crash or a rewrap left.
-        if let Some(h) = &held {
-            h.vault().sweep()?;
+        // A name an earlier open linked to a run it finished and named in no
+        // slot, before the run is taken again below: the run's temp name is
+        // the same file. The other segments no slot names go once those the
+        // slot names have opened (`unnamed`, below).
+        let linked = |name: &String| {
+            Db::name_id(name).is_some_and(|id| {
+                let tmp = format!("direct-{id:08}.tmp");
+                listed.binary_search(&tmp).is_ok()
+            })
+        };
+        let (relinked, unnamed): (Vec<&String>, Vec<&String>) = on_disk
+            .iter()
+            .filter(|n| !live.contains(n))
+            .partition(|n| linked(n));
+        for name in relinked {
+            let _ = vault::remove_file(dir.join(name));
         }
-        // Orphans: files a crash left behind from a merge or a seal whose
-        // manifest never landed. The manifest says what is live, so
-        // anything else is unreachable and is removed rather than kept.
-        for name in &on_disk {
-            if !live.contains(name) {
-                let _ = vault::remove_file(dir.join(name));
-            }
-        }
+        let unnamed: Vec<String> = unnamed.into_iter().cloned().collect();
         // And the temp names of a seal or a merge a crash or a failure left:
         // each is renamed into place when its file is whole, so one that
         // stands under its temp name is nobody's.
@@ -2336,6 +2339,22 @@ impl Db {
             }
             #[cfg(not(feature = "testing"))]
             let _ = again;
+        }
+        // Orphans: files a crash left behind from a merge or a seal whose
+        // manifest never landed, or a merge's inputs whose unlink a crash
+        // came before. The manifest says what is live, so anything else is
+        // removed rather than kept; and only now, with every segment the
+        // slot names open, since the inputs of a merge whose output does not
+        // open are the one whole copy of its records.
+        for name in &unnamed {
+            let _ = vault::remove_file(dir.join(name));
+        }
+        // Under a cipher the segments the directory holds are known by the
+        // slots that name them, and an envelope neither slot names is
+        // nobody's and goes here, with a temp name of the marker's that a
+        // creation's crash or a rewrap left.
+        if let Some(h) = &held {
+            h.vault().sweep()?;
         }
         // A walk that found every partition clean is said in a slot, once,
         // at the first open after a slot that said nothing of them, so that

@@ -23147,6 +23147,73 @@ fn a_creation_that_may_not_ask_what_is_there_is_refused() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A merge's inputs a cut brought back, beside an output that is damaged:
+/// the open is refused and leaves the inputs, the one whole copy of the
+/// merge's records. With the output whole they go.
+#[test]
+fn an_open_removes_no_merges_input_before_its_output_has_opened() {
+    let d = scratch("dur-inputs-kept");
+    let opts = Options {
+        l0_trigger: 1000,
+        publish_in_background: false,
+        ..common::files(base())
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for part in 0..2 {
+        for i in (0..200).rev() {
+            db.put(key(i * 2 + part).as_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    let inputs = seg_names(&d);
+    let kept = d.with_extension("kept");
+    let _ = std::fs::remove_dir_all(&kept);
+    std::fs::create_dir_all(&kept).unwrap();
+    for n in &inputs {
+        std::fs::copy(d.join(n), kept.join(n)).unwrap();
+    }
+    db.close().unwrap();
+    let merging = Options {
+        l0_trigger: 1,
+        ..opts.clone()
+    };
+    let mut db = Db::open(&d, merging).unwrap();
+    db.put(key(0).as_bytes(), &[7; 100]);
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.crash();
+    let outputs = seg_names(&d);
+    assert!(
+        !inputs.is_empty() && inputs.iter().all(|n| !outputs.contains(n)),
+        "premise: {inputs:?} merged into {outputs:?}"
+    );
+    for n in &inputs {
+        std::fs::copy(kept.join(n), d.join(n)).unwrap();
+    }
+    let out = d.join(&outputs[0]);
+    let whole = std::fs::read(&out).unwrap();
+    let mut torn = whole.clone();
+    torn[4096..8192].fill(0);
+    std::fs::write(&out, &torn).unwrap();
+    assert!(
+        Db::open(&d, opts.clone()).is_err(),
+        "premise: a damaged output is refused"
+    );
+    let left = seg_names(&d);
+    assert!(inputs.iter().all(|n| left.contains(n)), "{left:?}");
+    std::fs::write(&out, &whole).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    for i in 0..400 {
+        assert_eq!(read_vec(&db, key(i).as_bytes()), [[7; 100]], "{i}");
+    }
+    assert_eq!(seg_names(&d), outputs, "nobody's segments go");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&kept);
+}
+
 /// What a creation by the release v0.1.0 left that was killed ahead of its
 /// first slot, which made no temp name to say so: no store to an open, and
 /// taken by a creation. With a byte of a store's in any of its files it is
