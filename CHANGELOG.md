@@ -9,10 +9,10 @@ the open, and refuses a newer one by its version.
 
 ### Store format
 
-- Version 4. A store v0.1.0 wrote opens,
-  and from that open on v0.1.0 refuses it, whether or not anything was written:
-  try this release on a copy. Do not call v0.1.0's `Db::create` on a store's
-  directory, which it does not refuse and writes over.
+- Version 4. A store v0.1.0 wrote opens, and from that open on v0.1.0 refuses
+  it, whether or not anything was written: try this release on a copy. Do not
+  call v0.1.0's `Db::create` on a store's directory, which it does not refuse
+  and writes over.
 - Hashes are keyed by a seed each store draws, so no input can be made to
   collide in every store.
 
@@ -84,8 +84,8 @@ the open, and refuses a newer one by its version.
 ### Fixed
 
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
-  raised that far, reads back from a store opened under
-  `KeyCheck::AtFirstRead`, where it read as absent.
+  raised that far, reads back from a store under a cipher, where it read as
+  absent.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
   in several segments, where the store acknowledged it and then sealed nothing
