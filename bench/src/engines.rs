@@ -11271,6 +11271,23 @@ mod tests {
         ),
     ];
 
+    /// The two counts the probes wait for a landing by
+    /// (`examples/read_only.rs`, `examples/lag0_probe.rs`, which read a name
+    /// that is not there as none) are among the engine's counters.
+    #[test]
+    fn the_counts_the_probes_wait_by_are_the_engines() {
+        let d = std::env::temp_dir().join(format!("supdb-next-landed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = open("supdb", &d, 1).unwrap();
+        let counts = e.counters();
+        for name in ["unsealed_keys", "retired_states"] {
+            assert!(counts.iter().any(|c| c.0 == name), "no counter {name}");
+        }
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// No two arms are one shape: an arm the suite prices is a policy no
     /// other arm has, so that a pairing of two arms is a pairing of two
     /// shapes and never of one with itself. Every supdb arm `open` names

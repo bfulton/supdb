@@ -124,6 +124,22 @@ fn idle_said() {
     }
 }
 
+/// Waits for the segment of the sync just answered, as `lag0_probe`'s
+/// `landed` does: no key left unsealed, and no replaced state left for the
+/// reads to look at. Each reading of the counters frees what it can. The
+/// engine's tests hold the two names to its counters.
+fn landed(e: &dyn engines::Engine, arm: &str) {
+    let from = Instant::now();
+    loop {
+        let c = e.counters();
+        if get(&c, "unsealed_keys") + get(&c, "retired_states") == 0.0 {
+            return;
+        }
+        assert!(from.elapsed().as_secs() < 120, "{arm}: no landing");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arm = args.get(1).cloned().unwrap_or("supdb".into());
@@ -159,17 +175,8 @@ fn main() {
         buf.flush(e.as_mut()).unwrap();
         e.sync().unwrap();
         let load_ms = tl.elapsed().as_secs_f64() * 1e3;
-        // The counters wait for the segment of the sync just answered. The
-        // state it replaced stands until the pass that published it ends,
-        // and every read looks at one that stands: each reading of the
-        // counters frees what it can.
-        let mut c0 = e.counters();
-        let from = Instant::now();
-        while get(&c0, "retired_states") > 0.0 {
-            assert!(from.elapsed().as_secs() < 120, "{arm}: no landing");
-            std::thread::sleep(Duration::from_millis(1));
-            c0 = e.counters();
-        }
+        landed(e.as_ref(), &arm);
+        let c0 = e.counters();
         let (r1, w1, u1) = pass(e.as_mut(), size, &mut kb);
         if counters_between == "c" {
             let _ = e.counters();

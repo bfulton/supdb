@@ -301,6 +301,11 @@ pub struct Options {
     /// idle handles hold of it (`scan_cache_bytes`) among it. For a
     /// caller that knows its memory better than the platform says, and for
     /// a measurement that has to read the same in two runs.
+    ///
+    /// Under a cipher the segments a seal writes stand in memory until their
+    /// envelopes are written, over the cache's bound where it is smaller
+    /// than they are: after a flush answered before that (`Db::flush`) for a
+    /// moment longer than the call.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default.
