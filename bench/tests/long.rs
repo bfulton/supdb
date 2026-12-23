@@ -111,7 +111,7 @@ fn the_moving_store_is_the_same_for_every_layout() {
             "--workloads",
             "moves",
             "--size",
-            "200000",
+            "600000",
             "--secs",
             "1",
             "--runs",
@@ -125,11 +125,22 @@ fn the_moving_store_is_the_same_for_every_layout() {
     let (path, row) = row_at(&stdout);
     let arms: Vec<&str> = row.runs.iter().map(|r| r.arm.as_str()).collect();
     assert_eq!(arms, moves::ARMS);
-    // Four fifths of the keys inserted, and four fifths deleted.
+    // Eleven twelfths of the keys inserted, and as many deleted.
     for r in &row.runs {
         assert_eq!(r.line.phases.len(), 7, "{}", r.arm);
-        assert_eq!(r.line.asked.written(), 320_000, "{}", r.arm);
+        assert_eq!(r.line.asked.written(), 1_100_000, "{}", r.arm);
         assert!(moves::rates(r).iter().all(|(_, n)| *n > 0.0), "{}", r.arm);
+        // What answered, by the engine's counts over the whole pass.
+        let all = |name: &str| r.line.moved(name).unwrap().iter().sum::<u64>();
+        let (form, stride) = (all("form_reads"), all("stride_reads"));
+        let scans = all("form_scans");
+        let answered = (form > stride, stride > 0, scans > 0);
+        match r.arm.as_str() {
+            "supdb" => {}
+            "supdb-nozpages" => assert_eq!((form, scans), (0, 0)),
+            "supdb-zstrideforced" => assert!(answered.1 && answered.2, "{answered:?}"),
+            _ => assert_eq!(answered, (true, false, true), "{}", r.arm),
+        }
     }
     assert_eq!(moves::against_default(&row).len(), 4);
     let figures = dir.0.join("figures");
@@ -138,4 +149,18 @@ fn the_moving_store_is_the_same_for_every_layout() {
     assert_eq!(code, Some(0), "{err}");
     let svg = std::fs::read_to_string(figures.join("long-moves.svg")).unwrap();
     assert!(svg.contains("the stride form") && svg.ends_with("</svg>\n"));
+}
+
+/// A held layout that no partition takes is no run of the row: values too
+/// long for a second form leave every partition raw.
+#[test]
+fn a_held_layout_no_partition_takes_is_refused() {
+    let dir = Dir::new("declined");
+    let args = "--workloads moves --arms supdb-zstrideforced --value-size 1024 \
+                --size 60000 --secs 1 --runs 1 --out";
+    let args: Vec<&str> = args.split_whitespace().chain(dir.0.to_str()).collect();
+    let (code, _, err) = bench(&args, &dir.0);
+    assert_eq!(code, Some(2), "{err}");
+    let why = "the form is forced and none of ";
+    assert!(err.contains(why), "{err}");
 }

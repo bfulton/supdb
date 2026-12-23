@@ -4250,7 +4250,7 @@ fn stat_majflt(stat: &str) -> Option<u64> {
 
 /// Where a pass asks whether the second form is what the arm says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ZStage {
+pub(crate) enum ZStage {
     /// After the ordered load, whose `sync` makes the form files.
     Loaded,
     /// After the point reads.
@@ -4297,7 +4297,12 @@ const Z_RAW_SHARE_MAX_PCT: u64 = 1;
 /// is held to those rules and, after the ordered load, to at least one
 /// stride file.
 /// `None` is an engine with no such form, which nothing is asked of.
-fn zpages_refusal(arm: &str, size: u64, stage: ZStage, z: Option<ZState>) -> Result<(), String> {
+pub(crate) fn zpages_refusal(
+    arm: &str,
+    size: u64,
+    stage: ZStage,
+    z: Option<ZState>,
+) -> Result<(), String> {
     let Some(z) = z else { return Ok(()) };
     let wrong = |what: String| {
         Err(format!(

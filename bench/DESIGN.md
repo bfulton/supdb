@@ -472,7 +472,14 @@ A run is refused where its engine was not asked for what the workload's name
 says: the kinds of operation in their shares, the records of a commit, and an
 end by the clock (`long::did_its_work`). A phase of `moves` is held to its
 kinds, to the whole of its writes, to no commit handed over before its time,
-and to its length (`moves::did`).
+and to its length (`moves::did`). A layout held from the start is held to
+having been read (`moves::served`): each partition of its first store has its
+form file, or is under the size the engine makes one for, and in each phase
+that only reads, by the engine's own counts, that form answered more than the
+raw form was read for want of a file and the other form's files answered
+together. A scan's count does not tell the two second forms apart. The raw form held is to have had no answer from a form
+file. A form file out of service when the clock stops refuses the run of any
+arm.
 
 What an engine owes at the end is measured one way: the bytes the device took
 from the stop until the engine has nothing left to do by its own rules, and
@@ -526,6 +533,10 @@ figure, each with why.
 `moves` prices the choice of layout. One store grows past the limit, turns
 from point reads to scans and back, and shrinks by deletes, in phases kept to
 the clock, so that every arm's store holds the same keys at the same second.
+The first store is a twelfth of the keys, whose records are a third of the
+limited sitting's limit: a layout that keeps a second form beside the raw one
+takes about twice its records on the disk, and the process has the rest. A run whose first store is larger on the disk than its
+limit is refused, whatever the layout (`moves::load`).
 It runs under the default and under each layout held from the start
 ([`ARMS.md`](ARMS.md)). A held layout's sum is the time it would need for the
 operations the default made in each phase, over the time the default took:
@@ -541,7 +552,7 @@ limit was read:
 
 | phase | expected | because |
 |---|---|---|
-| `small-reads` | the stride form | the fifth fits in memory in every form, and the stride form finds a value by arithmetic with the fewest bytes touched |
+| `small-reads` | the stride form | the first store fits in memory in every form, and the stride form finds a value by arithmetic with the fewest bytes touched |
 | `grow` | the raw form | it builds nothing beside the segments the inserts already write |
 | `reads`, `reads-again` | a compact form | the store is past the limit, a read is a fault or it is not, and the smallest form keeps the most of it resident |
 | `scans` | the compact form | a page read from the device holds the most entries |
