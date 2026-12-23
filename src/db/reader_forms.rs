@@ -1447,6 +1447,14 @@ impl Reader {
     #[inline(never)]
     pub(super) fn forms_off_scan_writer(&self, from: &[u8]) -> bool {
         let off = self.forms_off_now.get();
+        // Inside a scan's callback the regime stands: the scan it is inside
+        // walks by the snapshot and the tables a turn of it drops, and
+        // holds the first as borrowed, by which this one knows it
+        // (`scan_body`). It is not counted in the window either, whose
+        // starts are of scans that could turn it.
+        if self.fs().scan_keys.try_borrow_mut().is_err() {
+            return off;
+        }
         // The flip a test asks for reaches the writer off beside a live
         // handle too, which a claim makes until the writer's next commit.
         if !self.shared.zgate.is_z()

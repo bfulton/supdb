@@ -728,8 +728,11 @@ pub(super) fn put_back(
         }
         if !found.dir && vault::names(dir)?.is_empty() {
             vault::remove_dir(dir)?;
-            if let Some(parent) = dir.parent() {
-                vault::sync_dir(parent)?;
+            match dir.parent() {
+                Some(p) if !p.as_os_str().is_empty() => vault::sync_dir(p)?,
+                // A name of one component, in the working directory.
+                Some(_) => vault::sync_dir(".")?,
+                None => {}
             }
         }
         Ok(())

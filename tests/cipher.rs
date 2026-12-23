@@ -2908,6 +2908,38 @@ fn a_stride_build_holds_its_cache_and_not_its_partition() {
     form_build_rests("striderests", true);
 }
 
+/// A store whose cipher names no size for its cache, and whose memory is
+/// stated (`Options::memory_budget`), holds its plaintext to that less the
+/// margin, a twentieth of it and sixty-four mebibytes at least, where it is
+/// made and where it is opened; and no store is given more than it was
+/// told it may take, the least a cache has included.
+#[test]
+fn a_stated_memory_budget_sizes_the_plaintext_cache() {
+    for (mib, budget) in [(32u64, 32u64), (1024, 960), (10240, 9728)] {
+        let dir = common::scratch_name(&format!("stated-{mib}"));
+        let opts = || Options {
+            memory_budget: Some(mib << 20),
+            ..under(1)
+        };
+        let sized = |db: &Db, at: &str| {
+            common::wait_for_with(
+                || db.cipher_counts().unwrap().cache.budget == budget << 20,
+                || {
+                    format!(
+                        "{mib} MiB stated, {at}: a cache of {budget} MiB, and it has {}",
+                        db.cipher_counts().unwrap().cache.budget
+                    )
+                },
+            );
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        sized(&db, "created");
+        fill(&mut db, 200);
+        db.close().unwrap();
+        sized(&Db::open(&dir, opts()).unwrap(), "reopened");
+    }
+}
+
 /// A store whose cipher names no size for its cache follows its room as
 /// the room moves under it: it holds what the room allows, gives back with
 /// nobody reading when the room falls and reads right through what is

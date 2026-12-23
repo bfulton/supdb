@@ -299,7 +299,10 @@ impl Db {
                 Encryption::Cipher(cipher) => {
                     lock = Some(go_ahead(dir)?);
                     cipher_controller(&mut opts);
-                    held = Some(vault::Vault::create(dir, &cipher)?);
+                    held = Some(vault::Vault::create(
+                        dir,
+                        &cipher.within(opts.stated_room()),
+                    )?);
                 }
             }
             // Under the kernel's key the lock once its policy is set, and
@@ -1103,7 +1106,7 @@ impl Db {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
-                Some(vault::Vault::open(dir, &cipher)?)
+                Some(vault::Vault::open(dir, &cipher.within(opts.stated_room()))?)
             }
         };
         // The lock on the directory itself, once the encryption the store

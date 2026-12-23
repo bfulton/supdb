@@ -283,7 +283,9 @@ pub struct Options {
     /// refaults where it counts them, at the open and again as the store
     /// runs. Stated, the store reads none of it: every quantity it sizes by
     /// the memory (the scan cache's share, the table pool, the frozen
-    /// tables' bound, the compact form's budget) is sized by this, with no
+    /// tables' bound, the compact form's budget, the plaintext a store
+    /// under a cipher holds where `StoreCipher::cache_bytes` is unset) is
+    /// sized by this, with no
     /// refaults counted and no anonymous memory charged against it but, as
     /// the scan cache grows, the store's own memtables and block cache, what
     /// idle handles hold of it (`scan_cache_bytes`) among it. For a
@@ -362,7 +364,7 @@ pub struct Options {
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
     /// The I/O class of the seal and merge threads: `Normal`, the default, or
-    /// `Idle`, the kernel's idle class (Linux only).
+    /// `Low`, the kernel's best-effort class at its lowest level (Linux only).
     pub background_io: BackgroundIo,
     /// The bytes a segment's writer streams between fdatasyncs, so its dirty
     /// pages leave in slices rather than in one flush at the end. Zero, the
@@ -4112,6 +4114,15 @@ impl Options {
     #[inline(always)]
     pub(super) fn inject(&self) -> Option<&std::sync::Arc<zfile::ZInject>> {
         None
+    }
+
+    /// The room a stated memory (`memory_budget`) leaves what a store holds
+    /// of it: the memory less the margin, and sixty-four mebibytes at least
+    /// where that much was stated.
+    #[cfg(feature = "cipher")]
+    pub(super) fn stated_room(&self) -> Option<u64> {
+        self.memory_budget
+            .map(|b| zselect::Budget::of(b, 0, None).budget.max(b.min(64 << 20)))
     }
 
     /// The platform's memory as the store reads it: the caller's statement
