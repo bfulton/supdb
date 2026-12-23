@@ -4394,6 +4394,12 @@ impl Readers {
     }
 }
 
+/// What a delete adds to `MemTable::tombs`, whose lower bits count the puts
+/// over a value: one word says that there is a tombstone, which every read
+/// asks, and how many keys may be left without a value, which a scan under
+/// a cipher asks (`Reader::rest_keys`).
+const DELETED: usize = 1 << 30;
+
 impl MemTable {
     /// The bytes the table's keys and values take in its arenas, for a
     /// seal that says what its pieces will hold (`vault::expect`).
@@ -5058,6 +5064,18 @@ impl MemTable {
 
     pub(super) fn tombs(&self) -> usize {
         self.tombs.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The most keys of the table a delete may have left without a value: of
+    /// a shared table, which counts no further than one, all of them. Never
+    /// fewer; a billion puts over a value read as one more.
+    #[cfg(feature = "cipher")]
+    pub(super) fn deleted(&self) -> usize {
+        match self.tombs() / DELETED {
+            0 => 0,
+            _ if self.shared.is_some() => self.len(),
+            n => n,
+        }
     }
 
     /// The offset of the entry's newest chunk, or `NO_CHUNK`.
@@ -6194,16 +6212,16 @@ impl MemTable {
             b[..8].copy_from_slice(&prev.to_le_bytes());
             b[8..].copy_from_slice(&TOMB_LEN.to_le_bytes());
         });
-        self.note_tomb();
+        self.note_tomb(DELETED);
         off as u64
     }
 
-    /// Writer: one more tombstone in the table. A load and a store, the
-    /// table having one writer.
+    /// Writer: one more tombstone in the table, `by` a put's `1` or a
+    /// delete's `DELETED`. A load and a store, the table having one writer.
     #[inline]
-    pub(super) fn note_tomb(&self) {
+    pub(super) fn note_tomb(&self, by: usize) {
         self.tombs.store(
-            self.tombs.load(AtomicOrdering::Relaxed) + 1,
+            self.tombs.load(AtomicOrdering::Relaxed) + by,
             AtomicOrdering::Relaxed,
         );
     }
@@ -6226,7 +6244,7 @@ impl MemTable {
             b[CHUNK_HDR + 8..2 * CHUNK_HDR].copy_from_slice(&(value.len() as u32).to_le_bytes());
             b[2 * CHUNK_HDR..].copy_from_slice(value);
         });
-        self.note_tomb();
+        self.note_tomb(1);
         chunk
     }
 
@@ -7619,6 +7637,7 @@ impl MemTable {
 
     /// Shared: the bytes of a write laid at `off` over `prev`, which the
     /// caller reserved: `shared_chunk_len` of them. The head they make.
+    #[inline(always)]
     pub(super) fn fill_chunks(&self, off: usize, prev: u64, w: SharedWrite<'_>) -> u64 {
         let len = shared_chunk_len(w);
         self.vals.fill(off, len, |b| {
@@ -7640,17 +7659,27 @@ impl MemTable {
                 }
             }
         });
-        if !matches!(w, SharedWrite::Append(_)) {
-            // The count says only that there is a tombstone (`tombs`), and
-            // a word every put stores to is a line every writer's core
-            // takes.
-            if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
-                self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
+        // The count says only that there is a tombstone (`tombs`), and a word
+        // every put stores to is a line every writer's core takes.
+        match w {
+            SharedWrite::Append(_) => {}
+            SharedWrite::Put(_) => {
+                if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
+                    self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
+                }
             }
+            SharedWrite::Delete => self.note_shared_delete(),
         }
         match w {
             SharedWrite::Put(_) => (off + CHUNK_HDR) as u64,
             SharedWrite::Append(_) | SharedWrite::Delete => off as u64,
+        }
+    }
+
+    /// Shared: a delete, by the one the count goes to (`deleted`).
+    fn note_shared_delete(&self) {
+        if self.tombs.load(AtomicOrdering::Relaxed) < DELETED {
+            self.tombs.fetch_add(DELETED, AtomicOrdering::Relaxed);
         }
     }
 

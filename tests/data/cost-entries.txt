@@ -78,6 +78,7 @@ Reader::forms_by_partition	-	a probe's listing of the block cache by partition, 
 Reader::count	work
 Reader::unsealed_keys	-	introspection for tests and the suite: walks the memtables once a call
 Reader::levels	-	introspection for tests and the suite: the segments by level, once a call
+Reader::seal_joins_begun	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::hold_seal_durable_from_handle	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::presync_hold_state	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::failed_presync_extent	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
@@ -251,7 +252,6 @@ Db::run_names_unsynced	-	a test seam or a counter: reads or sets the store's boo
 Db::crash	-	a test seam: drops the store as a crash would
 Db::close	-	closes a store, once a store
 Db::zpages_settle	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::zpages_settle_with	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::fail_next_zpage_build	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::forms_off_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::forms_off_stale_exits	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

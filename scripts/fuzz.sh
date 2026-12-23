@@ -30,8 +30,9 @@
 # onefile groups, or the store under a cipher and the store in one file, each
 # plain and with batches dropped under every sync policy; and `modes` is every
 # other switch and combination the fuzz has (`mode_of`), one a range, by the
-# range's first seed, so that a run takes them all in turn and none is a
-# mode nothing runs. The cargo line is the gate's for
+# range's first seed: a run takes as many of them as it has ranges, and the
+# runs after it, which begin at other seeds, the rest. The cargo line is the
+# gate's for
 # the set's switches (`build_of`), with the harness's `--nocapture`, so that
 # a range's counts are in its log:
 # a switch's green is the fuzz's own count that the switch's mechanism
@@ -50,7 +51,7 @@ cd "$(dirname "$0")/.."
 
 VARY="ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1"
 SETS="plain share rollback stride convert onefile onefile-vary onefile-zpages onefile-rollback cipher cipher-rollback modes"
-MODES="stride-vary zpages-vary cipher-zpages cipher-small cipher-share cipher-onefile keycheck onefile-keycheck sparse headsflip census scanevery nopower"
+MODES="stride-vary zpages-vary cipher-zpages cipher-small cipher-share share-vary cipher-onefile keycheck onefile-keycheck sparse headsflip census scanevery nopower"
 
 # A set's switches, then its tests after a colon.
 set_of() {
@@ -79,6 +80,7 @@ mode_of() {
     cipher-zpages)    echo "ZFUZZ_CIPHER=1 ZFUZZ_ZPAGES=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range concurrent_range" ;;
     cipher-small)     echo "ZFUZZ_CIPHER=1 ZFUZZ_CIPHERCACHE=16384 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
     cipher-share)     echo "ZFUZZ_CIPHER=1 ZFUZZ_SHARE=all ZFUZZ_CACHE=all: fuzz_range" ;;
+    share-vary)       echo "ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1: fuzz_range" ;;
     cipher-onefile)   echo "ZFUZZ_CIPHER=1 ZFUZZ_ONEFILE=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range concurrent_range" ;;
     keycheck)         echo "ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
     onefile-keycheck) echo "ZFUZZ_ONEFILE=1 ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
