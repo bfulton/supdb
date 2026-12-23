@@ -2626,7 +2626,8 @@ impl Db {
     /// place, the writer's forms dropped with the table they were of: for a
     /// batch that wrote over committed values where they lay, and where
     /// what dropped batches have left outweighs what the table holds
-    /// (`MemTable::outweighed`) and no reader keeps the table the last
+    /// (`MemTable::outweighed`) by more than may stand over the store's
+    /// partitions (`hole_stands`) and no reader keeps the table the last
     /// such copy replaced; there the batch is taken out where it lies after
     /// all where the copy is refused its blocks. An ordered run's table is
     /// cut to its last commit and closed, as a write the run cannot take
@@ -2676,7 +2677,10 @@ impl Db {
             return Ok(());
         }
         let over = self.in_place_at == (self.state().lives, mem.marks.count());
-        let again = over || mem.outweighed(self.wkey.writing()) && self.remade_is_gone();
+        let again = over
+            || mem.outweighed(self.wkey.writing())
+                && !self.hole_stands(&mem)
+                && self.remade_is_gone();
         // A log that cannot be given room leaves the table as it was, for
         // the copy, whose refusal is the answer.
         if !again && self.drop_where_it_lies(&mem) {
@@ -2761,6 +2765,27 @@ impl Db {
         }
         self.note_dropped();
         true
+    }
+
+    /// Whether the holes of the dropped batches in `mem`, with what is
+    /// staged as one more, may stand though they outweigh what the table
+    /// holds: a table made again drops the forms of every block of every
+    /// partition, which are built once more after it, whatever little the
+    /// table holds. While the entries that hold nothing are no more than
+    /// a hundredth of the partitions' keys, and the holes' bytes no more
+    /// than a sixteenth of the seal's threshold. Counted over every hole of
+    /// the table's, so that what stands is bounded however many batches are
+    /// dropped.
+    fn hole_stands(&mut self, mem: &MemTable) -> bool {
+        let (bytes, hollow) = mem.holes_with_staged(self.wkey.writing());
+        let keys: usize = self
+            .state()
+            .segs
+            .iter()
+            .filter(|s| s.level > 0)
+            .map(|s| s.blob.keys())
+            .sum();
+        keys > 0 && hollow <= keys / HOLLOW_SHARE && bytes <= self.opts.seal_bytes / HOLE_SHARE
     }
 
     /// Whether no reader keeps the live table the last dropped batch had

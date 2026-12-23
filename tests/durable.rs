@@ -21798,7 +21798,10 @@ fn a_table_made_again_is_kept_for_no_look() {
     db.settle().unwrap();
     let made = db.seal_waits();
     for i in 0..10u32 {
-        db.put(format!("z-{i}").as_bytes(), &[b'x'; 4000]);
+        // More keys than may stand in a hole over the partitions.
+        for j in 0..60 {
+            db.put(format!("z-{i}-{j}").as_bytes(), &[b'x'; 100]);
+        }
         db.put(b"m-00100", b"dropped");
         db.rollback().unwrap();
         assert_eq!(db.stats().replaced_kept, 0, "after {i}");
@@ -22171,6 +22174,77 @@ fn a_rollback_counts_the_greatest_key_only_where_its_batch_raised_it() {
         "a run under a key the store holds"
     );
     assert_eq!(whole(&db).len(), 3);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Over partitions a table made again drops the forms of every block of them,
+/// so holes that are small beside the partitions stand in a table that holds
+/// less: by the keys that hold nothing and by the holes' bytes, each counted
+/// over every batch dropped since the table was made. Over none the table's
+/// own content is the measure.
+#[test]
+fn a_hole_small_beside_the_partitions_stands_in_an_empty_table() {
+    const KEYS: u32 = 5_000;
+    let d = scratch("dur-contract-rollback-hole");
+    let opts = Options {
+        seal_bytes: 16 << 20,
+        seal_max_pct: 0,
+        ..logged()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for i in 0..KEYS {
+        db.append(format!("m-{i:05}").as_bytes(), b"kept");
+    }
+    db.commit().unwrap();
+    let remade = |db: &Db| db.seal_waits().tables_remade;
+    let batch = |db: &mut Db, bytes: usize| {
+        db.append(b"new", &vec![b'x'; bytes]);
+        db.rollback().unwrap();
+    };
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().0 > 0, "premise: partitions, {:?}", db.levels());
+    let want = whole(&db);
+    let from = remade(&db);
+    // A key at a time: each batch brings keys of its own.
+    let one = |db: &mut Db, i: u32| {
+        db.append(format!("one-{i:05}").as_bytes(), b"x");
+        db.rollback().unwrap();
+    };
+    for i in 0..KEYS / 100 {
+        one(&mut db, i);
+    }
+    assert_eq!(remade(&db), from, "a hundredth of the partitions' keys");
+    assert_eq!(whole(&db), want);
+    one(&mut db, KEYS);
+    assert_eq!(remade(&db), from + 1, "and one more");
+    // The bytes of one key's values, a sixteenth of the threshold in all.
+    for _ in 0..3 {
+        batch(&mut db, 256 << 10);
+    }
+    assert_eq!(remade(&db), from + 1, "three quarters of a sixteenth");
+    batch(&mut db, 300 << 10);
+    assert_eq!(remade(&db), from + 2, "past it");
+    assert_eq!(whole(&db), want);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+
+    let d = scratch("dur-contract-rollback-hole-none");
+    let mut db = Db::create(&d, logged()).unwrap();
+    let from = remade(&db);
+    db.put(b"a", b"x");
+    db.rollback().unwrap();
+    assert_eq!(remade(&db), from + 1, "over no partition");
+    db.put(b"a", b"x");
+    db.commit().unwrap();
+    db.put(b"a", &[b'x'; 1000]);
+    db.rollback().unwrap();
+    assert_eq!(
+        remade(&db),
+        from + 2,
+        "nor for a batch of no key of its own"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
