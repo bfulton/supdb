@@ -135,7 +135,10 @@ cache and blocks of 4 KiB). Blocks of 16 KiB (`block16k`), at a hundred
 thousand and a million keys: reads on two threads 1.03x-1.22x in every
 sitting, scans 0.95x-1.47x and better in seven of eight, the durable
 shuffled load 0.94x and 0.95x at a million and level at a hundred thousand,
-the other loads level. `bytes_per_sync` (`bytespersync`): the durable loads
+the other loads level; and at ten and thirty thousand keys, durable, blocks
+of 4 KiB against them scan 0.64x-0.89x and read and load neither way
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-block4k SIZE --passes
+load,read,read-threaded,scan --reps 5`, at `d28ae0d1`). `bytes_per_sync` (`bytespersync`): the durable loads
 1.01x-1.10x, the rest level. A cache of a third of the memory
 (`thirdcache`), at three million keys, where 256 MB no longer holds the
 store: reads 1.07x-1.11x on one thread and 1.26x-1.34x on two and three, in
@@ -163,7 +166,13 @@ three threads in every sitting, both guarantees, at a hundred thousand and a
 million keys, and one thread, scans and loads level (`bench/scripts/pair.sh
 rocksdb-tuned rocksdb-tuned-hyperclock SIZE --passes
 load,read,read-threaded,scan`, and the nosync pair, at `11082119`). So in
-core the tuned arms run it. Under a bound of 1 GiB at ten million keys one
+core the tuned arms run it. At ten and thirty thousand keys the LRU cache
+against it reads 0.69x-0.97x on two and three threads in every sitting of
+both guarantees, one thread neither way, and scans 0.97x-1.38x at ten
+thousand, better in three sittings of four, and neither way at thirty
+(`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-lrucache SIZE --passes
+load,read,read-threaded,scan --reps 15`, and the nosync pair, at
+`d28ae0d1`). Under a bound of 1 GiB at ten million keys one
 sitting gave it no cell, reads 0.93x-1.02x and scans 0.79x (`--bound
 1073741824 --ops-div 10 --passes read,read-threaded,scan --reps 2`), and the
 arms keep RocksDB's LRU cache there.
