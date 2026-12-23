@@ -1912,6 +1912,73 @@ fn a_pass_that_yields_files_a_frozen_tables_writes_before_the_live_ones() {
     }
 }
 
+/// A pass that yields settles a frozen table's writes a step at a time, and
+/// one cut inside them leaves the rest to the writer, still ahead of the
+/// live table's: a key written in both reads as its newer write, whoever
+/// settles it. The thread's pass waits inside until the scan asks for the
+/// upkeep, so it is cut after its first step.
+#[test]
+fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
+    let mut db = Db::create(
+        &scratch("yield-cut"),
+        Options {
+            upkeep: supdb::Upkeep::Background(1),
+            upkeep_yields: true,
+            sync: supdb::SyncPolicy::Explicit,
+            partition_bytes: Some(256 << 10),
+            seal_max_pct: 0,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let mut m = ScanModel::default();
+    let key = |k: u32| format!("key-{k:06}");
+    for k in 0..20_000 {
+        m.append(&mut db, &key(k), "0");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    m.flushed();
+    m.append(&mut db, &key(0), "1");
+    db.commit().unwrap();
+    m.check_one(&db, b"", usize::MAX, "the forms made");
+    let h = db.reader().unwrap();
+    m.check_one(&h, b"", usize::MAX, "the handle's");
+    db.hold_seal_landing(true);
+    db.hold_upkeep_pass(true);
+    let keys: Vec<u32> = (0..5000).map(|i| (i * 7919) % 20_000).collect();
+    for &k in &keys {
+        m.delete(&mut db, &key(k));
+        m.append(&mut db, &key(k), "old");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    for &k in keys.iter().rev().take(1000) {
+        m.delete(&mut db, &key(k));
+        m.append(&mut db, &key(k), "new");
+    }
+    db.commit().unwrap();
+    assert_eq!(db.frozen_tables(), 1);
+    // The pass that waited finds another table live and ends.
+    let before = db.upkeep_counts();
+    db.hold_upkeep_unwanted(true);
+    db.hold_upkeep_pass(false);
+    wait_for("the held pass", || db.upkeep_counts()[7] > before[7]);
+    for k in 0..300 {
+        m.append(&mut db, &key(k), "2");
+    }
+    db.commit().unwrap();
+    wait_for("the pass that files", || db.upkeep_holding());
+    m.check_one(&db, b"", usize::MAX, "the writer");
+    let c = db.upkeep_counts();
+    assert_eq!(c[8] - before[8], 1, "cut once: {before:?} {c:?}");
+    db.hold_upkeep_unwanted(false);
+    m.check_one(&h, b"", usize::MAX, "the handle");
+    db.hold_seal_landing(false);
+    drop(h);
+}
+
 /// The builder ahead builds a partition's blocks only where the page cache
 /// holds at least nine tenths of the pages a build reads
 /// (the kernel's answer, or the test's seam `ZInject::set_records_resident`):

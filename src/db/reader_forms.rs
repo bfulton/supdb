@@ -737,15 +737,19 @@ impl Reader {
     /// `Db::hold_upkeep_applying`): the upkeep thread waits here while `bit`
     /// is set.
     pub(super) fn upkeep_held(shared: &Shared, bit: u8) {
-        if shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit == 0 {
+        // `Db::hold_upkeep_unwanted`'s ends once the writer asks for its
+        // upkeep.
+        let held = || {
+            shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0
+                && (bit != 8 || shared.upkeep.state.load(AtomicOrdering::Acquire) & LEND_WANT == 0)
+        };
+        if !held() {
             return;
         }
         shared.upkeep_holding.store(true, AtomicOrdering::Release);
-        while shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0 {
+        while held() {
             // The upkeep thread's, a counted one (`Life::held_while`).
-            shared
-                .life
-                .held_while(|| shared.upkeep_hold_at.load(AtomicOrdering::Acquire) & bit != 0);
+            shared.life.held_while(held);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         shared.upkeep_holding.store(false, AtomicOrdering::Release);
@@ -2590,7 +2594,9 @@ impl Reader {
             && !self.fs().log_short.get()
             && !self.abandon_pending()
         {
-            if self.fs().log_seen.get() >= self.log_end() {
+            let more = self.fs().log_seen.get() < self.log_end()
+                || !self.fs().pending_frozen.borrow().is_empty();
+            if !more {
                 break;
             }
             if self.upkeep_wanted() {
@@ -3797,9 +3803,25 @@ impl Reader {
         // Every one of them before any of the live table's, on every pass:
         // a patch writes a masked key's run from the one chain its write is
         // in, so a key written in both tables reads as the table settled
-        // last wrote it.
+        // last wrote it. Where the pass yields, a step of them at a time,
+        // oldest table first, and the live log is not read while any is
+        // left (`sync_log`): nothing of the live table's is then in hand to
+        // be filed ahead of them, by this pass's next step or by whoever
+        // the rest is left to.
+        let mut budget = if self.understudy && self.opts.upkeep_yields {
+            UPKEEP_YIELD_WRITES
+        } else {
+            usize::MAX
+        };
         let carried = std::mem::take(&mut *self.fs().pending_frozen.borrow_mut());
-        for (table, writes) in carried {
+        let mut rest: PendingFrozen = Vec::new();
+        for (table, mut writes) in carried {
+            if budget == 0 {
+                rest.push((table, writes));
+                continue;
+            }
+            let later = writes.split_off(writes.len().min(budget));
+            budget -= writes.len();
             if let Err(e) = self.settle_each(&writes, &table) {
                 self.drop_blocks_for(2);
                 return Err(e);
@@ -3807,6 +3829,14 @@ impl Reader {
             if self.abandon_pending() {
                 return Ok(());
             }
+            if !later.is_empty() {
+                rest.push((table, later));
+            }
+        }
+        if !rest.is_empty() {
+            debug_assert!(self.fs().pending.borrow().is_empty());
+            *self.fs().pending_frozen.borrow_mut() = rest;
+            return Ok(());
         }
         let mut pending = std::mem::take(&mut *self.fs().pending.borrow_mut());
         if pending.is_empty() {

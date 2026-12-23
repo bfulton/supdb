@@ -731,12 +731,13 @@ mod pace_runs_tests {
         );
     }
 }
-/// The entries of the live log a pass on the upkeep thread reads and
-/// settles in a step where it yields (`Options::upkeep_yields`). A step is
+/// The steps a pass on the upkeep thread reads and settles in where it
+/// yields (`Options::upkeep_yields`): entries of the live log a step, or
+/// writes of the frozen tables' carried tails, which come first. A step is
 /// what a writer waits for, read at about a tenth of a microsecond an entry
 /// and settled at half to one and a half a write: a few milliseconds here.
-/// The first step also settles whatever frozen tables left unsettled.
 pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
+pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
 
 /// What a thread of the store's that panicked unwound with, kept by
 /// whoever joins it until everything else is joined.
@@ -1207,6 +1208,7 @@ impl Reader {
         // times in one burst.
         let mut whole = true;
         if ran {
+            Reader::upkeep_held(&self.shared, 8);
             self.log_bound.set(to.log);
             self.len_bound.set(to.len);
             self.wm.set(to.wm);
@@ -1223,6 +1225,12 @@ impl Reader {
             // give up here, before the upkeep goes back to the writer.
             self.abandon_forms();
             whole = !self.fs().log_short.replace(false);
+            // What a cut left of the frozen tables' tails is owed by the
+            // next read of the log, whoever makes it, the live table
+            // written or not.
+            if !self.fs().pending_frozen.borrow().is_empty() {
+                self.fs().owe_frozen();
+            }
             self.fs().pass_batch.set(0);
             self.sweep_retired_forms();
         }
@@ -2227,6 +2235,15 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_upkeep_pinned(&self, on: bool) {
         Db::set_hold_bit(&self.shared.upkeep_hold_at, 2, on);
+    }
+
+    /// A test's: while `on`, the upkeep thread waits inside each pass that
+    /// is of the live table until the writer asks for its upkeep back: the
+    /// pass then runs with the writer wanting it from its first step.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_upkeep_unwanted(&self, on: bool) {
+        Db::set_hold_bit(&self.shared.upkeep_hold_at, 8, on);
     }
 
     /// A test's: while `on`, the upkeep thread waits inside a settle's

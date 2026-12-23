@@ -900,6 +900,13 @@ pub(super) struct FormsState {
     /// or a new segment set, and the log is read from the start again.
     pub(super) log_seen: std::cell::Cell<usize>,
     pub(super) log_gen: std::cell::Cell<u64>,
+    /// The generation `log_gen` stood at where a pass cut short left some
+    /// of the frozen tables' tails unsettled (`owe_frozen`), and
+    /// `u64::MAX` where none did. `log_gen` is that meanwhile, which no
+    /// state's is, so the next read of the log finds what is owed on the
+    /// arm it takes for a change of state and every other read asks nothing
+    /// more.
+    pub(super) frozen_owed: std::cell::Cell<u64>,
     /// How many of the live memtable's entries the scan snapshot covers:
     /// a key the log says was created at a number below it is in the
     /// snapshot already, not a key to file.
@@ -943,6 +950,26 @@ pub(super) fn same_tables(
 }
 
 impl FormsState {
+    /// What the frozen tables left unsettled, said to whoever reads the
+    /// log next (`frozen_owed`).
+    pub(super) fn owe_frozen(&self) {
+        if self.frozen_owed.get() == u64::MAX {
+            self.frozen_owed.set(self.log_gen.replace(u64::MAX));
+        }
+    }
+
+    /// Whether a pass left some of the frozen tables' tails to this read of
+    /// the log, whose position is then of the generation it was.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn take_frozen_owed(&self) -> bool {
+        let owed = self.frozen_owed.replace(u64::MAX);
+        if owed != u64::MAX {
+            self.log_gen.set(owed);
+        }
+        owed != u64::MAX
+    }
+
     pub(super) fn new() -> FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
@@ -1019,6 +1046,7 @@ impl FormsState {
             snap_stale: std::cell::RefCell::new(SlotSet::default()),
             log_seen: std::cell::Cell::new(0),
             log_gen: std::cell::Cell::new(0),
+            frozen_owed: std::cell::Cell::new(u64::MAX),
             short_turns: std::cell::Cell::new(0),
             snap_entries: std::cell::Cell::new(0),
             ahead: std::cell::RefCell::new(None),

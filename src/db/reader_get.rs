@@ -3624,6 +3624,9 @@ impl Reader {
     pub(super) fn sync_log(&self) -> bool {
         let st = self.state();
         let mut moved = false;
+        if self.fs().log_gen.get() != st.gen && self.fs().take_frozen_owed() {
+            moved = true;
+        }
         if self.fs().log_gen.get() != st.gen && self.rebase_tables(st) {
             moved = true;
         } else if self.fs().log_gen.get() != st.gen {
@@ -3657,8 +3660,15 @@ impl Reader {
         // (`Options::upkeep_yields`): the caller settles each step before
         // it reads the next, and asks between them whether the writer
         // wants its upkeep back. A step is not a short pass.
+        // Nor is any of it read before what the frozen tables left is
+        // settled (`settle_pending_more`).
         if self.understudy && self.opts.upkeep_yields {
-            n = n.min(seen.saturating_add(UPKEEP_YIELD_ENTRIES));
+            let step = if self.fs().pending_frozen.borrow().is_empty() {
+                UPKEEP_YIELD_ENTRIES
+            } else {
+                0
+            };
+            n = n.min(seen.saturating_add(step));
         }
         if seen == n {
             return moved;
