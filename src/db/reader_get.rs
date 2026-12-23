@@ -4145,7 +4145,21 @@ impl Reader {
                     return false;
                 }
                 let retired = over.frozen.len() - st.frozen.len();
-                *snap = std::sync::Arc::new(snap.with_bases(snap.bases[retired..].to_vec()));
+                let bases = &snap.bases[retired..];
+                // The state's, where another handle was here first: this one
+                // without its landed bases, or a longer one, for which this
+                // one goes and which the next scan takes. Copied by each, a
+                // list of every unsealed key was held once a handle. One
+                // past this handle's commit is none it may take
+                // (`refresh_snapshot_to`).
+                let there = self
+                    .adopt_snapshot()
+                    .filter(|s| s.live_len <= self.mem_len() && s.rank() >= snap.rank_over(bases));
+                *snap = match there {
+                    Some(s) if s.live_as(snap) => s,
+                    Some(_) => return false,
+                    None => std::sync::Arc::new(snap.with_bases(bases.to_vec())),
+                };
             }
             *g = st.gen;
             snap.clone()

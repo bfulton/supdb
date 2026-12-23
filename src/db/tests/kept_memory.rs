@@ -208,6 +208,98 @@ fn a_handle_drops_the_copies_of_a_landed_table_at_its_next_read() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The handles that share a list of the unsealed keys share one still once
+/// the sealed table under it has landed: of them the first copies it without
+/// that table, and the rest take that copy at the end of their next read. A
+/// handle that finds a longer one there lets its own go and takes that at
+/// its next scan.
+#[test]
+fn a_landing_leaves_the_handles_one_list_between_them() {
+    let dir = scratch("kept-shared");
+    let opts = Options {
+        memory_budget: Some(256 << 20),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    let key = |i: usize| format!("k{i:06}").into_bytes();
+    let walk = |r: &Reader| {
+        let mut n = 0;
+        r.scan(b"", usize::MAX, |k, v| {
+            assert_eq!((k, v), (&key(n)[..], &key(n)[..]));
+            n += 1;
+        })
+        .unwrap();
+        n
+    };
+    let put = |db: &mut Db, keys: std::ops::Range<usize>| {
+        for i in keys {
+            db.put(&key(i), &key(i));
+        }
+        db.commit().unwrap();
+    };
+    let list = |r: &Reader| r.fs().scan_keys.borrow().as_ref().map(|(_, s)| s.clone());
+    let one = |a: &Reader, b: &Reader| {
+        std::sync::Arc::ptr_eq(&list(a).expect("a list"), &list(b).expect("a list"))
+    };
+    put(&mut db, 0..3_000);
+    let rds: Vec<Reader> = (0..4).map(|_| db.reader().unwrap()).collect();
+    assert_eq!(walk(&rds[0]), 3_000);
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while db.seals_at_landing_hold() == 0 {
+        assert!(std::time::Instant::now() < end, "premise: a seal held");
+        std::thread::yield_now();
+    }
+    put(&mut db, 3_000..3_050);
+    let early = db.reader().unwrap();
+    assert_eq!(walk(&early), 3_050);
+    put(&mut db, 3_050..3_100);
+    for r in &rds {
+        assert_eq!(walk(r), 3_100);
+        assert!(one(&rds[0], r), "premise: one list before the landing");
+    }
+    assert_eq!(list(&rds[0]).unwrap().bases.len(), 1, "premise: a base");
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    // A shorter one there first is none to let a longer go for.
+    assert_eq!(values(&early, &key(7)), [key(7)]);
+    assert_eq!(list(&early).unwrap().live_len, 50, "premise: a shorter");
+    for r in &rds[..2] {
+        assert_eq!(values(r, &key(7)), [key(7)]);
+        assert_eq!(list(r).expect("the live keys").bases.len(), 0);
+        assert!(one(&rds[0], r), "one list after it");
+    }
+    // A longer one, made past the commit a read is of, is none it may take, and its own
+    // goes on without the base.
+    let mid = &rds[2];
+    let mut on = None;
+    mid.read_all(&key(7), |_| {
+        put(&mut db, 3_100..3_120);
+        let r = db.reader().unwrap();
+        assert_eq!(walk(&r), 3_120);
+        on = Some(r);
+    })
+    .unwrap();
+    let on = on.expect("a value");
+    assert_eq!(list(&on).unwrap().live_len, 120, "premise: past the read");
+    let own = list(mid).expect("its own list");
+    assert_eq!((own.live_len, own.bases.len()), (100, 0));
+    for r in &rds[3..] {
+        assert_eq!(list(r).unwrap().bases.len(), 1, "premise: not looked");
+        assert_eq!(values(r, &key(7)), [key(7)]);
+        assert!(list(r).is_none(), "no copy of a list there is a longer of");
+        assert_eq!(walk(r), 3_120);
+        assert!(one(&on, r), "the longer one, taken");
+    }
+    for r in &rds {
+        assert_eq!(walk(r), 3_120);
+    }
+    drop((rds, on));
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Values past an arena's block, each of a length no table asks for again,
 /// do not keep the pool of given-back blocks from the tables after them:
 /// of two ordinary tables the second takes its arena's blocks from what the
