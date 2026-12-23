@@ -1113,9 +1113,9 @@ impl HelperSeams {
         dup: &vault::File,
         at: u64,
         len: u64,
-    ) -> std::io::Result<vault::Waited> {
+    ) -> std::io::Result<bool> {
         if self.fail.is_some() || self.fault.as_ref().is_some_and(|f| f.armed()) {
-            return self.sync(dup).map(|()| vault::Waited::Range);
+            return self.sync(dup).map(|()| true);
         }
         dup.written_back(at, len)
     }
@@ -1286,7 +1286,7 @@ impl WriterHelper {
                         Some(m) => m.written_back(dup, taken, back),
                         None => dup.written_back(taken, back),
                     };
-                    if let Ok(vault::Waited::Synced) = r {
+                    if let Ok(false) = r {
                         // No range is waited for here, so the blocks wait
                         // for the syncs from now on.
                         back = 0;

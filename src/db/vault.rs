@@ -5753,8 +5753,9 @@ impl File {
     /// as an fsync would. By the file's sync where that call's answer says
     /// nothing of the bytes: off Linux, on a filesystem not known to write
     /// the range (`ranges_reach_the_device`), and where the system has no
-    /// such call or refuses it. Which of the two is the answer.
-    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<Waited> {
+    /// such call or refuses it. The answer is whether it was the range
+    /// alone, and not all of the file by its sync.
+    pub(crate) fn written_back(&self, at: u64, len: u64) -> Result<bool> {
         #[cfg(target_os = "linux")]
         if self.ranges_reach_the_device() {
             let rc = self.sync_range(
@@ -5765,7 +5766,7 @@ impl File {
                     | libc::SYNC_FILE_RANGE_WAIT_AFTER,
             );
             if rc == 0 {
-                return Ok(Waited::Range);
+                return Ok(true);
             }
             let e = Error::last_os_error();
             if !matches!(
@@ -5777,7 +5778,7 @@ impl File {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (at, len);
-        self.sync_data().map(|()| Waited::Synced)
+        self.sync_data().map(|()| false)
     }
 
     /// Whether a waited `sync_file_range` of this file writes its pages:
@@ -7161,15 +7162,6 @@ fn stepped(kind: ErrorKind, words: String, cause: Error, marked: bool) -> Error 
     } else {
         e
     }
-}
-
-/// What waited for a range's writeback (`File::written_back`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Waited {
-    /// `sync_file_range`, of the range alone.
-    Range,
-    /// The file's sync, of all of it.
-    Synced,
 }
 
 /// `e`, the failure of a sync or a barrier, marked as one (`SyncFailed`):

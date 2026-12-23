@@ -400,7 +400,7 @@ pub(super) fn wal_header(kind: u8) -> [u8; 8] {
 
 /// The kind byte's bit for a file laid in pages (`WAL_PAGE`): every page
 /// begins with a header that says how far the log was durable when the
-/// page was begun (`wal_page_header`), and the frames, or under a cipher
+/// page was last written (`wal_page_header`), and the frames, or under a cipher
 /// the sealed records, are laid around the headers as one stream.
 pub(super) const WAL_PAGED: u8 = 0x10;
 /// A log file's page, and the header at its first byte -- in page 0, past
