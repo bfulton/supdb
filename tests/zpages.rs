@@ -10460,7 +10460,7 @@ fn the_crossing_asks_for_what_the_budget_holds() {
     );
     let files = form_files(&dir);
     assert!(files.len() >= 5, "form files: {files:?}");
-    let forms: u64 = files.iter().map(|f| common::store_len(f)).sum();
+    let forms: u64 = files.iter().map(common::store_len).sum();
     let cold = || {
         for f in &files {
             evict(f);
@@ -10494,7 +10494,7 @@ fn the_crossing_asks_for_what_the_budget_holds() {
     );
     let (_, warm) = resident_under(&dir, "zpg-");
     assert!(
-        warm as u64 >= asked * 9 / 10 && warm as u64 <= asked + (64 << 10),
+        warm >= asked * 9 / 10 && warm <= asked + (64 << 10),
         "the files asked for and no other in: {warm} of {asked}"
     );
     db.close().unwrap();
@@ -11971,7 +11971,7 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             inject.hold_asked(100);
         }
         if case == Case::Unfit {
-            inject.set_budget(size as u64 - 1);
+            inject.set_budget(size - 1);
         }
         db.settle().unwrap();
         let c = db.zpage_counts();
@@ -15262,7 +15262,7 @@ fn form_files_the_cache_cannot_hold_are_not_asked_for() {
         piece = common::store_paths(&dir)
             .iter()
             .filter(|p| !had.contains(p) && p.extension().is_some_and(|e| e == "sup"))
-            .map(|p| common::store_len(p))
+            .map(common::store_len)
             .sum();
         piece > 0 && db.levels().0 > 0
     });
@@ -16466,20 +16466,23 @@ fn the_hot_raw_policy_holds_its_skew_bar_where_the_candidate_fits_the_room() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A store in COMPACT under the hot-raw fill with every form file warm, its
-/// raw partitions out of the cache and room for two of them, and one look
-/// made after reads spread alike: two partitions' raw pages asked for.
+/// What `filling_store` gives: the store's directory, the store, a handle,
+/// the keys, the seam and each partition's keys.
 #[cfg(target_os = "linux")]
-fn filling_store(
-    name: &str,
-) -> (
+type FillingStore = (
     PathBuf,
     Db,
     Reader,
     Vec<Vec<u8>>,
     std::sync::Arc<supdb::ZInject>,
     Vec<Vec<Vec<u8>>>,
-) {
+);
+
+/// A store in COMPACT under the hot-raw fill with every form file warm, its
+/// raw partitions out of the cache and room for two of them, and one look
+/// made after reads spread alike: two partitions' raw pages asked for.
+#[cfg(target_os = "linux")]
+fn filling_store(name: &str) -> FillingStore {
     let (dir, db, model, inject) = auto_store_with(
         name,
         1 << 19,

@@ -2808,7 +2808,7 @@ fn a_stated_memory_budget_holds_the_plaintext_cache() {
             })
             .collect()
     };
-    let n = (3 * STATED >> 13) as u32;
+    let n = ((3 * STATED) >> 13) as u32;
     {
         let mut db = Db::create(&dir, opts(None)).unwrap();
         for i in 0..n {
