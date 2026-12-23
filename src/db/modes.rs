@@ -147,7 +147,8 @@ pub enum SyncPolicy {
     /// the open counts the commits it replayed from files of the log it
     /// did not sync, so the loss stays bounded at `n` batches whichever
     /// life wrote them, and the first sync after such an open can come
-    /// sooner than `n` commits.
+    /// sooner than `n` commits. An `n` of zero is refused at the create and
+    /// the open (`ErrorKind::Unsupported`).
     EveryN(u32),
     /// Nothing at a commit: the commit's frames stay in the process, and
     /// nothing is promised of it until a `sync`, a `flush` or the close,
@@ -339,6 +340,9 @@ pub enum Upkeep {
     /// - 3: everything, at every commit, whoever reads; and while reads
     ///   are around a commit holds for every batch, however small, where
     ///   level 2 files a small one itself.
+    ///
+    /// A level past 3 is 3, and 0 lends a commit's batch as 1 does without
+    /// the cases in which a commit of 1 files or waits for a burst's.
     ///
     /// Whatever the level, the thread takes the latest commit at each
     /// pass rather than one pass per commit, is woken only for a batch

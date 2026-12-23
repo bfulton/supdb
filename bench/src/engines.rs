@@ -7685,6 +7685,9 @@ thread_local! {
     static ROCKS_TEST_RATE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
+/// RocksDB's block cache in core, in bytes.
+pub const ROCKS_CACHE_IN_CORE: u64 = 256 << 20;
+
 /// RocksDB's block cache under a bound of `bound` bytes: a third of it,
 /// what RocksDB's "Setup Options and Basic Tuning" recommends a block
 /// cache be of the memory budget, where supdb sizes its own from the group
@@ -7693,7 +7696,7 @@ thread_local! {
 #[cfg(feature = "rocksdb")]
 fn rocks_block_cache(bound: u64) -> u64 {
     if bound == 0 {
-        256 << 20
+        ROCKS_CACHE_IN_CORE
     } else {
         bound / 3
     }
@@ -8900,14 +8903,15 @@ fn shared_index_slots() -> usize {
 /// values: at twice the records it is twice the bytes of FASTER's index for
 /// the same store (32 MiB against 16 at three hundred thousand keys), and
 /// at four times it would be four. A store whose size the pass did not say
-/// takes the default of a million keys, as FASTER's arm does.
+/// takes the default of a million keys, as FASTER's arm does, and one whose
+/// records come to more takes the most the option may be.
 fn shared_table_bytes() -> usize {
     let keys = match sizing().keys {
         0 => 1 << 20,
         n => n,
     };
     let record = (8 + 16 + 8 + FASTER_VALUE as u64).div_ceil(8) * 8;
-    (keys * record * 2) as usize
+    (keys * record * 2).min(u32::MAX as u64 - 1) as usize
 }
 
 pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
@@ -9528,11 +9532,11 @@ use crate::row::Guarantee;
 /// shipping supdb configuration or the comparator a user would otherwise
 /// pick. Comparisons are made within a guarantee, never across one.
 ///
-/// LMDB and RocksDB each stand in it twice in the durable group: as a
-/// deployment configures them, and in the form their own documentation
-/// names for a store that fits in memory -- LMDB writing through its map
-/// (`MDB_WRITEMAP`), RocksDB on PlainTable files -- which is the harder
-/// one to read ahead of and is in no bounded roster, where neither fits.
+/// RocksDB stands in the durable group twice: as a deployment configures it,
+/// and on PlainTable files, the form its own documentation names for a store
+/// that fits in memory, which is in no bounded roster, where the store does
+/// not fit. LMDB's flag for one, `lmdb-writemap`, is opened by name
+/// (`ARMS.md`).
 ///
 /// `faster` is last, and in the roster where it is built (`cfg(faster)`,
 /// Linux x86-64): the store a user would otherwise pick for point gets and
@@ -9553,7 +9557,6 @@ macro_rules! roster {
             "supdb-nocache",
             "supdb-cache256",
             "lmdb",
-            "lmdb-writemap",
             "rocksdb-tuned",
             "rocksdb-plain",
             "supdb-ingest",
@@ -9564,13 +9567,13 @@ macro_rules! roster {
     };
 }
 #[cfg(faster)]
-pub const ARMS: [&str; 16] = ARMS_EVERYWHERE;
+pub const ARMS: [&str; 15] = ARMS_EVERYWHERE;
 #[cfg(not(faster))]
-pub const ARMS: [&str; 14] = roster!();
+pub const ARMS: [&str; 13] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 16] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 15] = roster!("supdb-heldnoframes", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -12521,7 +12524,8 @@ mod tests {
         let value = |i: u32| vec![i as u8; 1 + i as usize % 200];
         for arm in ["rocksdb-plain", "lmdb-writemap"] {
             assert_eq!(guarantee(arm), Some(Guarantee::Durable), "{arm}");
-            assert!(ARMS.contains(&arm) && !OOC_ARMS.contains(&arm), "{arm}");
+            assert_eq!(ARMS.contains(&arm), arm == "rocksdb-plain", "{arm}");
+            assert!(!OOC_ARMS.contains(&arm), "{arm}");
             let dir = root.join(arm);
             let mut e = open(arm, &dir, 1).unwrap();
             assert_eq!(e.name(), arm);

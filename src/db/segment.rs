@@ -610,8 +610,7 @@ impl ZFinish {
             shared: shared.clone(),
             name: label.clone(),
         };
-        let live = shared.life.job();
-        let builder = std::thread::Builder::new().name("supdb-zbuild".into());
+        let builder = thread_named("supdb-zbuild");
         // A test's: a stack no address space holds, so that the kernel
         // refuses the thread and the spawn fails as it would out of memory.
         #[cfg(test)]
@@ -620,20 +619,14 @@ impl ZFinish {
         } else {
             builder
         };
-        let spawned = builder.spawn(move || {
-            let _live = live.on_thread();
+        let spawned = shared.life.clone().thread(builder, move || {
+            // Dropped past everything else the build holds, so that whoever
+            // it wakes finds nothing of the store left here (`spent`).
             let _ended = ended;
-            // What the thread drops, it drops under its count and before
-            // it says it has ended: everything else the closure captured
-            // is moved into this body, which is gone before the two
-            // guards above are (`spent`). Captured by the thread's own closure, the
-            // store's shared state and the plan outlived both: a close
-            // that went on at the word left the builder the last holder
-            // of the store, to drop it on a thread no crash waited for.
             spent(move || {
                 #[cfg(test)]
                 if shared.panic_finish.swap(false, AtomicOrdering::AcqRel) {
-                    panic!("a build at a merge's finish made to panic");
+                    panic!("a test's panic of a build at a merge's finish");
                 }
                 let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&shared.life)) {
                     Ok(zfile::Outcome::Cancelled)
@@ -991,6 +984,12 @@ impl SegBlob {
         self.0.index_bytes()
     }
 
+    /// Whether any run lies in a data block: where none does, each is in
+    /// its record and no longer than `Options::inline_bytes`.
+    pub(super) fn has_blocks(&self) -> bool {
+        self.0.blocks() > 0
+    }
+
     pub(super) fn advise_random(&self) {
         self.0.advise_random();
     }
@@ -1268,36 +1267,36 @@ pub(super) struct Seg {
 /// run of disjoint partition ranges, which is what the merge cuts its one
 /// key list by.
 pub(super) fn resolve_fences(parts: &[Fence], pieces: &[Fence], given: &[Fence]) -> Vec<Fence> {
-    let mut fences: Vec<Fence> = parts
+    let mut taken = vec![false; parts.len()];
+    for (lo, hi) in given {
+        taken[fences_met(parts, lo, hi)].fill(true);
+    }
+    // A piece over one partition, which is every piece cut at the standing
+    // fences, reaches into no other and grows nothing.
+    let wide: Vec<_> = pieces
         .iter()
-        .filter(|p| {
-            given
-                .iter()
-                .any(|(lo, hi)| fences_overlap(lo, hi, &p.0, &p.1))
-        })
-        .cloned()
+        .map(|(lo, hi)| fences_met(parts, lo, hi))
+        .filter(|r| r.len() > 1)
         .collect();
     loop {
         let mut grew = false;
-        for (plo, phi) in pieces {
-            if !fences
-                .iter()
-                .any(|(lo, hi)| fences_overlap(plo, phi, lo, hi))
-            {
-                continue;
-            }
-            for p in parts {
-                if fences_overlap(plo, phi, &p.0, &p.1) && !fences.contains(p) {
-                    fences.push(p.clone());
-                    grew = true;
-                }
+        for r in &wide {
+            let over = &mut taken[r.clone()];
+            if over.contains(&true) && over.contains(&false) {
+                over.fill(true);
+                grew = true;
             }
         }
         if !grew {
             break;
         }
     }
-    fences.sort_by(|a, b| a.0.cmp(&b.0));
+    let fences: Vec<Fence> = parts
+        .iter()
+        .zip(&taken)
+        .filter(|(_, t)| **t)
+        .map(|(p, _)| p.clone())
+        .collect();
     debug_assert!(
         fences
             .windows(2)
@@ -1750,6 +1749,87 @@ mod merge_fences {
         (lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()))
     }
 
+    /// The searches of a tiling answer what a walk of it does, for every
+    /// range over it: aligned to one tile, over several, inside one, at the
+    /// ends, open on either side, and empty; and the ranges a merge's own
+    /// resolve to are the walk's.
+    #[test]
+    fn a_search_of_the_fences_answers_what_a_walk_of_them_does() {
+        // The walk `resolve_fences` stands for: the partitions the given
+        // ranges meet, grown by every piece until none reaches another.
+        fn walked(parts: &[Fence], pieces: &[Fence], given: &[Fence]) -> Vec<Fence> {
+            let meet = |a: &Fence, b: &Fence| fences_overlap(&a.0, &a.1, &b.0, &b.1);
+            let mut on: Vec<bool> = parts
+                .iter()
+                .map(|p| given.iter().any(|g| meet(g, p)))
+                .collect();
+            loop {
+                let was = on.clone();
+                for pc in pieces {
+                    let over: Vec<bool> = parts.iter().map(|p| meet(pc, p)).collect();
+                    if (0..on.len()).any(|i| on[i] && over[i]) {
+                        (0..on.len()).for_each(|i| on[i] |= over[i]);
+                    }
+                }
+                if was == on {
+                    let kept = parts.iter().zip(on).filter(|(_, on)| *on);
+                    return kept.map(|(p, _)| p.clone()).collect();
+                }
+            }
+        }
+        let bound = |i: usize| vec![b'k', 2 * i as u8];
+        let (mut grew, mut held) = (0, 0);
+        for n in 1..=7usize {
+            // `n` ranges tiling the keys, and the same with one missing, as
+            // a merge's fences may be.
+            let tiles: Vec<Fence> = (0..n)
+                .map(|i| {
+                    let lo = if i == 0 { Vec::new() } else { bound(i) };
+                    (lo, (i + 1 < n).then(|| bound(i + 1)))
+                })
+                .collect();
+            for gone in 0..=n {
+                let mut parts = tiles.clone();
+                if gone < n {
+                    parts.remove(gone);
+                }
+                let mut asked: Vec<Fence> = Vec::new();
+                for a in 0..=2 * n as u8 + 1 {
+                    let lo = if a == 0 { Vec::new() } else { vec![b'k', a] };
+                    asked.push((lo.clone(), None));
+                    asked.extend(
+                        (a.max(1)..=2 * n as u8 + 1).map(|b| (lo.clone(), Some(vec![b'k', b]))),
+                    );
+                }
+                for (lo, hi) in &asked {
+                    let met = fences_met(&parts, lo, hi);
+                    let walk = |p: &Fence| fences_overlap(lo, hi, &p.0, &p.1);
+                    let by_walk: Vec<usize> =
+                        (0..parts.len()).filter(|&i| walk(&parts[i])).collect();
+                    assert_eq!(met.collect::<Vec<_>>(), by_walk, "{lo:?} {hi:?} {parts:?}");
+                    let at = parts.iter().position(|p| p.0 == *lo && p.1 == *hi);
+                    assert_eq!(part_at(&parts, lo, hi), at, "{lo:?} {hi:?} {parts:?}");
+                    held += at.is_some() as usize;
+                }
+                // Two given ranges and three pieces at a time, along the
+                // list and back.
+                let at = |i: usize| asked[i % asked.len()].clone();
+                for i in 0..asked.len() {
+                    let given = [at(i), at(i * 7 + 3)];
+                    let pieces = [at(i * 5 + 1), at(i * 11 + 2), at(i * 3)];
+                    let want = walked(&parts, &pieces, &given);
+                    grew += (want.len() > walked(&parts, &[], &given).len()) as usize;
+                    assert_eq!(
+                        resolve_fences(&parts, &pieces, &given),
+                        want,
+                        "{given:?} {pieces:?}"
+                    );
+                }
+            }
+        }
+        assert!(grew > 20 && held > 20, "the premise: {grew} {held}");
+    }
+
     /// A given range that stands resolves to itself; one a landing old,
     /// over a range two partitions tile since, resolves to the two; a
     /// piece over more ranges than the given grows the set to them; and
@@ -1796,6 +1876,80 @@ pub(super) fn fences_overlap(
     let below = b_hi.as_ref().is_some_and(|h| a_lo >= h.as_slice());
     let above = a_hi.as_ref().is_some_and(|h| h.as_slice() <= b_lo);
     !below && !above
+}
+
+/// What stands over a range of keys, `[lo, hi)`, an open one `None`.
+pub(super) trait Ranged {
+    fn lo(&self) -> &[u8];
+    fn hi(&self) -> Option<&[u8]>;
+}
+
+impl Ranged for Fence {
+    fn lo(&self) -> &[u8] {
+        &self.0
+    }
+    fn hi(&self) -> Option<&[u8]> {
+        self.1.as_deref()
+    }
+}
+
+impl Ranged for std::sync::Arc<Seg> {
+    fn lo(&self) -> &[u8] {
+        &self.lo
+    }
+    fn hi(&self) -> Option<&[u8]> {
+        self.hi.as_deref()
+    }
+}
+
+/// The ranges of `sorted` that `[lo, hi)` meets (`fences_overlap`), as the
+/// run of them it is: `sorted` holds disjoint ranges in key order, as the
+/// partitions and a merge's fences are. Two searches, for the walks a plan
+/// or a landing makes over every segment, which asked every range of each
+/// segment and grew with the square of the partitions. An empty fence is
+/// never handed to a compare (`Seg::below_lo`).
+pub(super) fn fences_met<R: Ranged>(
+    sorted: &[R],
+    lo: &[u8],
+    hi: &Option<Vec<u8>>,
+) -> std::ops::Range<usize> {
+    let from = match lo.is_empty() {
+        true => 0,
+        false => sorted.partition_point(|f| f.hi().is_some_and(|h| h <= lo)),
+    };
+    let met = sorted[from..].partition_point(|f| match hi {
+        Some(h) => f.lo().is_empty() || h.as_slice() > f.lo(),
+        None => true,
+    });
+    from..from + met
+}
+
+/// The partition of `parts` at exactly these fences, if one is: `parts`
+/// are a state's partitions, in key order and no two opening at one key.
+pub(super) fn part_at<R: Ranged>(parts: &[R], lo: &[u8], hi: &Option<Vec<u8>>) -> Option<usize> {
+    let i = match lo.is_empty() {
+        true => 0,
+        false => parts.partition_point(|p| p.lo().is_empty() || p.lo() < lo),
+    };
+    parts
+        .get(i)
+        .is_some_and(|p| p.lo().len() == lo.len() && p.lo() == lo && p.hi() == hi.as_deref())
+        .then_some(i)
+}
+
+/// `names` to ask for a name among them by a search.
+pub(super) struct Among<'a>(Vec<&'a str>);
+
+impl<'a> Among<'a> {
+    pub(super) fn of(names: &'a [String]) -> Among<'a> {
+        let mut v: Vec<&str> = names.iter().map(String::as_str).collect();
+        v.sort_unstable();
+        Among(v)
+    }
+
+    pub(super) fn has(&self, name: &str) -> bool {
+        self.0.binary_search(&name).is_ok()
+    }
 }
 
 /// Partitions first, by fence; then the level-0 pieces by fence, and over
@@ -1848,10 +2002,15 @@ pub(super) fn sort_segs(segs: &mut [std::sync::Arc<Seg>]) -> bool {
     }
     debug_assert!(
         {
+            // Each piece with every one behind it, or past a few hundred,
+            // which a debug build's landing asks of all of them each time,
+            // with the next.
             let l0 = &segs[np..];
+            let far = if l0.len() > 256 { 1 } else { l0.len() };
             l0.iter().enumerate().all(|(i, a)| {
                 l0[i + 1..]
                     .iter()
+                    .take(far)
                     .all(|b| a.seq <= b.seq || !fences_overlap(&a.lo, &a.hi, &b.lo, &b.hi))
             })
         },
@@ -1879,6 +2038,10 @@ pub(super) const RUN_FAULT_TWICE: u8 = 4;
 /// The next write's first `pwritev` writes half of its first part and
 /// answers that count, as a short write does, and the loop goes on.
 pub(super) const RUN_FAULT_SHORT: u8 = 5;
+/// The next write past the file's head that ends off a block, a commit's
+/// tail behind its whole pieces, fails having written nothing.
+#[cfg(all(test, feature = "testing"))]
+pub(super) const RUN_FAULT_TAIL: u8 = 6;
 /// The bits of `AlignedWriter::fault` a test's seam sets.
 pub(super) const RUN_FAULT_SEAM: u8 = 0x07;
 /// A test's writeback error is set on the writer (`HelperFault`): every
@@ -1892,8 +2055,19 @@ pub(super) const RUN_FAULT_WB: u8 = 0x10;
 /// under those compares call a file of the directory's own with no look
 /// at its kind (`vault::File::plain`).
 pub(super) const RUN_FILE_PLACED: u8 = 0x08;
+/// A write failed in the middle of a segment's batch or block, whose file
+/// and records no longer agree (`cut_short`); never reset.
+pub(super) const RUN_ATTN_SHORT: u8 = 0x20;
 /// An fdatasync of the file failed (`AlignedWriter::lose`); never reset.
 pub(super) const RUN_ATTN_LOST: u8 = 0x80;
+
+/// What a segment writer answers from a write that failed part way on
+/// (`RUN_ATTN_SHORT`).
+#[cold]
+#[inline(never)]
+pub(super) fn cut_short() -> std::io::Error {
+    misuse("segment writer: a call after one that failed in the middle of a write")
+}
 
 /// A write the device refused, on its way to the caller: a cold call,
 /// so that the path that answers it lies off the write's own

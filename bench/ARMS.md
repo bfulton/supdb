@@ -12,9 +12,18 @@ that is all in memory: `rocksdb-tuned`'s write side, and tables a read
 reaches through a mapping and a hash of the whole key, with no block and no
 block cache between ("PlainTable Format" in RocksDB's wiki). Hashed so, the
 format keeps no order a scan could walk, so its scans and E have no cell.
-`lmdb-writemap` is `lmdb` with `MDB_WRITEMAP`: a commit is an `msync` of the
-map's own pages. Both are the comparator at its best where the store fits,
-and neither is in the bounded roster.
+It is in no bounded roster, where the store does not fit.
+
+`lmdb-writemap` is `lmdb` with `MDB_WRITEMAP`, which `lmdb.h` says "may be
+slightly faster for DBs that fit entirely in RAM", and in no roster:
+`--arms` opens it. A commit there is an `msync` of the map's whole used
+length. Over `lmdb` at ten, thirty, a hundred and three hundred thousand
+keys it loads in order at 0.76x, 0.55x, 0.54x and 0.51x on ARM and 0.78x,
+0.75x, 0.70x and 0.52x on x86-64, runs mix A at 0.33x, 0.21x, 0.14x and 0.13x
+and at 0.71x, 0.37x, 0.23x and 0.19x, and reads points and scans, on one
+thread and three, at 0.87x-1.03x and 0.83x-1.02x (`bench run --scale quick`,
+medians, both machines of the hosted run `51280844786`, at `0f3354a63`). So
+`lmdb` alone stands for LMDB where commits are durable.
 
 A comparator runs one stated configuration in both groups, the two
 differing in the sync alone: RocksDB at its defaults but where a quote of
@@ -487,10 +496,10 @@ name (`engines::CIPHER_REFUSED`).
 `bench run --arms enc` is the encrypted roster, both guarantee groups, each
 encrypted store beside its plain twin; its rows are no part of the
 standing series, whose class they would otherwise share, so they are
-written with `--out` somewhere of their own, and `scripts/encrow.py
+written with `--out` somewhere of their own, and `bench cells --encrypted
 ROW.json` reads one cell by cell: the store under a cipher against each
-encrypted comparator and against its plain twin, a cell resolved where
-every rep of one lies on one side of every rep of the other. A pairing
+encrypted comparator and against its plain twin, by the rule every cell is
+read by. A pairing
 against one is `scripts/pair.sh` with `BIN` naming that build's binary
 (`BIN=$PWD/target-enc/release/bench`). LMDB's encryption is on a
 line it has not released, and the arm is that line as it stands: its

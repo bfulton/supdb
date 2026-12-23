@@ -137,7 +137,7 @@ if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
 fi
-PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
+PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land land_many seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
 WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
@@ -178,6 +178,7 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     work_beside) echo "300000|work_probe::round|work_probe|100000 whole beside" ;;
     merge) echo "200000||merge_walk|100000 4 1" ;;
     land) echo "100000|land_probe::rounds|land_probe|50000 8 4" ;;
+    land_many) echo "25000|land_probe::rounds|land_probe|25000 4 4 8192" ;;
     seal) echo "100000|seal_probe::seal|seal_probe|25000 4" ;;
     scan_at) echo "1000|scan_at_probe::scans|scan_at_probe|100000 1000 100" ;;
     # A shared table's point read, which copies the value out under the
@@ -192,7 +193,7 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     shared_update) echo "20000|shared_copy::updates|shared_copy|20000 fixed random wide 1" ;;
     shared_update_mixed) echo "20000|shared_copy::updates|shared_copy|20000 mixed random wide 1" ;;
     # A handle's read-modify-write of a key the shared table holds whole,
-    # its closure run inside the hold of the key's lock, each kind a phase
+    # its closure run once the put is made, each kind a phase
     # of the same example and a probe: over a value of the length the key
     # holds, overwritten where it lies (MemTable::lean_overwrite); over one
     # of another length, which reads the key's one value and lays its own

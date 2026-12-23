@@ -20,7 +20,8 @@
 //!    unrepresentative of every production RocksDB workload they measured, so
 //!    Zipfian is a first-class option rather than an afterthought.
 
-/// xorshift64*, seeded explicitly. Fast enough not to show up in the profile.
+/// Marsaglia's xorshift64 with shifts 13, 7 and 17, seeded explicitly: the
+/// state is the output, with no multiplier (xorshift64* has one). Fast enough not to show up in the profile.
 #[derive(Clone)]
 pub struct Rng(pub u64);
 

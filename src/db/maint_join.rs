@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// The partitions a merge from every key is cut into, of the `asked` its
+/// bytes come to at the size a partition is asked to be: no more than one
+/// for each thousand of its `keys`, the fewest a later merge leaves a
+/// partition, or 4,096 where that is more. A partition is two mappings,
+/// and a process has a limit of them.
+fn first_parts(asked: usize, keys: usize) -> usize {
+    asked.min((keys / 1000).max(4096))
+}
+
 impl Maint {
     /// The next run's file made, where the writer has reserved its id and
     /// it is not made yet (`Options::run_spare`): the empty file under
@@ -224,11 +233,7 @@ impl Maint {
                     // Everything the output fences will cover: the
                     // partitions being rewritten, and any level-0 segment
                     // whose own range overlaps one of them.
-                    fs.iter().any(|(lo, hi)| {
-                        let below = hi.as_ref().is_some_and(|h| &s.lo >= h);
-                        let above = s.hi.as_ref().is_some_and(|h| h <= lo);
-                        !below && !above
-                    })
+                    !fences_met(fs, &s.lo, &s.hi).is_empty()
                 })
                 .map(|s| s.name.clone())
                 .collect(),
@@ -293,11 +298,7 @@ impl Maint {
                 fences.as_ref().map_or(0, |f| f.len())
             );
         }
-        let pb = self
-            .opts
-            .partition_bytes
-            .unwrap_or(self.opts.seal_bytes)
-            .max(1);
+        let pb = self.opts.partition_limit();
         // The inputs' files together, read once for the count of parts and
         // the records cut, and a length that cannot be read answered here:
         // counted as no bytes, it left the cut off and the merge met the
@@ -323,10 +324,11 @@ impl Maint {
             );
         }
         let began = self.merge_trace.then(std::time::Instant::now);
+        let among = Among::of(&inputs);
         let live_keys: usize = self
             .segs()
             .iter()
-            .filter(|s| inputs.contains(&s.name))
+            .filter(|s| among.has(&s.name))
             .map(|s| s.blob.keys())
             .sum();
         let per_key = (bytes as f64 / live_keys.max(1) as f64).max(1.0);
@@ -353,7 +355,7 @@ impl Maint {
             let (most_keys, part_keys, recs_bytes) = self
                 .segs()
                 .iter()
-                .filter(|s| inputs.contains(&s.name))
+                .filter(|s| among.has(&s.name))
                 .fold((0usize, 0usize, 0usize), |(k, p, r), s| {
                     let part = if s.level > 0 { s.blob.keys() } else { 0 };
                     (
@@ -379,7 +381,8 @@ impl Maint {
         // pieces since: cut by its bytes alone, that one wrote every key
         // of them as one partition past the limit.
         let parts = match (&fences, recs_keys) {
-            (None, cut) if cut != usize::MAX => parts.max(live_keys.div_ceil(cut.max(1))),
+            (None, usize::MAX) => first_parts(parts, live_keys),
+            (None, cut) => first_parts(parts, live_keys).max(live_keys.div_ceil(cut.max(1))),
             _ => parts,
         };
         let end_seq = self.covered_seq;
@@ -413,11 +416,7 @@ impl Maint {
             shared: self.shared.clone(),
         };
         let held = self.shared.clone();
-        let live = self.shared.life.job();
-        // Named, so that the door knows the thread for the store's
-        // (`vault::counted`).
         let thread: MergeThread = Box::new(move || {
-            let _live = live.on_thread();
             // Dropped after the job's return or through its unwind.
             let _end = end;
             // A test's hold before the merge reads anything
@@ -659,6 +658,11 @@ impl Maint {
         self.failing
             .retain(|f| f.inputs.iter().all(|n| live.contains(n)));
         let now = std::time::Instant::now();
+        #[cfg(test)]
+        let now = match self.shared.failing_stays.load(AtomicOrdering::Acquire) {
+            true => self.failing.iter().map(|f| f.until).min().unwrap_or(now) - MERGE_RETRY_FIRST,
+            false => now,
+        };
         self.failing
             .iter()
             .filter(|f| f.until > now)
@@ -735,14 +739,14 @@ impl Maint {
                 .iter()
                 .flat_map(|m| m.fences.iter().flatten().cloned()),
         );
-        let parts: Vec<Fence> = self
+        let parts: Vec<std::sync::Arc<Seg>> = self
             .segs()
             .iter()
             .filter(|s| s.level > 0)
-            .map(|s| (s.lo.clone(), s.hi.clone()))
-            .filter(|p| !out.iter().any(|o| fences_overlap(&o.0, &o.1, &p.0, &p.1)))
+            .filter(|p| !out.iter().any(|o| fences_overlap(&o.0, &o.1, &p.lo, &p.hi)))
+            .cloned()
             .collect();
-        (self.merge_due_in(parts, threshold, every), why)
+        (self.merge_due_in(&parts, threshold, every), why)
     }
 
     /// The merges in flight that have finished collected, oldest first,
@@ -817,9 +821,7 @@ impl Maint {
         // (`Options::zpages_build_at_finish`) may cover the keys the attach
         // needs: the reading that refused it is dropped where they do.
         self.z_prebuilt_landed();
-        for name in &inputs {
-            self.retire_seg(name);
-        }
+        self.retire_segs(&inputs);
         SealCounts::add(&self.shared.seal_counts.merges, 1);
         self.shared
             .seal_counts
@@ -862,10 +864,11 @@ impl Maint {
                 why.1
             );
         }
+        let among = Among::of(inputs);
         let kept: Vec<std::sync::Arc<Seg>> = self
             .segs()
             .iter()
-            .filter(|seg| !inputs.contains(&seg.name))
+            .filter(|seg| !among.has(&seg.name))
             .cloned()
             .collect();
         let mut merged = Vec::with_capacity(outputs.len() + kept.len());
@@ -899,13 +902,10 @@ impl Maint {
             // fences is the one it rewrote, the partitions tiling the keys;
             // a piece cut at the same fences is not a partition.
             if self.opts.identity_by_keys && kept_keys.contains(name) {
-                let rewrote = self.segs().iter().find(|a| {
-                    a.level > 0
-                        && a.lo == out.lo
-                        && a.hi == out.hi
-                        && a.blob.keys() == out.blob.keys()
-                });
-                if let Some(a) = rewrote {
+                let segs = self.segs();
+                let parts = &segs[..segs.partition_point(|s| s.level > 0)];
+                let rewrote = part_at(parts, &out.lo, &out.hi).map(|i| &parts[i]);
+                if let Some(a) = rewrote.filter(|a| a.blob.keys() == out.blob.keys()) {
                     out.keyseq = a.keyseq;
                     kept_seqs += 1;
                 }
@@ -928,12 +928,19 @@ impl Maint {
 /// `SyncPolicy::Explicit` what the log holds goes to its file, unsynced.
 /// The store's threads, the seal's and the segment work's among them, are
 /// joined before the drop returns, so nothing of the store writes the
-/// directory under whoever opens it next. A store left as a crash leaves
+/// directory under whoever opens it next. The one that gives a cipher's
+/// cache back writes nothing, and runs on where a handle outlives the
+/// store, until the last goes (`Pager::leave`). A store left as a crash leaves
 /// it is `Db::crash`'s.
 impl Drop for Db {
     fn drop(&mut self) {
+        if self.shared.forked.here() {
+            return self.drop_in_child();
+        }
         let _op = self.op();
-        // A test's holds on the seal thread, on the form's builder, on the
+        self.end_writes();
+        // A test's holds on the seal thread, on the form's builder and its
+        // sampler's and rewarm's threads, on the
         // upkeep thread, on a landing's swap or a look, and on the merges
         // are lifted: the close joins the threads they hold, and a test
         // that failed under a hold hung here in the builder's join before
@@ -942,6 +949,7 @@ impl Drop for Db {
         self.shared.seal_hold.store(0, AtomicOrdering::Release);
         self.shared.merge_hold.store(0, AtomicOrdering::Release);
         self.shared.zbuild_hold.store(0, AtomicOrdering::Release);
+        self.shared.zthread_hold.store(0, AtomicOrdering::Release);
         self.shared.upkeep_hold_at.store(0, AtomicOrdering::Release);
         self.shared.kept_hold.store(0, AtomicOrdering::Release);
         self.shared
@@ -1008,5 +1016,19 @@ impl Drop for Db {
                 std::panic::resume_unwind(p);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_parts;
+
+    #[test]
+    fn the_first_partitions_are_as_many_as_asked_up_to_one_a_thousand_keys() {
+        assert_eq!(first_parts(1, 0), 1);
+        assert_eq!(first_parts(4096, 10), 4096);
+        assert_eq!(first_parts(4097, 4_096_999), 4096);
+        assert_eq!(first_parts(9000, 5_000_000), 5000);
+        assert_eq!(first_parts(4999, 5_000_000), 4999);
     }
 }

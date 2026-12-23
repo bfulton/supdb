@@ -2,6 +2,8 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 thread_local! {
+    static COUNT_OF_PARTITION: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    static EMIT_OF_OLDER: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static ID_CACHE_SWAP: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     /// Each copy `BuildCtx::copy_from_deltas` made on this thread:
     /// whether it was asked to fit, and the room its buffers hold past
@@ -10,6 +12,336 @@ thread_local! {
     #[allow(clippy::type_complexity)]
     static LEND_SEAM: RefCell<Option<Box<dyn FnMut(&Lend, TakeAt)>>> =
         const { RefCell::new(None) };
+}
+
+/// `Reader::count_in`'s: past the partition's count of the key, and before
+/// the count of any source above it.
+pub(super) fn count_of_partition() {
+    if let Some(f) = COUNT_OF_PARTITION.with(|c| c.take()) {
+        f();
+    }
+}
+
+/// A count under `Isolation::Dirty` that a put of its key lands inside, past
+/// the partition's part of it, is the count of one version of the key: the
+/// values it held, or the put's one, never the replaced ones with it. The
+/// key has nothing in the live table, or two appends.
+#[test]
+fn a_dirty_count_a_put_lands_inside_counts_one_version() {
+    for (appends, deleted) in [(0u64, false), (2, false), (0, true), (2, true)] {
+        let d = std::env::temp_dir().join(format!("supdb-next-count-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(&d, Options::default()).unwrap();
+        db.append(b"k", b"p1");
+        db.append(b"k", b"p2");
+        db.append(b"z", b"z");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        if deleted {
+            db.delete(b"z");
+        }
+        db.append(b"other", b"o");
+        for _ in 0..appends {
+            db.append(b"k", b"a");
+        }
+        db.commit().unwrap();
+        let r = db.reader().unwrap();
+        r.set_isolation(Isolation::Dirty);
+        assert_eq!(r.count(b"k").unwrap(), 2 + appends, "the fixture");
+        let db = std::rc::Rc::new(RefCell::new(db));
+        let inside = db.clone();
+        COUNT_OF_PARTITION.with(|c| {
+            c.set(Some(Box::new(move || {
+                inside.borrow_mut().put(b"k", b"new");
+            })))
+        });
+        let n = r.count(b"k").unwrap();
+        assert!(
+            COUNT_OF_PARTITION.with(|c| c.take()).is_none(),
+            "the put landed inside the count"
+        );
+        assert_eq!(n, 2 + appends, "{appends} appends, a delete {deleted}");
+        assert_eq!(r.count(b"k").unwrap(), 1, "the count after it");
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// `BuildCtx::emit_over`'s: past the look at a key's chain in the live
+/// table for the oldest source it leaves standing, and before any source's
+/// values.
+pub(super) fn emit_of_older() {
+    if let Some(f) = EMIT_OF_OLDER.with(|c| c.take()) {
+        f();
+    }
+}
+
+/// A scan under `Isolation::Dirty` that a put of a key it is at lands
+/// inside, past the look at the key's chain and before its values, hands
+/// over one version of the key: what it held, never that and the put's
+/// value after it.
+#[test]
+fn a_dirty_scan_a_put_lands_inside_hands_over_one_version() {
+    let d = std::env::temp_dir().join(format!("supdb-next-scan-one-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..200u32 {
+        db.append(format!("k{k:03}").as_bytes(), b"p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    r.set_isolation(Isolation::Dirty);
+    let scan = |r: &Reader| {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let n = r.scan(b"k100", 1, |k: &[u8], v: &[u8]| {
+            assert_eq!(k, b"k100");
+            out.push(v.to_vec());
+        });
+        assert_eq!(n.unwrap(), 1);
+        out
+    };
+    db.append(b"k100", b"a");
+    db.commit().unwrap();
+    assert_eq!(scan(&r), [b"p".to_vec(), b"a".to_vec()], "the fixture");
+    // Past the snapshot's copy of the key's run.
+    db.append(b"k100", b"b");
+    let db = std::rc::Rc::new(RefCell::new(db));
+    let inside = db.clone();
+    EMIT_OF_OLDER.with(|c| {
+        c.set(Some(Box::new(move || {
+            inside.borrow_mut().put(b"k100", b"new");
+        })))
+    });
+    let got = scan(&r);
+    assert!(
+        EMIT_OF_OLDER.with(|c| c.take()).is_none(),
+        "the put landed inside the scan"
+    );
+    assert_eq!(got, [b"p".to_vec(), b"a".to_vec(), b"b".to_vec()]);
+    assert_eq!(scan(&r), [b"new".to_vec()], "the scan after it");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A pass that yields (`Options::upkeep_yields`) and that the writer wants
+/// its upkeep back from is cut, and what it leaves of a frozen table's writes
+/// is owed with nothing new in the live table's log: the scan after it finds
+/// no write to read, and files the rest all the same. The pass is run here,
+/// on an understudy, with the ask made before it, over writes read from the
+/// log and kept with their table as a freeze's carry keeps them.
+#[test]
+fn a_cut_pass_leaves_a_frozen_tables_writes_owed_with_nothing_new_to_read() {
+    const KEYS: u32 = 2000;
+    let d = std::env::temp_dir().join(format!("supdb-next-owed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        upkeep_yields: true,
+        scan_cache_ahead: false,
+        forms_settle_every: false,
+        forms_settle_backlog_pct: 0,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let write = |db: &mut Db, v: &[u8]| {
+        for k in 0..KEYS {
+            db.append(format!("k{k:05}").as_bytes(), v);
+        }
+        db.commit().unwrap();
+    };
+    write(&mut db, b"p");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| ()).unwrap();
+    // The commit after a scan files its writes, and the one after it, with
+    // no scan between, none.
+    write(&mut db, b"a");
+    write(&mut db, b"b");
+    let to = {
+        let _in = db.r.entered();
+        assert!(db.r.sync_log(), "the writes read");
+        let (fs, st) = (db.r.fs(), db.r.state());
+        let read = std::mem::take(&mut *fs.pending.borrow_mut());
+        assert_eq!(read.len(), KEYS as usize, "the premise: filed nowhere");
+        fs.pending_frozen.borrow_mut().push((st.mem.clone(), read));
+        let (log, len, wm) = st.mem.committed_at();
+        UpkeepTo {
+            gen: st.gen,
+            log,
+            len,
+            wm,
+            force: true,
+            lent: 0,
+            big: 0,
+            lives: st.lives,
+        }
+    };
+    let mut thread = db.understudy();
+    let fs = db.r.lend_fs().unwrap();
+    let word = &db.shared.upkeep.state;
+    word.fetch_or(LEND_WANT, AtomicOrdering::AcqRel);
+    let (fs, ran, whole) = thread.upkeep_pass(fs, to);
+    word.fetch_and(!LEND_WANT, AtomicOrdering::AcqRel);
+    assert!(ran && !whole, "the pass ran and was cut: {ran} {whole}");
+    let left: usize = fs.pending_frozen.borrow().iter().map(|t| t.1.len()).sum();
+    assert_eq!(left, KEYS as usize, "cut before its first step");
+    *db.r.fs.0.get_mut() = Some(fs);
+    let (mut n, mut bad) = (0, 0);
+    let mut got: Vec<u8> = Vec::new();
+    db.scan(b"", usize::MAX, |_: &[u8], v: &[u8]| {
+        got.extend_from_slice(v);
+        n += 1;
+        if n % 3 == 0 {
+            bad += usize::from(got != b"pab");
+            got.clear();
+        }
+    })
+    .unwrap();
+    assert_eq!((n, bad), (3 * KEYS as usize, 0), "values, and keys misread");
+    drop(thread);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The bounds a landing leaves (`TableBounds::keep_last`): the last bases',
+/// at the front and none past them, and nothing to keep where the snapshot
+/// has more bases than were walked.
+#[test]
+fn a_landing_moves_the_bases_bounds_it_keeps_to_the_front() {
+    let run = |n: u32| {
+        std::sync::Arc::new(SnapBounds {
+            at: vec![0, n],
+            cuts: Box::new([]),
+            ready: Box::new([]),
+        })
+    };
+    let of = |ns: &[u32]| {
+        let mut bases: [Option<std::sync::Arc<SnapBounds>>; MAX_FROZEN] = Default::default();
+        for (b, &n) in bases.iter_mut().zip(ns) {
+            *b = Some(run(n));
+        }
+        TableBounds {
+            live: run(0),
+            bases,
+        }
+    };
+    let left = |t: &TableBounds| -> Vec<Option<usize>> {
+        t.bases
+            .iter()
+            .map(|b| b.as_ref().map(|b| b.over(0)))
+            .collect()
+    };
+    let mut t = of(&[1, 2]);
+    assert!(t.keep_last(1));
+    let mut want = vec![None; MAX_FROZEN];
+    want[0] = Some(2);
+    assert_eq!(left(&t), want);
+    assert!(!t.keep_last(2), "a snapshot of more bases");
+    assert!(t.keep_last(0));
+    assert_eq!(left(&t), vec![None; MAX_FROZEN]);
+}
+
+/// A store of one partition with its tables made and called complete, and a
+/// handle to publish for.
+fn whole_tables(name: &str) -> (std::path::PathBuf, Db, Reader) {
+    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..1000 {
+        db.put(format!("k{k:05}").as_bytes(), b"old");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    scan_and_commit(&mut db);
+    (d, db, h)
+}
+
+/// A scan and the commit after it, whose pass fills.
+fn scan_and_commit(db: &mut Db) {
+    db.scan(b"", 1, |_: &[u8], _: &[u8]| ()).unwrap();
+    db.put(b"k00500", b"new");
+    db.commit().unwrap();
+    assert!(db.forms_tables_complete(), "the premise: a whole fill");
+}
+
+/// A block marked and then clean -- a merge folded what was over it -- is not
+/// marked in the state a freeze makes, where a handle takes it as clean.
+#[test]
+fn a_freeze_forgets_the_blocks_that_were_marked() {
+    let (d, mut db, h) = whole_tables("unmarked");
+    {
+        let _in = db.r.entered();
+        let tables = db.r.fs().tables.borrow();
+        let mut held = tables[0].borrow_mut();
+        let t = held.as_mut().unwrap();
+        // The last block, which neither the scan nor the write below meets.
+        let last = 999 / CACHE_BLOCK;
+        assert!(last > 500 / CACHE_BLOCK, "the premise: not the write's");
+        assert!(t.slots[last].is_none(), "the premise: a clean block");
+        t.marked[last] = true;
+    }
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    scan_and_commit(&mut db);
+    assert!(h.canonical_forms().3);
+    assert_eq!(h.published_kind(b"k00999"), None);
+    db.hold_seal_landing(false);
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The checks on an empty slot fire on what they are for: a block whose keys
+/// a complete table's state publishes nothing for (`check_empty_slots`), and
+/// a block called clean by a table without its bounds
+/// (`BlockTable::overlaid`). Both are a checked build's alone.
+#[cfg(debug_assertions)]
+#[test]
+fn an_empty_slot_over_keys_fails_the_check() {
+    let (d, db, h) = whole_tables("unvouched");
+    let caught = |f: &dyn Fn()| -> String {
+        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_err();
+        match e.downcast::<String>() {
+            Ok(s) => *s,
+            Err(e) => (*e.downcast::<&str>().unwrap()).to_string(),
+        }
+    };
+    let _in = db.r.entered();
+    let st = db.r.state();
+    db.r.check_published(st, 0);
+    let slot = &st.forms[0][500 / CACHE_BLOCK];
+    let was = slot.swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
+    assert!(!was.is_null(), "the premise: the block's form");
+    let said = caught(&|| db.r.check_published(st, 0));
+    slot.store(was, AtomicOrdering::Release);
+    assert!(said.contains("nothing published"), "{said}");
+    {
+        let tables = db.r.fs().tables.borrow();
+        let mut held = tables[0].borrow_mut();
+        let t = held.as_mut().unwrap();
+        t.snap_at = std::cell::OnceCell::new();
+        let t = &*t;
+        let said = caught(&|| assert!(!t.overlaid(0)));
+        assert!(said.contains("without the bounds"), "{said}");
+    }
+    drop(_in);
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// `BuildCtx::copy_from_deltas`'s: the copy it is about to return.
@@ -384,10 +716,10 @@ fn a_layered_rmw_over_a_recycling_table_retires_the_chain_it_replaced() {
         "premise: the first put replaced nothing"
     );
     let mut given = Vec::new();
-    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, b"second, longer", &mut |v| {
-        given.push(v.to_vec())
-    });
+    let mut old = super::OldValues::new();
+    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, b"second, longer", &mut old);
     assert!(matches!(done, SharedRmw::Whole(true)));
+    old.give(&mut |v| given.push(v.to_vec()));
     assert_eq!(given, vec![b"first".to_vec()]);
     assert_eq!(
         l.retired.len(),
@@ -428,17 +760,10 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
     let rd = Readers::new(false);
     let mut l = TableLocal::default();
     let absent = b"a key never written".to_vec();
-    let mut given = Vec::new();
-    let done = m.rmw_shared(
-        &mut l,
-        Some(&rd),
-        m.hash(&absent),
-        &absent,
-        b"v",
-        &mut |v| given.push(v.to_vec()),
-    );
+    let mut old = super::OldValues::new();
+    let done = m.rmw_shared(&mut l, Some(&rd), m.hash(&absent), &absent, b"v", &mut old);
     assert!(matches!(done, SharedRmw::Spread), "the key the table lacks");
-    assert!(given.is_empty(), "nothing read for it");
+    assert_eq!(old.n, 0, "nothing read for it");
     // A key with a value, then the table filled until it refuses.
     let k = b"the key".to_vec();
     let h = m.hash(&k);
@@ -462,10 +787,8 @@ fn a_shared_rmw_of_a_key_the_table_lacks_spreads_and_a_full_tables_refuses() {
         filled > 0,
         "premise: the table took writes before it filled"
     );
-    let mut given = Vec::new();
-    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &big, &mut |v| {
-        given.push(v.to_vec())
-    });
+    let mut old = super::OldValues::new();
+    let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &big, &mut old);
     assert!(
         matches!(done, SharedRmw::Whole(false)),
         "a full table refuses the new value"

@@ -3,6 +3,7 @@
 
     python3 scripts/cover.py ROOT LCOV OUT [LIST]
     python3 scripts/cover.py --relist ROOT LCOV OUT LIST
+    python3 scripts/cover.py --entered FUNCTIONS LCOV
 
 ROOT is the repository, LCOV what `llvm-cov export -format=lcov` wrote of
 the instrumented test binaries after their run, and OUT the report this
@@ -32,6 +33,12 @@ its row, or with some and no row, is red; a row a run counts fewer for is
 printed as one that can go down, and fails nothing; and every row of kind
 `race` is printed with what the run read beside it. `--relist` writes LIST
 again from the run, each row's kind and reason kept.
+
+`--entered` holds LCOV to the profile it was read from, whose functions
+FUNCTIONS lists (`llvm-profdata show --all-functions`): each of the engine's
+the profile counts an entry of is entered in LCOV too. llvm-cov drops a function's counts
+where it finds them under another hash than the binary's, and its lines then
+read as unreached. Exit 0, or 1 and `cover: could not read the profile: ...`.
 
 The last line printed is the verdict, and the exit is:
 
@@ -283,6 +290,30 @@ def read_lcov(path, src_root):
     return files
 
 
+def lost(functions, lcov):
+    """[(function, [(hash, entries)])] of those `functions` counts an entry
+    of and `lcov` none; and how many it counts an entry of."""
+    counted, entered = {}, {}
+    with open(functions, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if m := re.match(r"  (\S.*):$", line):
+                name = m[1]
+            elif m := re.match(r"    Hash: (\S+)", line):
+                at = m[1]
+            elif m := re.match(r"    Function count: (\d+)", line):
+                counted.setdefault(name, []).append((at, int(m[1])))
+    with open(lcov, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.startswith("FNDA:"):
+                n, name = line[5:].rstrip("\n").split(",", 1)
+                entered[name] = max(entered.get(name, 0), int(n))
+    ran = {f: at for f, at in counted.items() if any(n for _, n in at)}
+    # The engine's alone: a libc function a test binary stands in for has as
+    # many bodies as binaries, and no line of the engine's.
+    ran = {f: at for f, at in ran.items() if "5supdb" in f}
+    return sorted((f, at) for f, at in ran.items() if not entered.get(f)), len(ran)
+
+
 def ranges(lines):
     out, start, last = [], None, None
     for ln in lines:
@@ -435,7 +466,24 @@ def write_list(path, rows, old):
             f.write("\t".join([rel, name, str(miss), kind, reason]).rstrip("\t") + "\n")
 
 
+def held_to_profile(functions, lcov):
+    try:
+        gone, ran = lost(functions, lcov)
+    except (OSError, ValueError) as e:
+        gone, ran = [], 0
+        print(e)
+    for f, at in gone[:20]:
+        print(f"  {f}: " + ", ".join(f"{n} entries under {h}" for h, n in at))
+    if not ran:
+        print(f"cover: could not read the profile: {functions} counts an entry of no function")
+    elif gone:
+        print(f"cover: could not read the profile: {len(gone)} of the {ran} functions it counts read as never entered")
+    return 1 if gone or not ran else 0
+
+
 def main(argv):
+    if len(argv) == 4 and argv[1] == "--entered":
+        return held_to_profile(*argv[2:])
     relist = len(argv) > 1 and argv[1] == "--relist"
     if relist:
         del argv[1]

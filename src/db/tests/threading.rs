@@ -21,6 +21,61 @@ fn the_state_is_shared_and_the_handle_is_sent() {
     sent::<super::Db>();
 }
 
+/// A forked child's drop of its copy of a store waits for no lock another
+/// thread of its parent's held at the fork, which nothing in the child
+/// lets go: the store's memory, which goes back through the pools of
+/// blocks and pieces and the list of mapped ones, is left to the child's
+/// end, a run's writer's among it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
+    let d = std::env::temp_dir().join(format!("supdb-next-fork-locks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        direct_ingest: true,
+        seal_bytes: 64 << 20,
+        ..super::Options::default()
+    };
+    let mut db = super::Db::create(&d, opts).unwrap();
+    for i in 0..64u32 {
+        db.append(format!("k{i:04}").as_bytes(), &[7; 100]);
+        db.commit().unwrap();
+    }
+    assert!(db.direct.is_some(), "premise: a run is open");
+    let (blocks, pieces) = (db.shared.block_pool.clone(), db.shared.piece_pool.clone());
+    let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+    let status = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _locks = (
+                super::blocks::hold_live(),
+                blocks.as_ref().map(|p| p.hold()),
+                pieces.as_ref().map(|p| p.hold()),
+            );
+            held.wait();
+            forked.wait();
+        });
+        held.wait();
+        // SAFETY: the child drops its copy and ends, or its alarm ends it.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // SAFETY: calls with no memory of this process's in them.
+            unsafe {
+                libc::alarm(10);
+                drop(std::ptr::read(&db));
+                libc::_exit(0);
+            }
+        }
+        forked.wait();
+        let mut status = 0;
+        // SAFETY: this test's own child, waited for once.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        status
+    });
+    assert_eq!(status, 0, "the child's end: 14 is its alarm");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The store's writer key, and the proof it lends, are one each: the
 /// compiler refuses a copy, a clone or a default of either, which is
 /// what keeps a table's writer-only state to the one thread that holds
@@ -151,4 +206,149 @@ fn a_reader_takes_a_commit_whole() {
         let reads = reads.load(Relaxed);
         assert!(reads > 1000, "the reader read beside the writer: {reads}");
     });
+}
+
+/// A counted thread's count is given up after everything the thread held,
+/// what its closure captured included, whether it returned or unwound: the
+/// last holder of a store's state tears the store down, and whoever waits
+/// for the count then finds that done. The held thing is parked in its
+/// drop, the moment between the two, and the count read there.
+#[test]
+fn a_thread_gives_its_count_up_after_all_it_held() {
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    struct Held(Sender<()>, Receiver<()>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.send(()).unwrap();
+            let _ = self.1.recv();
+        }
+    }
+    for panics in [false, true] {
+        let life = super::Life::new();
+        let (dropping, at_drop) = channel();
+        let (go, gone) = channel();
+        let held = Held(dropping, gone);
+        let builder = super::thread_named("supdb-held");
+        let h = life
+            .thread(builder, move || {
+                // Captured, and not a local: used by reference alone.
+                let _seen = &held;
+                if panics {
+                    std::panic::panic_any("a test's panic of a thread that holds");
+                }
+            })
+            .unwrap();
+        at_drop
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the thread drops what it held");
+        let counted = life.jobs.load(super::AtomicOrdering::SeqCst);
+        go.send(()).unwrap();
+        assert_eq!(h.join().is_err(), panics);
+        assert_eq!(counted, 1, "panics {panics}: the count while it is dropped");
+        assert_eq!(life.jobs.load(super::AtomicOrdering::SeqCst), 0);
+    }
+}
+
+/// No thread of a store runs once its close or its drop has returned: read
+/// by the store's count of its threads, and by who holds its shared state,
+/// which the one thread that is not counted holds, the trim's. The work is
+/// in flight as the store goes: a seal, the forms' builds, the writer's
+/// builder ahead, held short of its work, or, with no builder to make, the
+/// trim's thread, held short of its end. A handle has no thread of its own.
+#[test]
+fn no_thread_of_a_store_runs_past_its_close_or_its_drop() {
+    use super::{AtomicOrdering::SeqCst, Options, Upkeep, ZPages};
+    use std::sync::atomic::AtomicBool;
+    for (n, (close, zpages)) in [
+        (true, ZPages::Off),
+        (false, ZPages::Off),
+        (true, ZPages::Always),
+        (false, ZPages::Always),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("close {close}, forms {zpages:?}");
+        let d = std::env::temp_dir().join(format!("supdb-next-past-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = Options {
+            publish_in_background: true,
+            upkeep: Upkeep::Background(1),
+            direct_ingest: false,
+            // A builder ahead over a store of any size.
+            scan_cache_ahead_min_blocks: 0,
+            ahead_in_core_scans_div: 0,
+            // The trim's thread made with the store.
+            forms_to_fit: true,
+            zpages,
+            ..Options::default()
+        };
+        let mut db = super::Db::create(&d, opts).unwrap();
+        let batch = |db: &mut super::Db| {
+            for i in 0..4000u32 {
+                db.put(&i.to_be_bytes(), b"a value");
+            }
+            db.commit().unwrap();
+        };
+        batch(&mut db);
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let life = db.shared.life.clone();
+        let held = std::sync::Arc::downgrade(&db.shared);
+        let r = db.reader().unwrap();
+        batch(&mut db);
+        let gate = match zpages {
+            ZPages::Off => &db.shared.ahead_gate,
+            _ => &db.shared.trim_gate,
+        }
+        .clone();
+        let shut = gate.lock().unwrap();
+        for h in [&r, &*db] {
+            h.scan(b"", 100, |_, _| {}).unwrap();
+        }
+        assert!(
+            r.fs().ahead.borrow().is_none(),
+            "{what}: a handle's builder"
+        );
+        // Over forms a scan has no block of its cache for one to build.
+        assert_eq!(
+            db.fs().ahead.borrow().is_some(),
+            zpages == ZPages::Off,
+            "{what}: premise, the writer's builder"
+        );
+        db.seal().unwrap();
+        assert!(life.jobs.load(SeqCst) > 1, "{what}: premise, threads");
+        assert!(
+            db.shared.trim_thread.get().is_some(),
+            "{what}: premise, the trim's thread"
+        );
+        // Let go a while after the store began to go, which is as long as
+        // a store that waits for its threads takes; one that does not is
+        // gone before.
+        let gone = AtomicBool::new(false);
+        let past = std::thread::scope(|s| {
+            let (gone, life, held) = (&gone, &life, &held);
+            let going = s.spawn(move || {
+                if close {
+                    db.close().unwrap();
+                } else {
+                    drop(db);
+                }
+                // The handle's hold of the state alone.
+                let past = (life.jobs.load(SeqCst), held.strong_count());
+                gone.store(true, SeqCst);
+                past
+            });
+            let t = std::time::Instant::now();
+            while !gone.load(SeqCst) && t.elapsed() < std::time::Duration::from_millis(100) {
+                std::thread::yield_now();
+            }
+            drop(shut);
+            going.join().unwrap()
+        });
+        assert_eq!(past, (0, 1), "{what}: threads, and holders of the state");
+        drop(r);
+        assert_eq!(held.strong_count(), 0, "{what}: the state is gone");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
