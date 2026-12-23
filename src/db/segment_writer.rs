@@ -1889,7 +1889,7 @@ pub(super) struct HeldBlocks {
     pub(super) mem: Vec<Vec<u8>>,
     /// The bytes of `mem`.
     pub(super) bytes: usize,
-    /// The segment's path, where its blocks may go to a file beside it.
+    /// The segment's path, until its blocks are given a file beside it.
     pub(super) beside: Option<Box<Path>>,
     pub(super) file: Option<vault::File>,
     /// The bytes on `file`, all ahead of `mem`'s.
@@ -1904,10 +1904,28 @@ impl HeldBlocks {
     pub(super) fn hold(&mut self, block: Vec<u8>) -> Result<()> {
         self.bytes += block.len();
         self.mem.push(block);
-        if self.bytes > HOLD_BLOCKS && self.beside.is_some() {
+        if self.bytes > HOLD_BLOCKS && self.file_made() {
             self.spill()?;
         }
         Ok(())
+    }
+
+    /// Whether the blocks have a file: the one there is, or one made here in
+    /// the segment's directory, under a short name of its own, since the
+    /// segment's may be as long as a name can be. Where none can be made the
+    /// blocks stay in memory, and none is asked for again.
+    #[cold]
+    #[inline(never)]
+    fn file_made(&mut self) -> bool {
+        static SPILLS: AtomicU64 = AtomicU64::new(0);
+        if let Some(seg) = self.beside.take() {
+            let n = SPILLS.fetch_add(1, AtomicOrdering::Relaxed);
+            let name = seg.with_file_name(format!(".blocks-{}-{n}", std::process::id()));
+            self.file = vault::create_rw(&name)
+                .and_then(|f| vault::remove_file(&name).map(|()| f))
+                .ok();
+        }
+        self.file.is_some()
     }
 
     /// What `mem` holds written behind what the file does. One that fails
@@ -1915,24 +1933,7 @@ impl HeldBlocks {
     #[cold]
     #[inline(never)]
     fn spill(&mut self) -> Result<()> {
-        if self.file.is_none() {
-            static SPILLS: AtomicU64 = AtomicU64::new(0);
-            let mut name = self
-                .beside
-                .as_ref()
-                .expect("asked by the caller")
-                .to_path_buf()
-                .into_os_string();
-            name.push(format!(
-                ".{}-{}.blocks",
-                std::process::id(),
-                SPILLS.fetch_add(1, AtomicOrdering::Relaxed)
-            ));
-            let f = vault::create_rw(&name)?;
-            vault::remove_file(&name)?;
-            self.file = Some(f);
-        }
-        let f = self.file.as_ref().expect("made above");
+        let f = self.file.as_ref().expect("asked by the caller");
         let mut at = self.spilled;
         for b in &self.mem {
             f.write_all_at(b, at)?;
