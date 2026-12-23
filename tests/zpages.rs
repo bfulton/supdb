@@ -21720,6 +21720,9 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
     let what = "readers across conversions";
     let (dir, db, model, inject, keys) =
         convert_store("auto-convert-readers", ZStride::Chosen, true);
+    // A price the reads below pay in a few looks: the store's own is past
+    // what they pay before the selector's dwell ends (`until`).
+    inject.set_convert_price(std::time::Duration::from_millis(20));
     let total = db.zpage_counts().file_bytes;
     let model = Arc::new(model);
     let keys = Arc::new(keys);
@@ -21759,13 +21762,22 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
             }
         }));
     }
-    // Looks, a period of the injected clock apart, until `cond` holds or a
-    // minute of the wall has gone.
+    // Looks, a period of the injected clock apart, until `cond` holds or
+    // fifty were made: the four waits' looks stay inside the minute the
+    // selector dwells in the form (`zselect::DWELL_FLOOR`), past which it
+    // tries the other and no conversion starts. A move's rent is paid by
+    // the reads a look finds, so each look waits for its share of them,
+    // however little of the processor the readers get.
     let until = |cond: &dyn Fn(&supdb::db::ZCounts) -> bool| {
-        let t = std::time::Instant::now();
-        while !cond(&db.zpage_counts()) && t.elapsed().as_secs() < 60 {
+        for _ in 0..50 {
+            if cond(&db.zpage_counts()) {
+                return true;
+            }
+            let was = done.load(Ordering::Relaxed);
+            common::wait_past("the readers' reads before a look", was + 511, || {
+                done.load(Ordering::Relaxed)
+            });
             advance_tick(&db, std::time::Duration::from_millis(250));
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         cond(&db.zpage_counts())
     };

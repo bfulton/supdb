@@ -10,7 +10,7 @@
 # rule that names it, or `true`, which deletes them. A branch is deleted
 # when any one of these holds:
 #
-#   (a) its tip is main or an ancestor of main;
+#   (a) its tip is an ancestor of main that main has gone on past;
 #   (b) merging it into main changes nothing: `git merge-tree --write-tree`
 #       exits 0 with main's tree (main is merged by squash, so ancestry
 #       alone misses these);
@@ -18,9 +18,10 @@
 #       or not, and its tip is that request's head sha: the request's
 #       "Restore branch" brings it back.
 #
-# Never deleted: main; a branch that is the head or the base of an open
-# pull request; a branch with a commit past a closed request's head, unless
-# (a) or (b) holds. Main and the branches are read from REMOTE into this
+# Never deleted: main; a branch at main's own tip, which is what a branch
+# just pushed for work to come is; a branch that is the head or the base of
+# an open pull request; a branch with a commit past a closed request's head,
+# unless (a) or (b) holds. Main and the branches are read from REMOTE into this
 # clone (refs/prune/heads/*), and what is merged from this clone's history,
 # so a shallow clone is refused. The requests are read with `gh api`, every
 # page, and a list that cannot be read is refused: a request the run did not
@@ -75,6 +76,8 @@ if [ "${1:-}" = --red ]; then
   # gone on past it.
   g checkout -q -b red/squash && commit squash 1 && commit squash 2
   g checkout -q main && commit squash 2 && commit later 1
+  # Just pushed, at main's tip.
+  g branch red/fresh
   # A closed request's head, unmerged; a closed request's branch pushed
   # past the head it closed at; a branch that shares its name and its tip
   # with a fork's closed request; one with no request; one that conflicts
@@ -86,7 +89,7 @@ if [ "${1:-}" = --red ]; then
   g checkout -q main && g checkout -q -b red/unmerged && commit unmerged 1
   g checkout -q -b red/conflict "$shared" && commit later 2
   g checkout -q main
-  all="main red/ancestor red/closed red/closed-past red/conflict red/fork-named red/moved red/open-base red/open-head red/squash red/unmerged"
+  all="main red/ancestor red/closed red/closed-past red/conflict red/fork-named red/fresh red/moved red/open-base red/open-head red/squash red/unmerged"
   # shellcheck disable=SC2086
   g push -q origin $all
   g checkout -q red/moved && commit moved 1 && g checkout -q main
@@ -171,7 +174,7 @@ if [ "${1:-}" = --red ]; then
   git -C "$d/remote.git" config receive.denyDeletes false
 
   # The run: the three the rules name go; main, the open requests' head and
-  # base, the branch past its closed request's head, the fork's namesake,
+  # base, the one at main's tip, the branch past its closed request's head, the fork's namesake,
   # the unmerged and the conflicting stay; and the one pushed to after it
   # was read stays with the commit that push brought.
   st=0
@@ -180,12 +183,12 @@ if [ "${1:-}" = --red ]; then
   [ "$st" = 0 ] || fail "the run exited $st: $(cat "$d/out")"
   [ "$(said deleted)" = "red/ancestor (a) red/closed (c) red/squash (b) " ] ||
     fail "the run deleted $(said deleted): $(cat "$d/out")"
-  want="main red/closed-past red/conflict red/fork-named red/moved red/open-base red/open-head red/unmerged "
+  want="main red/closed-past red/conflict red/fork-named red/fresh red/moved red/open-base red/open-head red/unmerged "
   [ "$(heads)" = "$want" ] || fail "the run left $(heads), not $want: $(cat "$d/out")"
   [ "$(git ls-remote origin refs/heads/red/moved | cut -f1)" = "$(tip red/moved)" ] ||
     fail "the branch pushed to lost that push"
   grep -q 'red/moved moved from' "$d/out" || fail "the moved branch went unsaid: $(cat "$d/out")"
-  grep -q '3 deleted, 0 refused, 1 moved, 7 kept' "$d/out" ||
+  grep -q '3 deleted, 0 refused, 1 moved, 8 kept' "$d/out" ||
     fail "the run's count: $(cat "$d/out")"
 
   # Again, with nothing left to delete: green, and nothing gone.
@@ -193,7 +196,7 @@ if [ "${1:-}" = --red ]; then
   PRUNE_RED_PULLS="$d/pulls" sh "$self" origin o/r true >"$d/out" 2>&1 || st=$?
   [ "$st" = 0 ] || fail "a second run exited $st: $(cat "$d/out")"
   [ "$(heads)" = "$want" ] || fail "a second run left $(heads)"
-  grep -q '0 deleted, 0 refused, 0 moved, 8 kept' "$d/out" ||
+  grep -q '0 deleted, 0 refused, 0 moved, 9 kept' "$d/out" ||
     fail "a second run's count: $(cat "$d/out")"
   echo "prune red: ok"
   exit 0
@@ -297,11 +300,12 @@ while read -r tip ref <&3; do
   if [ "$name" = main ]; then keep "main" && continue; fi
   open=$(awk -F '\t' -v b="$name" '$1 == "open" && ($2 == b || $5 == b) { print "#" $6; exit }' "$tmp/pulls")
   if [ -n "$open" ]; then keep "the head or the base of open request $open" && continue; fi
+  if [ "$tip" = "$main" ]; then keep "at main's tip, with no commit of its own yet" && continue; fi
   rule=
   st=0
   git merge-base --is-ancestor "$tip" "$main" || st=$?
   case $st in
-    0) rule="(a) its tip is main or an ancestor of main" ;;
+    0) rule="(a) its tip is an ancestor of main" ;;
     1) ;;
     *) echo "prune: whether $name is in main could not be read" >&2 && exit 2 ;;
   esac

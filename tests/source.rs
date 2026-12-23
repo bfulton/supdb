@@ -5872,6 +5872,84 @@ fn a_check_that_stops_running_in_ci_is_seen() {
     assert!(!ci_errors(&files, &longer).is_empty(), "a longer tier");
 }
 
+/// The lines of a shell script that take a flag GNU's tool has and the one
+/// macOS ships has not: `sed -i` with no suffix joined to it, `grep -P`,
+/// `date -d`, `stat -c`, `readlink -f` and `head -n -N`.
+fn gnu_only(sh: &str) -> Vec<&str> {
+    let short = |w: &str, f: char| {
+        let flags = w.strip_prefix('-').filter(|r| !r.starts_with('-'));
+        flags.is_some_and(|r| r.contains(f) && r.chars().all(|c| c.is_ascii_alphabetic()))
+    };
+    let gnu = |l: &&str| {
+        // Quotes, substitutions and separators end a word as a blank does.
+        let words: Vec<&str> = (l.split([' ', '\t', '(', ')', '`', ';', '|', '&', '"', '\'']))
+            .filter(|w| !w.is_empty())
+            .collect();
+        words.iter().enumerate().any(|(i, tool)| {
+            let flag = match tool.rsplit('/').next().unwrap_or(tool) {
+                "sed" => 'i',
+                "grep" => 'P',
+                "date" => 'd',
+                "stat" => 'c',
+                "readlink" => 'f',
+                "head" => {
+                    let n = words.get(i + 1..i + 3).unwrap_or(&[]);
+                    return n.first() == Some(&"-n") && n[1].starts_with('-');
+                }
+                _ => return false,
+            };
+            (words[i + 1..].iter())
+                .take_while(|w| w.starts_with('-') && **w != "--")
+                .any(|w| short(w, flag))
+        })
+    };
+    sh.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter(gnu)
+        .collect()
+}
+
+/// main runs the scripts on macOS too, where a request does not.
+#[test]
+fn no_script_takes_a_flag_only_gnus_tools_have() {
+    for gnu in [
+        "sed -i 's/a/b/' f",
+        "sed -E -i s/a/b/ f",
+        "x=$(grep -oP 'a' f)",
+        "a | /usr/bin/grep -qP b",
+        "date -u -d @0 +%s",
+        "stat -c %s f",
+        "[ -n \"$(readlink -f f)\" ]",
+        "head -n -1 f",
+    ] {
+        assert_eq!(gnu_only(gnu), [gnu]);
+    }
+    for both in [
+        "sed -i.bak s/a/b/ f",
+        "sed -n 's/ -i //p' f",
+        "grep -E -- -P f",
+        "date -u +%d",
+        "head -n 1 f",
+        "# sed -i s/a/b/ f",
+        "readlink f",
+    ] {
+        assert_eq!(gnu_only(both), Vec::<&str>::new(), "{both}");
+    }
+    let mut read = 0;
+    for dir in ["scripts", "bench/scripts"] {
+        for f in std::fs::read_dir(root().join(dir)).expect("the scripts") {
+            let p = f.expect("a script").path();
+            if p.extension().is_some_and(|e| e == "sh") {
+                let sh = std::fs::read_to_string(&p).expect("a script reads");
+                assert_eq!(gnu_only(&sh), Vec::<&str>::new(), "{}", p.display());
+                read += 1;
+            }
+        }
+    }
+    assert!(read > 30, "{read} scripts read");
+}
+
 /// The oldest Rust the crate builds with, as a reader of the usage guide
 /// is told it.
 #[test]

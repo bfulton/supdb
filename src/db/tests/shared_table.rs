@@ -955,12 +955,14 @@ fn two_writers_inserting_at_once_leave_the_length_past_both() {
 /// minute.
 /// Under qemu-user and the cover and tsan groups' instrumentation the
 /// outcome is not asked for (`supdb_emulated`, `supdb_cover`,
-/// `supdb_tsan`), and the rounds still run.
+/// `supdb_tsan`), and one run is all there is to do.
 #[test]
 fn two_writers_inserting_at_once_without_the_fence_can_leave_the_length_short() {
     let _alone = crate::db::spin_alone();
+    let asked = !cfg!(any(supdb_emulated, supdb_cover, supdb_tsan));
+    let runs = if asked { 200 } else { 1 };
     let (mut ran, mut missed) = (0, 0);
-    while missed == 0 && ran < 200 * 200_000 {
+    while missed == 0 && ran < runs * 200_000 {
         missed += advance_rounds(200_000, true);
         ran += 200_000;
     }

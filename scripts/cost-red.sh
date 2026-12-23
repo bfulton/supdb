@@ -41,6 +41,8 @@
 #      types, green under the bound and red past it, and no function of
 #      another name, whether it names them by the function's name or as
 #      `<path> (over the engine)`, the comparator's key.
+#      A function renamed is held to what it gained over its old name, and a
+#      new one that is no other's rename to all of its count.
 #      A `+` line's gain is allowed once: green up to it, red past it, red
 #      where the base's list has the line too, in the probes it names alone;
 #      two on one function add up, and one that names no probe or no gain is
@@ -483,6 +485,28 @@ was=$hot
 hot="$R/fx/hot.txt"
 was="$R/fx/was.txt"
 printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
+# A function renamed: one of a type gone and one new are one function, held to
+# the difference of their counts. A gain past the slack is red still, and so
+# is a new one where two went, where two came, where none went, and where the
+# one that went is another type's.
+printf '%s\n' 'supdb::db::Reader::read_all' >"$hot"
+all() { row 4,000,000 'supdb::db::Reader::read_all'; }
+fell='<supdb::bytes::MmapBytes>::open'
+{ all; row 395,200 "$fell"; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/base"
+{ all; row 395,200 "${fell}_store"; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/a60"
+{ all; row 397,000 "${fell}_store"; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/a61"
+{ all; row 395,200 "${fell}_store"; } >"$R/fx/a62"
+{ all; row 395,200 "$fell"; row 7,000 "${fell}_store"; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/a63"
+{ all; row 200,000 "${fell}_store"; row 195,200 "${fell}_file"; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/a64"
+{ all; row 395,200 '<supdb::blob::Blob>::open_store'; row 7,000 '<supdb::bytes::MmapBytes>::advise'; } >"$R/fx/a65"
+for m in toggle whole; do
+    [ "$(diffs a60 $m "$OWN")" = 0 ] && grep -q 'renamed: supdb::bytes::MmapBytes::open is supdb::bytes::MmapBytes::open_store, +0.000' "$R/fx/a60.out" ||
+        fail "A: $m: a function renamed was red, or not said to be: $(cat "$R/fx/a60.out")"
+    for f in a61 a62 a63 a64 a65; do
+        [ "$(diffs $f $m "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*open_store ' "$R/fx/$f.out" ||
+            fail "A: $m: $f, a new function that is no other renamed, was not red: $(cat "$R/fx/$f.out")"
+    done
+done
 # A listing cut short of its program total: callgrind_annotate's default
 # threshold leaves out the functions under it, and a cost added to one of
 # them would read as nothing on both sides.
