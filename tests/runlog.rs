@@ -2558,6 +2558,60 @@ fn a_run_of_one_synced_commit_whose_note_is_damaged_is_refused() {
     }
 }
 
+/// The log's first page, once it says a sync covered a run, says it until
+/// the file is done with: the run's note damaged, the open refuses, with
+/// the directory as found, where the page's header was laid again after --
+/// by a commit no sync covered, whose frames a power cut then took, and by
+/// the end of the same `sync` in a store that had been reopened.
+#[test]
+fn a_synced_run_is_named_by_the_log_past_the_next_write_of_its_header() {
+    for committed_after in [true, false] {
+        let d = scratch(&format!("noteless-named-{committed_after}"));
+        let mut db = Db::create(&d, torn(buffered())).unwrap();
+        ordered_batch(&mut db, 0);
+        db.close().unwrap();
+        let mut db = Db::open(&d, torn(buffered())).unwrap();
+        db.hold_seal_durable(true);
+        ordered_batch(&mut db, 1);
+        let runs = begun_runs(&d);
+        assert_eq!(runs.len(), 1, "premise: one run");
+        db.seal().unwrap();
+        assert_eq!(db.runs_unsynced(), (None, 1), "premise: closed unsynced");
+        db.sync().unwrap();
+        let log = db.wal_durable().0;
+        let headers = std::fs::metadata(&log).unwrap().len();
+        if committed_after {
+            db.put(b"a", b"unsynced");
+            db.commit().unwrap();
+            assert!(db.wal_unsynced(), "premise: no sync covered it");
+        }
+        db.crash();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_len(headers)
+            .unwrap();
+        let id = runs[0]
+            .strip_prefix("direct-")
+            .and_then(|n| n.strip_suffix(".tmp"))
+            .and_then(|n| n.parse().ok())
+            .expect("a run's name");
+        note_lost(&d, id);
+        let before = files_of(&d);
+        let e = match Db::open(&d, inline(buffered())) {
+            Ok(db) => panic!(
+                "committed after {committed_after}: opened, the synced batch held {}",
+                holds(&db, 1)
+            ),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("a durable commit is missing"), "{e}");
+        assert!(files_of(&d) == before, "the refusal changed the directory");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A run with no note whose markers name a sync had its note on the
 /// device, which has lost it since: the open refuses, and leaves the
 /// directory as it found it.
