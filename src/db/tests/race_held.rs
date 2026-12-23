@@ -544,6 +544,10 @@ fn a_prefetching_scan_asks_for_what_it_walks() {
     let about = |got: u64, want: u64| (want..=want + 16).contains(&got);
     let got = asked(&db, 0, 10);
     assert!(about(got, 10), "{got} values asked for ten");
+    // One partition holds the walk, and those ahead of it are left alone.
+    db.r.fs().asked_segs.set(0);
+    asked(&db, 0, 10);
+    assert_eq!(db.r.fs().asked_segs.get(), 1, "of {parts} partitions");
     let got = asked(&db, 0, first + 10);
     assert!(about(got, first as u64 + 10), "{got} over a fence");
     let got = asked(&db, 5980, 100);
@@ -584,10 +588,26 @@ fn a_prefetching_scan_asks_for_what_it_walks() {
         page_of(db.r.state().mean_key_bytes, 1)
     };
     assert!(window < SCAN_REST, "the premise: values make the window");
-    let walks = || h.own().scans.load(AtomicOrdering::Relaxed) as usize;
-    let before = walks();
+    let counts = || {
+        let s = h.own();
+        [&s.scans, &s.blockpath, &s.tried].map(|c| c.load(AtomicOrdering::Relaxed))
+    };
+    let (before, asks) = (counts(), h.fs().asks.get());
     assert!(scan(0, usize::MAX) == want, "a scan of the whole store");
-    assert_eq!(walks() - before, want.len() / window + 1, "its walks");
+    let walks = h.fs().asks.get() - asks;
+    assert_eq!(walks as usize, want.len() / window + 1, "its walks");
+    let one = std::array::from_fn(|i| counts()[i] - before[i]);
+    assert_eq!(one, [1, 1, 1], "counted as one scan");
+    // And the writer's own, which says each of its scans.
+    let said = |db: &Db| {
+        let _in = db.r.entered();
+        let sh = &db.shared;
+        let life = sh.scans_life.load(AtomicOrdering::Relaxed);
+        (db.r.state().scans.load(AtomicOrdering::Relaxed), life)
+    };
+    let was = said(&db);
+    assert_eq!(db.scan(b"", usize::MAX, |_, _| {}).unwrap(), want.len());
+    assert_eq!(said(&db), (was.0 + 1, was.1 + 1), "the writer's, one scan");
     assert!(
         scan(0, window + 1) == want[..window + 1],
         "one past a window"

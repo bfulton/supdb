@@ -3477,7 +3477,13 @@ impl Reader {
             end = [end, seg.raw().key_at(at)].into_iter().flatten().min();
         }
         let mut asked = 0;
-        for seg in &segs[first..] {
+        // The partitions the walk reaches, and every piece.
+        let ahead = segs[first..np]
+            .iter()
+            .take_while(|s| end.is_none_or(|e| s.lo.as_slice() < e));
+        for seg in ahead.chain(&segs[np..]) {
+            #[cfg(debug_assertions)]
+            self.fs().asked_segs.set(self.fs().asked_segs.get() + 1);
             let raw = seg.raw();
             let n = end.map_or(seg.blob.keys(), |e| raw.seek(e)) - raw.seek(from);
             if n > 0 {
@@ -3485,14 +3491,19 @@ impl Reader {
             }
         }
         #[cfg(debug_assertions)]
-        self.fs().asked.set(self.fs().asked.get() + asked);
+        {
+            let fs = self.fs();
+            fs.asked.set(fs.asked.get() + asked);
+            fs.asks.set(fs.asks.get() + 1);
+        }
         asked
     }
 
     /// A scan of more than a window of the asks, over the one state and at
     /// the one commit this read pinned, `window` keys at a time: each walk
     /// asks for its own values as it starts, at the first key after the last
-    /// the walk before it gave.
+    /// the walk before it gave; an error where a full one gave none. The
+    /// walks are one scan to whoever counts them.
     fn scan_windows(
         &self,
         from: &[u8],
@@ -3503,21 +3514,44 @@ impl Reader {
         let mut seen = 0usize;
         let mut next: Vec<u8> = from.to_vec();
         let mut last: Vec<u8> = Vec::new();
+        let own = (self.counted && self.slot.is_some()).then(|| self.own());
+        let counts = || {
+            let (tick, s) = (self.fs().scan_tick.get(), self.slot.map(|_| self.own()));
+            (tick, s.map(|s| s.hit.load(AtomicOrdering::Relaxed)))
+        };
         loop {
             let want = (limit - seen).min(window);
+            let mut handed = false;
+            let before = counts();
             // Each walk advised by the scan's whole span, as the scan in
             // one walk is.
             self.prefetch_walk(&next, want);
             let n = self.scan_walked::<_, false>(&next, want, limit, |k, v| {
+                handed = true;
                 if last.as_slice() != k {
                     last.clear();
                     last.extend_from_slice(k);
                 }
                 f(k, v)
             })?;
+            if seen > 0 {
+                let after = counts();
+                let blocks = after.0 != before.0;
+                if blocks {
+                    self.uncount_scan(after.1 != before.1);
+                }
+                if let Some(s) = own {
+                    s.scans.fetch_sub(1, AtomicOrdering::Relaxed);
+                    s.blockpath
+                        .fetch_sub(u64::from(blocks), AtomicOrdering::Relaxed);
+                }
+            }
             seen += n;
             if n < want || seen >= limit {
                 return Ok(seen);
+            }
+            if !handed {
+                return Err(page_of_no_values());
             }
             // The least key above the last: the last with a zero after it.
             next.clear();
