@@ -9244,13 +9244,13 @@ fn the_block_cache_is_budgeted_from_the_machines_memory() {
 }
 
 /// The block cache's own budget is an eighth of the memory stated
-/// (`Options::memory_budget`), and a budget at the least statement too: an
-/// eighth that came to nothing read as no budget at all. The largest is
-/// what a signed count holds, which the store's rooms are taken in.
+/// (`Options::memory_budget`), at the least an open takes and at the most:
+/// the largest is what a signed count holds, which the store's rooms are
+/// taken in.
 #[test]
 fn the_least_and_the_most_memory_stated_budget_the_block_cache() {
     let most = i64::MAX as usize / 8;
-    for (stated, budget) in [(0, 1), (7, 1), (1 << 20, 1 << 17), (u64::MAX, most)] {
+    for (stated, budget) in [(16 << 20, 2 << 20), (u64::MAX, most)] {
         let dir = scratch("stated-cache");
         let db = Db::create(
             &dir,

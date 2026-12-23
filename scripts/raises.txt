@@ -548,7 +548,6 @@ tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	200	216	ea
 tests/data/couplings.txt	src/db/vault.rs kind of form file test	10	12	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	62	72	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/cost-entries.txt	Db::forms_not_made	0	1	a test seam (testing) that counts the forms the upkeep could not make, read by tests/durable.rs, at no key, entry, block or step of an operation
-tests/data/door.txt	thread src/db.rs *	110	112	the threads of the store that panicked or were refused: the drop, a builder's join and the upkeep's return each ask whether this thread is unwinding already, the segment work past its own panic parks until the writer closes the channel, and one builder names each of the store's threads and lets a test have it refused
 tests/data/cost-entries.txt	Db::near_listed	0	1	a test seam (testing) that counts the segments listed for the next point read to put back, read by tests/zpages.rs, at no key, entry, block or step of an operation
 tests/data/door.txt	allow src/db/zfile.rs major_faults_of	0	1	the one getrusage both counts of faults, a thread's and the process's, are read by; the row of thread_major_faults, which read it before, is gone
 tests/data/door.txt	cfgout src/db/zfile.rs major_faults_of	0	1	not Linux: no count of faults, for the thread's and the process's alike

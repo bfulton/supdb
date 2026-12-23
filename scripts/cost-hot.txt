@@ -410,3 +410,7 @@ scan_at_probe::scans
 # taken back or moved alone, the calls for advice among them, none gave the
 # registers back.
 +work: supdb::db::Reader::scan 3.4
+# A landing opens its segments advised as the store opens them and is asked
+# nothing at the publish, where it compared the phase each was opened under:
+# the look moves from the publish, which fell by more, to the open.
++land: supdb::db::Maint::land_readable 0.0014

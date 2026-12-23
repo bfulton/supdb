@@ -1099,13 +1099,13 @@ pub(super) struct Shared {
     /// commit and cleared by the first read through the writer or a
     /// handle (`Reader::note_read`).
     pub(super) write_quiet: std::sync::atomic::AtomicBool,
-    /// Blocks materialised, by a handle the caller made and by the
-    /// engine's own. These were added to size what sharing the block
     /// The writer's commits that found a read since the commit before
     /// (`Db::note_read_mode`), by the writer alone. `write_quiet` is of the
     /// last two commits, and a reader slower than they come reads between
     /// two of many.
     pub(super) commits_read: AtomicU64,
+    /// Blocks materialised, by a handle the caller made and by the
+    /// engine's own. These were added to size what sharing the block
     /// tables between handles would be worth, the last structure thought
     /// to be built per handle, and the answer is nothing: over a pass at
     /// a hundred thousand keys a caller's handles materialise none at
@@ -2388,8 +2388,6 @@ impl Shared {
         }
     }
 
-    /// The bytes the callers' handles hold in built blocks, summed over
-    /// their slots.
     /// Whether a caller's handle holds a snapshot: its reads are of a table
     /// that may take no more commits, and are said once a commit, so the
     /// writer finds none of them (`Reader::note_read`).
@@ -2398,6 +2396,8 @@ impl Shared {
         (ENGINE_SLOTS..n).any(|s| self.write_counts[s].snapshot.load(AtomicOrdering::Relaxed))
     }
 
+    /// The bytes the callers' handles hold in built blocks, summed over
+    /// their slots.
     pub(super) fn handles_bytes(&self) -> usize {
         let n = self.slots_claimed.load(AtomicOrdering::Relaxed);
         (ENGINE_SLOTS..n)
