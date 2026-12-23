@@ -177,7 +177,7 @@ impl Reader {
         let budget = if self.opts.scan_cache_bytes > 0 {
             self.opts.scan_cache_bytes as u64
         } else {
-            self.shared.auto_cache_bytes as u64
+            self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed) as u64
         };
         if budget == 0 {
             return false;
@@ -896,14 +896,18 @@ impl Db {
         if ahead == 0 {
             return (ahead, true);
         }
-        // The open's figure, or the live table's top where the room gave
+        // The limit's figure, or the live table's top where the room gave
         // it one and that is less: the figure was taken when the others
         // were small, and beside a room in reach a second frozen table,
         // with its copy, is a fourth the room never counted. The writer
         // then waits for the front's landing, as it does by the bytes
         // (`land_seal`), and a landing that fails wakes it as any does
         // (`Shared::room_wakers`).
-        let allowed = self.shared.frozen_bytes.min(st.mem.charge.top() as u64);
+        let allowed = self
+            .shared
+            .frozen_bytes
+            .load(AtomicOrdering::Relaxed)
+            .min(st.mem.charge.top() as u64);
         (ahead, Db::frozen_held(st) <= allowed)
     }
 
@@ -1191,12 +1195,15 @@ impl Db {
 
     /// A test's: the bytes `Options::frozen_bytes` is held against as the
     /// store stands, the frozen tables' with the live table's, and the
-    /// bound as the open resolved it.
+    /// bound as resolved against the memory limit last read.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_bytes_held(&self) -> (u64, u64) {
         let _op = self.op();
-        (Db::frozen_held(self.state()), self.shared.frozen_bytes)
+        (
+            Db::frozen_held(self.state()),
+            self.shared.frozen_bytes.load(AtomicOrdering::Relaxed),
+        )
     }
 
     /// A test's: `hold_seal_landing(false)` after `after`, from a thread

@@ -1332,6 +1332,9 @@ pub(super) struct Maint {
     /// at the last model reading, for the rate.
     pub(super) zsel: zselect::ZSelect,
     pub(super) z_auto: bool,
+    /// When a store with no controller last read its memory limit
+    /// (`Maint::limit_look`).
+    pub(super) limit_looked: Option<std::time::Instant>,
     pub(super) z_trace: bool,
     /// A line on stderr at every merge's start and landing, on the
     /// monotonic clock the suite's lag marks print (`SUPDB_MERGE_TRACE`):

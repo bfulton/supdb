@@ -4586,6 +4586,43 @@ impl Maint {
         })
     }
 
+    /// The memory limit of a reading, the seam's where a test has set one,
+    /// followed where it is not the one the store is sized by
+    /// (`Db::limit_moved`).
+    fn limit_note(&self, platform: Option<&zselect::Budget>) {
+        let limit = self
+            .opts
+            .inject()
+            .and_then(|i| i.room())
+            .flatten()
+            .map(|(limit, ..)| limit)
+            .or(platform.map(|b| b.limit));
+        if let Some(limit) = limit {
+            if limit != self.shared.mem_limit.load(AtomicOrdering::Relaxed) {
+                Db::limit_moved(&self.opts, &self.shared, limit);
+            }
+        }
+    }
+
+    /// The limit's look of a store whose form is not the controller's to
+    /// choose, and which has no tick: at a landing, once a second at most,
+    /// a reading being half a dozen small files.
+    pub(super) fn limit_look(&mut self) {
+        if self.z_auto || self.opts.memory_budget.is_some() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .limit_looked
+            .is_some_and(|t| now.duration_since(t) < zselect::S1_PERIOD)
+        {
+            return;
+        }
+        self.limit_looked = Some(now);
+        let platform = self.opts.platform_budget(zfile::Usage::Left);
+        self.limit_note(platform.as_ref());
+    }
+
     /// The model's reading (S1): the cache budget from the injection or the
     /// platform, the group's refaults a second over the tick, and the raw
     /// form's predicted faults a read over the partitions' footprint. None
@@ -4596,6 +4633,7 @@ impl Maint {
         if let Some(b) = &platform {
             self.z_anon_note(b.anon);
         }
+        self.limit_note(platform.as_ref());
         let budget = inject
             .as_ref()
             .and_then(|i| i.budget())

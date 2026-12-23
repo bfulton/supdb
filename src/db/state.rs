@@ -1239,22 +1239,26 @@ pub(super) struct Shared {
     /// Loom's under `cfg(loom)` (`crate::sync`), for the model of a look
     /// beside a publish (`look_stands`).
     pub(super) upkeep_lives: crate::sync::AtomicU64,
-    /// `Options::upkeep_keep_bytes` as resolved at open: the bytes the
+    /// The memory limit the three quantities under it were last resolved
+    /// against, `u64::MAX` for none read: the open's, then the one the
+    /// controller's look finds in its place, or a landing's (`Db::limit_moved`).
+    pub(super) mem_limit: AtomicU64,
+    /// `Options::upkeep_keep_bytes` as resolved against `mem_limit`: the bytes the
     /// tables kept for the upkeep's look may take, `u64::MAX` where
     /// nothing bounds them but the count.
-    pub(super) keep_bytes: u64,
-    /// `Options::frozen_bytes` as resolved at open: the bytes the frozen
+    pub(super) keep_bytes: AtomicU64,
+    /// `Options::frozen_bytes` as resolved against `mem_limit`: the bytes the frozen
     /// tables may take before a freeze waits for a landing, more than any
     /// tables hold where nothing bounds them but the count.
-    pub(super) frozen_bytes: u64,
+    pub(super) frozen_bytes: AtomicU64,
     /// The seal's divisor as the open made it (`Reader::seal_threshold`):
     /// `DATA_PER_FILE.0` times `4 * l0_trigger`, which the data's bytes
     /// times `DATA_PER_FILE.1` is divided by for the growth. Made once, so
     /// a commit's threshold divides once.
     pub(super) seal_div: u64,
-    /// The block cache's automatic budget as resolved at open
+    /// The block cache's automatic budget as resolved against `mem_limit`
     /// (`Options::scan_cache_auto`), zero for none.
-    pub(super) auto_cache_bytes: usize,
+    pub(super) auto_cache_bytes: AtomicUsize,
     /// The bytes of every handle's block tables' per-block vectors
     /// (`TableCharge`), which a caller's handle claimed past the cache's
     /// budget does not add to (`Reader::tables_refused`).

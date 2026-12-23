@@ -10302,6 +10302,95 @@ fn the_crossing_asks_for_the_raw_pages_of_a_cold_partition_with_no_form_file() {
     }
 }
 
+/// A memory limit that comes down while the store runs is followed by what
+/// the store sizes by it: the block cache's own budget, with what a handle
+/// had grown past it, the frozen tables' bound and a table's top. The
+/// controller's look reads it, and in a store with no controller a landing.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_memory_limit_that_comes_down_is_followed() {
+    const MB: u64 = 1 << 20;
+    for controller in [true, false] {
+        let what = format!("controller {controller}");
+        let set = |o: &mut Options| {
+            o.scan_block_cache = true;
+            o.scan_cache_ahead = false;
+        };
+        let (dir, mut db, mut model, inject) = if controller {
+            let (dir, db, model, inject, _) = land_store_with("limit-moved", 50, set);
+            (dir, db, model, inject)
+        } else {
+            let dir = scratch("limit-moved-off");
+            let inject = std::sync::Arc::new(supdb::ZInject::new());
+            let mut o = Options {
+                zpages: ZPages::Off,
+                zpages_inject: Some(inject.clone()),
+                ..off()
+            };
+            set(&mut o);
+            let mut db = Db::create(&dir, o).unwrap();
+            let model = ordered_load(&mut db, 5_000, 0x4A9);
+            (dir, db, model, inject)
+        };
+        let mut n = 0u32;
+        // The store's own work with a landing in it, past the second the
+        // landings leave between two readings.
+        let mut step = |db: &mut Db, model: &mut Model| {
+            if controller {
+                wait_secs(db, 2, 1);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1_050));
+            }
+            let (k, v) = (format!("limit-{n:04}").into_bytes(), vec![b'l'; 64]);
+            n += 1;
+            db.append(&k, &v);
+            model.insert(k, vec![v]);
+            db.flush().unwrap();
+            db.settle().unwrap();
+        };
+        let sized = |db: &Db| {
+            let top = db
+                .memory_census()
+                .iter()
+                .find(|(k, _)| *k == "room_top")
+                .map_or(u64::MAX, |(_, v)| *v);
+            (db.auto_cache_bytes() as u64, db.frozen_bytes_held().1, top)
+        };
+        let (cache, frozen, _) = sized(&db);
+        assert!(cache > 128 * MB && frozen > 128 * MB, "{what}: the open's");
+        inject.set_room(1024 * MB, 0, 0);
+        step(&mut db, &mut model);
+        let (cache, frozen, top) = sized(&db);
+        assert_eq!((cache, frozen), (128 * MB, 128 * MB), "{what}");
+        assert!(top <= 1024 * MB / 3, "{what}: a table's top is {top}");
+
+        // A handle whose cache passes the budget grows into the room there
+        // is, and is back at the budget once that has come down.
+        inject.set_budget(1 << 40);
+        inject.set_room(8 << 10, 0, 0);
+        step(&mut db, &mut model);
+        assert_eq!(sized(&db).0, 1 << 10, "{what}");
+        let keys: Vec<Vec<u8>> = model.keys().step_by(97).cloned().collect();
+        for k in &keys {
+            db.append(k, b"over");
+            model.get_mut(k).unwrap().push(b"over".to_vec());
+        }
+        db.commit().unwrap();
+        check_scan(&db, &model, &what);
+        assert!(
+            db.cache_place(1 << 40).3 > 1 << 10,
+            "{what}: the handle grew: {:?}",
+            db.cache_place(1 << 40)
+        );
+        inject.set_room(4 << 10, 0, 0);
+        step(&mut db, &mut model);
+        assert_eq!(db.cache_place(1 << 40).3, 512, "{what}: the handle's");
+        check(&db, &model, &keys, &what);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The crossing asks the kernel for no more than the budget holds
 /// (`Maint::z_cross`): of partitions whose records are out of the cache, the
 /// raw pages of as many as fit it, one where it is under any; and of

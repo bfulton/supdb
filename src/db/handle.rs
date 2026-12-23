@@ -739,6 +739,9 @@ pub(super) struct FormsState {
     /// has: a handle's own, since each handle's cache is its own and the
     /// room is read with every cache in it.
     pub(super) auto_grown: std::cell::Cell<usize>,
+    /// The store's own budget `auto_grown` was grown from: one under it is
+    /// a memory limit come down (`Reader::auto_shrunk`).
+    pub(super) auto_own: std::cell::Cell<usize>,
     /// Whether `auto_grown` is a grant of the raw records' place
     /// (`Options::scan_cache_copies_fit`), and the budget from before the
     /// grant, which a point read come near returns it to
@@ -965,6 +968,7 @@ impl FormsState {
             forms_off: std::cell::Cell::new(false),
             cache_bound: std::cell::Cell::new(false),
             auto_grown: std::cell::Cell::new(0),
+            auto_own: std::cell::Cell::new(0),
             auto_credit: std::cell::Cell::new(false),
             auto_base: std::cell::Cell::new(0),
             credit_looked: std::cell::Cell::new(None),

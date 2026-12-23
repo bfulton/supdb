@@ -1156,6 +1156,7 @@ impl Maint {
                 sel
             },
             z_auto,
+            limit_looked: None,
             z_trace: switch!("SUPDB_ZPAGES_TRACE"),
             merge_trace: switch!("SUPDB_MERGE_TRACE"),
             plan_marks: [0.0; 4],
@@ -2279,6 +2280,9 @@ impl Maint {
         landed: Option<&std::sync::Arc<MemTable>>,
         fresh: Option<std::sync::Arc<MemTable>>,
     ) {
+        if landed.is_some() {
+            self.limit_look();
+        }
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap
