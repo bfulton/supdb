@@ -1327,7 +1327,7 @@ macro_rules! emit_record {
                     crate::index::each_value(run, e, &mut |v| $f($k, v)).map_err(corrupt)?;
                 }
                 None => {
-                    $self.with_extent_apart(*e, |run| {
+                    $self.with_extent(*e, |run| {
                         crate::index::each_value(run, e, &mut |v| $f($k, v)).map_err(corrupt)
                     })?;
                 }
@@ -2517,43 +2517,7 @@ impl<B: Bytes> Blob<B> {
         self.with_extent(e, f)
     }
 
-    /// The bytes of one extent of a block: here for a plain block of a source
-    /// that lends, which is most of them, and out of line for the rest.
-    #[inline]
     fn with_extent<R>(&self, e: Ext, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
-        if e.is_inline() {
-            return Err(corrupt("inline run read without its record"));
-        }
-        let loc = self.loc_of(e.block)?;
-        if loc.is_plain() {
-            let (c0, c1) = chunk_span(&loc, &e);
-            if let Some(raw) = self.src.slice_at(block_at(&loc, c0), c1 - c0) {
-                return f(self.plain_run(&e, loc, raw, c0)?);
-            }
-        }
-        self.with_extent_apart(e, f)
-    }
-
-    /// The run `e` names in a plain block, whose bytes `raw` holds from `c0`
-    /// on, verified.
-    #[inline(always)]
-    fn plain_run<'b>(&self, e: &Ext, loc: BlockLoc, raw: &'b [u8], c0: usize) -> Result<&'b [u8]> {
-        let (a, b) = (
-            e.off as usize,
-            (e.off as usize).saturating_add(e.len as usize),
-        );
-        if a < c0 || b > c0 + raw.len() {
-            return Err(corrupt("extent runs past its block"));
-        }
-        self.verify(e.block, loc, raw, c0, a, b)?;
-        Ok(&raw[a - c0..b - c0])
-    }
-
-    /// `with_extent` for a block that is compressed, or a source that lends
-    /// none. Never inlined: a walk whose loop held this frame paid for it at
-    /// every record (`scripts/cost.sh`).
-    #[inline(never)]
-    fn with_extent_apart<R>(&self, e: Ext, f: impl FnOnce(&[u8]) -> Result<R>) -> Result<R> {
         if e.is_inline() {
             return Err(corrupt("inline run read without its record"));
         }
@@ -2575,7 +2539,11 @@ impl<B: Bytes> Blob<B> {
                 None => self.fetch(block_at(&loc, c0), c1 - c0, &mut fetched)?,
             };
             if loc.is_plain() {
-                return f(self.plain_run(&e, loc, raw, c0)?);
+                if a < c0 || b > c0 + raw.len() {
+                    return Err(corrupt("extent runs past its block"));
+                }
+                self.verify(e.block, loc, raw, c0, a, b)?;
+                return f(&raw[a - c0..b - c0]);
             }
             let un = loc.uncompressed as usize;
             // The decode buffer is sized by the table's uncompressed length,
