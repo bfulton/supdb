@@ -1426,6 +1426,7 @@ fn power_arm() {
 
 /// Whether a seed holds its log in the process with frames, whose drop
 /// keeps every commit held.
+#[cfg(target_os = "linux")]
 fn held_with_frames(c: &Cfg) -> bool {
     matches!(c.sync, SyncPolicy::Explicit) && c.held_frames
 }
