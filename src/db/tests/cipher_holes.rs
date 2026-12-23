@@ -519,12 +519,12 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         assert_eq!(applied, 1, "due {due}");
         std::fs::remove_file(&real).unwrap();
     }
-    // One the walk keeps nothing of leaves what came before it to be followed.
-    let before = After {
+    // One with no record, whole, where none is due leaves nothing to be
+    // followed.
+    let mut link = Some(After {
         link: [7; vault::TAG_LEN],
         linked: false,
-    };
-    let mut link = Some(before);
+    });
     let bare = &old(5, 10)[..WAL_SEALED_LEN_V2];
     let path = held.dir().join("wal-00000005");
     Wal::replay_view(
@@ -539,10 +539,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         |next, _| Ok(next),
     )
     .unwrap();
-    assert!(
-        link.is_some_and(|l| l.link == before.link && !l.linked),
-        "what came before a file of no record"
-    );
+    assert!(link.is_none(), "held to a file with no record");
     // As the slot leaves it for the file it hands on to.
     let mut link = None;
     Wal::link_from_slot(Some((4, [7; vault::TAG_LEN])), None, 4, &mut link).unwrap();
