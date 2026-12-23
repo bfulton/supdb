@@ -626,6 +626,65 @@ fn a_form_built_before_its_segments_envelope_is_written_after_it() {
     }
 }
 
+/// A form file owed to its segment's persist whose envelope fails there:
+/// a failed sync is the store's to keep, as it is where a build's own
+/// thread meets one, and any other failure leaves the form unwritten and
+/// the store as it was. Neither leaves the envelope's temp name.
+#[test]
+fn an_owed_forms_failed_sync_is_kept_and_a_failed_write_is_not() {
+    for (fails, kept) in [(1, true), (2, false)] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-cipher-owed-fails-{fails}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(7)),
+            partition_bytes: Some(64 << 20),
+            zpages: ZPages::Always,
+            zpages_min_bytes: 0,
+            zpages_eager: true,
+            scan_block_cache: false,
+            one_file: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let gate = vault::tests::gate_persists(&dir);
+        for j in 0..20_000u32 {
+            let i = (j * 7919) % 20_000;
+            db.append(format!("k{i:08}").as_bytes(), &[b'v'; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let v = vault::under(&db.dir).expect("a store under a cipher");
+        crate::bytes::wait_for("a form owed to what the gate holds", || {
+            v.counts.forms_owed.load(AtomicOrdering::Relaxed) > 0
+        });
+        v.fail_form.store(fails, AtomicOrdering::SeqCst);
+        drop(gate);
+        let answers = [db.settle(), db.sync(), db.commit(), db.flush()];
+        assert_eq!(
+            v.fail_form.load(AtomicOrdering::SeqCst),
+            0,
+            "the premise: the envelope failed"
+        );
+        assert_eq!(v.counts.forms_paid.load(AtomicOrdering::Relaxed), 0);
+        for a in answers {
+            assert_eq!(a.is_err(), kept, "fails {fails}: {a:?}");
+        }
+        drop(v);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "fails {fails}: {left:?}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A merge gives each output its envelope where the output is
 /// finished, on the merge's own thread, and the write is a wait that
 /// holds nothing of the merge's inputs (`MergeRest::unheld`): the cache

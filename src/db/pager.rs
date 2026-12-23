@@ -3503,8 +3503,19 @@ pub(crate) mod secret {
     }
 
     /// A piece for `layout`, zeroed.
+    #[cfg(test)]
+    thread_local! {
+        /// A test's: this thread's next piece is refused, as a mapping for
+        /// it is where the process has no more to make.
+        pub(crate) static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     fn alloc(layout: Layout) -> Result<NonNull<u8>> {
         let Some(c) = class(layout) else {
+        #[cfg(test)]
+        if REFUSED.take() {
+            return Err(Error::from_raw_os_error(libc::ENOMEM));
+        }
             let len = layout.size().div_ceil(page()) * page();
             return Ok(NonNull::new(map(len)?).expect("a mapping is not at null"));
         };
