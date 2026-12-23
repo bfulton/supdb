@@ -1080,14 +1080,16 @@ pub struct Db {
     /// its durable landing's manifest covers them.
     pub(super) closed_wals: Vec<PathBuf>,
     /// The files size rotations closed with frames the policy had not
-    /// synced (`rotate_wal`): synced by the first sync by policy after
-    /// them, ahead of the live file, unless a landing retires them first.
+    /// synced (`rotate_wal`), which is all that ever puts one here: an open
+    /// leaves none, having synced what it replayed. Synced by the first
+    /// sync by policy after them, ahead of the live file, unless a landing
+    /// retires them first.
     pub(super) loose_wals: Vec<PathBuf>,
     /// The description each loose file of this process's was written
     /// through, kept to its sync (`sync_wal`): a writeback error recorded
     /// on the file is told once to the descriptions open then, and one
-    /// opened after the last of them closed may be told nothing. Files a
-    /// previous process left (the open's) have none, and are opened.
+    /// opened after the last of them closed may be told nothing. One whose
+    /// description could not be kept, the process out of them, is opened.
     pub(super) loose_wal_files: Vec<(PathBuf, vault::File)>,
     /// The runs of ordered ingest that closed with commits no sync had
     /// covered (`LooseRun`), oldest first: synced by the first sync by
@@ -1252,14 +1254,14 @@ pub struct Db {
     /// with no run open.
     pub(super) run_fault_open: u8,
     /// A rotated WAL whose directory entry has not been made durable: owed
-    /// by a loose rotation to the first sync by policy, so nothing is
+    /// by a loose rotation, and by nothing an open found, to the first sync
+    /// by policy, so nothing is
     /// acknowledged into a file a crash could lose the name of
     /// (`Db::wal_dir_barrier`); a barrier that failed is kept
     /// (`Db::lost`) and not retried.
     pub(super) wal_dir_unsynced: bool,
     /// Commits written since the last barrier, for `SyncPolicy::EveryN`,
-    /// and before the first the commits the open replayed from files of
-    /// the log it did not sync (`Db::open`): read back is not synced.
+    /// or since the open, which leaves none it replayed unsynced.
     pub(super) unsynced: u32,
     /// The sequence below which every commit was durable when a `flush` or
     /// a `sync` last returned, and before the first the caller's own word
