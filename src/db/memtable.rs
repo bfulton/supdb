@@ -5831,6 +5831,7 @@ impl MemTable {
     /// hold a chunk and no others (`entries_held`): as many, and in a table
     /// a rollback may have left an entry without one in, each asked, since
     /// one such named for one that holds a chunk leaves the count equal.
+    #[inline(never)]
     pub(super) fn all_held(&self, mut slots: impl ExactSizeIterator<Item = u32>) -> bool {
         slots.len() == self.entries_held()
             && (self.unwritten.load(AtomicOrdering::Acquire) == 0
@@ -6567,6 +6568,18 @@ impl MemTable {
         self.chunk_len(off) == TOMB_LEN
     }
 
+    /// What `slots_in_key_order` sorts, of a table a dropped batch may have
+    /// left an entry without a chunk in: a key only such a batch wrote is
+    /// none of the table's.
+    #[cold]
+    #[inline(never)]
+    fn held_prefixes(&self, n: usize, recs: &mut blocks::BigVec<(u64, u64, u32)>) {
+        for i in (0..n).filter(|&i| self.holds(i)) {
+            let (a, b) = key_prefix(self.key_of(self.entry(i)));
+            recs.push((a, b, i as u32));
+        }
+    }
+
     /// Every entry in key order: an LSD radix sort over the keys' first
     /// sixteen bytes as two words, the sort the scan snapshot uses, then a
     /// comparison sort inside each run of equal prefixes, which the
@@ -6581,14 +6594,14 @@ impl MemTable {
         let n = self.len();
         let mut recs: blocks::BigVec<(u64, u64, u32)> =
             blocks::BigVec::with_capacity(n, blocks::Site::SortRecs, mapped);
-        // A key only a dropped batch wrote is none of the table's.
-        let unwritten = self.unwritten.load(AtomicOrdering::Acquire) > 0;
-        for i in 0..n {
-            if unwritten && !self.holds(i) {
-                continue;
+        // Asked once a table and not once a key.
+        if self.unwritten.load(AtomicOrdering::Acquire) == 0 {
+            for i in 0..n {
+                let (a, b) = key_prefix(self.key_of(self.entry(i)));
+                recs.push((a, b, i as u32));
             }
-            let (a, b) = key_prefix(self.key_of(self.entry(i)));
-            recs.push((a, b, i as u32));
+        } else {
+            self.held_prefixes(n, &mut recs);
         }
         let mut scratch = blocks::BigVec::new(blocks::Site::SortScratch, mapped);
         radix_by_prefix(&mut recs, &mut scratch);
