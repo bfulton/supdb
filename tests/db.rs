@@ -28774,7 +28774,15 @@ fn idle(h: &Reader) -> supdb::db::IdleWakes {
 /// A store at rest, written, flushed and read, with its threads asleep:
 /// the segment work's loop asleep and the upkeep thread too, waited for by
 /// their counts. Returns the handle the test reads through.
-fn store_at_rest(name: &str, opts: Options) -> (PathBuf, Db, Reader) {
+///
+/// The controller's reading of the machine is held: room for every byte, and
+/// a memory group that refaults nothing. Read off the machine, a neighbour's
+/// refaults took the controller out of the phase the loop sleeps in
+/// (`Maint::idle_now`) for as long as they lasted.
+fn store_at_rest(name: &str, mut opts: Options) -> (PathBuf, Db, Reader) {
+    let inject = opts.zpages_inject.get_or_insert_with(Default::default);
+    inject.set_budget(1 << 50);
+    inject.set_refault_rate(0.0);
     let d = scratch(name);
     let mut db = Db::create(&d, opts).unwrap();
     for i in 0..20_000u32 {
