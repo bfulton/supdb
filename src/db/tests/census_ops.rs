@@ -221,10 +221,10 @@ fn the_rests_in_suspect_double_until_a_read() {
         let sec = std::time::Duration::from_secs;
         // The controller's, which publishing inline leaves inert.
         m.z_auto = true;
-        m.suspect_rest = sec(4);
+        m.watch_rest = sec(4);
         let forever = m.fall_asleep().unwrap();
         assert_eq!(forever, IDLE_FOREVER, "in FITS");
-        assert_eq!(m.suspect_rest, sec(0));
+        assert_eq!(m.watch_rest, sec(0));
         m.awake(true);
         for i in 0..100 {
             let input = zselect::Input {

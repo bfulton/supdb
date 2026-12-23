@@ -7869,6 +7869,59 @@ fn a_store_at_rest_sleeps_beside_a_neighbour_that_refaults() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store that fits, its files whole past the share of its budget the
+/// page cache may hold, sleeps at rest by the clock a suspected one does:
+/// the mark stands for the store's life, and it polled for as long.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_at_rest_sleeps_with_its_files_past_the_fill_share() {
+    let d = scratch("rest-past-fill");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_budget(1 << 50);
+    inject.set_refault_rate(0.0);
+    let mut db = Db::create(
+        &d,
+        Options {
+            zpages: ZPages::Auto,
+            zpages_inject: Some(inject.clone()),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    for i in 0..20_000u32 {
+        db.put(&i.to_be_bytes(), &[7u8; 100]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let h = db.reader().unwrap();
+    // Each read a wake.
+    common::wait_for("the model's reading of the partitions", || {
+        assert_eq!(h.count(&7u32.to_be_bytes()).unwrap(), 1);
+        db.zpage_counts().model_record_bytes > 0
+    });
+    // Room for every page a read touches, and past the fill for the whole.
+    let c = db.zpage_counts();
+    let budget = c.model_hash_bytes + c.model_record_bytes;
+    assert!(
+        c.model_whole_bytes > budget * 85 / 100,
+        "premise: past the fill share"
+    );
+    inject.set_budget(budget);
+    common::wait_for("a reading under the budget", || {
+        assert_eq!(h.count(&7u32.to_be_bytes()).unwrap(), 1);
+        db.zpage_counts().sel_s1 > c.sel_s1 + 1
+    });
+    let c = h.idle_counts();
+    common::wait_for("rests at the clock", || {
+        h.idle_counts().clock_sleeps >= c.clock_sleeps + 2
+    });
+    assert_eq!(db.zpage_counts().phase, 0, "FITS");
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// `blocked_store` under a budget of the caller's choosing, bytes.
 #[cfg(target_os = "linux")]
 fn blocked_store_at(
