@@ -9,11 +9,11 @@ specification.
 ## Running it
 
 ```sh
+cargo supdev setup                               # from the repository's root: what the build needs, FASTER's sources among it
 cd bench
-sh ../scripts/deps.sh                           # what every arm needs, FASTER's sources among it
-cargo build --release                           # about ten minutes and 5 GB the first time
+cargo build --release                           # about ten minutes the first time, and 4.5 GB of disk
 ./target/release/bench run --scale quick        # tens of minutes
-./target/release/bench run --scale full         # hours, and days past memory, on a quiet machine; `--top` stops it
+./target/release/bench run --scale full --top 1000000  # hours, on a quiet machine
 sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
@@ -21,6 +21,7 @@ sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB b
 ./target/release/bench cells --scale quick      # every cell against each comparator, from runs/
 ./target/release/bench cells --fixed ROW...      # the default against the arms that fix its choices
 ./target/release/bench cells --encrypted ROW     # a row of the encrypted roster
+./target/release/bench cells --beside ROW MINE   # one row's cells against another machine's
 ./target/release/bench readme --print ../README.md  # the README's results, from the rows it names
 ./target/release/bench machine                  # the host as a row records it
 python3 scripts/charts.py ROW OUT                # a printable set of one row's durable and buffered arms; needs matplotlib
@@ -29,11 +30,13 @@ sh scripts/zram.sh -- pair.sh A B SIZE --bound BYTES --passes read  # the same i
 ```
 
 `quick` tops its ladder at 300 000 keys. `full` sizes its ladder to the
-machine: a store of 1.5× its memory is its top, unless `--top` stops it lower,
-as it did the committed full rows, at three million keys and in memory. A row
-lands at `runs/<scale>/<utc>-<sha7>.json`. The rows CI measures on `main` all
-join the series, but for those [`runs/left-out.txt`](runs/left-out.txt) names
-with a reason. A run
+machine: a store of 1.5× its memory is its top, unless `--top` stops it lower.
+On 16 GB that top is hundreds of millions of keys, and weeks. The committed full
+rows stop at three million keys, in memory. A run says what it asks before it
+starts: its largest store, the disk it needs beside what is free, and about how
+long its timed passes take. A row lands at `runs/<scale>/<utc>-<sha7>.json`. The
+rows CI measures on `main` all join the series, but for those
+[`runs/left-out.txt`](runs/left-out.txt) names with a reason. A run
 writes what it measures to `runs/inflight/` as it goes and composes its
 row from that, so a run that was cut is resumed rather than repeated;
 a bounded row with a pass the bound killed lands under `runs/killed/`
@@ -106,6 +109,73 @@ Every kind of rate or latency lost under a memory limit, the farthest behind fir
 | In point reads, read rate | FASTER | 1 | 0 | 12 | 0.85x at 3M |
 | In mix D, rate | LMDB | 0 | 1 | 4 | 0.86x at 3M |
 | In mix E, rate | LMDB | 0 | 1 | 4 | 0.92x at 10M |
+
+## Checking a claim
+
+`bench readme` counts every figure of the README's results again from the rows
+it names, with no benchmark run, and fails on a passage with no line here or a
+line whose row is gone. It also says where a newer row could stand for a named
+one. To measure again, take a row by its command and set it beside the
+committed one: `bench cells --beside ROW MINE`.
+
+A clone of the main branch does not hold every commit a row names. This
+fetches them:
+
+```sh
+git fetch origin '+refs/pull/*/head:refs/remotes/pull/*'
+```
+
+Each line is a passage of the README's that claims a figure, the rows it is counted from, and what the same rows taken on another machine should give, by the pairs of Linux machines in the last table here:
+
+| The README's passage | Rows | Expect |
+|---|---|---|
+| [What it wins](../README.md) | A, B, C, D | each share within 6 points |
+| [The table of cells](../README.md#results) | A, B, C, D | 70 of 4,280 cells on the other side of level |
+| [What the counts are of](../README.md#results) | A, B, C, D | said of the rows alone |
+| [What the keys' shape changes](../README.md#results) | E, F, G, H, I, J, K, L | each share within 6 points |
+| [What cache and compression change](../README.md#results) | A, B, C, D | each share within 6 points |
+| [The comparators no row holds](../README.md#results) | A, B, C, D | said of the rows alone |
+| [The cells lost](../README.md#results) | A, B, C, D | 70 of 4,280 cells on the other side of level |
+| [The cells lost under a memory limit](../README.md#results) | A, B, C, D | not known: no commit was measured under a limit on several machines |
+| [The open after a crash](../README.md#results) | A, B, C, D | the order, and a ratio within 3.03x in nine cells of ten |
+| [The table of bytes](../README.md#results) | A, B, C, D | the order, and a ratio within 1.02x in nine cells of ten |
+| [The default against its fixed choices](../README.md#how-it-chooses-a-layout) | A, B, C, D | the median within 1.01x and the 90th percentile within 1.13x |
+| [The first version's share](../README.md#how-a-change-is-accepted) | M | each share within 6 points |
+
+Each row is of the commit its name ends in. The time is of its timed passes alone, without what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks to find free.
+
+| | Row | Machine | Taken again by | Timed passes | Disk |
+|---|---|---|---|---|---|
+| A | [`20261219T134122Z-4c44eb6.json`](runs/full/20261219T134122Z-4c44eb6.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 1000000` | 2.3 h | 0.9 GB |
+| B | [`20261219T180759Z-4c44eb6.json`](runs/full/20261219T180759Z-4c44eb6.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --bottom 3000000 --top 3000000` | 4.9 h | 2.6 GB |
+| C | [`20261219T114529Z-31ad7f1.json`](runs/ooc/20261219T114529Z-31ad7f1.json) | Intel Xeon @ 2.80GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000` | 4.5 h | 3.6 GB |
+| D | [`20261219T163730Z-31ad7f1.json`](runs/ooc/20261219T163730Z-31ad7f1.json) | Intel Xeon @ 2.80GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000` | 3.8 h | 3.6 GB |
+| E | [`20261202T013032Z-5488cd3.json`](runs/full/20261202T013032Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --keys ids` | not recorded | 1.2 GB |
+| F | [`20261202T072813Z-5488cd3.json`](runs/ooc/20261202T072813Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000 --keys ids` | not recorded | 3.6 GB |
+| G | [`20261202T110956Z-5488cd3.json`](runs/ooc/20261202T110956Z-5488cd3.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --keys ids` | not recorded | 3.6 GB |
+| H | [`20261204T032744Z-acf1c2a.json`](runs/full/20261204T032744Z-acf1c2a.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000 --keys ids` | not recorded | 1.2 GB |
+| I | [`20261201T200633Z-5488cd3.json`](runs/full/20261201T200633Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000` | not recorded | 1.2 GB |
+| J | [`20261201T124253Z-5488cd3.json`](runs/ooc/20261201T124253Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000` | not recorded | 3.6 GB |
+| K | [`20261201T154958Z-5488cd3.json`](runs/ooc/20261201T154958Z-5488cd3.json) | Intel Xeon @ 2.10GHz, 4 CPUs, 16 GB | `sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000` | not recorded | 3.6 GB |
+| L | [`20261204T025838Z-acf1c2a.json`](runs/full/20261204T025838Z-acf1c2a.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `target/release/bench run --scale full --top 3000000` | not recorded | 1.2 GB |
+| M | [`20261219T145815Z-f0e2f38.json`](runs/first-version/quick/20261219T145815Z-f0e2f38.json) | Intel Xeon @ 2.30GHz, 4 CPUs, 16 GB | `sh scripts/v0.sh && target/release/bench run --scale quick --top 300000 --pass-limit 5 --arms faster,lmdb,lmdb-nosync,rocksdb-tuned,rocksdb-tuned-nosync,supdb,supdb-cache256,supdb-heldnoframes,supdb-ingest,supdb-noadvice,supdb-nocache,supdb-nosnap,supdb-nozpages,supdb-settle,supdb-v0,supdb-v0held` | 0.9 h | 0.4 GB |
+
+8 commits were each measured on several machines, over stores of 10K to 300K keys and none under a memory limit. This is how far a cell's ratio, Supdb's over the competitor's, moved between two machines at one commit, and how many cells were ahead on one and behind on the other:
+
+| Between | Measure | Cells | Ahead and behind | Median | 90th percentile | Most |
+|---|---|---|---|---|---|---|
+| Linux on ARM and Linux on x86-64 | Rates | 3,424 | 43 | 1.16x | 1.55x | 6.8x |
+| Linux on ARM and Linux on x86-64 | Latencies | 104 | 9 | 1.39x | 2.68x | 8.7x |
+| Linux on ARM and Linux on x86-64 | Opens after a crash | 512 | 16 | 1.25x | 3.03x | 89x |
+| Linux on ARM and Linux on x86-64 | Bytes | 240 | 2 | 1.00x | 1.02x | 1.5x |
+| Linux on ARM and macOS on ARM | Rates | 2,976 | 147 | 1.38x | 2.21x | 7.3x |
+| Linux on ARM and macOS on ARM | Latencies | 104 | 5 | 1.59x | 5.46x | 16x |
+| Linux on ARM and macOS on ARM | Opens after a crash | 448 | 31 | 1.64x | 4.02x | 129x |
+| Linux on ARM and macOS on ARM | Bytes | 224 | 38 | 1.06x | 4.25x | 122x |
+| Linux on x86-64 and macOS on ARM | Rates | 3,392 | 183 | 1.37x | 2.18x | 11x |
+| Linux on x86-64 and macOS on ARM | Latencies | 104 | 9 | 1.39x | 3.18x | 16x |
+| Linux on x86-64 and macOS on ARM | Opens after a crash | 512 | 41 | 1.64x | 3.85x | 19x |
+| Linux on x86-64 and macOS on ARM | Bytes | 256 | 42 | 1.06x | 3.22x | 122x |
 
 ## The documents
 

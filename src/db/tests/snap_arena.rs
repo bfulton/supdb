@@ -83,3 +83,55 @@ fn offsets_cross_blocks_and_two_threads_append_without_overlap() {
         }
     }
 }
+
+/// An arena that maps its blocks, over a pool whose next `times` mappings
+/// and allocations for a snapshot are refused by `ways`.
+fn refusing(ways: u8, times: u64) -> SnapArena {
+    let pool = std::sync::Arc::new(blocks::BlockPool::new(0, false));
+    pool.refusal.arm(blocks::FOR_SNAP, ways, 0, times);
+    SnapArena::with_capacity(blocks::MAP_FROM, true, Some(pool))
+}
+
+/// Whether the arena's first block is a mapping of the kernel's.
+fn first_is_mapped(a: &SnapArena) -> bool {
+    let p = a.blocks[0].load(AtomicOrdering::Relaxed) as usize;
+    blocks::live().iter().any(|b| b.0 == p)
+}
+
+/// A block refused by the kernel and by the allocator leaves nothing said of
+/// how it was made: made again, mapped, it is freed as a mapping.
+#[test]
+fn a_block_refused_both_ways_and_made_again_is_freed_as_it_was_made() {
+    let a = refusing(blocks::BY_MAP | blocks::BY_HEAP, 2);
+    a.append(b"refused").unwrap_err();
+    let off = a.append(b"mapped").unwrap();
+    assert!(first_is_mapped(&a), "the premise");
+    assert_eq!(a.heaped.load(AtomicOrdering::Relaxed), 0);
+    assert_eq!(a.slice(off, 6), b"mapped");
+}
+
+/// Two threads make one block, the kernel refusing one of them: whichever
+/// the arena takes is freed as it was made, and so is the other.
+#[test]
+fn two_makers_of_a_block_each_free_their_own_as_it_was_made() {
+    // The thread that loses was refused: the arena's block is mapped.
+    let a = refusing(blocks::BY_MAP, 1);
+    BEFORE_TAKEN.set(Some(|a| {
+        a.append(b"other").unwrap();
+    }));
+    a.append(b"mine").unwrap();
+    assert!(first_is_mapped(&a), "the premise");
+    assert_eq!(a.heaped.load(AtomicOrdering::Relaxed), 0);
+    drop(a);
+    // The thread that wins was refused: the arena's block is the heap's,
+    // and the loser's a mapping, which goes.
+    let a = refusing(blocks::BY_MAP, 0);
+    BEFORE_TAKEN.set(Some(|a| {
+        let pool = a.pool.as_ref().unwrap();
+        pool.refusal.arm(blocks::FOR_SNAP, blocks::BY_MAP, 0, 1);
+        a.append(b"other").unwrap();
+    }));
+    a.append(b"mine").unwrap();
+    assert!(!first_is_mapped(&a), "the premise");
+    assert_eq!(a.heaped.load(AtomicOrdering::Relaxed), 1);
+}

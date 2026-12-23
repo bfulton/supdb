@@ -207,7 +207,7 @@ manifest says what it covers with one number. The same writes go to the
 **live table**, the active memtable, which is a hash table.
 
 The log is laid in 4,096-byte pages. Each page begins with a header that
-names the sequence a sync had made durable when the page was begun. That
+names the sequence that was durable when the header was last written. That
 tells damage from a torn tail at open: a commit that a header names was
 durable, so losing it is damage and the open refuses, while the last commit
 may have been torn by the crash and ends the log before it.
@@ -518,8 +518,9 @@ valid slot, and checks the format version and then the slot against the
 directory before it removes or writes anything else. Where the slot cannot be
 the store, it refuses. Then it removes what the manifest does not name, and
 replays the log and the runs of ordered ingest as one history past the
-manifest's sequence. Under `SyncPolicy::Always` it makes what it replayed
-durable before it returns.
+manifest's sequence, under a cipher from the place the slot names. It reads them
+from the device, since the page cache keeps what a failed writeback lost, and
+under `SyncPolicy::Always` syncs what it replayed before it returns.
 
 A commit that returns `Err` has committed none of its batch, unless what failed
 is a sync, after which it is not known what the device holds. A failure of that
@@ -646,10 +647,11 @@ block cache keeps merged copies of what scans read.
 
 | file | what it holds |
 |---|---|
-| `src/lib.rs` | the crate's root |
-| `src/not_lent.rs` | doctests: calls that must not compile |
+| `src/lib.rs` | crate root |
+| `src/not_lent.rs` | calls that must not compile |
 | `src/error.rs` | the error and its kinds |
-| `src/sync.rs` | the atomics: the standard library's, or the model checker's |
+| `src/sync.rs` | atomics, std's or loom's |
+| `src/litmus.rs` | litmus tests' rounds |
 | `src/format.rs` | the superblock's fixed quantities |
 | `src/bytes.rs` | the byte source a reader reads through |
 | `src/blob.rs` | the reader of a segment, over any byte source |
@@ -667,7 +669,7 @@ block cache keeps merged copies of what scans read.
 | `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
 | `src/db/merge.rs` | a merge's plan and walk |
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |
-| `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs` | the published state, the two handles, a transaction |
+| `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs`, `src/db/forked.rs` | the published state, the two handles, a transaction, a fork |
 | `src/db/reader_enter.rs`, `src/db/reader_get.rs`, `src/db/reader_scan.rs` | reads |
 | `src/db/block_cache.rs`, `src/db/reader_forms.rs`, `src/db/build.rs`, `src/db/ahead.rs` | the block cache and what builds it |
 | `src/db/write.rs`, `src/db/flush.rs` | writes, commits and runs; seals and checkpoints |

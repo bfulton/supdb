@@ -33,7 +33,8 @@ and what they get from it. A store or an input that shows it is best.
 - The cipher itself and your own key, which you supply. The crate ships no
   cipher.
 - Access control between users of one store. A process that can open the
-  directory can read and change what is in it.
+  directory can read and change what is in it, and
+  [docs/rust.md](docs/rust.md#who-can-read-a-stores-files) says who that is.
 
 ## What is protected
 

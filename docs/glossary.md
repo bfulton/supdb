@@ -182,7 +182,7 @@ The symbols of the [cost tables](design.md#amplification):
   the log's files and the runs of ordered ingest. A manifest says which
   sequence its segments cover (`Manifest::covered`).
 - **page.** (1) 4,096 bytes of the log, beginning with a header that names
-  the sequence a sync had made durable when the page was begun (`WAL_PAGE`,
+  the sequence that was durable when the header was last written (`WAL_PAGE`,
   `WAL_PAGE_HEAD`). (2) One page of a paged scan (`Page`,
   `Reader::scan_page`).
 - **torn.** Cut short by a crash. A *torn tail* is a last batch whose check
@@ -218,7 +218,7 @@ The symbols of the [cost tables](design.md#amplification):
   was synced as it began (`run_note`).
 - **coverage file.** A file, `cov-<a>-<b>`, that says a piece an open made
   from a run holds the sequences from `a` to below `b`. It holds the run's
-  first key (`Db::cov_name`, `Db::write_cov`).
+  first key under a CRC (`Db::cov_name`).
 - **greatest key.** The largest key the store has been written, deletes
   included. A key must be above it to join a run (`Db::max_key`).
 - **replay.** Log recovery: at open, applying every batch no manifest covers

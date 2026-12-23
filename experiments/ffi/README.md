@@ -6,22 +6,23 @@ at the boundary -- the call, a copy of the value, a foreign runtime's
 object -- takes a larger share of it than of a slower engine's, and the
 lead measured natively could be narrower through a binding. Two halves:
 
-- `capi/` is a native C ABI over the engine, ten functions, the suite's
+- `capi/` is a native C ABI over the engine, eleven functions, the suite's
   `supdb` arm opened and read through the writer's own handle. A read is
   `Reader::read_all`, which lends each value to a callback. `get_borrow`
-  hands that pointer out -- valid until the next commit, flush or close,
-  LMDB's rule with the transaction replaced by the store's quiescence, and
-  for a value read out of a compressed block until the next read on the
-  thread; for a key with more than one value the first is copied into the
-  handle as it is handed over, and that copy is valid until the next read
-  on the handle -- and `get_copy` fills the caller's buffer. `bench_native` runs the
+  hands that pointer out -- valid only over a store at rest, as the
+  harness's is, loaded and flushed before it is read, and until the next
+  commit, flush or close: after a commit the store's own thread may free
+  what the pointer names at any moment, since nothing pins the store once
+  the read returns; for a key with more than one value the first is copied
+  into the handle as it is handed over, and that copy is valid until the
+  next read on the handle -- and `get_copy` fills the caller's buffer. `bench_native` runs the
   suite's read pass inside the library, so the same loop is measured with
   no boundary crossed per read.
 - `harness.c` opens a supdb store through that ABI, an LMDB store through
   liblmdb and a RocksDB store through librocksdb's C API in one process,
   loads each with the same keys and values (the arms' shapes: durable
   batches of a thousand, supdb drained, RocksDB's memtable held, the
-  `rocksdb-tuned` options), verifies every key on every store and that a
+  `rocksdb-tuned` arm's options as they stood at `659194e`), verifies every key on every store and that a
   borrowed pointer still reads right after the pass, then runs the suite's
   read pass -- uniform keys, sixteen decimal digits, seed 7 -- as fifteen
   variants: the in-library loop, the ABI borrowed, borrowed and the first
@@ -36,7 +37,10 @@ lead measured natively could be narrower through a binding. Two halves:
   loaded through it, py-lmdb and rocksdict.
 
 The results of 2026-09-29, of the engine before 0.1.0, are in
-`experiments/ffi/results-2026-09-29.md` at `37ea8f2a9`.
+`experiments/ffi/results-2026-09-29.md` at `37ea8f2a9`. Two of its sentences
+disagree with its own tables, which say that the first binding's shape is worth
+114-134 ns a call, a third of the lean one's read, and that at 4 KiB the
+memoryview reads about 70 ns over the borrowed C read plus the call.
 
 ## Running it
 
