@@ -725,6 +725,7 @@ impl Reader {
             census_stamped: rd.stat(|s| &s.zcstamped),
             census_busy_ns: rd.stat(|s| &s.zcfwall),
             census_cpu_ns: rd.stat(|s| &s.zcfcpu),
+            census_read_wait_ns: get(&ev.read_waits),
             census_t_f_ns: get(&ev.census_costs[0]),
             census_t_hit_ns: get(&ev.census_costs[1]),
             census_t_hit_scan_ns: get(&ev.census_costs[2]),
@@ -783,6 +784,8 @@ impl Reader {
             raw_rewarm_files: get(&ev.raw_rewarm_files),
             raw_rewarm_bytes: get(&ev.raw_rewarm_bytes),
             raw_rewarm_short: get(&ev.raw_rewarm_short),
+            refills: get(&ev.refills),
+            refill_left: get(&ev.refill_left),
             raw_settles: get(&ev.raw_settles),
             raw_settle_ms: get(&ev.raw_settle_ms),
             raw_maps: get(&ev.raw_maps),
@@ -3241,6 +3244,7 @@ impl Reader {
         self.read_begins::<true>(true);
         let view = self.view();
         self.cursor_made();
+        let stamped = self.zcensus_lapse();
         Cursor {
             r: self,
             view,
@@ -3251,6 +3255,7 @@ impl Reader {
             page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,
+            stamped,
         }
     }
 
@@ -3947,6 +3952,7 @@ impl Reader {
         // three, for a number nothing read.
         if use_cache {
             let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
+            self.note_walked(seen);
             // A walk that stopped at a window cut short of its sources says
             // so in its count's top bit (`WALK_CUT`), which no count of keys
             // reaches: one test of the answer in hand, where a compare with

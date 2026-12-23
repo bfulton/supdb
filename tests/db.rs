@@ -1412,6 +1412,254 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
     assert!(db.stats().upkeep_abandons >= 1);
 }
 
+/// Forms nobody scans stand down: once a point read has come since the
+/// last scan and the writer has waited for the filing longer than building
+/// every form again takes, the thread gives them up, the writer waits for
+/// it no more, and nothing is filed until a scan, which takes them back and
+/// reads every write. Each of the rule's terms alone keeps them: the wait
+/// with no read, as a burst's before its scans; the wait with a scan after
+/// it that walked as much as the wait would build; and a read with a wait
+/// short of the building. A scan of a few entries pays back a block's
+/// worth, and the forms go. Where every commit has the thread file it
+/// (`Held`), a commit after has it file nothing.
+#[test]
+fn forms_nobody_scans_stand_down_until_a_scan() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Case {
+        Handle,
+        Held,
+        Writer,
+        NoRead,
+        Scanned,
+        ScannedLittle,
+        Short,
+    }
+    for case in [
+        Case::Handle,
+        Case::Held,
+        Case::Writer,
+        Case::NoRead,
+        Case::Scanned,
+        Case::ScannedLittle,
+        Case::Short,
+    ] {
+        let d = scratch(&format!("unscanned-{case:?}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                upkeep: supdb::Upkeep::Background(if case == Case::Held { 3 } else { 1 }),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        // The waits are this test's alone: a rebuild costs a millisecond
+        // or so, which a busy machine's own waits come to.
+        db.add_upkeep_wait(0);
+        type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+        let mut model = Model::new();
+        let keys = 20_000u32;
+        let key = |i: u32| format!("k{i:08}").into_bytes();
+        for i in 0..keys {
+            db.put(&key(i), b"a");
+            model.insert(key(i), b"a".to_vec());
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert!(db.levels().0 > 0, "partitions for the forms to hang on");
+        let r = db.reader().unwrap();
+        let whole = |r: &Reader| {
+            let mut m = Model::new();
+            r.scan(
+                b"",
+                usize::MAX,
+                kv(&mut |k, v| {
+                    m.insert(k.to_vec(), v.to_vec());
+                }),
+            )
+            .unwrap();
+            m
+        };
+        assert!(whole(&db) == model);
+        // The commit after a scan starts the count, and the forms stand.
+        let write = |db: &mut Db, model: &mut Model, i: u32, v: &[u8]| {
+            db.put(&key(i % keys), v);
+            model.insert(key(i % keys), v.to_vec());
+            db.commit().unwrap();
+        };
+        write(&mut db, &mut model, 1, b"b");
+        db.settle().unwrap();
+        assert!(db.block_cache_bytes() > 0, "{case:?}: forms are kept");
+        let built = u64::from(keys).div_ceil(64) * 4_000;
+        // An hour's wait passes any share of the writer's time; a wait short
+        // of the building does not reach the rule's first term.
+        db.add_upkeep_wait(match case {
+            Case::Short => built / 2,
+            Case::Scanned => built,
+            _ => 3_600_000_000_000,
+        });
+        match case {
+            Case::Handle | Case::Held | Case::Short => {
+                assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+            }
+            Case::Writer => {
+                assert_eq!(db.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+            }
+            Case::NoRead => {}
+            Case::Scanned => {
+                assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+                assert!(whole(&r) == model);
+            }
+            Case::ScannedLittle => {
+                assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+                assert_eq!(r.scan(&key(7), 5, kv(&mut |_, _| {})).unwrap(), 5);
+            }
+        }
+        let gave0 = db.stats().upkeep_abandons;
+        write(&mut db, &mut model, 2, b"c");
+        db.settle().unwrap();
+        let down = matches!(
+            case,
+            Case::Handle | Case::Held | Case::Writer | Case::ScannedLittle
+        );
+        assert_eq!(
+            db.stats().upkeep_abandons_unscanned,
+            u64::from(down),
+            "{case:?}: the asks"
+        );
+        assert_eq!(db.stats().upkeep_abandons - gave0, u64::from(down));
+        assert_eq!(db.upkeep_outran(), down, "{case:?}");
+        if down {
+            assert_eq!(db.block_cache_bytes(), 0, "{case:?}: the forms are gone");
+            // Down, a commit files nothing and is asked nothing more.
+            let far = db.settle_refusals()[1];
+            for i in 0..50 {
+                write(&mut db, &mut model, i * 31, b"d");
+            }
+            db.settle().unwrap();
+            assert!(db.settle_refusals()[1] > far, "{case:?}: refused as far");
+            assert_eq!(db.block_cache_bytes(), 0, "{case:?}: nothing filed");
+            assert_eq!(db.stats().upkeep_abandons_unscanned, 1);
+        }
+        assert!(whole(&r) == model, "{case:?}: a handle's scan");
+        assert!(whole(&db) == model, "{case:?}: the writer's scan");
+        assert!(!db.upkeep_outran(), "{case:?}: a scan brings them back");
+        for i in 0..50 {
+            write(&mut db, &mut model, i * 37, b"e");
+        }
+        db.settle().unwrap();
+        assert!(db.block_cache_bytes() > 0, "{case:?}: kept again");
+        assert!(whole(&r) == model && whole(&db) == model, "{case:?}: after");
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A batch the writer files itself, where its commit does not sync, is a
+/// wait for the filing as the thread's is: with a point reader and no scan
+/// the forms are given up, and the commits after file nothing.
+#[test]
+fn the_writers_own_filing_counts_toward_standing_down() {
+    let d = scratch("unscanned-own-filing");
+    let mut db = Db::create(
+        &d,
+        Options {
+            upkeep: supdb::Upkeep::Background(1),
+            sync: supdb::SyncPolicy::EveryN(1_000_000),
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let keys = 20_000u32;
+    let key = |i: u32| format!("k{:08}", i % keys).into_bytes();
+    for i in 0..keys {
+        db.put(&key(i), b"a");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    let mut n = 0u32;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    assert_eq!(n, keys);
+    // Each batch a key in twenty, through far more commits than the
+    // filing of a store's worth takes.
+    let mut at = 0u32;
+    let mut commits = 0;
+    while !db.upkeep_outran() && commits < 2_000 {
+        for _ in 0..1_000 {
+            at += 7;
+            db.put(&key(at), b"b");
+        }
+        db.commit().unwrap();
+        commits += 1;
+        assert_eq!(r.read_all(&key(at), vf(&mut |_| {})).unwrap(), 1);
+        // The store stays near its scan by the count of writes alone.
+        if at / 7 > keys {
+            break;
+        }
+    }
+    db.settle().unwrap();
+    assert!(
+        db.stats().upkeep_abandons_unscanned == 1 && db.upkeep_outran(),
+        "given up within {commits} commits"
+    );
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Forms given up leave an idle store asleep whatever serves its point
+/// reads: the thread that asks the raw files back is collected under every
+/// policy, not the controller's alone.
+#[test]
+fn a_store_sleeps_again_after_its_forms_are_given_up() {
+    if !Db::trim_supported() {
+        return;
+    }
+    let _trims = trim_lock();
+    for zpages in [
+        supdb::ZPages::Auto,
+        supdb::ZPages::Off,
+        supdb::ZPages::Always,
+    ] {
+        let what = format!("{zpages:?}");
+        let (d, mut db, h) = store_at_rest(
+            &format!("idle-given-up-{zpages:?}"),
+            Options {
+                zpages,
+                upkeep: supdb::Upkeep::Background(1),
+                forms_trim_bytes: 1,
+                ..common::options()
+            },
+        );
+        db.put(&1u32.to_be_bytes(), b"b");
+        db.commit().unwrap();
+        let mut n = 0u32;
+        db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+        assert!(n >= 20_000);
+        db.put(&2u32.to_be_bytes(), b"b");
+        db.commit().unwrap();
+        db.add_upkeep_wait(3_600_000_000_000);
+        assert_eq!(h.read_all(&7u32.to_be_bytes(), vf(&mut |_| {})).unwrap(), 1);
+        db.put(&3u32.to_be_bytes(), b"b");
+        db.commit().unwrap();
+        wait_for(&format!("{what}: the refill's look"), || {
+            db.zpage_counts().refills == 1
+        });
+        let sleeps = |h: &Reader| {
+            let c = idle(h);
+            c.sleeps + c.clock_sleeps
+        };
+        let seen = sleeps(&h);
+        wait_past(&format!("{what}: asleep after it"), seen, || sleeps(&h));
+        drop(h);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// And the pass's own pin asks: a pass held pinned while a table the writer
 /// froze lands holds that table, and nobody else does, so with one table's
 /// worth allowed the pass gives its forms up as it goes on, though its look
@@ -10300,6 +10548,243 @@ fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
     );
 }
 
+/// Forms given up while a read may be walking their published copies are
+/// free only once that read has ended, and the trim is asked for then: with
+/// a snapshot held across the giving up nothing is asked, the bytes counted
+/// as waiting, and its release asks. Asked at the giving up,
+/// the trim looks at memory not free yet, and nothing asks again. However
+/// the pin goes: the snapshot released, released inside a callback or under
+/// a standing cursor, dropped with its handle, or a cursor's own with no
+/// snapshot, which the store's threads look at again until it has gone.
+#[test]
+fn forms_given_up_under_a_pin_are_trimmed_once_it_goes() {
+    for end in ["release", "callback", "cursor", "drop", "plain cursor"] {
+        given_up_under_a_pin(end);
+    }
+}
+
+fn given_up_under_a_pin(end: &str) {
+    if !Db::trim_supported() {
+        return;
+    }
+    let _trims = trim_lock();
+    let d = scratch(&format!("trim-after-{}", end.replace(' ', "-")));
+    let mut db = Db::create(
+        &d,
+        Options {
+            upkeep: supdb::Upkeep::Background(1),
+            // Not kept to fit, and a store that is not short: the giving up
+            // alone asks.
+            forms_trim_bytes: 1,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: u32| format!("k{i:08}").into_bytes();
+    for i in 0..20_000 {
+        db.put(&key(i), b"a");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // A handle's forms are published at the commit after the scan.
+    let held = scanning_reader(&db);
+    let mut n = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    assert_eq!(n, 20_000);
+    db.put(&key(1), b"b");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    assert!(db.block_cache_bytes() > 0, "forms are kept");
+    let watch = db.reader().unwrap();
+    let mut cursor = None;
+    if end != "plain cursor" {
+        held.snapshot();
+    }
+    if end.ends_with("cursor") {
+        let mut c = held.cursor(b"", usize::MAX);
+        assert!(c.next_value().unwrap().is_some());
+        cursor = Some(c);
+    }
+    let begun = db.forms_trims_begun();
+    db.add_upkeep_wait(3_600_000_000_000);
+    assert_eq!(db.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+    db.put(&key(2), b"c");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    assert!(db.upkeep_outran(), "the forms were given up");
+    assert_eq!(db.block_cache_bytes(), 0);
+    assert!(
+        db.forms_waiting_trim() > 0,
+        "the snapshot's pin holds the published copies"
+    );
+    // The store at rest, its threads asleep on the snapshot: the release
+    // asks itself, or nobody does.
+    if end != "plain cursor" {
+        let c = idle(&watch);
+        wait_for("the store asleep on the snapshot", || {
+            let n = idle(&watch);
+            n.sleeps + n.clock_sleeps > c.sleeps + c.clock_sleeps
+        });
+    }
+    match end {
+        "release" => held.release(),
+        "callback" => {
+            held.scan(b"", 1, kv(&mut |_, _| held.release())).unwrap();
+        }
+        "cursor" => held.release(),
+        _ => {}
+    }
+    if end.ends_with("cursor") {
+        assert!(db.forms_waiting_trim() > 0, "{end}: the cursor stands");
+    }
+    drop(cursor);
+    if end == "drop" {
+        drop(held);
+    }
+    if end != "plain cursor" {
+        assert_eq!(db.forms_waiting_trim(), 0, "{end}: the release asked");
+    }
+    wait_past("the trim the freed forms asked for", begun, || {
+        db.forms_trims_begun()
+    });
+    assert_eq!(db.forms_waiting_trim(), 0, "{end}: asked once");
+}
+
+/// Forms given up by a pass whose state a landing has replaced: the
+/// landing carried the published copies into the state it made, which the
+/// pass, pinned to the one before, does not drop from. They are dropped
+/// there too, and the trim is asked once no state holds any. Asked with
+/// the pass's own copies alone gone, it looks at memory not free yet, and
+/// nothing asks again. The pass's end drops them where it landed during
+/// the pass, with no commit after. Where the landing swapped its state in
+/// after, the next commit's pass does; and a freeze that replaces the
+/// state first leaves them to whoever is pinned to it, a snapshot here.
+#[test]
+fn forms_given_up_beside_a_landing_are_trimmed_once_no_state_holds_them() {
+    if !Db::trim_supported() {
+        return;
+    }
+    let _trims = trim_lock();
+    for landed in [
+        Landed::DuringThePass,
+        Landed::BeforeACommit,
+        Landed::BeforeAFreeze,
+    ] {
+        given_up_beside_a_landing(landed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Landed {
+    DuringThePass,
+    BeforeACommit,
+    BeforeAFreeze,
+}
+
+fn given_up_beside_a_landing(case: Landed) {
+    let d = scratch(&format!("trim-past-landing-{case:?}"));
+    let mut db = Db::create(
+        &d,
+        Options {
+            upkeep: supdb::Upkeep::Background(1),
+            seal_bytes: 256 << 10,
+            forms_trim_bytes: 1,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: u32| format!("k{:08}", i % 20_000).into_bytes();
+    for i in 0..20_000 {
+        db.put(&key(i), b"a");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = scanning_reader(&db);
+    // A frozen table whose seal waits to land, and the forms filed and
+    // published into the state it waits in.
+    db.hold_seal_landing(true);
+    let lives0 = db.upkeep_abandon_state().2;
+    let mut at = 0u32;
+    while db.upkeep_abandon_state().2 == lives0 {
+        for _ in 0..100 {
+            at += 37;
+            db.put(&key(at), b"b");
+        }
+        db.commit().unwrap();
+    }
+    let mut n = 0;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    assert_eq!(n, 20_000);
+    wait_for("forms published", || {
+        db.put(&key(1), b"b");
+        db.commit().unwrap();
+        db.forms_in_states().0 > 0
+    });
+    // A pass pinned to that state, asked to give them up.
+    db.hold_upkeep_pinned(true);
+    db.put(&key(2), b"c");
+    db.commit().unwrap();
+    wait_for("the pass began", || db.upkeep_holding());
+    db.add_upkeep_wait(3_600_000_000_000);
+    assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
+    db.put(&key(3), b"d");
+    db.commit().unwrap();
+    // The landing: past the pass while it runs, or its state made while
+    // the pass runs and swapped in once it has ended.
+    let during = case == Landed::DuringThePass;
+    let landed = db.tables_landed();
+    db.hold_landing_swap(!during);
+    db.hold_seal_landing(false);
+    if during {
+        wait_past("the frozen table's landing", landed, || db.tables_landed());
+        assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
+    } else {
+        wait_for("the landing's state made", || db.landing_holding());
+    }
+    db.hold_trim(during);
+    let begun = db.forms_trims_begun();
+    db.hold_upkeep_pinned(false);
+    if !during {
+        wait_for("the forms given up", || db.upkeep_outran());
+        db.hold_landing_swap(false);
+        wait_past("the frozen table's landing", landed, || db.tables_landed());
+        assert!(db.forms_in_states().0 > 0, "the landing carried the forms");
+        // The trim the pass's own copies are owed is asked with no commit.
+        wait_past("the pass's trim", begun, || db.forms_trims_begun());
+        assert_eq!(db.forms_waiting_trim(), 0);
+    }
+    let begun = if during {
+        begun
+    } else {
+        db.forms_trims_begun()
+    };
+    match case {
+        Landed::DuringThePass => {}
+        Landed::BeforeACommit => {
+            db.put(&key(4), b"e");
+            db.commit().unwrap();
+        }
+        Landed::BeforeAFreeze => {
+            r.snapshot();
+            db.flush().unwrap();
+            assert_eq!(db.forms_in_states(), (0, true), "the snapshot's state");
+            assert!(db.forms_waiting_trim() > 0, "a trim is owed for it");
+            r.release();
+            db.put(&key(4), b"e");
+            db.commit().unwrap();
+        }
+    }
+    wait_past("the trim", begun, || db.forms_trims_begun());
+    assert!(db.upkeep_outran(), "the forms were given up");
+    assert_eq!(db.forms_in_states(), (0, false), "free before the trim");
+    db.hold_trim(false);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A trim in progress holds nothing of the segment work: the trim is a
 /// thread's of its own, and a seal's landing and a flush's answer, which
 /// wait on the segment work's thread, do not wait for it. The trim thread
@@ -10354,6 +10839,14 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
         db.stats().reader.forms_trims
     });
     release.join().unwrap();
+}
+
+/// A handle the forms are published for: one that has scanned, if an
+/// entry alone.
+fn scanning_reader(db: &Db) -> Reader {
+    let r = db.reader().unwrap();
+    r.scan(b"", 1, kv(&mut |_, _| ())).unwrap();
+    r
 }
 
 /// A store a handle is live on, whose writer holds a form for as many
@@ -10417,6 +10910,8 @@ fn shed_over_published_forms_with(
     // The claim publishes the forms the writer holds.
     let r = db.reader().unwrap();
     assert!(db.canonical_forms().0 > 0, "published at the claim");
+    // And its scan has the commits after publish what they patch.
+    r.scan(b"", 1, kv(&mut |_, _| ())).unwrap();
     for round in 0..8u32 {
         for start in (0..3000u32).step_by(250) {
             db.scan(
@@ -12552,7 +13047,16 @@ fn a_resumed_scan_takes_back_what_its_walk_counted_and_no_more() {
         hit.wrapping_sub(hit0),
         tried - tried0
     );
+    // Each walk, the ones resumed among them, went over a block, said to
+    // the store 32 at a time, and the rest when the handle goes.
+    let walks = scans + r.window_resumes() - resumes0;
+    assert!(
+        !walks.is_multiple_of(32),
+        "premise: some not said yet: {walks}"
+    );
+    assert_eq!(db.blocks_walked(), walks - walks % 32);
     drop(r);
+    assert_eq!(db.blocks_walked(), walks, "a block a walk");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -15985,7 +16489,7 @@ fn a_buffered_commit_near_reads_files_its_burst_and_lends_a_small_batch() {
     assert!(db.levels().0 > 0, "partitions for the forms to hang on");
     // A handle live throughout: the forms are published only while one
     // is, and the position they are published at is what says who filed.
-    let live = db.reader().unwrap();
+    let live = scanning_reader(&db);
     let mut want: HashMap<u32, String> = HashMap::new();
     let check = |db: &Db, want: &HashMap<u32, String>, when: &str| {
         let verify = |k: &[u8], v: &[u8], who: &str| {
@@ -16101,7 +16605,7 @@ fn a_held_logs_burst_is_lent_and_never_waited_for() {
         db.commit().unwrap();
         db.flush().unwrap();
         assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-        let live = db.reader().unwrap();
+        let live = scanning_reader(&db);
         let mut want: HashMap<u32, String> = HashMap::new();
         let check = |db: &Db, want: &HashMap<u32, String>, when: &str| {
             let verify = |k: &[u8], v: &[u8], who: &str| {
@@ -16298,7 +16802,7 @@ fn a_burst_filed_in_the_commit_leaves_its_builds_to_the_walk() {
         db.commit().unwrap();
         db.flush().unwrap();
         assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-        let live = db.reader().unwrap();
+        let live = scanning_reader(&db);
         let mut want: HashMap<u32, String> = HashMap::new();
         let check = |db: &Db, want: &HashMap<u32, String>, when: &str| {
             let verify = |k: &[u8], v: &[u8], who: &str| {
@@ -16404,7 +16908,7 @@ fn a_commit_that_syncs_lends_its_burst_to_the_thread() {
     db.commit().unwrap();
     db.flush().unwrap();
     assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-    let live = db.reader().unwrap();
+    let live = scanning_reader(&db);
     let mut want: HashMap<u32, String> = HashMap::new();
     let mut sink = 0usize;
     // A handle's scan: reads around, and a scan since the writer's last
@@ -17357,7 +17861,7 @@ fn the_writers_own_handle_builds_its_own_forms() {
         // A handle the forms are published for, a scan over the state so
         // the commit after it has something to maintain for, then writes,
         // then the commit that maintains.
-        let _handle = db.reader().unwrap();
+        let _handle = scanning_reader(&db);
         db.scan(key(0).as_bytes(), 1500, kv(&mut |_k, v| sink += v.len()))
             .unwrap();
         for k in (0..1500u32).step_by(5) {
@@ -17557,7 +18061,7 @@ fn a_write_burst_is_settled_once_its_backlog_passes_the_bound() {
         assert!(db.levels().0 > 1, "several partitions");
         // A handle the forms are published for, and one scan and a
         // commit, so the forms exist and are current.
-        let _handle = db.reader().unwrap();
+        let _handle = scanning_reader(&db);
         let mut sink = 0usize;
         db.scan(key(0).as_bytes(), 1500, kv(&mut |_k, v| sink += v.len()))
             .unwrap();
@@ -17638,7 +18142,7 @@ fn the_settle_bound_is_a_share_of_the_partitions_keys() {
             parts > 1 && pieces > 0,
             "partitions and pieces: {parts}, {pieces}"
         );
-        let _handle = db.reader().unwrap();
+        let _handle = scanning_reader(&db);
         let mut sink = 0usize;
         db.scan(key(0).as_bytes(), 1500, kv(&mut |_k, v| sink += v.len()))
             .unwrap();
@@ -18413,7 +18917,7 @@ fn the_builder_ahead_starts_out_of_core_once_the_state_is_scanned() {
             m.append(&mut db, &key(k), "v1");
         }
         db.commit().unwrap();
-        let _handle = db.reader().unwrap();
+        let _handle = scanning_reader(&db);
         db.seal().unwrap();
         db.settle().unwrap();
         assert_eq!(db.canonical_forms().0, 0, "the seal emptied the table");
@@ -18621,7 +19125,7 @@ fn the_forms_are_published_when_a_handle_asks() {
     m.check(&db, "the writer beside it");
     drop(r);
     // Staged writes when a handle is claimed: nothing published until
-    // the commit, which then publishes whether or not a scan preceded.
+    // the commit after a scan of the handle's.
     for k in (3..1500u32).step_by(11) {
         m.append(&mut db, &key(k), "staged");
     }
@@ -18633,10 +19137,11 @@ fn the_forms_are_published_when_a_handle_asks() {
         published,
         "staged writes: not published at the claim"
     );
+    r.scan(b"", 1, kv(&mut |_, _| ())).unwrap();
     db.commit().unwrap();
     assert!(
         db.forms_position() > published,
-        "published at the commit after the claim"
+        "published at the commit after the handle's scan"
     );
     let r2 = db.reader().unwrap();
     m.check(&r2, "a handle after the commit, over the forms");
@@ -18828,7 +19333,7 @@ fn a_replacing_write_patches_a_copy_in_place() {
     m.flushed();
     db.settle().unwrap();
     assert!(db.levels().0 > 1, "several partitions");
-    let _handle = db.reader().unwrap();
+    let _handle = scanning_reader(&db);
     let mut sink = 0usize;
     // Every key replaced once: each block's deltas grow past the dense
     // bound and the commit's fill builds the block as a copy.
@@ -25401,7 +25906,7 @@ fn a_seek_counts_its_directory_hint_once_a_scan_and_the_threads_pass_none() {
     db.flush().unwrap();
     assert!(db.levels().0 > 0, "a partition to seek in");
     assert_eq!(db.dir_prefetches(), 0, "nothing scanned yet");
-    let live = db.reader().unwrap();
+    let live = scanning_reader(&db);
     assert_eq!(live.dir_prefetches(), 0);
     let mut sink = 0usize;
     for i in 0..5u32 {
@@ -25453,7 +25958,7 @@ fn a_seek_counts_its_directory_hint_once_a_scan_and_the_threads_pass_none() {
     db.commit().unwrap();
     db.flush().unwrap();
     assert!(db.levels().0 > 0, "partitions for the forms to hang on");
-    let live = db.reader().unwrap();
+    let live = scanning_reader(&db);
     // Reads around, through the handle: the commit lends the burst.
     live.scan(&key(0), keys as usize, kv(&mut |_k, v| sink += v.len()))
         .unwrap();
@@ -26651,9 +27156,11 @@ fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
 /// burst's log and builds the snapshot of its keys itself: with the upkeep
 /// inline, where a commit's maintenance is done at its return, the scan
 /// after a burst of twenty thousand new keys builds a snapshot or carries
-/// one forward. Every scan answers as the model.
+/// one forward. The memory of the forms given up is asked back. Every scan
+/// answers as the model.
 #[test]
 fn a_burst_with_the_forms_off_leaves_its_snapshot_to_the_scan_after() {
+    let _trims = trim_lock();
     {
         let case = "scan-inline";
         let upkeep = supdb::Upkeep::Inline;
@@ -26666,6 +27173,7 @@ fn a_burst_with_the_forms_off_leaves_its_snapshot_to_the_scan_after() {
                 scan_forms_off_ghost_bits: 6,
                 // The reading stands through the small commits below.
                 scan_forms_off_stale_writes: 0,
+                forms_trim_bytes: 1,
                 zpages: supdb::ZPages::Off,
                 partition_bytes: Some(256 << 10),
                 seal_bytes: 2 << 20,
@@ -26738,6 +27246,7 @@ fn a_burst_with_the_forms_off_leaves_its_snapshot_to_the_scan_after() {
         db.settle().unwrap();
         assert_eq!(db.forms_off_counts(), [0, 0, 0], "{case}: in core");
         // Out of core, starts uniform: the forms given up.
+        let begun = db.forms_trims_begun();
         db.zgate_set(2);
         for i in 0..256 {
             check(&db, &want, (next() % keys as u64) as u32, "uniform");
@@ -26747,6 +27256,11 @@ fn a_burst_with_the_forms_off_leaves_its_snapshot_to_the_scan_after() {
         }
         let c = db.forms_off_counts();
         assert!(c[0] > c[1], "{case}: the forms off: {c:?}");
+        if Db::trim_supported() {
+            wait_past("the trim the forms given up asked for", begun, || {
+                db.forms_trims_begun()
+            });
+        }
         // The burst: forty commits of a thousand writes, five hundred new
         // keys each, and no scan between them.
         for _ in 0..40 {
@@ -29150,6 +29664,21 @@ fn an_idle_store_sleeps_until_woken() {
         assert_eq!(got, vec![b"value".to_vec()]);
         wait_for("the read's wake", || idle(&h).read_wakes > b.read_wakes);
         wait_for("the loop out of its sleep", || idle(&h).wakes > b.wakes);
+        // A read made while a cursor of the handle stands wakes it as well:
+        // the cursor's start was the last read it heard of.
+        let mut cursor = h.cursor(b"", usize::MAX);
+        cursor.next_value().unwrap();
+        // Asleep: the reads that found it awake have been looked at, and a
+        // sleep has begun since.
+        let c = idle(&h);
+        wait_for("the sleep beside the cursor", || idle(&h).sleeps > c.sleeps);
+        let c = idle(&h);
+        h.read_all(&7u32.to_be_bytes(), vf(&mut |_| {})).unwrap();
+        assert!(
+            idle(&h).read_wakes > c.read_wakes,
+            "a read beside a cursor wakes the work"
+        );
+        drop(cursor);
     }
     // The segment work answers after its sleeps: a flush is its to land.
     db.flush().unwrap();
@@ -30734,8 +31263,59 @@ mod empty_slots {
     /// younger one overlays was counted against bounds the landing had emptied.
     #[test]
     fn a_block_only_the_table_still_frozen_overlays() {
-        let mut db = loaded("hole-landed", 0);
+        let (db, h, k) = one_landed_of_two("hole-landed", true);
+        let (.., complete) = h.canonical_forms();
+        let (by_get, by_writer, by_handle) = (get(&h, &k), from(&db, &k, 1), from(&h, &k, 1));
+        db.hold_seal_durable(false);
+        assert!(
+            complete,
+            "the test's premise: the tables are called complete"
+        );
+        assert_eq!(by_get, vec![b"new".to_vec()]);
+        assert_eq!(by_writer, vec![(k.clone(), b"new".to_vec())]);
+        assert_eq!(by_handle, vec![(k, b"new".to_vec())], "the handle's scan");
+        db.close().unwrap();
+    }
+
+    /// The same for a handle whose first scan comes after the landing: no
+    /// form was published for it, so its scan builds the blocks it walks and
+    /// answers whole; and the commit after that scan publishes for it.
+    #[test]
+    fn a_handle_that_first_scans_after_a_landing_builds_its_forms() {
+        let (mut db, h, k) = one_landed_of_two("hole-first-scan", false);
+        let (.., complete) = h.canonical_forms();
+        let (built, _) = db.blocks_built();
+        let one = from(&h, &k, 1);
+        let (after, _) = db.blocks_built();
+        let (by_writer, by_handle) = (from(&db, b"", usize::MAX), from(&h, b"", usize::MAX));
+        db.put(&at(20, 1), b"y");
+        db.commit().unwrap();
+        let (.., then) = h.canonical_forms();
+        let (last_writer, last_handle) = (from(&db, b"", usize::MAX), from(&h, b"", usize::MAX));
+        db.hold_seal_durable(false);
+        assert!(!complete, "the test's premise: published for nobody");
+        assert_eq!(one, vec![(k, b"new".to_vec())]);
+        assert!(after > built, "the handle's scan built its block");
+        assert_eq!(by_writer.len(), (BLOCKS * BLOCK) as usize);
+        assert!(by_handle == by_writer, "the handle's scan of the store");
+        assert!(then, "the commit after the scan publishes for the handle");
+        assert!(last_handle == last_writer, "the scan after that commit");
+        assert!(last_handle.contains(&(at(20, 1), b"y".to_vec())));
+        db.close().unwrap();
+    }
+
+    /// A store whose older frozen table of two has landed, with a commit
+    /// after the landing: a handle claimed before all of it, which has
+    /// scanned by then where `scanned`, and the one key that the younger
+    /// table holds in its block. That table's seal is held from the device
+    /// (`Db::hold_seal_durable`).
+    fn one_landed_of_two(name: &str, scanned: bool) -> (Db, Reader, Vec<u8>) {
+        let mut db = loaded(name, 0);
         let h = db.reader().unwrap();
+        // The forms are published for a handle that scans.
+        if scanned {
+            assert_eq!(from(&h, b"", 1).len(), 1);
+        }
         db.hold_seal_landing(true);
         db.hold_seal_durable(true);
         // More than two stores' worth of writes with no scan among them, so
@@ -30769,18 +31349,7 @@ mod empty_slots {
         // The commit whose pass calls the tables complete.
         db.put(&at(20, 1), b"x");
         db.commit().unwrap();
-        let (.., complete) = h.canonical_forms();
-
-        let (by_get, by_writer, by_handle) = (get(&h, &k), from(&db, &k, 1), from(&h, &k, 1));
-        db.hold_seal_durable(false);
-        assert!(
-            complete,
-            "the test's premise: the tables are called complete"
-        );
-        assert_eq!(by_get, vec![b"new".to_vec()]);
-        assert_eq!(by_writer, vec![(k.clone(), b"new".to_vec())]);
-        assert_eq!(by_handle, vec![(k, b"new".to_vec())], "the handle's scan");
-        db.close().unwrap();
+        (db, h, k)
     }
 
     /// A block of more new keys than a form patches, dropped by the writer
@@ -30808,6 +31377,8 @@ mod empty_slots {
         db.put(&key(2), b"b");
         db.commit().unwrap();
         let h = db.reader().unwrap();
+        // The forms are published for a handle that scans.
+        assert_eq!(from(&h, b"", 1).len(), 1);
 
         db.hold_landing_swap(false);
         wait_past("the landing", landed, || db.tables_landed());

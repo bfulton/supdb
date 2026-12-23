@@ -71,7 +71,12 @@
 //! refaults it counts. The model's word that the store fits is checked
 //! against the raw form's measured faults when the compact form takes over
 //! (see the bullet on the model's error), and a form bought against that
-//! word is left by E3 or by a trial.
+//! word is left by E3 or by a trial. Refaults the store's own block cache
+//! makes are the exception: while its copies keep the records out and are on
+//! the way to standing down ([`Input::displaced`]) nothing is bought, and
+//! while the records come back into the room they leave
+//! ([`Input::refilling`]) the term is off and the rent forgiven, since the
+//! room answers them and a form does not.
 //!
 //! The caller steps once per [`CENSUS_INTERVAL`]. The rings that hold a
 //! window of history are sized for that cadence; a caller that steps faster
@@ -82,7 +87,7 @@
 //! | from | to | condition |
 //! |---|---|---|
 //! | FITS | SUSPECT | `phi_raw >= theta_sus` or the pressure term, on [`FITS_TO_SUSPECT_TICKS`] consecutive S1 ticks |
-//! | SUSPECT | FITS | `phi_raw < theta_sus / 2` and no pressure, on [`SUSPECT_TO_FITS_TICKS`] consecutive ticks |
+//! | SUSPECT | FITS | `phi_raw < theta_sus / 2` and no pressure, on [`SUSPECT_TO_FITS_TICKS`] consecutive ticks, or on one after a refill |
 //! | SUSPECT | building | all of (a) `excess >= C_build`, or, eager ([`ZSelect::set_eager`]) and no build cancelled nor COMPACT left yet, the partitions unchanged and the segment work idle ([`Input::rewriting`]) for [`EAGER_SETTLE`], in which case the measured half of (b) is waived too, the first build being bought on the prediction before any read has wasted its price; (b) the predicted saving `phi_raw - phi_z >= theta_enter`, unless the pressure term is on, and the measured saving `phi_meas - phi_z >= theta_enter` in some class; (c) `phi_raw >= theta_sus` or the pressure term; (d) a [`ZSelect::dwell`] since the last switch; (e) the sampler has a reading of the partitions as they are, has not declined them, and the wasted-build budget has not suspended building |
 //! | building | SUSPECT | the measured saving is under `theta_enter / 2` in every class with evidence, on [`VANISH_INTERVALS`] evidence intervals; or the budget trips; or the sampler declines the partitions. The build is cancelled and **counts as a switch** |
 //! | building | COMPACT | form files attached for at least [`COVERED_ENOUGH`] of the covered footprint |
@@ -221,6 +226,11 @@ pub const DISPLACEMENT_FACTOR: f64 = 0.5;
 /// a form measured to cost no more than a hit makes every threshold zero,
 /// and a model that reads exactly zero for a store that fits would be hot.
 pub const SAVING_FLOOR_SHARE: f64 = 0.25;
+/// The most the census's price of a fault is taken for, by the sampler's
+/// price of one, which timed reads of its own with no caller in them. The
+/// census prices a fault by what its operations waited, and a scan's
+/// callback waits inside the scan.
+pub const FAULT_PRICE_CAP: f64 = 8.0;
 
 // ---- evidence ----------------------------------------------------------
 
@@ -1100,6 +1110,17 @@ pub struct Input {
     /// was set, since a build bought under a merge is one the landing
     /// supersedes. The selector as shipped reads nothing of it.
     pub rewriting: bool,
+    /// The interval's refaults are of records the block cache's copies keep
+    /// out, and the forms are on the way to standing down for it. Rent is
+    /// paid as ever and nothing is bought: given up, their room answers the
+    /// faults ([`Input::refilling`]); kept, the rent stands.
+    pub displaced: bool,
+    /// The interval's refaults are records coming back into the room of
+    /// forms given up. No evidence is taken of the interval, the rent paid
+    /// up to it is forgiven, and its refaults are no pressure; and a model
+    /// that reads the store to fit in that room is believed at its first
+    /// reading, since the readings that suspected were of the forms' room.
+    pub refilling: bool,
 }
 
 // ---- what comes back ----------------------------------------------------
@@ -1479,6 +1500,11 @@ pub struct ZSelect {
     excess: f64,
     /// When evidence was last added or the excess last halved.
     excess_anchor: Duration,
+    /// Records have come back into the room of forms given up
+    /// ([`Input::refilling`]) since the model was last read.
+    regained: bool,
+    /// The last step whose refaults were a refill ([`Input::refilling`]).
+    refilled: Option<Duration>,
     last_switch: Option<Duration>,
     /// Whether the first build is bought at SUSPECT on the model's
     /// prediction once the sampler has priced it and the partitions have
@@ -1565,6 +1591,8 @@ impl ZSelect {
             faults_since_suspect: 0,
             excess: 0.0,
             excess_anchor: Duration::ZERO,
+            regained: false,
+            refilled: None,
             last_switch: None,
             eager: false,
             attach_eager: false,
@@ -1794,6 +1822,11 @@ impl ZSelect {
                 .ops
                 .saturating_add(input.census.scans.ops)
                 >= MIN_EVIDENCE_OPS;
+        if input.refilling {
+            self.refilled = Some(now);
+            self.excess = 0.0;
+        }
+        self.regained |= input.refilling;
         let tick = self.absorb(input, now);
         if tick {
             self.read_s1(now);
@@ -1810,6 +1843,10 @@ impl ZSelect {
             Phase::Compact => self.compact(input, now, tick, tripped),
             Phase::Trial => self.trial_step(input, now),
         };
+        // The reading the mark is for has been taken, whatever the phase.
+        if tick {
+            self.regained = false;
+        }
         if tripped && !matches!(phase, Phase::Building | Phase::Compact) {
             // Not building, so there is nothing to cancel: building is held
             // off for a dwell, which is all the budget asks.
@@ -1938,8 +1975,12 @@ impl ZSelect {
             .measured
             .or(self.sampler.map_or(Costs::default(), |s| s.costs))
             .or(Costs::PRIOR);
+        let cap = self
+            .sampler
+            .and_then(|s| s.costs.t_f)
+            .map_or(f64::INFINITY, |t| t * FAULT_PRICE_CAP);
         Priced {
-            t_f: c.t_f.unwrap_or(PRIOR_T_F),
+            t_f: c.t_f.unwrap_or(PRIOR_T_F).min(cap),
             hit: [
                 c.t_hit.unwrap_or(PRIOR_T_HIT),
                 c.t_hit_scan.unwrap_or(PRIOR_T_HIT_SCAN),
@@ -2007,10 +2048,16 @@ impl ZSelect {
     }
 
     /// The pressure term: the group's refaults are above the threshold at the
-    /// latest reading.
+    /// latest reading, and the second it was taken over held no refill
+    /// ([`Input::refilling`]).
     fn pressure(&self) -> bool {
-        self.model
-            .is_some_and(|m| m.refault_rate > PRESSURE_REFAULTS_PER_S)
+        let refilled = self
+            .refilled
+            .is_some_and(|t| self.now.saturating_sub(t) <= S1_PERIOD);
+        !refilled
+            && self
+                .model
+                .is_some_and(|m| m.refault_rate > PRESSURE_REFAULTS_PER_S)
     }
 
     /// Whether a dwell has passed since the last switch.
@@ -2035,6 +2082,10 @@ impl ZSelect {
     /// for evidence needs: the trailing refault share, and the faults since
     /// SUSPECT where the platform has no refault counter.
     fn evidence(&mut self, census: &Census, now: Duration) -> Evidence {
+        if self.refilled == Some(now) {
+            self.last_evidence = Evidence::default();
+            return self.last_evidence;
+        }
         let faults = census.reads.faults.saturating_add(census.scans.faults);
         self.faults_since_suspect = self.faults_since_suspect.saturating_add(faults);
         self.share.push(
@@ -2182,14 +2233,14 @@ impl ZSelect {
             } else {
                 0
             };
-            if self.calm_ticks >= SUSPECT_TO_FITS_TICKS {
+            if self.calm_ticks >= SUSPECT_TO_FITS_TICKS || (calm && self.regained) {
                 self.enter_fits();
                 return Some(Event::Relax);
             }
         }
         let ev = self.evidence(&input.census, now);
         self.accumulate(&ev, now);
-        if self.build_clause(now, &ev) {
+        if !input.displaced && self.build_clause(now, &ev) {
             self.phase = Phase::Building;
             self.build_started = now;
             self.vanished = 0;
@@ -4479,6 +4530,22 @@ mod tests {
             ..Costs::default()
         };
         assert_eq!(s.saving_star(Class::Read), star / 2.0);
+        // But for a price of a fault far past the sampler's, which holds
+        // something that is no fault's.
+        for (measured, taken) in [(7.0, 7.0), (50.0, FAULT_PRICE_CAP)] {
+            s.measured.t_f = Some(measured * PRIOR_T_F);
+            s.sampler = Some(Sampler {
+                costs: Costs {
+                    t_f: Some(PRIOR_T_F),
+                    ..Costs::default()
+                },
+                c_build: 1.0,
+                declined: false,
+                generation: 0,
+                attach: false,
+            });
+            assert!((s.saving_star(Class::Read) * taken / star - 1.0).abs() < 1e-9);
+        }
         // A form measured to cost no more CPU than a hit is not free: two
         // instruments measured the two costs, and a difference they cannot
         // resolve stands for a quarter of the prior's. (The share is the
@@ -7325,6 +7392,8 @@ mod tests {
                     footprint: (rng.below(3) == 0).then(|| rng.next() >> rng.below(40)),
                     generation: rng.below(3),
                     rewriting: rng.below(4) == 0,
+                    displaced: rng.below(16) == 0,
+                    refilling: rng.below(16) == 0,
                 };
                 let d = sel.step(&input);
                 let r = Rec {
@@ -7688,6 +7757,107 @@ mod tests {
         step += 1;
         let d = hand(&mut sel, step, 1, Some(reading(0.1, false, 1)));
         assert_eq!(d.event, Some(Event::BuildStart));
+    }
+
+    /// One step of reads that fault on 40% of them and refault, under a
+    /// model that reads the store to fit and a group past the pressure line,
+    /// the sampler's price a tenth of a second.
+    fn pressed(sel: &mut ZSelect, step: u64, refilling: bool) -> Decision {
+        sel.step(&Input {
+            now: DT * step as u32,
+            model: step.is_multiple_of(10).then_some(Model {
+                phi_raw: 0.0,
+                phi_z: Some(0.0),
+                phi_z_scan: Some(0.0),
+                refault_rate: 100.0 * PRESSURE_REFAULTS_PER_S,
+                budget: 870_000_000,
+            }),
+            census: Census {
+                reads: Window {
+                    ops: 5000,
+                    faults: 2000,
+                },
+                refaults: Some(2000),
+                ..Census::default()
+            },
+            sampler: Some(reading(0.1, false, 0)),
+            refilling,
+            ..Input::default()
+        })
+    }
+
+    #[test]
+    fn a_refill_of_room_given_up_pays_no_rent_and_is_no_pressure() {
+        // Pressure alone, against a model that says the store fits, buys.
+        let bought = |refill: std::ops::Range<u64>| {
+            let mut sel = ZSelect::new();
+            (1..=200).find(|&step| {
+                let paid = sel.excess();
+                let d = pressed(&mut sel, step, refill.contains(&step));
+                if refill.start == step && step > 1 {
+                    assert!(paid > 0.0, "rent was paid by step {step}");
+                }
+                if refill.contains(&step) {
+                    assert_eq!(sel.excess(), 0.0, "step {step}");
+                    assert!(!sel.pressure(), "step {step}");
+                }
+                d.event == Some(Event::BuildStart)
+            })
+        };
+        let alone = bought(0..0).expect("the pressure buys");
+        // A refill from the start keeps it in FITS and buys nothing.
+        assert_eq!(bought(1..201), None);
+        // One that begins at the buy forgives the rent paid by
+        // then, and refaults that go on past it buy as they did, no sooner
+        // than a second on.
+        let after = bought(alone..alone + 20).expect("a loss that goes on buys");
+        assert!(after >= alone + 20 + 10, "{alone} {after}");
+        assert!(after <= alone + 20 + 40, "{alone} {after}");
+    }
+
+    #[test]
+    fn a_store_that_fits_the_room_a_refill_gave_it_is_believed_at_one_reading() {
+        // The steps from a suspicion to FITS under a model that reads the
+        // store to fit, with a refill, or the cache's own faults, over the
+        // one step before the model's next reading; `hot`, that one reading
+        // says it does not fit.
+        let steps = |displaced: bool, refilling: bool, hot: bool| {
+            let (mut sel, start) = suspect_by_hand();
+            assert_eq!(sel.phase(), Phase::Suspect);
+            let (mut refill, mut read) = (false, false);
+            (1..=100)
+                .find(|&k| {
+                    let step = start + k;
+                    let tick = step.is_multiple_of(10);
+                    let marked = (step + 1).is_multiple_of(10) && !refill;
+                    let misfit = hot && tick && refill && !read;
+                    read |= tick && refill;
+                    refill |= marked;
+                    let d = sel.step(&Input {
+                        now: DT * step as u32,
+                        model: tick.then_some(Model {
+                            phi_raw: if misfit { 0.5 } else { 0.0 },
+                            phi_z: Some(0.0),
+                            phi_z_scan: Some(0.0),
+                            refault_rate: 0.0,
+                            budget: 870_000_000,
+                        }),
+                        displaced: marked && displaced,
+                        refilling: marked && refilling,
+                        ..Input::default()
+                    });
+                    d.event == Some(Event::Relax)
+                })
+                .expect("a store that fits is found to")
+        };
+        let slow = steps(false, false, false);
+        assert_eq!(steps(true, false, false), slow, "the forms still stand");
+        // The mark is for the one reading after the refill and no later.
+        assert_eq!(steps(false, true, true), steps(false, false, true));
+        assert_eq!(
+            steps(false, true, false) + 10 * u64::from(SUSPECT_TO_FITS_TICKS - 1),
+            slow
+        );
     }
 
     #[test]

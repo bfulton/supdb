@@ -145,6 +145,11 @@ pub struct Reader {
     /// The commit -- generation and committed log length -- this handle
     /// last signalled a scan at, so it signals once per commit.
     pub(super) signalled: std::cell::Cell<(u64, usize)>,
+    /// Whether this handle is counted in `Shared::scan_handles`.
+    pub(super) scanned: std::cell::Cell<bool>,
+    /// The blocks this handle's scans have walked and not yet added to the
+    /// store's count (`Shared::blocks_walked`).
+    pub(super) walked: std::cell::Cell<u64>,
     /// Under `Options::seal_idle`, the commits this handle last said a
     /// scan and a point read at, and the writer's own counts of each.
     pub(super) mode_note: ModeNote,
@@ -391,6 +396,10 @@ pub(super) struct ZWindow {
     pub(super) busy: [u64; 2],
     pub(super) opcpu: [[u64; 2]; 2],
     pub(super) opflt: [[u64; 2]; 2],
+    /// What the stamped point reads that faulted waited, their wall less
+    /// their CPU, ns, the head's and the tail's. No scan's, whose wall is
+    /// its callback's too, and no read's that took no fault.
+    pub(super) rwait: [u64; 2],
     /// The operation in progress began at, by the wall, by its thread's
     /// CPU clock and by its thread's major faults (`u64::MAX`: unread),
     /// and whether it is one the window counted: the
@@ -516,6 +525,7 @@ impl ZWindow {
             busy: [0; 2],
             opcpu: [[0; 2]; 2],
             opflt: [[0; 2]; 2],
+            rwait: [0; 2],
             t0: now,
             c0: 0,
             f0: 0,
@@ -780,9 +790,6 @@ pub(super) struct FormsState {
     pub(super) pass_unit: std::cell::Cell<u64>,
     /// The ask in `abandoned` was the pass's own pin's, not the writer's.
     pub(super) abandon_pinned: std::cell::Cell<bool>,
-    /// A handle was claimed while writes were staged, so
-    /// the next commit publishes whether or not a scan preceded it.
-    pub(super) publish_due: std::cell::Cell<bool>,
     /// The state's scan count at the last commit this handle
     /// maintained the canonical forms at; a commit with the count
     /// unmoved maintains nothing.
@@ -1014,7 +1021,6 @@ impl FormsState {
             pass_landed: std::cell::Cell::new(0),
             pass_unit: std::cell::Cell::new(0),
             abandon_pinned: std::cell::Cell::new(false),
-            publish_due: std::cell::Cell::new(false),
             scans_seen: std::cell::Cell::new(0),
             scans_life_seen: std::cell::Cell::new(0),
             writes_seen: std::cell::Cell::new(0),
@@ -1357,6 +1363,7 @@ pub struct Db {
     pub(super) since_point: u64,
     pub(super) upkeep_life: u64,
     pub(super) upkeep_since_scan: u64,
+    pub(super) unscanned: Unscanned,
     /// The runs of commits between scans.
     pub(super) pace_runs: PaceRuns,
     /// The pre-writes the log's closed files made and the writer's time on
@@ -1727,6 +1734,9 @@ pub struct Cursor<'a> {
     pub(super) bufs: CursorBufs,
     /// The next item `next_value` hands over.
     pub(super) at: usize,
+    /// Whether the census stamps the cursor's pages
+    /// (`Reader::zcensus_lapse`).
+    pub(super) stamped: bool,
 }
 
 /// A cursor's page: each value with its key, copied into `buf` one after
@@ -1830,6 +1840,21 @@ impl Cursor<'_> {
         }))
     }
 
+    /// The next page (`fill_page`), and what it took told to the census
+    /// where that stamps the cursor.
+    pub(super) fn fill(&mut self) -> Result<()> {
+        if !self.stamped {
+            return self.fill_page();
+        }
+        self.r.zcensus_again();
+        let filled = self.fill_page();
+        // The page that ends the read has its end read the stamps.
+        if self.entered.is_some() {
+            self.r.zcensus_end();
+        }
+        filled
+    }
+
     /// The next page, walked in the cursor's state: at most `SCAN_REST`
     /// keys, and under a cipher no more than a long scan walks between its
     /// rests (`Reader::scan_walk`), wherever the cursor was made; and no
@@ -1841,7 +1866,7 @@ impl Cursor<'_> {
     /// and in the page before for each after it. The
     /// read ends at the call after the page that reached the scan's end or
     /// its limit, which finds nothing left, and at an error.
-    pub(super) fn fill(&mut self) -> Result<()> {
+    fn fill_page(&mut self) -> Result<()> {
         self.bufs.buf.clear();
         self.bufs.items.clear();
         self.at = 0;
@@ -2182,6 +2207,10 @@ impl Drop for Reader {
         // segment work, gone quiet with only snapshots' pins holding what
         // waits, sleeps with no deadline on that sweep.
         self.release();
+        // The blocks its scans walked and it had not said yet.
+        if self.walked.get() > 0 {
+            self.say_walked();
+        }
         // A caller's handle's forms go with it, and leave the count of the
         // handles'. Any other's are in no count, and the upkeep thread's
         // own hold their tables only while the writer's upkeep is lent
@@ -2207,6 +2236,11 @@ impl Drop for Reader {
                     .writes_departed
                     .fetch_add(mine, AtomicOrdering::Relaxed);
                 w.retain(|&s| s != slot);
+            }
+            if self.scanned.get() {
+                self.shared
+                    .scan_handles
+                    .fetch_sub(1, AtomicOrdering::Relaxed);
             }
             if self.counted {
                 // A release: a writer that overwrites in place once the
@@ -3041,7 +3075,7 @@ impl Reader {
         }
         drop(half);
         let _e = self.entered();
-        self.forms_drop_all();
+        self.forms_drop_all(false);
     }
 
     /// Whether this handle holds its upkeep: false only for the writer's

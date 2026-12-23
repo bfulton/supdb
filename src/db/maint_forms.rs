@@ -315,6 +315,7 @@ impl Maint {
 
     pub(super) fn z_step(&mut self) {
         self.z_heads_look();
+        self.z_refill_look();
         if self.z_auto {
             self.z_tick();
             return;
@@ -1711,11 +1712,6 @@ impl Maint {
     /// asked in pushes out one asked before it and the pages the scans were
     /// reading, and the scans then wait behind the whole of it.
     pub(super) fn z_rewarm_look(&mut self, now: std::time::Duration) {
-        if self.z_rewarm.as_ref().is_some_and(|h| h.is_finished()) {
-            if let Some(h) = self.z_rewarm.take() {
-                let _ = h.join();
-            }
-        }
         let life = self.scan_life();
         if life == self.z_rewarm_life {
             self.z_rewarm_quiet.get_or_insert(now);
@@ -1850,6 +1846,136 @@ impl Maint {
         if self.z_rewarm.is_none() {
             zfile::ZEvents::add(&self.shared.z.rewarm_ends, 1);
         }
+    }
+
+    /// The group's refaults since this was last asked; none where the
+    /// platform has no counter, and nothing at the first ask.
+    fn z_refault_delta(&mut self) -> Option<u64> {
+        if let Some(rate) = self.opts.inject().and_then(|i| i.refault_rate()) {
+            return Some((rate * zselect::CENSUS_INTERVAL.as_secs_f64()).round() as u64);
+        }
+        let r = self
+            .opts
+            .platform_budget(zfile::Usage::Left)
+            .and_then(|b| b.refaults)?;
+        let last = self.z_census_refaults.replace(r).unwrap_or(r);
+        Some(r.saturating_sub(last))
+    }
+
+    /// Whether the interval `census` read is one the page cache was filling
+    /// in the room of forms given up (`Reader::give_up_blocks`): as many
+    /// refaults as those forms held pages are the records' coming back, by
+    /// the group's count, or the store's own faults where it has none. Over
+    /// too once none has come for a model's period, the look for the raw
+    /// files begun (`z_refill_look`) counting as one: records that never
+    /// left have nothing to bring back. What bounds it is a count and no
+    /// time: at a refault a period it lasts as many periods as pages were
+    /// given, and forgives no more than one fault for each of them.
+    pub(super) fn z_refilling(
+        &mut self,
+        census: &zselect::Census,
+        now: std::time::Duration,
+    ) -> bool {
+        let given = self.shared.room_given.swap(0, AtomicOrdering::Relaxed);
+        self.z_refill = self.z_refill.max(given.div_ceil(zselect::PAGE));
+        let filling = self.z_refill > 0;
+        // In FITS the census takes no reading: the counter is read here
+        // while a refill is on, from where it stands as one begins.
+        let refaults = match census.refaults {
+            None if filling && !self.z_census_on => {
+                if given > 0 {
+                    self.z_census_refaults = None;
+                }
+                self.z_refault_delta()
+            }
+            r => r,
+        };
+        let came = refaults.unwrap_or(census.reads.faults + census.scans.faults);
+        if given > 0 || came > 0 {
+            self.z_refill_came = None;
+        }
+        let last = *self.z_refill_came.get_or_insert(now);
+        self.z_refill = if now.saturating_sub(last) > zselect::S1_PERIOD {
+            0
+        } else {
+            self.z_refill.saturating_sub(came)
+        };
+        self.shared
+            .z
+            .refill_left
+            .store(self.z_refill, AtomicOrdering::Relaxed);
+        filling
+    }
+
+    /// Whether the faults of the census's reads are to be ended by the forms
+    /// standing down and not by the compact form, which then waits to be
+    /// bought. They are the block cache's where the misfit is its bytes
+    /// (`z_misfit_is_the_caches`) and a commit has filed into its forms
+    /// within the last second: a writer that commits is what has the turn
+    /// to give them up at. What point reads that faulted waited is then
+    /// owed beside the writer's waits (`Db::unscanned_look`). And the forms
+    /// do stand down for it only where that outgrows what the scans pay
+    /// back (`outgrown`). With scans that use what they cost, nothing would
+    /// end the faults but the form.
+    pub(super) fn z_faults_are_the_caches(&mut self, now: std::time::Duration) -> bool {
+        let sh = self.shared.clone();
+        let total = sh.z.read_waits.load(AtomicOrdering::Relaxed);
+        let waited = total.saturating_sub(std::mem::replace(&mut self.z_waited, total));
+        let walked = sh.blocks_walked.load(AtomicOrdering::Relaxed);
+        let paid = walked
+            .saturating_sub(std::mem::replace(&mut self.z_walked, walked))
+            .saturating_mul(FORM_BUILD_NS);
+        let filed = sh
+            .upkeep
+            .passes
+            .load(AtomicOrdering::Relaxed)
+            .wrapping_add(sh.upkeep.hold_ns.load(AtomicOrdering::Relaxed));
+        if filed != self.z_kept.0 {
+            self.z_kept = (filed, now);
+        }
+        let caches =
+            self.z_misfit_caches && now.saturating_sub(self.z_kept.1) <= zselect::S1_PERIOD;
+        let owed = if caches { waited } else { 0 };
+        sh.fault_ns.fetch_add(owed, AtomicOrdering::Relaxed);
+        outgrown(self.z_lately.step(now, owed, paid)) && caches
+    }
+
+    /// The raw form's files asked for whole once the memory of forms given
+    /// up is back with the system (`trim_loop`), on the rewarm's thread and
+    /// within the group's room (`raw_rewarm_ask`): the forms had pushed the
+    /// records out, and left to the reads they come back a random fault
+    /// each. One such thread at a time, a rewarm's included.
+    pub(super) fn z_refill_look(&mut self) {
+        // Collected here under every policy: a finished thread left standing
+        // keeps an idle store's loop awake (`idle_now`).
+        if self.z_rewarm.as_ref().is_some_and(|h| h.is_finished()) {
+            self.z_rewarm_join();
+        }
+        if self.z_rewarm.is_some() || !self.shared.refill_due.load(AtomicOrdering::Acquire) {
+            return;
+        }
+        self.shared.refill_due.store(false, AtomicOrdering::Relaxed);
+        self.z_refill_came = None;
+        zfile::ZEvents::add(&self.shared.z.refills, 1);
+        // The most the process held was with the forms: what is built from
+        // here on is planned against what it holds without them.
+        self.z_anon_peak
+            .set(zselect::WindowMax::new(zselect::RETAIN_FLOOR));
+        let Some(room) = self.raw_rewarm_room() else {
+            return;
+        };
+        let files = self.raw_rewarm_files();
+        let (shared, trace) = (self.shared.clone(), self.z_trace);
+        let builder = thread_named("supdb-zrewarm");
+        self.z_rewarm = self
+            .shared
+            .life
+            .thread(builder, move || {
+                if !shared.life.dead() {
+                    raw_rewarm_ask(&shared, files, room, trace, None);
+                }
+            })
+            .ok();
     }
 
     /// Whether the page cache can hold `bytes` of the store's files at once,
@@ -2338,6 +2464,8 @@ impl Maint {
             build,
             footprint,
             rewriting: !self.compacting.is_empty() || !self.sealing.is_empty(),
+            displaced: self.z_faults_are_the_caches(now),
+            refilling: self.z_refilling(&census, now),
         };
         let d = self.zsel.step(&input);
         // The buy before the crossing: the crossing made now, ahead of the
@@ -4419,23 +4547,7 @@ impl Maint {
                 self.z_census_slots[i] = n;
             }
         }
-        let inject = self.opts.inject().cloned();
-        let refaults = match inject.as_ref().and_then(|i| i.refault_rate()) {
-            Some(rate) => Some((rate * zselect::CENSUS_INTERVAL.as_secs_f64()).round() as u64),
-            None => {
-                let r = self
-                    .opts
-                    .platform_budget(zfile::Usage::Left)
-                    .and_then(|b| b.refaults);
-                let delta = match (r, self.z_census_refaults) {
-                    (Some(r), Some(r0)) => Some(r.saturating_sub(r0)),
-                    (Some(_), None) => Some(0),
-                    (None, _) => None,
-                };
-                self.z_census_refaults = r;
-                delta
-            }
-        };
+        let refaults = self.z_refault_delta();
         let least = |pick: fn(&Slot) -> &AtomicU64| -> Option<f64> {
             rd.slots
                 .iter()
@@ -4607,6 +4719,11 @@ impl Maint {
         model: Option<&zselect::Model>,
         input: &zselect::Input,
     ) {
+        // The group's refaults are counted from the interval the census
+        // begins at, and not from the last one of the stretch before.
+        if d.census && !self.z_census_on {
+            self.z_census_refaults = None;
+        }
         self.z_census_on = d.census;
         let ev = &self.shared.z;
         let was = self.shared.zgate.load();

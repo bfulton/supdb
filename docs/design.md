@@ -437,6 +437,7 @@ read must save to pay for its decode.
 ```text
  s       = (t_z - t_hit) / t_f
  suspect : raw >= s / 2, or the memory group is refaulting
+           for more than the block cache's memory
  buy     : raw - z >= 1.5 * s, predicted and measured, and
            sum over reads of t_f * (faults - z - s)  >=  build
  leave   : raw < s / 4, or the measured saving < s, or a trial of raw holds
@@ -461,28 +462,26 @@ build's length. Files are kept for a time after a switch back, so that a
 return does not pay for the build again. A build may also start ahead, as
 partitions land, once the raw form's pages pass half of `B`
 (`Options::zpages_land_pct`). Its files are not read until the form is
-bought, and since they are built, the predicted saving alone can buy it. A store well inside its memory builds nothing.
+bought, and since they are built, the predicted saving alone can buy it.
 
 A build writes the stride form in place of the compact one where the keys
 and values qualify and the values alone fit in `B`. After that each
 partition may be converted between the two, when the time the other form
 would have saved, on the reads it has had, exceeds the price of building it.
-A store in memory is served raw whatever its keys are.
 
 ## Threads and publishing
 
 A reader follows one pointer to an immutable **state**, the version of the
 store as of one publish: the live segments, the live table and the frozen
 tables. Two parties publish, the writer and the thread that installs seals
-and merges, each by building a new state and swapping the pointer with one
-compare-and-swap.
+and merges, each by one compare-and-swap.
 
 Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
 reader is pinned before the bump. Neither side waits for the other: a pin
-holds memory and nothing else. The one exception is a store under a cipher,
-where the cache waits for readers before it frees plaintext it lent them.
+holds memory and nothing else. Only a cipher's cache waits for readers,
+before it frees plaintext it lent them.
 
 The pin and the publisher's sweep are each a store and then a load of the
 other side's word, the store-buffering shape, ordered by sequentially
@@ -499,9 +498,12 @@ The threads of a store:
 - **seal threads**, one a seal in flight;
 - the **segment work**, which installs seals in order, starts merges, each
   on a thread of its own, and writes manifests;
-- the **upkeep thread**, which keeps the block cache current. That work is
-  the writer's, lent: one atomic word says who holds it, and the writer
-  never takes a lock the upkeep thread holds;
+- the **upkeep thread**, which keeps the block cache current, work lent by
+  the writer: one atomic word says who holds it, and the writer takes no
+  lock that thread holds. Its forms go to handles that scan, given up
+  until one where writer and point reads have waited for them longer,
+  less what scans used, than a rebuild takes, for an eighth of the time or
+  on faults alone;
 - the **manifest thread**, which syncs the slots;
 - a segment writer's **helper**, which syncs a file in slices as it is
   written;

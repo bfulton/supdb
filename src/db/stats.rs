@@ -370,6 +370,9 @@ pub struct ZCounts {
     pub census_stamped: u64,
     pub census_busy_ns: u64,
     pub census_cpu_ns: u64,
+    /// What the point reads that faulted waited, their wall less their CPU,
+    /// nanoseconds, in windows with a commit inside and without.
+    pub census_read_wait_ns: u64,
     pub census_t_f_ns: u64,
     pub census_t_hit_ns: u64,
     pub census_t_hit_scan_ns: u64,
@@ -492,6 +495,11 @@ pub struct ZCounts {
     pub raw_rewarm_files: u64,
     pub raw_rewarm_bytes: u64,
     pub raw_rewarm_short: u64,
+    /// Trims of forms given up after which the raw files were looked at to
+    /// be asked back (`Maint::z_refill_look`), and the pages of those forms
+    /// whose refaults are still to come (`Maint::z_refilling`).
+    pub refills: u64,
+    pub refill_left: u64,
     /// The settles that asked for the raw form's files and waited for them, and the milliseconds they waited.
     pub raw_settles: u64,
     pub raw_settle_ms: u64,
@@ -650,6 +658,10 @@ pub struct Stats {
     pub upkeep_abandons: u64,
     /// Of those, the ones the thread's own pin decided.
     pub upkeep_abandons_pinned: u64,
+    /// The times the writer asked for the forms because point reads came
+    /// and no scan did, and it had waited for their filing longer than
+    /// building them again takes.
+    pub upkeep_abandons_unscanned: u64,
     /// Writes lent to the upkeep thread and not yet filed, by its last
     /// report.
     pub upkeep_behind_writes: u64,

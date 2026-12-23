@@ -982,9 +982,11 @@ pub(super) struct Shared {
     /// its own apart (`Reader::mode_note`).
     pub(super) mode_scans: AtomicU64,
     pub(super) mode_points: AtomicU64,
-    /// Handles the caller made and still holds: who the forms are
-    /// published for.
+    /// Handles the caller made and still holds.
     pub(super) live_handles: AtomicUsize,
+    /// Of those, the ones that have scanned: whom the forms are published
+    /// for (`Reader::publishing`).
+    pub(super) scan_handles: AtomicUsize,
     /// The caller's handles that keep block tables: the live ones less
     /// those claimed past the cache's budget (`Reader::tables_refused`),
     /// which make none for their lives. What is kept or made for the
@@ -1377,16 +1379,17 @@ pub(super) struct Shared {
     /// for the blocks it sheds (`Reader::bind_cache`): what the chain
     /// through writes reads (`Maint::forms_uncovered`).
     pub(super) cache_bound_any: std::sync::atomic::AtomicBool,
-    /// The store's scans (`Shared::scans_all`) when a publish kept fewer
-    /// tables than the upkeep was behind and asked the thread to give up
-    /// its forms, `u64::MAX` when nothing is
-    /// asked. A scan since makes the ask stale: the writer's look has
+    /// The store's scans (`Shared::scans_all`) when the writer asked the
+    /// thread to give up its forms, `u64::MAX` when nothing is asked: a
+    /// publish kept fewer tables than the upkeep was behind, or keeping
+    /// the forms has cost more than building them again with no scan to
+    /// use them (`Db::unscanned_look`). A scan since makes the ask stale: the writer's look has
     /// dropped the tables by then, and the scan wants forms again.
     pub(super) abandon_at: AtomicU64,
     /// The store's scans when the upkeep thread last gave up its forms,
     /// `u64::MAX` before it ever has: while the count is still that, the
-    /// writes have outrun the upkeep since the last scan, and the store
-    /// is far from reads whatever the count of writes says.
+    /// forms were not worth their upkeep since the last scan, and the
+    /// store is far from scans whatever the count of writes says.
     pub(super) outran_at: AtomicU64,
     /// The times the upkeep thread gave its forms up, on an ask and on
     /// what its own pin held.
@@ -1397,6 +1400,8 @@ pub(super) struct Shared {
     pub(super) drop_reasons: [AtomicU64; 16],
     pub(super) rebase_refusals: [AtomicU64; 16],
     pub(super) abandons_pinned: AtomicU64,
+    /// The asks `Db::unscanned_look` made.
+    pub(super) abandons_unscanned: AtomicU64,
     /// `Options::scan_forms_off_unreused`: the times a handle gave its
     /// forms up and took them back, and the scans it made without them.
     pub(super) forms_off_entries: AtomicU64,
@@ -1427,6 +1432,24 @@ pub(super) struct Shared {
     /// trim; and the trims made. Only the trim thread reads the floor and
     /// writes the counts.
     pub(super) trim_wanted: std::sync::atomic::AtomicBool,
+    /// The bytes of forms the writer gave up (`Reader::give_up_blocks`) whose
+    /// look is not asked yet: the retire list holds their published copies
+    /// until every read that could be walking one has ended, so it is asked
+    /// once the list has emptied (`Shared::trim_swept`).
+    pub(super) trim_waiting: AtomicUsize,
+    /// The bytes of forms given up since the controller's last step
+    /// (`Maint::z_refilling`); whether the trim asked is one of theirs, and
+    /// whether it has been made and the records are to be asked back into
+    /// its room (`Maint::z_refill_look`).
+    pub(super) room_given: AtomicU64,
+    /// The blocks the store's scans have walked by the block path
+    /// (`Reader::note_walked`): what the forms' upkeep is weighed against.
+    pub(super) blocks_walked: AtomicU64,
+    /// Nanoseconds the reads have waited on faults the block cache's own
+    /// bytes made (`Maint::z_faults_are_the_caches`).
+    pub(super) fault_ns: AtomicU64,
+    pub(super) trim_refills: std::sync::atomic::AtomicBool,
+    pub(super) refill_due: std::sync::atomic::AtomicBool,
     pub(super) trim_thread: std::sync::OnceLock<std::thread::Thread>,
     /// The trim thread in flight, where whoever starts it puts it: the
     /// writer at the open of a store that fits its forms from the start,
@@ -1723,7 +1746,14 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
             }
             // A landing's ask for the room trims whatever is free.
             let room = shared.trim_for_room.swap(false, AtomicOrdering::AcqRel);
+            let refills = shared.trim_refills.swap(false, AtomicOrdering::AcqRel);
             trim_free_memory(shared, if room { 0 } else { stride });
+            if refills {
+                shared.refill_due.store(true, AtomicOrdering::Release);
+                if let Some(t) = shared.maint_thread.get() {
+                    t.unpark();
+                }
+            }
             continue;
         }
         std::thread::park();
@@ -1995,7 +2025,7 @@ thread_local! {
 
 pub(super) struct RetireNode<T> {
     pub(super) epoch: u64,
-    /// Never read: held to be dropped.
+    /// Held to be dropped.
     pub(super) _item: T,
     pub(super) next: *mut RetireNode<T>,
 }
@@ -2121,10 +2151,20 @@ impl<T> RetireList<T> {
     /// nothing, and `oldest` is where the sweep's barrier is: it is told
     /// the lowest tag in the list, so it can answer without one when no
     /// pin it can see is at or past that tag (`Readers::oldest_for`).
-    pub(super) fn sweep(&self, mut oldest: impl FnMut(u64) -> u64) {
+    pub(super) fn sweep(&self, oldest: impl FnMut(u64) -> u64) {
+        self.sweep_holding(oldest, |_| false);
+    }
+
+    /// `sweep`, and whether an item `holds` may be left: one this sweep
+    /// kept, or whatever another sweep has in its hands.
+    pub(super) fn sweep_holding(
+        &self,
+        mut oldest: impl FnMut(u64) -> u64,
+        mut holds: impl FnMut(&T) -> bool,
+    ) -> bool {
         // Nothing retired, in the list or in a sweep's hands.
         if self.len.load(AtomicOrdering::Relaxed) == 0 {
-            return;
+            return false;
         }
         // Said before the list is taken, and so after the unpin this sweep
         // follows (`asks`).
@@ -2136,7 +2176,7 @@ impl<T> RetireList<T> {
                 // put back what it keeps, or being pushed by a thread
                 // that sweeps after.
                 self.found_taken.fetch_add(1, AtomicOrdering::Relaxed);
-                return;
+                return true;
             }
             let mut lowest = u64::MAX;
             let mut q = p;
@@ -2153,6 +2193,7 @@ impl<T> RetireList<T> {
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
             let mut freed = 0;
+            let mut held = false;
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
@@ -2161,6 +2202,7 @@ impl<T> RetireList<T> {
                     drop(unsafe { Box::from_raw(p) });
                     freed += 1;
                 } else {
+                    held |= holds(unsafe { &(*p)._item });
                     unsafe { (*p).next = first };
                     if first.is_null() {
                         last = p;
@@ -2171,7 +2213,7 @@ impl<T> RetireList<T> {
             }
             self.len.fetch_sub(freed, AtomicOrdering::Relaxed);
             if first.is_null() {
-                return;
+                return false;
             }
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
@@ -2180,7 +2222,7 @@ impl<T> RetireList<T> {
             // taken.
             let now = self.asks.load(AtomicOrdering::SeqCst);
             if now == said {
-                return;
+                return held;
             }
             said = now;
         }
@@ -2358,12 +2400,38 @@ impl Shared {
             + self.scans_merged.load(AtomicOrdering::Relaxed)
     }
 
-    /// Whether the writes have outrun the upkeep since the store was last
-    /// scanned: the thread gave its forms up
-    /// and no scan has come since.
+    /// Whether the thread has given its forms up since the store was last
+    /// scanned, outrun by the writes or for want of a scan.
     pub(super) fn outran(&self) -> bool {
         let at = self.outran_at.load(AtomicOrdering::Acquire);
         at != u64::MAX && at == self.scans_all()
+    }
+
+    /// The trim thread asked for a look at what the allocator holds free
+    /// (`Options::forms_trim_bytes`).
+    pub(super) fn ask_trim(&self) {
+        self.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = self.trim_thread.get() {
+            t.unpark();
+        }
+    }
+
+    /// The look for forms given up (`Reader::give_up_blocks`), asked where
+    /// nothing waits in the list that held their published copies and no
+    /// replaced state holds a copy a landing carried
+    /// (`State::carry_published`).
+    pub(super) fn trim_swept(&self) {
+        if self.trim_waiting.load(AtomicOrdering::Relaxed) > 0
+            && self.retired_forms.len() == 0
+            && !self.retired.sweep_holding(
+                |low| self.readers.oldest_for(low),
+                |st| st.forms_bytes.load(AtomicOrdering::Relaxed) > 0,
+            )
+            && self.trim_waiting.swap(0, AtomicOrdering::Relaxed) > 0
+        {
+            self.trim_refills.store(true, AtomicOrdering::Release);
+            self.ask_trim();
+        }
     }
 
     /// `path` noted retired, before it is unlinked or renamed: a durable

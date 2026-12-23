@@ -2597,7 +2597,9 @@ pub struct Options {
     /// thread trims (`malloc_trim`) when the allocator holds this much
     /// more free than it did after its last trim, so a cache that frees
     /// what its next build takes again, on one thread, is not trimmed at
-    /// all. A freed form goes back to the arena its thread took it from,
+    /// all. Forms given up until a scan that come to a stride ask as well,
+    /// fitted or not, and the raw form's files are asked back into the
+    /// page cache after that trim. A freed form goes back to the arena its thread took it from,
     /// and an arena gives memory to the system only from its top: the
     /// forms a burst's patches built on the upkeep thread and the scans
     /// after it shed stay as small free chunks in an arena nothing
@@ -2626,7 +2628,8 @@ pub struct Options {
     /// once a second and publishes what it finds; inline, it never looks
     /// and the forms are not fitted. A store that fits is never short, so
     /// in core the option changes nothing; the trim thread starts at the
-    /// look that first finds the store short. Under 1.25 GiB at ten
+    /// look that first finds the store short, or where forms are given up.
+    /// Under 1.25 GiB at ten
     /// million keys it read E 1.11x and 1.31x in two sittings, the
     /// point-read mixes 0.78-1.11x, unresolved, and the lag sweep's
     /// weighted sum 0.89x of the time with no compact form in either arm

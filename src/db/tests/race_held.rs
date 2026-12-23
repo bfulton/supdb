@@ -673,6 +673,8 @@ fn whole_tables(name: &str) -> (std::path::PathBuf, Db, Reader) {
     db.flush().unwrap();
     db.settle().unwrap();
     let h = db.reader().unwrap();
+    // The forms are published for a handle that scans.
+    h.scan(b"", 1, |_: &[u8], _: &[u8]| ()).unwrap();
     scan_and_commit(&mut db);
     (d, db, h)
 }

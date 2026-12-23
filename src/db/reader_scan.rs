@@ -45,6 +45,7 @@ impl Reader {
             let walked = self.scan_blocks(&from, limit - seen, unsealed, f);
             let again = match &walked {
                 Ok(n) => {
+                    self.note_walked(*n);
                     seen += n & !WALK_CUT;
                     n & WALK_CUT != 0
                 }
@@ -175,6 +176,7 @@ impl Reader {
             if signal {
                 st.scans.fetch_add(1, AtomicOrdering::Relaxed);
                 self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+                self.note_scanner();
                 if self.counted {
                     st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
                 }

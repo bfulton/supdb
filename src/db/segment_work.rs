@@ -636,6 +636,18 @@ pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_s
 /// through the read that finds it asleep, and not once a read.
 pub(super) const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The longest the segment work sleeps while the controller watches the
+/// store (`Maint::fall_asleep`): how late a store at rest may learn that
+/// it is no longer short.
+pub(super) const WATCH_REST_MAX: std::time::Duration = std::time::Duration::from_secs(64);
+
+/// Such a sleep after one of `last` that no read ended: twice as long, so
+/// that what the selector waits a time for comes late by no more than
+/// about the time it waited.
+pub(super) fn watch_rest_after(last: std::time::Duration) -> std::time::Duration {
+    (last * 2).clamp(SHORT_LOOK_PERIOD, WATCH_REST_MAX)
+}
+
 /// Who `Shared::slot_watching` tells of a slot's fdatasync
 /// (`Maint::slot_synced`): a test (`Db::watch_slot_writes`), and a store
 /// kept in one file.
@@ -1489,6 +1501,10 @@ pub(super) struct Maint {
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,
+    /// The length of the last sleep of a store watched, nothing where a
+    /// read or having nothing to watch has ended the run of them
+    /// (`watch_rest_after`).
+    pub(super) watch_rest: std::time::Duration,
     /// The last quiet sweep left something a read in flight holds, and
     /// the park it asked for is a look again at the floor, no sleep
     /// (`fall_asleep`).
@@ -1508,6 +1524,21 @@ pub(super) struct Maint {
     pub(super) z_census_on: bool,
     pub(super) z_census_last: ZCensusSums,
     pub(super) z_census_refaults: Option<u64>,
+    /// The pages of forms given up whose room the page cache has yet to
+    /// fill (`Maint::z_refilling`).
+    pub(super) z_refill: u64,
+    /// The step that last had a page of them come, none until the next one.
+    pub(super) z_refill_came: Option<std::time::Duration>,
+    /// The upkeep's passes and the first step that read the count there,
+    /// and the store's scans at the last step
+    /// (`Maint::z_faults_are_the_caches`).
+    pub(super) z_kept: (u64, std::time::Duration),
+    /// What point reads waited on the block cache's faults against what
+    /// scans paid back, and the blocks walked at the last step.
+    pub(super) z_lately: Lately,
+    pub(super) z_walked: u64,
+    /// `ZEvents::read_waits` then.
+    pub(super) z_waited: u64,
     pub(super) z_census_slots: Vec<u64>,
     /// Whether the last decision wanted builds (`Decision::build`); the
     /// sample job in flight, with the generation it was started at and
@@ -1767,8 +1798,18 @@ impl std::ops::Deref for Maint {
 }
 
 /// `old`, replaced in the state pointer by its caller, retired at an epoch
-/// the bump makes and freed once no reader is pinned before it.
+/// the bump makes and freed once no reader is pinned before it. Forms it
+/// holds with the store's given up are memory a trim is owed for, once the
+/// state is freed (`Shared::trim_swept`): the look that drops what a landing
+/// carried (`Reader::give_up_carried`) reads the state that stands.
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
+    if shared.outran() {
+        // SAFETY: the caller's until it is retired below.
+        let bytes = unsafe { &*old }.forms_bytes.load(AtomicOrdering::Relaxed);
+        shared
+            .trim_waiting
+            .fetch_add(bytes, AtomicOrdering::Relaxed);
+    }
     // SAFETY: the caller swapped it out of the state pointer and owns it.
     retire_in(&shared.readers, &shared.retired, unsafe {
         Box::from_raw(old)
@@ -1830,6 +1871,7 @@ impl Shared {
         if end != QuietEnd::Nothing {
             IdleCounts::add(&self.idle.quiet_sweeps);
         }
+        self.trim_swept();
         end
     }
 }

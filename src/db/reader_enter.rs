@@ -496,11 +496,13 @@ impl Reader {
         // outermost's stamp was taken again at its start, so that the
         // outermost's end read the span since the last operation inside
         // it and the window divided that by all of them.
-        if !self.zcensus_outermost() {
-            return;
-        }
+        // It wakes the segment work first, as any read does: a job of reads
+        // beside one standing cursor is all the controller may hear of.
         if self.shared.idle_asleep.0.load(AtomicOrdering::Relaxed) {
             self.wake_idle_work();
+        }
+        if !self.zcensus_outermost() {
+            return;
         }
         let gate = self.shared.zgate.load();
         // The writer's reads are counted while the controller decides, under
@@ -581,10 +583,11 @@ impl Reader {
     /// start: a caller's, one deep, or one the writer's own operation
     /// makes, a conditional write's read, which stands deeper than any
     /// read in a callback does and under which no caller's callback runs
-    /// (`WRITER_OP`).
+    /// (`WRITER_OP`). By the depth less its marks, which stand above
+    /// `WRITER_OP`: a rest or a moved view makes no read the outermost.
     #[inline]
     pub(super) fn zcensus_outermost(&self) -> bool {
-        let depth = self.depth.get();
+        let depth = self.depth_plain();
         depth == 1 || depth > WRITER_OP
     }
 
@@ -643,12 +646,48 @@ impl Reader {
         // window has a stamped operation whose faults nobody knows.
         match f1 {
             Some(f1) if w.f0 != u64::MAX => {
-                w.opflt[h][c] = w.opflt[h][c].saturating_add(f1.saturating_sub(w.f0));
+                let flt = f1.saturating_sub(w.f0);
+                w.opflt[h][c] = w.opflt[h][c].saturating_add(flt);
+                if flt > 0 && !w.scan {
+                    let wall = wall.as_nanos().min(u64::MAX as u128) as u64;
+                    let waited = match self.opts.inject().and_then(|i| i.fault_cost()) {
+                        Some(cost) => flt.saturating_mul(cost.as_nanos() as u64),
+                        None => wall.saturating_sub(cpu),
+                    };
+                    w.rwait[h] = w.rwait[h].saturating_add(waited);
+                }
             }
             _ => w.lost = true,
         }
         w.counting = false;
         self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
+        self.zwin.set(w);
+    }
+
+    /// The operation just begun, a cursor's, stands idle in its caller's
+    /// hands from here: its stamps are read up to now, and it is stamped
+    /// again for each page it walks (`zcensus_again`), so that what the
+    /// caller does between two values is no wait on a fault. Whether the
+    /// census stamps it at all: not one made inside another operation,
+    /// whose stamps stand.
+    #[inline]
+    pub(super) fn zcensus_lapse(&self) -> bool {
+        let stamped = self.attn_open.get() & ATTN_COUNTING != 0 && self.zcensus_outermost();
+        if stamped {
+            self.zcensus_end();
+        }
+        stamped
+    }
+
+    /// A lapsed operation's work goes on (`zcensus_lapse`): its thread's
+    /// faults and the two clocks read afresh, for the next end to add.
+    #[inline(never)]
+    pub(super) fn zcensus_again(&self) {
+        let mut w = self.zwin.get();
+        w.f0 = self.zcensus_faults().unwrap_or(u64::MAX);
+        w.counting = true;
+        self.attn_open.set(self.attn_open.get() | ATTN_COUNTING);
+        (w.c0, w.t0) = zstamp();
         self.zwin.set(w);
     }
 
@@ -698,6 +737,7 @@ impl Reader {
         w.busy = [0; 2];
         w.opcpu = [[0; 2]; 2];
         w.opflt = [[0; 2]; 2];
+        w.rwait = [0; 2];
         w.t0 = now;
     }
 
@@ -840,6 +880,12 @@ impl Reader {
             bump(&s.zcfwall, busy);
             bump(&s.zcfcpu, cpu);
             bump(&s.zcfflt, flt);
+        }
+        // No price of a fault is read off reads a commit ran beside, but
+        // what those that faulted waited is what they waited.
+        let waited = w.rwait[0].saturating_add(scale(w.rwait[1], tops[0], u64::from(w.sampled[0])));
+        if waited > 0 {
+            zfile::ZEvents::add(&self.shared.z.read_waits, waited);
         }
         // The least CPU an operation took, by class: the class's stamps'
         // CPU over their count, which is the window's CPU over its
@@ -1389,6 +1435,9 @@ impl Reader {
         // work, gone quiet with only snapshots' pins holding what waits,
         // sleeps on this (`sweep_quiet_lists`).
         release_and_sweep(&self.shared.readers, self.own(), &self.shared.quiet_lists());
+        // Forms given up under the snapshot are free now, and nobody else
+        // may look: the store's threads sleep on this release.
+        self.shared.trim_swept();
         // After the unpin: the slot's pin says it all again.
         if snap {
             self.shared.readers.page_set_at(self.own(), 0);

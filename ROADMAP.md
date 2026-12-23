@@ -456,6 +456,32 @@ such citation to its commit.
   level with `supdb-heldinplace` in both orders at a hundred and three
   hundred thousand keys, with E and the scan passes no slower. Design:
   `docs/measurements.md`, "Beside FASTER in memory".
+- [ ] **The first second of a pass beside a writer, past memory.** Once
+  the store reads as one nobody scans, the forms are given up at the pass's
+  start, and the default still trails the arm that keeps none by more than a
+  tenth in reads and in updates
+  (`bench ab --arms supdb,supdb-nocache --size 3000000 --bound 1073741824 --passes load,lag,beside --reps 3`
+  at `6ecd69dac`, two sittings). All of it is in the pass's first second:
+  after it both arms run at one rate, and the writer waits for the upkeep at
+  no commit of the pass. The forms' memory is freed through the allocator,
+  swept and then trimmed, and the group's anonymous memory stands meanwhile,
+  so the reader faults on the device; then the refill reads the records back
+  and the reader waits for its pages. Done when the forms' buffers go back
+  to the kernel as they are freed, with no trim, and the pairing above reads
+  within a tenth in two sittings.
+- [ ] **A scan every few hundred commits.** A store that scans once in three
+  hundred commits of a hundred writes updates at about half to four fifths
+  the rate of one with no cache where a handle or the writer scans under
+  `SyncPolicy::EveryN`, and at under a half through a handle under
+  `SyncPolicy::Explicit`, read by a probe in one sitting. The first commit after nearly every such scan
+  waits for the upkeep thread's pass to end so as to take the upkeep back
+  (`Upkeep::wait_ns`), and no balance is charged with that wait: `Unscanned`
+  counts the commits' holds and the reads' faults. Charged with it, the
+  store under `Explicit` regained a part of it and the one under
+  `EveryN` that scans itself lost more, since the forms stood down were
+  built again for the next scan. Done when the suite has the shape as a
+  pass, the wait is charged or taken away, and the default reads within a
+  tenth of the arm with no cache there while its scans keep their rate.
 - [ ] **The upkeep thread's alertness beside point writes.** Backed off,
   the thread costs A a sixth less and E an unresolved amount. Done when E's
   price is counted at ten, a hundred and three hundred thousand keys and

@@ -612,6 +612,14 @@ mod owed_slot;
 #[path = "db/tests/merge_runs.rs"]
 mod merge_runs;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/census_ops.rs"]
+mod census_ops;
+
+#[cfg(test)]
+#[path = "db/tests/forms_room.rs"]
+mod forms_room;
+
 #[cfg(test)]
 #[path = "db/tests/trim_stride.rs"]
 mod trim_stride;

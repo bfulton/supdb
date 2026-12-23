@@ -598,6 +598,9 @@ src/db.rs	store_of_keys_sealed_at	crypt	test	2	stays	cipher_looks: the settled s
 src/db.rs	store_of_keys_sealed_at	vault::tests	test	1	stays	cipher_looks: the settled store of keys that the tests of a cursor's and a scan's holds are over
 src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cipher	test	4	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
+src/db.rs	counted	cipher	test	3	stays	census_ops: a read inside another operation is counted by no window, in the clear and under a cipher, whose reads beside a cursor carry a rest's mark
+src/db.rs	counted	crypt	test	3	stays	census_ops: a read inside another operation is counted by no window, in the clear and under a cipher, whose reads beside a cursor carry a rest's mark
+src/db.rs	counted	vault::tests	test	1	stays	census_ops: a read inside another operation is counted by no window, in the clear and under a cipher, whose reads beside a cursor carry a rest's mark
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	cipher	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_file_begun_after_a_covered_record_a_cut_took_ends_the_log	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	Db::open_direct_table	vault (field or module word)	code	1	stays	a run's table is built in memory under a cipher, whose files are the vault's, and on a file of its own in the clear

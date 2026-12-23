@@ -505,7 +505,8 @@ impl Maint {
     /// Whether nothing is in flight and nothing is owed: no seal, merge,
     /// build, warm, sample or rewarm, no landing or look the loop would
     /// make again at its next turn whatever happened meanwhile, and the
-    /// controller (`ZPages::Auto`) at the raw gate, settled. Each word read
+    /// controller (`ZPages::Auto`) at the raw gate, settled, or watching a
+    /// store it may have work for later (`watch_rest`). Each word read
     /// here is one whose change wakes the thread, or one the loop itself
     /// writes. Anything this does not know of keeps the loop polling.
     /// A stopped seal queue (`Shared::seal_wedged`, `seals_stopped`) is
@@ -551,6 +552,9 @@ impl Maint {
             || sh.z_redrop_owe.load(AtomicOrdering::Acquire)
             || sh.z_finish_live.load(AtomicOrdering::Acquire) != 0
             || sh.retired_heads.len() > 0
+            // The trim thread unparks this one, but a wait in the turn's
+            // own work may have taken that.
+            || sh.refill_due.load(AtomicOrdering::Acquire)
         {
             return false;
         }
@@ -576,9 +580,19 @@ impl Maint {
             return false;
         }
         if self.z_auto {
-            if self.shared.zgate.load() != zselect::GATE_RAW
-                || self.zsel.phase() != zselect::Phase::Fits
-                || self.z_past_fill
+            // In SUSPECT it looks at its clock (`clock_due`), and a read
+            // wakes it: a neighbour that refaults keeps the selector there
+            // for as long as it goes on, with nothing for this store to do.
+            // A store past the fill share (`z_past_fill`) sleeps so as well:
+            // the heads it copies (`z_heads_look`) are for scans.
+            let suspect = self.zsel.phase() == zselect::Phase::Suspect;
+            let gate = if suspect {
+                zselect::GATE_CENSUS
+            } else {
+                zselect::GATE_RAW
+            };
+            if self.shared.zgate.load() != gate
+                || !(suspect || self.zsel.phase() == zselect::Phase::Fits)
                 || self.z_ask_pending
                 || self.z_conv_waits
             {
@@ -601,8 +615,9 @@ impl Maint {
     }
 
     /// Asleep with no deadline, or with only the clock's own work's
-    /// (`clock_due`): the flag raised and, under the controller, the raw
-    /// gate marked (`ZGate::sleep`), so that the first read under the
+    /// (`clock_due`) or the next look at a store the selector suspects
+    /// or one past the fill share (`watch_rest`): the flag raised and,
+    /// under the controller, the raw gate marked (`ZGate::sleep`), so that the first read under the
     /// census wakes the thread; a job, a landing's thread, a read that
     /// asks for the store's shaping, a test's seam, the close and a crash
     /// unpark it as they did. The sleep's length, for `second_look`'s
@@ -613,7 +628,15 @@ impl Maint {
         if self.plan_unlooked() {
             return None;
         }
-        let clock = self.clock_due();
+        let mut clock = self.clock_due();
+        let mut rest = std::time::Duration::ZERO;
+        if self.z_auto && (self.zsel.phase() == zselect::Phase::Suspect || self.z_past_fill) {
+            rest = watch_rest_after(self.watch_rest);
+            clock = Some(clock.map_or(rest, |c| c.min(rest)));
+            // Read afresh at the next step: what the group refaulted while
+            // the store rested is no interval's (`z_refault_delta`).
+            self.z_census_refaults = None;
+        }
         raise_asleep(&self.shared.idle_asleep.0);
         if self.z_auto {
             self.shared.zgate.sleep();
@@ -640,6 +663,8 @@ impl Maint {
                 return Some(MAINT_POLL);
             }
         }
+        // Taken only here: a look at the floor is no rest to double.
+        self.watch_rest = rest;
         Some(clock.unwrap_or(IDLE_FOREVER))
     }
 
@@ -664,6 +689,7 @@ impl Maint {
         }
         if !mine {
             self.quiet_looks = 0;
+            self.watch_rest = std::time::Duration::ZERO;
         }
     }
 
@@ -1256,6 +1282,7 @@ impl Maint {
             replan_owed: false,
             short_last: None,
             quiet_looks: 0,
+            watch_rest: std::time::Duration::ZERO,
             floor_look: false,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
@@ -1265,6 +1292,12 @@ impl Maint {
             z_census_on: false,
             z_census_last: ZCensusSums::default(),
             z_census_refaults: None,
+            z_refill: 0,
+            z_refill_came: None,
+            z_kept: (0, std::time::Duration::ZERO),
+            z_lately: Lately::default(),
+            z_walked: 0,
+            z_waited: 0,
             z_census_slots: Vec::new(),
             z_want_build: false,
             z_sampling: None,

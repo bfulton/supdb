@@ -487,9 +487,61 @@ impl Reader {
             return;
         }
         self.fs().freed.set(0);
-        self.shared.trim_wanted.store(true, AtomicOrdering::Release);
-        if let Some(t) = self.shared.trim_thread.get() {
-            t.unpark();
+        self.shared.ask_trim();
+    }
+
+    /// The writer's forms dropped until a scan takes them back, and their
+    /// memory given to the system: nothing builds into it meanwhile,
+    /// whether or not the store reads as short (`Reader::fits_short`),
+    /// which counts what the forms held as memory the records cannot have.
+    /// Asked once the published copies are free, which is when the reads
+    /// that could be walking one have ended (`Shared::trim_swept`): a trim
+    /// at the drop ran before the frees and nothing asked again, and a
+    /// cache of 350 MB given up under 1 GiB stayed with the allocator while
+    /// the records were read from the device.
+    pub(super) fn give_up_blocks(&self, why: usize) {
+        let bytes = self.fs().cache_bytes.get();
+        self.drop_blocks_for(why);
+        self.shared.cache_seen.store(0, AtomicOrdering::Relaxed);
+        self.shared
+            .room_given
+            .fetch_add(bytes as u64, AtomicOrdering::Relaxed);
+        self.trim_given_up(bytes);
+    }
+
+    /// Forms given up that a landing had carried into the state it
+    /// published meanwhile (`State::carry_published`), dropped from there
+    /// too: the giving up drops from the state its pass is pinned to. For
+    /// the thread at its pass's end, inside the operation: a landing past
+    /// this look is the next pass's, which the next commit lends, since a
+    /// writer files nothing itself with the store outrun.
+    pub(super) fn give_up_carried(&self) {
+        if !self.shared.outran() {
+            return;
+        }
+        let p = self.shared.state.load(AtomicOrdering::Acquire);
+        // SAFETY: published, and this operation is pinned.
+        let bytes = unsafe { &*p }.forms_bytes.load(AtomicOrdering::Relaxed);
+        if bytes == 0 {
+            return;
+        }
+        if !self.held.load(AtomicOrdering::Relaxed).is_null() {
+            self.held.store(p, AtomicOrdering::Relaxed);
+        }
+        self.retract_published();
+        self.trim_given_up(bytes);
+    }
+
+    /// The trim owed for `bytes` of forms given up, where they come to the
+    /// stride: asked once no copy of them stands (`Shared::trim_swept`).
+    fn trim_given_up(&self, bytes: usize) {
+        let stride = self.opts.forms_trim_bytes;
+        if stride > 0 && bytes >= stride {
+            start_trimmer(&self.shared, &self.opts);
+            self.shared
+                .trim_waiting
+                .fetch_add(bytes, AtomicOrdering::Relaxed);
+            self.shared.trim_swept();
         }
     }
 
@@ -802,7 +854,7 @@ impl Reader {
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
-        self.drop_blocks_for(7);
+        self.give_up_blocks(7);
         self.shared
             .upkeep_lives
             .store(u64::MAX, AtomicOrdering::Relaxed);
@@ -1311,6 +1363,7 @@ impl Reader {
         self.sweep_retired_snaps();
         self.sweep_retired_z();
         if self.shared.retired_forms.len() == 0 {
+            self.shared.trim_swept();
             return;
         }
         self.shared.readers.bump();
@@ -1319,6 +1372,7 @@ impl Reader {
         self.shared
             .retired_forms
             .sweep(|low| self.shared.readers.oldest_for(low));
+        self.shared.trim_swept();
     }
 
     /// The sweep at the end of an operation (`Options::forms_fit_sweep`):
@@ -1425,7 +1479,7 @@ impl Reader {
     #[inline]
     pub(super) fn forms_off_scan(&self, from: &[u8]) -> bool {
         // The writer's own scans alone, and only while no handle the
-        // caller holds is live: the forms are published for the handles,
+        // caller holds is live: the forms are published for those that scan,
         // whose reads of one block across threads are a reuse no handle's
         // own starts show (the threaded scans beside the mixes read 0.85x
         // with every handle keeping none). The test is in the scan and
@@ -1551,7 +1605,7 @@ impl Reader {
     /// publish keeps tables for it.
     pub(super) fn forms_off_enter(&self) {
         self.stop_ahead();
-        self.forms_drop_all();
+        self.forms_drop_all(true);
         self.fs().forms_off.set(true);
         self.forms_off_now.set(true);
         self.shared
@@ -1578,7 +1632,7 @@ impl Reader {
     /// read, dropped with everything else, so the block path builds its
     /// own from the memtables as they stand.
     pub(super) fn forms_off_leave(&self) {
-        self.forms_drop_all();
+        self.forms_drop_all(false);
         self.fs().forms_off.set(false);
         self.forms_off_now.set(false);
         self.shared
@@ -1595,11 +1649,16 @@ impl Reader {
     /// build: a block the writer holds no form for has none published as
     /// the block, since the writer's next write into it would leave the
     /// published one standing short of the write.
-    pub(super) fn forms_drop_all(&self) {
+    /// Given up (`up`), their memory goes back to the system.
+    pub(super) fn forms_drop_all(&self, up: bool) {
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
-        self.drop_blocks_for(8);
+        if up {
+            self.give_up_blocks(8);
+        } else {
+            self.drop_blocks_for(8);
+        }
         if self.slot.is_none() {
             self.shared
                 .upkeep_lives
@@ -1622,6 +1681,37 @@ impl Reader {
         }
     }
 
+    /// The blocks a scan of `seen` entries walked, counted toward what the
+    /// forms save (`Unscanned`): kept by the handle and added to the
+    /// store's count `WALKED_SAID` at a time, the writer's at its commit.
+    /// `seen` may carry `WALK_CUT`, which the walk's going on is left to
+    /// drop.
+    #[inline(always)]
+    pub(super) fn note_walked(&self, seen: usize) {
+        let n = self.walked.get() + ((seen & !WALK_CUT) / CACHE_BLOCK) as u64 + 1;
+        self.walked.set(n);
+        if n >= WALKED_SAID {
+            self.say_walked();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn say_walked(&self) {
+        self.shared
+            .blocks_walked
+            .fetch_add(self.walked.take(), AtomicOrdering::Relaxed);
+    }
+
+    /// This handle's first scan: one the forms are published for from here.
+    pub(super) fn note_scanner(&self) {
+        if self.counted && !self.scanned.replace(true) {
+            self.shared
+                .scan_handles
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
     /// A scan said to the regimes that follow scans, as the block path
     /// says it (`scan_blocks`): once a commit for a handle, at every scan
     /// for the writer.
@@ -1634,6 +1724,7 @@ impl Reader {
         if self.slot.is_none() || self.signalled.replace(now) != now {
             st.scans.fetch_add(1, AtomicOrdering::Relaxed);
             self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+            self.note_scanner();
             if self.counted {
                 st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
             }
@@ -1646,6 +1737,7 @@ impl Reader {
             if self.signalled.replace(now) == now {
                 return;
             }
+            self.note_scanner();
         }
         self.shared
             .scans_merged
@@ -1716,13 +1808,16 @@ impl Reader {
     }
 
     /// Whether the forms are published now: always when `force`d, else
-    /// only for a handle the caller holds. A publish is an `Arc` clone of
-    /// the writer's own form, so every patch after it copies the block
-    /// first; with no handle live the writer settles and leaves the forms
-    /// dirty, and a claim files the backlog and publishes every dirty
-    /// form.
+    /// only for a handle that has scanned and that the caller holds: the
+    /// forms are there for scans, and one nobody scans is published for
+    /// nobody, as it is kept for nobody (`Db::unscanned_look`). A publish
+    /// is an `Arc` clone of the writer's own form, so every patch after it
+    /// copies the block first: for handles that only get, a rewrite would
+    /// copy a block a write. With no handle that scans the writer settles
+    /// and leaves the forms dirty, and a claim files the backlog and
+    /// publishes every dirty form, for the scan the handle may be for.
     pub(super) fn publishing(&self, force: bool) -> bool {
-        force || self.shared.live_handles.load(AtomicOrdering::Relaxed) > 0
+        force || self.shared.scan_handles.load(AtomicOrdering::Relaxed) > 0
     }
 
     /// Every block this handle built or patched since the
@@ -1763,11 +1858,11 @@ impl Reader {
     /// are current to the whole log, and every dirty block published at
     /// the log's length. Only when nothing is staged -- the writer's own
     /// scans settle staged writes into its tables, and a handle must not
-    /// find those -- and otherwise at the next commit. At the next commit
+    /// find those -- and otherwise at the commit after the handle's scan. So
     /// too where the claim is made inside the callback of a scan of the
     /// writer's: the scan walks by the snapshot and the tables this would
     /// move, and holds the first as borrowed, by which this one knows it;
-    /// and it was counted before it walked, which makes that commit's
+    /// and it was counted before it walked, which makes the next commit's
     /// maintenance due (`settle_due`).
     pub(super) fn publish_for_handle(&self) {
         if self.slot.is_some() || !self.cache_on() {
@@ -1779,9 +1874,6 @@ impl Reader {
         let st = self.state();
         let mem = self.mem();
         if mem.log_len() != mem.committed_log() {
-            if self.opts.commit_forms() && self.fs().dirty_any.get() {
-                self.fs().publish_due.set(true);
-            }
             return;
         }
         // The log read and the batch settled first, which is the order a
@@ -2634,8 +2726,8 @@ impl Reader {
         // and the scans after it ran at 0.74x.
         // Outrun since the last scan, the upkeep gave its forms up: far,
         // whatever the count of writes.
-        let far = !reads_around(life, writes - self.fs().writes_at_scan.get(), keys)
-            || self.shared.outran();
+        let outran = self.shared.outran();
+        let far = outran || !reads_around(life, writes - self.fs().writes_at_scan.get(), keys);
         // Far from any scan nothing is filed unless the hand-over forces
         // it: what a commit files here is dropped at the next landing
         // before anything reads it, and the one-shot reasons below keep
@@ -2645,7 +2737,10 @@ impl Reader {
         // again at every landing, anonymous memory of the store's own
         // size, which killed the load under a gibibyte where the shape
         // that filed nothing ran in a third of the memory.
-        if far && !self.force_due.get() {
+        // Forms given up are not filed into even then: made again with no
+        // scan since, they would stand published from tables the giving up
+        // takes for gone (`give_up_carried`).
+        if outran || (far && !self.force_due.get()) {
             self.settle_refuse(consume, 1);
             return Some(false);
         }
@@ -2661,11 +2756,6 @@ impl Reader {
             self.fs().ahead.borrow().as_ref().is_some_and(|a| {
                 !a.done.get() && a.posted.load(std::sync::atomic::Ordering::Acquire)
             });
-        let publish_due = if consume {
-            self.fs().publish_due.replace(false)
-        } else {
-            self.fs().publish_due.get()
-        };
         // A freeze since the last look that left the tables to be carried
         // across it (`Options::freeze_settles` off), with the frozen table's
         // writes to settle: the look's to make, near a scan, as a burst's
@@ -2686,7 +2776,6 @@ impl Reader {
             || backlog >= bound
             || burst
             || posted
-            || publish_due
             || (froze && !far);
         if owed && !other && consume {
             self.shared
