@@ -233,7 +233,7 @@ pub(super) struct State {
     /// writer commits several times before a handle reads again.
     pub(super) reader_scans: AtomicU64,
     /// The write log position every canonical form is
-    /// current to, `usize::MAX` while the table is not maintained.
+    /// current to, `FORMS_AT_NONE` while the table is not maintained.
     pub(super) forms_at: AtomicUsize,
     /// Whether every block an unsealed key overlays has a
     /// canonical form, so a null slot is a clean block.
@@ -253,6 +253,12 @@ pub(super) struct State {
     pub(super) forms_bytes: AtomicUsize,
 }
 
+/// `State::forms_at` while no canonical form is kept: the position of no
+/// commit, and not `usize::MAX`, which is the position a handle at
+/// `Isolation::Dirty` reads at. A scan then asks whether the forms are at its
+/// position with one compare, whatever its isolation.
+pub(super) const FORMS_AT_NONE: usize = usize::MAX - 1;
+
 /// What a reader takes for a published form newer than the position it
 /// reads at: a wide mark, which every reader of a slot builds its own for.
 pub(super) static NEWER_FORM: Cached = Cached::Wide(WideBlock {
@@ -262,6 +268,7 @@ pub(super) static NEWER_FORM: Cached = Cached::Wide(WideBlock {
     walks: 0,
     rent_keys: 0,
     heavy: false,
+    short: false,
 });
 
 /// A block form the writer keeps current at every commit,
@@ -345,6 +352,7 @@ impl State {
                         walks: 0,
                         rent_keys: 0,
                         heavy: false,
+                        short: false,
                     }))
                 } else {
                     form.clone()
@@ -427,25 +435,30 @@ pub(super) const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 /// the writers' list's lock where the store asks whether a handle has
 /// written (`Shared::handle_writes`).
 ///
-/// Beside the count, whether the slot's pin is a snapshot's, taken outside
-/// any operation of its handle. A freeze waits out the handles that have
-/// written the shared table by their pins (`Db::wait_shared_writers_out`),
-/// and a snapshot's pin stands for as long as it is held while its handle
-/// writes nothing (`Reader::may_write_shared`), so the freeze reads this in
-/// place of such a pin: a flush waited for as long as a handle that had
-/// written held a snapshot. Set after the pin and cleared before the unpin,
-/// sequentially consistent on both sides, so a write the handle makes
-/// after its release pins after the freeze closed the table, and reads it
-/// closed. Here and not in the slot, whose four lines are full.
+/// Beside the count, whether a write of the handle's is in flight, which is
+/// what a freeze of the shared table waits for
+/// (`Db::wait_shared_writers_out`, `write_begins`). Not the slot's pin: a
+/// read holds that too, a cursor's or one whose callback runs, for as long
+/// as its caller likes and on whichever thread, the writer's own among them.
+///
+/// And whether the slot's pin is a snapshot's, taken outside any operation
+/// of its handle, for the quiet sweep, which waits out a read in flight and
+/// sleeps on a snapshot (`sweep_quiet_lists`): set after the pin and cleared
+/// before the unpin. Here and not in the slot, whose four lines are full.
 #[repr(align(128))]
-pub(super) struct WriteCount(
-    pub(super) AtomicU64,
-    pub(super) std::sync::atomic::AtomicBool,
-);
+pub(super) struct WriteCount {
+    pub(super) count: AtomicU64,
+    pub(super) writing: crate::sync::AtomicBool,
+    pub(super) snapshot: std::sync::atomic::AtomicBool,
+}
 
 impl WriteCount {
     pub(super) fn new() -> WriteCount {
-        WriteCount(AtomicU64::new(0), std::sync::atomic::AtomicBool::new(false))
+        WriteCount {
+            count: AtomicU64::new(0),
+            writing: crate::sync::AtomicBool::new(false),
+            snapshot: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 }
 
@@ -771,7 +784,7 @@ pub(super) struct Shared {
     #[cfg(test)]
     pub(super) fail_finish_spawn: std::sync::atomic::AtomicBool,
     /// A test's: which of the store's next threads the system refuses, a
-    /// bit each (`REFUSE_SEAL`, `REFUSE_MERGE`, `REFUSE_AHEAD`), taken by
+    /// bit each (`REFUSE_SEAL` and those after it), taken by
     /// the spawn it refuses (`Shared::store_thread`).
     #[cfg(test)]
     pub(super) refuse_threads: std::sync::atomic::AtomicU8,
@@ -780,16 +793,30 @@ pub(super) struct Shared {
     /// as it panics.
     #[cfg(test)]
     pub(super) panics: std::sync::atomic::AtomicU8,
+    /// A test's: the error a promotion's links are refused with from here
+    /// on, zero for none, and how many were asked for since.
+    #[cfg(test)]
+    pub(super) refuse_links: (std::sync::atomic::AtomicI32, std::sync::atomic::AtomicU64),
     /// A test's: raised by the close as it joins a build at a merge's
     /// finish (`Maint::stop`), so that a test sees the close at its join
     /// and not only not returned yet.
     #[cfg(test)]
     pub(super) finish_joining: std::sync::atomic::AtomicBool,
+    /// The same of a build of the segment work's own (`Maint::join_forms`).
+    #[cfg(test)]
+    pub(super) form_joining: std::sync::atomic::AtomicBool,
     /// A test's: a build at a merge's finish that has said it ended
     /// (`ZFinishEnd`) stays there, its thread not yet gone, while this is
     /// set: what the thread still holds past its word is then read.
     #[cfg(test)]
     pub(super) finish_end_pause: std::sync::atomic::AtomicBool,
+    /// A test's: a builder ahead passes this before it builds anything, also
+    /// as the store goes, which `ahead_hold` holds no builder through.
+    #[cfg(test)]
+    pub(super) ahead_gate: std::sync::Arc<std::sync::Mutex<()>>,
+    /// A test's: the trim's thread passes this as it ends.
+    #[cfg(test)]
+    pub(super) trim_gate: std::sync::Arc<std::sync::Mutex<()>>,
     /// The outputs those builds are of, by the name each had at its finish,
     /// from its slot taken to its thread's end: an output being built at
     /// its finish is a build in flight -- not built ahead again, and in
@@ -987,6 +1014,10 @@ pub(super) struct Shared {
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.
     pub(super) shares: bool,
+    /// Whether the store is closing, or gone (`Db::end_writes`): a handle's
+    /// write that no table is there to take asks it, and is refused where
+    /// it would be answered to come again after a commit.
+    pub(super) ended: std::sync::atomic::AtomicBool,
     /// Whether a seal's ordered index carries its piece's facts
     /// (`KeyCheck::AtFirstRead`), read by the seal's job from the state
     /// it already holds rather than captured beside it.
@@ -1010,7 +1041,9 @@ pub(super) struct Shared {
     pub(super) shared_writes_held: AtomicU64,
     /// A test's: a freeze's grace held between its read of the writers' list
     /// and its reads of their slots, for as long as bit 0 stands
-    /// (`Db::hold_shared_grace`); bit 1 says the grace is waiting there.
+    /// (`Db::hold_shared_grace`); bit 1 says the grace is waiting there,
+    /// and bit 6 that a grace since has come to wait for a write in flight
+    /// (`Reader::shared_grace_waits`).
     pub(super) shared_grace_hold: std::sync::atomic::AtomicU8,
     /// Whether the writer keeps no block forms just now
     /// (`Options::scan_forms_off_unreused`), mirrored where the segment
@@ -1123,6 +1156,10 @@ pub(super) struct Shared {
     /// `forms_at` and `forms_complete` as they were, which is the state a
     /// reader meets between a publish's slots and its position.
     pub(super) forms_position_hold: std::sync::atomic::AtomicBool,
+    /// A test's hold on the builder ahead (`Db::hold_ahead`): while set, a
+    /// builder waits with the forms it has built in hand.
+    #[cfg(feature = "testing")]
+    pub(super) ahead_hold: std::sync::atomic::AtomicBool,
     /// The segment work's failure is kept (`Shared::wedge`): a seal
     /// failed -- its landing, or the step that makes its segments durable,
     /// before its readable landing or after it, or the presync of a
@@ -1143,7 +1180,7 @@ pub(super) struct Shared {
     /// that every commit, `sync`, `flush` and `settle` answers it; a reopen
     /// replays every WAL the manifest does not cover and sweeps the
     /// segments it does not name.
-    pub(super) seal_wedged: std::sync::atomic::AtomicBool,
+    pub(super) seal_wedged: crate::sync::AtomicBool,
     /// Why the queue stopped: the first failure's kind, and what failed and
     /// why in its own words, which the store's answer carries
     /// (`Shared::kept_err`).
@@ -1211,7 +1248,7 @@ pub(super) struct Shared {
     pub(super) fail_spare_sync: std::sync::atomic::AtomicBool,
     /// An error of the segment work's, for the writer's next commit to
     /// return: one slot, the first error kept.
-    pub(super) maint_err: AtomicPtr<std::io::Error>,
+    pub(super) maint_err: crate::sync::AtomicPtr<std::io::Error>,
     /// The store is closing: the segment work's thread joins what is in
     /// flight and lands nothing more, as a writer dropped mid-seal did.
     pub(super) maint_stop: std::sync::atomic::AtomicBool,
@@ -1454,20 +1491,17 @@ pub(super) fn raw_rewarm_ask(
             // mapped the store's file after the store had gone.
             Some(d) => {
                 let p = p.clone();
-                let live = shared.life.job();
                 let life = shared.life.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("supdb-zask-late".into())
-                    .spawn(move || {
-                        let _live = live.on_thread();
-                        std::thread::sleep(d);
-                        if life.dead() {
-                            return;
-                        }
-                        if let Ok(m) = vault::map(&p) {
-                            let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
-                        }
-                    });
+                let builder = thread_named("supdb-zask-late");
+                let spawned = shared.life.thread(builder, move || {
+                    std::thread::sleep(d);
+                    if life.dead() {
+                        return;
+                    }
+                    if let Ok(m) = vault::map(&p) {
+                        let _ = crate::bytes::Bytes::advise_willneed(&m, 0, map_len(&m));
+                    }
+                });
                 if let Ok(h) = spawned {
                     shared
                         .z_finish_threads
@@ -1669,6 +1703,8 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
         }
         std::thread::park();
     }
+    #[cfg(test)]
+    drop(shared.trim_gate.lock());
 }
 
 /// The trim thread in flight: its handle and the flag that stops it.
@@ -1700,9 +1736,7 @@ pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
     let stride = opts.forms_trim_bytes;
-    let spawned = std::thread::Builder::new()
-        .name("supdb-trim".into())
-        .spawn(move || trim_loop(&held, &flag, stride));
+    let spawned = thread_named("supdb-trim").spawn(move || trim_loop(&held, &flag, stride));
     if let Ok(handle) = spawned {
         let _ = shared.trim_thread.set(handle.thread().clone());
         slot.trimmer = Some(Trimmer {
@@ -2189,6 +2223,15 @@ impl Drop for Shared {
 pub(super) const REFUSE_SEAL: u8 = 1;
 pub(super) const REFUSE_MERGE: u8 = 2;
 pub(super) const REFUSE_AHEAD: u8 = 4;
+/// The segment work's own thread, made as the store is (`Db::go_away`):
+/// asked for ahead of the store by `REFUSE_AT_MAKING`.
+pub(super) const REFUSE_MAINT: u8 = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// The threads refused to the stores this thread makes from here on.
+    pub(super) static REFUSE_AT_MAKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 /// Where a test has a thread of the store's panic (`Shared::panics`): the
 /// upkeep's pass as it starts, and at the settle of the live table's
@@ -2242,7 +2285,7 @@ impl Shared {
         let w = self.writer_slots.lock().unwrap_or_else(|e| e.into_inner());
         let listed: u64 = w
             .iter()
-            .map(|&s| self.write_counts[s].0.load(AtomicOrdering::Acquire))
+            .map(|&s| self.write_counts[s].count.load(AtomicOrdering::Acquire))
             .sum();
         (
             self.writes_departed
@@ -2358,23 +2401,8 @@ impl Shared {
     /// the store's answer left for the writer in place of whatever error
     /// was waiting (`maint_err`).
     ///
-    /// Swapped in, not put where the slot is empty, and the order is the
-    /// reason. The writer reads the stop's flag only after it takes an
-    /// error from the slot (`Db::heard`), and what makes the flag's store
-    /// visible to that read is the take reading a store this thread made
-    /// after the flag. A put where the slot is empty, finding a merge's
-    /// error waiting there, fails and stores nothing: the writer's take
-    /// then reads the merge's store, made before the flag, and under the
-    /// language's model -- and on ARM, which the crate ships for -- may
-    /// read the flag unset. It answers the merge's error once, the slot is
-    /// empty behind it, and every commit after it answers `Ok` behind a
-    /// stopped queue. The swap is the store the take reads, whatever was
-    /// waiting: a take after it reads it, acquires the flag and keeps the
-    /// failure; a take before it reads the merge's error, answers it once,
-    /// and leaves the slot to the swap, which the next commit takes. A
-    /// commit whose look came before the swap is one ordered before the
-    /// failure. x86 orders the flag before the failed put's locked
-    /// instruction, so no test on this host tells the two apart.
+    /// The order of the flag and the answer, and why the answer is swapped
+    /// in over what waits, is `stop_over`'s.
     #[cold]
     #[inline(never)]
     pub(super) fn wedge(&self, what: &'static str, e: &std::io::Error) {
@@ -2384,10 +2412,10 @@ impl Shared {
         if cause.is_none() {
             *cause = Some((what, vault::copied(e)));
         }
-        self.seal_wedged.store(true, AtomicOrdering::Release);
-        drop(cause);
-        let p = Box::into_raw(Box::new(self.kept_err()));
-        let old = self.maint_err.swap(p, AtomicOrdering::AcqRel);
+        let old = stop_over(&self.seal_wedged, &self.maint_err, || {
+            drop(cause);
+            Box::into_raw(Box::new(self.kept_err()))
+        });
         if !old.is_null() {
             // SAFETY: put by `put_maint_err` or here, and the swap made it
             // this call's.
@@ -2425,7 +2453,7 @@ impl Shared {
     /// address space holds, so that the kernel refuses it as it does past a
     /// limit on threads or out of memory.
     pub(super) fn store_thread(&self, name: &str, bit: u8) -> std::thread::Builder {
-        let builder = std::thread::Builder::new().name(name.into());
+        let builder = thread_named(name);
         #[cfg(test)]
         if self.refuse_threads.fetch_and(!bit, AtomicOrdering::AcqRel) & bit != 0 {
             return builder.stack_size(1 << 50);
@@ -2456,16 +2484,7 @@ impl Shared {
     /// writer's (`Db::owe`, through `Db::heard`).
     pub(super) fn put_maint_err(&self, e: std::io::Error) {
         let p = Box::into_raw(Box::new(e));
-        if self
-            .maint_err
-            .compare_exchange(
-                std::ptr::null_mut(),
-                p,
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Acquire,
-            )
-            .is_err()
-        {
+        if !put_where_empty(&self.maint_err, p) {
             // SAFETY: never published, still this call's.
             drop(unsafe { Box::from_raw(p) });
         }
@@ -2473,16 +2492,9 @@ impl Shared {
         self.room_wakers.wake();
     }
 
-    /// The segment work's error, if one is waiting. Read before it is
-    /// swapped: every commit asks, and almost none finds one, so the
-    /// common ask is a load and not a locked exchange.
+    /// The segment work's error, if one is waiting.
     pub(super) fn take_maint_err(&self) -> Option<std::io::Error> {
-        if self.maint_err.load(AtomicOrdering::Acquire).is_null() {
-            return None;
-        }
-        let p = self
-            .maint_err
-            .swap(std::ptr::null_mut(), AtomicOrdering::AcqRel);
+        let p = take_waiting(&self.maint_err);
         // SAFETY: put by `put_maint_err`, and the swap made it this call's.
         (!p.is_null()).then(|| *unsafe { Box::from_raw(p) })
     }

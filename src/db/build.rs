@@ -223,6 +223,7 @@ impl<'s> BuildCtx<'s> {
             walks: 0,
             rent_keys: 0,
             heavy,
+            short: false,
         })
     }
     /// Whether the runs the overlay's keys hold in the level-0 pieces are
@@ -1234,6 +1235,10 @@ impl<'s> BuildCtx<'s> {
         } else {
             self.oldest_live(em, ov, o, held, src, look.as_ref())
         };
+        #[cfg(test)]
+        if look.is_some() && !lone {
+            race_held::emit_of_older();
+        }
         if start == 0 {
             if let Some((r, pr)) = part {
                 pr.values_at(r, &mut |v| f(key, v))?;
@@ -1450,6 +1455,13 @@ impl<'s> BuildCtx<'s> {
         if over == 0 && floor == 0 && table.added.get(b).is_none_or(|l| l.is_empty()) {
             return Ok(Cached::Clean);
         }
+        if self.rd.counted && self.rd.no_room() {
+            let mut wide = self.wide_form(table, b, false, true);
+            if let Cached::Wide(w) = &mut wide {
+                w.short = true;
+            }
+            return Ok(wide);
+        }
         if (floor > WIDE && !self.wide_copy) || covered {
             return Ok(self.wide_form(table, b, floor <= WIDE, false));
         }
@@ -1470,10 +1482,6 @@ impl<'s> BuildCtx<'s> {
         cb.wide = self.wide_copy && floor > WIDE;
         Ok(Cached::Block(cb))
     }
-    /// PROTOTYPE: the overlay's keys resolved against the partition once:
-    /// where each cuts the walk, and its values from every source that
-    /// holds it, the partition's own for an equal key first, packed into
-    /// one block; none where they are more bytes than a form copies.
     /// The chain-offset scratch `emit_over` fills, taken from the forms
     /// state and given back after the walk or the build that used it:
     /// `live_offs_into` allocates nothing after its buffer has grown
@@ -1492,6 +1500,10 @@ impl<'s> BuildCtx<'s> {
             *o.borrow_mut() = v;
         }
     }
+    /// PROTOTYPE: the overlay's keys resolved against the partition once:
+    /// where each cuts the walk, and its values from every source that
+    /// holds it, the partition's own for an equal key first, packed into
+    /// one block; none where they are more bytes than a form copies.
     pub(super) fn deltas_for(
         &self,
         src: Sources,

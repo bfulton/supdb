@@ -55,9 +55,22 @@
 #                     (`close_to_writes`): a write that read the table open
 #                     beside a close that read its pin out. The flag
 #                     weakened alone passes: the bump is the close's fence;
+#   in-flight         a write's mark of itself in flight gone
+#                     (`write_begins`): the freeze finds nothing out while
+#                     the write read the table open;
+#   nests             the fence of a write made inside a read gone
+#                     (`write_nests`): the mark is a store that no pin's
+#                     fence follows, so the write reads the table open
+#                     while the freeze reads the mark not yet there;
 #   the look          the upkeep's look's store a release (`look_stands`):
 #                     the look reads the state before a publish's swap
 #                     while the publish reads the position before the look;
+#   the stop          the stop's answer put where the slot is empty and not
+#                     swapped in over the error that waits (`stop_over`): a
+#                     commit takes the merge's error, reads the flag still
+#                     unset, and the slot is empty behind it;
+#   the stop's order  the answer swapped in before the flag is raised: a
+#                     commit takes the answer and reads the flag unset;
 #   the telling       the fence before a fill's telling gone
 #                     (`pager::tell`): the fill reads the flag still set
 #                     while the evictor's look reads the count without it;
@@ -132,7 +145,10 @@ db::loom_models::a_retirement_no_leave_sweeps_beside_a_quiet_sweep_leaves_nothin
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
+db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
+db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
+db::loom_models::a_stop_beside_an_error_that_waits_is_heard
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
 "
@@ -359,6 +375,20 @@ red close src/db.rs db::loom_models::a_write_beside_a_close_reads_it_closed_or_i
     let tag = rd.epoch.fetch_add(1, AtomicOrdering::Relaxed) + 1;
 EOF
 
+red in-flight src/db.rs db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for \
+  "a write read the table open while the freeze found it out" <<'EOF'
+    word.store(true, AtomicOrdering::Release);
+=>
+EOF
+
+red nests src/db.rs db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for \
+  "a write read the table open while the freeze found it out" <<'EOF'
+    crate::sync::fence(AtomicOrdering::SeqCst);
+}
+=>
+}
+EOF
+
 red look src/db.rs db::loom_models::a_look_beside_a_publish_trims_what_it_read \
   "a look and a publish that missed each other" <<'EOF'
     at.store(lives, AtomicOrdering::SeqCst);
@@ -366,6 +396,26 @@ red look src/db.rs db::loom_models::a_look_beside_a_publish_trims_what_it_read \
 =>
     at.store(lives, AtomicOrdering::Release);
     between();
+EOF
+
+red stop src/db.rs db::loom_models::a_stop_beside_an_error_that_waits_is_heard \
+  "a stopped queue that no commit hears of" <<'EOF'
+    stopped.store(true, AtomicOrdering::Release);
+    slot.swap(answer(), AtomicOrdering::AcqRel)
+=>
+    stopped.store(true, AtomicOrdering::Release);
+    put_where_empty(slot, answer());
+    std::ptr::null_mut()
+EOF
+
+red stop-order src/db.rs db::loom_models::a_stop_beside_an_error_that_waits_is_heard \
+  "a stopped queue that no commit hears of" <<'EOF'
+    stopped.store(true, AtomicOrdering::Release);
+    slot.swap(answer(), AtomicOrdering::AcqRel)
+=>
+    let over = slot.swap(answer(), AtomicOrdering::AcqRel);
+    stopped.store(true, AtomicOrdering::Release);
+    over
 EOF
 
 red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \

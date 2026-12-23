@@ -413,11 +413,7 @@ impl Maint {
             shared: self.shared.clone(),
         };
         let held = self.shared.clone();
-        let live = self.shared.life.job();
-        // Named, so that the door knows the thread for the store's
-        // (`vault::counted`).
         let thread: MergeThread = Box::new(move || {
-            let _live = live.on_thread();
             // Dropped after the job's return or through its unwind.
             let _end = end;
             // A test's hold before the merge reads anything
@@ -572,21 +568,81 @@ impl Maint {
             inputs.sort_unstable();
             self.merges_refused.push(inputs);
         } else if InputDamage::of(&e).is_none() && !vault::is_sync_failure(&e) {
-            let mut span = MERGE_RETRY_FIRST;
-            self.failing.retain(|f| {
-                let met = f.inputs.iter().any(|n| inputs.contains(n));
-                if met {
-                    span = span.max((f.span * 2).min(MERGE_RETRY_MOST));
-                }
-                !met
-            });
-            self.failing.push(FailedMerge {
-                inputs,
-                until: std::time::Instant::now() + span,
-                span,
-            });
+            self.not_yet_again(inputs);
         }
         self.keep_refused(e)
+    }
+
+    /// `inputs`, whose merge or promotion failed for what may pass, kept
+    /// out of the plans for a while (`failing`).
+    pub(super) fn not_yet_again(&mut self, inputs: Vec<String>) {
+        let mut span = MERGE_RETRY_FIRST;
+        self.failing.retain(|f| {
+            let met = f.inputs.iter().any(|n| inputs.contains(n));
+            if met {
+                span = span.max((f.span * 2).min(MERGE_RETRY_MOST));
+            }
+            !met
+        });
+        self.failing.push(FailedMerge {
+            inputs,
+            until: std::time::Instant::now() + span,
+            span,
+        });
+    }
+
+    /// A promotion of `inputs` that failed before its publish, put back:
+    /// they are kept out of the plans as a failed merge's are, a damaged
+    /// one for good (`refused`), whose refusal the plans answer, and the
+    /// rest for a while (`failing`), the failure answered once
+    /// (`promotion_due`): an error here ends the plan that meets it, with
+    /// the ranges beside not merged. A failed sync is one.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn promotion_failed(
+        &mut self,
+        inputs: Vec<String>,
+        e: std::io::Error,
+    ) -> Result<()> {
+        if vault::is_sync_failure(&e) {
+            return Err(e);
+        }
+        if InputDamage::of(&e).is_some() {
+            self.keep_refused(e);
+            return Ok(());
+        }
+        self.not_yet_again(inputs);
+        self.promotion_due.get_or_insert(e);
+        Ok(())
+    }
+
+    /// The segments no merge and no promotion may take now: the damaged
+    /// (`refused`) and those of a failure a while ago (`failing`).
+    #[inline]
+    pub(super) fn names_kept_out(&mut self) -> std::collections::HashSet<String> {
+        if self.refused.is_empty() && self.failing.is_empty() {
+            return Default::default();
+        }
+        let mut out = self.failing_inputs();
+        out.extend(self.refused.iter().map(|(n, _)| n.clone()));
+        out
+    }
+
+    /// Whether a merge of the whole store, as every merge is before the
+    /// first partitioning, is refused for a damaged input: told as a
+    /// range's is, at a seal's landing and not at the plans the reads make
+    /// (`refused_due`).
+    #[inline]
+    pub(super) fn whole_refused(&mut self) -> bool {
+        if self.refused.is_empty() {
+            return false;
+        }
+        let refused = self.refused_answer(&self.live_names()).err();
+        let some = refused.is_some();
+        if some {
+            self.refused_due = refused;
+        }
+        some
     }
 
     /// The inputs of the merges that failed and are not planned again yet
@@ -606,9 +662,11 @@ impl Maint {
             .collect()
     }
 
-    /// The merges that failed for what may pass due again at once: a
-    /// flush is asked for them.
+    /// The merges and the promotions that failed for what may pass due
+    /// again at once: a flush is asked for them, and answers what it meets
+    /// itself.
     pub(super) fn retry_failing(&mut self) {
+        self.promotion_due = None;
         let now = std::time::Instant::now();
         for f in &mut self.failing {
             f.until = now;
@@ -870,6 +928,7 @@ impl Maint {
 impl Drop for Db {
     fn drop(&mut self) {
         let _op = self.op();
+        self.end_writes();
         // A test's holds on the seal thread, on the form's builder, on the
         // upkeep thread, on a landing's swap or a look, and on the merges
         // are lifted: the close joins the threads they hold, and a test

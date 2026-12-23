@@ -445,7 +445,7 @@ impl Db {
                 forms_moved: std::sync::atomic::AtomicBool::new(false),
                 snap: AtomicPtr::new(std::ptr::null_mut()),
                 reader_scans: AtomicU64::new(0),
-                forms_at: AtomicUsize::new(usize::MAX),
+                forms_at: AtomicUsize::new(FORMS_AT_NONE),
                 forms_complete: std::sync::atomic::AtomicBool::new(false),
                 scans: AtomicU64::new(0),
                 forms_bytes: AtomicUsize::new(0),
@@ -556,13 +556,21 @@ impl Db {
                 #[cfg(test)]
                 fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
-                refuse_threads: std::sync::atomic::AtomicU8::new(0),
+                refuse_threads: std::sync::atomic::AtomicU8::new(REFUSE_AT_MAKING.get()),
                 #[cfg(test)]
                 panics: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(test)]
                 finish_joining: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
+                form_joining: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                refuse_links: Default::default(),
+                #[cfg(test)]
                 finish_end_pause: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                ahead_gate: Default::default(),
+                #[cfg(test)]
+                trim_gate: Default::default(),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
                 z_finish_coded: std::sync::Mutex::new(Vec::new()),
                 z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -620,6 +628,7 @@ impl Db {
                 writer_pin: AtomicUsize::new(usize::MAX),
                 share_idle: Default::default(),
                 shares: opts.shares(),
+                ended: std::sync::atomic::AtomicBool::new(false),
                 index_facts: opts.key_check == KeyCheck::AtFirstRead,
                 merge_asks: merge_asks_of(&opts),
                 share_counts: Default::default(),
@@ -652,7 +661,9 @@ impl Db {
                 merge_hold: std::sync::atomic::AtomicU8::new(0),
                 plan_hold: std::sync::atomic::AtomicU8::new(0),
                 forms_position_hold: std::sync::atomic::AtomicBool::new(false),
-                seal_wedged: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "testing")]
+                ahead_hold: std::sync::atomic::AtomicBool::new(false),
+                seal_wedged: crate::sync::AtomicBool::new(false),
                 wedge_cause: std::sync::Mutex::new(None),
                 fail_landing: std::sync::atomic::AtomicBool::new(false),
                 presync_seam: std::sync::atomic::AtomicU8::new(0),
@@ -673,7 +684,7 @@ impl Db {
                 dir_guards: AtomicU64::new(0),
                 retired_names: std::sync::Mutex::new(Vec::new()),
                 fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
-                maint_err: AtomicPtr::new(std::ptr::null_mut()),
+                maint_err: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
                 maint_stop: std::sync::atomic::AtomicBool::new(false),
                 spare_wal: AtomicPtr::new(spare_wal),
                 spare_run: std::sync::Mutex::new(spare_run),
@@ -863,11 +874,13 @@ impl Db {
                 share_rent: 0,
                 share_seen: 0,
                 share_wrote: false,
+                look_dropped: false,
                 max_key_stale: false,
                 share_quiet: false,
                 share_flip: std::cell::Cell::new(false),
                 pending_err: None,
                 pending_refusal: false,
+                run_unsaid: false,
                 lost: None,
                 fail_log_sync: 0,
                 #[cfg(feature = "testing")]
@@ -2124,7 +2137,18 @@ impl Db {
         // after. The builder ahead of the reader found it missing, reading
         // a reopened store at its watermark.
         mem.commit(wkey.writing());
-        let seal_replayed = opts.shared_writers && !mem.is_empty();
+        // A table the replay laid nothing in begins where the walk ended:
+        // numbers a run holds and no frame does are behind it.
+        if mem.is_empty() {
+            mem.from.store(from, AtomicOrdering::Relaxed);
+        }
+        // Where the table is to be made again from the log
+        // (`Db::remake_live`) and the numbers of a run stand among what the
+        // replay laid into it, it is sealed as well: the log alone does not
+        // reach over a run's numbers, and a table begun after it asks
+        // nothing of them.
+        let seal_replayed =
+            (opts.shared_writers || opts.put_in_place && !covs.is_empty()) && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
             opts.live_table(
                 &block_pool,
@@ -2371,8 +2395,9 @@ impl Db {
                     && (!cut || wal_opened.last() == Some(&(wal_id, valid_len))),
             "the live log appended from where its walk ended, its cut synced"
         );
-        // A header written now, over a file replay found without one, says
-        // whether a file before it is loose.
+        // A header written now, over a file replay found without one or
+        // with nothing behind another's, says whether a file before it is
+        // loose.
         let kind = if loose_wals.is_empty() {
             WAL_CHAINED
         } else {
@@ -2456,7 +2481,7 @@ impl Db {
             forms_moved: std::sync::atomic::AtomicBool::new(false),
             snap: AtomicPtr::new(std::ptr::null_mut()),
             reader_scans: AtomicU64::new(0),
-            forms_at: AtomicUsize::new(usize::MAX),
+            forms_at: AtomicUsize::new(FORMS_AT_NONE),
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
@@ -2550,13 +2575,21 @@ impl Db {
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            refuse_threads: std::sync::atomic::AtomicU8::new(0),
+            refuse_threads: std::sync::atomic::AtomicU8::new(REFUSE_AT_MAKING.get()),
             #[cfg(test)]
             panics: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             finish_joining: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            form_joining: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_links: Default::default(),
+            #[cfg(test)]
             finish_end_pause: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            ahead_gate: Default::default(),
+            #[cfg(test)]
+            trim_gate: Default::default(),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
             z_finish_coded: std::sync::Mutex::new(Vec::new()),
             z_left_seals: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -2614,6 +2647,7 @@ impl Db {
             writer_pin: AtomicUsize::new(usize::MAX),
             share_idle: Default::default(),
             shares: opts.shares(),
+            ended: std::sync::atomic::AtomicBool::new(false),
             index_facts: opts.key_check == KeyCheck::AtFirstRead,
             merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),
@@ -2650,7 +2684,9 @@ impl Db {
             }),
             plan_hold: std::sync::atomic::AtomicU8::new(0),
             forms_position_hold: std::sync::atomic::AtomicBool::new(false),
-            seal_wedged: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "testing")]
+            ahead_hold: std::sync::atomic::AtomicBool::new(false),
+            seal_wedged: crate::sync::AtomicBool::new(false),
             wedge_cause: std::sync::Mutex::new(None),
             fail_landing: std::sync::atomic::AtomicBool::new(false),
             presync_seam: std::sync::atomic::AtomicU8::new(0),
@@ -2671,7 +2707,7 @@ impl Db {
             dir_guards: AtomicU64::new(0),
             retired_names: std::sync::Mutex::new(Vec::new()),
             fail_spare_sync: std::sync::atomic::AtomicBool::new(false),
-            maint_err: AtomicPtr::new(std::ptr::null_mut()),
+            maint_err: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             maint_stop: std::sync::atomic::AtomicBool::new(false),
             spare_wal: AtomicPtr::new(spare_wal),
             spare_run: std::sync::Mutex::new(spare_run),
@@ -2854,11 +2890,13 @@ impl Db {
             share_rent: 0,
             share_seen: 0,
             share_wrote: false,
+            look_dropped: false,
             max_key_stale: false,
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
             pending_err: None,
             pending_refusal: false,
+            run_unsaid: false,
             lost: None,
             fail_log_sync: 0,
             #[cfg(feature = "testing")]
@@ -2893,7 +2931,8 @@ impl Db {
             upkeep_hand: Hand::Lend,
             upkeep_file_first: false,
             unsynced: replayed_unsynced,
-            flushed: 0,
+            // The caller's own word for it, which the replay has been held to.
+            flushed: expect_seq.unwrap_or(0),
             unframed_to: 0,
             phase_ns: [0; 3],
             draining: false,
@@ -2923,10 +2962,10 @@ impl Db {
             let _ = vault::remove_file(&tmp);
         }
         // What the replay laid into the one writer's table, sealed before
-        // the store is handed out: the freeze makes the next table the
-        // shared one (`Db::fresh_table`), so while a shared table stands,
-        // nothing stands in the live table that a handle's write cannot
-        // reach.
+        // the store is handed out. In a store whose tables are shared the
+        // freeze makes the next one the shared one (`Db::fresh_table`), so
+        // while a shared table stands, nothing stands in the live table
+        // that a handle's write cannot reach.
         if seal_replayed {
             db.seal_live(false)?;
         }

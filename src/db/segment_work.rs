@@ -264,7 +264,8 @@ pub(crate) struct Life {
     pub(super) jobs: std::sync::atomic::AtomicUsize,
 }
 
-/// One counted thread of a store (`Life::job`), uncounted at its drop.
+/// One counted thread of a store (`Life::job`), uncounted at its drop, and
+/// what the thread does run under it (`LifeJob::run`).
 pub(crate) struct LifeJob(pub(super) std::sync::Arc<Life>);
 
 impl Drop for LifeJob {
@@ -279,9 +280,28 @@ impl LifeJob {
     /// touches a file for this (`vault::counted`), so a count dropped
     /// early, or never taken, is an assertion in whatever test runs the
     /// thread.
-    pub(super) fn on_thread(self) -> (LifeJob, vault::Counted) {
+    fn on_thread(self) -> (LifeJob, vault::Counted) {
         (self, vault::counted("a thread `Db::crash` waits for"))
     }
+
+    /// `body` on this thread under the count, given up only once `body` is
+    /// gone with everything it captured, returned or unwound: what a
+    /// thread holds of a store may be the last of it, and is then the
+    /// store's teardown, which reads its files. A count kept as a local of
+    /// the thread's own closure goes first, since a closure's captures
+    /// outlive its locals.
+    pub(super) fn run<R>(self, body: impl FnOnce() -> R) -> R {
+        let _live = self.on_thread();
+        spent(body)
+    }
+}
+
+/// A thread of the store's to be made, under its name: `supdb-` and what it
+/// does, by which the door (`vault::counted`) and a test run that watches
+/// for panics (`src/db/tests/panics.rs`) know it for a store's.
+pub(super) fn thread_named(name: &str) -> std::thread::Builder {
+    debug_assert!(name.starts_with("supdb-"), "a store's thread named {name}");
+    std::thread::Builder::new().name(name.into())
 }
 
 impl Life {
@@ -300,6 +320,19 @@ impl Life {
     pub(super) fn job(self: &std::sync::Arc<Life>) -> LifeJob {
         self.jobs.fetch_add(1, AtomicOrdering::SeqCst);
         LifeJob(self.clone())
+    }
+
+    /// A counted thread of the store's, made by `builder`: `body` run
+    /// under the count (`LifeJob::run`). Every thread that holds the
+    /// store's state or touches its files is made here
+    /// (`tests/source.rs`).
+    pub(super) fn thread<R: Send + 'static>(
+        self: &std::sync::Arc<Life>,
+        builder: std::thread::Builder,
+        body: impl FnOnce() -> R + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<R>> {
+        let live = self.job();
+        builder.spawn(move || live.run(body))
     }
 
     /// Whether the store was crashed. A counted thread that reads it so
@@ -1048,26 +1081,25 @@ impl SyncHelper {
     pub(super) fn spawn(mut dir: vault::HeldDir) -> std::io::Result<SyncHelper> {
         let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
         let (tx, done) = std::sync::mpsc::channel();
-        let thread = std::thread::Builder::new()
-            .name("supdb-manifest".into())
-            .spawn(move || {
-                // Counted for as long as it holds a slot's sync, by the
-                // count its job brings: a sync handed over was still
-                // running here when a crash returned. Parked between
-                // jobs it holds nothing of the store's, and is counted by
-                // nothing: a crash does not drop the sender it parks on.
-                while let Ok((slot, fail, live)) = rx.recv() {
-                    let _live = live.on_thread();
-                    let r = if fail {
+        let thread = thread_named("supdb-manifest").spawn(move || {
+            // Counted for as long as it holds a slot's sync, by the
+            // count its job brings: a sync handed over was still
+            // running here when a crash returned. Parked between
+            // jobs it holds nothing of the store's, and is counted by
+            // nothing: a crash does not drop the sender it parks on.
+            while let Ok((slot, fail, live)) = rx.recv() {
+                let r = live.run(|| {
+                    if fail {
                         Err(err("a test failed this manifest slot's fdatasync"))
                     } else {
                         slot.sync_data().and_then(|()| dir.sync())
-                    };
-                    if tx.send(r).is_err() {
-                        break;
                     }
+                });
+                if tx.send(r).is_err() {
+                    break;
                 }
-            })?;
+            }
+        })?;
         Ok(SyncHelper {
             jobs: Some(jobs),
             done,
@@ -1132,7 +1164,35 @@ pub(super) struct RetiringWal {
     pub(super) found: bool,
 }
 
-/// A merge that failed and may be made yet: its inputs, none planned
+/// What came of a promotion asked for (`Maint::promote`).
+#[derive(PartialEq)]
+pub(super) enum Promotion {
+    Made,
+    /// Not made, for a reason of these segments' own.
+    Left,
+    /// Not made, a link refused as the filesystem refuses every one
+    /// (`takes_no_link`).
+    NoLinks,
+}
+
+/// Whether a link's refusal says the filesystem, or the file, takes none
+/// at all, so that the same link asked again is refused again.
+#[cold]
+#[inline(never)]
+pub(super) fn takes_no_link(e: &std::io::Error) -> bool {
+    let never = [
+        libc::EPERM,
+        libc::EOPNOTSUPP,
+        libc::ENOTSUP,
+        libc::ENOSYS,
+        libc::EMLINK,
+        libc::EXDEV,
+    ];
+    e.raw_os_error().is_some_and(|c| never.contains(&c))
+}
+
+/// A merge, or a promotion, that failed and may be made yet: its inputs,
+/// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each
 /// failure that meets one of them (`Maint::merge_failed`). A flush, which
 /// is asked for the merge, waits for none.
@@ -1321,8 +1381,12 @@ pub(super) struct Maint {
     /// answered by the seal's landing that planned it
     /// (`landed_decisions`).
     pub(super) refused_due: Option<std::io::Error>,
+    /// The failure of a promotion that may be made yet
+    /// (`Maint::promotion_failed`), until a seal's landing or a flush
+    /// answers it, once. The first, where several failed since.
+    pub(super) promotion_due: Option<std::io::Error>,
     /// The inputs a merge refused as damaged, at its open or as it read
-    /// their values, with the
+    /// their values, or a promotion at its open, with the
     /// refusal's words (`InputDamage`): the failure is kept, the store's
     /// damage (`StoreChecks::keep`), and a merge planned over one of them
     /// answers it without reading the input again (`start_compact`).
@@ -1722,7 +1786,11 @@ impl Shared {
         let end = sweep_quiet_lists(
             &self.readers,
             &self.quiet_lists(),
-            |slot| self.write_counts[slot].1.load(AtomicOrdering::SeqCst),
+            |slot| {
+                self.write_counts[slot]
+                    .snapshot
+                    .load(AtomicOrdering::SeqCst)
+            },
             || {
                 if seam {
                     Db::kept_held(self, KEPT_HOLD_QUIET)
@@ -1843,6 +1911,58 @@ pub(super) fn look_lives(at: &crate::sync::AtomicU64) -> u64 {
     at.load(AtomicOrdering::SeqCst)
 }
 
+/// The segment work's stop, told to the writer (`Shared::wedge`): the flag,
+/// then `answer`, made past it, swapped into the slot the writer takes an
+/// error from, over whatever waits there. What waited is returned.
+///
+/// Swapped in, not put where the slot is empty (`put_where_empty`), and the
+/// order is the reason. The writer reads the flag only after it takes an
+/// error from the slot (`Db::heard`), and what makes the flag's store
+/// visible to that read is the take reading a store this thread made after
+/// the flag. A put that finds a merge's error waiting fails and stores
+/// nothing: the writer's take then reads the merge's store, made before the
+/// flag, and under the language's model -- and on ARM, which the crate
+/// ships for -- may read the flag unset. It answers the merge's error once,
+/// the slot is empty behind it, and every commit after it answers `Ok`
+/// behind a stopped queue. The swap is the store the take reads, whatever
+/// was waiting: a take after it reads it, acquires the flag and keeps the
+/// failure; a take before it reads the merge's error, answers it once, and
+/// leaves the slot to the swap, which the next commit takes. A commit whose
+/// look came before the swap is one ordered before the failure. x86-64
+/// orders the flag before the failed put's locked instruction, so no test
+/// that runs there tells the two apart, and the model does
+/// (`loom_models::a_stop_beside_an_error_that_waits_is_heard`,
+/// `scripts/loom.sh`'s red input `stop`).
+pub(super) fn stop_over<T>(
+    stopped: &crate::sync::AtomicBool,
+    slot: &crate::sync::AtomicPtr<T>,
+    answer: impl FnOnce() -> *mut T,
+) -> *mut T {
+    stopped.store(true, AtomicOrdering::Release);
+    slot.swap(answer(), AtomicOrdering::AcqRel)
+}
+
+/// `p` put in the slot the writer takes an error from, where nothing waits
+/// there (`Shared::put_maint_err`): whether it was.
+pub(super) fn put_where_empty<T>(slot: &crate::sync::AtomicPtr<T>, p: *mut T) -> bool {
+    let empty = std::ptr::null_mut();
+    slot.compare_exchange(empty, p, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+        .is_ok()
+}
+
+/// What waits in that slot, taken, and null where nothing does
+/// (`Shared::take_maint_err`). Read before it is swapped: every commit asks,
+/// and almost none finds one, so the common ask is a load and not a locked
+/// exchange.
+#[inline(always)]
+pub(super) fn take_waiting<T>(slot: &crate::sync::AtomicPtr<T>) -> *mut T {
+    let empty = std::ptr::null_mut();
+    if slot.load(AtomicOrdering::Acquire).is_null() {
+        return empty;
+    }
+    slot.swap(empty, AtomicOrdering::AcqRel)
+}
+
 /// A shared table closed to writes by a scan (`Reader::leave_idle`): the
 /// flag, then the epoch bumped and the pins' barrier, before the caller
 /// reads the writers' pins against the tag returned. A write pins and then
@@ -1856,7 +1976,8 @@ pub(super) fn look_lives(at: &crate::sync::AtomicU64) -> u64 {
 /// of either side (`loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for`,
 /// `scripts/loom.sh`'s red input `close`). A freeze's close
 /// (`Db::close_shared`) is the same flag and the same bump, with the
-/// writers' list read between under its lock.
+/// writers' list read between under its lock, and waits for the writes in
+/// flight and not for the pins (`write_begins`).
 pub(super) fn close_to_writes(closed: &crate::sync::AtomicBool, rd: &Readers) -> u64 {
     closed.store(true, AtomicOrdering::SeqCst);
     let tag = rd.bump();
@@ -1869,6 +1990,58 @@ pub(super) fn close_to_writes(closed: &crate::sync::AtomicBool, rd: &Readers) ->
 #[inline(always)]
 pub(super) fn write_reads_closed(closed: &crate::sync::AtomicBool) -> bool {
     closed.load(AtomicOrdering::SeqCst)
+}
+
+/// A handle's write of a shared table in flight, from before its pin to
+/// its end, an unwind's included, in its slot's word (`WriteCount`). No
+/// write of a handle's begins inside another: a read-modify-write's closure
+/// runs once its write has ended.
+pub(super) struct WriteInFlight<'a> {
+    word: &'a crate::sync::AtomicBool,
+}
+
+/// A handle's write begins: its word set, and then the caller pins and
+/// reads whether the table is closed (`write_reads_closed`). The freeze's
+/// side is the flag and `write_is_out`. The word is ordered by the pin
+/// after it: a write that read the table open pinned before the freeze's
+/// bump, and the freeze reads the pin, and with it the word, before it
+/// reads the word. A write inside an operation pins nothing, and fences
+/// for itself (`write_nests`): the model is
+/// `loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for`.
+#[inline(always)]
+pub(super) fn write_begins(word: &crate::sync::AtomicBool) -> WriteInFlight<'_> {
+    // The handle's own word: no other thread writes it.
+    debug_assert!(
+        !word.load(AtomicOrdering::Relaxed),
+        "a write begun inside another of its handle's"
+    );
+    word.store(true, AtomicOrdering::Release);
+    WriteInFlight { word }
+}
+
+/// The order a write made inside an operation of its handle's puts between
+/// its word and its read of whether the table is closed, where the pin that
+/// orders the two of any other write is older than either.
+pub(super) fn write_nests() {
+    crate::sync::fence(AtomicOrdering::SeqCst);
+}
+
+impl Drop for WriteInFlight<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // A release: what the write stored is seen by a freeze that finds
+        // it out.
+        self.word.store(false, AtomicOrdering::Release);
+    }
+}
+
+/// Whether no write that may have read the table open is in flight in the
+/// slot `s` with the word `word`, asked after the close's flag, bump and
+/// barrier.
+pub(super) fn write_is_out(s: &Slot, word: &crate::sync::AtomicBool) -> bool {
+    // For its order alone (`write_begins`).
+    s.epoch.load(AtomicOrdering::SeqCst);
+    !word.load(AtomicOrdering::SeqCst)
 }
 
 /// A snapshot's end (`Reader::release`), past its flag: the unpin and the

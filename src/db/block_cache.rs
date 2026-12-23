@@ -895,11 +895,22 @@ pub(super) struct WideBlock {
     /// Wide because a form of the block would copy more bytes than one may
     /// (`FORM_RUN_MAX`, `form_room`), so no count of walks buys a copy.
     pub(super) heavy: bool,
+    /// Wide, and `heavy`, because the handle had no room for a form
+    /// (`Reader::no_room`): built once it has (`Reader::room_now`).
+    pub(super) short: bool,
 }
 
 /// PROTOTYPE: keys above the partition, as `overlay_count` counts them,
 /// past which a block is walked as a merge instead of built.
 pub(super) const WIDE: usize = 4 * CACHE_BLOCK;
+
+/// The blocks a caller's handle has to have room for before it builds any
+/// (`Reader::no_room`).
+pub(super) const SHARE_BLOCKS: usize = 4;
+
+/// Of the blocks a caller's handle that holds its part of the cache's
+/// budget comes to, the one in this many it builds a form of.
+pub(super) const SHARE_TURNS: u32 = 8;
 
 /// PROTOTYPE: a sparse block's keys above the partition, resolved once:
 /// each key's bytes, where it cuts the walk, and its values as (source,

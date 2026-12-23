@@ -165,7 +165,7 @@ fn kind_of(e: &std::io::Error) -> ErrorKind {
         K::AlreadyExists => ErrorKind::Exists,
         K::NotFound => ErrorKind::NoStore,
         K::WouldBlock => ErrorKind::Locked,
-        K::InvalidInput | K::Deadlock => ErrorKind::Refused,
+        K::InvalidInput => ErrorKind::Refused,
         K::Unsupported => ErrorKind::Unsupported,
         K::PermissionDenied => ErrorKind::WrongKey,
         K::StorageFull | K::OutOfMemory | K::WriteZero | K::Interrupted => ErrorKind::Io,

@@ -383,7 +383,7 @@ pub struct Options {
     #[doc(hidden)]
     pub merge_ahead_shares: bool,
     /// The I/O class of the seal and merge threads: `Normal`, the default, or
-    /// `Idle`, the kernel's idle class (Linux only).
+    /// `Low`, the kernel's best-effort class at its lowest level (Linux only).
     pub background_io: BackgroundIo,
     /// The bytes a segment's writer streams between fdatasyncs, so its dirty
     /// pages leave in slices rather than in one flush at the end. Zero, the
@@ -1236,9 +1236,15 @@ pub struct Options {
     pub scan_block_cache: bool,
     /// The most bytes the block cache holds in built blocks: the writer's,
     /// which every handle's scans read while they are whole, and beside
-    /// them the same again for the blocks all the caller's handles build
-    /// for themselves, each held to what the others leave of it and to one
-    /// block where they leave less. Zero, the
+    /// them the same again for the blocks the caller's handles build for
+    /// themselves, together. A handle has of that what the others leave, or
+    /// an even part of it where they leave less: a handle that filled the
+    /// cache before the others came keeps what it built until it next
+    /// builds or drops, and while such handles sit idle the handles hold up
+    /// to twice the budget between them. A handle that holds its part builds
+    /// one block in eight of those its scans come to past it, in place of
+    /// one it held, and merges the rest as with the cache off; one left
+    /// room for fewer than four blocks merges them all. Zero, the
     /// default, takes a budget from the memory the store may use: an eighth of
     /// the cgroup's bound or of the machine's memory, none where neither can
     /// be read, which the cache keeps to once it first passes it. Past its budget a build sheds the least
@@ -1880,10 +1886,12 @@ pub struct Options {
     pub settle_apply_looks: bool,
     /// Whether a pass on the upkeep thread gives the writer its upkeep
     /// back at the pass's next step once the writer wants it: the log is
-    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time, whatever
-    /// tables frozen since left unsettled whole before them, the fill stops
-    /// at its next sixty-four blocks, the pass is marked short -- nothing of it published, the commit re-posted --
-    /// and the rest is the writer's own to file at its look. The writer takes
+    /// read and settled `UPKEEP_YIELD_ENTRIES` entries at a time, after
+    /// what tables frozen since left unsettled, `UPKEEP_YIELD_WRITES`
+    /// writes at a time, the fill stops at its next sixty-four blocks, the
+    /// pass is marked short -- nothing of it published, the commit
+    /// re-posted -- and the rest is the writer's own to file at its look,
+    /// the frozen tables' first. The writer takes
     /// its upkeep back at every scan and at most of its publishes, waiting
     /// for the pass in flight, and with the thread filing a burst's
     /// batches that pass covers whatever was lent
@@ -1968,9 +1976,9 @@ pub struct Options {
     /// `put_in_place` and `adaptive_shape` off. A shared table stages
     /// nothing, the writer's own writes included: each is in the table as
     /// it lands, there is no batch for a commit to fail or a
-    /// `Db::rollback` to drop, and a commit's `Err` is of a write the
-    /// store did not take. Off: the one writer's table, and a handle that
-    /// writes is refused.
+    /// `Db::rollback` to drop, and a commit's `Err` drops no write the
+    /// table took (`Db::commit`). Off: the one writer's table, and a
+    /// handle that writes is refused.
     #[doc(hidden)]
     pub shared_writers: bool,
     /// Under `shared_writers`: the bytes of values a fresh

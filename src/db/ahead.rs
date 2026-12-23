@@ -462,6 +462,8 @@ impl Reader {
             for b in 0..=nblocks {
                 let full = forms.len() == AHEAD_BATCH || (b == nblocks && !forms.is_empty());
                 if full {
+                    #[cfg(feature = "testing")]
+                    self.ahead_held(stop);
                     let built = Built {
                         gen: at.gen,
                         name: seg.name.clone(),

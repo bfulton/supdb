@@ -1,6 +1,7 @@
 # What ships is tested: a workload of the library as a dependant links it,
-# with the features it ships with and none of the tests' seams, held to a
-# model (`sh scripts/check.sh ships`). Its own workspace and package, so
+# with the features it ships with, none of the tests' seams and the release
+# profile a dependant builds, its debug assertions and overflow checks off,
+# held to a model (`sh scripts/check.sh ships`). Its own workspace and package, so
 # the engine's self dev-dependency, which turns `testing` on for every
 # test, example and benchmark of the engine's package, never reaches it.
 [workspace]
@@ -25,7 +26,3 @@ red-testing = ["supdb/testing"]
 # The group's other red input: a model that loses one append in fifty,
 # which every run must answer with the read that disagreed.
 red-model = []
-
-[profile.release]
-debug-assertions = true
-overflow-checks = true

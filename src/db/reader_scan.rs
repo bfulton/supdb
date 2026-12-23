@@ -341,13 +341,19 @@ impl Reader {
                 } else {
                     0
                 };
+                let mut room = false;
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     w.walks = w.walks.saturating_add(1);
+                    room = w.short && self.room_now();
                     recopy = w.covered && w.walks >= 2;
                     if hot_wide && self.wide_copy_pays(w, entries) {
                         recopy = true;
                         wide_copy = true;
                     }
+                }
+                if room {
+                    self.unlist(pi, b, table);
+                    self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
                 if recopy {
                     self.unlist(pi, b, table);
@@ -1050,6 +1056,15 @@ impl Reader {
     #[doc(hidden)]
     pub fn cache_page(&self) -> Option<u64> {
         Some(self.shared.budget(&self.opts)?.budget)
+    }
+
+    /// A test's: `Db::build_kinds` of this handle's own builds.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn build_kinds(&self) -> ([u64; 4], u64, u64) {
+        let _e = self.entered();
+        let fs = self.fs();
+        (fs.built_kinds.get(), fs.recopies.get(), fs.sheds.get())
     }
 
     /// The store's own cache budget as resolved at open, zero for none.
@@ -2167,6 +2182,8 @@ impl Reader {
         let l0 = st.pieces_over(np, at);
         let part_z = self.opts.zpages != ZPages::Off && self.z_on();
         let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
+        #[cfg(test)]
+        super::shared_table::count_asked();
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -2237,10 +2254,20 @@ impl Reader {
                     .map(|e| mem.look(e)),
             };
             if let Some(l) = got {
-                n += match &l.copy {
-                    Some(c) => c.0.len() as u64,
-                    None => mem.live_chain(l.e, self.wm()).0.len() as u64,
+                let (live, tomb) = match &l.copy {
+                    Some(c) => (c.0.len(), c.1),
+                    None => {
+                        let (live, tomb) = mem.live_chain(l.e, self.wm());
+                        (live.len(), tomb)
+                    }
                 };
+                // A tombstone ends the key here: also one a handle's write
+                // of the key laid in a shared table after the read asked
+                // whether the store had any.
+                if tomb {
+                    n = 0;
+                }
+                n += live as u64;
             }
         }
         Ok(n)

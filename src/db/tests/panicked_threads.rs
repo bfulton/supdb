@@ -75,9 +75,13 @@ fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -
     }
 }
 
-/// Commits until the upkeep's pass has panicked, with nothing of the
-/// writer's that takes the upkeep home after the commit that lent it.
+/// A commit whose pass panics, with nothing of the writer's that takes the
+/// upkeep home after the commit that lent it. The upkeep is taken home
+/// before the panic is asked for: a pass an earlier commit lent, still in
+/// flight, would take it, and the put or the commit here raise it.
 fn pass_panics(db: &mut Db) {
+    db.take_back_upkeep();
+    assert!(db.fs_home(), "premise: the upkeep is home");
     panics(db, PANIC_PASS);
     db.put(&key(1), b"lent");
     db.commit().unwrap();
@@ -349,6 +353,79 @@ fn a_drop_past_the_segment_works_panic_joins_a_merge_and_a_seal_in_the_channel()
         db.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
         assert_eq!(n, KEYS, "merge {merge}");
         drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// And the builds of form files: one of the segment work's own, held, and
+/// one at a merge's finish, which lingers past its count.
+#[test]
+fn a_drop_past_the_segment_works_panic_joins_its_form_builds() {
+    let stopped = |sh: &Shared| {
+        crate::bytes::wait_for("the seal queue stopped", || {
+            sh.seal_wedged.load(AtomicOrdering::Acquire)
+        })
+    };
+    let d = scratch("form-build");
+    let mut db = Db::create(
+        &d,
+        Options {
+            zpages: ZPages::Always,
+            zpages_min_bytes: 0,
+            zpages_eager: true,
+            zpages_hold_build: true,
+            publish_in_background: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for i in 0..KEYS {
+        db.put(&key(i), &[b'v'; 512]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    crate::bytes::wait_for("the build at its hold", || db.zpage_build_waiting());
+    assert!(db.panic_segment_work());
+    let sh = db.shared.clone();
+    stopped(&sh);
+    assert!(threads(&sh) > 1, "premise: a build in flight");
+    drop(db);
+    assert_eq!(threads(&sh), 0, "threads past the drop");
+    assert!(
+        sh.form_joining.load(AtomicOrdering::Acquire),
+        "the build was not joined"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+
+    let (d, out) = (scratch("finish-build"), scratch("finish-build-out"));
+    std::fs::create_dir_all(&out).unwrap();
+    let db = store(&d);
+    let sh = db.shared.clone();
+    sh.finish_end_pause.store(true, AtomicOrdering::Release);
+    ZFinish {
+        dir: out.clone(),
+        plan: zfile::BuildPlan::new(0, false),
+        shared: sh.clone(),
+        slots: 1,
+        trace: false,
+        epoch: std::time::Instant::now(),
+    }
+    .build(&Db::seg_name(7, 7));
+    crate::bytes::wait_for("the build's end", || {
+        sh.z_finish_live.load(AtomicOrdering::Acquire) == 0
+    });
+    assert!(db.panic_segment_work());
+    stopped(&sh);
+    let closing = std::thread::spawn(move || drop(db));
+    // The drop at its join of the build's thread, or over without it.
+    crate::bytes::wait_for("the drop's join of the build, or its end", || {
+        sh.finish_joining.load(AtomicOrdering::Acquire) || closing.is_finished()
+    });
+    let joined = sh.finish_joining.load(AtomicOrdering::Acquire);
+    sh.finish_end_pause.store(false, AtomicOrdering::Release);
+    closing.join().unwrap();
+    assert!(joined, "the drop returned beside a build's thread");
+    for d in [d, out] {
         let _ = std::fs::remove_dir_all(&d);
     }
 }

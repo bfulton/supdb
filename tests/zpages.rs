@@ -241,13 +241,10 @@ type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 /// A store forced onto the second form, with the floor lowered so that the
 /// partitions a test can afford to write are given form files.
 ///
-/// On the nocache policy, which is the arm's (`supdb-nocachezpages`) and the
-/// form's: a point read and a count do not go through the block cache, and
-/// the cache's forms upkeep has a debug assertion of its own that tiny
-/// partitions and merges trip once in some dozens of runs under load
-/// (`BuildCtx::cut_known`, "an overlay key's cut is behind the walk"),
-/// with the second form off as well and at the commit this work began from.
-/// A test that wants the cache says so.
+/// On the nocache policy, which is the arm's (`supdb-nocachezpages`): a
+/// point read, a count and a scan are the form file's own, with no block of
+/// the cache's before them. A test that wants the cache says so, as the
+/// oracle does (`oracle_opts`).
 ///
 /// Under the stride switch (`common::stride_switch`) every build asks for
 /// the stride form as well, before `extra`, so a test about the block form
@@ -398,15 +395,14 @@ fn forced_files(extra: impl FnOnce(&mut Options)) -> Options {
     })
 }
 
-/// The oracle's stores, on the nocache policy as `forced` has them: partitions
-/// of four kilobytes and a seal every eight are where the cache's forms
-/// upkeep trips its assertion (see `forced`), and the stores it is compared
-/// with are opened the same way.
+/// The oracle's stores, with the block cache on, as the engine's default has
+/// it: over partitions of four kilobytes and a seal every eight, the cache's
+/// forms are carried from one merge's partitions to the next's all along.
 fn oracle_opts(z: bool, inline: bool, raw_tails: bool) -> Options {
     let o = Options {
         zpages: if z { ZPages::Always } else { ZPages::Off },
         zpages_raw_tails: raw_tails,
-        scan_block_cache: false,
+        scan_block_cache: true,
         zpages_min_bytes: 0,
         seal_bytes: 8 << 10,
         partition_bytes: Some(4 << 10),
@@ -659,13 +655,15 @@ fn oracle(inline: bool, raw_tails: bool) {
         assert!(c.form_files > 0 && c.form_files < c.partitions, "{c:?}");
         assert!(c.reads > before.reads && c.counts > before.counts, "{c:?}");
     }
-    // The partitions are counted whichever form the store is in; nothing
-    // else is, under `Off`.
+    // The partitions are counted whichever form the store is in, and so are
+    // the bounds a landing leaves the block cache; nothing else is, under
+    // `Off`.
     let off = raw.zpage_counts();
     assert!(off.partitions > 0);
     assert_eq!(
         supdb::db::ZCounts {
             partitions: 0,
+            land_bounds_left: 0,
             ..off
         },
         Default::default()
@@ -8880,6 +8878,9 @@ fn the_ski_rental_price_is_paid_before_a_build() {
         (0, 0),
         "no rent yet: {c:?}"
     );
+    // Held, so that the build that starts is not landed when the counts are
+    // read: a landing sets the rent back to none.
+    db.hold_zpage_build(true);
     let mut started = false;
     for _ in 0..400 {
         reads(&r, &keys, &inject, 64, &mut at, 1);
@@ -8900,6 +8901,7 @@ fn the_ski_rental_price_is_paid_before_a_build() {
         }
     }
     assert!(started, "the price is reached: {:?}", db.zpage_counts());
+    db.hold_zpage_build(false);
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -9092,7 +9094,7 @@ fn stretch_until(
 /// E2's footprint: a handle's distinct compact pages are counted while the
 /// form serves and the raw bound is drawn from them, a hot set of a few
 /// keys reading as a few pages and the whole store as all of them; the
-/// count goes when the form stops serving.
+/// count goes when the form stops serving, and with the handle.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_footprint_counts_the_compact_pages_a_handle_touched() {
@@ -9126,7 +9128,17 @@ fn the_footprint_counts_the_compact_pages_a_handle_touched() {
     hot_reads(&db, &r, &hot, &inject, 1, 0);
     let c = db.zpage_counts();
     assert!((1..=10).contains(&c.footprint_pages), "begun again: {c:?}");
+    // A handle that is gone touches no page: beside one that read the
+    // whole store and dropped, the count is the other's.
+    let last = db.reader().unwrap();
+    hot_reads(&db, &r, &spread, &inject, 4, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages >= c.pages / 2, "the premise: {c:?}");
     drop(r);
+    hot_reads(&db, &last, &hot, &inject, 1, 0);
+    let c = db.zpage_counts();
+    assert!((1..=10).contains(&c.footprint_pages), "one dropped: {c:?}");
+    drop(last);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -11097,12 +11109,34 @@ fn a_merges_outputs_have_their_form_files_when_it_lands() {
             common::wait_for("builds at the outputs' finish, at their hold", || {
                 db.zpage_build_waiting() && db.zpage_counts().finish_live >= 1
             });
-            // Twenty ticks with the builds parked: with a slot for every
-            // output the merges land, their files to come; with two slots
-            // an output waits for one, and its merge with it.
+            // As far as the merges go with the builds parked, by their
+            // counts and not by how long a merge takes: with a slot for
+            // every output they land, their files to come, and a turn of
+            // the segment work starts no other; with two slots an output
+            // waits for one, and its merge with it. In a build that runs
+            // slower a merge was still at work after the ticks below.
+            // Between two merges that land one after the other none is in
+            // flight either, so with a slot for every output each
+            // partition's build is waited for at its hold too.
+            let waits = builders == 2;
+            let far = || {
+                let c = db.zpage_counts();
+                (
+                    db.seal_waits().merges,
+                    db.stats().merges_in_flight >= 1,
+                    c.finish_live,
+                )
+            };
+            common::wait_for("the merges as far as the builds' hold lets them", || {
+                let at = far();
+                at.0 > landed && at.1 == waits && (waits || at.2 >= partitions) && {
+                    wait_steps(&db, 1);
+                    far() == at
+                }
+            });
+            // Twenty ticks more change nothing of it, and install nothing.
             wait_steps(&db, 20);
             let c = db.zpage_counts();
-            let waits = builders == 2;
             assert_eq!(
                 (
                     db.seal_waits().merges > landed,
@@ -22614,6 +22648,9 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
     let what = "readers across conversions";
     let (dir, db, model, inject, keys) =
         convert_store("auto-convert-readers", ZStride::Chosen, true);
+    // A price the reads below pay in a few looks: the store's own is past
+    // what they pay before the selector's dwell ends (`until`).
+    inject.set_convert_price(std::time::Duration::from_millis(20));
     let total = db.zpage_counts().file_bytes;
     let model = Arc::new(model);
     let keys = Arc::new(keys);
@@ -22653,13 +22690,22 @@ fn readers_read_through_a_partitions_conversions_both_ways() {
             }
         }));
     }
-    // Looks, a period of the injected clock apart, until `cond` holds or a
-    // minute of the wall has gone.
+    // Looks, a period of the injected clock apart, until `cond` holds or
+    // fifty were made: the four waits' looks stay inside the minute the
+    // selector dwells in the form (`zselect::DWELL_FLOOR`), past which it
+    // tries the other and no conversion starts. A move's rent is paid by
+    // the reads a look finds, so each look waits for its share of them,
+    // however little of the processor the readers get.
     let until = |cond: &dyn Fn(&supdb::db::ZCounts) -> bool| {
-        let t = std::time::Instant::now();
-        while !cond(&db.zpage_counts()) && t.elapsed().as_secs() < 60 {
+        for _ in 0..50 {
+            if cond(&db.zpage_counts()) {
+                return true;
+            }
+            let was = done.load(Ordering::Relaxed);
+            common::wait_past("the readers' reads before a look", was + 511, || {
+                done.load(Ordering::Relaxed)
+            });
             advance_tick(&db, std::time::Duration::from_millis(250));
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         cond(&db.zpage_counts())
     };

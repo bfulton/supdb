@@ -22,9 +22,10 @@
 //! memory.
 
 use super::{
-    asleep_seen, close_to_writes, look_lives, look_stands, publish_over, raise_asleep,
-    release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock,
-    shared_release, sweep_quiet_lists, write_reads_closed, QuietEnd, QuietList, Readers,
+    asleep_seen, close_to_writes, look_lives, look_stands, publish_over, put_where_empty,
+    raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
+    seq_write_begin, shared_lock, shared_release, stop_over, sweep_quiet_lists, take_waiting,
+    write_begins, write_is_out, write_nests, write_reads_closed, QuietEnd, QuietList, Readers,
     RetireList,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
@@ -462,7 +463,7 @@ impl Stripe {
     /// in two relaxed stores (`racy_copy_in`'s), the release past the
     /// change.
     fn rewrite(&self, to: u64) {
-        let v = shared_lock(&self.lock).expect("a hold no closure of this thread holds");
+        let v = shared_lock(&self.lock);
         self.held.with_mut(|n| unsafe { *n += 1 });
         seq_write_begin();
         self.lo.store(to, Relaxed);
@@ -583,6 +584,54 @@ fn a_write_beside_a_close_reads_it_closed_or_is_waited_for() {
     });
 }
 
+/// A write beside a freeze's close of its shared table: the write says it
+/// is in flight, pins and reads the flag (`Reader::write_entered`), while
+/// the freeze writes the flag, bumps the epoch and asks whether the write
+/// is out (`Db::wait_shared_writers_out`). Either the write reads the table
+/// closed, or the freeze finds it in flight. The write is in flight to the
+/// end of the run.
+#[test]
+fn a_write_beside_a_freeze_reads_it_closed_or_is_waited_for() {
+    write_beside_a_freeze(false);
+}
+
+/// The same of a write made inside an operation of its handle's, whose pin
+/// is older than its word and orders nothing of it (`write_nests`).
+#[test]
+fn a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for() {
+    write_beside_a_freeze(true);
+}
+
+#[cfg(test)]
+fn write_beside_a_freeze(inside: bool) {
+    model(3, move || {
+        let rd = Arc::new(Readers::with_slots(false, 1));
+        let closed = Arc::new(AtomicBool::new(false));
+        let word = Arc::new(AtomicBool::new(false));
+        let slot = rd.claim_in(0..1).expect("a slot");
+        if inside {
+            rd.pin(slot);
+        }
+        let (r, c, w) = (rd.clone(), closed.clone(), word.clone());
+        let writer = loom::thread::spawn(move || {
+            std::mem::forget(write_begins(&w));
+            if inside {
+                write_nests();
+            } else {
+                r.pin(slot);
+            }
+            !write_reads_closed(&c)
+        });
+        close_to_writes(&closed, &rd);
+        let out = write_is_out(&rd.slots[slot], &word);
+        let open = writer.join().unwrap();
+        assert!(
+            !(open && out),
+            "a write read the table open while the freeze found it out"
+        );
+    });
+}
+
 /// The writer's upkeep's look beside a publish (`look_stands`,
 /// `look_lives`, as `Reader::note_over` and `Db::swap_state` make them):
 /// the look stores where it stands and reads the state; the publish swaps
@@ -606,5 +655,38 @@ fn a_look_beside_a_publish_trims_what_it_read() {
             read == swapped_in || seen == 2,
             "a look and a publish that missed each other"
         );
+    });
+}
+
+/// The segment work's stop beside an error that waits (`stop_over`,
+/// `put_where_empty`, `take_waiting`, as `Shared::wedge`,
+/// `Shared::put_maint_err` and a commit make them): a merge's error lies in
+/// the slot as the stop is raised, and a commit beside the stop takes what
+/// it finds there and, having taken an error, reads the flag (`Db::heard`).
+/// Either that commit keeps the failure, or the stop's answer is left for
+/// the next one.
+#[test]
+fn a_stop_beside_an_error_that_waits_is_heard() {
+    model(2, || {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let slot = Arc::new(AtomicPtr::new(std::ptr::null_mut::<u8>()));
+        // The two errors: addresses told apart and never read.
+        let merges = std::ptr::NonNull::<u8>::dangling().as_ptr();
+        let stops = std::ptr::NonNull::<u64>::dangling().as_ptr().cast::<u8>();
+        assert!(put_where_empty(&slot, merges));
+        let (f, s) = (stopped.clone(), slot.clone());
+        let commit = loom::thread::spawn(move || {
+            let took = take_waiting(&s);
+            assert!(took == merges || took == stops, "a commit found no error");
+            f.load(Acquire)
+        });
+        let over = stop_over(&stopped, &slot, || stops);
+        let kept = commit.join().unwrap();
+        let left = take_waiting(&slot);
+        assert!(
+            kept || left == stops,
+            "a stopped queue that no commit hears of"
+        );
+        assert!(over.is_null() || over == merges);
     });
 }

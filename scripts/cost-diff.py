@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One probe's count, base against head, by function (scripts/cost.sh).
 
-    cost-diff.py BASE.self HEAD.self OPS HOT NAME MODE OWN
+    cost-diff.py BASE.self HEAD.self OPS HOT BASE_HOT NAME MODE OWN
 
 BASE.self and HEAD.self are `callgrind_annotate --inclusive=no
 --threshold=100` outputs: each function's own instructions. The verdict is
@@ -52,13 +52,18 @@ crate (`supdb::,supdb_bench::,read_only::`). What is hot, and its slack:
           and the slack is the measured noise of the rest, ten times over.
           Libraries are not hot here: their counts follow the threads.
 
+Where the head has one function of a type or a module that the base has not,
+and the base one that the head has not, it is one function renamed: a line
+says so, and the two counts' difference is held in place of the new one's.
+
 A line of HOT that begins with `@` names a function whose count follows how
 long the run took and not what it did: one a background thread runs on a
 clock, or one a wait makes at each look. A slower machine counts more of it
 on one build, so no bound tells its noise from its cost. In a probe with no
 toggle it is held to nothing, and is left out of the total the cipher's
 build is held by (`cost-diff.py held LISTING HOT NAME`, which prints what is
-left); under a toggle it is hot as any other.
+left); under a toggle it is hot as any other, but in the probes a line written
+`@probe,probe: path` names, which hold it to nothing in either mode.
 
 Every line of HOT (scripts/cost-hot.txt, one path a line, as below) is hot
 in both modes, at the mode's slack. A line that begins with `!` takes the
@@ -71,9 +76,19 @@ as much as two runs of one build have been measured to move it, three times
 over. It makes no function hot, so a library function in a probe with no
 toggle is held to nothing still. Written so it holds in every probe with no
 toggle; written `~probe,probe: path BOUND`, in those probes alone, whatever
-their mode. Where several apply, the largest.
+their mode. Where several apply, the largest; two of one path in one
+probe are refused.
 A `~` line without its bound is refused: a line that took its function out
-with no bound let any gain in it through.
+with no bound let any gain in it through. A `~` line is the noise of one
+build and allows its bound at every run, so it is no place for a gain.
+
+A line that begins with `+` declares a gain a change means, `+probe,probe:
+path GAIN`, GAIN in instructions an operation: in those probes the functions
+it matches are judged as if the base had counted that much more. Several on
+one function add up, since several changes can lie between the base and the
+head. BASE_HOT is the list as the base had it, empty where it had none: a `+`
+line that is in it too is spent, since the base's count holds the gain, and
+allows nothing.
 
 A hot line is matched against each function's canonical name, never
 callgrind's as printed: callgrind names a method `<supdb::db::Reader>::f`
@@ -97,6 +112,7 @@ sides and not a gain beside a loss.
 import os
 import re
 import sys
+from collections import Counter
 
 
 # The slacks, each the one definition of itself (scripts/cost.sh passes none).
@@ -219,26 +235,77 @@ def by_canon(rows, own=()):
     return counts, files
 
 
+# A path, or a library function's monomorphs over the engine's types as `key`
+# names them: `<path> (over the engine)`; then instructions an operation.
+PRICED = r"(\S+(?: \(over the engine\))?) +([\d.]+)$"
+
+
+def raises(path):
+    """The `+` lines of a list as (probes, path, gain), counted: a line
+    written twice is two raises."""
+    out = Counter()
+    for l in open(path):
+        if not l.startswith("+"):
+            continue
+        m = re.match(r"^\+([\w,]+): +" + PRICED, l.strip())
+        if m is None:
+            print(f"cost: the `+` line `{l.strip()}` is not `+probe,probe: path GAIN`")
+            sys.exit(2)
+        out[m.group(1), norm(m.group(2)), float(m.group(3))] += 1
+    return out
+
+
+def renamed(b, h, held):
+    """The held functions that have another name at the head, new name to old:
+    the one function of a type or a module the head added where it dropped one
+    and no more. With two of either, which became which is a guess."""
+    gone, new = {}, {}
+    for f in held:
+        side = gone if not h.get(f, 0) else new if not b.get(f, 0) else None
+        if side is not None and "::" in f:
+            side.setdefault(f.rsplit("::", 1)[0], []).append(f)
+    return {
+        new[o][0]: gone[o][0] for o in new
+        if len(new[o]) == 1 and len(gone.get(o, ())) == 1
+    }
+
+
+def norm(l):
+    return l if l.endswith("::") else canon(l)
+
+
 def hot_list(path, name, mode):
-    """The hot lines, the lines taken out (the `!` lines, and with no toggle
-    the `@` lines), and the bounds of the `~` lines that
+    """The hot lines, the lines taken out (the `!` lines, the `@` lines that
+    name the probe, and with no toggle those that name none), and the bounds of the `~` lines that
     apply to probe `name` in `mode`: an unscoped `~` line every probe's with
     no toggle, one written `~probe,probe: path BOUND` those probes' alone."""
     lines = [l.strip() for l in open(path) if l.strip() and not l.startswith("#")]
-    norm = lambda l: l if l.endswith("::") else canon(l)
-    fns = [norm(l) for l in lines if l[0] not in "!~@"]
-    out = [norm(l[1:]) for l in lines if l[0] == "!" or (l[0] == "@" and mode == "whole")]
-    bounds = []
+    fns = [norm(l) for l in lines if l[0] not in "!~@+"]
+    out = [norm(l[1:]) for l in lines if l[0] == "!"]
+    for l in lines:
+        if l[0] != "@":
+            continue
+        m = re.match(r"^@(?:([\w,]+): +)?(\S+)$", l)
+        if m is None:
+            print(f"cost: the `@` line `{l}` is not `@path` or `@probe,probe: path`")
+            sys.exit(2)
+        if mode == "whole" if m.group(1) is None else name in m.group(1).split(","):
+            out.append(norm(m.group(2)))
+    bounds, named = [], set()
     for l in lines:
         if l[0] != "~":
             continue
-        # A path, or a library function's monomorphs over the engine's
-        # types as `key` names them: `<path> (over the engine)`.
-        m = re.match(r"^~(?:([\w,]+): +)?(\S+(?: \(over the engine\))?) +([\d.]+)$", l)
+        m = re.match(r"^~(?:([\w,]+): +)?" + PRICED, l)
         if m is None:
             print(f"cost: the `~` line `{l}` names no bound an operation")
             sys.exit(2)
         probes, fn, bound = m.groups()
+        # The larger would hold, and the other's reason be of no count.
+        keys = {(p, norm(fn)) for p in (probes or "").split(",")}
+        if keys & named:
+            print(f"cost: the `~` line `{l}` bounds a function a line above does in the same probe")
+            sys.exit(2)
+        named |= keys
         if (mode == "whole" if probes is None else name in probes.split(",")):
             bounds.append((norm(fn), float(bound)))
     if not fns:
@@ -263,13 +330,15 @@ def main(argv):
     if len(argv) == 5 and argv[1] == "held":
         print(held(*argv[2:]))
         return 0
-    if len(argv) != 8 or argv[6] not in ("toggle", "whole"):
+    if len(argv) != 9 or argv[7] not in ("toggle", "whole"):
         print(__doc__)
         return 2
-    base, head, ops, hot_path, name, mode, own = argv[1:8]
+    base, head, ops, hot_path, base_hot, name, mode, own = argv[1:9]
     own = tuple(o for o in own.split(",") if o)
     ops = float(ops)
     hotfns, outfns, bounds = hot_list(hot_path, name, mode)
+    fresh, was = raises(hot_path), raises(base_hot)
+    spent, fresh = fresh & was, fresh - was
     rb, rh = read(base), read(head)
     status = 0
     for side, path, rows in (("base", base, rb), ("head", head, rh)):
@@ -324,12 +393,23 @@ def main(argv):
     own_bound = {}
     for f in exact | libhot:
         # A bound's line names a library function's monomorphs over the
-        # engine's types by the function's own name: the key's suffix has
-        # a space in it, which a line cannot carry.
+        # engine's types by the function's own name, or by the key itself.
         bs = [b for line, b in bounds if matches(line, f) or f == line + OVER]
         if bs:
             own_bound[f] = max(bs) * ops
     moved_exact = sum(1 for f in exact if gain[f])
+    # What the `+` lines the base has not add up to, a function.
+    raised = {}
+    for sign, lines in (("spent, the base has it", spent), ("", fresh)):
+        for (probes, line, more), n in sorted(lines.items()):
+            if name not in probes.split(","):
+                continue
+            if sign:
+                print(f"  declared gain {sign}: {line} {more:g}")
+                continue
+            for f in exact | libhot:
+                if matches(line, f) or f == line + OVER:
+                    raised[f] = raised.get(f, 0) + more * ops * n
     print(
         f"  {len(exact)} hot functions ran ({len(exact - listed)} on no line), {moved_exact} of"
         f" them moved, {sum(gain[f] for f in exact) / ops:+.3f} an op between them;"
@@ -339,22 +419,32 @@ def main(argv):
     for f in sorted(own_bound):
         if gain[f]:
             print(f"  bound {own_bound[f] / ops:.3f} an op: {f} {gain[f] / ops:+.3f} an op")
-    bad = sorted(f for f in exact if gain[f] > own_bound.get(f, slack))
+    for f in sorted(raised):
+        print(f"  declared gain of {raised[f] / ops:g} an op: {f} {gain[f] / ops:+.3f} an op")
+    over = {f: gain[f] - raised.get(f, 0) for f in exact | libhot}
+    # A renamed function gained what it counts past its old name's count.
+    for f, old in sorted(renamed(b, h, exact).items()):
+        over[f] += gain[old]
+        print(f"  renamed: {old} is {f}, {(gain[f] + gain[old]) / ops:+.3f} an op between them")
+    note = lambda f: (f" (its bound {own_bound[f] / ops:.3f} an op)" if f in own_bound else "") + (
+        f" (declared {raised[f] / ops:g} an op)" if f in raised else ""
+    )
+    bad = sorted(f for f in exact if over[f] > own_bound.get(f, slack))
     for f in bad:
         print(
             f"  HOT GAINED: {f} {gain[f] / ops:+.3f} an op, {gain[f]:+,} over the run"
-            + (f" (its bound {own_bound[f] / ops:.3f} an op)" if f in own_bound else "")
+            + note(f)
         )
     libbad = sorted(
         f for f in libhot
-        if (gain[f] > own_bound[f] if f in own_bound
-            else gain[f] > LIB_SLACK * ops and gain[f] > LIB_REL * b.get(f, 0))
+        if (over[f] > own_bound[f] if f in own_bound
+            else over[f] > LIB_SLACK * ops and over[f] > LIB_REL * b.get(f, 0))
     )
     for f in libbad:
         print(
             f"  LIBRARY GAINED: {f} {gain[f] / ops:+.3f} an op,"
             f" {gain[f] / max(b.get(f, 0), 1):+.1%} of its count"
-            + (f" (its bound {own_bound[f] / ops:.3f} an op)" if f in own_bound else "")
+            + note(f)
         )
     return 1 if bad or libbad else status
 

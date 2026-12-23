@@ -651,6 +651,33 @@ fn a_handle_set_back_from_dirty_reads_no_staged_write() {
     }
 }
 
+/// On a `Db`, whose reads are the writer's own, a snapshot, an isolation and
+/// a release do nothing: it goes on reading all it wrote.
+#[test]
+fn a_dbs_own_reads_take_no_isolation() {
+    let d = common::scratch("db-isolation");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    let read = |db: &Db| {
+        let mut got = Vec::new();
+        db.read_all(b"k", common::vf(&mut |v| got.push(v.to_vec())))
+            .unwrap();
+        got
+    };
+    db.put(b"k", b"1");
+    db.commit().unwrap();
+    db.snapshot();
+    db.put(b"k", b"2");
+    assert_eq!(read(&db), [b"2"], "staged, under a snapshot");
+    db.commit().unwrap();
+    db.set_isolation(Isolation::Latest);
+    db.put(b"k", b"3");
+    assert_eq!(read(&db), [b"3"], "staged, under Latest");
+    db.release();
+    assert_eq!(read(&db), [b"3"]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A scan begun under `Dirty` over a staged write, and from its callback
 /// the handle set back to `Latest` and the store scanned again: the scan
 /// inside reads the log short of where the one it is in read it, and
@@ -1305,38 +1332,31 @@ fn a_handle_that_writes_is_called_from_inside_its_callbacks() {
     let put = w.rmw(&key(3), b"modified", |v| {
         ran += 1;
         assert_eq!(v, b"first 3");
-        // The key's own read, a scan, a count and a cursor are served.
-        assert_eq!(value(&w, 3), [b"first 3".to_vec()]);
-        same(&all.plain(&w), &before, "a scan inside a read-modify-write");
+        // The put is made: the key's own read, a scan, a count and a cursor
+        // see it.
+        assert_eq!(value(&w, 3), [b"modified".to_vec()]);
+        let now = all.plain(&other);
+        assert_ne!(format!("{now:?}"), format!("{before:?}"));
+        same(&all.plain(&w), &now, "a scan inside a read-modify-write");
         assert_eq!(Call::Count(key(3)).plain(&w), Answer::Count(1));
         same(
             &Call::Cursor(key(1), 9).plain(&w),
             &Call::Scan(key(1), 9).plain(&w),
             "a cursor inside a read-modify-write",
         );
-        // A write through the handle, of any key, is refused, and so is
-        // another handle's write of the key held.
-        for refused in [
-            w.put(&key(3), b"x"),
-            w.put(&key(280), b"x"),
-            w.append(&key(3), b"x"),
-            w.delete(&key(3)),
-            w.rmw(&key(281), b"x", |_| {}),
-            other.put(&key(3), b"x"),
-        ] {
-            let e = refused.expect_err("a write under the hold");
-            assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
-        }
+        // And its writes land, of any key and through any handle.
+        assert!(w.put(&key(280), b"inside").expect("put"));
+        assert!(w.append(&key(3), b"appended").expect("append"));
+        assert!(w.rmw(&key(281), b"inside", |_| {}).expect("rmw"));
+        assert!(other.append(&key(3), b"other's").expect("append"));
+        assert_eq!(value(&w, 3).len(), 3);
     });
     assert!(put.expect("rmw") && ran == 1);
-    assert_eq!(value(&w, 3), [b"modified".to_vec()]);
-    assert_eq!(value(&other, 3), [b"modified".to_vec()]);
-    for i in [280, 281] {
-        assert_eq!(
-            value(&other, i),
-            [format!("first {i}").into_bytes()],
-            "a refused write landed"
-        );
+    for r in [&w, &other] {
+        let want: [&[u8]; 3] = [b"modified", b"appended", b"other's"];
+        assert_eq!(value(r, 3), want);
+        assert_eq!(value(r, 280), [b"inside"]);
+        assert_eq!(value(r, 281), [b"inside"]);
     }
 }
 

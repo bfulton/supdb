@@ -19,6 +19,10 @@ __pycache__/
 /web/supdb.wasm
 /web/floor/target
 
+# What a pairing leaves where it was run (`bench/scripts/pair.sh`, OUT).
+/pairs/
+/bench/pairs/
+
 # What Python leaves beside a script it imports.
 __pycache__/
 

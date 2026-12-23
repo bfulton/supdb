@@ -4,6 +4,7 @@
 #   sh scripts/check.sh cover
 #   COVER_RELIST=1 sh scripts/check.sh cover   # and the list made again
 #   sh scripts/cover.sh report DIR [LIST]      # the report alone, over a run's DIR
+#   sh scripts/cover.sh failed LOG             # the tests a run's log says failed
 #
 # The test group's cargo lines (scripts/check.sh test: the library's unit
 # tests and the integration tests, then the fuzz's two bounded ranges),
@@ -140,10 +141,25 @@ report() {
     echo "cover: could not read the profile: llvm-cov warned of the counts"
     return 1
   fi
+  sed 's/^warning: /cover: llvm-cov: /' "$err"
   rm -f "$err"
   # shellcheck disable=SC2086
   python3 scripts/cover.py ${COVER_RELIST:+--relist} . "$dir/cover.lcov" "$dir/unreached.txt" $held || return 1
 }
+
+# What a run's log says of each test that failed, in every binary of it: the
+# end of the log is of the last one alone.
+failed() {
+  awk '/^     Running / { bin = $0 }
+    /^---- .* ----$/ { on = 1; if (bin != "") print bin; bin = "" }
+    /^failures:$/ || /^test result/ { on = 0 }
+    on { print substr($0, 1, 2000) }' "$1"
+}
+
+if [ "${1:-}" = failed ]; then
+  failed "${2:?a run log}"
+  exit 0
+fi
 
 if [ "${1:-}" = report ]; then
   report "$2" "${3:-}"
@@ -153,7 +169,7 @@ fi
 target=${COVER_TARGET:-target/cover}
 mkdir -p "$target"
 target=$(cd "$target" && pwd -P)
-rm -rf "$target/raw" "$target/build-raw" "$target/objects.txt" "$target/cover.profdata" "$target/cover.lcov" "$target/unreached.txt"
+rm -rf "$target/raw" "$target/build-raw" "$target/objects.txt" "$target/cover.profdata" "$target/cover.lcov" "$target/unreached.txt" "$target/runs.log"
 mkdir -p "$target/raw"
 
 list=tests/data/unreached.txt
@@ -232,11 +248,22 @@ nobj=$(wc -l <"$target/objects.txt")
 run() {
   echo "cover: $*"
   LLVM_PROFILE_FILE="$profile" "$@" >"$target/run.log" 2>&1 || {
-    tail -n 60 "$target/run.log"
+    failed "$target/run.log"
+    tail -n 20 "$target/run.log"
     echo "cover: did not run: a test failed (above; $target/run.log)"
     exit 1
   }
+  cat "$target/run.log" >>"$target/runs.log"
   grep "^test result" "$target/run.log" | sort | uniq -c
+}
+# A range of the fuzz, held to having run: libtest answers 0 to a name no
+# test has.
+range() {
+  run env "$@" cargo test --profile checked --test fuzz fuzz_range -- --exact --color never
+  grep -q "^test fuzz_range \.\.\. ok" "$target/run.log" || {
+    echo "cover: did not run: the fuzz has no fuzz_range"
+    exit 1
+  }
 }
 # shellcheck disable=SC2086
 run cargo test --profile checked --no-fail-fast $targets -- --color never
@@ -247,11 +274,9 @@ ran=$(grep -c "^     Running " "$target/run.log" || true)
   echo "cover: did not run: cargo built $nobj test binaries and ran $ran"
   exit 1
 }
-ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-  run cargo test --profile checked --test fuzz fuzz_range -- --exact --color never
-ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
-  ZFUZZ_FROM=0 ZFUZZ_TO=24 \
-  run cargo test --profile checked --test fuzz fuzz_range -- --exact --color never
+range ZFUZZ_SHARE=all ZFUZZ_CACHE=all ZFUZZ_FROM=0 ZFUZZ_TO=24
+range ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1 \
+  ZFUZZ_FROM=0 ZFUZZ_TO=24
 
 # The red inputs first: a report that has not failed where it must has
 # earned no verdict on the run.

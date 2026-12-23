@@ -6,10 +6,10 @@
 //! after a write takes a checkpoint and a reader of the whole store.
 //!
 //! The limit is one for every arm of the run, read at the same points of
-//! the same loops: in the mixes, single-threaded (`run::ycsb_w`) and on
+//! the same loops: in the mixes, single-threaded (`run::mix_w`) and on
 //! several threads (`run::threaded_mix_w`), every `CHECK_EVERY` operations
 //! a thread, from the pass's own start. Where no limit is set the loops are
-//! the ones without the check, compiled apart (`run::ycsb_w`'s `CUT`), so
+//! the ones without the check, compiled apart (`run::mix_w`'s `CUT`), so
 //! a row of the series pays nothing for it. Every pass the limit cut is
 //! printed as it ends (`passcut`) and named in the row (`row::Cut`), and
 //! the row records the limit.
@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The operations between two reads of the clock in a pass under a limit:
-/// a commit's worth in the mixes (`run::YCSB_BATCH`).
+/// a commit's worth in the mixes (`run::MIX_BATCH`).
 pub const CHECK_EVERY: u64 = 100;
 
 /// The limit in nanoseconds, zero for none: the process's, set from its

@@ -11,8 +11,9 @@ row outside the error bars its neighbours drew.
 The suite measures supdb against [LMDB](https://github.com/LMDB/lmdb),
 [RocksDB](https://github.com/facebook/rocksdb) and
 [FASTER](https://www.microsoft.com/en-us/research/project/faster/) on
-ordered and shuffled loads, point reads, ordered scans, and mixes in
-[YCSB](https://github.com/brianfrankcooper/YCSB)'s core proportions, over a
+ordered and shuffled loads, point reads, ordered scans,
+[YCSB](https://github.com/brianfrankcooper/YCSB)'s core workloads, and mixes
+in their proportions that commit a hundred writes at a time, over a
 ladder of store sizes in memory and under a memory bound set on each pass's
 process, and against floors that read the host with no engine in the way.
 Every comparison is matched in what it guarantees, durable against durable
@@ -56,24 +57,30 @@ bytes unless a row says otherwise.
 | `load` | n keys in key order, a commit a batch under the arm's guarantee | ops/s; p99 of a commit; device bytes written and bytes on disk, each per byte stored |
 | `load-shuffled` | the same keys in shuffled order | ops/s; p99 of a commit; device bytes per byte stored |
 | `load-put` | `load` again on a store of its own, by the call that replaces a key's value | ops/s; p99 of a commit |
-| `read` | uniform point reads over the loaded keys, on one thread and on several | reads/s for each thread count; p99 |
+| `read` | uniform point reads over the loaded keys, on one thread and on several | reads/s for each thread count |
+| `read-latency` | point reads on one thread again, each timed, a million at most | p99 of a read |
 | `scan` | scans of 100 entries from uniform starts, on one thread and on several | entries/s for each thread count |
-| `ycsb-A..F` | YCSB's core mixes with the hot keys the lowest and contiguous ([Mixes](#mixes)) | ops/s for each mix |
+| `ycsb1-A..F` | YCSB's six core workloads, one operation a commit, on stores of their own ([YCSB](#ycsb)) | ops/s for each |
+| `mix100-A..F` | mixes in YCSB's proportions, a hundred writes a commit, the hot keys the lowest and contiguous ([Mixes](#mixes)) | ops/s for each mix |
 | `scan-mixed` | the threaded scans again, on the store the mixes leave | entries/s for each thread count |
-| `ycsbs-A..F` | YCSB's core mixes with YCSB's own key distributions | ops/s for each mix |
+| `mix100s-A..F` | the same mixes with YCSB's key distributions | ops/s for each mix |
 | `read-cold` | point reads with every core's caches emptied first ([Warm and cold reads](#warm-and-cold-reads)) | reads/s |
 | `threads` | gets and updates (`A`) or read-modify-writes (`RMW`) from several threads, scrambled Zipfian or uniform | ops/s for each thread count |
-| `scan-lag` | 0, 1, 10 and 100% of the store updated in a burst, then scans, with nothing merged between | entries/s of each point's scans; updates/s of its burst |
+| `scan-lag` | a burst of updates until 0, 1, 10 and 100% of the keys have been written again, none twice, then scans at each, with no sync between | entries/s of each point's scans; updates/s of its burst |
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
 | `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
-| `beside` | one thread reads while the writer updates the whole store | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit |
-| `multi` | keys of eight values: appended a value a round, then read whole | values/s; keys/s; p99 of a key's read |
+| `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit |
+| `multi` | keys of eight values: appended a value a round, then read whole, and read again with each read timed (`multi-latency`) | values/s; keys/s; p99 of a key's read |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
 
 A read or a scan consumes what it returns: every value is copied into the
 reading thread's own buffer, on every arm and in every workload. A read that
 only measured the length of what it was lent would price the lookup and
 nothing after it.
+
+A point read's rate is taken with no clock read between the reads, whose own
+cost would be in it. How long a read takes is a pass of its own, over the same
+store.
 
 Every timed pass lasts at least a tenth of a second ([The minimum
 pass](#the-minimum-pass)).
@@ -160,9 +167,16 @@ Every thread reads through a handle of its own (`Db::reader`, an LMDB read
 transaction, RocksDB's shared handle), draws its own keys and runs as many
 operations as one thread does. The threads are released together, and the
 rate is all their operations over the span from the first release to the
-last finish. The bytes each returns are held to what the store holds, since a
-reader that answered from another store would post a rate like any other. An
-engine's background threads are its own: the count is of threads reading.
+last finish. An engine's background threads are its own: the count is of
+threads reading.
+
+### Answers
+
+Every measured read and scan, on one thread or several, is held to what the
+store holds. The pass sums the bytes it was handed and compares them once its
+clock has stopped (`answered`), and a pass that differs fails the run: an
+engine that ended its scans early or missed a key would post a higher rate
+for it.
 
 `threads` runs on a store loaded fresh for it, each thread's updates
 committed a hundred at a time. It is FASTER's own benchmark, so an in-core
@@ -171,15 +185,41 @@ mixes-threaded` for every arm. A read-modify-write is atomic where the
 engine has one, as supdb and FASTER have (`Reader::rmw`, `Rmw`); elsewhere it
 is a get and a put.
 
+### YCSB
+
+`ycsb1-A..F` are YCSB's core workloads as YCSB runs them (`src/ycsb.rs`). They
+run in core.
+
+- **Keys.** A key is YCSB's hash of its number, as sixteen hex digits, whatever
+  shape the row's other keys have. The store is loaded in the numbers' order,
+  so its keys arrive in none.
+- **Draws.** A, B, C, E and F draw from the scrambled Zipfian, D from the
+  latest distribution. E scans one to a hundred entries, every length as
+  likely as another.
+- **Commits.** Every update and every insert is a commit of its own under the
+  arm's guarantee. F reads a key and then updates it.
+- **Order.** A, B, C, F and D run on one store, and E on one loaded for it,
+  the sequence YCSB asks for.
+- **Length.** A workload makes as many operations as the store has records, or
+  as many as a quarter of a second holds, and the row records which (`ops`,
+  `secs`). For a durable arm it is most often the second, since each commit is
+  a sync of the device: those cells read the device and how few syncs an
+  engine asks of it.
+
+A record is one value of the row's size, where YCSB's default is ten fields of
+a hundred bytes, so an update replaces the record and not a tenth of it.
+
 ### Mixes
 
-The six mixes run as two families. Both have YCSB's core proportions.
+Six mixes run as two families. Both have YCSB's core proportions, and neither
+is YCSB: a commit holds a hundred writes, a scan is of fifty entries, and the
+keys are the row's. They read an engine whose application batches its writes.
 
-- `ycsb-A..F` draws from a Zipfian over the key space itself, so the hot keys
+- `mix100-A..F` draws from a Zipfian over the key space itself, so the hot keys
   are the lowest keys, side by side, and D reads uniformly. It is what an
   unscrambled key space gives an engine with a sorted layout, and it is not
   YCSB's distribution.
-- `ycsbs-A..F` draws as YCSB does: its scrambled Zipfian for A, B, C, E and F,
+- `mix100s-A..F` draws as YCSB does: its scrambled Zipfian for A, B, C, E and F,
   so the hot keys are spread over the store, and its latest distribution for
   D. It runs on the store the first family and `scan-mixed` leave.
 
@@ -190,6 +230,9 @@ have pushed the store's index out of the last-level cache. The step brings
 every arm to the state the arm with no scans already begins in, and
 [`EVIDENCE.md`](EVIDENCE.md) has what it moves.
 
+A row from before the families had these names calls them `ycsb-A..F` and
+`ycsbs-A..F`, and is read under these (`Row::read`): the cells are the same.
+
 ### Warm and cold reads
 
 A row carries point reads in two states. The warm one is C: a store just read
@@ -198,8 +241,9 @@ is `read-cold`: what a get costs when the machine's caches hold none of the
 store. It is timed last, on the store the mixes leave (`run::cold_reads`):
 
 1. The store is read through.
-2. Thirty-two rounds of 256 gets, each after the reading core's own caches
-   are walked over. These are the control and are not in the rate.
+2. Thirty-two rounds of 256 gets (of a sixty-fourth of the keys where that is
+   fewer), each after the reading core's own caches are walked over. These are
+   the control and are not in the rate.
 3. Thirty-two more rounds, each after every core's caches are churned by
    memory of no store's, as much as the last-level cache holds, walked twice.
    These are the cell.
@@ -216,16 +260,33 @@ bound.
 
 `scan-lag` times each burst beside the scans after it. One engine converts a
 burst's writes into the form its scans read while it takes them, and another
-leaves that to its scans. Either quantity alone would hide the work.
+leaves that to its scans. Either quantity alone would hide the work. The keys
+come in a random order that repeats none, so a point's share is exact and the
+last has written every key. What an engine merges during a burst or a scan is
+its own. A row whose points are named `_lag<N>pct` drew its updates with
+repeats, and its last point left more than a third of the keys as they were:
+those are cells of their own.
 
 `snapshot-hold` runs in core, on Linux, for the arms that have a snapshot. It
-is what the held rewrite grew the store and the process by, less what the
-same rewrite did with nothing held.
+is what the held rewrite grew the store and the process by, less what the same
+rewrite did with nothing held. That control is made until the store's files
+stop growing, six times at most. The engine's background work is joined after
+each batch of a rewrite, since a snapshot keeps what each merge beside it
+replaced, and one merge more or fewer is another figure. One entry is scanned
+before the process's memory is read, since supdb keeps the tables a rewrite
+replaced until its upkeep looks at them, which a scan brings; so the figure is
+of a store that is scanned as well as written. Pages of its file an engine may
+write again are not counted as its store's: LMDB takes a rewrite's pages from
+its free list, and its file can keep its length while the snapshot keeps the
+whole store it replaced. A quantity whose control does not settle, or which
+reads under nothing, is no cell of the rep and is named in the row with why
+(`left_out`).
 
-`beside` reads the last commit at every read. Both of its loops are closed: a
-stall shows as the one operation it held up, not as the queue an open system
-would have formed behind it. The row records whether the engine rewrote
-itself inside the window (`rewrites`).
+`beside-rewrite` reads the last commit at every read. Both of its loops are
+closed: a stall shows as the one operation it held up, not as the queue an
+open system would have formed behind it. A rewrite that ends inside the
+minimum pass goes through the keys again. The row records whether the engine
+rewrote itself inside the window (`rewrites`).
 
 A tail is drawn only over enough samples in every rep, a hundred for a p99
 and a thousand for a p99.9, and the row records the count of each.
@@ -241,8 +302,9 @@ the shuffled load a log to replay. RocksDB replays its log, and LMDB's file
 is consistent at every commit.
 
 Outside the clock the opened store is held to what was acknowledged. The
-batches it holds are a prefix of those acknowledged, each whole, and no key
-of the staged batch is there; anything else fails the run. A durable arm
+batches it holds are a prefix of those acknowledged, each whole, every key of
+it with the bytes written for it (under a memory bound its first and its last
+key), and no key of the staged batch is there; anything else fails the run. A durable arm
 holds every batch. A buffered arm's loss is a quantity
 (`unrecovered_batches`).
 
@@ -254,14 +316,17 @@ under each of its three key checks (`Options::key_check`).
 
 ### Floors
 
-The floors read the host with no engine in the way. They say what "as fast as
-possible" is on it, and they are the gate's control over it.
+The floors read the host with no engine in the way. They are the gate's
+control over it, and the figures draw two of them beside the engines. The
+log's is a reference and not a bound: a device's speed moves between the floor
+and a load, and an engine may write less than every record's frame.
 
 | floor | what it reads |
 |---|---|
-| `wal-floor` | 1,000-record batches appended to one file, an `fdatasync` each |
+| `wal-floor` | 1,000-record batches of numbered keys appended to a fresh file, an `fdatasync` each, at the sitting's start |
+| `wal-floor-rung` | the rung's own records the same way over a file already as long, once a rep of each rung: the figures' reference, which the gate shows and does not judge the host by |
 | `scan-floor` | a sequential walk of a mapped file the top rung's size, 4 GiB at most |
-| `mem-floor` | dependent loads around a permutation of a 64 MiB buffer |
+| `chase-floor` | dependent loads round one cycle through every line of a 64 MiB buffer (a banked row's `mem-floor` went round 26 MiB of it) |
 | `page-floor` | the first touch of each page of a fresh anonymous mapping |
 | `seek-floor`, `seek-floor-again` | bounded rows alone: single-page reads at random offsets of the scan floor's file, dropped from the cache first |
 
@@ -279,12 +344,14 @@ threads, `bg_read_bytes_per_op` of everything else in the process, and
 `refaults_per_op`, the file pages reclaimed under the bound and read back.
 `read_us_per_io` is the device's time for one read. None is a sum of any two,
 so the engine's reads, the kernel's readahead and a comparator's compaction
-can be told apart. They are costs, and move with the machine.
+can be told apart. An operation of `beside-rewrite` is a read or an update,
+and its reader and its writer are both operating threads. They are costs, and move with the machine.
 
 Its read passes run a divided count of operations, never under a thousand.
 The divisor is ten times the store's size over the bound, the same for every
 arm of a rung and recorded in the row (`Plan::at_rung`, `ops_div`). Loads and
-bursts are whole. A divided pass is a different pass in three ways, and a
+bursts are whole, and `beside-rewrite` updates the divided count of keys, a
+thousand commits at least. A divided pass is a different pass in three ways, and a
 bounded row is read with them in mind:
 
 - An engine that builds a structure at first use, or chooses one by its
@@ -348,8 +415,10 @@ on the load, the point reads and the scans at every rung, or the job fails.
 The two are run once, one after the other, so a quantity is believed under
 the margin where it is under in run after run.
 
-**All arms run in one process, a rep at a time,** so a machine that drifts
-drifts across all of them. Each rep takes the arms in an order of its own
+**All arms run in one sitting, a rep at a time,** so a machine that drifts
+drifts across all of them: seven reps in one process in memory, and three
+under a bound, where each arm's rep is a process of its own in a group of its
+own. Each rep takes the arms in an order of its own
 (`run::rep_order`), since what a pass leaves is a variable of the pass after
 it. Every shipping option is an arm because a user can choose it, and no two
 arms open the store alike.
@@ -365,8 +434,9 @@ arms open the store alike.
 A rep is one complete pass of a workload for one arm. Where the arms share a
 process one warmup rep is discarded.
 
-`full`'s top is a function of the machine, so its curve crosses the memory
-line wherever it runs. A rung's time grows faster than its keys, and by a
+`full`'s top is by default a function of the machine, so that its curve crosses
+the memory line. The banked full rows are stopped at three million keys, in
+memory. A rung's time grows faster than its keys, and by a
 different factor for each engine, so a run is sized from the arm slowest at
 the rung wanted. A release's row is `bench run --scale full --release`, on a
 quiet machine at the commit tagged.
@@ -416,8 +486,11 @@ kept for the row. The floors are taken again at every sitting, and the row
 records where each began (`Row::resumptions`), since a resume cannot make two
 sittings one host.
 
-One store stands at a time, so a run's peak on disk is one arm's store. A rung
-the filesystem cannot hold is refused before it starts.
+One arm's store stands at a time, but for a cold open's copy of it, so a run's
+peak on disk is one store and what its engine keeps while it is rewritten,
+under a held snapshot above all. A rung whose peak the filesystem cannot hold
+is refused before it starts: three times the rung's records, or seven where
+the held rewrite runs, and 128 MiB for logs.
 
 ### Choosing between two arms
 
@@ -507,7 +580,8 @@ whole window, and the row records both (`ops`, `secs`).
 
 - Past its count a pass's reads and updates are of keys the store holds, and
   an insert writes again a key the count inserted, so the keys every later
-  pass meets are the same whatever the arm's rate. An arm that writes faster
+  pass meets are the same whatever the arm's rate. YCSB's workloads insert new
+  records throughout, and D and E end their stores. An arm that writes faster
   does write more, as in a run of YCSB bounded by its time.
 - A pass that builds a store is made again into a fresh one until the builds
   together have lasted the minimum. Its rate is over every build, and a
@@ -540,7 +614,8 @@ machine:
   arch, cpu_model, cpus, mem_total_kb, page_size,
   cache_line, cache_line_detected, l1d, l2, l3,
   kernel, governor, thp, smt_on, pmu_available, aslr_disabled,
-  virtualised
+  virtualised, filesystem, device
+keys, value_size, compress, commits, fresh_process
 measurements[]:
   workload, arm, size, quantity, unit, samples[]
 ```
@@ -558,8 +633,26 @@ so a change to the statistic recomputes history rather than stranding it.
 `machine` is read, not classified. The class — which rows are comparable —
 is derived when reading `runs/`, from `arch`, `cpu_model`, `cpus`,
 `mem_total_kb` and `virtualised`. Change the classifier and history
-re-buckets. `virtualised` is `kvm`, `firecracker` or `none`, from DMI or
-the cpuinfo hypervisor flag. A noisy VM is a class like any other.
+re-buckets. `virtualised` is what DMI names the product, or the kernel its
+hypervisor (`firecracker`, `kvm`, `qemu`, `hyper-v`, `xen` and the clouds'
+own), `hypervisor` where cpuinfo's flag says only that there is one, and
+`none`. A noisy VM is a class like any other. `filesystem` and `device` are
+what the stores are on. Stores in memory are refused, on a filesystem there
+(`tmpfs`, `ramfs`) or on a RAM-backed block device: a durable commit to one
+is no commit to a disk.
+
+`commits` is the operations a commit holds, in the loads, the mixes of each
+family and the threaded mixes; a sentence or a figure about a durable rate
+says it. `fresh_process` is whether each arm's rep had a process of its own.
+A row from before a field existed is read as it was run (`src/row.rs`).
+
+Beside each timed phase is `cpu_us_per_op`, the CPU time of every thread of
+the process inside the phase, over its operations. A rate is one thread's, or
+the callers'; what the engine's own threads spend beside it is here and
+nowhere else. A phase that builds a store counts the builds alone, as its
+seconds do. The cold reads and the rewrite beside reads have none: the first
+walk the caches over between their reads, and the second is reads and updates
+at once. It is a record, and no cell.
 
 Rows are committed like any other change. `main.yml`'s `perf-record` jobs
 on the hosted runners publish theirs as artifacts, and the next request's
@@ -603,6 +696,10 @@ verdict answers 3 as well. A row with nothing changed is the lowest of k+1
 with chance 1/(k+1), a quarter against three rows and an eleventh against
 ten. The window does not see a tenth, and is not asked to: the pairing does
 that, and the window is a report of drift.
+
+A cell of the engine's that every one of those ten rows holds and the new
+row does not fails it, by name: a cell that is not there is judged by nothing
+else. A change that takes a cell away names it in `gate::TAKEN_AWAY`.
 
 A row with a pass killed under its bound fails whatever its cells read,
 and the gate names each kill: its roster did not fit the bound, which is
@@ -708,19 +805,15 @@ base built under the head's `bench/` would carry the head's flags. An arm
 only the head names is new and an arm only the base names is removed: each
 is printed and judged by nothing, having no build to be paired with.
 
-The suite over the base's engine is the head's (`pair-gate.sh
---build-base`): where `bench/` differs between the two commits, the
-head's committed `bench/` takes the base's place in the worktree, so the
-two builds run one suite and differ in the engine alone. A base built with
-its own suite reads the suite's change as the engine's: every arm's
-passes, its comparators and the phases before each cell move with it.
-Where the head's suite does not build over the base's engine, a suite that
-calls an API only the head's engine has, the base's own suite is built
-instead, the build and the read say so in words, and the read holds the
-pairing to two suites (below); a head whose `bench/` has changes not
-committed is refused, its suite no commit's. The build records which
-(`target-pair-base/suite.txt`), and a
-read with no word of it does not run.
+Both builds run one suite, so that they differ in the engine alone
+(`pair-gate.sh`, `one_suite`): two suites over one engine read the shuffled
+load up to thirteen in a hundred slower, for what one of them did around it
+outside the clock. It is the head's, its committed `bench/` over the base's engine, or,
+where that does not compile because it calls what only the head's engine
+has, the base's over the head's engine. A head whose suite has changes not
+committed is refused, its suite no commit's. Where each compiles over its
+own engine alone the read holds the pairing to two suites (below), and a
+duet, which has no comparator to hold it by, does not run.
 
 With one suite in both builds the comparators are one code in both, and
 whatever their cells read is the sitting's. An engine cell is held to the
@@ -830,7 +923,33 @@ Benchmarking* (2020), with one CPU for their two.
 - **Counts** are judged beside the rates and are the same at every run of one
   build: the bytes a load hands to the files and those it leaves there, and
   the bytes an open reads and replays. One that grew by a hundredth is the
-  change's, and one that was not the same at every run is held to the signs.
+  change's. One that was not the same at every run is the change's by the
+  signs, clear where no run or no more than half of them grew by a hundredth,
+  and otherwise not settled, as a rate is. What that can see is a matter of how
+  far one build's runs part. Of a thousand sittings drawn for each
+  (`python3 bench/scripts/duet.py chances`), a count that grew by twice its
+  spread read slower in 99 of 100 or more, whether the spread was one, three or
+  ten in a hundred; one that grew by its spread read clear in 2 of 100 at a
+  spread of ten, 6 at three, and 72 at one, where the growth is the hundredth
+  that is let pass; and one that grew by half its spread mostly read clear or
+  not settled. So a clear count is no word on growth within its spread, and one
+  that says not settled in run after run judges nothing.
+- **The CPU** each operation took, over every thread of its process, is printed
+  beside the rates of the workloads a test judges. The sides share a CPU, so a
+  thread one of them runs beside its pass slows both alike, and the ratio of
+  their rates does not see it. It fails nothing: `duet.py run --judge-cpu`
+  judges it as a rate is, and what one build reads against itself there over
+  every test says where that can stand. A burst's, and that of readers and
+  writers together, is left out. Where a side's suite does not record it the
+  run says of how many tests.
+- **Times** are judged by the same rule, less being better and printed as the
+  rate they make, so twice the time is -50%: the open of a store a run left
+  (`recover open_ms`) and the slowest hundredth of a load's commits
+  (`commit_p99_us`). One run of either says less than a rate's does, so what
+  is ruled out before it is settled is ten in a hundred of an open and
+  twenty-five of a tail (`TIMES`, `scripts/duet.py`).
+- **The passes** are the suite's (`Passes::NAMES`), each timed or left out by
+  name with its reason, and the self-test fails on one that is neither.
 - **The order** is the tests that failed on GitHub most recently (each failed
   run leaves their names as its annotations), then those that failed most
   before there was that record (`scripts/duet-seed.txt`), then the rest, the
@@ -847,8 +966,13 @@ Benchmarking* (2020), with one CPU for their two.
   would declare it.
 - **What it cannot see**: threads that contend across cores, since they share
   one; the rate of readers beside a writer, which on one CPU is the
-  kernel's division of it; a cold read; a burst of updates too short to
-  share; and the comparators, which the builds leave out.
+  kernel's division of it, and the tails there; a cold read, a cold open and
+  the first read after an open, which are the device's answer; the tail of a
+  read; a burst of updates too short to share; a write made by a call of its
+  own (`Db::put`, `Db::append`), since the suite writes in batches; YCSB's own
+  mixes, whose every write is a sync of the one device; and the
+  comparators, which the builds leave out. The `cost` group counts the
+  instructions of the writes made one a call (its `work` probe) on `main`.
 
 ## Figures
 
@@ -888,7 +1012,9 @@ size: a bar hides the knee, and the knee is the finding.
   rounds' factors, and behind by more than 5% in no round. A mixed win:
   ahead by more than 5% on average, with a round behind by more than 5%.
   Lost and a mixed loss are the mirrors, the two arms exchanged.
-  Otherwise level: the average within 5% either way. Where the two arms'
+  Otherwise level: the average within 5% either way. The bytes a held
+  snapshot keeps are read as a hundredth of a byte stored where they are
+  fewer, so a cell where both arms keep next to nothing is level. Where the two arms'
   samples are not the same rounds (they hold different counts, or one
   holds fewer than the reps it ran, as after a cold cell refused) the
   cell is unpaired and has no verdict. The titles word a comparator by
@@ -903,11 +1029,28 @@ size: a bar hides the knee, and the knee is the finding.
   a cell where it has no such arm or no samples is one it cannot run.
   It prints both engines' counts by comparator and the share of the
   cells each won, from the one row (`cells::shares`): a mixed win is not
-  a win there, and a cell the first version cannot run, or has no
-  standing in, counts as one it did not win. The row the README's two
+  a win there, the shares are over the cells the first version ran, and
+  the count it could not run is said beside them. The row the README's two
   shares are read from runs today's roster and both arms of the first
   version under a limit of five seconds on a mix, so it is no row of the
   series, and is kept beside it (`runs/first-version`, `cells::FIRST_RUNS`).
+- The default is held to itself with a choice fixed as well: `bench cells
+  --fixed ROW.json...` reads `supdb` against each arm that fixes one
+  (`cells::FIXED`, with what each fixes), by the same rule, the times apart
+  from the amplifications, and lists the times it loses to one by more than a
+  tenth. It then reads the default against the best fixed layout of each cell,
+  chosen after the fact, as a regret: the time the default takes over the
+  best's, at the median and the 90th percentile. That is a stricter bar, since
+  no one arm is the best of every cell. An arm that fixes no layout is counted
+  and is in no best. `bench cells --encrypted ROW.json` reads a row of the
+  encrypted roster, each store under a cipher against the encrypted
+  comparators and its own plain twin.
+- The README's results are written by `bench readme --print` from the rows
+  the README names, and `bench readme`, in the `figures` group, refuses a
+  passage that is not what those rows count, and a figure or a comparator's
+  name in those sections that no passage holds. How the rows were run, how a
+  cell is read and every kind of time lost under a memory limit are passages
+  of `bench/README.md`, *What the README counts*, held the same way.
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a
@@ -916,7 +1059,7 @@ size: a bar hides the knee, and the knee is the finding.
   (`device_read_bytes_per_op`). Write amplification is the device's
   bytes written a byte stored over the load (`device_bytes_per_byte`),
   and space amplification the store's files a byte stored
-  (`bytes_on_disk_per_byte`, and `held_disk_bytes_per_byte` under a held
+  (`bytes_on_disk_per_byte`, and `kept_disk_bytes_per_byte` under a held
   snapshot). Stored bytes are a cell like any other: the design may
   spend them for its rates, an acceptable loss, and the cell still reads
   lost. The list is of the cells (`cells::diagnostic`): a quantity is a
@@ -955,7 +1098,9 @@ bench/scripts/figures.sh`).
 
 The overview is the durable engines over the ladder, a panel a workload,
 from the newest full row that holds every rung for each of them, so that it
-is of one machine and one sitting:
+is of one machine and one sitting. Its mixes are YCSB's own workloads
+(`ycsb1-*`) where the row holds them whole, and the mixes drawn as YCSB draws
+(`mix100s-*`) where it does not, and its second line says what a commit holds:
 
 ![Supdb, LMDB and RocksDB over the ladder, every commit durable](../docs/figures/full/latest/full-overview.svg)
 
