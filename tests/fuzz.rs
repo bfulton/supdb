@@ -3916,8 +3916,10 @@ struct Stats {
     /// with one staged (`Beside`).
     aside: [u64; 5],
     /// Under `ZFUZZ_ROLLBACK`, the dropped batches that had overwritten a
-    /// put's value where it lay (`Cfg::in_place`).
-    placed_drops: u64,
+    /// put's value where it lay (`Cfg::in_place`): where the held log builds
+    /// frames, from which the table is made again, and where it builds none,
+    /// and the bytes kept of each value are put back.
+    placed_drops: [u64; 2],
     /// Whether it came to the reopen that is a drop over commits held, in a
     /// seed that owes one (`Power::owes_drop`).
     held_due: u64,
@@ -4186,16 +4188,26 @@ fn seed_draws(seed: u64, want_cache: bool) -> (Cfg, Rng) {
         cfg.held_frames = false;
         cfg.in_place = false;
     }
+    // Under `ZFUZZ_ROLLBACK`, most seeds whose held log builds no frames put
+    // in place: a batch dropped there gives each value overwritten back from
+    // the bytes kept of it, where a log with frames makes the table again.
+    if env_flag("ZFUZZ_ROLLBACK") && !cfg.held_frames && share_mode() == 0 {
+        let of = pinned().unwrap_or(seed);
+        cfg.in_place |= Rng::new(of ^ 0x5AA2_E0D3_0000_0007).chance(75);
+    }
     (cfg, rng)
 }
 
 /// The panics of threads the stores made (`supdb-*`, the names the engine
-/// gives its own) since the last call, and none before the first: such a
-/// panic ends that thread and is raised on whoever joins it, or on nobody.
-fn thread_panics() -> Result<(), String> {
-    static PANICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// gives its own) that no call has answered: such a panic ends that thread
+/// and is raised on whoever joins it, or on nobody. Kept for the process,
+/// whose tests run beside each other, so that one is answered by whichever
+/// seed ends next and is never lost.
+static PANICS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The hook that keeps them, set before a seed runs.
+fn keep_thread_panics() {
     static HOOK: std::sync::Once = std::sync::Once::new();
-    let panics = || PANICS.lock().unwrap_or_else(|e| e.into_inner());
     HOOK.call_once(|| {
         let said = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |p| {
@@ -4207,7 +4219,11 @@ fn thread_panics() -> Result<(), String> {
             said(p);
         }));
     });
-    match std::mem::take(&mut *panics()).as_slice() {
+}
+
+/// What is kept, answered once (`PANICS`).
+fn thread_panics() -> Result<(), String> {
+    match std::mem::take(&mut *PANICS.lock().unwrap_or_else(|e| e.into_inner())).as_slice() {
         [] => Ok(()),
         some => Err(format!("a store's thread panicked: {}", some.join("; "))),
     }
@@ -4221,7 +4237,7 @@ fn run_seed(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, String>
     let (cfg0, _) = seed_draws(seed, want_cache);
     STEP.set(-1);
     LOG.with_borrow_mut(|l| *l = Log::default());
-    let _ = thread_panics();
+    keep_thread_panics();
     let run = std::panic::catch_unwind(|| run_seed_inner(seed, want_cache, verbose));
     power_end();
     let at = format!(
@@ -4368,7 +4384,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         seal_steps_frameless: 0,
         seal_slots_back: [0; 3],
         aside: [0; 5],
-        placed_drops: 0,
+        placed_drops: [0; 2],
         held_due: 0,
         power: [0; 5],
     };
@@ -4588,7 +4604,9 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 &mut st.rolled,
                 true,
             )?;
-            st.placed_drops += u64::from(over && !ran && z.seal_waits().batches_dropped > was);
+            if over && !ran && z.seal_waits().batches_dropped > was {
+                st.placed_drops[usize::from(!cfg.held_frames)] += 1;
+            }
             // Nothing of the dropped batch is read, through the writers
             // or through a handle at its latest.
             let sample: Vec<Vec<u8>> = (0..8)
@@ -5414,7 +5432,8 @@ fn run_range() {
     let mut slots_back = [0u64; 3];
     let mut power = [0u64; 5];
     let mut aside = [0u64; 5];
-    let mut placed_drops = 0u64;
+    let mut placed_drops = [0u64; 2];
+    let mut placed_due = [0u64; 2];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
     let mut looked = 0u64;
@@ -5433,6 +5452,7 @@ fn run_range() {
         }
         if drawn.in_place {
             in_place[0] += 1;
+            placed_due[usize::from(!drawn.held_frames)] += 1;
         }
         if shares(&drawn) {
             sharing_seeds += 1;
@@ -5495,7 +5515,9 @@ fn run_range() {
                 for (a, b) in slots_back.iter_mut().zip(s.seal_slots_back) {
                     *a += b;
                 }
-                placed_drops += s.placed_drops;
+                for (a, b) in placed_drops.iter_mut().zip(s.placed_drops) {
+                    *a += b;
+                }
                 held_due += s.held_due;
                 for (a, b) in aside.iter_mut().zip(s.aside) {
                     *a += b;
@@ -5619,17 +5641,19 @@ fn run_range() {
     }
     if env_flag("ZFUZZ_ROLLBACK") {
         eprintln!(
-            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops}",
+            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops:?}, in seeds whose log builds frames and none, of {placed_due:?} that write so",
             rolled[0], rolled[1], rolled[2], rolled[3], rolled[4]
         );
         // Asked to drop batches, a range that never dropped one out of a
         // table, or never came one of the ways, tested nothing of it: under
         // a cipher too, whose log and runs are sealed. Nor a run's write,
-        // nor one that dropped no write made in place, where seeds write so.
-        let placed = in_place[0] == 0 || placed_drops > 0;
+        // nor one that dropped no write made in place, where seeds write so,
+        // under a log that builds frames or under one that builds none; asked
+        // of two such seeds, since one may drop none.
+        let placed = (0..2).all(|i| placed_due[i] < 2 || placed_drops[i] > 0);
         if bad.is_empty() && ran >= 24 && !(placed && !rolled.contains(&0)) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, or none written in place, in {ran} seeds: {rolled:?} {placed_drops}"
+                "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, or none written in place, in {ran} seeds: {rolled:?} {placed_drops:?} of {placed_due:?}"
             ));
         }
         let steps: Vec<String> = SEAL_STEPS
@@ -6210,7 +6234,7 @@ fn concurrent_range() {
     let mut bad = Vec::new();
     let (mut stride_reads, mut moved_out) = (0u64, 0u64);
     for seed in from..to {
-        let _ = thread_panics();
+        keep_thread_panics();
         match std::panic::catch_unwind(|| run_concurrent(seed, ops)) {
             Ok(Ok((reads, out))) => {
                 stride_reads += reads;
