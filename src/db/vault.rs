@@ -1672,10 +1672,6 @@ impl Vault {
     pub(crate) fn note_place(&self, _seq: u64, _place: Place) {
         match *self {}
     }
-    #[cfg(feature = "cipher")]
-    pub(crate) fn note_head(&self, _head: Place) {
-        match *self {}
-    }
     pub(crate) fn place_for(&self, _seq: u64) -> Option<Place> {
         match *self {}
     }
@@ -4899,12 +4895,11 @@ impl Places {
         let head = self.heads.get(&needs_log);
         debug_assert!(
             head.is_some(),
-            "a slot that needs wal-{needs_log:08} on says the log's place at {covered} as {place:?}"
+            "nobody noted where file {needs_log} begins: a slot covers {covered}, {place:?}"
         );
         debug_assert!(
             head.is_none_or(|h| h.tag == place.tag),
-            "wal-{needs_log:08} begins at {head:?}, past a record behind the place at {covered}, \
-             {place:?}"
+            "{head:?} begins past a record behind {place:?}, which a slot covers to {covered}"
         );
         Some(head.map_or(place, |&head| Place {
             exact: place.exact,
@@ -5119,6 +5114,19 @@ impl LogCipher {
     /// this layout.
     pub(crate) fn link(&self) -> Option<Link> {
         self.link
+    }
+
+    /// The place before the file's first record, which stands at `at` of its
+    /// stream; none for a file whose header holds no link.
+    pub(crate) fn head(&self, at: u64, synced: bool) -> Option<Place> {
+        self.link.map(|link| Place {
+            id: self.id,
+            own: Some(link),
+            at,
+            tag: link,
+            exact: false,
+            synced,
+        })
     }
 
     /// The link of the file begun after this one: the tag of the last

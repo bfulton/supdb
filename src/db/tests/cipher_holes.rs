@@ -1675,8 +1675,7 @@ fn a_file_whose_held_batches_were_dropped_hands_the_place_to_the_next() {
         }
     }
     let slot = |dir: &Path| manifest_read_all(dir).unwrap().0.remove(0);
-    let covered = slot(&db.dir).covered;
-    let p = vault::under(&db.dir).unwrap().place_for(covered).unwrap();
+    let p = slot(&db.dir).place.unwrap();
     assert_eq!(
         (p.id, p.exact),
         (0, false),
@@ -1692,7 +1691,8 @@ fn a_file_whose_held_batches_were_dropped_hands_the_place_to_the_next() {
 
 /// The head of every log file a slot may come to need is known, as the file's
 /// own header says it: of each file the store begins, and after an open of
-/// each it found past the slot's place, the live one with them.
+/// each it found past the slot's place, the live one with them, which is said
+/// to be on the device from its first sync on.
 #[test]
 fn the_heads_of_the_log_files_are_known_to_the_slots() {
     let dir = std::env::temp_dir().join(format!("supdb-next-heads-{}", std::process::id()));
@@ -1706,26 +1706,34 @@ fn the_heads_of_the_log_files_are_known_to_the_slots() {
     for _ in 0..3 {
         db.rotate_wal().unwrap();
     }
+    let of = |db: &Db| vault::under(&db.dir).unwrap();
     let known = |db: &Db, when: &str| {
-        let v = vault::under(&db.dir).unwrap();
-        let place = v.place_for(covered).unwrap();
+        let place = of(db).place_for(covered).unwrap();
         assert_eq!((place.id, db.wal_id), (0, 3), "the premise, {when}");
-        for id in 1..=3 {
-            let head = Wal::head_of(&v, &db.dir, id, false).unwrap().unwrap();
-            let said = v.place_of_slot(covered, id).unwrap();
-            assert_eq!(
-                (said.id, said.at, said.tag, said.own, said.exact),
-                (id, head.at, head.tag, head.own, place.exact),
-                "{when}"
-            );
-        }
+        let heads = (1..=3).map(|id| of(db).place_of_slot(covered, id).unwrap());
+        let heads: Vec<_> = heads.map(|p| (p.id, p.at, p.tag, p.own, p.exact)).collect();
+        let ids: Vec<_> = heads.iter().map(|h| (h.0, h.4)).collect();
+        assert_eq!(ids, [1, 2, 3].map(|id| (id, place.exact)), "{when}");
+        heads
     };
-    known(&db, "begun");
-    db.sync().unwrap();
+    // The live file's first sync by this life says its head on the device.
+    let synced = |db: &mut Db, c: usize| {
+        let said = |db: &Db| of(db).place_of_slot(covered, db.wal_id).unwrap().synced;
+        assert!(!said(db), "no sync covered it");
+        if c > 0 {
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+        }
+        db.sync().unwrap();
+        assert!(said(db), "a sync covered it");
+    };
+    let begun = known(&db, "begun");
+    synced(&mut db, 0);
     db.crash();
-    let db = Db::open(&dir, opts()).unwrap();
-    known(&db, "found");
-    holds(&db, 1).unwrap();
+    let mut db = Db::open(&dir, opts()).unwrap();
+    assert!(known(&db, "found") == begun, "as the files say them");
+    synced(&mut db, 1);
+    holds(&db, 2).unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2073,7 +2073,7 @@ impl Db {
         let mut walked = false;
         let mut links: Vec<Option<After>> = Vec::with_capacity(wal_ids.len());
         // The log files the tables the replay filled end in, each with the
-        // sequence the first of them there ends below (`Wal::note_head`).
+        // sequence the first of them there ends below (`Wal::note_heads`).
         #[cfg(feature = "cipher")]
         let mut heads: Vec<(u64, u64)> = Vec::new();
         for (i, &id) in wal_ids.iter().enumerate() {
@@ -2234,7 +2234,7 @@ impl Db {
         }
         #[cfg(feature = "cipher")]
         for (id, end) in heads {
-            Wal::note_head(dir, id, end, log_synced.contains(&id))?;
+            Wal::note_heads(dir, &[id], &log_synced, Some(end))?;
         }
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before a log
@@ -2585,11 +2585,14 @@ impl Db {
         let mut wal = Wal::open_append(
             &wal_path, wal_id, from, kind, settled, known, after, valid_len,
         )?;
+        // Under a slot that says no place none is noted: a table the replay
+        // fills then ends at the head of the file that holds the next
+        // record (`Wal::note_heads`), which a slot of it leaves standing.
         #[cfg(feature = "cipher")]
         if let Some(p) = place {
             let past = wal_ids.partition_point(|&id| id <= p.id);
             let found = &wal_ids[past..live_wal.max(past)];
-            Wal::note_found(dir, found, &log_synced)?;
+            Wal::note_heads(dir, found, &log_synced, None)?;
         }
         wal.note_begun();
         // So does a live file that holds a header alone: one just made, as
