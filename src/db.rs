@@ -428,10 +428,14 @@ fn checkpoint_tmp(dest: &Path) -> Result<PathBuf> {
 /// and held by its `LOCK` until the checkpoint is durable or taken back: a
 /// second checkpoint to `dest` meanwhile, whose files would mix with this
 /// one's, is refused with nothing removed. What a process that died left
-/// at `tmp` is held first and then removed.
+/// at `tmp` is held first and then removed. Where the filesystem has no lock
+/// to give (`vault::not_here`) the directory's own making keeps a second
+/// checkpoint out, and none is held; what stands at `tmp` there may be one
+/// being made, so it is refused by its name. Any other failure to hold the
+/// directory takes it back.
 // The door (tests/data/door.txt): the caller's destination, as `Maint::checkpoint_into`'s.
 #[allow(clippy::disallowed_methods)]
-fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
+fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<Option<StoreLock>> {
     let elsewhere = |e: std::io::Error| match e.kind() {
         // A directory gone from under the take is another checkpoint's
         // removal of what it read as left over.
@@ -445,7 +449,18 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
     };
     match std::fs::symlink_metadata(tmp) {
         Ok(m) if m.is_dir() => {
-            let left = StoreLock::take(tmp).map_err(elsewhere)?;
+            let left = StoreLock::take(tmp).map_err(|e| {
+                if !vault::not_here(&e) {
+                    return elsewhere(e);
+                }
+                let what = format!(
+                    "a checkpoint to {} would be built at {}, which stands and cannot be locked \
+                     here: remove it if no checkpoint is being made: {e}",
+                    dest.display(),
+                    tmp.display()
+                );
+                vault::reworded(&e, what)
+            })?;
             std::fs::remove_dir_all(tmp)?;
             drop(left);
         }
@@ -462,7 +477,23 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<StoreLock> {
         Err(e) => return Err(e),
     }
     std::fs::create_dir(tmp).map_err(elsewhere)?;
-    StoreLock::take(tmp).map_err(elsewhere)
+    match StoreLock::take(tmp) {
+        Ok(held) => Ok(Some(held)),
+        Err(e) if vault::not_here(&e) => Ok(None),
+        Err(e) => {
+            // Another's by now where the lock is held or the directory gone.
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::NotFound
+            ) {
+                // Never more than was made here: a directory with anything
+                // else in it stands.
+                let _ = std::fs::remove_file(tmp.join(StoreLock::NAME));
+                let _ = std::fs::remove_dir(tmp);
+            }
+            Err(elsewhere(e))
+        }
+    }
 }
 
 /// One file of a checkpoint: `name` in `from` made `name` in `to`, by a

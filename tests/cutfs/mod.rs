@@ -240,6 +240,11 @@ struct Sess {
     lossy: HashMap<Id, (u64, Vec<u8>, Vec<u8>)>,
     /// Whether an ask for a file's pages gives back none.
     keeps: bool,
+    /// The kind of filesystem `fstatfs` names (`Session::overlay`).
+    kind: i64,
+    /// The answer to every `flock` of a file whose path ends so
+    /// (`Session::refuse_lock`).
+    no_lock: Option<(&'static str, i32)>,
     /// The bytes each sync in flight read as it began, by file, with its
     /// ticket: a sync that began before a failure covers what it read.
     inflight: HashMap<Id, Vec<(u64, Vec<u8>)>>,
@@ -1889,6 +1894,25 @@ pub unsafe extern "C" fn linkat(
 }
 
 /// # Safety
+/// libc's `flock`.
+#[no_mangle]
+pub unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
+    if ACTIVE.load(Ordering::Acquire) != 0 {
+        let refused = enter(|| {
+            let p = fd_path(fd)?;
+            let sid = find(&p)?;
+            let (end, e) = state().sessions.get(sid)?.as_ref()?.no_lock?;
+            p.to_string_lossy().ends_with(end).then_some(e)
+        });
+        if let Some(e) = refused.flatten() {
+            return ret_int(failed(e));
+        }
+    }
+    // SAFETY: the system call of the function's own contract.
+    ret_int(unsafe { libc::syscall(libc::SYS_flock, fd, op) })
+}
+
+/// # Safety
 /// libc's `rmdir`.
 #[no_mangle]
 pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
@@ -2037,6 +2061,8 @@ pub fn watch(roots: &[&Path]) -> Session {
             torn: Vec::new(),
             lossy: HashMap::new(),
             keeps: false,
+            kind: i64::from(libc::EXT4_SUPER_MAGIC),
+            no_lock: None,
             inflight: HashMap::new(),
             owed: Vec::new(),
             syncs: 0,
@@ -2191,6 +2217,19 @@ impl Session {
     /// From here an ask for a file's pages gives back none.
     pub fn keep_pages(&self) {
         self.with(|s| s.keeps = true);
+    }
+
+    /// From here every file reads as on an overlay, which says nothing of
+    /// the filesystem its layers are on.
+    pub fn overlay(&self) {
+        self.with(|s| s.kind = 0x794c_7630);
+    }
+
+    /// From here a `flock` of a file whose path ends in `end` is refused
+    /// with `e`, as a filesystem with none refuses it. No step: a lock
+    /// changes nothing a cut would lay back.
+    pub fn refuse_lock(&self, end: &'static str, e: i32) {
+        self.with(|s| s.no_lock = Some((end, e)));
     }
 
     /// A rule naming calls to fail as a device would.

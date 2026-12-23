@@ -455,6 +455,63 @@ fn kept_and_made(form: &str, one_file: bool, cipher: bool, links: bool) {
     );
 }
 
+/// A checkpoint whose directory cannot be held leaves nothing: neither the
+/// checkpoint nor the directory it was to be built in. And one to a
+/// filesystem that has no lock to give is made without, as one to a
+/// filesystem with no links is made by copies; what stands there already may
+/// be one being made, which nothing there can say, and is named and left.
+#[test]
+fn a_checkpoint_whose_lock_is_refused_is_made_without_it_or_leaves_nothing() {
+    for one_file in [false, true] {
+        let root = scratch("refused-claim");
+        let s = cutfs::watch(&[&root]);
+        let mk = || opts(one_file, false);
+        let mut db = Db::create(&root.join("store"), mk()).unwrap();
+        let mut model = Model::new();
+        for n in 0..6 {
+            batch(&mut db, &mut model, n).unwrap();
+        }
+        let (to, tmp) = (root.join("copy"), root.join("copy.checkpoint-tmp"));
+        for (call, code) in [("create", libc::EMFILE), ("create", libc::ENOSPC)] {
+            let hits = Arc::new(AtomicU64::new(0));
+            let hit = hits.clone();
+            s.fault(Box::new(move |w, p| {
+                (w == call && p.ends_with("copy.checkpoint-tmp/LOCK")).then(|| {
+                    hit.fetch_add(1, SeqCst);
+                    code
+                })
+            }));
+            let e = db.checkpoint(&to).err();
+            let e = e.unwrap_or_else(|| panic!("{call} answers {code}: made"));
+            assert_eq!(hits.load(SeqCst), 1, "premise: {e}");
+            assert!(!to.exists() && !tmp.exists(), "{call} answers {code}: {e}");
+        }
+        s.fault(Box::new(|_, _| None));
+        s.refuse_lock("LOCK", libc::EIO);
+        let e = db.checkpoint(&to).expect_err("a lock the device refused");
+        assert!(!to.exists() && !tmp.exists(), "{e}");
+        for code in [libc::ENOLCK, libc::EOPNOTSUPP] {
+            s.refuse_lock("copy.checkpoint-tmp/LOCK", code);
+            let what = format!("flock answers {code}");
+            std::fs::create_dir(&tmp).unwrap();
+            std::fs::write(tmp.join("half"), b"made").unwrap();
+            let e = db.checkpoint(&to).expect_err("one that may be being made");
+            assert!(e.to_string().contains("copy.checkpoint-tmp"), "{what}: {e}");
+            assert!(tmp.join("half").exists() && !to.exists(), "{what}: {e}");
+            std::fs::remove_dir_all(&tmp).unwrap();
+            db.checkpoint(&to).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(!tmp.exists(), "{what}");
+            let copy = Db::open(&to, mk()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            holds(&copy, &model, &what);
+            drop(copy);
+            std::fs::remove_dir_all(&to).unwrap();
+        }
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// A guard whose entry an open was making anew when it died stands under its
 /// suffix twice: the next open reads it as the guard it is, beside its file
 /// or in the place of one whose own name was lost.
