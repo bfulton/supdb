@@ -34,7 +34,7 @@ type Life = (
 type Kept = (usize, usize, usize);
 
 /// `room`: the room the store reads through the seam (limit, others,
-/// kernel), or the platform's where none is given.
+/// kernel), or the memory stated (`common::ROOM`) where none is given.
 fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
     let d = common::scratch(&format!("jobsmapped-{name}"));
     // The files are listed by name: a store of files (`common::files`).
@@ -114,7 +114,7 @@ fn life(name: &str, room: Option<(u64, u64, u64)>) -> Life {
 /// trailer composed in a mapping too. A piece's own buffers, the block it
 /// is written through and its index's heads, are mappings of their own
 /// only where the job starts with the tables in reach of their room
-/// (`Shared::job_buffers`): a store whose room is the machine's takes them
+/// (`Shared::job_buffers`): a store whose stated memory is large takes them
 /// from the mappings it keeps and gives them back, one whose room the seam
 /// makes small keeps none and maps each fresh, and a store that comes into
 /// reach gives back what it kept at the first job that starts there.

@@ -1104,13 +1104,18 @@ fn every_step_but(
                 c.set(v);
             });
             if let Err(e) = held {
-                let to = d.with_file_name(format!(
-                    "{}-fail{}",
-                    d.file_name().unwrap().to_string_lossy(),
-                    fails.len()
-                ));
-                let _ = std::fs::remove_dir_all(&to);
-                std::fs::rename(&kept, &to).unwrap();
+                if skip.is_some() {
+                    // A control's cuts are to fail, and are not read.
+                    std::fs::remove_dir_all(&kept).unwrap();
+                } else {
+                    let to = d.with_file_name(format!(
+                        "{}-fail{}",
+                        d.file_name().unwrap().to_string_lossy(),
+                        fails.len()
+                    ));
+                    let _ = std::fs::remove_dir_all(&to);
+                    std::fs::rename(&kept, &to).unwrap();
+                }
                 fails.push(format!(
                     "cut before step {at} ({cut:?}), {mode:?}: {e}; {acked} commits returned before it\n  laid: {}\n  {}",
                     laid.join("; "),
@@ -1288,14 +1293,22 @@ fn forms() -> Vec<(&'static str, Options)> {
         .collect()
 }
 
+/// A control's cuts are to fail, and none of what they left is kept beside
+/// the store named `name`, which is gone.
+fn no_cut_is_kept(name: &str) {
+    let kept = common::scratch_left(name);
+    assert!(kept.is_empty(), "{name}: left behind: {kept:?}");
+}
+
 /// The control: the log's syncs taken as not made, and the same history
 /// reopens without what its commits were promised -- in each form a matrix
 /// runs in, the log named in the clear in each.
 #[test]
 fn the_log_without_its_sync_fails_the_cut() {
     for (form, opts) in forms() {
+        let name = format!("cut-no-wal-sync-{form}");
         let fails = every_step_but(
-            &format!("cut-no-wal-sync-{form}"),
+            &name,
             opts,
             24,
             0,
@@ -1309,6 +1322,7 @@ fn the_log_without_its_sync_fails_the_cut() {
             !fails.is_empty(),
             "{form}: a log never synced lost nothing a cut can see"
         );
+        no_cut_is_kept(&name);
     }
 }
 
@@ -1317,8 +1331,9 @@ fn the_log_without_its_sync_fails_the_cut() {
 #[test]
 fn the_directory_without_its_sync_fails_the_cut() {
     for (form, opts) in forms() {
+        let name = format!("cut-no-dir-sync-{form}");
         let fails = every_step_but(
-            &format!("cut-no-dir-sync-{form}"),
+            &name,
             opts,
             24,
             0,
@@ -1328,6 +1343,7 @@ fn the_directory_without_its_sync_fails_the_cut() {
             !fails.is_empty(),
             "{form}: a directory never synced lost nothing a cut can see"
         );
+        no_cut_is_kept(&name);
     }
 }
 
