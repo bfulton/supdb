@@ -481,21 +481,9 @@ jobs:
       - name: The crates, built at their rust-version
         run: sh scripts/check.sh msrv
 
-  # The caches every request restores (ci.yml), saved on main alone: the
-  # builds a request makes, made here with nothing run.
+  # The cache every request restores (ci.yml), saved on main alone: the
+  # suite's build, RocksDB's above all, made with nothing run.
   caches:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - key: engine
-            groups: cache-engine
-            workspaces: . -> target
-          - key: suite
-            groups: cache-suite
-            workspaces: |
-              . -> target
-              bench -> target
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -519,21 +507,23 @@ jobs:
       # script runs (`bindgen-runtime`, bench/Cargo.toml), so no cached
       # output names its directory. While the build script linked it, one
       # did, and a restored build whose directory had gone failed there.
-      # The two caches a request restores, and with the `bench` one above
-      # and the engine's few megabytes the only ones a run on main saves.
+      # The cache a request restores, and with the `bench` one above and the
+      # engine's few megabytes the only ones a run on main saves. Its key is
+      # of the toolchains installed when this step runs, so the steps above
+      # are the `suite` job's of ci.yml (tests/source.rs).
       # GitHub keeps ten gigabytes a repository and evicts by last read:
       # when every job here saved its own, one run saved 15.7 and the suite's
       # was gone before the first request looked for it. So the other jobs
       # that build the suite build it from nothing.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ${{ matrix.workspaces }}
-          shared-key: ${{ matrix.key }}
+          workspaces: |
+            . -> target
+            bench -> target
+          shared-key: suite
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: The builds
-        env:
-          CACHE: ${{ matrix.groups }}
-        run: sh scripts/check.sh "$CACHE"
+        run: sh scripts/check.sh cache-suite
 
   cost:
     uses: ./.github/workflows/cost.yml

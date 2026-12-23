@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """duet.py: two builds of the suite run as a duet, on one CPU at one moment.
 
-    duet.py run BASE HEAD [--seconds N] [--shard I/N] [--cpu C] [TEST...]
+    duet.py run BASE HEAD [--seconds N] [--shard I/N] [--cpu C] [--spent FILE] [TEST...]
     duet.py collect BASE HEAD OUT --runs N [--cpu C] TEST...
     duet.py --self-test
 
@@ -21,6 +21,10 @@ there too. The clock stops the run between two processes, and the test it
 cuts has no verdict; a second sitting owed is held past the clock, until a
 test has failed. Exit 1 where a test is slower, 2 where one did not run.
 
+A loss that is meant is a line of `slower.txt`, and the test is judged as if
+the base were that much slower. `--spent` is the base's copy of that file:
+the lines it lacks are the change's own and are counted, and without it none is.
+
 A shard is every Nth test from the Ith, for N machines to share them, and is
 run in the same order.
 
@@ -30,6 +34,7 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import fnmatch
 import glob
 import io
 import json
@@ -284,8 +289,40 @@ def failed_lately():
 
 
 def seed():
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "duet-seed.txt")) as f:
+    with open(beside("duet-seed.txt")) as f:
         return [line.split()[0] for line in f if line.strip() and not line.startswith("#")]
+
+
+def beside(name):
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+
+
+Loss = collections.namedtuple("Loss", "test rate log said")
+
+
+def losses(text, spent=""):
+    """The losses `text` declares, less the lines `spent` has: slower.txt's."""
+    out, old = [], set(spent.splitlines())
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        cols = [c.strip() for c in line.split("\t")]
+        if len(cols) != 4 or not all(cols):
+            raise DidNotRun(f"slower.txt: not a test, a rate, a loss and a reason, with tabs between: {line!r}")
+        test, rate, loss, _ = cols
+        if test.count(":") != 2 or test.split(":")[1] not in PASSES:
+            raise DidNotRun(f"slower.txt: {test} is no ARM:PASS:SIZE, its pass one of {' '.join(PASSES)}")
+        m = re.fullmatch(r"-(\d+(?:\.\d+)?)%", loss)
+        if not m or not 0 < float(m.group(1)) < 100:
+            raise DidNotRun(f"slower.txt: {loss} is no loss as perf prints one, such as -5.2%")
+        if line not in old:
+            out.append(Loss(test, rate, math.log(1 - float(m.group(1)) / 100), " ".join(cols)))
+    return out
+
+
+def meant(declared, test, q):
+    """The declared losses of a test's rate."""
+    return [d for d in declared if fnmatch.fnmatchcase(test, d.test) and fnmatch.fnmatchcase(q, d.rate)]
 
 
 def every_test(binary):
@@ -312,6 +349,9 @@ def percent(x):
 def perf(a, sample=run, pause=time.sleep):
     """The verdict: `run`'s, each test in the order, second sittings between."""
     tests = a.tests or every_test(build(a.head, 0))
+    for d in a.declared:
+        if not a.tests and not fnmatch.filter(tests, d.test):
+            raise DidNotRun(f"slower.txt: {d.test} names no test")
     if a.shard:
         # Taken before the order, which asks GitHub: machines told different
         # things there would share out different lists, and miss a test.
@@ -326,8 +366,23 @@ def perf(a, sample=run, pause=time.sleep):
     def over():
         return a.seconds is not None and time.time() - began >= a.seconds
 
+    def allowed(test, q):
+        return sum(d.log for d in meant(a.declared, test, q))
+
     def runs_of(test):
-        return lambda i: sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
+        # Against a base slower by what the change declares.
+        def pairs(i):
+            got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
+            return {q: [x - allowed(test, q) for x in xs] for q, xs in got.items()}
+
+        return pairs
+
+    # What each declared loss came to: its rates' own, as measured.
+    came = {d: [] for d in a.declared}
+
+    def shown(test, q, m):
+        own = allowed(test, q)
+        return percent(m + own) + (f" of {percent(own)} declared" if own else "")
 
     done, slower, once, unsettled, cut = 0, [], [], [], None
     owed = []
@@ -340,7 +395,7 @@ def perf(a, sample=run, pause=time.sleep):
         slower.extend((test, q, v) for q, v in held.items())
         if not held:
             once.append((test, slow))
-        cells = ", ".join(f"{q} {percent(m)} over {n} runs" for q, (m, n) in held.items())
+        cells = ", ".join(f"{q} {shown(test, q, m)} over {n} runs" for q, (m, n) in held.items())
         word = "SLOWER" if held else "not again"
         print(f"{word:11} {test}  second sitting, {time.time() - at:.0f} s: {cells or 'level'}", flush=True)
 
@@ -361,7 +416,10 @@ def perf(a, sample=run, pause=time.sleep):
         done += 1
         unsettled += [(test, q, v) for q, v in said.items() if v[0] is None and not slow]
         word = "slower?" if slow else "ok" if all(v[0] for v in said.values()) else "not settled"
-        cells = ", ".join(f"{q} {percent(m)}" for q, (_, m, _) in said.items())
+        cells = ", ".join(f"{q} {shown(test, q, m)}" for q, (_, m, _) in said.items())
+        for q, (_, m, _) in said.items():
+            for d in meant(a.declared, test, q):
+                came[d].append(m + allowed(test, q))
         runs = max(n for _, _, n in said.values())
         print(f"{word:11} {test}  {runs} runs, {time.time() - at:.0f} s: {cells}", flush=True)
     # Past the clock only while no test has failed: the verdict is in then.
@@ -371,15 +429,25 @@ def perf(a, sample=run, pause=time.sleep):
     if cut:
         print(f"perf: the clock cut {cut}, which has no verdict")
     for test, q, (_, m, n) in unsettled:
-        print(f"perf: not settled after {n} runs, a loss of {100 * MARGIN:.0f}% not ruled out: {test} {q} {percent(m)}")
+        print(f"perf: not settled after {n} runs, a loss of {100 * MARGIN:.0f}% not ruled out: {test} {q} {shown(test, q, m)}")
     for test, slow in once:
         print(f"perf: slower in one sitting and not in the next: {test} {', '.join(slow)}")
     for _, test, slow in owed:
         print(f"perf: slower in its one sitting, the clock spent: {test} {', '.join(slow)}")
-    for test, q, (m, n) in sorted(slower, key=lambda s: s[2][0]):
-        print(f"perf: SLOWER {test} {q} {percent(m)} over {n} runs")
+    for d, got in came.items():
+        most = f"{percent(min(got))} at the most, over {len(got)} rates" if got else "not measured"
+        print(f"perf: declared {d.said}: {most}")
         if os.environ.get("GITHUB_ACTIONS"):
-            print(f"::error title={FAILED}::{test} {q} {percent(m)}")
+            print(f"::notice title=perf: a loss declared::{d.said}: {most}")
+    slower.sort(key=lambda s: s[2][0])
+    for test, q, (m, n) in slower:
+        print(f"perf: SLOWER {test} {q} {shown(test, q, m)} over {n} runs")
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::error title={FAILED}::{test} {q} {shown(test, q, m)}")
+    if slower:
+        print("perf: a loss that was chosen is declared in bench/scripts/slower.txt, tabs between:")
+        for test, q, (m, _) in slower:
+            print(f"{test}\t{q}\t{percent(m)}\tWHY")
     if not done:
         print("perf: no test had its verdict", file=sys.stderr)
         return 2
@@ -437,6 +505,30 @@ def self_test():
     seeds = seed()
     assert seeds and len(set(seeds)) == len(seeds)
     assert all(re.fullmatch(r"supdb[\w-]*:[\w-]+:\d+", s) and s.split(":")[1] in PASSES for s in seeds)
+    # The losses that are meant: the file's own lines, those the base has
+    # already, and each way to write one wrong.
+    with open(beside("slower.txt")) as f:
+        losses(f.read())
+    line = "supdb*:scan:*\tscan entries_*\t-5.0%\tits blocks checked"
+    (five_off,) = losses("# a comment\n\n" + line)
+    assert math.isclose(five_off.log, math.log(0.95))
+    assert losses(line, spent="# other\n" + line) == [] and losses(line, spent=line + " twice") == [five_off]
+    assert meant([five_off], "supdb-ingest:scan:30000", "scan entries_per_s") == [five_off]
+    assert not meant([five_off], "supdb:lag:30000", "scan entries_per_s")
+    assert not meant([five_off], "supdb:scan:30000", "scan ops_per_s")
+    for wrong in (
+        line.replace("\t", " "),
+        line.rsplit("\t", 1)[0] + "\t",
+        line.replace(":scan:", ":*:"),
+        line.replace("-5.0%", "5.0"),
+        line.replace("-5.0%", "-0%"),
+        line.replace("-5.0%", "-100%"),
+    ):
+        try:
+            losses(wrong)
+        except DidNotRun:
+            continue
+        raise AssertionError(f"taken for a declared loss: {wrong!r}")
     if sys.platform != "linux":
         # What is left starts processes held to a CPU, as `perf` does on Linux.
         print("duet: self-test passed, less the stand-in builds, which are Linux's alone")
@@ -457,10 +549,11 @@ def self_test():
             os.chmod(path, 0o755)
             return path
 
-        def go(base, head, *tests, seconds=None, shard=None, gap=0, sample=run):
+        def go(base, head, *tests, seconds=None, shard=None, gap=0, sample=run, declared=()):
             a = argparse.Namespace(
                 base=base, head=head, tests=list(tests), seconds=seconds, shard=shard, cpu=0, gap=gap
             )
+            a.declared = list(declared)
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
                 try:
                     code = perf(a, sample, lambda _: None)
@@ -490,6 +583,27 @@ def self_test():
         assert code == 0 and "slower in one sitting and not in the next: supdb:scan:10000" in said, said
         five = lambda *_: {"scan entries_per_s": [rng.gauss(-0.05, 0.02)]}
         assert sum(go(a, b, "supdb:scan:10000", sample=five)[0] for _ in range(50)) == 50
+        # Declared, it passes, and a build that loses twice as much does not;
+        # nor does the loss where another size is declared, or half of it is.
+        ten = lambda *_: {"scan entries_per_s": [rng.gauss(-0.105, 0.02)]}
+        off = lambda size, loss: losses(f"supdb:scan:{size}\tscan entries_per_s\t{loss}\twhy")
+        said = [go(a, b, "supdb:scan:10000", sample=five, declared=off("*", "-5.0%")) for _ in range(50)]
+        assert not any(code for code, _ in said), said
+        assert "of -5.0% declared" in said[0][1] and "at the most, over 1 rates" in said[0][1], said[0]
+        for sample, declared in ((ten, off("*", "-5.0%")), (five, off("30000", "-5.0%"))):
+            said = [go(a, b, "supdb:scan:10000", sample=sample, declared=declared) for _ in range(50)]
+            assert all(code == 1 for code, _ in said), said
+        assert "\tscan entries_per_s\t-" in said[0][1] and "declared supdb:scan:30000" in said[0][1], said[0]
+        # What is left to declare is what a second line adds.
+        code, said = go(a, slow, "supdb:scan:10000", declared=off("*", "-5.0%"))
+        assert code == 1 and "SLOWER supdb:scan:10000 scan entries_per_s -10.0% of -5.0% declared" in said, said
+        assert "supdb:scan:10000\tscan entries_per_s\t-5.3%\tWHY" in said, said
+        code, said = go(a, slow, "supdb:scan:10000", declared=off("*", "-5.0%") + off("*", "-5.3%"))
+        # By the line, since on GitHub each is said again as an annotation.
+        lines = re.findall(r"^perf: declared .* why: -10\.0% at the most, over 1 rates$", said, re.M)
+        assert code == 0 and len(lines) == 2, said
+        code, said = go(a, b, declared=off("77", "-5.0%"))
+        assert code == 2 and "names no test" in said, said
         clock = [0.0]
 
         def slow_and_long(*_):
@@ -529,6 +643,7 @@ def main():
     r.add_argument("--seconds", type=float)
     r.add_argument("--shard")
     r.add_argument("--gap", type=float, default=GAP)
+    r.add_argument("--spent")
     r.add_argument("--cpu", type=int, default=(os.cpu_count() or 1) - 1)
     c = sub.add_parser("collect")
     c.add_argument("base")
@@ -540,7 +655,13 @@ def main():
     c.add_argument("--cpu", type=int, default=(os.cpu_count() or 1) - 1)
     a = ap.parse_args()
     try:
-        return perf(a) if a.cmd == "run" else collect(a)
+        if a.cmd == "collect":
+            return collect(a)
+        a.declared = []
+        if a.spent:
+            with open(beside("slower.txt")) as ours, open(a.spent) as base:
+                a.declared = losses(ours.read(), base.read())
+        return perf(a)
     except DidNotRun as e:
         print(f"duet: did not run: {e}", file=sys.stderr)
         return 2

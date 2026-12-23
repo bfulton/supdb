@@ -4939,6 +4939,33 @@ fn jobs_of(yaml: &str) -> BTreeMap<String, Vec<&str>> {
     out
 }
 
+/// What decides the key of a job's build cache: its workflow's environment,
+/// its image, what its steps run before the cache's own (the toolchains they
+/// install are in the key), and that step, less where it is saved.
+fn cache_key<'a>(yaml: &'a str, job: &str) -> Vec<&'a str> {
+    let head = bare(yaml);
+    let env = head.iter().skip_while(|l| **l != "env:");
+    let mut key: Vec<&str> = env.take_while(|l| **l != "jobs:").copied().collect();
+    let body = jobs_of(yaml).remove(job).unwrap_or_default();
+    let cache = "      - uses: Swatinem/rust-cache@";
+    let at = body.iter().position(|l| l.starts_with(cache));
+    let Some(at) = at else {
+        return Vec::new();
+    };
+    key.extend(body[..at].iter().filter(|l| {
+        l.starts_with("    runs-on: ")
+            || l.starts_with("        run: ") && !l.contains("SUPDB_TIER_START")
+    }));
+    key.push(body[at]);
+    key.extend(
+        body[at + 1..]
+            .iter()
+            .take_while(|l| !l.starts_with("      - "))
+            .filter(|l| !l.starts_with("          save-if: ")),
+    );
+    key
+}
+
 /// scripts/check.sh's groups, by its case's labels.
 fn check_groups(sh: &str) -> BTreeSet<String> {
     sh.lines()
@@ -5072,6 +5099,16 @@ fn ci_errors(files: &[(&str, String)], sh: &str) -> Vec<String> {
     if needs != parts {
         errs.push(format!("ci.yml: ci needs {needs:?} of {parts:?}"));
     }
+    // The cache main saves is the one a request looks for.
+    let (saved, wanted) = (
+        cache_key(text("main.yml"), "caches"),
+        cache_key(text("ci.yml"), "suite"),
+    );
+    if saved.is_empty() || saved != wanted {
+        errs.push(format!(
+            "main.yml saves the suite's cache under another key than ci.yml's: {saved:?} for {wanted:?}"
+        ));
+    }
     if !bare(text("ci.yml")).contains(&"  pull_request:") {
         errs.push("ci.yml does not run on a request".into());
     }
@@ -5162,6 +5199,18 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "not pinned",
         ),
         ("main.yml", "    branches: [main]\n", "", "a merge to main"),
+        (
+            "ci.yml",
+            "        run: sh bench/scripts/v0.sh\n",
+            "        run: true\n",
+            "another key",
+        ),
+        (
+            "main.yml",
+            "          shared-key: suite\n",
+            "",
+            "another key",
+        ),
         ("prune.yml", "default: false", "default: true", "prune.yml"),
     ] {
         let mut broken = files.clone();

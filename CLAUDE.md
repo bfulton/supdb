@@ -47,7 +47,10 @@ pointer elsewhere of the form (`CLAUDE.md`, *entry*) names an entry there.
   `main` after each merge). `perf 5m` in `dev` and `perf 20m` in `ci` run the
   engine against its base as duets for that long, the two builds aside, the
   tests that failed most recently first (`bench/DESIGN.md`, *The duet*).
-  There is no list of tests to add to: a slower test puts itself first.
+  There is no list of tests to add to: a slower test puts itself first. A
+  loss that is meant is declared in `bench/scripts/slower.txt` by the change
+  that makes it, with what it buys, once the owner has chosen it; never to
+  pass a loss nobody asked for, or noise.
   Linux alone. `perf` with no length is every test, which `main` shares
   among twelve machines.
   With no name it runs the groups build, test, stride, onefile, lint, wasm,
