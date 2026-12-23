@@ -39,7 +39,7 @@
 // - Its index, its log's pages and its overflow buckets are on pages of
 //   2 MiB, as Supdb's shared table is: FASTER takes each from `aligned_alloc`
 //   and asks for no such page, so the call is named here and a block of
-//   2 MiB or more is aligned to one and advised (`fkv_huge_pages`).
+//   2 MiB or more is aligned to one and advised, where the open asks (`fkv_open`).
 
 #include <atomic>
 #include <cstdint>
@@ -52,9 +52,12 @@
 #include <sys/mman.h>
 
 static constexpr size_t kHugePage = 2u << 20;
-/// Whether blocks taken from here on are advised: the last call's word, for
-/// every store of the process.
+/// Whether FASTER's blocks are advised. FASTER's allocator has no store to
+/// ask, so it is one word for the stores that stand open, and an open that
+/// asks otherwise beside them is refused (`fkv_open`).
 static std::atomic<bool> huge_pages{ true };
+static std::mutex opening;
+static int stores_open = 0;
 
 /// `aligned_alloc`, a block of a huge page or more on huge pages. Freed by
 /// `free`, as the other is. Out of line and declared to hand out fresh
@@ -323,11 +326,12 @@ extern "C" {
 /// it. `cache_bytes` more hold FASTER's read cache, the records last read
 /// from the device, in pages as the log's; with none it is off, FASTER's
 /// default. Null on failure.
-/// Whether the blocks FASTER takes from here on are advised onto huge pages.
-void fkv_huge_pages(int on) { huge_pages.store(on != 0, std::memory_order_relaxed); }
-
 void* fkv_open(const char* dir, uint64_t table_size, uint64_t log_bytes,
-               double mutable_fraction, int pre_allocate, uint64_t cache_bytes) {
+               double mutable_fraction, int pre_allocate, uint64_t cache_bytes,
+               int huge) {
+  std::lock_guard<std::mutex> one{ opening };
+  if (stores_open > 0 && huge_pages.load(std::memory_order_relaxed) != (huge != 0)) return nullptr;
+  huge_pages.store(huge != 0, std::memory_order_relaxed);
   try {
     std::string path{ dir };
     if (path.empty() || path.back() != '/') path.push_back('/');
@@ -340,14 +344,20 @@ void* fkv_open(const char* dir, uint64_t table_size, uint64_t log_bytes,
       cache.pre_allocate = false;
       cache.enabled = true;
     }
-    return new store_t{ table_size, log_bytes, path, mutable_fraction, cache,
-                        FASTER::core::DEFAULT_HLOG_COMPACTION_CONFIG, pre_allocate != 0 };
+    auto* s = new store_t{ table_size, log_bytes, path, mutable_fraction, cache,
+                           FASTER::core::DEFAULT_HLOG_COMPACTION_CONFIG, pre_allocate != 0 };
+    stores_open++;
+    return s;
   } catch (...) {
     return nullptr;
   }
 }
 
-void fkv_close(void* h) { delete static_cast<store_t*>(h); }
+void fkv_close(void* h) {
+  std::lock_guard<std::mutex> one{ opening };
+  delete static_cast<store_t*>(h);
+  stores_open--;
+}
 
 void fkv_start_session(void* h) { static_cast<store_t*>(h)->StartSession(); }
 

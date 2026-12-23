@@ -2957,7 +2957,7 @@ fn row_of(
         // The run stopped at its ledger's head where this is an error.
         build: build_of(&plan.arms).unwrap_or_else(|e| format!("{}; {e}", build())),
         left_out: [left_out(plan), left.to_vec()].concat(),
-        rocksdb: engines::rocksdb_settings(&plan.arms, plan.bound_bytes()),
+        opened: engines::opened_with(&plan.arms, plan.bound_bytes()),
         commits: Commits {
             load: plan.batch as u64,
             mix: MIX_BATCH as u64,
@@ -13859,7 +13859,7 @@ mod tests {
             compress: COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
-            rocksdb: Vec::new(),
+            opened: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: ms,

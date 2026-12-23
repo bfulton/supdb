@@ -38,6 +38,20 @@ fn fasters_index_and_log_are_advised_onto_huge_pages() {
         let took = advised() - before;
         e.write_batch(&[(b"0000000000000007", &[7; 100])]).unwrap();
         assert_eq!(e.get(b"0000000000000007").unwrap(), 100);
+        // The allocator's one word is of the stores that stand: another is
+        // opened beside this one on its pages and refused on the other.
+        let beside = root.join("beside");
+        for (other, stands) in [
+            ("faster", arm == "faster"),
+            ("faster-smallpages", arm != "faster"),
+        ] {
+            let opened = open_sized(other, &beside, &sizing);
+            assert_eq!(opened.is_ok(), stands, "{other} beside {arm}");
+            if let Err(e) = opened {
+                assert!(e.contains("pages of the other size"), "{e}");
+            }
+        }
+        drop(e);
         took
     });
     // The log is four times the records, and the index half a bucket of 64

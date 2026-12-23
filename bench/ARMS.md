@@ -16,6 +16,17 @@ repository's root and any other from `bench/`, at the commit beside it.
 | LMDB, encrypted build | 0.9.90, its development branch `mdb.master3`, whose header is dated May 2017 | the `lmdb-master3-sys` crate |
 | FASTER | its C++ store at `332ea7d`, the last commit of the repository | `scripts/faster.sh` |
 
+LMDB's latest release is 1.0.2 (September 2026). Over the 0.9.70 the arms
+run it loads, reads, scans and runs the mixes no faster: at a hundred
+thousand and a million keys, durable and buffered, no rate of either is
+higher in every round. Its scans at a hundred thousand are 0.70x and 0.90x,
+lower in every round, and mix E at a million is 0.93x and 0.78x, lower in
+every round (`bench/scripts/lmdb-release.sh 1.0.2`, then `python3
+scripts/pair_builds.py target/release/bench target-lmdb-1.0.2/release/bench
+SIZE --passes load,read,read-threaded,scan,mixes --arms lmdb,lmdb-nosync`,
+`ROUNDS=6` at the first and `4` at the second, at `90c9c0a5c`). So the arms
+run what the crate carries.
+
 ## LMDB and RocksDB
 
 `rocksdb-plain` is RocksDB on PlainTable files, its own form for a store
@@ -45,20 +56,32 @@ thousand and a million keys: the shuffled load 1.17x-1.20x, 1.71x-1.74x and
 1.26x-1.33x, 1.66x-2.07x and 1.70x-1.74x, and the ordered load, the reads,
 the scans and mix C level; its file is 1.08x as large at ten thousand keys
 and level above (`bench/scripts/pair.sh lmdb-nosync lmdb-nosync-writemap
-SIZE --passes load,read,scan,mixes`, at `90c9c0a5c`). A process that is
-killed loses nothing by it, its commits being in the page cache either way.
+SIZE --passes load,read,scan,mixes`, at `90c9c0a5c`).
 
-A comparator runs one stated configuration in both groups, the two
-differing in the sync and in what a sync decides (LMDB's writable map above
-and RocksDB's recycled logs below): RocksDB at its defaults but where a quote of its own
-pages or a pairing in the suite's shape says otherwise (`rocksdb-tuned`,
-`rocksdb-tuned-nosync`), and LMDB as it opens. Under a bound the durable LMDB
-is `lmdb-nordahead`, with `MDB_NORDAHEAD`, which `lmdb.h` says "may help
-random read performance when the DB is larger than RAM": at ten million keys
-under 1 GiB it reads points at 79,000 a second against 33,000 with the
-readahead, scans at 2.06 million entries a second against 2.11 on one thread
-and 4.68 against 3.39 on three, and loads in order at 0.92 million keys a
-second against 0.97 (one rep, `docs/engine.md` at `37ea8f2a9`).
+What a buffered arm keeps is the same after its process is killed, every
+commit being in the page cache, and is not after its machine fails. There
+`supdb-ingest` reopens to a prefix of its commits, each whole, that holds
+everything a `sync` promised, and RocksDB, whose log is written and not
+synced, replays it to the first record that did not reach the device.
+`lmdb-nosync-writemap` may not open: `lmdb.h` says of `MDB_NOSYNC` that "a
+system crash can corrupt the database or lose the last transactions", that
+integrity stands only if the filesystem keeps the order of writes "and the
+MDB_WRITEMAP flag is not used", and of the two flags together that they leave
+"the system with no hint for when to write transactions to disk". Its lead
+over `lmdb-nosync` is bought with that.
+
+A comparator runs one stated configuration in both groups, the two differing
+in the sync and in what a sync decides (LMDB's writable map above and
+RocksDB's recycled logs below): RocksDB at its defaults but where a quote of
+its own pages or a pairing in the suite's shape says otherwise
+(`rocksdb-tuned`, `rocksdb-tuned-nosync`), and LMDB as it opens. Under a
+bound the durable LMDB is `lmdb-nordahead`, with `MDB_NORDAHEAD`, which
+`lmdb.h` says "may help random read performance when the DB is larger than
+RAM": at ten million keys under 1 GiB it reads points at 79,000 a second
+against 33,000 with the readahead, scans at 2.06 million entries a second
+against 2.11 on one thread and 4.68 against 3.39 on three, and loads in
+order at 0.92 million keys a second against 0.97 (one rep, `docs/engine.md`
+at `37ea8f2a9`).
 
 Every LMDB arm loads in order with `MDB_APPEND`, the verb LMDB has for keys
 that come in order, as a user who knows they do would set it: each key goes
@@ -76,14 +99,15 @@ is ingested, and the load commits every thousand records.
 `load` times the arm's `sync` inside its window, and the engines' do not
 wait for the same work there. RocksDB's flushes its memtables and waits for
 the compactions its writes queued, a wait that costs its loads nothing the
-pairing resolves: without it they read 0.98x-1.06x at three million keys, both
-guarantees, in order and shuffled (`bench/scripts/pair.sh rocksdb-tuned
+pairing resolves: without it they read 0.98x-1.06x at three million keys,
+both guarantees, in order and shuffled (`bench/scripts/pair.sh rocksdb-tuned
 rocksdb-tuned-nowait 3000000 --passes load --reps 5`, and the same of
-`rocksdb-tuned-nosync`, at `90c9c0a5c`). Supdb's waits for its seals: `supdb`
-partitions what it sealed before it answers (`Options::partition_on_flush`),
-and `supdb-ingest` does not, and leaves a merge in flight whose work is after
-the window. LMDB has no background work. Each pass at an offered rate begins
-once an engine has nothing in flight (`Engine::settle`).
+`rocksdb-tuned-nosync`, at `90c9c0a5c`). Supdb's waits for its seals:
+`supdb` partitions what it sealed before it answers
+(`Options::partition_on_flush`), and `supdb-ingest` does not, and leaves a
+merge in flight whose work is after the window. LMDB has no background work.
+Each pass at an offered rate begins once an engine has nothing in flight
+(`Engine::settle`).
 
 RocksDB stores its blocks uncompressed in every arm but
 `rocksdb-tuned-lz4`, the tuned durable arm with
@@ -155,10 +179,12 @@ its scans there. Uncompressed, at ten million keys under 1 GiB, blocks of 4
 KiB read points 1.36x-1.61x and scans 0.61x and 0.62x. Over
 `rocksdb-tuned-lz4` at ten million keys under 1 GiB, LZ4 with 4 KiB blocks
 reads 1.06x and 1.06x on one thread, 1.39x and 1.52x on two and 1.33x and
-1.47x on three, and its scans read 0.62x in one sitting and 1.06x in the
-other, which settles nothing (`bench/scripts/pair.sh rocksdb-tuned-lz4
-rocksdb-tuned-lz4-block4k 10000000 --bound 1073741824 --ops-div 10 --passes
-load,read,read-threaded,scan --reps 2`, at `90c9c0a5c`). The tuned arms keep
+1.47x on three, and scans at 0.62x and 1.06x (`bench/scripts/pair.sh
+rocksdb-tuned-lz4 rocksdb-tuned-lz4-block4k 10000000 --bound 1073741824
+--ops-div 10 --passes load,read,read-threaded,scan --reps 2`, at
+`90c9c0a5c`). Two sittings more, with `--passes load,read,scan` at
+`1a0ad76e1`, scan at 0.67x and 0.61x, the scan reading five to six times the
+bytes of the device, and read points at 1.08x and 1.11x. The tuned arms keep
 the guide's 16 KiB, and `rocksdb-tuned-lz4-block4k` stands beside
 `rocksdb-tuned-lz4` in the bounded roster.
 
@@ -266,7 +292,15 @@ left to itself it takes each 32 MiB page as its tail comes near, on the
 thread that moves it. Supdb's shared table asks the kernel for pages of 2
 MiB. FASTER asks for none, and its arm's shim asks for its index, its log
 and its overflow buckets. `faster-smallpages`, opened by name, is the arm
-without that ask. Everywhere else FASTER's log grows inside the clock of the
+without that ask, and `faster` over it reads on one to three threads
+1.04x-1.18x, 1.13x-1.20x and 1.18x-1.35x at a hundred thousand, a million
+and three million keys, runs mixes A, B, C, D and F at 0.97x-1.34x,
+1.07x-1.18x and 1.16x-1.30x, loads in order at 1.06x-1.35x, 1.24x-1.34x and
+1.20x-1.35x and shuffled at 1.40x, 1.26x-1.30x and 1.02x-1.22x, and runs the
+`threads` workloads at 0.81x-1.22x, 1.00x-1.20x and 1.06x-1.39x
+(`bench/scripts/pair.sh faster faster-smallpages SIZE --passes
+load,read,read-threaded,mixes,mixes-threaded`, `--reps 5`, `5` and `3`, at
+`1a0ad76e1`). Everywhere else FASTER's log grows inside the clock of the
 load that fills it, as supdb's table does. `supdb-heldnoshare` is that arm
 with the table the one writer's whoever writes, its threads taking the
 writer in turn; and `supdb-heldsharedbig` is the arm whose every table is
@@ -524,7 +558,10 @@ preallocation moves one quantity: RocksDB allocates its files ahead
 write when it closes one, so the store's blocks after the load, read while
 it is open, count the whole allocation. The memtables flushed at `sync`, no
 log holds a record of the store and none is counted (`Rocks::size_bytes`),
-and the MANIFEST's 4 MiB allocation is most of a small store. `check_reach
+and the MANIFEST's 4 MiB allocation is most of a small store: 4.65, 2.21,
+1.36 and 1.11 bytes a byte of either guarantee at ten, thirty, a hundred and
+three hundred thousand keys (`bench run --scale quick --reps 1 --passes load
+--arms rocksdb-tuned,rocksdb-tuned-nosync`, at `1a0ad76e1`). Past memory they cost it nothing the counts show: at ten million keys under 1 GiB and under 1.25 GiB the two read the same bytes of the device an operation in every read and mix, `faster` loads in order at 1.15x-1.37x and shuffled at 1.16x-1.24x, and its reads and mixes read 0.87x-1.24x, one repetition a sitting (the same with `10000000 --bound 1073741824 --ops-div 10 --passes load,read,read-threaded,mixes --reps 1`, and `--bound 1342177280`). `check_reach
 SIZE rocksdb-tuned` lists the files beside the tables. The quantity is the
 store as RocksDB holds it open, preallocation and all, and falls toward the
 stored bytes as the store grows past the MANIFEST's allocation.

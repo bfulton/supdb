@@ -7623,7 +7623,6 @@ thread_local! {
 /// cache be of the memory budget, where supdb sizes its own from the group
 /// it runs in. In core, and with no bound said, a third of the machine's
 /// memory.
-#[cfg(feature = "rocksdb")]
 fn rocks_block_cache(bound: u64) -> Res<u64> {
     match bound {
         0 => Ok(crate::env::memory_bytes()? / 3),
@@ -8354,11 +8353,27 @@ fn rocks_said(arm: &str, bound: Option<u64>) -> Res<String> {
     said
 }
 
-/// `rocks_said` of each RocksDB arm of `arms`, or why it could not be read:
-/// what the row records (`Row::rocksdb`). Each is read once a process.
-pub fn rocksdb_settings(arms: &[String], bound: Option<u64>) -> Vec<(String, String)> {
+/// What each arm of `arms` was opened with that its store does not ship:
+/// `rocks_said` of a RocksDB arm, or why it could not be read, and the pages
+/// a FASTER arm asks for. What the row records (`Row::opened`), an arm with
+/// nothing to say left out.
+pub fn opened_with(arms: &[String], bound: Option<u64>) -> Vec<(String, String)> {
+    let mut said = rocksdb_settings(arms, bound);
+    said.extend(
+        arms.iter()
+            .filter(|a| a.starts_with("faster") && *a != "faster-smallpages")
+            .map(|a| (a.clone(), "pages of 2 MiB".to_string())),
+    );
+    said
+}
+
+/// `rocks_said` of each RocksDB arm of `arms`, each read once a process.
+fn rocksdb_settings(arms: &[String], bound: Option<u64>) -> Vec<(String, String)> {
     #[cfg(not(feature = "rocksdb"))]
-    return Vec::new();
+    {
+        let _ = (arms, bound);
+        Vec::new()
+    }
     #[cfg(feature = "rocksdb")]
     {
         type Said = std::collections::HashMap<(String, Option<u64>), String>;
@@ -9454,8 +9469,8 @@ mod faster_ffi {
             mutable_fraction: f64,
             pre_allocate: c_int,
             cache_bytes: u64,
+            huge: c_int,
         ) -> *mut c_void;
-        pub fn fkv_huge_pages(on: c_int);
         pub fn fkv_close(h: *mut c_void);
         pub fn fkv_start_session(h: *mut c_void);
         pub fn fkv_stop_session(h: *mut c_void);
@@ -9592,11 +9607,13 @@ impl Faster {
         let dir =
             std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let whole = sizing().log_whole as std::os::raw::c_int;
-        unsafe { faster_ffi::fkv_huge_pages((shape != FasterShape::SmallPages).into()) };
-        let h = unsafe { faster_ffi::fkv_open(dir.as_ptr(), table, log, mutable, whole, cache) };
+        let huge = (shape != FasterShape::SmallPages).into();
+        let h =
+            unsafe { faster_ffi::fkv_open(dir.as_ptr(), table, log, mutable, whole, cache, huge) };
         if h.is_null() {
             return Err(format!(
-                "FASTER would not open a store at {}",
+                "FASTER would not open a store at {}, or one stands open on pages of the \
+                 other size",
                 path.display()
             ));
         }
@@ -13070,7 +13087,7 @@ mod tests {
             let (table, bytes, mutable) = faster_sizes(1 << 20, None).unwrap();
             let dir = std::ffi::CString::new(root.to_string_lossy().as_bytes()).unwrap();
             unsafe {
-                let h = faster_ffi::fkv_open(dir.as_ptr(), table, bytes, mutable, 0, 0);
+                let h = faster_ffi::fkv_open(dir.as_ptr(), table, bytes, mutable, 0, 0, 1);
                 assert!(!h.is_null());
                 assert_eq!(
                     faster_ffi::fkv_recover(h, index.as_ptr(), log.as_ptr()),
@@ -13433,10 +13450,10 @@ mod tests {
     /// What the row says a RocksDB arm was opened with is what the arm
     /// opens with that a stock store does not, and moves with a setting.
     #[test]
-    fn a_rocksdb_arms_settings_are_one_string() {
+    fn a_comparators_settings_are_one_string() {
         let of = |arm: &str, bound| -> String {
             let arms = ["supdb".to_string(), arm.to_string(), "lmdb".to_string()];
-            let said = rocksdb_settings(&arms, bound);
+            let said = opened_with(&arms, bound);
             assert_eq!(said.len(), 1);
             assert_eq!(said[0].0, arm);
             said[0].1.clone()
@@ -13464,6 +13481,10 @@ mod tests {
         assert!(bound.ends_with("; block cache a third of the memory"));
         assert_eq!(of("rocksdb-nosync", None), "block cache 33554432");
         assert!(of("rocksdb-none", None).starts_with("not read: "));
+        // And FASTER's arms their pages, but the one on FASTER's own.
+        assert_eq!(of("faster", None), "pages of 2 MiB");
+        assert_eq!(of("faster-readcache", Some(1 << 30)), "pages of 2 MiB");
+        assert_eq!(opened_with(&["faster-smallpages".to_string()], None), []);
     }
 
     /// `ARMS.md` names the versions of the comparators this tree links.

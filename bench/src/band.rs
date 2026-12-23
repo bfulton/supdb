@@ -208,6 +208,7 @@ mod tests {
                 factor,
                 mean: None,
                 samples: (3, 3),
+                by_rate: false,
             },
             first: None,
         }

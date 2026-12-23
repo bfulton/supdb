@@ -1039,7 +1039,7 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
-            rocksdb: Vec::new(),
+            opened: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: measurements

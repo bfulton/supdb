@@ -873,8 +873,8 @@ pub(crate) fn small_buffered(row: &Row) -> std::collections::HashSet<String> {
 }
 
 /// The arm whose series each arm of a row belongs to: its own, and of a
-/// RocksDB arm one of the settings the row says it was opened with
-/// (`Row::rocksdb`), so that a change of what an arm is opened with is no
+/// RocksDB or FASTER arm one of the settings the row says it was opened with
+/// (`Row::opened`), so that a change of what an arm is opened with is no
 /// move of its rates. A row from before it said them is told apart by its
 /// write buffers alone (`small_buffered`).
 struct SeriesArms {
@@ -883,7 +883,7 @@ struct SeriesArms {
 
 impl SeriesArms {
     fn of(row: &Row) -> SeriesArms {
-        let mut opened: HashMap<String, String> = row.rocksdb.iter().cloned().collect();
+        let mut opened: HashMap<String, String> = row.opened.iter().cloned().collect();
         if opened.is_empty() {
             for arm in small_buffered(row) {
                 opened.insert(arm, "the buffers its commit set".into());
@@ -1245,7 +1245,7 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
-            rocksdb: Vec::new(),
+            opened: Vec::new(),
             commits: Default::default(),
             fresh_process: None,
             measurements: vec![m("reads_per_s", "reads/s", reads), m("p99_us", "µs", p99)],
@@ -1478,7 +1478,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
-                rocksdb: Vec::new(),
+                opened: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![
@@ -1584,7 +1584,7 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
-                rocksdb: Vec::new(),
+                opened: Vec::new(),
                 commits: Default::default(),
                 fresh_process: None,
                 measurements: vec![q("supdb", 100.0), q("lmdb", lmdb)],
@@ -2433,18 +2433,18 @@ mod tests {
         }
     }
 
-    /// A RocksDB arm's history is the rows that opened it with the same
+    /// A comparator's history is the rows that opened it with the same
     /// settings, and no other's: neither those of another string nor those
     /// from before a row said one. Another arm's settings are nothing to it.
     #[test]
-    fn a_rocksdb_arms_history_is_the_rows_of_its_settings() {
+    fn a_comparators_history_is_the_rows_of_its_settings() {
         let of = |utc: &str, said: &[(&str, &str)]| {
             let mut r = row(utc, 4, [100.0; 5], [5.0; 5]);
             for m in &mut r.measurements {
                 m.arm = "rocksdb-tuned".into();
             }
             let said = said.iter().map(|(a, s)| (a.to_string(), s.to_string()));
-            r.rocksdb = said.collect();
+            r.opened = said.collect();
             r
         };
         let (dir, _) = fixture(0);
