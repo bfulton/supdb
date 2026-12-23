@@ -1421,13 +1421,15 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
 /// it that walked as much as the wait would build; and a read with a wait
 /// short of the building. A scan of a few entries pays back a block's
 /// worth, and the forms go. Where every commit has the thread file it
-/// (`Held`), a commit after has it file nothing.
+/// (`Held`), a commit after has it file nothing; and where the commits file
+/// what they do themselves (`Inline`), the writer gives the forms up.
 #[test]
 fn forms_nobody_scans_stand_down_until_a_scan() {
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Case {
         Handle,
         Held,
+        Inline,
         Writer,
         NoRead,
         Scanned,
@@ -1437,6 +1439,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
     for case in [
         Case::Handle,
         Case::Held,
+        Case::Inline,
         Case::Writer,
         Case::NoRead,
         Case::Scanned,
@@ -1447,7 +1450,11 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         let mut db = Db::create(
             &d,
             Options {
-                upkeep: supdb::Upkeep::Background(if case == Case::Held { 3 } else { 1 }),
+                upkeep: supdb::Upkeep::Background(match case {
+                    Case::Held => 3,
+                    Case::Inline => 2,
+                    _ => 1,
+                }),
                 ..common::options()
             },
         )
@@ -1499,7 +1506,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
             _ => 3_600_000_000_000,
         });
         match case {
-            Case::Handle | Case::Held | Case::Short => {
+            Case::Handle | Case::Held | Case::Inline | Case::Short => {
                 assert_eq!(r.read_all(&key(7), vf(&mut |_| {})).unwrap(), 1);
             }
             Case::Writer => {
@@ -1520,7 +1527,7 @@ fn forms_nobody_scans_stand_down_until_a_scan() {
         db.settle().unwrap();
         let down = matches!(
             case,
-            Case::Handle | Case::Held | Case::Writer | Case::ScannedLittle
+            Case::Handle | Case::Held | Case::Inline | Case::Writer | Case::ScannedLittle
         );
         assert_eq!(
             db.stats().upkeep_abandons_unscanned,

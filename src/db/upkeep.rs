@@ -1926,6 +1926,7 @@ impl Db {
         match std::mem::take(&mut self.upkeep_hand) {
             Hand::Lend => true,
             Hand::Inline => {
+                self.answer_ask();
                 self.maintain_forms();
                 false
             }
@@ -1966,6 +1967,21 @@ impl Db {
                 false
             }
         }
+    }
+
+    /// The forms given up here, where they are asked for by want of scans
+    /// (`unscanned_look`) and the commit keeps the upkeep itself: level 2
+    /// lends nothing once they stand down, and a thread that ended, or was
+    /// refused, answers no ask.
+    fn answer_ask(&mut self) {
+        let scans = self.shared.scans_all();
+        if self.unscanned.asked != Some(scans) || self.shared.outran() {
+            return;
+        }
+        self.take_back_upkeep();
+        self.fs().abandoned.set(scans);
+        self.abandon_forms();
+        self.give_up_carried();
     }
 
     /// Writes lent and not yet filed, by the thread's last report or the
