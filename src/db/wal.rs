@@ -2508,6 +2508,11 @@ impl Wal {
     /// would sit in front of the next batch's commit frame and be adopted by
     /// it on the following replay.
     ///
+    /// `batch_bytes` holds, as a batch's records are handed over, the bytes
+    /// its frames take in the file, which are more than its keys and values:
+    /// what the open asks of its table before the batch's first record goes
+    /// in (`MemTable::takes`).
+    ///
     /// `first` says whether this file heads the chain the open replays.
     /// The third answer is whether the log ended at this file's start: a
     /// gap between the file before and this one's first record to apply,
@@ -2559,6 +2564,7 @@ impl Wal {
         first: bool,
         named: Option<&mut u64>,
         link: &mut Option<After>,
+        batch_bytes: &std::cell::Cell<usize>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -2586,7 +2592,18 @@ impl Wal {
         #[cfg(unix)]
         let _ = mapped.advise(memmap2::Advice::Sequential);
         let buf: &[u8] = &mapped;
-        let walked = Wal::replay_view(path, buf, id, from, floor, first, link, apply, fill)?;
+        let walked = Wal::replay_view(
+            path,
+            buf,
+            id,
+            from,
+            floor,
+            first,
+            link,
+            batch_bytes,
+            apply,
+            fill,
+        )?;
         // What the file's page headers name, for the caller that holds
         // them to where the history ends: read through this view and
         // behind the walk, which has been over every page the log's
@@ -2609,6 +2626,7 @@ impl Wal {
         floor: u64,
         first: bool,
         link: &mut Option<After>,
+        batch_bytes: &std::cell::Cell<usize>,
         apply: impl FnMut(u8, u64, &[u8], &[u8]),
         fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -2625,7 +2643,17 @@ impl Wal {
             // A paged file walked where it lies, around its page headers,
             // and the length answered in the file's own bytes either way.
             let paged = buf.len() >= WAL_MAGIC.len() && wal_paged(buf);
-            return Wal::replay_frames(buf, paged, id, from, floor, first, apply, fill);
+            return Wal::replay_frames(
+                buf,
+                paged,
+                id,
+                from,
+                floor,
+                first,
+                batch_bytes,
+                apply,
+                fill,
+            );
         };
         #[cfg(not(feature = "cipher"))]
         match v {}
@@ -2761,8 +2789,17 @@ impl Wal {
                     Err(e) => return Err(e),
                 }
             }
-            let (next, valid, ended) =
-                Wal::replay_frames(&frames, false, id, from, floor, first, apply, fill)?;
+            let (next, valid, ended) = Wal::replay_frames(
+                &frames,
+                false,
+                id,
+                from,
+                floor,
+                first,
+                batch_bytes,
+                apply,
+                fill,
+            )?;
             // The file's link held to the history it is walked after, where
             // the walk goes on past it: a file of another history of the store
             // -- put back from a copy taken before a cut, or written after one
@@ -3055,6 +3092,7 @@ impl Wal {
         from: u64,
         floor: u64,
         first: bool,
+        batch_bytes: &std::cell::Cell<usize>,
         mut apply: impl FnMut(u8, u64, &[u8], &[u8]),
         mut fill: impl FnMut(u64, u64) -> Result<u64>,
     ) -> Result<(u64, u64, bool)> {
@@ -3228,6 +3266,7 @@ impl Wal {
                         }
                         next_seq = seq + 1;
                     }
+                    batch_bytes.set(p - batch_start);
                     for &(k, s, g, ks, ke, ve) in &batch {
                         if s >= from {
                             let src: &[u8] = if g { &spill } else { buf };

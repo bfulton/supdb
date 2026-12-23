@@ -33,10 +33,16 @@ impl Reader {
         // The store's size over `4 * l0_trigger`, through the divisor the
         // open made of the two (`Shared::seal_div`).
         let grown = st.data_bytes.saturating_mul(DATA_PER_FILE.1) / self.shared.seal_div;
-        let base = self
-            .opts
-            .seal_bytes
-            .max(usize::try_from(grown).unwrap_or(usize::MAX));
+        // Held to what a table's records are held to, as the option is at
+        // the open (`hold_seal_under_recs`): a table past it is full at the
+        // next look at its records whatever this says, and the look comes
+        // once in a log block's writes, which of large values are more than
+        // the value arena addresses.
+        let base = self.opts.seal_bytes.max(
+            usize::try_from(grown)
+                .unwrap_or(usize::MAX)
+                .min(recs_bound(&self.opts)),
+        );
         // What a bound gives the tables is not a threshold of this: a
         // table is sealed once its blocks reach the room the platform read
         // as it was made (`Options::room_top`, `Db::room_floor`).
@@ -3071,7 +3077,6 @@ impl Reader {
         if self.zcensus_begin(true) {
             return self.scan_below_rested(from, &within, limit, &mut f);
         }
-        let since = self.since();
         let mut page = RANGE_PAGE;
         let mut seen = 0usize;
         let mut next: Vec<u8> = from.to_vec();
@@ -3083,7 +3088,7 @@ impl Reader {
             // page alone never reaches the span readahead is asked from,
             // and the limit says nothing of a range that ends sooner.
             let span = seen.saturating_add(want);
-            let mut see = |k: &[u8], v: &[u8]| {
+            let see = |k: &[u8], v: &[u8]| {
                 if ended {
                     return;
                 }
@@ -3099,10 +3104,7 @@ impl Reader {
                 }
                 f(k, v)
             };
-            let n = match since.filter(|&s| self.written_since(s)) {
-                Some(s) => self.scan_since(&next, want, s, false, &mut see)?,
-                None => self.scan_body::<_, false>(&next, want, span, see)?,
-            };
+            let n = self.scan_body::<_, false>(&next, want, span, see)?;
             seen += kept;
             if ended || n < want {
                 break;
@@ -3138,7 +3140,6 @@ impl Reader {
         #[cfg(feature = "cipher")]
         {
             let slot = self.slot.or(self.pin_slot);
-            let since = self.since();
             let mut page = RANGE_PAGE;
             let mut seen = 0usize;
             let mut next: Option<Vec<u8>> = (limit > 0).then(|| from.to_vec());
@@ -3148,7 +3149,7 @@ impl Reader {
                 let want = left.min(page);
                 let span = seen.saturating_add(want);
                 let (mut ended, mut first, mut kept) = (false, true, 0usize);
-                let (_, on) = self.scan_walk(&at, (want, left), span, since, |k, v| {
+                let (_, on) = self.scan_walk(&at, (want, left), span, |k, v| {
                     if ended {
                         return;
                     }
@@ -3232,7 +3233,6 @@ impl Reader {
             entered: Some(entered),
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
-            since: self.since(),
             walked: 0,
             page: self.cursor_page(),
             bufs: CursorBufs::take(),
@@ -3571,15 +3571,12 @@ impl Reader {
     /// starts, the least key above the last this one passed, or `None` where
     /// it reached the store's end or the scan's limit. Every walk of a scan
     /// of `span` keys is advised by that and not by its own few.
-    ///
-    /// `since` is where a scan under `Isolation::Dirty` began (`since`).
     #[cfg(feature = "cipher")]
     pub(super) fn scan_walk<F: FnMut(&[u8], &[u8])>(
         &self,
         at: &[u8],
         (most, left): (usize, usize),
         span: usize,
-        since: Option<Begun>,
         mut f: F,
     ) -> Result<(usize, Option<Vec<u8>>)> {
         let fits = self.rest_keys(at, most);
@@ -3596,13 +3593,9 @@ impl Reader {
             f(k, v)
         };
         self.fs().stopped.set(None);
-        let n = match since.filter(|&s| self.written_since(s)) {
-            Some(s) => {
-                let mut see = see;
-                self.scan_since(at, want, s, fits.is_none(), &mut see)
-            }
-            None if fits.is_none() => self.scan_body::<_, true>(at, want, span, see),
-            None => self.scan_body::<_, false>(at, want, span, see),
+        let n = match fits {
+            None => self.scan_body::<_, true>(at, want, span, see),
+            Some(_) => self.scan_body::<_, false>(at, want, span, see),
         }?;
         let on = self.fs().stopped.take();
         let next = on.or_else(|| {
@@ -3635,7 +3628,6 @@ impl Reader {
         mut f: F,
     ) -> Result<usize> {
         let slot = self.slot.or(self.pin_slot);
-        let since = self.since();
         // A rest left standing when the scan ends is at or before the pin
         // of whatever this handle does next, and read as that pin
         // (`Readers::oldest_lent`).
@@ -3644,7 +3636,7 @@ impl Reader {
         loop {
             let at = next.as_deref().unwrap_or(from);
             let left = limit - seen;
-            let (n, on) = self.scan_walk(at, (left, left), limit, since, &mut f)?;
+            let (n, on) = self.scan_walk(at, (left, left), limit, &mut f)?;
             seen += n;
             if on.is_none() {
                 return Ok(seen);
@@ -3665,58 +3657,6 @@ impl Reader {
         _: F,
     ) -> Result<usize> {
         unreachable!("no scan rests in this build")
-    }
-
-    /// Where a scan of several walks begins to read, for a handle under
-    /// `Isolation::Dirty`, whose reads no commit bounds: the live table's log,
-    /// entries and values as they stand. Nothing for any other handle, whose
-    /// bounds are its operation's, nor for the writer's own, beside whose
-    /// reads nothing writes.
-    #[inline(always)]
-    pub(super) fn since(&self) -> Option<Begun> {
-        (self.isolation.get() == Isolation::Dirty && self.slot.is_some())
-            .then(|| self.mem().written_at())
-    }
-
-    /// Whether the live table was written to after `since`.
-    #[inline(never)]
-    pub(super) fn written_since(&self, since: Begun) -> bool {
-        self.mem().log_end(usize::MAX) != since.0
-    }
-
-    /// A walk of a scan under `Isolation::Dirty` whose store was written to
-    /// after the scan began, in its callback or on the writer's thread:
-    /// bounded where it began, so that every walk after the one a write is
-    /// made in reads the state the scan began in. That walk itself is bounded
-    /// by nothing, as the reads of a handle under `Isolation::Dirty` are, and
-    /// may hand over what was written during it. The handle's snapshot and tables may hold what was written, so
-    /// it is walked as a scan inside a scan is (`scan_nested`), and what the
-    /// callback reads through the handle it reads unbounded, as elsewhere.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn scan_since(
-        &self,
-        at: &[u8],
-        limit: usize,
-        since: Begun,
-        stops: bool,
-        f: &mut dyn FnMut(&[u8], &[u8]),
-    ) -> Result<usize> {
-        let was = self.view();
-        let then = View {
-            log: since.0,
-            len: since.1,
-            wm: since.2,
-            ..was
-        };
-        self.set_view(then);
-        let r = self.scan_nested(at, limit, stops, &mut |k, v| {
-            self.set_view(was);
-            f(k, v);
-            self.set_view(then);
-        });
-        self.set_view(was);
-        r
     }
 
     #[inline(always)]

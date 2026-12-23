@@ -18,7 +18,11 @@ pub enum Isolation {
     /// the writer commits, seals or merges after, until `Reader::release`.
     Snapshot,
     /// Each read sees the writer's staged batch too: what the store's own
-    /// reads see, the read-your-writes contract `Db::read_all` set.
+    /// reads see, the read-your-writes contract `Db::read_all` set. Each
+    /// read and each scan sees the batch as far as it had come when the
+    /// read began, however long it is and whatever is staged meanwhile. A
+    /// read made inside another's callback is of what that one is of, as
+    /// under any isolation.
     Dirty,
 }
 
@@ -1658,9 +1662,6 @@ pub struct Cursor<'a> {
     pub(super) next: Option<Vec<u8>>,
     /// The keys the cursor may still hand over.
     pub(super) left: usize,
-    /// Where the cursor began to read, under `Isolation::Dirty`
-    /// (`Reader::since`).
-    pub(super) since: Option<Begun>,
     /// The keys the pages before the next one walked, by which with its own
     /// that page's walk is advised, as a range's is (`Reader::scan_below`).
     pub(super) walked: usize,
@@ -1818,7 +1819,7 @@ impl Cursor<'_> {
         // The first key past a full page, where the next one starts.
         let mut over: Option<Vec<u8>> = None;
         let span = self.walked.saturating_add(want);
-        let mut see = |k: &[u8], v: &[u8]| {
+        let see = |k: &[u8], v: &[u8]| {
             let (at, n) = (buf.len(), k.len() + v.len());
             if at >= CURSOR_BUFS_KEPT {
                 if over.is_some() {
@@ -1849,13 +1850,10 @@ impl Cursor<'_> {
             });
         };
         let paged = cfg!(feature = "cipher") && attn_paged(r.attn.get());
-        let walked = match self.since.filter(|&s| !paged && r.written_since(s)) {
-            Some(s) => r
-                .scan_since(&from, want, s, false, &mut see)
-                .map(|n| (n, None)),
+        let walked = match paged {
             #[cfg(feature = "cipher")]
-            None if paged => r.scan_walk(&from, (want, self.left), span, self.since, see),
-            None => r
+            true => r.scan_walk(&from, (want, self.left), span, see),
+            _ => r
                 .scan_body::<_, false>(&from, want, span, see)
                 .map(|n| (n, None)),
         };
@@ -2034,10 +2032,6 @@ pub(super) const RESTED: u32 = 1 << 29;
 
 /// The bits `Reader::depth` carries beside the depth.
 pub(super) const MARKS: u32 = MOVED | RESTED;
-
-/// The live table's log length, entries and watermark where a scan under
-/// `Isolation::Dirty` began (`Reader::since`).
-pub(super) type Begun = (usize, usize, u64);
 
 /// What a handle's reads see: the isolation, and under it the state, the
 /// bounds on the live table's log and entries, and the watermark, as

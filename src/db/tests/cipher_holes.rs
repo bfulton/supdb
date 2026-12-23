@@ -452,6 +452,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             from,
             false,
             link,
+            &Default::default(),
             |_, _, _, _| applied += 1,
             |next, _| Ok(next),
         );
@@ -474,6 +475,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         10,
         false,
         &mut link,
+        &Default::default(),
         |_, _, _, _| applied += 1,
         |next, _| Ok(next),
     )
@@ -512,6 +514,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             10,
             false,
             &mut link,
+            &Default::default(),
             |_, _, _, _| applied += 1,
             |next, _| Ok(next),
         )
@@ -535,6 +538,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         10,
         false,
         &mut link,
+        &Default::default(),
         |_, _, _, _| panic!("no record is there"),
         |next, _| Ok(next),
     )
@@ -596,6 +600,7 @@ fn a_sealed_log_with_no_record_walked_first_hands_on_its_own_link() {
         true,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| applied += 1,
         |next, _| Ok(next),
     )

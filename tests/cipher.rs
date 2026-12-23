@@ -1834,8 +1834,8 @@ fn a_dirty_reads_later_walks_read_none_of_what_was_put_in_the_first() {
 
 /// A scan under `Isolation::Dirty` is made of the keys the store held as it
 /// began: what its callback has the writer put, over keys the live table
-/// did not hold, is in no walk of it, in the clear and under a cipher, and
-/// is in what the callback itself reads.
+/// did not hold, is in no walk of it, in the clear and under a cipher, nor
+/// in what the callback itself reads.
 #[test]
 fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
     let _quiet = one_at_a_time();
@@ -1869,9 +1869,6 @@ fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
             let r = db.reader().unwrap();
             r.set_isolation(supdb::Isolation::Dirty);
             let tag = format!("{what} sealed {sealed} above {above}");
-            // One walk in the clear, which reads a staged key it comes to
-            // where its value lies by then.
-            let one = !sealed && what == "scan";
             let mut n = 0;
             let mut see = |key: &[u8], v: &[u8]| {
                 assert!(n < all, "{tag}: a key put after: {key:?}");
@@ -1880,7 +1877,7 @@ fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
                     assert!(v == old(n), "{tag}: key {n} reads what was put after");
                 } else {
                     assert_eq!(key, last, "{tag}");
-                    assert!(v == b"staged" || one && v == b"later", "{tag}");
+                    assert!(v == b"staged", "{tag}");
                 }
                 if n == 0 {
                     for i in 0..N {
@@ -1898,7 +1895,8 @@ fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
                     common::vf(&mut |v| got.push(v.to_vec())),
                 )
                 .unwrap();
-                assert_eq!(got, [b"later"], "{tag}: the callback's own read");
+                let want = if above { vec![] } else { vec![v.to_vec()] };
+                assert!(got == want, "{tag}: the callback's own read");
                 n += 1;
             };
             match what {
