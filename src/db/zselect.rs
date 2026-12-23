@@ -2222,6 +2222,12 @@ impl ZSelect {
         self.last_trial_end = None;
     }
 
+    /// Whether the last reading in SUSPECT found the store to fit: a few
+    /// more in a row leave it.
+    pub fn calming(&self) -> bool {
+        self.phase == Phase::Suspect && self.calm_ticks > 0
+    }
+
     fn suspect(&mut self, input: &Input, now: Duration, tick: bool) -> Option<Event> {
         if tick {
             let calm = self

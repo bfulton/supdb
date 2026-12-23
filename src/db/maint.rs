@@ -631,7 +631,11 @@ impl Maint {
         let mut clock = self.clock_due();
         let mut rest = std::time::Duration::ZERO;
         if self.z_auto && (self.zsel.phase() == zselect::Phase::Suspect || self.z_past_fill) {
-            rest = watch_rest_after(self.watch_rest);
+            rest = if self.zsel.calming() {
+                SHORT_LOOK_PERIOD
+            } else {
+                watch_rest_after(self.watch_rest)
+            };
             clock = Some(clock.map_or(rest, |c| c.min(rest)));
             // Read afresh at the next step: what the group refaulted while
             // the store rested is no interval's (`z_refault_delta`).

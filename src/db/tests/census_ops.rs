@@ -368,6 +368,41 @@ fn the_rests_in_suspect_double_until_a_read() {
     })
     .unwrap();
     drop(h);
+    db.with_maint(|m| {
+        let sec = std::time::Duration::from_secs;
+        let read = |phi_raw| {
+            Some(zselect::Model {
+                phi_raw,
+                phi_z: None,
+                phi_z_scan: None,
+                refault_rate: 0.0,
+                budget: 1 << 50,
+            })
+        };
+        // Its longest rest over, a reading that finds the store no longer
+        // short is followed by the shortest, until the readings that say so
+        // are enough.
+        m.watch_rest = WATCH_REST_MAX;
+        let mut at = sec(200);
+        let mut rested = sec(0);
+        while m.zsel.phase() == zselect::Phase::Suspect {
+            m.zsel.step(&zselect::Input {
+                now: at,
+                model: read(0.0),
+                ..Default::default()
+            });
+            let rest = m.fall_asleep().unwrap();
+            m.awake(true);
+            if m.zsel.phase() == zselect::Phase::Suspect {
+                assert_eq!(rest, SHORT_LOOK_PERIOD, "a calm reading");
+                at += rest;
+                rested += rest;
+            }
+        }
+        assert!(rested < WATCH_REST_MAX, "{rested:?}");
+        Ok(())
+    })
+    .unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

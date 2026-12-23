@@ -637,8 +637,9 @@ pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_s
 pub(super) const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The longest the segment work sleeps while the controller watches the
-/// store (`Maint::fall_asleep`): how late a store at rest may learn that
-/// it is no longer short.
+/// store (`Maint::fall_asleep`): how late a store at rest may take the
+/// first reading that finds it no longer short, the readings that confirm
+/// it coming the shortest rest apart (`ZSelect::calming`).
 pub(super) const WATCH_REST_MAX: std::time::Duration = std::time::Duration::from_secs(64);
 
 /// Such a sleep after one of `last` that no read ended: twice as long, so
