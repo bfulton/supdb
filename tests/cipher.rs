@@ -445,7 +445,8 @@ fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
 /// each file may hold a log under neither name, or one file older than a
 /// file written after it. Two copies made one after the other that hold the
 /// same are the directory as it stood between them, and it is copied again
-/// until they do.
+/// until they do: at a moment the store's threads stand, as the writer does
+/// where it waits for a seal or a flush, and none in the middle of a commit.
 fn snapshot_beside(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let copy = || {
         let mut files = Vec::new();
@@ -471,7 +472,9 @@ fn snapshot_beside(dir: &Path) -> Vec<(String, Vec<u8>)> {
 /// `snapshot_beside` of a directory that never stands still: a file under
 /// one of two names, renamed from each to the other, and two files each
 /// step writes in turn. Every copy holds the first under one name, and the
-/// second of the pair no further on than the first.
+/// second of the pair no further on than the first. The directory stands
+/// after every sixteenth step until a copy has been taken, so that a copy
+/// however slow finds two alike.
 #[test]
 fn a_copy_beside_a_store_that_goes_on_is_of_one_moment() {
     use std::os::unix::fs::FileExt;
@@ -484,7 +487,8 @@ fn a_copy_beside_a_store_that_goes_on_is_of_one_moment() {
         f
     });
     std::fs::write(dir.join("spare"), b"the log").unwrap();
-    let (done, at) = (AtomicBool::new(false), AtomicU64::new(0));
+    let done = AtomicBool::new(false);
+    let [at, taken] = [AtomicU64::new(0), AtomicU64::new(0)];
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut names = ["spare", "wal"];
@@ -495,6 +499,10 @@ fn a_copy_beside_a_store_that_goes_on_is_of_one_moment() {
                 std::fs::rename(dir.join(names[0]), dir.join(names[1])).unwrap();
                 names.reverse();
                 std::thread::sleep(std::time::Duration::from_micros(200));
+                let stood = taken.load(SeqCst);
+                while step % 16 == 0 && taken.load(SeqCst) == stood && !done.load(SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
             }
         });
         // Copies until the directory has gone on by so many steps; the
@@ -503,6 +511,7 @@ fn a_copy_beside_a_store_that_goes_on_is_of_one_moment() {
             let mut copies = Vec::new();
             while at.load(SeqCst) < 2_000 {
                 copies.push(snapshot_beside(&dir));
+                taken.fetch_add(1, SeqCst);
             }
             copies
         });
