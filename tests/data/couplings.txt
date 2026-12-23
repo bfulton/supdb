@@ -85,7 +85,6 @@ src/db.rs	Db::guard_names	vault::under	code	1	S6	the lost-directory mark is a pl
 src/db.rs	Db::hold_for_upkeep	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::hold_within	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::join_upkeep	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
-src/db.rs	Db::land_seal	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::log_named_past_runs	vault::Place	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db.rs	Db::log_refusal	vault::Place	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db.rs	Db::log_run	run logged	code	2	S4 (conditional; else stays)	
@@ -111,6 +110,8 @@ src/db.rs	a_hole_in_the_records_of_a_covered_run_leaves_the_commits_behind_it	se
 src/db.rs	a_hole_of_more_than_one_covered_record_leaves_the_commits_behind_it	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_hole_of_more_than_one_covered_record_leaves_the_commits_behind_it	vault::under	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_live_log_file_is_held_to_the_place_the_slot_says	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+src/db.rs	a_log_cut_short_of_the_slots_place_goes_on_past_it	sealed log/manifest	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+src/db.rs	a_log_cut_short_of_the_slots_place_goes_on_past_it	vault::under	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_log_file_begun_past_a_lost_covered_record_ends_the_log	cipher	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_log_file_begun_past_a_lost_covered_record_ends_the_log	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_log_file_begun_past_a_lost_covered_record_ends_the_log	vault::Link	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
@@ -120,6 +121,10 @@ src/db.rs	a_log_file_begun_past_a_lost_covered_record_ends_the_log	vault::tests	
 src/db.rs	a_log_file_is_walked_by_where_the_slots_place_is	vault::Place	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_log_file_is_walked_by_where_the_slots_place_is	vault::TAG_LEN	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	vault::Place	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	crypt	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	vault::tests	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	crypt	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	vault::tests	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	a_store_an_old_look_appended_behind_a_hole_opens_to_what_it_held	vault::OLD_FORM	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	an_open_over_a_covered_hole_makes_its_table_again_from_the_place	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	an_open_over_a_covered_hole_makes_its_table_again_from_the_place	vault::under	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
@@ -177,7 +182,6 @@ src/db.rs	LifeJob::on_thread	vault::Counted	code	1	stays	a counted thread's coun
 src/db.rs	LifeJob::on_thread	vault::counted	code	1	stays	a thread a crash waits for says so to the door at its start, which asks every thread of the store's at a file for it
 src/db.rs	WriterHelper::spawn	vault::counted	code	1	stays	the writer's helper says what covers it: its writer's finish joins it, on a thread a crash waits for
 src/db.rs	in_order	vault::counted	code	1	stays	an open's helper threads say what covers them: the open joins them before it returns, before there is a store
-src/db.rs	Maint::join_merge	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::land_front	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::merge_window	cipher	code	1	stays	the window a merge asks ahead of its inputs, the plain store's option or the cipher's (merge_read_ahead_cipher), chosen once a merge by whether the store has a cache
 src/db.rs	Maint::merge_window	pager	code	1	stays	the same: whether the store has a cache, once a merge
@@ -350,6 +354,8 @@ src/db/vault.rs	Kind::suffix	kind of form file	code	5	S6	envelope naming by kind
 src/db/vault.rs	LogCipher::<item>	log record	code	3	S6	one of them the impl of the build without the cipher, whose log cipher is a type nothing makes
 src/db/vault.rs	LogCipher::reaches	log record	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db/vault.rs	a_log_record_opens_only_behind_the_one_it_was_sealed_after	log record	test	4	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+src/db/vault.rs	an_envelope_that_fails_leaves_no_file	kind of form file	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
+src/db/vault.rs	an_envelope_that_fails_leaves_no_file	seg/ord/form ident	test	10	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db/vault.rs	enum LogCipher	log record	code	1	S6	the build without the cipher: a log's cipher a type nothing makes, so every branch on one folds away
 src/db/vault.rs	LogCipher::new	log record	code	2	S6	
 src/db/vault.rs	LogCipher::by_nonce	log record	code	2	S6	the record behind the one that failed, found by a nonce of this open's past the last's, where what the failed one held was covered
@@ -508,7 +514,6 @@ src/db.rs	Wal::begin	vault::Link	code	1	S6	the log bound to its history: a seale
 src/db.rs	Wal::create	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
 src/db.rs	Wal::next_link	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
 src/db.rs	Wal::next_link	vault::TAG_LEN	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
-src/db.rs	Wal::open_append	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
 src/db.rs	Wal::recycle	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
 src/db.rs	Wal::replay_view	pager	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
 src/db.rs	Wal::sealed	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
@@ -527,7 +532,6 @@ src/db/vault.rs	first_bound	file name prefix/suffix	code	1	stays	the vault's own
 src/db.rs	checkpoint_file	vault::copy_synced	code	1	stays	a checkpoint's copy of a file the store renames, its bytes and its sync through the one description that wrote them (vault::copy_synced), where a copy then a sync by name answered Ok over a writeback the copy's own description was told
 src/db.rs	the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of	MergeRest/NoRest	test	1	R4	the test drives a merge's emitter directly over a store in the clear, whose walk rests on nothing (NoRest)
 src/db.rs	Db::create	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
-src/db.rs	Db::open	vault::Link	code	1	S6	the log bound to its history: a sealed log file's header holds its link (vault::Link) after its id, and v0.1.0's header, with none, is read where it stands; the replay holds a file to the link the walk ends at and reads its plaintext into the vault's buffer (pager::PlainBuf)
 src/db.rs	Db::open	vault::piece_standing_bytes	code	1	stays	the room's figure for a piece standing is its store's mode's, which the vault knows (vault::piece_standing_bytes): read once where the store is made, Db::create and Db::open, and handed to the room as a number
 src/db.rs	Reader::drop	pager	code	1	stays	a caller's handle dropped: under a cipher the cache counts its users, and the last ends its evictor
 src/db.rs	Reader::new_reader	pager	code	2	stays	a caller's handle made: under a cipher its looks are rests, written with its other fields (CLAUDE.md, the plain store price: a handle made), and the cache counts it among its users
@@ -543,7 +547,7 @@ src/db.rs	dead_record_behind_a_hole	sealed log/manifest	test	2	stays	the sealed 
 src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	cipher	test	1	stays	cipher_holes: a log file of the sealed form with no link, made by the vault's seam, walked where the history before it names one
 src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	sealed log/manifest	test	3	stays	cipher_holes: a log file of the sealed form with no link, made by the vault's seam, walked where the history before it names one
 src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	vault/pager method	test	1	stays	cipher_holes: a log file of the sealed form with no link, made by the vault's seam, walked where the history before it names one
-src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	vault::TAG_LEN	test	3	stays	cipher_holes: a log file of the sealed form with no link, made by the vault's seam, walked where the history before it names one
+src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	vault::TAG_LEN	test	8	stays	cipher_holes: a log file of the sealed form with no link, made by the vault's seam, walked where the history before it names one
 src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	vault::Vault	test	1	stays	cipher_holes: a log file of the sealed form with no link, made by the vault's seam, walked where the history before it names one
 src/db.rs	a_log_of_the_old_form_where_the_slot_names_a_link_is_refused	vault::tests	test	1	stays	cipher_holes: a log file of the sealed form with no link, made by the vault's seam, walked where the history before it names one
 src/db.rs	a_merge_rests_where_the_cache_waits_on_it	pager	test	5	stays	cipher_looks: a merge's rests over a hold of a cache, made without a store
@@ -571,3 +575,10 @@ src/db/pager.rs	the_child_reads_through_a_cache_of_locked_pages	path out of the 
 src/db/vault.rs	LogCipher::by_nonce_whole_each	log record	test	2	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
 src/db/vault.rs	Vault::log_begin_v2	log record	test	2	stays	a test's seam: a log file begun in the sealed form with no link
 src/db/vault.rs	a_look_past_a_hole_finds_what_it_found_before_later_lives_appended	log record	test	5	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
+src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	cipher	test	4	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
+src/db.rs	Maint::merge_failed	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
+src/db.rs	Maint::merged_set	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Maint::unlink_promoted	unlent/unlend	code	1	S1	file work under no pin: pin::idle (R6)
+src/db.rs	Reader::unpinned	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db/vault.rs	an_envelope_that_fails_leaves_no_file	file name prefix/suffix	test	16	stays	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
+src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cipher	test	4	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options

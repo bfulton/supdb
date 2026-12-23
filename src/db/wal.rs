@@ -1551,7 +1551,7 @@ impl Wal {
         kind: u8,
         settled: bool,
         durable: u64,
-        after: Option<vault::Link>,
+        after: Option<After>,
         end: u64,
     ) -> Result<Wal> {
         // Positioned and not opened to append, so that a pad's seek back
@@ -1568,7 +1568,10 @@ impl Wal {
         // at -- its header over nothing, after a power loss took the
         // unsynced tail of the file before it -- is begun again after that
         // history, so that what this open writes in it is held to the
-        // history it follows (`Wal::replay_view`).
+        // history it follows (`Wal::replay_view`). So is one of the old
+        // form, which holds no link, where the history says that one is
+        // due: gone on in, what this open synced in it was refused at the
+        // next as another history's.
         #[cfg(not(feature = "cipher"))]
         let sealed = {
             let _ = end;
@@ -1594,8 +1597,12 @@ impl Wal {
                 written = end;
             }
             let bare = written <= head;
+            let other = after.is_some_and(|w| match e.link() {
+                Some(l) => l != w.link,
+                None => w.linked,
+            });
             // Or one cut inside page 0's header, which is begun again too.
-            if written < head || bare && matches!((after, e.link()), (Some(w), Some(l)) if l != w) {
+            if written < head || bare && other {
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 written = 0;
@@ -1626,7 +1633,10 @@ impl Wal {
         let mut enc = None;
         let paged;
         if written == 0 {
-            let (e, h) = Wal::begin(path, id, kind, durable, after.unwrap_or_default())?;
+            let (e, h) = {
+                let link = after.map(|a| a.link).unwrap_or_default();
+                Wal::begin(path, id, kind, durable, link)?
+            };
             file.write_all(&h)?;
             written = h.len() as u64;
             head = written;
@@ -1647,7 +1657,7 @@ impl Wal {
             // what its own link says, which is that history where it was
             // not begun again above.
             if let (Some(t), Some(e)) = (after, enc.as_mut()) {
-                e.resume_after(t);
+                e.resume_after(t.link);
             }
         } else {
             // The kind replay accepted, kept so a sync by policy knows
@@ -2857,6 +2867,9 @@ impl Wal {
                 }
             };
             let head = wal_sealed_len(&enc);
+            // Cut inside page 0's header: begun again by the open that goes
+            // on in it (`Wal::open_append`).
+            let cut = kind & WAL_PAGED != 0 && buf.len() < head + WAL_PAGE_HEAD;
             // A paged file's records read where they lie, around its page
             // headers (`vault::LogStream`), into the frames they open to.
             let paged = kind & WAL_PAGED != 0;
@@ -3021,9 +3034,10 @@ impl Wal {
             // What follows the file is the last record the walk kept, which
             // the open cuts the file back to and the writer appends after: the
             // tag the writer sealed last, in a file a later one was begun
-            // after. A file it kept nothing of leaves what came before it,
-            // whatever its header says: one of v0.1.0's holds no link. Its
-            // own link stands where the walk began here.
+            // after. A file the open begins again leaves what came before
+            // it, as its own link says or, of v0.1.0's form, cannot. Whole,
+            // one of that form with no record leaves nothing: the file
+            // after it is held to none, and may say zeroes.
             let kept = opened
                 .ends
                 .iter()
@@ -3040,13 +3054,7 @@ impl Wal {
                 Some(end) => Some(on(buf.tag_before(end as usize))),
                 None if mismatched => follows,
                 None if placed.is_some() => Some(on(tag)),
-                None => match follows {
-                    Some(w) => Some(After {
-                        linked: w.linked || enc.link().is_some(),
-                        ..on(w.link)
-                    }),
-                    None => enc.link().map(on),
-                },
+                None => enc.link().map(on).or(follows.filter(|_| cut)),
             };
             let valid = kept.unwrap_or(start as u64);
             Ok((next, file_end(valid), ended))

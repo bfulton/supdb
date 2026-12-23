@@ -432,7 +432,7 @@ mod sys {
 
     /// The directory's policy: `None` for a directory with none, and for a
     /// filesystem or a kernel with none to give.
-    fn policy(dir: &std::fs::File) -> Result<Option<PolicyV2>> {
+    fn policy(dir: &std::fs::File, at: &Path) -> Result<Option<PolicyV2>> {
         let mut arg = GetPolicy {
             size: std::mem::size_of::<PolicyV2>() as u64,
             policy: PolicyV2 {
@@ -447,12 +447,23 @@ mod sys {
         };
         match ask(dir, GET_POLICY_EX, &mut arg) {
             Ok(()) => Ok(Some(arg.policy)),
-            Err(e) => match e.raw_os_error() {
-                // No policy on it; no encryption on this filesystem; no
-                // such request here at all.
-                Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => Ok(None),
-                _ => Err(e),
-            },
+            Err(e) => no_policy(e, at).map(|()| None),
+        }
+    }
+
+    /// What the kernel's refusal to give the policy of the directory `at`
+    /// says: that it has none, or why it is not known.
+    pub(super) fn no_policy(e: Error, at: &Path) -> Result<()> {
+        match e.raw_os_error() {
+            // No policy on it; no encryption on this filesystem; no such
+            // request here at all.
+            Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => Ok(()),
+            // A policy longer than version 2's, the longest asked for.
+            Some(libc::EOVERFLOW) => Err(super::refused(
+                at,
+                "the directory's encryption policy is of a newer kind than this release reads",
+            )),
+            _ => Err(e),
         }
     }
 
@@ -542,7 +553,7 @@ mod sys {
 
     pub fn state(dir: &Path) -> crate::Result<DirState> {
         let d = std::fs::File::open(dir)?;
-        Ok(match policy(&d)? {
+        Ok(match policy(&d, dir)? {
             None => DirState::Plain,
             // A policy of the first version names its key another way and
             // is none of ours; whether its key is held is the kernel's to
@@ -557,7 +568,7 @@ mod sys {
         let d = std::fs::File::open(dir)?;
         let refuse = |e: Error, doing: &str| super::refused(dir, &why(&e, doing));
         let want = ours(super::identifier(key));
-        let has = policy(&d)?;
+        let has = policy(&d, dir)?;
         // Told before the key is handed over: one that is not the
         // directory's never reaches the kernel.
         if has.is_some_and(|has| has != want) {
@@ -580,7 +591,7 @@ mod sys {
 
     pub fn unlock(dir: &Path, key: &DirKey) -> crate::Result<()> {
         let d = std::fs::File::open(dir)?;
-        let Some(has) = policy(&d)? else {
+        let Some(has) = policy(&d, dir)? else {
             return Err(crate::Error::from(super::wrong_key(
                 dir,
                 "a key was given, and the directory is not encrypted",
@@ -733,6 +744,25 @@ mod tests {
             hex(&sha512::hmac(b"Jefe", b"what do ya want for nothing?")),
             "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
         );
+    }
+
+    /// A directory whose policy is longer than any this release knows is
+    /// refused by name; one with no policy to give is none.
+    #[test]
+    fn a_policy_of_a_newer_kind_is_refused_by_name() {
+        let at = Path::new("/a/store");
+        for none in [libc::ENODATA, libc::EOPNOTSUPP, libc::ENOTTY] {
+            sys::no_policy(Error::from_raw_os_error(none), at).unwrap();
+        }
+        let e = sys::no_policy(Error::from_raw_os_error(libc::EOVERFLOW), at).unwrap_err();
+        let words = e.to_string();
+        assert!(
+            words.contains("/a/store") && words.contains("newer"),
+            "{words}"
+        );
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        let e = sys::no_policy(Error::from_raw_os_error(libc::EIO), at).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO));
     }
 
     /// The identifier of a key, as another implementation of HKDF derives

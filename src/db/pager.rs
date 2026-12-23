@@ -694,6 +694,9 @@ pub(crate) struct Pager {
     /// caller holds, which may outlive it. The evictor is stopped by the
     /// last to go (`leave`).
     users: AtomicUsize,
+    /// The forks in this process's line when the cache was made
+    /// (`vault::forks_now`).
+    forks: u64,
     /// The process the evictor runs in: a child it forked has a copy of the
     /// cache and no such thread (`leave`).
     pid: u32,
@@ -783,6 +786,7 @@ impl Pager {
             refused: Mutex::new(None),
             users: AtomicUsize::new(1),
             pid: std::process::id(),
+            forks: super::vault::forks_now(),
             tid: AtomicI64::new(0),
             counts: Counts::default(),
         });
@@ -1081,12 +1085,20 @@ impl Pager {
         self.users.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Whether anyone reads through the cache.
+    #[cfg(feature = "cipher")]
+    pub(crate) fn used(&self) -> bool {
+        self.users.load(Ordering::Acquire) > 0
+    }
+
     /// The store closed, or a caller's handle dropped: where it is the last
     /// to read through the cache, the evictor is stopped and joined. A
     /// handle that outlives its store reads within the budget as it did.
-    /// Called with the leaver's share of the store still held, so that the
-    /// evictor, which takes one for a moment (`PagerGrace`), is never the
-    /// last to let go of it. In a child the process forked there is no
+    /// A handle calls it with its share of the store still held, so that the
+    /// evictor, which takes one for a moment (`PagerGrace`), is not the last
+    /// to let go of it. The store's own call comes after its share has gone
+    /// (`vault::Held`), and the evictor may be the last then: it lets go
+    /// before it is joined here. In a child the process forked there is no
     /// evictor to stop, and its locks are as the fork found them.
     pub(crate) fn leave(&self) {
         if self.users.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -1123,11 +1135,22 @@ impl Pager {
         self.poisoned.store(true, Ordering::SeqCst);
     }
 
-    /// The failure a read met, if one has.
+    /// Whether this process is a child forked from the one the cache is of.
+    /// The two share the memory files the plaintext is in and nothing that
+    /// says what lies there: a chunk one of them gave back or filled, the
+    /// other still held to be as it was, and a child's fill of a unit the
+    /// parent had since given to nothing wrote over what the parent read.
+    #[inline(always)]
+    fn is_forked(&self) -> bool {
+        self.forks != super::vault::forks_now()
+    }
+
+    /// The failure a read met, if one has, and the refusal of every read in
+    /// a child the process forked (`is_forked`).
     #[cfg(feature = "cipher")]
     #[inline]
     pub(crate) fn check(&self) -> Result<()> {
-        if !self.poisoned.load(Ordering::Relaxed) {
+        if !self.poisoned.load(Ordering::Relaxed) && !self.is_forked() {
             return Ok(());
         }
         self.failed()
@@ -1136,6 +1159,14 @@ impl Pager {
     #[cfg(feature = "cipher")]
     #[cold]
     fn failed(&self) -> Result<()> {
+        if self.is_forked() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "refused: this store is under a cipher and was opened by the process this one \
+                 was forked from: a child reads it by an open of its own, once its parent has \
+                 closed it",
+            ));
+        }
         let what = lock(&self.poison).clone().unwrap_or_default();
         Err(Error::new(
             ErrorKind::InvalidData,
@@ -2380,7 +2411,7 @@ impl Paged {
             for s in &self.state[lo..hi] {
                 match s.load(Ordering::Relaxed) {
                     HOT => {
-                        let _ = s.compare_exchange(HOT, COLD, Ordering::SeqCst, Ordering::SeqCst);
+                        unread(s);
                         present = true;
                     }
                     COLD => present = true,
@@ -2503,6 +2534,9 @@ impl Paging for Paged {
             "{}: read with nothing pinned: the evictor would not wait for this thread",
             self.label
         );
+        if self.pager.is_forked() {
+            return false;
+        }
         // A chunk's length is a constant, so the divide is a multiply the
         // compiler writes. The loads are sequentially consistent, against
         // the pin before them and the evictor's mark: a chunk seen `HOT`
@@ -2538,7 +2572,7 @@ impl Paging for Paged {
 
     #[inline]
     fn piece_from(&self, off: u64) -> usize {
-        if off >= self.len {
+        if off >= self.len || self.pager.is_forked() {
             return 0;
         }
         let c = (off / CHUNK as u64) as usize;
@@ -4057,8 +4091,9 @@ fn held_past<const FENCED: bool>(at: &AtomicU64, era: u64) -> bool {
 
 /// A dying chunk lent again by the reader that took its unit back
 /// (`Paged::slow`): the chunk said lent, then the unit read again, and
-/// where the evictor has marked it since, the chunk put back to dying.
-/// Against the evictor's mark (`evicting`, then `dying`), the
+/// where the evictor has marked it since, the chunk put back to dying,
+/// out of either state it may be lent in: a drop asked for between the two
+/// leaves it `COLD` (`Paged::drop_units`). Against the evictor's mark (`evicting`, then `dying`), the
 /// store-buffering shape: either the reader reads the unit marked, or the
 /// mark reads the chunk lent and marks it dying again.
 #[cfg(feature = "cipher")]
@@ -4066,8 +4101,19 @@ fn held_past<const FENCED: bool>(at: &AtomicU64, era: u64) -> bool {
 fn lend_rescued<const FENCED: bool>(state: &AtomicU8, unit: &AtomicU8) {
     let o = pair_order::<FENCED>();
     if state.compare_exchange(DYING, HOT, o, o).is_ok() && unit.load(o) != LIVE {
-        let _ = state.compare_exchange(HOT, DYING, o, o);
+        while let was @ (HOT | COLD) = state.load(o) {
+            if state.compare_exchange(was, DYING, o, o).is_ok() {
+                break;
+            }
+        }
     }
+}
+
+/// A chunk marked unread, by a drop asked for (`Paged::drop_units`).
+#[cfg(feature = "cipher")]
+#[inline(always)]
+fn unread(state: &AtomicU8) {
+    let _ = state.compare_exchange(HOT, COLD, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// The evictor's mark of a unit (`Paged::mark`): true where it was `LIVE`
@@ -4379,6 +4425,40 @@ mod tests {
             "the chunks counted as streamed"
         );
         assert_eq!(pager.counts().fills, 0, "and not as the cache's fills");
+        assert!(pager.check().is_ok());
+    }
+
+    /// A child the process forked is lent nothing of a file, by either way a
+    /// reader asks, a chunk that was there at the fork included, and its
+    /// parent is lent it as before.
+    #[test]
+    fn a_forked_child_is_lent_nothing() {
+        use crate::bytes::Bytes;
+        let dir = scratch("forked");
+        let bytes = plain(4 * CHUNK, 6);
+        envelope(&dir.join("e"), &bytes, 2);
+        // As a store does before its cache is made.
+        super::super::vault::forks().unwrap();
+        let pager = Pager::new(u64::MAX);
+        let m = crate::bytes::MmapBytes::paged(sparse(&pager, &dir.join("e"), 2));
+        let _in = pager.hold();
+        assert!(m.slice_at(0, 1).is_some() && m.piece_at(0).is_some());
+        // SAFETY: the child asks of its copies and leaves by `_exit`.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let lent = u8::from(m.slice_at(0, 1).is_some())
+                | u8::from(m.slice_at(CHUNK as u64, 1).is_some())
+                | u8::from(m.piece_at(0).is_some()) << 1
+                | u8::from(pager.check().is_ok()) << 2;
+            // SAFETY: as above.
+            unsafe { libc::_exit(i32::from(lent)) };
+        }
+        assert!(child > 0, "no child");
+        let mut status = 0;
+        // SAFETY: a wait for the child just made.
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert_eq!(status, 0, "lent, by the bits of its status");
+        assert_eq!(m.slice_at(0, bytes.len()).unwrap(), &bytes[..]);
         assert!(pager.check().is_ok());
     }
 
@@ -6158,7 +6238,7 @@ mod tests {
     mod pairs {
         use super::super::{
             around_then_back, back_then_around, clear_told, dying, era_moved, evicting, held_past,
-            lend_rescued, stand_at, tell, Flag, DYING, EVICTING, HOT, LIVE,
+            lend_rescued, stand_at, tell, unread, Flag, COLD, DYING, EVICTING, HOT, LIVE,
         };
         use std::sync::atomic::{
             AtomicBool, AtomicU64, AtomicU8,
@@ -6443,8 +6523,10 @@ mod tests {
         }
 
         /// The rounds of `n` that left a chunk lent in a unit the evictor
-        /// marked: `lend_rescued` against `evicting` and `dying`, the chunk
-        /// dying and its unit taken back at each round's start.
+        /// marked: `lend_rescued` against `evicting` and `dying` and then a
+        /// drop's `unread`, the chunk dying and its unit taken back at each
+        /// round's start. Marked unread it is lent all the same: the next
+        /// reader takes it on its own state's word (`Paged::slow`).
         fn rescues<const FENCED: bool>(n: u64) -> u64 {
             let w = Arc::new((AtomicU8::new(DYING), AtomicU8::new(LIVE)));
             let (ws, wa, wb, wj) = (w.clone(), w.clone(), w.clone(), w.clone());
@@ -6458,8 +6540,14 @@ mod tests {
                     lend_rescued::<FENCED>(&wa.0, &wa.1);
                     0
                 },
-                move |_| u64::from(evicting::<FENCED>(&wb.1) && dying::<FENCED>(&wb.0)),
-                move |_, _, _| wj.0.load(Acquire) == HOT && wj.1.load(Acquire) == EVICTING,
+                move |_| {
+                    let marked = evicting::<FENCED>(&wb.1) && dying::<FENCED>(&wb.0);
+                    unread(&wb.0);
+                    u64::from(marked)
+                },
+                move |_, _, _| {
+                    matches!(wj.0.load(Acquire), HOT | COLD) && wj.1.load(Acquire) == EVICTING
+                },
             )
         }
 

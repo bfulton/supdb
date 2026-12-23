@@ -131,6 +131,12 @@ or from the same one, fails at once while the first holds the store's
 up at once, whether or not a child the process forked still holds a copy of
 its descriptors.
 
+In a child the process forked, every read of a store under a cipher through
+an inherited handle is refused (`ErrorKind::Refused`): the memory the store's
+plaintext is in is its parent's too. The child reads the store by an open of
+its own, once its parent has closed it. A child made by the `clone` system
+call directly, past the C library, is not seen, and is not to touch the store.
+
 ### A store's files
 
 A store's files are the store's alone while it is open. Its segments are

@@ -318,8 +318,9 @@ fn a_close_that_joins_a_merge_holds_nothing_of_the_cache() {
 }
 
 /// The keys a scan under a cipher walks between two rests are as many as a
-/// stretch's bytes hold, by the wider of the records about its place and
-/// those of the walk before, `SCAN_REST` at the most and one at the least.
+/// rest's bytes hold of the records from its place on, whatever lies before
+/// them or elsewhere in their segment: `SCAN_REST` at the most, one at the
+/// least, and no count at all where deleted keys lie in the walk's way.
 #[test]
 fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
     let dir = std::env::temp_dir().join(format!("supdb-next-cipher-width-{}", std::process::id()));
@@ -335,11 +336,12 @@ fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
     )
     .unwrap();
     let h = db.reader().unwrap();
-    let at = |k: &[u8], gave| {
+    let at = |k: &[u8], most| {
         let _in = h.entered();
-        h.rest_keys(k, gave)
+        h.rest_keys(k, most)
     };
-    assert_eq!(at(b"", (0, 0)), SCAN_REST, "a store of nothing");
+    let all = usize::MAX;
+    assert_eq!(at(b"", all), Some(SCAN_REST), "a store of nothing");
     for i in 0..4_000u32 {
         db.put(format!("a{i:05}").as_bytes(), &[b'n'; 1000]);
     }
@@ -353,14 +355,25 @@ fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
         db.partition_ranges().len() > 2,
         "the premise: apart by partition"
     );
-    assert_eq!(at(b"a00000", (0, 0)), SCAN_REST);
-    let wide = at(b"b00700", (0, 0));
+    assert_eq!(at(b"a00000", all), Some(SCAN_REST));
+    assert_eq!(at(b"a00000", 7), Some(7));
+    // Halved from `SCAN_REST` until it fits.
     let of = SCAN_REST_BYTES as usize / (16 << 10);
-    assert!((of * 9 / 10..=of).contains(&wide), "{wide} keys");
-    // By the walk before where that was the wider.
-    assert_eq!(at(b"a00000", (16, 2 * SCAN_REST_BYTES)), 8);
-    assert_eq!(at(b"a00000", (1, 2 * SCAN_REST_BYTES)), 1);
-    assert_eq!(at(b"b00700", (1000, 1000)), wide);
+    let wide = at(b"b00700", all).unwrap();
+    assert!((of / 2..of).contains(&wide), "{wide} keys");
+    // From the narrow ones into the wide.
+    let into = at(b"a03900", all).unwrap();
+    assert!((100..100 + of).contains(&into), "{into} keys");
+    // A delete the walk may pass, of a table and then of a piece.
+    db.delete(b"b00701");
+    db.commit().unwrap();
+    assert_eq!(at(b"b00700", all).unwrap(), wide, "one more record");
+    for i in 0..2_000u32 {
+        db.delete(format!("b{i:05}").as_bytes());
+    }
+    db.commit().unwrap();
+    assert_eq!(at(b"b00700", all), None);
+    assert_eq!(at(b"b00700", 1), None);
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

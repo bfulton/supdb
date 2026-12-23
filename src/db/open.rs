@@ -29,7 +29,11 @@ impl Db {
                     kind,
                     self.wal.durable,
                     self.wal.next_link(),
-                )?;
+                )
+                // Taken from its slot, a spare is nobody's: the rotation
+                // made again makes a file of its own, and this one stood
+                // in the directory until the next open.
+                .inspect_err(|_| drop(vault::remove_file(&spare)))?;
                 if let Some((ahead, cap)) = ahead {
                     wal.set_ahead(ahead, cap);
                 }
@@ -515,6 +519,7 @@ impl Db {
                 fill_walked: AtomicU64::new(0),
                 fill_passes: AtomicU64::new(0),
                 fill_cuts: AtomicU64::new(0),
+                forms_not_made: AtomicU64::new(0),
                 fill_deferred: AtomicU64::new(0),
                 fill_owed_due: AtomicU64::new(0),
                 ahead_cold: AtomicU64::new(0),
@@ -561,7 +566,15 @@ impl Db {
                 #[cfg(test)]
                 fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
+                refuse_threads: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(test)]
+                panics: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(test)]
                 finish_joining: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                form_joining: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                refuse_links: Default::default(),
                 #[cfg(test)]
                 finish_end_pause: std::sync::atomic::AtomicBool::new(false),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
@@ -1955,7 +1968,7 @@ impl Db {
         // where the writer goes on after it.
         let mut link = None;
         let mut walked = false;
-        let mut links: Vec<Option<vault::Link>> = Vec::with_capacity(wal_ids.len());
+        let mut links: Vec<Option<After>> = Vec::with_capacity(wal_ids.len());
         for (i, &id) in wal_ids.iter().enumerate() {
             let walk = Wal::walk_of(place, i.checked_sub(1).map(|b| wal_ids[b]), id, &mut link)?;
             if matches!(walk, LogWalk::Covered) {
@@ -2022,7 +2035,7 @@ impl Db {
                 },
                 &mut run_held,
             )?;
-            links.push(link.map(|l| l.link));
+            links.push(link);
             if let Some(e) = refused.take() {
                 return Err(crate::Error::from(e));
             }
@@ -2516,6 +2529,7 @@ impl Db {
             fill_walked: AtomicU64::new(0),
             fill_passes: AtomicU64::new(0),
             fill_cuts: AtomicU64::new(0),
+            forms_not_made: AtomicU64::new(0),
             fill_deferred: AtomicU64::new(0),
             fill_owed_due: AtomicU64::new(0),
             ahead_cold: AtomicU64::new(0),
@@ -2560,7 +2574,15 @@ impl Db {
             #[cfg(test)]
             fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            refuse_threads: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            panics: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
             finish_joining: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            form_joining: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_links: Default::default(),
             #[cfg(test)]
             finish_end_pause: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),
