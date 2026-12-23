@@ -634,3 +634,5 @@ src/db.rs	a_log_file_a_power_cut_left_empty_hands_the_place_to_the_next	vault::u
 src/db.rs	bound_pieces_of	pager	code	1	stays	a walk of a table's bounds asks once whether the store has a cache, and rests before each key it reads where it has
 src/db/vault.rs	Nonces::new	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
 src/db/vault.rs	Nonces::take	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
+src/db/vault.rs	an_index_composed_again_leaves_the_view_over_the_first_reading_the_first	file name prefix/suffix	test	18	stays	the door's own test of a view of an index written again under its name, which stands while the entry goes to the second
+src/db/vault.rs	an_index_composed_again_leaves_the_view_over_the_first_reading_the_first	seg/ord/form ident	test	7	stays	the door's own test of a view of an index written again under its name, which stands while the entry goes to the second

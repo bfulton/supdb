@@ -300,8 +300,12 @@ fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
         let (r, look) = (db.reader().unwrap(), db.reader().unwrap());
         let answered = Arc::new(AtomicBool::new(false));
         let both = Arc::new(AtomicBool::new(false));
+        // The parks there were before the look and the writer began: read
+        // here, since the look may have parked before the hook reads any.
+        let from = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let counts = db.reader().unwrap();
         s.before_sync({
-            let (answered, both) = (answered.clone(), both.clone());
+            let (answered, both, from) = (answered.clone(), both.clone(), from.clone());
             let (held, r) = (AtomicBool::new(false), std::sync::Mutex::new(r));
             Arc::new(move |w: &str, p: &Path| {
                 if w == "fsync" && a_segment(p) && !held.swap(true, SeqCst) {
@@ -309,10 +313,9 @@ fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
                     let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let r = r.lock().unwrap();
                         common::wait_for("the flush answered", || answered.load(SeqCst));
-                        let from = r.wake_counts();
                         common::wait_for("the look and the writer waiting", || {
                             let now = r.wake_counts();
-                            now.owed.0 > from.owed.0 && now.seal.0 > from.seal.0
+                            now.owed.0 > from[0].load(SeqCst) && now.seal.0 > from[1].load(SeqCst)
                         });
                     }));
                     both.store(seen.is_ok(), SeqCst);
@@ -325,6 +328,10 @@ fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
             db.append(b"zz", b"the next flush's");
             db.commit().unwrap();
         }
+        let now = counts.wake_counts();
+        from[0].store(now.owed.0, SeqCst);
+        from[1].store(now.seal.0, SeqCst);
+        drop(counts);
         let looker = std::thread::spawn(move || look.levels());
         answered.store(true, SeqCst);
         if again {
@@ -333,7 +340,13 @@ fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
             db.settle().unwrap();
         }
         let (parts, _) = looker.join().unwrap();
-        assert_eq!(parts, 1, "{name}: the look found the flush's segment");
+        // The next flush's segment may have landed before the look was run
+        // again.
+        let most = 1 + usize::from(again);
+        assert!(
+            (1..=most).contains(&parts),
+            "{name}: the look found the flush's segment: {parts}"
+        );
         assert!(both.load(SeqCst), "{name}: both waited");
         drop(db);
         drop(s);

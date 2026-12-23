@@ -7049,7 +7049,7 @@ fn splice_after_a_cut_is_refused(how: Splice) {
         let paused = db.pause_segment_work();
         db.seal().unwrap();
         batch(&mut db, c);
-        let s = snapshot(&dir);
+        let s = snapshot_beside(&dir);
         drop(paused);
         drop(db);
         s
@@ -7220,7 +7220,7 @@ fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
     {
         let mut db = Db::create(&dir, opts(false)).unwrap();
         batch(&mut db, 1);
-        let s0 = snapshot(&dir);
+        let s0 = snapshot_beside(&dir);
         first_log = logs(&s0);
         assert_eq!(
             first_log.len(),
@@ -7230,7 +7230,7 @@ fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
         stale = s0.into_iter().find(|(n, _)| *n == first_log[0]).or(stale);
         db.flush().unwrap();
         db.settle().unwrap();
-        common_copy = snapshot(&dir);
+        common_copy = snapshot_beside(&dir);
     }
     assert!(
         !logs(&common_copy).contains(&first_log[0]),
@@ -7252,7 +7252,7 @@ fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
         batch(&mut db, c);
         db.seal().unwrap();
         batch(&mut db, d);
-        let s = snapshot(&dir);
+        let s = snapshot_beside(&dir);
         drop(paused);
         db.crash();
         s
@@ -7307,11 +7307,11 @@ fn open_left_logs_below_a_merge_s_slot(at: OpenLeft) {
     if at != OpenLeft::Sealed {
         assert_eq!(db.tables_landed(), landed, "the premise: no seal landed");
         assert!(
-            logs(&snapshot(&dir)).iter().all(|n| ids.contains(n)),
+            logs(&snapshot_beside(&dir)).iter().all(|n| ids.contains(n)),
             "the premise: the log files the open replayed stand"
         );
     }
-    let left = snapshot(&dir);
+    let left = snapshot_beside(&dir);
     drop(paused);
     db.crash();
     restore(&dir, &left);
@@ -7387,7 +7387,7 @@ fn an_open_s_log_files_retire_behind_the_seal_of_its_table() {
 fn power_cut_copy(db: &Db, dir: &Path) -> Vec<(String, Vec<u8>)> {
     let (log, synced, _) = db.wal_durable();
     let name = log.file_name().unwrap().to_string_lossy().into_owned();
-    let mut s = snapshot(dir);
+    let mut s = snapshot_beside(dir);
     for (n, b) in &mut s {
         if *n == name {
             b.truncate(synced as usize);
