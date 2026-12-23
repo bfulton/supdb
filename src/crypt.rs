@@ -172,6 +172,11 @@ fn refused(msg: &str) -> Error {
 pub trait Aead {
     /// Encrypt `buf` in place under `nonce`, bind `aad` to it, and return
     /// the tag over both.
+    ///
+    /// A cipher that cannot encrypt panics, having no error to answer. A
+    /// store under it takes that as the failure of what it was writing: a
+    /// commit whose record it was answers it and drops its batch, as where
+    /// the device refuses the write.
     fn encrypt(&self, nonce: &[u8; NONCE], aad: &[u8], buf: &mut [u8]) -> [u8; TAG];
 
     /// Verify `tag` over `aad` and `buf` and decrypt `buf` in place. `false`

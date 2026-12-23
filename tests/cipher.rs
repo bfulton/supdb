@@ -7622,6 +7622,210 @@ fn a_newer_mark_refuses_the_copies_that_end_before_it_and_no_other() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A data cipher whose `encrypt` panics while its flag stands, as a binding
+/// over a library's or a device's error may.
+struct Panicky(Gcm, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl supdb::crypt::Aead for Panicky {
+    fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        assert!(
+            !self.1.load(std::sync::atomic::Ordering::SeqCst),
+            "a test's panic of a cipher: the device is away"
+        );
+        self.0.encrypt(nonce, aad, buf)
+    }
+    fn decrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag: &[u8; 16]) -> bool {
+        self.0.decrypt(nonce, aad, buf, tag)
+    }
+}
+
+/// A caller's cipher that panics as a commit's record is sealed fails that
+/// commit, or the sync that writes a log that held it, as a write the
+/// device refused does: the call answers the failure and does not unwind,
+/// the batch is dropped or, where the log holds it, kept for the next sync,
+/// and every commit answered `Ok` around it is there after a crash. In a
+/// hashed table and in a run of ordered ingest, whose log is the same.
+#[test]
+fn a_cipher_that_panics_in_a_commit_fails_it_and_loses_no_other() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use supdb::SyncPolicy;
+    for policy in [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(2),
+        SyncPolicy::Explicit,
+    ] {
+        for ordered in [false, true] {
+            let name = format!("{policy:?}, ordered {ordered}");
+            let dir = common::scratch_name(&format!(
+                "panicky-{ordered}-{}",
+                matches!(policy, SyncPolicy::Always) as u8
+                    + 2 * matches!(policy, SyncPolicy::Explicit) as u8
+            ));
+            let away = std::sync::Arc::new(AtomicBool::new(false));
+            let opts = || {
+                let flag = away.clone();
+                let c = StoreCipher::new(Gcm::new(&[61; 32]), move |key: &[u8; 32]| {
+                    Panicky(Gcm::new(key), flag.clone())
+                });
+                Options {
+                    sync: policy,
+                    ..under_cipher(c)
+                }
+            };
+            let mut db = Db::create(&dir, opts()).unwrap();
+            if !ordered {
+                db.put(b"z", b"above");
+                db.put(b"a", b"below");
+                db.commit().unwrap();
+            }
+            db.put(b"b1", b"1");
+            db.commit().unwrap();
+            db.sync().unwrap();
+            assert_eq!(db.live_ordered(), ordered, "{name}: the premise");
+            db.put(b"b2", b"2");
+            away.store(true, Ordering::SeqCst);
+            let held = matches!(policy, SyncPolicy::Explicit);
+            // Caught here, as a server's request handler would: what the
+            // store holds is asked before what the call answered.
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if held {
+                    db.commit().unwrap();
+                    db.sync()
+                } else {
+                    db.commit()
+                }
+            }));
+            away.store(false, Ordering::SeqCst);
+            // Asked again with nothing staged: nothing is owed.
+            db.commit().unwrap();
+            for (k, v) in [(b"b3", b"3"), (b"b4", b"4")] {
+                db.put(k, v);
+                db.commit().unwrap();
+            }
+            db.sync().unwrap();
+            let want: Vec<(&[u8], &[u8])> = vec![(b"b1", b"1"), (b"b3", b"3"), (b"b4", b"4")];
+            let got = |db: &Db, k: &[u8]| {
+                let mut all = Vec::new();
+                db.read_all(k, vf(&mut |v| all.extend_from_slice(v)))
+                    .unwrap();
+                all
+            };
+            let holds = |db: &Db, when: &str| {
+                for (k, v) in &want {
+                    assert_eq!(got(db, k), *v, "{name}, {when}");
+                }
+            };
+            holds(&db, "as written");
+            db.crash();
+            let db = Db::open(&dir, opts()).unwrap();
+            holds(&db, "after a crash");
+            let b2: &[u8] = if held { b"2" } else { b"" };
+            assert_eq!(got(&db, b"b2"), b2, "{name}: the batch it failed");
+            drop(db);
+            let answer = answer.unwrap_or_else(|_| panic!("{name}: the call unwound"));
+            let e = answer.expect_err(&name).to_string();
+            assert!(e.contains("the device is away"), "{name}: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// The same panic as the next log file's key is wrapped, behind a commit
+/// whose log is closed for its size: the commit stands, the next answers the
+/// failure, and the one after it goes on.
+#[test]
+fn a_cipher_that_panics_as_a_log_is_closed_fails_the_next_commit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = common::scratch_name("panicky-rotation");
+    let away = std::sync::Arc::new(AtomicBool::new(false));
+    let opts = |seal_bytes| {
+        let flag = away.clone();
+        let c = StoreCipher::new(Gcm::new(&[62; 32]), move |key: &[u8; 32]| {
+            Panicky(Gcm::new(key), flag.clone())
+        });
+        Options {
+            seal_bytes,
+            ..under_cipher(c)
+        }
+    };
+    let mut db = Db::create(&dir, opts(1 << 20)).unwrap();
+    db.put(b"a", b"1");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.crash();
+    // The table is empty and the log past the size, so that a commit of
+    // nothing closes the log and seals nothing.
+    let mut db = Db::open(&dir, opts(64)).unwrap();
+    let log = db.wal_durable().0;
+    away.store(true, Ordering::SeqCst);
+    db.commit().unwrap();
+    away.store(false, Ordering::SeqCst);
+    assert_eq!(
+        db.wal_durable().0,
+        log,
+        "the log goes on in the file it has"
+    );
+    let e = db.commit().unwrap_err().to_string();
+    assert!(e.contains("the device is away"), "{e}");
+    db.put(b"b", b"2");
+    db.commit().unwrap();
+    assert_ne!(db.wal_durable().0, log, "premise: the size closes the log");
+    db.crash();
+    let db = Db::open(&dir, opts(64)).unwrap();
+    for (k, v) in [(b"a", b"1"), (b"b", b"2")] {
+        let mut got = Vec::new();
+        db.read_all(k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+        assert_eq!(got, [v.to_vec()]);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same panic as a segment's envelope is written, by the upkeep thread
+/// and by the caller's own: the flush answers it, as every commit after it
+/// does until the store is opened again, and what was committed is there.
+#[test]
+fn a_cipher_that_panics_as_a_segment_is_written_fails_the_flush() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for upkeep in [supdb::Upkeep::Inline, supdb::Upkeep::Background(1)] {
+        let dir = common::scratch_name("panicky-segment");
+        let away = std::sync::Arc::new(AtomicBool::new(false));
+        let opts = || {
+            let flag = away.clone();
+            let c = StoreCipher::new(Gcm::new(&[63; 32]), move |key: &[u8; 32]| {
+                Panicky(Gcm::new(key), flag.clone())
+            });
+            Options {
+                upkeep,
+                ..under_cipher(c)
+            }
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for i in (0..100).rev() {
+            db.put(&k(i), &v(i, 0));
+        }
+        db.commit().unwrap();
+        away.store(true, Ordering::SeqCst);
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.flush()));
+        away.store(false, Ordering::SeqCst);
+        let answer = answer.unwrap_or_else(|_| panic!("{upkeep:?}: the call unwound"));
+        let e = answer.expect_err("a flush of nothing written").to_string();
+        assert!(e.contains("panicked"), "{upkeep:?}: {e}");
+        db.put(&k(100), &v(100, 0));
+        assert!(db.commit().is_err(), "{upkeep:?}: the failure is kept");
+        db.crash();
+        let db = Db::open(&dir, opts()).unwrap();
+        for i in 0..100 {
+            let mut got = Vec::new();
+            db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+                .unwrap();
+            assert_eq!(got, [v(i, 0)], "{upkeep:?}: key {i}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Options under `c`, as `under` gives them for a cipher of its own.
 fn under_cipher(c: StoreCipher) -> Options {
     Options {
