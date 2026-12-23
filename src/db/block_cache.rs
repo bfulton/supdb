@@ -157,7 +157,8 @@ impl CopyBuild {
         self.blk.begin(key);
     }
     pub(super) fn push(&mut self, v: &[u8]) {
-        if self.blk.keys.len() + self.blk.vals.len() + v.len() > self.max {
+        // The keys beside them are held to the bound once, at the end.
+        if self.blk.vals.len() + v.len() > self.max {
             self.refused += 1;
             return;
         }
@@ -214,7 +215,7 @@ impl CopyBuild {
     /// shape and a record has a byte to it, the three buffers otherwise;
     /// none where it came to more than it may hold.
     pub(super) fn finish(mut self) -> Option<CachedBlock> {
-        if self.refused > 0 {
+        if self.refused > 0 || self.blk.keys.len() + self.blk.vals.len() > self.max {
             return None;
         }
         if self.packing {
@@ -1681,6 +1682,13 @@ mod room_tests {
             assert!(build(1, &[FORM_RUN_MAX / 2 - 3; 2], packed).is_none());
             assert!(build(15, &[128 << 10], packed).is_some());
             assert!(build(16, &[128 << 10], packed).is_none());
+            // Values up to the bound, and the keys past it.
+            assert!(build(8, &[FORM_RUN_MAX - 4], packed).is_none());
+            // What is past the bound is not held on the way to the refusal.
+            let mut b = CopyBuild::new(KeySeq(1), (0, 0, 0), packed, form_room(0));
+            b.begin(b"k");
+            (0..40).for_each(|_| b.push(&[7u8; 128 << 10]));
+            assert!(b.blk.vals.len() <= form_room(0) && b.refused > 0);
         }
     }
 }

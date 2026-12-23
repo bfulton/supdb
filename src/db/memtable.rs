@@ -1001,10 +1001,11 @@ impl ChainCopy {
 /// in place, whose chain is copied, and whether a tombstone cut it noted.
 /// Looked at once for the mask and again for the values, a read that a put
 /// lands inside of answers the replaced values and the new one together,
-/// which the key never held.
+/// which the key never held. The copy lies behind a pointer, since every
+/// read of a chain carries the look and few tables rewrite.
 pub(super) struct Look<'a> {
     pub(super) e: Entry<'a>,
-    pub(super) copy: Option<(ChainCopy, bool)>,
+    pub(super) copy: Option<Box<(ChainCopy, bool)>>,
 }
 
 /// The words a writer changes one key's chain through (`MemTable::key_cells`).
@@ -7188,17 +7189,17 @@ impl MemTable {
     /// `look` in a table that rewrites in place.
     #[cold]
     #[inline(never)]
-    pub(super) fn look_copied(&self, e: Entry<'_>) -> (ChainCopy, bool) {
+    pub(super) fn look_copied(&self, e: Entry<'_>) -> Box<(ChainCopy, bool)> {
         let mut copy = ChainCopy::default();
         let tomb = self.copy_chain(e, &mut copy);
-        (copy, tomb)
+        Box::new((copy, tomb))
     }
 
     /// Whether a tombstone sits in the chain `l` looked at, below `wm`.
     #[inline]
     pub(super) fn look_tomb(&self, l: &Look<'_>, wm: u64) -> bool {
         match &l.copy {
-            Some((_, tomb)) => *tomb,
+            Some(c) => c.1,
             None => self.has_tomb(l.e, wm),
         }
     }
@@ -7213,8 +7214,8 @@ impl MemTable {
         scratch: &mut Vec<usize>,
         mut f: impl FnMut(&[u8]),
     ) {
-        if let Some((copy, _)) = &l.copy {
-            for v in copy.values() {
+        if let Some(c) = &l.copy {
+            for v in c.0.values() {
                 f(v);
             }
             return;

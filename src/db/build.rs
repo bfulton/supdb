@@ -1134,7 +1134,10 @@ impl<'s> BuildCtx<'s> {
     ) -> usize {
         let nc = src.l0.len();
         let mut start = 0usize;
-        if em.tombs {
+        // Asked with a look in hand as well where a write may land under this
+        // read: what `tombs` answered when the context was made is of the
+        // chain as it stood then.
+        if em.tombs || (look.is_some() && self.rd.unbounded()) {
             if let Some(sk) = o.sk {
                 let live_tomb = match look {
                     Some(l) => self.mem.look_tomb(l, self.wm),

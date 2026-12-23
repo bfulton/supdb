@@ -710,8 +710,17 @@ fn a_dirty_read_a_put_lands_inside_answers_one_version() {
     {
         // A point read, a scan from the key, and a scan that comes to the key
         // after the put, and before it to another key written since: with the
-        // handle's snapshot taken by the scan, and taken before the last writes.
-        for by in ["read", "scan", "scan to it", "kept, scan to it"] {
+        // handle's snapshot taken by the scan, and taken before the last
+        // writes; and that scan with the put made inside the walk of the
+        // key's own block, which a long value keeps in no form.
+        for by in [
+            "read",
+            "scan",
+            "scan to it",
+            "kept, scan to it",
+            "kept, wide, scan to it",
+        ] {
+            let wide = by == "kept, wide, scan to it";
             let what = format!(
                 "{by}, cache {cache}, piece {piece}, a delete {deleted}, {appends} appends"
             );
@@ -744,9 +753,12 @@ fn a_dirty_read_a_put_lands_inside_answers_one_version() {
             // Past the first of the scan's blocks, so that its block is
             // built after the callback has run.
             let key = k(900);
+            if wide {
+                db.append(&k(898), &vec![b'w'; 300 << 10]);
+            }
             for i in 0..appends {
                 db.append(&key, format!("a{i}").as_bytes());
-                if by == "kept, scan to it" && i == 0 {
+                if by.starts_with("kept") && i == 0 {
                     db.commit().unwrap();
                     r.scan(&k(0), 10, kv(&mut |_, _| ())).unwrap();
                 }
@@ -755,7 +767,7 @@ fn a_dirty_read_a_put_lands_inside_answers_one_version() {
             db.append(&k(if to_it { 750 } else { 1 }), b"beside");
             // Left staged under the kept snapshot, which a commit's state
             // would replace; a `Dirty` read takes them all the same.
-            if by != "kept, scan to it" {
+            if !by.starts_with("kept") {
                 db.commit().unwrap();
             }
             let old: Vec<Vec<u8>> = std::iter::once(b"p".to_vec())
@@ -767,7 +779,9 @@ fn a_dirty_read_a_put_lands_inside_answers_one_version() {
                 if of == key {
                     got.push(v.to_vec());
                 }
-                if (!to_it || of == k(800)) && !std::mem::replace(&mut wrote, true) {
+                if (!to_it || of == k(if wide { 897 } else { 800 }))
+                    && !std::mem::replace(&mut wrote, true)
+                {
                     db.put(&key, b"new");
                 }
             };
@@ -781,6 +795,8 @@ fn a_dirty_read_a_put_lands_inside_answers_one_version() {
                     cache && (to_it || appends > 0 || piece),
                     "{what}: the path"
                 );
+                let held = usize::from(wide && cache);
+                assert_eq!(r.block_cache_wide(), held, "{what}: a wide block");
             }
             assert!(
                 got == old || got == [b"new".to_vec()],

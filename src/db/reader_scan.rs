@@ -2238,7 +2238,7 @@ impl Reader {
             };
             if let Some(l) = got {
                 n += match &l.copy {
-                    Some((copy, _)) => copy.len() as u64,
+                    Some(c) => c.0.len() as u64,
                     None => mem.live_chain(l.e, self.wm()).0.len() as u64,
                 };
             }

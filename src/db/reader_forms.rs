@@ -2022,7 +2022,7 @@ impl Reader {
             wm: self.wm(),
             mem: self.mem(),
             frozen: self.frozen(),
-            tombs: self.cuts(),
+            tombs: self.has_tombstones(),
             dense_from: CACHE_DENSE,
             stale: self.fs().snap_stale.borrow(),
             offs: Some(&self.fs().emit_offs),
@@ -3124,7 +3124,7 @@ impl Reader {
     /// The bytes of this handle's built blocks, and with them the count of
     /// every caller's handle's (`Shared::handles_bytes`): moved where a
     /// form is built, grown or shed, never by a walk.
-    #[inline]
+    #[inline(never)]
     pub(super) fn set_cache_bytes(&self, now: usize) {
         let was = self.fs().cache_bytes.replace(now);
         if self.counted && now != was {
