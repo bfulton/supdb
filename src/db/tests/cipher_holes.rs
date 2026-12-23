@@ -1435,11 +1435,12 @@ fn a_places_file_gone_beside_a_later_one_is_refused_by_name() {
             std::env::temp_dir().join(format!("supdb-next-place-gone-{id}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
+        let tag = [1; vault::TAG_LEN];
         let place = vault::Place {
             id,
-            own: Some([1; vault::TAG_LEN]),
+            own: Some(tag),
             at: 0,
-            tag: [1; vault::TAG_LEN],
+            tag,
             exact: true,
             synced: true,
         };

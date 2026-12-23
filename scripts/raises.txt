@@ -561,3 +561,5 @@ tests/data/cost-entries.txt	Reader::build_kinds	0	1	a test seam that reads the f
 tests/data/cost-entries.txt	Db::drop_loose_wal_files	0	1	a test seam that leaves what a rotation with no descriptor to spare leaves, a loose log file the next sync opens by its name, at no key, entry, block or step of an operation
 tests/data/couplings.txt	src/db.rs vault::LOOK_TOOK test	4	6	tests of the sealed log's place: a file begun after a covered record a cut took
 tests/data/couplings.txt	src/db.rs vault::NO_LINK test	0	1	tests of the sealed log's place: a file begun after a covered record a cut took
+tests/data/couplings.txt	src/db.rs vault::Place test	6	7	a test of the sealed log's place: the place's file gone beside a later one, the log's first file among them
+tests/data/couplings.txt	src/db.rs vault::TAG_LEN test	16	17	a test of the sealed log's place: the place's file gone beside a later one, the log's first file among them
