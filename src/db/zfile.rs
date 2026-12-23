@@ -13671,6 +13671,8 @@ mod tests {
                 held += 1;
             }
             assert!(lens <= cap, "group {i}: {lens} bytes of groups");
+            let charged: usize = m.slots.iter().flatten().map(|e| e.charge).sum();
+            assert_eq!(m.bytes, charged, "group {i}: what stands and no more");
             assert!(
                 room <= cap + held * ZPAGE,
                 "group {i}: {room} bytes of buffers in {held} slots"
