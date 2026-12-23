@@ -1,0 +1,430 @@
+//! What a seal's and a merge's writer holds in memory: the smaller of its
+//! blocks and its records (`SegmentWriter::hold_records`).
+
+use super::*;
+use crate::blob::{Blob, SparseBlob};
+use crate::bytes::{Bytes, MmapBytes};
+
+const BLOCK: usize = 1024;
+/// What stands held before the writer asks which to hold.
+const LEAST: usize = BLOCK * HELD_BLOCKS;
+
+fn fresh(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+type Rows = Vec<(Vec<u8>, Vec<Vec<u8>>)>;
+
+fn key(i: usize) -> Vec<u8> {
+    format!("key-{i:07}").into_bytes()
+}
+
+fn rows(n: usize, of: impl Fn(usize) -> Vec<usize>) -> Rows {
+    let value = |i: usize, j: usize, len: usize| -> Vec<u8> {
+        (0..len).map(|b| (i * 31 + j * 7 + b * 13) as u8).collect()
+    };
+    (0..n)
+        .map(|i| {
+            let lens = of(i);
+            let vals = lens.iter().enumerate().map(|(j, &l)| value(i, j, l));
+            (key(i), vals.collect())
+        })
+        .collect()
+}
+
+/// A segment's settings under which a small file does what a large one
+/// does at the defaults: pieces that reach the file, and the helper thread
+/// behind them.
+fn small() -> SegmentOptions {
+    SegmentOptions {
+        block_size: BLOCK,
+        write_piece: 4096,
+        sync_ahead: 32 << 10,
+        seed: Some(flatindex::Seed::draw()),
+        ..Default::default()
+    }
+}
+
+fn write(w: &mut PieceWriter, rows: &Rows) -> Result<()> {
+    for (k, vals) in rows {
+        w.begin(k)?;
+        for v in vals {
+            w.value(v);
+        }
+        w.end_with(false)?;
+    }
+    Ok(())
+}
+
+/// What a writer of `rows` held at the most, how many times it went from
+/// one side to the other, and its file.
+fn written(path: &Path, o: &SegmentOptions, rows: &Rows, bounded: bool, lz4: bool) -> (usize, u64) {
+    let mut w = PieceWriter::create(path, o, 0, 256).unwrap();
+    w.0.bounded = bounded;
+    w.0.compress = lz4;
+    let mut turns = 0u64;
+    let mut was = None;
+    for r in rows.chunks(1) {
+        write(&mut w, &r.to_vec()).unwrap();
+        if was.is_some() && w.0.mode != was {
+            turns += 1;
+        }
+        was = w.0.mode;
+    }
+    let held = w.held_most();
+    w.finish().unwrap();
+    (held, turns)
+}
+
+/// A source that lends nothing: the copying reader's.
+struct Copying(Vec<u8>);
+
+impl Bytes for Copying {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        let from = off as usize;
+        let part = self.0.get(from..from + dst.len());
+        dst.copy_from_slice(part.ok_or(std::io::ErrorKind::UnexpectedEof)?);
+        Ok(())
+    }
+}
+
+fn reads<B: Bytes>(b: &Blob<B>, rows: &Rows, what: &str) {
+    assert_eq!(b.keys(), rows.len(), "{what}");
+    let mut scanned: Rows = Vec::new();
+    b.scan(b"", usize::MAX, |k, v| match scanned.last_mut() {
+        Some((last, vals)) if last == k => vals.push(v.to_vec()),
+        _ => scanned.push((k.to_vec(), vec![v.to_vec()])),
+    })
+    .unwrap();
+    assert!(scanned == *rows, "{what}: a scan");
+    for (rank, (k, vals)) in rows.iter().enumerate() {
+        assert_eq!(b.seek(k), rank, "{what}");
+        let mut got = Vec::new();
+        b.values_at(rank, |v| got.push(v.to_vec())).unwrap();
+        assert!(got == *vals, "{what}: the values at rank {rank}");
+        let mut cat = Vec::new();
+        b.read_concat(k, &mut cat).unwrap();
+        assert!(
+            cat == vals.concat(),
+            "{what}: the point read of rank {rank}"
+        );
+    }
+}
+
+/// The file read by the mapped, the copying and the sparse reader against
+/// what was written.
+fn read_by_all(path: &Path, rows: &Rows, what: &str) {
+    reads(
+        &Blob::open(MmapBytes::open_store(path).unwrap()).unwrap(),
+        rows,
+        what,
+    );
+    let bytes = std::fs::read(path).unwrap();
+    reads(&Blob::open(Copying(bytes.clone())).unwrap(), rows, what);
+    let s = SparseBlob::open(Copying(bytes)).unwrap();
+    let mut at = 0;
+    s.dictionary_walk(b"", None, |k, exts, tail| {
+        assert_eq!(k, rows[at].0, "{what}");
+        let mut got = Vec::new();
+        s.read_exts(exts, tail, |v| got.push(v.to_vec())).unwrap();
+        assert!(got == rows[at].1, "{what}: the sparse reader's {at}");
+        at += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(at, rows.len(), "{what}");
+}
+
+/// The stored bytes of a file's blocks, within the padding ahead of their
+/// table, and of its records.
+fn parts(path: &Path) -> (usize, usize) {
+    let b = Blob::open(MmapBytes::open_store(path).unwrap()).unwrap();
+    let recs = b.record_region_bytes();
+    let table = 4096 + 16 + 96 * b.blocks();
+    let blocks = (b.block_region_most() as usize).saturating_sub(table);
+    (blocks, recs)
+}
+
+/// Whatever the order of a segment's runs, inline and in blocks, its writer
+/// holds no more than the smaller of the two and what stands before it
+/// asks, and every reader reads the file as it reads the one whose blocks
+/// were all held.
+#[test]
+fn a_writer_holds_the_smaller_of_its_blocks_and_its_records() {
+    let dir = fresh("held-part");
+    // The runs' lengths by key, whether the writer must have turned, and a
+    // name.
+    type Of = Box<dyn Fn(usize) -> Vec<usize>>;
+    let half = |i: usize| {
+        if i.is_multiple_of(6) {
+            vec![1200]
+        } else {
+            vec![200]
+        }
+    };
+    let shapes: Vec<(&str, usize, u64, Of)> = vec![
+        ("inline", 3000, 0, Box::new(|_| vec![100])),
+        ("eight values", 700, 1, Box::new(|_| vec![100; 8])),
+        ("a kilobyte", 700, 1, Box::new(|_| vec![1024])),
+        ("longer than a block", 200, 1, Box::new(|_| vec![5000])),
+        ("half and half", 3000, 0, Box::new(half)),
+        (
+            "blocks, then inline",
+            4000,
+            2,
+            Box::new(|i| vec![if i < 200 { 1024 } else { 200 }]),
+        ),
+        (
+            "inline, then blocks",
+            1500,
+            1,
+            Box::new(|i| vec![if i < 1000 { 200 } else { 1024 }]),
+        ),
+        (
+            "turn after turn",
+            3830,
+            5,
+            // Each stretch outweighs what the ones before it left held.
+            Box::new(|i| match i {
+                30..430 | 630..3130 => vec![200],
+                _ => vec![1024],
+            }),
+        ),
+        (
+            "few blocks among inline",
+            3000,
+            0,
+            Box::new(|i| vec![if i.is_multiple_of(500) { 1024 } else { 100 }]),
+        ),
+    ];
+    for (name, n, turns, of) in &shapes {
+        for lz4 in [false, true] {
+            let what = format!("{name}, compressed {lz4}");
+            let rows = rows(*n, of);
+            let o = small();
+            let (a, b) = (dir.join("bounded.sup"), dir.join("held.sup"));
+            let (held, turned) = written(&a, &o, &rows, true, lz4);
+            let (all, none) = written(&b, &o, &rows, false, lz4);
+            let (blocks, recs) = parts(&a);
+            let (others, same) = parts(&b);
+            assert_eq!(recs, same, "{what}: the two files' records");
+            assert!(blocks.abs_diff(others) < 8, "{what}: and their blocks");
+            assert_eq!(none, 0, "{what}: a writer that is not asked never turns");
+            // The one block still in the builder at the last key is not
+            // counted there.
+            assert!(
+                all + 8192 >= blocks,
+                "{what}: premise: the other writer held its {blocks} bytes of blocks, not {all}"
+            );
+            assert!(
+                // Compressed, the blocks may never outweigh the records.
+                lz4 || turned >= *turns,
+                "{what}: premise: turned {turned} times of {turns}"
+            );
+            // A turn holds a part of the records, and what of them was in
+            // the piece not yet written, beside the blocks (`hold_records`).
+            let most = blocks.min(recs).max(LEAST) + LEAST + 8192;
+            assert!(
+                held <= most,
+                "{what}: held {held} bytes of {blocks} in blocks and {recs} in records"
+            );
+            read_by_all(&a, &rows, &what);
+            read_by_all(&b, &rows, &what);
+            if blocks == 0 {
+                // Past the first page, which holds the time.
+                let (a, b) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+                assert!(a[4096..] == b[4096..], "{what}: the same file");
+                assert_eq!(held, 0, "{what}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same over runs drawn at random, in stretches of random length, with
+/// tombstones among them and keys whose runs are cut into several extents.
+#[test]
+fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
+    let dir = fresh("held-part-drawn");
+    let mut turned = 0;
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut draw = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    for round in 0..150 {
+        let mut o = small();
+        o.sync_ahead = [0, 32 << 10, 128 << 10][draw(3) as usize];
+        o.write_piece = [4096, 16 << 10, 1 << 20][draw(3) as usize];
+        o.compact_records = draw(2) == 0;
+        let mut lens: Vec<Vec<usize>> = Vec::new();
+        while lens.len() < 1500 {
+            let kind = draw(4);
+            for _ in 0..1 + draw(700) {
+                lens.push(match kind {
+                    0 => vec![draw(200) as usize],
+                    1 => vec![300 + draw(2000) as usize],
+                    2 => vec![draw(120) as usize; 1 + draw(9) as usize],
+                    _ => vec![1 + draw(600) as usize; 1 + draw(2) as usize],
+                });
+            }
+        }
+        let rows = rows(lens.len(), |i| lens[i].clone());
+        let path = dir.join("drawn.sup");
+        let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
+        w.0.set_sync_every([0, 24 << 10][draw(2) as usize]);
+        w.0.max_extent = [u32::MAX as usize, 700][draw(2) as usize];
+        let mut was = None;
+        for (i, (k, vals)) in rows.iter().enumerate() {
+            w.begin(k).unwrap();
+            for v in vals {
+                w.value(v);
+            }
+            w.end_with(i % 97 == 5).unwrap();
+            turned += u64::from(was.is_some() && was != w.0.mode);
+            was = w.0.mode;
+        }
+        let held = w.held_most();
+        w.finish().unwrap();
+        let (blocks, recs) = parts(&path);
+        assert!(
+            held <= blocks.min(recs).max(LEAST) + LEAST + 8192 + o.write_piece,
+            "round {round}: held {held} of {blocks} in blocks and {recs} in records"
+        );
+        read_by_all(&path, &rows, &format!("round {round}"));
+    }
+    assert!(turned > 150, "premise: the writers turned {turned} times");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write that fails as the writer turns, either way, is the answer of the
+/// key that met it, and the finish refuses the file.
+#[test]
+fn a_turn_whose_write_fails_leaves_no_file_to_finish() {
+    let dir = fresh("held-part-fails");
+    let rows = rows(6000, |i| vec![if i < 400 { 1024 } else { 200 }]);
+    for turn in [Layout::RecordsHeld, Layout::RecordsFirst] {
+        let mut w = PieceWriter::create(&dir.join("seg.sup"), &small(), 0, 256).unwrap();
+        // Up to the key before the one that turns it, found by a first
+        // writer of the same keys.
+        let mut probe = PieceWriter::create(&dir.join("probe.sup"), &small(), 0, 256).unwrap();
+        let mut seen = false;
+        let at = rows
+            .iter()
+            .position(|r| {
+                write(&mut probe, &vec![r.clone()]).unwrap();
+                seen |= probe.0.mode == Some(Layout::RecordsHeld);
+                seen && probe.0.mode == Some(turn)
+            })
+            .expect("premise: the writer turns");
+        write(&mut w, &rows[..at].to_vec()).unwrap();
+        assert!(
+            w.0.mode != Some(turn),
+            "premise: the turn is the next key's"
+        );
+        w.0.fail_next_write();
+        let e = write(&mut w, &rows[at..at + 1].to_vec()).unwrap_err();
+        assert!(!e.to_string().is_empty());
+        assert!(w.finish().is_err(), "a file with a hole in it finished");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store's seals and merges hold the smaller part too, whatever its keys
+/// hold: eight values each of an append at a time, which no input of the
+/// first merges has a block for; one value of a kilobyte; and a key of
+/// each in turn. The room a merge is left counts it (`merge_reserve`).
+#[test]
+fn a_store_whose_values_lie_in_blocks_merges_without_holding_them() {
+    for (name, each, rounds) in [("eight", 1, 8), ("kilobyte", 2, 3), ("half", 3, 3)] {
+        let dir = fresh(&format!("held-part-{name}"));
+        let mut opts = Options {
+            seal_bytes: 1 << 20,
+            partition_bytes: Some(4 << 20),
+            l0_trigger: 2,
+            publish_in_background: false,
+            upkeep: Upkeep::Inline,
+            sync: SyncPolicy::Explicit,
+            ..Options::default()
+        };
+        opts.segment.block_size = 4096;
+        let least = 4096 * HELD_BLOCKS;
+        let mut db = Db::create(&dir, opts).unwrap();
+        let keys = 4000usize;
+        let value = |i: usize, r: usize| match each {
+            1 => vec![(i + r) as u8; 100],
+            2 => vec![(i + r) as u8; 1024],
+            _ if i.is_multiple_of(4) => vec![(i + r) as u8; 2000],
+            _ => vec![(i + r) as u8; 60],
+        };
+        for r in 0..rounds {
+            for i in 0..keys {
+                let k = key(i * 7919 % keys);
+                if each == 1 {
+                    db.append(&k, &value(i, r));
+                } else {
+                    db.put(&k, &value(i, r));
+                }
+                if i % 500 == 499 {
+                    db.commit().unwrap();
+                }
+            }
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let held = db.shared.writer_held.load(AtomicOrdering::Relaxed) as usize;
+        let (mut blocks, mut most, mut recs) = (0, 0, 0);
+        let reserve = db
+            .with_maint(|m| {
+                for s in m.segs() {
+                    let (b, r) = parts(&m.dir.join(&s.name));
+                    blocks += b;
+                    recs += r;
+                    most = most.max(b.min(r));
+                }
+                Ok(merge_reserve(m.segs(), 4 << 20))
+            })
+            .unwrap();
+        assert!(
+            blocks > 1 << 20 && held > 0,
+            "{name}: premise: {blocks} bytes in blocks, held {held}"
+        );
+        // Of eight values a key, the outputs between hold some keys' runs
+        // still inline: more in records than the last ones, and a small part
+        // of the blocks still.
+        let bound = if each == 1 {
+            blocks / 4
+        } else {
+            2 * most.max(least) + least
+        };
+        assert!(
+            held <= bound && bound < blocks / 2,
+            "{name}: held {held}, of {blocks} in blocks and {recs} in records"
+        );
+        assert!(
+            reserve >= (most * MERGE_PARALLEL) as u64,
+            "{name}: a reserve of {reserve} for merges that hold {most} each"
+        );
+        for i in (0..keys).step_by(37) {
+            let k = key(i * 7919 % keys);
+            let mut got = Vec::new();
+            db.read_all(&k, |v| got.push(v.to_vec())).unwrap();
+            let want: Vec<Vec<u8>> = if each == 1 {
+                (0..rounds).map(|r| value(i, r)).collect()
+            } else {
+                vec![value(i, rounds - 1)]
+            };
+            assert!(got == want, "{name}: key {i}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

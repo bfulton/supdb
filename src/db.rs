@@ -546,6 +546,10 @@ mod panics;
 mod streaming_writes;
 
 #[cfg(test)]
+#[path = "db/tests/held_part.rs"]
+mod held_part;
+
+#[cfg(test)]
 #[path = "db/tests/seg_missing.rs"]
 mod seg_missing;
 

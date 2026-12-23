@@ -970,6 +970,11 @@ impl SegBlob {
         self.0.index_bytes()
     }
 
+    /// The most the segment's data blocks take of its file.
+    pub(super) fn block_region_most(&self) -> u64 {
+        self.0.block_region_most()
+    }
+
     /// Whether any run lies in a data block: where none does, each is in
     /// its record and no longer than `Options::inline_bytes`.
     pub(super) fn has_blocks(&self) -> bool {

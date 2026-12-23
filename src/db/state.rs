@@ -931,6 +931,9 @@ pub(super) struct Shared {
     pub(super) merge_ahead_bytes: AtomicU64,
     /// The syncs merge writers made behind them (`SegmentOptions::sync_ahead`).
     pub(super) merge_syncs: AtomicU64,
+    /// The most bytes of blocks or records one seal's or merge's writer
+    /// held in memory at once (`SegmentWriter::held_most`).
+    pub(super) writer_held: AtomicU64,
     /// The outputs a merge ended ahead of a key whose record could take
     /// them past the key section's limit (`Emitter::cut`).
     pub(super) merge_cap_cuts: AtomicU64,

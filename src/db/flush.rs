@@ -1181,6 +1181,9 @@ impl Db {
                     }
                     SealCounts::add(&counts.seal_records_ns, t_recs.elapsed().as_nanos() as u64);
                     tombs = w.tombs();
+                    shared
+                        .writer_held
+                        .fetch_max(w.held_most() as u64, AtomicOrdering::Relaxed);
                     // Named the store's first partition before the finish,
                     // by an upper bound on the finished file's length, a
                     // seal composes no Bloom, which a partition's open

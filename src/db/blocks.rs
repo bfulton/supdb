@@ -60,6 +60,8 @@ pub(crate) enum Site {
     WriterSpans,
     WriterOffs,
     WriterHashes,
+    /// The records a segment writer holds while its blocks stream.
+    WriterRecs,
     /// A segment writer's buffer of the piece it writes next.
     WriterBuf,
     /// The trailer a finish composes: the directory and the hash slots.
@@ -79,7 +81,7 @@ pub(crate) enum Site {
 
 impl Site {
     /// The sites a store's jobs have, in the order `big_maps` answers.
-    pub(crate) const ALL: [(Site, &'static str); 14] = [
+    pub(crate) const ALL: [(Site, &'static str); 15] = [
         (Site::SortRecs, "sort records"),
         (Site::SortScratch, "sort scratch"),
         (Site::SortOrder, "sort order"),
@@ -87,6 +89,7 @@ impl Site {
         (Site::WriterSpans, "writer spans"),
         (Site::WriterOffs, "writer offsets"),
         (Site::WriterHashes, "writer hashes"),
+        (Site::WriterRecs, "writer records"),
         (Site::WriterBuf, "writer buffer"),
         (Site::Trailer, "trailer"),
         (Site::IndexKeys, "index keys"),
@@ -133,11 +136,11 @@ pub(crate) fn job_fallbacks() -> usize {
 
 /// The `BigVec` buffers that became mappings, by site, process-wide,
 /// ever: what a test holds a store's jobs to having done.
-static BIG_MAPS: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
+static BIG_MAPS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 /// The bytes of the `BigVec` mappings standing now, by site, process-wide:
 /// whose a large mapping is, read beside the blocks by length.
-static BIG_LIVE: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
+static BIG_LIVE: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 /// The bytes the jobs' mappings hold standing now, by site, as `Site::ALL`
 /// names them.
