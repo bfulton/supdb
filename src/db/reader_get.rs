@@ -3270,9 +3270,39 @@ impl Reader {
         }
     }
 
+    /// The keys a scan under a cipher walks from `at` before it rests:
+    /// `SCAN_REST`, or as many as `SCAN_REST_BYTES` hold where that is
+    /// fewer, by the wider of two means: that of the records `at` lies
+    /// among, its partition's and the pieces' over it, and that of the walk
+    /// before, `gave`'s keys and bytes.
+    pub(super) fn rest_keys(&self, at: &[u8], gave: (usize, u64)) -> usize {
+        let s = self.state();
+        let part = s.part_of(at);
+        let over = if s.parts == 0 {
+            &s.segs[..]
+        } else {
+            s.pieces_placed(part)
+        };
+        let (keys, bytes) = s.segs[..s.parts]
+            .get(part)
+            .into_iter()
+            .chain(over)
+            .fold((0, 0), |(n, b), g| (n + g.blob.keys(), b + g.file_bytes()));
+        let fit = |keys: usize, bytes: u64| {
+            (u128::from(SCAN_REST_BYTES) * keys as u128 / u128::from(bytes.max(1))) as usize
+        };
+        let mut most = SCAN_REST;
+        for (keys, bytes) in [(keys, bytes), gave] {
+            if keys != 0 {
+                most = most.min(fit(keys, bytes));
+            }
+        }
+        most.max(1)
+    }
+
     /// `scan` for a scan of more than `SCAN_REST` keys in a store under a
     /// cipher: the same scan, over the one state and at the one commit
-    /// this read pinned, walked `SCAN_REST` keys at a time with a rest
+    /// this read pinned, walked `rest_keys` keys at a time with a rest
     /// between (`Slot::page`), each walk starting at the first key after
     /// the last the walk before it gave.
     ///
@@ -3296,10 +3326,13 @@ impl Reader {
         let mut seen = 0usize;
         let mut next: Vec<u8> = from.to_vec();
         let mut last: Vec<u8> = Vec::new();
+        // What the walk before gave, in keys and in bytes.
+        let mut gave = (0usize, 0u64);
         loop {
-            let want = (limit - seen).min(SCAN_REST);
+            let want = (limit - seen).min(self.rest_keys(&next, gave));
+            let mut bytes = 0u64;
             // Each walk advised by the scan's whole span, as the scan in
-            // one walk is: by its own, a walk of `SCAN_REST` keys, a scan of
+            // one walk is: by its own, a walk of so few keys, a scan of
             // the whole store read random under a cipher where the plain
             // store's read ahead.
             let n = self.scan_body(&next, want, limit, |k, v| {
@@ -3307,8 +3340,10 @@ impl Reader {
                     last.clear();
                     last.extend_from_slice(k);
                 }
+                bytes += (k.len() + v.len()) as u64;
                 f(k, v)
             })?;
+            gave = (n, bytes);
             seen += n;
             if n < want || seen >= limit {
                 return Ok(seen);

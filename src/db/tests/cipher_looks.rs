@@ -317,6 +317,69 @@ fn a_close_that_joins_a_merge_holds_nothing_of_the_cache() {
     }
 }
 
+/// The keys a scan under a cipher walks between two rests are as many as a
+/// stretch's bytes hold, by the wider of the records about its place and
+/// those of the walk before, `SCAN_REST` at the most and one at the least.
+#[test]
+fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-width-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(22)),
+            seal_bytes: 64 << 20,
+            partition_bytes: Some(2 << 20),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let h = db.reader().unwrap();
+    let at = |k: &[u8], gave| {
+        let _in = h.entered();
+        h.rest_keys(k, gave)
+    };
+    assert_eq!(at(b"", (0, 0)), SCAN_REST, "a store of nothing");
+    for i in 0..4_000u32 {
+        db.put(format!("a{i:05}").as_bytes(), &[b'n'; 1000]);
+    }
+    // More than two partitions of them, so that one holds no other.
+    for i in 0..1_400u32 {
+        db.put(format!("b{i:05}").as_bytes(), &[b'w'; 16 << 10]);
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(
+        db.partition_ranges().len() > 2,
+        "the premise: apart by partition"
+    );
+    assert_eq!(at(b"a00000", (0, 0)), SCAN_REST);
+    let wide = at(b"b00700", (0, 0));
+    let of = SCAN_REST_BYTES as usize / (16 << 10);
+    assert!((of * 9 / 10..=of).contains(&wide), "{wide} keys");
+    // By the walk before where that was the wider.
+    assert_eq!(at(b"a00000", (16, 2 * SCAN_REST_BYTES)), 8);
+    assert_eq!(at(b"a00000", (1, 2 * SCAN_REST_BYTES)), 1);
+    assert_eq!(at(b"b00700", (1000, 1000)), wide);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A merge's walk rests at the step after its hold is asked to, between two
+/// of the rests it counts keys to.
+#[test]
+fn a_merge_rests_where_the_cache_waits_on_it() {
+    let pager = pager::Pager::new(1 << 30);
+    let hold = &pager.hold();
+    assert!(!hold.step(1));
+    assert!(hold.step(MERGE_REST));
+    assert!(!hold.step(MERGE_REST + 1));
+    pager.pass_marks();
+    assert!(hold.step(MERGE_REST + 2), "a pass waits on it");
+    assert!(!hold.wanted() && !hold.step(MERGE_REST + 3));
+}
+
 /// A handle that outlives its store reads within the cache's budget as it
 /// did while the store was open: the evictor runs until the last handle
 /// goes, and is joined there; and at the store's own drop where there is

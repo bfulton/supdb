@@ -189,6 +189,9 @@ impl Hold {
     pub(crate) fn took_idle(&self) -> bool {
         match *self {}
     }
+    pub(crate) fn wanted(&self) -> bool {
+        match *self {}
+    }
 }
 
 /// A thread's reads of a store's paged files protected for as long as this
@@ -208,6 +211,9 @@ pub(crate) struct Hold {
     /// holds nothing it was lent, after which a view read in order under
     /// this hold writes its buffer again (`Stream`).
     rests: Arc<AtomicU64>,
+    /// The bytes the hold's streams have been given buffers for since it
+    /// last rested (`Ring::take`).
+    streamed: Arc<AtomicU64>,
     /// The thread's own: the debug count of pins is the thread's.
     _thread: std::marker::PhantomData<*const ()>,
 }
@@ -236,7 +242,7 @@ impl Hold {
     /// whenever the evictor waited fifty milliseconds for some reader the
     /// merges beside it had read the store into the cache.
     pub(crate) fn rest(&self) {
-        self.rests.fetch_add(1, Ordering::Relaxed);
+        self.rested();
         if self.pager.crowded() {
             self.at.store(0, Ordering::SeqCst);
             self.pager.breathe();
@@ -256,7 +262,7 @@ impl Hold {
     /// `db::Reader::unlent`. What the holder was lent before it is asked
     /// for again after, which `took_idle` is for.
     pub(crate) fn idle<T>(&self, wait: impl FnOnce() -> T) -> T {
-        self.rests.fetch_add(1, Ordering::Relaxed);
+        self.rested();
         self.at.store(0, Ordering::SeqCst);
         debug_pinned(false);
         let r = wait();
@@ -264,6 +270,21 @@ impl Hold {
         debug_pinned(true);
         self.idled.set(true);
         r
+    }
+
+    fn rested(&self) {
+        self.rests.fetch_add(1, Ordering::Relaxed);
+        self.streamed.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether a rest is worth making now, whatever the holder has counted:
+    /// a pass of the evictor waits on this hold, having moved the era past
+    /// it, or the holder's streams have written `STREAM_REST` bytes since
+    /// it last rested. A count of keys alone bounds neither where the
+    /// values are wide.
+    pub(crate) fn wanted(&self) -> bool {
+        self.at.load(Ordering::Relaxed) < self.pager.era.load(Ordering::Relaxed)
+            || self.streamed.load(Ordering::Relaxed) >= STREAM_REST
     }
 
     /// Whether the hold has idled since this was last asked, for a walk
@@ -289,7 +310,14 @@ impl Hold {
         cached: Option<Arc<Paged>>,
         label: &str,
     ) -> Result<Arc<Stream>> {
-        Stream::new(&self.pager, back, cached, self.rests.clone(), label)
+        Stream::new(
+            &self.pager,
+            back,
+            cached,
+            self.rests.clone(),
+            self.streamed.clone(),
+            label,
+        )
     }
 }
 
@@ -905,6 +933,7 @@ impl Pager {
             at,
             idled: Cell::new(false),
             rests: Arc::new(AtomicU64::new(0)),
+            streamed: Arc::new(AtomicU64::new(0)),
             _thread: std::marker::PhantomData,
         };
         h.pin();
@@ -1022,6 +1051,13 @@ impl Pager {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn era_now(&self) -> u64 {
         self.era.load(Ordering::SeqCst)
+    }
+
+    /// A test's: the era moved, as a pass that has marked its units and now
+    /// waits for the holds moves it.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pass_marks(&self) {
+        era_moved::<true>(&self.era);
     }
 
     /// A test's: whether the evictor has been stopped and joined.
@@ -1296,6 +1332,21 @@ impl Pager {
         }
         self.give(&marked);
         true
+    }
+
+    /// `p` among the files whose units a pass takes. The files gone since
+    /// leave the list where it would grow, so that it holds at most twice
+    /// the most that stood at once, in a store that never comes to its
+    /// budget as in one that is always past it.
+    #[cfg(feature = "cipher")]
+    fn list(&self, p: &Arc<Paged>) {
+        let mut files = lock(&self.files);
+        if files.len() == files.capacity() {
+            files.retain(|w| w.strong_count() > 0);
+            let live = files.len();
+            files.reserve_exact(live.max(16));
+        }
+        files.push(Arc::downgrade(p));
     }
 
     /// The units a drop asked to be given back (`Paged::forget`), whatever
@@ -1815,7 +1866,7 @@ impl Paged {
             pager.unbacked.fetch_add(len, Ordering::Relaxed);
             pager.add(len);
         }
-        lock(&pager.files).push(Arc::downgrade(&p));
+        pager.list(&p);
         Ok(p)
     }
 
@@ -1880,6 +1931,12 @@ impl Paged {
             None,
         )?;
         trace_back(label, &back);
+        if p.mapped != 0 {
+            // Nothing is in it yet: pages the mapping came with, a locked
+            // one's, go now, since no chunk's going would take them.
+            // SAFETY: the whole of the mapping just made, lent to nobody.
+            unsafe { give_back(p.base, p.mapped) };
+        }
         let _ = p.back.set(back);
         Ok(p)
     }
@@ -2732,6 +2789,8 @@ pub(crate) struct Stream {
     /// The holder's rests (`Hold::rests`).
     rests: Arc<AtomicU64>,
     ring: std::cell::UnsafeCell<Ring>,
+    /// The holder's count of what its streams wrote (`Hold::streamed`).
+    streamed: Arc<AtomicU64>,
     label: String,
     #[cfg(debug_assertions)]
     owner: usize,
@@ -2831,6 +2890,12 @@ const STREAM_RUNS: usize = 8;
 const STREAM_BUF: usize = 64 << 10;
 
 #[cfg(feature = "cipher")]
+/// What a holder's streams write before it is asked to rest
+/// (`Hold::wanted`): two stretches of it are what their buffers hold, and
+/// the widest record beside.
+#[cfg(feature = "cipher")]
+const STREAM_REST: u64 = 4 << 20;
+
 impl Stream {
     #[cfg(feature = "cipher")]
     fn new(
@@ -2839,6 +2904,7 @@ impl Stream {
         cached: Option<Arc<Paged>>,
         rests: Arc<AtomicU64>,
         label: &str,
+        streamed: Arc<AtomicU64>,
     ) -> Result<Arc<Stream>> {
         let len = back.plain_len();
         let size = usize::try_from(len)
@@ -2881,6 +2947,7 @@ impl Stream {
             }),
             rests,
             label: label.to_string(),
+            streamed,
             #[cfg(debug_assertions)]
             owner: this_thread(),
         }))
@@ -2935,6 +3002,8 @@ impl Stream {
                     && s.used + (b + 1 - r.end) as usize * CHUNK <= s.cap
             });
         let (from, dst) = if grows {
+        let new = (b + 1 - if grows { r.end } else { a }) * CHUNK as u64;
+        self.streamed.fetch_add(new, Ordering::Relaxed);
             (r.end, ring.take((b + 1 - r.end) as usize * CHUNK))
         } else {
             (a, ring.take((b + 1 - a) as usize * CHUNK))
@@ -3302,7 +3371,11 @@ const fn pager_traced() -> bool {
     false
 }
 
-/// The pages at `at` and their store given back.
+/// The pages at `at` and their store given back. Locked pages the kernel
+/// refuses to take (`EINVAL`), as every page of a process under
+/// `mlockall(MCL_FUTURE)` is: they are unlocked for it and locked again as
+/// each comes back, so that the caller's lock holds for what is there and
+/// the budget holds too.
 ///
 /// # Safety
 /// `at..at + len` is whole pages of a shared, writable mapping of a memory
@@ -3312,7 +3385,11 @@ unsafe fn give_back(at: *mut u8, len: usize) {
     #[cfg(target_os = "linux")]
     // SAFETY: the caller's.
     unsafe {
-        libc::madvise(at.cast(), len, libc::MADV_REMOVE);
+        if libc::madvise(at.cast(), len, libc::MADV_REMOVE) != 0 {
+            libc::munlock(at.cast(), len);
+            libc::madvise(at.cast(), len, libc::MADV_REMOVE);
+            libc::mlock2(at.cast(), len, libc::MLOCK_ONFAULT as _);
+        }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (at, len);
@@ -4294,6 +4371,149 @@ mod tests {
         use crate::bytes::Bytes;
         let dir = scratch("stream-rests");
         let bytes = plain(4 * STREAM_BUF, 6);
+    /// A hold is asked to rest by a pass that waits on it, and by what its
+    /// streams have written since it last rested, whatever its holder has
+    /// counted; and a rest answers both.
+    #[test]
+    fn a_hold_is_asked_to_rest_by_a_pass_and_by_what_its_streams_wrote() {
+        use crate::bytes::Bytes;
+        let dir = scratch("wanted");
+        let bytes = plain(STREAM_REST as usize + 4 * CHUNK, 6);
+        envelope(&dir.join("e"), &bytes, 2);
+        let pager = Pager::new(u64::MAX);
+        let hold = pager.hold();
+        assert!(!hold.wanted());
+        pager.pass_marks();
+        assert!(hold.wanted(), "a pass waits on it");
+        hold.rest();
+        assert!(!hold.wanted());
+        let m = stream_of(&hold, &dir.join("e"), 2);
+        for c in 0..STREAM_REST / CHUNK as u64 {
+            assert_eq!(hold.streamed.load(Ordering::Relaxed), c * CHUNK as u64);
+            assert!(!hold.wanted(), "asked at chunk {c}");
+            m.slice_at(c * CHUNK as u64, CHUNK).unwrap();
+        }
+        // Lent again from where it lies, which writes nothing.
+        let last = STREAM_REST / CHUNK as u64 * CHUNK as u64;
+        m.slice_at(last - CHUNK as u64, CHUNK).unwrap();
+        assert!(!hold.wanted());
+        m.slice_at(last, CHUNK).unwrap();
+        assert!(hold.wanted(), "a stretch's bytes written");
+        hold.rest();
+        assert!(!hold.wanted());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files gone leave the list a pass walks though no pass comes, and
+    /// those that stand stay in it.
+    #[test]
+    fn the_files_gone_leave_a_list_no_pass_walks() {
+        let dir = scratch("listed");
+        envelope(&dir.join("e"), &plain(3 * CHUNK, 9), 27);
+        let pager = Pager::new(1 << 40);
+        let kept: Vec<_> = (0..40)
+            .map(|_| sparse(&pager, &dir.join("e"), 27))
+            .collect();
+        for _ in 0..500 {
+            drop(sparse(&pager, &dir.join("e"), 27));
+        }
+        let list = lock(&pager.files);
+        assert!(list.len() <= 2 * (kept.len() + 1), "{} kept", list.len());
+        assert_eq!(
+            list.iter().filter(|w| w.strong_count() > 0).count(),
+            kept.len()
+        );
+        drop(list);
+        assert_eq!(pager.counts().passes, 0, "the premise");
+    }
+
+    /// Whether the kernel has `vm_flag` on the mapping that holds `at`.
+    fn has_flag(at: *const u8, vm_flag: &str) -> bool {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for l in smaps.lines() {
+            if let Some((a, b)) = l
+                .split_once(' ')
+                .and_then(|(r, _)| r.split_once('-'))
+                .and_then(|(a, b)| {
+                    Some((
+                        usize::from_str_radix(a, 16).ok()?,
+                        usize::from_str_radix(b, 16).ok()?,
+                    ))
+                })
+            {
+                inside = (a..b).contains(&(at as usize));
+            } else if let Some(flags) = l.strip_prefix("VmFlags:") {
+                if inside {
+                    return flags.split_whitespace().any(|f| f == vm_flag);
+                }
+            }
+        }
+        panic!("no mapping holds {at:?}");
+    }
+
+    const LOCKED: &str = "SUPDB_TEST_LOCKED";
+
+    /// The body of the test below, in a process of its own, since what it
+    /// asks for is every mapping's the process makes after it: a view of a
+    /// file takes no memory for being made, a unit given back is memory
+    /// given back, and the caller's lock stands on what is there.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn the_child_reads_through_a_cache_of_locked_pages() {
+        if std::env::var_os(LOCKED).is_none() {
+            return;
+        }
+        let dir = scratch("locked");
+        let bytes = plain(3 * unit_chunks() * CHUNK, 9);
+        envelope(&dir.join("e"), &bytes, 27);
+        let pager = Pager::new(1 << 40);
+        let resident = |p: &Paged| crate::db::blocks::resident_of(p.base, p.mapped);
+        // SAFETY: a setting of the process's own.
+        let rc = unsafe { libc::mlockall(libc::MCL_FUTURE) };
+        assert_eq!(rc, 0, "{}", Error::last_os_error());
+        let p = sparse(&pager, &dir.join("e"), 27);
+        assert!(has_flag(p.base, "lo"), "the premise: its pages are locked");
+        assert_eq!(resident(&p), 0, "made with its pages");
+        let h = pager.hold();
+        for c in 0..p.state.len() {
+            assert!(p.ensure((c * CHUNK) as u64, 1));
+        }
+        assert_eq!(resident(&p), p.mapped);
+        h.rest();
+        assert!(p.mark(1) > 0);
+        assert!(p.free(1) > 0);
+        let unit = unit_chunks() * CHUNK;
+        assert_eq!(resident(&p), p.mapped - unit, "the unit's stayed");
+        assert!(has_flag(p.base.wrapping_add(unit), "lo"));
+        assert_eq!(
+            read(&p, unit as u64, 100).as_deref(),
+            Some(&bytes[unit..unit + 100])
+        );
+        drop(h);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Under `mlockall(MCL_FUTURE)` the cache gives back memory as it does
+    /// without it.
+    #[cfg(not(supdb_emulated))]
+    #[test]
+    fn a_process_that_locks_its_memory_gets_the_caches_back() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "db::pager::tests::the_child_reads_through_a_cache_of_locked_pages",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(LOCKED, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "the child ran no test: {said}");
+    }
+
         let path = dir.join("e");
         envelope(&path, &bytes, 2);
         let pager = Pager::new(u64::MAX);

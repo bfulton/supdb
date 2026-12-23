@@ -8696,6 +8696,7 @@ fn write_pages<I: Images, W: Walked>(
                 bloom.insert(&facts.key_hash, key);
                 last_nopage = Some(why);
                 rank += 1;
+                by.passed(rank, nkeys, plan);
             }
             Fill::End => return Err(super::err("z build: the walk ran past the last record")),
             Fill::Mismatch => {

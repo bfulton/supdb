@@ -1384,6 +1384,103 @@ fn builders_build_through_a_small_cache(
     assert_eq!(seen, n);
 }
 
+/// `n` bytes nothing compresses, of key `i`.
+fn noise(i: u32, n: usize) -> Vec<u8> {
+    let mut s = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as u8
+        })
+        .collect()
+}
+
+/// A long scan of wide values rests by their bytes and not at a count of
+/// keys, which here are sixty megabytes: the cache is held to its budget
+/// and what the scan reads between two rests.
+#[test]
+fn a_scan_of_wide_values_keeps_the_cache_to_its_budget() {
+    let _quiet = one_at_a_time();
+    let cache: u64 = 4 << 20;
+    let dir = common::scratch_name("scan-wide");
+    let o = Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        ..small()
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    for i in 0..1500 {
+        db.put(&k(i), &noise(i, 64 << 10));
+        if i % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Opened again, so that what the cache holds is what the scan read.
+    drop(db);
+    let db = Db::open(&dir, o).unwrap();
+    let mut n = 0;
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |key, val| {
+            assert_eq!(key, k(n).as_slice());
+            assert_eq!(val, noise(n, 64 << 10));
+            n += 1;
+        }),
+    )
+    .unwrap();
+    assert_eq!(n, 1500);
+    let c = db.cipher_counts().unwrap().cache;
+    assert!(c.evicted_units > 0, "nothing was given back: {c:?}");
+    assert!(
+        c.peak < 32 << 20,
+        "the scan held what it read past its budget: {c:?}"
+    );
+}
+
+/// A build of a form over records no page holds rests at each of them, as
+/// it does at each page.
+#[test]
+fn a_build_over_records_no_page_holds_keeps_the_cache_to_its_budget() {
+    let _quiet = one_at_a_time();
+    let cache: u64 = 4 << 20;
+    let dir = common::scratch_name("nopage-wide");
+    let o = |zpages| Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        inline_bytes: 8192,
+        zpages,
+        seal_bytes: 64 << 20,
+        partition_bytes: Some(48 << 20),
+        ..base()
+    };
+    let mut db = Db::create(&dir, o(supdb::ZPages::Off)).unwrap();
+    for i in 0..5000 {
+        db.put(&k(i), &noise(i, 6 << 10));
+    }
+    for i in 5000..6000 {
+        db.put(&k(i), &[b'c'; 100]);
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // Opened again, so that what the cache holds is what the build read.
+    drop(db);
+    let mut db = Db::open(&dir, o(supdb::ZPages::Always)).unwrap();
+    db.zpages_settle().unwrap();
+    let c = db.cipher_counts().unwrap().cache;
+    assert_eq!(db.zpage_form_files().len(), 1, "the premise: a form built");
+    assert!(
+        c.fills * 4000 > 28 << 20,
+        "the premise: the build read the records: {c:?}"
+    );
+    assert!(
+        c.peak < 16 << 20,
+        "the build held what it read past its budget: {c:?}"
+    );
+}
+
 /// Whether an open's failure is the store's refusal of what its files
 /// hold -- a changed byte's -- and not the process's or the device's: the
 /// kinds the engine refuses a file's bytes by, and none of the system's
