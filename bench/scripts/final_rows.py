@@ -15,8 +15,12 @@ rows. Two rows of one name, one over random ids (`-ids`), are read beside
 each other for what a key's shape changes, and are taken on one model of
 processor: `--cpu` is that model as `--machine` prints it, the one given for
 both, and a machine of another is refused, as is a tree with uncommitted
-changes, a compiler that is not `rust-toolchain.toml`'s, a machine busy with
-something else and a disk too small.
+changes, a compiler that is not `rust-toolchain.toml`'s and a machine busy
+with something else. A disk too small for a rung ends the run, whose log says
+what it needs.
+
+The `long-` rows are sittings of `bench long`, a workload each. A run its
+limit killed is a line of one, and no gate reads them.
 
 Exit codes: 0 the row stands and is in `runs/`, to be committed; 75 it runs,
 call again; 1 the row is red, with why, and is not in `runs/`: it is handed
@@ -62,6 +66,19 @@ class Row:
         return o + self.extra
 
 
+class Long:
+    """A sitting of `bench long`: one workload, in memory or under a quarter
+    of its store. A run its limit killed is a line of it, and no gate reads it."""
+
+    first, arms, scale = False, "all", "long"
+
+    def __init__(self, workload, quarter=False):
+        self.workload, self.extra = workload, ["--quarter"] if quarter else []
+
+
+LONG_ARMS, LONG_RUNS = 5, 3
+
+
 def rows():
     """Every row by name. The rung that takes hours in memory is two rows,
     by what a commit survives: a cell is between two arms of one guarantee."""
@@ -86,6 +103,10 @@ def rows():
     all_["first-version"] = Row(
         None, 300 * K, extra=["--pass-limit", "5"], first=True, scale="quick"
     )
+    for w in ("mix100s-A", "mix100s-E", "updates-uniform", "ycsb1-A"):
+        all_[f"long-{w}"] = Long(w)
+        all_[f"long-{w}-quarter"] = Long(w, quarter=True)
+    all_["long-moves"] = Long("moves")
     return all_
 
 
@@ -104,6 +125,9 @@ def arms_of(row, roster):
 
 def command(row, arms, bench, out, ledger):
     """What takes a row, or takes it up from its ledger."""
+    if isinstance(row, Long):
+        at = ["--row", ledger] if ledger else ["--out", out]
+        return [bench, "long", "--workloads", row.workload] + row.extra + at
     run = ["sh", "scripts/ooc.sh", str(row.limit)] if row.limit else [bench, "run"]
     if ledger:
         return run + ["--resume", ledger]
@@ -130,6 +154,19 @@ def refusals(model, asked, stamp, head, dirty, pinned, busy):
 
 def wrong(row, arms, found):
     """What a finished row does not hold of what was asked of it."""
+    if isinstance(row, Long):
+        runs = {}
+        for r in found["runs"]:
+            runs.setdefault((r["workload"], r["arm"]), []).append(r["run"])
+        out = {a for a, w, _ in found.get("left_out", [])}
+        no = [f"{len(n)} runs of {a}" for (_, a), n in runs.items() if len(n) != LONG_RUNS]
+        if {w for w, _ in runs} != {row.workload}:
+            no.append(f"it is of {sorted({w for w, _ in runs})}")
+        if len({a for _, a in runs} | out) != LONG_ARMS:
+            no.append(f"it is of {len({a for _, a in runs} | out)} arms")
+        if bool(found["machine"].get("mem_limit_bytes")) != bool(row.extra):
+            no.append(f"its memory limit is {found['machine'].get('mem_limit_bytes')}")
+        return no
     ms = found["measurements"]
     no = []
     # The machine's floors are of no store, and most have no size.
@@ -209,6 +246,11 @@ def found_row(out):
 
 
 def ledger_of(out):
+    """What a cut run is taken up from: its ledger, or the row of a long
+    sitting, which is written as each run of it ends."""
+    long_ = found_row(os.path.join(out, "long"))[0]
+    if long_:
+        return long_
     at = os.path.join(out, "inflight")
     dirs = [d for d in os.listdir(at) if os.path.isdir(os.path.join(at, d))] if os.path.isdir(at) else []
     whole = [d for d in dirs if os.path.exists(os.path.join(at, d, "head.json"))]
@@ -231,10 +273,15 @@ def finish(name, row, arms, bench, dir_, code):
     with open(path) as f:
         row_ = json.load(f)
     no = wrong(row, arms, row_)
-    gate = subprocess.run([bench, "gate", path, "--runs", "runs"], cwd=HERE, capture_output=True, text=True)
-    stands, words = verdict(gate.returncode)
+    if isinstance(row, Long):
+        said, stands, words = "", True, "no gate judges a long row"
+        code = 0 if code == 137 else code
+    else:
+        gate = subprocess.run([bench, "gate", path, "--runs", "runs"], cwd=HERE, capture_output=True, text=True)
+        said = gate.stdout
+        stands, words = verdict(gate.returncode)
     if code or no or not stands:
-        print(gate.stdout[-3000:])
+        print(said[-3000:])
         print(f"{name}: RED: exit {code}; {'; '.join(no + [words])}; hand back {path}")
         return RED
     # The first version's is no row of the series, as its limit says.
@@ -260,7 +307,7 @@ def take(name, cpu):
         with open(pid) as f:
             if alive(f.read().strip()):
                 with open(log) as f:
-                    lines = [l for l in f if "  rep " in l or "banked" in l]
+                    lines = [l for l in f if "  rep " in l or "banked" in l or "bench long: " in l]
                 print(f"{name}: runs. {lines[-1].strip()[:120] if lines else 'No round has ended.'}")
                 return RUNS
     if os.path.exists(said):
@@ -289,9 +336,11 @@ def take(name, cpu):
     if no:
         print(f"{name}: refused: " + "\n  ".join(no))
         return REFUSED
-    scale = ["--scale", row.scale] + (["--bound", str(row.limit)] if row.limit else [])
-    plan = out_of([bench, "run", *scale, "--top", str(row.top), "--print-plan"])
-    roster = re.search(r"^arms (\S+)", plan, re.M)[1].split(",")
+    roster = []
+    if isinstance(row, Row):
+        scale = ["--scale", row.scale] + (["--bound", str(row.limit)] if row.limit else [])
+        plan = out_of([bench, "run", *scale, "--top", str(row.top), "--print-plan"])
+        roster = re.search(r"^arms (\S+)", plan, re.M)[1].split(",")
     arms = arms_of(row, roster)
     os.makedirs(dir_, exist_ok=True)
     if not ledger and os.path.isdir(out):
@@ -336,6 +385,17 @@ def self_test():
     assert d == roster[:5] and o == roster[5:], (d, o)
     assert arms_of(all_["memory-to-1m"], roster) == []
     assert arms_of(all_["first-version"], roster)[-2:] == ["supdb-v0", "supdb-v0held"]
+    # A long sitting is taken up from its own row, and is whole with every
+    # run of every arm, or its word on why an arm has none.
+    w = all_["long-mix100s-E-quarter"]
+    assert command(w, [], "bench", "out", None) == ["bench", "long", "--workloads", "mix100s-E", "--quarter", "--out", "out"]
+    assert command(all_["long-moves"], [], "bench", "out", "r")[-2:] == ["--row", "r"]
+    long_ = lambda n, limit=1, of="mix100s-E": {
+        "machine": {"mem_limit_bytes": limit}, "left_out": [["faster", of, "no scan"]],
+        "runs": [{"workload": of, "arm": a, "run": i} for a in "abcd" for i in range(3)][:n]}
+    assert wrong(w, [], long_(12)) == []
+    for bad in (long_(11), long_(9), long_(12, None), long_(12, 1, "moves")):
+        assert len(wrong(w, [], bad)) == 1, bad
     # A row and its twin differ in the keys alone.
     twins = [n for n in all_ if n.endswith("-ids")]
     assert len(twins) == 7
@@ -378,6 +438,10 @@ def self_test():
         assert not os.path.exists(said)
         run(said, log, ["sh", "-c", "echo hello; exit 3"])
         assert open(said).read() == "3" and "hello" in open(log).read()
+        os.makedirs(f"{t}/long")
+        open(f"{t}/long/r.json", "w").write("{}")
+        assert ledger_of(t) == f"{t}/long/r.json"
+        shutil.rmtree(f"{t}/long")
         # The row is the one file out of the ledger, and a ledger the one with its head.
         assert found_row(t) == (None, False) and ledger_of(t) is None
         os.makedirs(f"{t}/inflight/20-a")
