@@ -2344,7 +2344,7 @@ fn a_read_in_a_forked_child_is_refused_and_its_parents_reads_stand() {
         }))
         .is_ok();
         // SAFETY: as above.
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        unsafe { common::leave_child(if ok { 0 } else { 1 }) };
     }
     assert!(child > 0, "no child");
     whole(&r);
@@ -2564,7 +2564,7 @@ fn the_last_handle_dropped_in_a_forked_child_ends() {
         unsafe { libc::alarm(20) };
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(r))).is_ok();
         // SAFETY: as above.
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        unsafe { common::leave_child(if ok { 0 } else { 1 }) };
     }
     assert!(child > 0, "no child");
     let mut status = 0;
