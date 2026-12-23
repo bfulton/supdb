@@ -165,10 +165,6 @@ supdb::db::zlz4::
 ~land: supdb::db::Maint::land_front 0.0037
 # The segment writer's look at its helper thread in the commit probes.
 ~commit_durable,commit_buffered: supdb::db::AlignedWriter::landed 0.002
-# And its block taken from the pool, or mapped where the segment work's thread
-# has not given one back yet: 1,502 or 1,607 over the run of one binary, a
-# block apart.
-~commit_durable,commit_buffered: supdb::db::blocks::Source::alloc 0.0011
 # A library function a `~` line names, under a toggle, is held to its bound
 # in place of the library tests (scripts/cost-diff.py): here glibc's, whose
 # counts follow the heap the run has left and the addresses that gives its
