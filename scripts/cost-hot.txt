@@ -371,3 +371,7 @@ scan_at_probe::scans
 # A block given back to a full pool takes the place of longer ones: the keeping
 # is one function for both ways in, which `BlockPool::give` had in it.
 +land,merge: supdb::db::blocks::Held::give 0.0165
+# A handle that keeps a list of the unsealed keys lets it go at the first
+# read's end past the state it is of: a compare of two generations there
+# (`Reader::lists_stand`), and none for a handle that keeps no list.
++shared_read_scanned: supdb::db::Reader::leave 5

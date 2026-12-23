@@ -336,3 +336,69 @@ fn a_spare_is_cut_past_twice_the_seals_size_and_not_before() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A handle's end asks of its kept list alone only while there is nothing
+/// else to look at: an operation a census window counts ends its count
+/// though the list stands, the reads after it are back to the one compare,
+/// and under a cipher, whose looks are every end's, no end is spared them.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_kept_list_keeps_no_end_from_the_census_or_the_ciphers_looks() {
+    for paged in [false, true] {
+        let dir = scratch(if paged {
+            "kept-census-z"
+        } else {
+            "kept-census"
+        });
+        let opts = Options {
+            encryption: if paged {
+                Encryption::Cipher(vault::tests::cipher(12))
+            } else {
+                Encryption::None
+            },
+            zpages: ZPages::Auto,
+            zpages_under_cipher: true,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        for i in 0..2_000u32 {
+            db.put(format!("k{i:08}").as_bytes(), b"v");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.put(b"unsealed", b"v");
+        db.commit().unwrap();
+        let rd = db.reader().unwrap();
+        assert_ne!(rd.attn.get() & ATTN_CENSUS, 0, "premise: counted");
+        assert_eq!(rd.scan(b"", usize::MAX, |_, _| {}).unwrap(), 2_001);
+        assert_ne!(rd.attn_open.get() & ATTN_LISTS, 0, "premise: a list");
+        let gen = {
+            let _op = db.op();
+            db.r.state().gen
+        };
+        // What the next end compares with.
+        let next = if paged { LISTS_LOOK } else { gen };
+        assert_eq!(rd.lists_at.get(), next, "paged {paged}: after the scan");
+        db.shared.zgate.store(zselect::GATE_CENSUS);
+        assert_eq!(values(&rd, b"k00000007"), [b"v"]);
+        assert_ne!(rd.attn_open.get() & ATTN_OPEN, 0, "premise: a window");
+        let hops = rd.zwin.get().hops;
+        assert_eq!(hops, [1, 0], "premise: the read counted");
+        assert_eq!(
+            rd.attn_open.get() & ATTN_COUNTING,
+            0,
+            "paged {paged}: the count ended with its operation"
+        );
+        assert_eq!(rd.lists_at.get(), next, "paged {paged}: after the count");
+        // The writer's own, whose end is the other arm.
+        assert_eq!(values(&db, b"k00000007"), [b"v"]);
+        assert_eq!(db.r.zwin.get().hops, [1, 0], "premise: counted");
+        assert_eq!(db.r.attn_open.get() & ATTN_COUNTING, 0, "the writer's");
+        db.shared.zgate.store(zselect::GATE_RAW);
+        assert_eq!(values(&rd, b"unsealed"), [b"v"]);
+        drop(rd);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
