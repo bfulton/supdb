@@ -448,9 +448,16 @@ no gate judges them, and they are in no count of cells.
 | workload | shape |
 |---|---|
 | `mix100s-A`, `mix100s-E` | the suite's mixes, a hundred writes a commit |
-| `updates-uniform` | uniform updates of the loaded store, the suite's batch a commit |
+| `updates-uniform` | uniform updates of the loaded store, a hundred a commit |
 | `ycsb1-A` | mix A with a commit a write |
 | `moves` | a store whose best layout changes under it |
+
+`mix100s-E` inserts what the suite's count of operations inserts, a twentieth
+of a sixth of the loaded keys, and from there on each insert writes one of
+those keys again. So no arm's store grows past that count, and a fast arm
+spends more of its run on updates of those few keys than a slow one, which may
+not come to them. The second a run's inserts ended in is in the row
+(`Line::inserts_ended`) and the table, and is a mark in the figure.
 
 A second is its operations, its slowest call, and the p99 of its reads and of
 its commits. A call that spans seconds is counted in the second it ended in,

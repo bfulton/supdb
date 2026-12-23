@@ -142,7 +142,8 @@ fn grew(l: &Line, count: &str) -> Option<u64> {
 
 /// The lines of marks a run has under its panel.
 fn marked(l: &Line) -> f64 {
-    MARKS.iter().filter(|(c, _)| grew(l, c).is_some()).count() as f64 * MARK
+    let engine = MARKS.iter().filter(|(c, _)| grew(l, c).is_some()).count();
+    (engine + usize::from(l.inserts_ended.is_some())) as f64 * MARK
 }
 
 /// The marks of a run under its panel, each said to be `of` it, a line a mark: a tick for each second
@@ -172,6 +173,19 @@ fn marks(s: &mut String, l: &Line, of: &str, base: f64, secs: f64) {
             }
             curve(s, &d, INK, 1.0, "");
         }
+        text(s, LEFT + PLOT + 8.0, y + 8.0, "start", MUTED, &how);
+    }
+    // The workload's own, last: from there on it writes keys that are there.
+    if let Some(at) = l.inserts_ended {
+        let y = base + 4.0 + marked(l) - MARK;
+        curve(
+            s,
+            &format!("M{:.1},{y:.1}v7 ", x(at as usize)),
+            INK,
+            1.0,
+            "",
+        );
+        let how = format!("{of}inserts done at {at:.0} s");
         text(s, LEFT + PLOT + 8.0, y + 8.0, "start", MUTED, &how);
     }
 }
@@ -580,8 +594,8 @@ pub fn tables(row: &LongRow) -> String {
         s,
         "\n| workload | arm | run | mean a second | median second | worst | under half the mean | \
          longest idle s | slowest call ms | device GB | owed GB | settled s | flushes | merges | stalled s | layout switches | \
-         counts read s |\n\
-         |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
+         inserts done s | counts read s |\n\
+         |---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"
     );
     for r in &row.runs {
         if r.killed {
@@ -609,7 +623,7 @@ pub fn tables(row: &LongRow) -> String {
         let _ = writeln!(
             s,
             "| {} | {} | {} | {:.0} | {} | {} | {:.1}% | {} | {:.1} | {} | {} | {:.1} | {} | {} | \
-             {} | {} | {:.1} |",
+             {} | {} | {} | {:.1} |",
             r.workload,
             r.arm,
             r.run,
@@ -626,6 +640,7 @@ pub fn tables(row: &LongRow) -> String {
             n(grew("merges")),
             grew("stall_us").map_or("-".into(), |u| format!("{:.1}", u as f64 / 1e6)),
             n(switched),
+            (r.line.inserts_ended).map_or("-".into(), |at| format!("{at:.0}")),
             r.line.sampling_secs
         );
     }
@@ -722,6 +737,40 @@ mod tests {
         );
         assert_eq!(svg.matches("v7 ").count(), 3, "a tick a merge's second");
         assert_eq!(svg.matches("height=\"7\"").count(), 1, "a band of flushes");
+    }
+
+    /// The second a mix's inserts ended in is a tick under its panel and a
+    /// cell of the table, and a run that says nothing of it has neither.
+    #[test]
+    fn the_end_of_the_inserts_is_a_mark() {
+        let with = |at: Option<f64>| {
+            let mut r = run_of("supdb", "mix100s-E", 1, &[10; 100]);
+            r.line.inserts_ended = at;
+            let merges = (0..=100u64).map(|t| t / 50).collect();
+            r.line.marks.insert("merges".into(), merges);
+            r
+        };
+        let svg = steadiness(&row_of(vec![with(Some(33.4))]), "mix100s-E").unwrap();
+        assert!(svg.contains(">inserts done at 33 s<"), "{svg}");
+        // Under the engine's own line of marks.
+        let foot = TOP + 10.0 + PANEL + 4.0 + MARK;
+        let tick = format!("M{:.1},{foot:.1}v7 ", LEFT + 33.5 / 100.0 * PLOT);
+        assert_eq!(svg.matches(&tick).count(), 1, "{svg}");
+        let without = steadiness(&row_of(vec![with(None)]), "mix100s-E").unwrap();
+        assert!(!without.contains("inserts done"));
+        let row = row_of(vec![with(Some(33.4)), with(None)]);
+        let said = tables(&row);
+        let cells: Vec<&str> = said
+            .lines()
+            .filter(|l| l.starts_with("| mix100s-E |"))
+            .map(|l| l.rsplit(" | ").nth(1).unwrap())
+            .collect();
+        assert_eq!(cells, ["33", "-"], "{said}");
+        // A run that says nothing of it is as one written without the field.
+        let text = serde_json::to_string(&row).unwrap();
+        assert_eq!(text.matches("inserts_ended").count(), 1);
+        let back: LongRow = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.runs[1].line, row.runs[1].line);
     }
 
     /// An arm that cannot run the workload has a panel that says why.

@@ -1020,6 +1020,94 @@ pub(crate) mod tests {
         assert!(short.secs < 1.0 && short.ops.is_empty(), "{short:?}");
     }
 
+    /// An engine that is a map of its keys to their values' lengths, whose
+    /// scans each take so long.
+    struct Model(
+        std::collections::BTreeMap<Vec<u8>, usize>,
+        std::time::Duration,
+    );
+
+    impl Engine for Model {
+        fn name(&self) -> &'static str {
+            "model"
+        }
+        fn features(&self) -> engines::Features {
+            unreachable!("nothing here asks")
+        }
+        fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
+            let of = |(k, v): &(&[u8], &[u8])| (k.to_vec(), v.len());
+            self.0.extend(items.iter().map(of));
+            Ok(())
+        }
+        fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
+            unreachable!("scans and inserts")
+        }
+        fn range(&mut self, from: &[u8], n: usize) -> engines::Res<usize> {
+            std::thread::sleep(self.1);
+            Ok(self.0.range(from.to_vec()..).take(n).map(|e| e.1).sum())
+        }
+        fn sync(&mut self) -> engines::Res<()> {
+            Ok(())
+        }
+        fn size_bytes(&self) -> u64 {
+            0
+        }
+        fn thread_reader(&self) -> engines::Res<engines::ReaderOpener> {
+            Err("no threads".into())
+        }
+    }
+
+    /// Mix E's line has the second its inserts ended in where the arm came to
+    /// the end of its count, and none where it did not. In a process of its
+    /// own, as the mix above.
+    #[test]
+    fn the_second_a_mix_s_inserts_ended_in_is_in_its_line() {
+        const CHILD: &str = "SUPDB_TEST_INSERTS_END";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "long::tests::the_second_a_mix_s_inserts_ended_in_is_in_its_line";
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && said.contains("1 passed"), "{o:?}");
+            return;
+        }
+        // Its count is a thousand operations.
+        let mut spec = spec_of(&run_of("model", MIX_E, 1, &[1]), 1.0);
+        spec.size = 6_000;
+        let km = spec.plan.keymap(spec.size);
+        let payload = Payload::new(spec.plan.value_size, spec.plan.compress, 0xE1);
+        let line = |scan_us| {
+            let mut kb = [0u8; 16];
+            let mut key = |i| {
+                km.key_into(i, &mut kb);
+                (kb.to_vec(), spec.plan.value_size)
+            };
+            let there = (0..spec.size).map(&mut key).collect();
+            let mut e = Model(there, std::time::Duration::from_micros(scan_us));
+            let dir = std::env::temp_dir();
+            let mut t = Timed::begin(&mut e, &dir, 0, spec.secs, 1);
+            let (made, _) = mix(&mut t, &spec, &km, &payload).unwrap();
+            let line = t.finish();
+            assert_eq!(line.asked.ops(), made);
+            (made, line, e.0.len() as u64 - spec.size)
+        };
+        let count = run::mix_ops_of(spec.size);
+        let (made, fast, inserted) = line(0);
+        assert!(
+            made > 2 * count && inserted < count / 10,
+            "{made} {inserted}"
+        );
+        assert!(fast.asked.puts > inserted, "{fast:?}");
+        let at = fast.inserts_ended.expect("its count is made");
+        assert!(0.0 < at && at < fast.secs / 2.0, "{at} of {}", fast.secs);
+        let (made, slow, _) = line(5_000);
+        assert!(0 < made && made < count, "{made}");
+        assert_eq!(slow.inserts_ended, None);
+    }
+
     /// Each workload is held to its kinds' shares and to the size of its
     /// commits, as far as a draw of its length can be.
     #[test]
