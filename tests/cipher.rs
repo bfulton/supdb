@@ -1997,6 +1997,105 @@ fn a_crash_and_a_copy_open_as_what_was_committed() {
     holds(&db, n);
 }
 
+/// A sealed log's file cut inside its header or page 0's, as a power cut
+/// leaves one a rotation had just begun (the twin in the clear is
+/// `tests/db.rs`'s `a_wal_header_torn_by_power_loss_opens_and_is_rewritten`):
+/// the store opens on its segments, and the commits after it are logged
+/// behind headers written whole.
+#[test]
+fn a_sealed_log_cut_inside_its_headers_opens_and_is_begun_again() {
+    let dir = common::scratch_name("torn-sealed-header");
+    let opts = || Options {
+        encryption: Encryption::Cipher(cipher(23)),
+        seal_rotates_wal: true,
+        recycle_wal: false,
+        direct_ingest: false,
+        ..small()
+    };
+    let live = || {
+        let n = names(&dir)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-"))
+            .max();
+        dir.join(n.expect("a log file"))
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    drop(db);
+    // The sealed header is 108 bytes, and page 0's 16 stand behind it.
+    for cut in [107u64, 108, 109, 123] {
+        let log = live();
+        let f = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 108 + 16, "both headers alone");
+        f.set_len(cut).unwrap();
+        drop(f);
+        let mut db = Db::open(&dir, opts()).unwrap();
+        assert_eq!(db.count(b"k").unwrap(), 1, "cut {cut}");
+        let key = format!("after{cut}");
+        db.append(key.as_bytes(), b"x");
+        db.commit().unwrap();
+        drop(db);
+        let mut db = Db::open(&dir, opts()).unwrap();
+        assert_eq!(db.count(key.as_bytes()).unwrap(), 1, "cut {cut}: reopened");
+        // Sealed, so that the next cut meets a log of its headers again.
+        db.flush().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same of a log file of v0.1.0's form, whose header holds no link: cut
+/// inside page 0's header behind a file with records, it is begun again after
+/// the last of those, and the commit made there opens at the next open. The
+/// store is the one v0.1.0 made (`tests/data/v0.1.0/files-cipher`), with the
+/// file its next rotation would begin beside its own.
+#[test]
+fn a_sealed_log_of_the_old_form_cut_inside_its_headers_is_begun_again() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/v0.1.0/files-cipher/store");
+    let dir = common::scratch_name("torn-old-header");
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(&fixture).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+    }
+    let opts = || Options {
+        encryption: Encryption::Cipher(StoreCipher::new(Gcm::new(&[7; 32]), Gcm::new).key_id(7)),
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let found = snapshot(&dir);
+    // The store's key, from the marker its first open writes anew.
+    drop(Db::open(&dir, opts()).unwrap());
+    let store = Gcm::new(&store_key_of(&dir, &Gcm::new(&[7; 32])));
+    let before = std::fs::read(fixture.join("wal-00000002")).unwrap();
+    let kind = before[7];
+    assert!(before.starts_with(b"SUPDBWE"), "premise: v0.1.0's form");
+    assert!(before.len() > 92, "premise: records behind both headers");
+    // The header v0.1.0 wrote: the name, the kind, the id and the wrapped
+    // key; and page 0's 16 bytes behind its 76.
+    let id = 3u64.to_le_bytes();
+    let bound = [&b"log\0"[..], &id, &[kind]].concat();
+    let wrap = supdb::crypt::KeyWrap::wrap(&store, &[9; 32], &bound).unwrap();
+    let whole = [&before[..8], &id, &wrap, &before[76..92]].concat();
+    assert_eq!(whole.len(), 92);
+    for cut in [75, 76, 77, 91] {
+        restore(&dir, &found);
+        std::fs::write(dir.join("wal-00000003"), &whole[..cut]).unwrap();
+        let mut db = Db::open(&dir, opts()).unwrap();
+        db.append(b"after", b"x");
+        db.commit().unwrap();
+        drop(db);
+        let db = Db::open(&dir, opts()).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        assert_eq!(db.count(b"after").unwrap(), 1, "cut {cut}: reopened");
+        drop(db);
+        let log = std::fs::read(dir.join("wal-00000003")).unwrap();
+        assert!(log.starts_with(b"SUPDBWF"), "cut {cut}: begun again there");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store under a cipher recycles its log's files (`Options::recycle_wal`):
 /// a file a durable segment has retired is kept under a spare's name and
 /// renamed to be the next log, written in place over its last life's
@@ -4646,6 +4745,36 @@ fn a_sealed_write_refused_after_a_record_landed_keeps_the_page_on_the_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The commit `SyncPolicy::EveryN` is due at, of a run whose commits are
+/// frames of the log, fails to write its frames: nothing was synced, and
+/// the next commit is due.
+#[test]
+fn a_logged_runs_refused_batch_leaves_its_commits_counted_as_unsynced() {
+    let dir = common::scratch_name("logged-run-count");
+    let opts = Options {
+        sync: supdb::SyncPolicy::EveryN(4),
+        ..under(1)
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..3u8 {
+        db.append(&[b'k', i], b"v");
+        db.commit().unwrap();
+    }
+    assert!(db.run_attends().is_some(), "premise: a run is open");
+    db.append(b"l", b"v");
+    db.fail_next_wal_write(0);
+    db.commit().expect_err("the fourth, whose write is refused");
+    assert!(db.wal_unsynced(), "premise: the three are unsynced");
+    db.append(b"m", b"v");
+    db.commit().unwrap();
+    assert!(!db.wal_unsynced(), "the next commit is due");
+    db.append(b"n", b"v");
+    db.commit().unwrap();
+    assert!(db.wal_unsynced(), "and the count starts again behind it");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A sealed write that fails is put back whole: its bytes cut back off the
 /// file, and the tag the next file's link is (`LogCipher::next_link`) back
 /// at the last record the file holds. The tag moves as a record is sealed,
@@ -5688,6 +5817,80 @@ fn a_store_behind_the_mark_or_another_store_is_refused() {
         e.contains("a new store is no store a mark was taken of"),
         "{e}"
     );
+}
+
+/// A mark does not go back over a reopen. Taken straight after an open
+/// under a mark it says no less than that mark, which the replay was held
+/// to, and after a `sync` it names the commits the open replayed, whose
+/// durability that sync promised, the open given a mark or none: a copy of
+/// the store from before those commits is refused under it.
+#[test]
+fn a_mark_stands_over_a_reopen_and_a_sync_after_it() {
+    use supdb::SyncPolicy;
+    for (p, policy) in [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(3),
+        SyncPolicy::Explicit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = common::scratch_name(&format!("mark-reopen-{p}"));
+        let opts = |c: StoreCipher| Options {
+            encryption: Encryption::Cipher(c),
+            sync: policy,
+            direct_ingest: false,
+            ..small()
+        };
+        let mut db = Db::create(&dir, opts(cipher(54))).unwrap();
+        for i in 0..30 {
+            db.put(&k(i), &v(i, 0));
+        }
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let early = power_cut_copy(&db, &dir);
+        for i in 0..30 {
+            db.put(&k(i), &v(i, 1));
+        }
+        db.commit().unwrap();
+        db.sync().unwrap();
+        let mark = db.cipher_mark().unwrap();
+        db.crash();
+        let whole = snapshot(&dir);
+        for given in [true, false] {
+            restore(&dir, &whole);
+            let c = if given {
+                cipher(54).expect(mark)
+            } else {
+                cipher(54)
+            };
+            let mut db = Db::open(&dir, opts(c)).unwrap();
+            if given {
+                let opened = db.cipher_mark().unwrap();
+                assert!(
+                    opened.seq() >= mark.seq(),
+                    "{policy:?}: {opened:?} {mark:?}"
+                );
+            }
+            db.sync().unwrap();
+            let synced = db.cipher_mark().unwrap();
+            assert!(
+                synced.seq() >= mark.seq(),
+                "{policy:?}: {synced:?} {mark:?}"
+            );
+            drop(db);
+            restore(&dir, &early);
+            let e = Db::open(&dir, opts(cipher(54).expect(synced)))
+                .err()
+                .expect("a copy from before the mark");
+            assert!(
+                e.to_string()
+                    .contains("the mark the caller holds says every commit below"),
+                "{policy:?}: {e}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Options under `c`, as `under` gives them for a cipher of its own.
