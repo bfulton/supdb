@@ -2641,8 +2641,11 @@ fn a_seal_after_a_failed_seal_stands_in_the_room_the_failure_was_in() {
             let [kept, base, crash, refused] = [1, 2, 4, 8].map(|bit| i & bit != 0);
             let tag = &format!("{form}-{kept}-{base}-{crash}-{refused}");
             let d = scratch(&format!("room-{tag}"));
+            // The flush is what seals: a batch over the store's limit is
+            // sealed by its own commit, before the fault or after it.
             let opts = Options {
                 sync: SyncPolicy::Always,
+                seal_bytes: 1 << 20,
                 ..o.clone()
             };
             let s = cutfs::watch(&[&d]);
@@ -2725,8 +2728,10 @@ fn a_seal_after_a_failed_seal_stands_in_the_room_the_failure_was_in() {
 #[test]
 fn an_open_that_refuses_zeroes_no_room_of_the_data_file() {
     let d = scratch("room-refused");
+    // The flush is what seals, under the fault.
     let opts = one(Options {
         sync: SyncPolicy::Always,
+        seal_bytes: 1 << 20,
         ..base()
     });
     let s = cutfs::watch(&[&d]);
