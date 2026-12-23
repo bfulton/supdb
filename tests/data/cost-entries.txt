@@ -52,6 +52,7 @@ Reader::form_bounds	-	a test seam or a counter: reads or sets the store's bookke
 Reader::window_resumes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::canonical_forms	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::stats	-	the store's counts read at no key, entry, block or step of an operation, for the suite's counters between passes and for the tests
+Db::drop_loose_wal_files	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::stats	-	the writer's handle on those counts, with the store's own beside them
 Reader::published_form_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::debug_key	-	a debug accessor naming a key's sources, for a failing test

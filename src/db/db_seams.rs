@@ -1791,9 +1791,8 @@ impl Db {
     /// a log file this life is at least what its last recorded sync
     /// covered, and a header rewritten after its file's last sync may be
     /// lost (`wal_syncs_traced`). A trace begins with the fdatasyncs the
-    /// open made of the log: of each file it replayed, where the policy
-    /// has it sync them or it took a run, and of the live file where it
-    /// cut a torn tail off it.
+    /// open made of the log: of each file it replayed, and of the live
+    /// file where it cut a torn tail off it.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trace_wal_syncs(&mut self, on: bool) {
@@ -1886,6 +1885,15 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_loose_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
+    }
+
+    /// A test's: the store keeps no handle of a log file a rotation left
+    /// loose, as where the process had no descriptor left to keep one by
+    /// (`rotate_wal_as`), so the next sync by policy opens it by its name.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn drop_loose_wal_files(&mut self) {
+        self.loose_wal_files.clear();
     }
 
     /// A test's: under a cipher, the record at `record` (from 0) among the

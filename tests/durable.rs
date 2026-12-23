@@ -5662,9 +5662,9 @@ fn a_lost_first_sector_over_a_commit_split_by_a_page_is_set_aside() {
 /// A log file left under the header of its last life, which a crash at the
 /// rotation that recycled it leaves (`Options::recycle_wal`): it holds
 /// nothing of its own, and says of the file before it what that life's
-/// said. The open begins it again saying what it found, that nothing synced
-/// the file before it, so a power cut that keeps the commits after and
-/// loses that file's tail reads as the log ending there.
+/// said. The open begins it again saying what it did, that it synced the
+/// file before it: a power cut that takes the commits after leaves the ones
+/// the open replayed, and a file before it that lost them is refused.
 #[test]
 fn a_log_file_under_its_last_lifes_header_is_begun_again() {
     let opts = Options {
@@ -5696,14 +5696,30 @@ fn a_log_file_under_its_last_lifes_header_is_begun_again() {
         "premise: the commit went to the recycled file"
     );
     db.crash();
-    // The power cut: the first file's frames gone, the second's kept.
-    let first = std::fs::OpenOptions::new()
-        .write(true)
-        .open(d.join("wal-00000000"))
-        .unwrap();
-    first.set_len(24).unwrap();
+    // Damage: the first file's synced frames gone, the second's kept.
+    let cut = |name: &str| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(d.join(name))
+            .unwrap()
+            .set_len(24)
+            .unwrap()
+    };
+    let first = std::fs::read(d.join("wal-00000000")).unwrap();
+    cut("wal-00000000");
+    let e = Db::open(&d, opts.clone())
+        .err()
+        .expect("a synced commit is gone");
+    assert!(e.to_string().contains("a durable record is missing"), "{e}");
+    std::fs::write(d.join("wal-00000000"), first).unwrap();
+    // The power cut: the second file's frames, which nothing synced, gone.
+    cut("wal-00000001");
     let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("only unsynced commits were lost: {e}"));
-    assert!(whole(&db).is_empty(), "the log ends where the loss begins");
+    reads(&db, "k0", "v0", "synced by the open");
+    assert!(
+        read_vec(&db, b"k1").is_empty(),
+        "the log ends where the loss begins"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -5984,16 +6000,16 @@ fn a_failed_sync_of_a_loose_log_file_leaves_the_live_header_loose_under_a_cipher
 }
 
 /// Three log files, the two older left loose by their rotations, killed and
-/// reopened: the sync after the reopen syncs every older file replay read,
-/// oldest first, before it chains and syncs the live one, and a power cut
-/// that keeps what those syncs covered reads every commit back. A file left
-/// off the list is cut by the power cut, and the loose header after it
-/// ends the log there. Two rotations' worth of frames is a table past the
+/// reopened: the open syncs every file replay read, oldest first, the
+/// `sync` after it has nothing left to do, and a power cut that keeps what
+/// the open's syncs covered reads every commit back. A file left off the
+/// list is cut by the power cut, and the loose header after it ends the log
+/// there. Two rotations' worth of frames is a table past the
 /// seal size, so every seal is held before its landing in both lives: a
 /// landing would retire the older files it covers, and the files asked
 /// for here are the ones the sync has to make durable.
 #[test]
-fn a_sync_after_a_reopen_syncs_every_replayed_older_file_oldest_first() {
+fn an_open_syncs_every_file_it_replayed_oldest_first() {
     let d = scratch("dur-reopen-three");
     let crash = scratch("dur-reopen-three-cut");
     let opts = Options {
@@ -6032,27 +6048,17 @@ fn a_sync_after_a_reopen_syncs_every_replayed_older_file_oldest_first() {
     let mut db = Db::open(&d, opts.clone()).unwrap();
     db.hold_seal_landing(true);
     db.trace_wal_syncs(true);
+    assert!(!db.wal_unsynced(), "nothing left for the sync after it");
     db.sync().unwrap();
     assert_eq!(db.levels(), (0, 0), "nothing landed after the reopen");
     let two = db.wal_syncs_traced();
-    let order: Vec<(String, bool)> = two
+    let order: Vec<_> = two
         .iter()
-        .map(|(p, ev)| {
-            (
-                p.file_name().unwrap().to_string_lossy().into_owned(),
-                ev.is_some(),
-            )
-        })
+        .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     assert_eq!(
-        order,
-        vec![
-            (names[0].clone(), true),
-            (names[1].clone(), true),
-            (names[2].clone(), false),
-            (names[2].clone(), true),
-        ],
-        "the older files synced oldest first, then the live one chained and synced"
+        order, names,
+        "each file once, oldest first, and by the open"
     );
     copy_live(&db, &d, &crash);
     db.hold_seal_landing(false);
@@ -14846,8 +14852,6 @@ fn a_due_commit_beside_a_log_that_owes(
         }
         LogOwes::Reopen => {
             let one = life_one(&d, buffered());
-            // A sync at every commit by count: under `Always` the open
-            // itself syncs what it replayed, and nothing is owed after it.
             let opts = sr_opts(SyncPolicy::EveryN(1), arm);
             let mut db = life_two(&d, opts.clone());
             db.trace_wal_syncs(true);
@@ -14857,13 +14861,20 @@ fn a_due_commit_beside_a_log_that_owes(
             (db, opts, one, logged)
         }
     };
-    assert!(db.wal_unsynced(), "{tag}: the premise, the log owes a sync");
+    // An open syncs what it replayed, and leaves nothing owed.
+    let owed = !matches!(owes, LogOwes::Reopen);
+    assert_eq!(
+        db.wal_unsynced(),
+        owed,
+        "{tag}: the premise, what the log owes"
+    );
     db.hold_seal_durable(true);
     let mut next = 0u32;
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         db.seal().unwrap();
-        assert!(
+        assert_eq!(
             db.wal_unsynced(),
+            owed,
             "{tag}: the premise, the seal synced nothing of the log"
         );
         if fail_log_sync {
@@ -14944,7 +14955,7 @@ fn a_runs_due_commit_syncs_a_log_file_a_rotation_left_loose_before_it() {
 }
 
 #[test]
-fn a_runs_commit_due_after_a_reopen_syncs_the_replayed_log_first() {
+fn a_runs_commit_due_after_a_reopen_stands_on_the_replayed_log() {
     for (tag, arm) in run_arms() {
         a_due_commit_beside_a_log_that_owes(&format!("reopen-{tag}"), arm, LogOwes::Reopen, false);
     }
@@ -15446,31 +15457,13 @@ fn dl_synced_of(db: &Db, files: &[PathBuf]) -> usize {
         .count()
 }
 
-/// The store `Db::open` makes, under a policy that syncs at every commit
-/// by count, of a buffered life that rotated its log by size and was
-/// killed: the older file loose, its frames replayed and unsynced, since
-/// an open under such a policy syncs nothing it only replays (under
-/// `Always` it syncs them, and no file is loose after it). Returns the
-/// store, its options, life one's syncs and the keys life one committed.
-fn dl_reopened_loose(d: &Path) -> (Db, Options, Traced, Vec<Vec<u8>>) {
-    dl_reopened_loose_with(
-        d,
-        SegmentOptions::default().write_piece,
-        SyncPolicy::EveryN(1),
-    )
-}
-
-/// `dl_reopened_loose`, the segments' write piece `piece` bytes and the
-/// second life under `sync`, where `EveryN(k)` names the commit of the
-/// second life that is first due, its k-th: the open counts the commits
-/// it replayed with the ones written after it, so past one the store's
-/// own policy is `EveryN` of k and the commits life one left in the log.
-/// `EveryN(1)` is a sync at every commit under either count.
-fn dl_reopened_loose_with(
-    d: &Path,
-    piece: usize,
-    sync: SyncPolicy,
-) -> (Db, Options, Traced, Vec<Vec<u8>>) {
+/// A store whose log rotated by size with its commits unsynced: the older
+/// file loose and held by no handle, so a sync opens it, and the `due`-th commit after the rotation the first its
+/// policy syncs. The policy is `EveryN` of the commits a rotation takes,
+/// counted on a store of the same writes, and `due`. The segments' write
+/// piece is `piece` bytes. Returns the store, its options and the keys
+/// committed.
+fn dl_rotated_loose(d: &Path, piece: usize, due: u32) -> (Db, Options, Vec<Vec<u8>>) {
     let shape = |sync| Options {
         sync,
         seal_rotates_wal: false,
@@ -15482,44 +15475,47 @@ fn dl_reopened_loose_with(
         ..sr_opts(SyncPolicy::Always, base())
     };
     let val = "x".repeat(100);
-    let mut db = Db::create(&made(d), shape(buffered().sync)).unwrap();
+    let put_until_rotated = |db: &mut Db| {
+        let mut i = 0u32;
+        while db.seal_waits().wal_rotations == 0 {
+            put_commit(db, &format!("a{i:07}"), &val).unwrap();
+            i += 1;
+            assert!(i < 10_000, "the log never rotated");
+        }
+        i
+    };
+    let probe = d.with_extension("probe");
+    let n = put_until_rotated(&mut Db::create(&probe, shape(buffered().sync)).unwrap());
+    let _ = std::fs::remove_dir_all(&probe);
+    let opts = shape(SyncPolicy::EveryN(n + due));
+    let mut db = Db::create(d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
-    let mut i = 0u32;
-    while db.seal_waits().wal_rotations == 0 {
-        put_commit(&mut db, &format!("a{i:07}"), &val).unwrap();
-        i += 1;
-        assert!(i < 10_000, "life one: the log never rotated");
-    }
+    assert_eq!(
+        put_until_rotated(&mut db),
+        n,
+        "the same writes rotate alike"
+    );
     assert!(
         db.seal_waits().rotated_unsynced > 0,
-        "life one: the premise, a loose rotation"
+        "the premise, a loose rotation"
     );
-    assert_eq!(db.levels(), (0, 0), "life one: the premise, nothing sealed");
-    let one = db.wal_syncs_traced();
-    killed(db, d);
-    let opts = shape(match sync {
-        SyncPolicy::EveryN(k) if k > 1 => SyncPolicy::EveryN(k + i),
-        other => other,
-    });
-    let mut db = Db::open(d, opts.clone()).unwrap();
-    db.trace_wal_syncs(true);
-    let logged = (0..i).map(|i| format!("a{i:07}").into_bytes()).collect();
-    (db, opts, one, logged)
+    assert_eq!(db.levels(), (0, 0), "the premise, nothing sealed");
+    db.drop_loose_wal_files();
+    let logged = (0..n).map(|i| format!("a{i:07}").into_bytes()).collect();
+    (db, opts, logged)
 }
 
-/// Under a sync at every commit after a reopen of a buffered life whose
-/// log rotated, a run's first commit is due and syncs the log first; where
-/// that sync
-/// cannot open the loose file -- an error of the open, which nothing keeps
+/// Behind a log that rotated with its commits unsynced, a run's first
+/// commit is due and syncs the log first; where that sync cannot open the loose file -- an error of the open, which nothing keeps
 /// -- the commit answers it with nothing of the run synced and its batch
-/// dropped, the run gone with it; the next batch in order commits, its
-/// due commit syncing the log first, and a power cut after it keeps every
+/// dropped, the run gone with it; the next batch in order commits, a
+/// sync acknowledges it, the log first, and a power cut after it keeps every
 /// key of that batch and of the log before it and none of the dropped one.
 #[test]
-fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_after_a_reopen_drops_its_batch() {
+fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_drops_its_batch() {
     let d = scratch("dur-duelog-unopened-always");
     let crash = scratch("dur-duelog-unopened-always-crash");
-    let (mut db, opts, one, logged) = dl_reopened_loose(&d);
+    let (mut db, opts, logged) = dl_rotated_loose(&d, SegmentOptions::default().write_piece, 1);
     let loose = dl_closed_logs(&d, &db);
     assert!(!loose.is_empty(), "the premise, a closed log file");
     assert!(db.wal_unsynced(), "the premise, the log owes a sync");
@@ -15557,11 +15553,13 @@ fn a_runs_due_commit_whose_log_sync_could_not_open_a_loose_file_after_a_reopen_d
             .unwrap_or_else(|e| panic!("a commit of nothing after: {e}"));
         sr_commits_answer(&mut db, 10, 20)
             .unwrap_or_else(|e| panic!("the next batch in order: {e}"));
+        db.sync()
+            .unwrap_or_else(|e| panic!("a sync acknowledges it: {e}"));
         assert!(
             dl_synced_of(&db, &loose) > 0,
-            "the next due commit synced its batch and not the loose file before it"
+            "the next sync left the loose file before it"
         );
-        dl_power_cut(&db, &d, &crash, &[&one]);
+        dl_power_cut(&db, &d, &crash, &[]);
     }));
     db.hold_seal_durable(false);
     if let Err(p) = caught {
@@ -15633,13 +15631,13 @@ const DW_PIECE: u64 = 4096;
 /// none since the batch was written, every byte of it: the bytes a twin
 /// store that made the same commits and no failure holds. The open reads
 /// every acknowledged batch and nothing of the dropped one.
-fn dw_whole_batch_cut(tag: &str, sync: SyncPolicy, before: u32) {
+fn dw_whole_batch_cut(tag: &str, due: u32, before: u32) {
     let d = scratch(&format!("dur-dw-{tag}"));
     let crash = scratch(&format!("dur-dw-{tag}-crash"));
     let to = before * 10;
     let twin = |pad: usize, n: &str| {
         let t = scratch(&format!("dur-dw-{tag}-twin-{n}"));
-        let (mut db, _, _, _) = dl_reopened_loose_with(&t, DW_PIECE as usize, sync);
+        let (mut db, _, _) = dl_rotated_loose(&t, DW_PIECE as usize, due);
         db.hold_seal_durable(true);
         db.seal().unwrap();
         if to > 0 {
@@ -15661,7 +15659,7 @@ fn dw_whole_batch_cut(tag: &str, sync: SyncPolicy, before: u32) {
         0,
         "{tag}: the premise, the batch and its marker end on a write piece's boundary"
     );
-    let (mut db, opts, one, logged) = dl_reopened_loose_with(&d, DW_PIECE as usize, sync);
+    let (mut db, opts, logged) = dl_rotated_loose(&d, DW_PIECE as usize, due);
     let loose = dl_closed_logs(&d, &db);
     assert!(!loose.is_empty(), "{tag}: the premise, a closed log file");
     // The trace is kept by the path the store was given, not the
@@ -15714,7 +15712,7 @@ fn dw_whole_batch_cut(tag: &str, sync: SyncPolicy, before: u32) {
             .map(|(_, len)| len)
             .next_back();
         let _ = Db::trace_dir_io(&real_d, false);
-        dl_power_cut(&db, &d, &crash, &[&one]);
+        dl_power_cut(&db, &d, &crash, &[]);
         let held = match synced {
             Some(len) => {
                 let now = std::fs::read(d.join(&name)).unwrap_or_default();
@@ -15762,12 +15760,12 @@ fn dw_whole_batch_cut(tag: &str, sync: SyncPolicy, before: u32) {
 
 #[test]
 fn a_runs_first_batch_on_the_file_whole_is_cut_before_its_name_goes() {
-    dw_whole_batch_cut("first", SyncPolicy::EveryN(1), 0);
+    dw_whole_batch_cut("first", 1, 0);
 }
 
 #[test]
 fn a_runs_batch_on_the_file_whole_is_cut_back_behind_a_sync() {
-    dw_whole_batch_cut("later", SyncPolicy::EveryN(3), 2);
+    dw_whole_batch_cut("later", 3, 2);
 }
 
 /// Run A, under `EveryN`, closed into a seal by `Db::seal` before any
@@ -17938,7 +17936,7 @@ fn a_changed_bit_in_a_logs_first_bytes_loses_no_commit() {
 }
 
 /// Lives of one commit and of several, each left without a close: damage to
-/// any commit but the store's last is refused at the open.
+/// any commit but the store's last is refused at the open, whatever the policy.
 /// The first page header a life writes names every commit its open replayed
 /// and synced; it named what the headers before it did, so a store of one
 /// commit a life had no commit named, and one bit in the first record
@@ -17946,23 +17944,29 @@ fn a_changed_bit_in_a_logs_first_bytes_loses_no_commit() {
 #[test]
 fn a_commit_of_a_life_with_no_close_is_named_by_the_life_after() {
     use common::MidLife::*;
-    let opts = |recycle_wal: bool, one_file: bool| Options {
-        sync: SyncPolicy::Always,
-        direct_ingest: false,
-        seal_rotates_wal: true,
-        recycle_wal,
-        one_file,
-        ..base()
-    };
-    let files = || opts(false, false);
-    let one = || opts(false, true);
-    let recycled = || opts(true, false);
-    common::lives_in_a_log("lives-drop", &files, (30, 1), false, Commits);
-    common::lives_in_a_log("lives-kill", &files, (30, 1), true, Commits);
-    common::lives_in_a_log("lives-one", &one, (10, 1), true, Commits);
-    common::lives_in_a_log("lives-rotated", &files, (10, 1), true, Rotates);
-    common::lives_in_a_log("lives-recycled", &recycled, (10, 1), true, Recycles);
-    common::lives_in_a_log("lives-longer", &files, (4, 4), false, Commits);
+    for sync in [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(1000),
+        SyncPolicy::Explicit,
+    ] {
+        let opts = |recycle_wal: bool, one_file: bool| Options {
+            sync,
+            direct_ingest: false,
+            seal_rotates_wal: true,
+            recycle_wal,
+            one_file,
+            ..base()
+        };
+        let files = || opts(false, false);
+        let one = || opts(false, true);
+        let recycled = || opts(true, false);
+        common::lives_in_a_log("lives-drop", &files, (30, 1), false, Commits);
+        common::lives_in_a_log("lives-kill", &files, (30, 1), true, Commits);
+        common::lives_in_a_log("lives-one", &one, (10, 1), true, Commits);
+        common::lives_in_a_log("lives-rotated", &files, (10, 1), true, Rotates);
+        common::lives_in_a_log("lives-recycled", &recycled, (10, 1), true, Recycles);
+        common::lives_in_a_log("lives-longer", &files, (4, 4), false, Commits);
+    }
 }
 
 /// The pause a live store's copy is taken under (`copy_live`): while the
@@ -19029,8 +19033,22 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             copy_files(&killed_at, &d);
             let _ = std::fs::remove_dir_all(&killed_at);
             db = Db::open(&d, opts.clone()).unwrap();
+            // The open made what it replayed durable: a moment of its own,
+            // every commit before it behind a sync.
             db.trace_wal_syncs(true);
+            assert!(
+                !db.wal_syncs_traced().is_empty(),
+                "{tag}: premise: the open synced the log"
+            );
             watch_slots(&mut db);
+            ack = i;
+            let (files, t, io) = moment(&db, &life_before, true);
+            snaps.push(files);
+            traces.push(t);
+            ios.push(io);
+            settled.push(!db.in_flight().0);
+            acked.push(ack);
+            kinds.push((CutMoment::Window, i));
         }
         let published = db.seal_waits().publishes;
         db.hold_seal_landing(true);
@@ -19041,15 +19059,9 @@ fn cut_matrix(tag: &str, base: Options, policy: CutPolicy, landing: CutLanding, 
             landing == CutLanding::Inside && park.is_some();
         let log_syncs = db.wal_syncs_traced().len();
         put_batch(&mut db, b, n);
-        // `EveryN` counts the commits since its last sync, the kill
-        // between them or not: the commits behind no sync, this one with
-        // them. The store's own count is of every commit its open
-        // replayed from a file it did not sync, the synced ones too, so
-        // after the kill its first sync can come sooner than this count
-        // says, and its cadence runs from there. The two agree here
-        // because the kill leaves k - 1 commits unsynced, which makes the
-        // first commit after it due by either count: the premise, held
-        // step by step to the log's syncs the store made.
+        // `EveryN` counts the commits since its last sync, an open's sync of
+        // what it replayed among them: held step by step to the log's syncs
+        // the store made.
         let since_ack = (i + 1 - ack) as u32;
         if let CutPolicy::EveryN(k) = policy {
             let synced = db.wal_syncs_traced()[log_syncs..]

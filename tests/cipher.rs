@@ -6650,7 +6650,7 @@ fn a_mark_stands_over_a_reopen_and_a_sync_after_it() {
 }
 
 /// Lives of one commit and of several, each left without a close: damage to
-/// any commit but the store's last is refused at the open,
+/// any commit but the store's last is refused at the open, whatever the policy,
 /// under a cipher as in the clear.
 /// The first page header a life writes names every commit its open replayed
 /// and synced; it named what the headers before it did, so a store of one
@@ -6659,23 +6659,29 @@ fn a_mark_stands_over_a_reopen_and_a_sync_after_it() {
 #[test]
 fn a_sealed_commit_of_a_life_with_no_close_is_named_by_the_life_after() {
     use common::MidLife::*;
-    let opts = |recycle_wal: bool, one_file: bool| Options {
-        sync: supdb::SyncPolicy::Always,
-        direct_ingest: false,
-        seal_rotates_wal: true,
-        recycle_wal,
-        one_file,
-        ..under(56)
-    };
-    let files = || opts(false, false);
-    let one = || opts(false, true);
-    let recycled = || opts(true, false);
-    common::lives_in_a_log("sealed-lives-drop", &files, (30, 1), false, Commits);
-    common::lives_in_a_log("sealed-lives-kill", &files, (30, 1), true, Commits);
-    common::lives_in_a_log("sealed-lives-one", &one, (10, 1), true, Commits);
-    common::lives_in_a_log("sealed-lives-rotated", &files, (10, 1), true, Rotates);
-    common::lives_in_a_log("sealed-lives-recycled", &recycled, (10, 1), true, Recycles);
-    common::lives_in_a_log("sealed-lives-longer", &files, (4, 4), false, Commits);
+    for sync in [
+        supdb::SyncPolicy::Always,
+        supdb::SyncPolicy::EveryN(1000),
+        supdb::SyncPolicy::Explicit,
+    ] {
+        let opts = |recycle_wal: bool, one_file: bool| Options {
+            sync,
+            direct_ingest: false,
+            seal_rotates_wal: true,
+            recycle_wal,
+            one_file,
+            ..under(56)
+        };
+        let files = || opts(false, false);
+        let one = || opts(false, true);
+        let recycled = || opts(true, false);
+        common::lives_in_a_log("sealed-lives-drop", &files, (30, 1), false, Commits);
+        common::lives_in_a_log("sealed-lives-kill", &files, (30, 1), true, Commits);
+        common::lives_in_a_log("sealed-lives-one", &one, (10, 1), true, Commits);
+        common::lives_in_a_log("sealed-lives-rotated", &files, (10, 1), true, Rotates);
+        common::lives_in_a_log("sealed-lives-recycled", &recycled, (10, 1), true, Recycles);
+        common::lives_in_a_log("sealed-lives-longer", &files, (4, 4), false, Commits);
+    }
 }
 
 /// What a mark refuses of a copy, and what it does not. The store commits

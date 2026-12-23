@@ -1028,10 +1028,10 @@ impl Db {
     /// run's from its temp name.
     ///
     /// What the open replays from the log is visible from the open on, and
-    /// is not taken as durable: after a process kill it is read out of the
-    /// page cache, where a power cut can still take it, so the first
-    /// `sync` or `flush` after an open that replayed frames makes them
-    /// durable as it would frames committed since. A log file that begins
+    /// durable once the open has returned, under every `SyncPolicy`: after a
+    /// process kill it is read out of the page cache, where a power cut can
+    /// still take it, so the open syncs each log file it replayed a frame
+    /// of, and fails where that sync does. A log file that begins
     /// with a sector of zeroes, the first page of a file no sync ever
     /// covered and a power cut lost, is a log with nothing in it; a header
     /// that is neither a log's nor zeroes over its first sector is refused.
@@ -1464,14 +1464,12 @@ impl Db {
                     .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
                     .is_ok())
             || held.as_ref().is_some_and(|h| h.vault().sweep_due());
-        // An open's sync of what it replays is the policy's: under
-        // `SyncPolicy::Always` a handle reads as committed only what is
-        // durable, so the open returns with what it replayed durable;
-        // under the others a commit is promised by the next sync, flush or
-        // close, and so is what an open replayed after a process's death,
-        // which stays unsynced until then (`loose_wals`).
-        let sync_replays = matches!(opts.sync, SyncPolicy::Always);
-        // The log files the walk below finds frames to apply in.
+        // The log files the walk below finds frames to apply in. An open
+        // makes what it replays durable under every `SyncPolicy`: under
+        // `Always` a handle reads as committed only what is durable, and
+        // under the others the log's page headers name a commit an earlier
+        // life synced only where this one can say so, or damage to it
+        // reads as the log's end.
         let mut replays: Vec<u64> = Vec::new();
         let dry_walked = Db::log_named_past_runs(
             dir,
@@ -1483,7 +1481,7 @@ impl Db {
             acts,
             place,
             expect_seq,
-            sync_replays.then_some(&mut replays),
+            &mut replays,
         )?;
         // What the walk found the replay will apply is made durable here,
         // before the open removes or writes anything: a sync that fails
@@ -2065,34 +2063,32 @@ impl Db {
         // the replay was made to say so (`log_named_past_runs`).
         Wal::behind_mark(from, expect_seq)?;
         // What the replay applied it read back, out of the page cache as
-        // readily as off the device. Under `SyncPolicy::Always` it is made
-        // durable here, each file it applied a frame of and the directory
-        // that names them, before the open rests anything on it and before
-        // it returns: a reader of the store this open returns reads those
-        // commits as committed, and the life after a power cut must too.
+        // readily as off the device. It is made durable here, each file it
+        // applied a frame of and the directory that names them, before the
+        // open rests anything on it and before it returns: a reader of the
+        // store this open returns reads those commits as committed, and the
+        // life after a power cut must too.
         // Nothing where the walk ahead of the replay synced them already,
         // or where nothing was applied; and not the file the log ends in
         // where a torn tail stands behind its last commit, which is cut
         // off below and synced there, once.
-        if sync_replays {
-            let torn = wal_ids
-                .get(live_wal)
-                .copied()
-                .filter(|&id| vault::len(Db::wal_path(dir, id)).is_ok_and(|len| len > valid_len));
-            let replayed: Vec<u64> = wal_ids
-                .iter()
-                .zip(&applied)
-                .filter(|&(&id, &a)| a && Some(id) != torn)
-                .map(|(&id, _)| id)
-                .collect();
-            Wal::sync_replayed(
-                dir,
-                &replayed,
-                &mut log_synced,
-                &mut open_synced,
-                &mut wal_opened,
-            )?;
-        }
+        let torn = wal_ids
+            .get(live_wal)
+            .copied()
+            .filter(|&id| vault::len(Db::wal_path(dir, id)).is_ok_and(|len| len > valid_len));
+        let replayed: Vec<u64> = wal_ids
+            .iter()
+            .zip(&applied)
+            .filter(|&(&id, &a)| a && Some(id) != torn)
+            .map(|(&id, _)| id)
+            .collect();
+        Wal::sync_replayed(
+            dir,
+            &replayed,
+            &mut log_synced,
+            &mut open_synced,
+            &mut wal_opened,
+        )?;
         // The open has decided the store is what it reads: a marker of
         // v0.1.0's layout is written anew as of this one's, before anything
         // is removed and before the store writes a file of this layout's
@@ -2113,16 +2109,6 @@ impl Db {
         // rewritten chained over files a power cut can still cut, and the
         // open after that cut would read the gap as a record lost.
         let unsynced = |i: usize| applied[i] && !log_synced.contains(&wal_ids[i]);
-        // The commits replay read back from files no sync of this open
-        // covered, which `SyncPolicy::EveryN` counts as it counts the
-        // commits this life writes: read back is not synced, so the count
-        // runs across a process's death, and the n-th commit since the
-        // last sync syncs them with its own.
-        let replayed_unsynced = wal_ids
-            .iter()
-            .zip(&replayed_commits)
-            .filter(|&(id, _)| !log_synced.contains(id))
-            .fold(0u32, |n, (_, &c)| n.saturating_add(c));
         let loose_wals: Vec<PathBuf> = (0..live_wal.min(applied.len()))
             .filter(|&i| unsynced(i))
             .map(|i| Db::wal_path(dir, wal_ids[i]))
@@ -2410,6 +2396,16 @@ impl Db {
         // none of its frames, or the open synced it: above, or at its torn
         // tail's cut just now.
         let settled = cut || live_wal >= applied.len() || !unsynced(live_wal);
+        // The commits replay read back from files no sync of this open
+        // covered, which `SyncPolicy::EveryN` counts as it counts the
+        // commits this life writes: read back is not synced. Counted past
+        // the cut, whose sync covers the live file.
+        let replayed_unsynced = wal_ids
+            .iter()
+            .zip(&replayed_commits)
+            .enumerate()
+            .filter(|&(i, (id, _))| !(log_synced.contains(id) || cut && i == live_wal))
+            .fold(0u32, |n, (_, (_, &c))| n.saturating_add(c));
         // And the directory that names the files it replayed and did not
         // sync: a file a killed process rotated into had its name behind
         // no barrier (`rotate_wal`), and the first sync by policy, which

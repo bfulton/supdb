@@ -1233,13 +1233,18 @@ fn logged_batch(db: &mut Db, b: u64) {
     db.commit().unwrap();
 }
 
-/// What an open replays from the log is not thereby synced. A killed
-/// writer leaves its unsynced frames in the page cache, the open reads
-/// them back from there, and they are no nearer the device for it: a
-/// `sync` after the reopen syncs them, in the live file and in the files
-/// before it, where it once found the log "synced" and returned.
+/// What an open replays from the log is not thereby synced: a killed
+/// writer leaves its unsynced frames in the page cache, and the open reads
+/// them back from there. The open syncs them, in the live file and in the
+/// files before it, under a policy that syncs no commit.
 #[test]
-fn a_sync_after_a_reopen_covers_what_the_open_replayed() {
+fn an_open_syncs_what_it_replayed_whatever_the_policy() {
+    // The log files the open says it synced, and `names` reads in order.
+    let logs_synced = |db: &Db| -> Vec<String> {
+        let mut l = db.open_synced_files();
+        l.retain(|n| n.starts_with("wal-"));
+        l
+    };
     let d = scratch("reopen-sync");
     let mut db = Db::create(&d, inline(buffered())).unwrap();
     logged_batch(&mut db, 0);
@@ -1248,15 +1253,10 @@ fn a_sync_after_a_reopen_covers_what_the_open_replayed() {
     assert!(synced < written, "the policy synced the batch");
     db.crash();
 
-    let mut db = Db::open(&d, inline(buffered())).unwrap();
+    let db = Db::open(&d, inline(buffered())).unwrap();
     let (_, synced, written) = db.wal_durable();
-    assert!(
-        synced < written,
-        "the open counted the frames it replayed as synced, {synced} of {written}"
-    );
-    db.sync().unwrap();
-    let (_, synced, written) = db.wal_durable();
-    assert_eq!(synced, written, "`sync` left replayed frames unsynced");
+    assert_eq!(synced, written, "the open left replayed frames unsynced");
+    assert_eq!(logs_synced(&db), names(&d, "wal-"), "by its own sync");
     db.crash();
     let _ = std::fs::remove_dir_all(&d);
 
@@ -1276,12 +1276,13 @@ fn a_sync_after_a_reopen_covers_what_the_open_replayed() {
 
     let mut db = Db::open(&d, inline(buffered())).unwrap();
     assert!(names(&d, "wal-").len() >= 2, "{:?}", names(&d, "wal-"));
-    let before = db.seal_waits().loose_synced;
-    db.sync().unwrap();
-    assert!(
-        db.seal_waits().loose_synced > before,
-        "`sync` after a reopen left the log's older files as the writer before left them"
+    assert_eq!(
+        logs_synced(&db),
+        names(&d, "wal-"),
+        "every file it replayed"
     );
+    db.sync().unwrap();
+    assert_eq!(db.seal_waits().loose_synced, 0, "none left to a sync");
     for k in 0..=b {
         assert_eq!(
             values(&db, &key((1_000 - k) * BATCH)),
@@ -2010,18 +2011,16 @@ fn a_run_copied_under_another_runs_name_is_refused_by_name() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A run says everything before it was synced only where it was. Two
-/// states a writer reaches with nothing in its lists and something
-/// unsynced all the same: frames a reopen replayed, which a killed writer
-/// left in the page cache, and a run a failed drain closed. A run begun
-/// over the first says nothing, and a crash that takes the unsynced tail
-/// before it takes the run with it and no more: the store opens. Over the
-/// second none begins, since the failure is kept and every commit after it
+/// A run says everything before it was synced only where it was. Over
+/// frames a reopen replayed, which the open synced, a run says so, and a
+/// store that lost them is refused by the run's word. Over a run a failed
+/// drain closed, unsynced and in none of the writer's lists, none begins,
+/// since the failure is kept and every commit after it
 /// refused, and a crash that takes the closed run's tail opens to a prefix
 /// of what stood before it.
 #[test]
 fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
-    // Frames replayed at a reopen, never synced; a seal; a run.
+    // Frames replayed at a reopen; a seal; a run.
     let d = scratch("unchained-reopen");
     let mut db = Db::create(&d, inline(buffered())).unwrap();
     logged_batch(&mut db, 0);
@@ -2035,8 +2034,8 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
     db.commit().unwrap();
     assert_eq!(db.runs_unsynced().0, Some(true), "the batch opened no run");
     db.crash();
-    // The crash a machine makes of it: the log's frames gone, both of its
-    // file's headers kept, the run's file whole.
+    // The log's frames lost, both of its file's headers kept, the run's
+    // file whole.
     for w in names(&d, "wal-") {
         std::fs::OpenOptions::new()
             .write(true)
@@ -2045,13 +2044,16 @@ fn a_run_begun_over_something_unsynced_does_not_say_otherwise() {
             .set_len(8 + 16)
             .unwrap();
     }
-    let db = match Db::open(&d, inline(buffered())) {
-        Ok(db) => db,
-        Err(e) => panic!("a run begun over unsynced frames said they were synced: {e}"),
-    };
-    assert!(values(&db, &key(2_000 * BATCH)).is_empty());
-    assert!(values(&db, &key(1_000 * BATCH)).is_empty());
-    drop(db);
+    let e = Db::open(&d, inline(buffered()))
+        .err()
+        .expect("the frames the open synced are gone")
+        .to_string();
+    assert!(
+        e.contains(
+            "a run of ordered ingest that began at 2001 says everything before it was synced"
+        ),
+        "{e}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 
     // A drain that fails at its landing, its run unsynced.

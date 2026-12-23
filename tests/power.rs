@@ -4449,17 +4449,14 @@ fn log_and_dir_syncs(trail: &[String], d: &Path) -> (usize, usize) {
     (logs, dirs)
 }
 
-/// What an open syncs of the log, and what the first sync by policy after
-/// it does, counted at the libc call and read beside the open's own record
-/// (`Db::open_synced_files`). After a close, which left nothing to replay:
-/// nothing. After a kill that left commits in the log and nothing else for
-/// the open to act on: under `SyncPolicy::Always` each log file the open
-/// replayed a frame of and the directory, at the open; under a policy
-/// that promises a commit at a sync, nothing at the open, each replayed
-/// file and the directory once at the first `sync`, and nothing at the
-/// second.
+/// What an open syncs of the log, counted at the libc call and read beside
+/// the open's own record (`Db::open_synced_files`). After a close, which
+/// left nothing to replay: nothing. After a kill that left commits in the
+/// log and nothing else for the open to act on, under every policy: each
+/// log file the open replayed a frame of and the directory, and nothing at
+/// the first `sync` after it.
 #[test]
-fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_not() {
+fn an_open_syncs_what_it_replays_under_every_policy() {
     for (name, made) in [
         ("open-syncs-log", no_runs(every(u32::MAX))),
         ("open-syncs-held", no_runs(spilling(held()))),
@@ -4520,33 +4517,15 @@ fn an_open_syncs_what_it_replays_where_its_policy_does_and_the_first_sync_where_
             );
             println!("{name}: after a kill, the open: {logs} of the log, {dirs} of the directory, {said} said");
             assert_eq!(logs, said, "{name}: after a kill, the open's record");
-            if always {
-                assert!(
-                    logs >= 1 && dirs == 1,
-                    "{name}: at the open: {logs}, {dirs}"
-                );
-                // And nothing is owed after it.
-                let from = s.trail().len();
-                db.sync().unwrap();
-                let owed = log_and_dir_syncs(&s.trail().split_off(from), &d);
-                assert_eq!(owed, (0, 0), "{name}: a sync after the open");
-            } else {
-                assert_eq!((logs, dirs), (0, 0), "{name}: at the open");
-                let sync = |db: &mut Db| {
-                    let from = s.trail().len();
-                    db.sync().unwrap();
-                    log_and_dir_syncs(&s.trail().split_off(from), &d)
-                };
-                let (logs, dirs) = sync(&mut db);
-                println!("{name}: the first sync: {logs} of the log, {dirs} of the directory");
-                assert!(
-                    logs >= 1 && dirs == 1,
-                    "{name}: the first sync: {logs}, {dirs}"
-                );
-                let (logs, dirs) = sync(&mut db);
-                println!("{name}: the second sync: {logs} of the log, {dirs} of the directory");
-                assert_eq!((logs, dirs), (0, 0), "{name}: the second sync");
-            }
+            assert!(
+                logs >= 1 && dirs == 1,
+                "{name}: at the open: {logs}, {dirs}"
+            );
+            // And nothing is owed after it.
+            let from = s.trail().len();
+            db.sync().unwrap();
+            let owed = log_and_dir_syncs(&s.trail().split_off(from), &d);
+            assert_eq!(owed, (0, 0), "{name}: a sync after the open");
             drop(db);
             drop(s);
             let _ = std::fs::remove_dir_all(&d);
@@ -6183,15 +6162,13 @@ fn lives_cut(name: &str, n: u32, lives: &[usize], ordered: bool, records: usize)
 }
 
 /// `EveryN(n)` bounds a loss at n batches, and a process's death between
-/// two of the policy's syncs does not move the bound: the commits an open
-/// replays out of the page cache are counted with the ones written after
-/// it (`Db::unsynced`), so the n-th commit since the last sync syncs them
-/// all, whichever life each was written in, and a cut at any commit
-/// loses no more than the bound.
+/// two of the policy's syncs does not move the bound: an open syncs the
+/// commits it replays out of the page cache, so a cut at any commit loses
+/// only commits of the life it is in, and no more than the bound.
 ///
 /// Every history is cut after each of its commits. A run of ordered
 /// ingest is the other file a commit can be in: the open that finds one
-/// makes it durable, and the log before it first, and counts nothing.
+/// makes it durable, and the log before it first.
 /// The count is of commits and not of their records: a history whose
 /// commits hold three records each syncs where one of single records
 /// does, and no sooner.
@@ -6232,31 +6209,25 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
             );
             worst = worst.max(got.lost);
             if !ordered {
-                // The premise: an open after a death syncs no file of
-                // the log, so what it replayed is behind no sync but the
-                // policy's.
                 assert_eq!(
-                    got.open_log_syncs, 0,
-                    "{name}: premise: no open synced a file of the log"
+                    got.open_log_syncs,
+                    lives.len() - 1,
+                    "{name}: every open synced the one file of the log"
                 );
                 replaying_opens += lives.len() - 1;
                 // The count, kept here as the store keeps it: an open
-                // counts every commit its log holds, since it cannot
-                // tell which of them a sync of another life covered, and
-                // a commit that brings the count to n syncs and starts
-                // it again. The loss is the commits since the last such
-                // sync, and that sync reaches the file they are in.
-                let (mut count, mut done, mut unsynced) = (0, 0, 0);
+                // starts it again, and so does the commit that brings it
+                // to n. The loss is the commits since the last sync of
+                // either, and that sync reaches the file they are in.
+                let mut unsynced = 0;
                 let mut synced_last = false;
-                for (k, &c) in lives.iter().enumerate() {
-                    if k > 0 {
-                        count = done;
-                    }
+                for &c in &lives {
+                    unsynced = 0;
                     for _ in 0..c {
-                        (count, done, unsynced) = (count + 1, done + 1, unsynced + 1);
-                        synced_last = count >= n;
+                        unsynced += 1;
+                        synced_last = unsynced >= n;
                         if synced_last {
-                            (count, unsynced) = (0, 0);
+                            unsynced = 0;
                         }
                     }
                 }
@@ -6274,11 +6245,11 @@ fn every_n_bounds_a_loss_at_n_batches_across_a_processs_death() {
             }
         }
         // Nothing synced sooner than the policy says: a cut before the
-        // n-th commit loses every commit of the log's.
+        // n-th commit loses every commit of its life's.
+        let longest = full.iter().copied().max().unwrap().min(n - 1);
         assert!(
-            ordered || worst == n - 1,
-            "{name}: the worst loss over the cuts is {worst}, and the policy's is {}",
-            n - 1
+            ordered || worst == longest,
+            "{name}: the worst loss over the cuts is {worst}, and the policy's is {longest}"
         );
         eprintln!(
             "{name}: EveryN({N}), lives {full:?}: the worst loss over {total} cuts is {worst}"

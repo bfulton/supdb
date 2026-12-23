@@ -61,9 +61,9 @@ use super::*;
 /// hold of it. A run's commit writes its batch to the file whatever the
 /// policy; a commit the policy syncs -- every one under `Always`, the due
 /// one under `EveryN` -- syncs whatever was written before the run and
-/// left unsynced first (frames of tables frozen before it or replayed by
-/// the open, a file a rotation left loose, a run that closed with commits
-/// no sync covered) and then the run's file; and a `sync` does the same,
+/// left unsynced first (frames of tables frozen before it, a file a
+/// rotation left loose, a run that closed with commits no sync covered)
+/// and then the run's file; and a `sync` does the same,
 /// whatever the policy. A run in the clear closed under `EveryN` -- by
 /// any write the run cannot take (an `append` of a key at or below its
 /// greatest, of an empty key or one longer than `u16::MAX` bytes, or of a

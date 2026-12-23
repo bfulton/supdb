@@ -946,7 +946,7 @@ impl Db {
         acts: bool,
         place: Option<vault::Place>,
         mark: Option<u64>,
-        mut replays: Option<&mut Vec<u64>>,
+        replays: &mut Vec<u64>,
     ) -> Result<bool> {
         let acted = acts
             || listed.iter().any(|n| {
@@ -964,11 +964,10 @@ impl Db {
         // With no header past the slot, nothing to refuse for a header;
         // and nothing for two histories in the clear, where the replay
         // asks no record of it (`Wal::overlap`). But where the open has
-        // something to remove or to write (`acts`) and syncs what it
-        // replays (`replays`), the walk is made for what it finds the
-        // replay will apply, which is synced before that
-        // (`Wal::sync_replayed`).
-        if named <= sealed && !sealed_floor && !(acts && replays.is_some()) {
+        // something to remove or to write (`acts`), the walk is made for
+        // what it finds the replay will apply (`replays`), which is synced
+        // before that (`Wal::sync_replayed`).
+        if named <= sealed && !sealed_floor && !acts {
             return Ok(false);
         }
         let mut covs: Vec<(u64, u64)> = listed
@@ -1039,9 +1038,7 @@ impl Db {
             )?;
             // As the replay answers it (`applied`).
             if next != at && !e {
-                if let Some(r) = replays.as_deref_mut() {
-                    r.push(id);
-                }
+                replays.push(id);
             }
             at = next;
             if e {
