@@ -839,9 +839,11 @@ impl Db {
     ) -> Result<bool> {
         let mut whole = true;
         // Opened before their pages go, for the open's sync of each
-        // (`sync_pending`), as the log's files are (`drop_pages`).
+        // (`sync_pending`), as the log's files are (`drop_pages`). None
+        // under a cipher: an envelope was synced before a slot named it.
         heard.clear();
-        for name in names {
+        let clear = vault::under(dir).is_none();
+        for name in names.iter().filter(|_| clear) {
             match vault::open(dir.join(name)) {
                 Ok(f) => heard.push((name.clone(), f)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
