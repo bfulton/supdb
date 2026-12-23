@@ -1745,7 +1745,8 @@ pub struct SegmentWriter {
     pub(super) payload: u64,
     pub(super) reserve_off: u64,
     /// Whether a setting the first key's bytes were laid by was changed
-    /// after it (`set_head_reserve`, `set_marks`): the finish's refusal.
+    /// after it (`set_inline_max`, `set_head_reserve`, `set_marks`): the
+    /// finish's refusal.
     pub(super) late: bool,
     /// The sequence number a run of ordered ingest starts at, which its
     /// superblock page says from its first byte on (`run_note`).
@@ -2857,8 +2858,9 @@ impl SegmentWriter {
     /// Store runs up to `bytes` long inline in the index record, and write
     /// the segment records-first so they stream. Zero keeps every run in a
     /// block and the blocks-first layout `Store` writes. Must be set before
-    /// the first key.
+    /// the first key: changed after it, `finish` refuses.
     pub fn set_inline_max(&mut self, bytes: usize) {
+        self.late |= self.mode.is_some() && bytes != self.inline_max;
         self.inline_max = bytes;
     }
 
@@ -3644,8 +3646,8 @@ impl SegmentWriter {
     /// after a rename into place), as a store's seal does for its own.
     ///
     /// Refused with a key still open, with a value given while none was,
-    /// where the head reserve or the marking was changed after the first
-    /// key, and after a call that failed part way through a write; and an
+    /// where the inline limit, the head reserve or the marking was changed
+    /// after the first key, and after a call that failed part way through a write; and an
     /// error after an fdatasync of the file's that failed.
     // Out of line, as it was before the finish returned its checksum row:
     // inlined into a caller that writes keys, it moved that caller's loop
@@ -3819,8 +3821,8 @@ impl SegmentWriter {
         }
         if self.late {
             return Err(misuse(
-                "segment writer: the head reserve or the marking was changed after the first \
-                 key, which was laid by it",
+                "segment writer: the inline limit, the head reserve or the marking was changed \
+                 after the first key, which was laid by it",
             ));
         }
         // Every byte the keys were counted by is on its way to the file and

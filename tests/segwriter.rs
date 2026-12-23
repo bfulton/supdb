@@ -771,29 +771,43 @@ fn a_value_outside_a_key_is_refused_and_no_key_takes_it() {
     }
 }
 
-/// The head reserve and the markers are laid by from the first key on: one
+/// The inline limit, the head reserve and the markers are laid by from the
+/// first key on: one
 /// changed after it leaves the file's offsets another's, and the finish is
 /// refused. Set again to what it was, it changed nothing.
 #[test]
 fn a_setting_changed_after_the_first_key_refuses_the_finish() {
     let dir = common::scratch("late-setting");
-    let make = || {
+    let make = |inline: usize| {
         let mut w = SegmentWriter::create(&dir.join("s.sup"), &opts()).unwrap();
-        w.set_inline_max(256);
+        w.set_inline_max(inline);
         w.set_head_reserve(4096);
         w.put_one(b"k", b"v").unwrap();
         w
     };
     // As it was: nothing changed, and the file reads.
-    let mut w = make();
+    let mut w = make(256);
+    w.set_inline_max(256);
     w.set_head_reserve(4096);
     w.set_marks(false);
     w.finish(1).unwrap();
     assert_eq!(open(&dir.join("s.sup")).count(b"k").unwrap(), 1);
-    for late in ["reserve", "marks"] {
-        let mut w = make();
+    for (late, inline) in [
+        ("reserve", 256),
+        ("marks", 256),
+        ("inline", 0),
+        ("inline", 256),
+    ] {
+        let mut w = make(inline);
         match late {
             "reserve" => w.set_head_reserve(8192),
+            "inline" => {
+                w.set_inline_max(256 - inline);
+                for i in 0..1000 {
+                    w.put_one(format!("l{i:04}").as_bytes(), &[b'v'; 100])
+                        .unwrap();
+                }
+            }
             _ => w.set_marks(true),
         }
         let e = w.finish(1).expect_err(late);
