@@ -818,6 +818,11 @@ impl Reader {
         }
         if (self.state().gen, self.mem().committed_log()) != w.commit {
             bump(&s.zccommit, 1);
+            // No price of a fault is read off reads a commit ran beside, but
+            // what those that faulted waited is what they waited.
+            if flt > 0 {
+                zfile::ZEvents::add(&self.shared.z.commit_waits, busy.saturating_sub(cpu));
+            }
         } else {
             bump(&s.zcfwall, busy);
             bump(&s.zcfcpu, cpu);

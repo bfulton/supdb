@@ -1333,6 +1333,16 @@ pub(super) struct Shared {
     /// until every read that could be walking one has ended, so it is asked
     /// once the list has emptied (`Shared::trim_swept`).
     pub(super) trim_waiting: AtomicUsize,
+    /// The bytes of forms given up since the controller's last step
+    /// (`Maint::z_refilling`); whether the trim asked is one of theirs, and
+    /// whether it has been made and the records are to be asked back into
+    /// its room (`Maint::z_refill_look`).
+    pub(super) room_given: AtomicU64,
+    /// Nanoseconds the reads have waited on faults the block cache's own
+    /// bytes made (`Maint::z_faults_are_the_caches`).
+    pub(super) fault_ns: AtomicU64,
+    pub(super) trim_refills: std::sync::atomic::AtomicBool,
+    pub(super) refill_due: std::sync::atomic::AtomicBool,
     pub(super) trim_thread: std::sync::OnceLock<std::thread::Thread>,
     /// The trim thread in flight, where whoever starts it puts it: the
     /// writer at the open of a store that fits its forms from the start,
@@ -1632,7 +1642,14 @@ pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, s
             }
             // A landing's ask for the room trims whatever is free.
             let room = shared.trim_for_room.swap(false, AtomicOrdering::AcqRel);
+            let refills = shared.trim_refills.swap(false, AtomicOrdering::AcqRel);
             trim_free_memory(shared, if room { 0 } else { stride });
+            if refills {
+                shared.refill_due.store(true, AtomicOrdering::Release);
+                if let Some(t) = shared.maint_thread.get() {
+                    t.unpark();
+                }
+            }
             continue;
         }
         std::thread::park();
@@ -2257,6 +2274,7 @@ impl Shared {
             && self.retired_forms.len() == 0
             && self.trim_waiting.swap(0, AtomicOrdering::Relaxed) > 0
         {
+            self.trim_refills.store(true, AtomicOrdering::Release);
             self.ask_trim();
         }
     }

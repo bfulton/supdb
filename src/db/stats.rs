@@ -492,6 +492,11 @@ pub struct ZCounts {
     pub raw_rewarm_files: u64,
     pub raw_rewarm_bytes: u64,
     pub raw_rewarm_short: u64,
+    /// Trims of forms given up after which the raw files were looked at to
+    /// be asked back (`Maint::z_refill_look`), and the pages of those forms
+    /// whose refaults are still to come (`Maint::z_refilling`).
+    pub refills: u64,
+    pub refill_left: u64,
     /// The settles that asked for the raw form's files and waited for them, and the milliseconds they waited.
     pub raw_settles: u64,
     pub raw_settle_ms: u64,

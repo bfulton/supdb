@@ -15038,6 +15038,168 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
     }
 }
 
+/// Forms over the whole store, kept by the upkeep thread with nothing left
+/// to file: a key in sixteen written, since a store with nothing in its
+/// memtable is walked in its partitions and builds none, then a scan of
+/// the store and a commit after it. The bytes the cache holds.
+#[cfg(target_os = "linux")]
+fn forms_over(db: &mut Db, keys: &[Vec<u8>]) -> u64 {
+    for k in keys.iter().step_by(16) {
+        db.put(k, b"over");
+    }
+    db.commit().unwrap();
+    let mut n = 0usize;
+    db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+    assert!(n >= keys.len());
+    db.put(&keys[0], b"after");
+    db.commit().unwrap();
+    db.settle().unwrap();
+    let held = db.block_cache_bytes() as u64;
+    assert!(held > 0, "forms are kept");
+    held
+}
+
+/// Forms given up leave the page cache the room their copies held, and the
+/// records the copies had pushed out are asked back into it whole: the
+/// writer has waited for the upkeep past what the forms would cost to build
+/// again, a point read has come and no scan, the forms go, their memory is
+/// trimmed, and every raw file put out of the cache before is back with
+/// nothing read. The refaults of the refill, as many as the forms held
+/// pages, are read as that by the controller, and no more of them. With no
+/// room in the group nothing is asked.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_raw_files_come_back_into_the_room_of_forms_given_up() {
+    if !Db::trim_supported() {
+        return;
+    }
+    for room in [1u64 << 30, 0] {
+        let what = format!("refill room {room}");
+        let (dir, mut db, model, inject) = auto_store_with(
+            &format!("auto-refill-{room}"),
+            1 << 30,
+            0.0,
+            FAULT_1MS,
+            |o| {
+                o.zpages_hot_raw = false;
+                o.partition_bytes = Some(400 << 10);
+                o.upkeep = supdb::Upkeep::Background(1);
+                o.forms_trim_bytes = 1;
+            },
+            |_| {},
+        );
+        inject.set_slack(room);
+        let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+        let held = forms_over(&mut db, &keys);
+        advance_tick(&db, std::time::Duration::from_millis(100));
+        let (size, cold) = evict_raw(&dir);
+        assert!(
+            size > 0 && cold * 10 < size,
+            "{what}: the raw files out of the cache: {cold} of {size}"
+        );
+        let before = db.zpage_counts();
+        db.add_upkeep_wait(3_600_000_000_000);
+        assert_eq!(db.count(&keys[0]).unwrap() > 0, true);
+        db.put(&keys[1], b"b");
+        db.commit().unwrap();
+        common::wait_for(&format!("{what}: the refill's look"), || {
+            db.zpage_counts().refills == 1
+        });
+        assert!(db.upkeep_outran(), "{what}: the forms were given up");
+        let c = db.zpage_counts();
+        if room == 0 {
+            assert_eq!(c.raw_rewarm_files, before.raw_rewarm_files, "{what}: {c:?}");
+        } else {
+            common::wait_for(&format!("{what}: the raw files back"), || {
+                raw_resident(&dir).1 * 10 >= size * 9
+            });
+            let c = db.zpage_counts();
+            assert!(
+                c.raw_rewarm_files > before.raw_rewarm_files,
+                "{what}: {c:?}"
+            );
+        }
+        // A tick of refaults short of the pages given up, the ones past
+        // them, and the next: the last is no refill.
+        let pages = held / 4096;
+        assert!(pages > 2, "{what}: {held} bytes of forms");
+        advance_tick(&db, std::time::Duration::from_millis(100));
+        assert!(
+            (1..=pages).contains(&db.zpage_counts().refill_left),
+            "{what}: {} of {pages}",
+            db.zpage_counts().refill_left
+        );
+        inject.set_refault_rate((pages * 20) as f64);
+        advance_tick(&db, std::time::Duration::from_millis(100));
+        assert_eq!(db.zpage_counts().refill_left, 0, "{what}: filled");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Point reads that fault beside a writer, in a store whose records would
+/// fit were the block cache's copies not there, and no scan: what the reads
+/// wait is counted toward giving the cache up, which ends the faults, and
+/// buys no compact form. With no commit the upkeep keeps nothing current
+/// and the writer has no turn to give anything up at, and the same faults
+/// buy the form.
+#[cfg(target_os = "linux")]
+#[test]
+fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
+    for writes in [true, false] {
+        let what = format!("writes {writes}");
+        let (dir, mut db, model, inject) = auto_store_with(
+            &format!("auto-cache-faults-{writes}"),
+            1 << 20,
+            1_000_000.0,
+            FAULT_1MS,
+            |o| o.upkeep = supdb::Upkeep::Background(1),
+            |_| {},
+        );
+        let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+        let r = db.reader().unwrap();
+        let cache = forms_over(&mut db, &keys);
+        let c = db.zpage_counts();
+        let raw = c.model_hash_bytes + c.model_record_bytes;
+        assert!(cache > 0 && raw > 0, "{what}: {cache} beside {raw}");
+        inject.set_budget(raw.saturating_sub(cache / 2));
+        advance_tick(&db, std::time::Duration::from_secs(1));
+        let c = db.zpage_counts();
+        assert_eq!((c.phase, c.gate), (1, 1), "{what}: SUSPECT: {c:?}");
+        let mut at = 0usize;
+        let mut turns = 0;
+        while turns < 100 && !db.upkeep_outran() && db.zpage_counts().phase == 1 {
+            turns += 1;
+            if writes {
+                let passes = db.upkeep_counts()[0];
+                db.put(&keys[0], &[turns as u8]);
+                db.commit().unwrap();
+                common::wait_for(&format!("{what}: the commit filed or given up"), || {
+                    db.upkeep_counts()[0] > passes || db.upkeep_outran()
+                });
+                // Given up, and the faults with it: the seam's would go on.
+                if db.upkeep_outran() {
+                    break;
+                }
+            }
+            reads(&r, &keys, &inject, 640, &mut at, 3);
+            close_window(&db, &r, &keys[0]);
+        }
+        let c = db.zpage_counts();
+        if writes {
+            assert!(db.upkeep_outran(), "{what}: given up in {turns}: {c:?}");
+            assert_eq!((c.phase, c.sel_builds), (1, 0), "{what}: {c:?}");
+            assert_eq!(db.stats().upkeep_abandons_unscanned, 1, "{what}");
+        } else {
+            assert!(c.sel_builds >= 1, "{what}: bought in {turns}: {c:?}");
+            assert!(!db.upkeep_outran(), "{what}");
+        }
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// With the raw form serving -- the store in core, no form installed --
 /// the scans that come back after a stretch without one ask for none of
 /// the raw files the page cache has lost, and a settle asks for them and

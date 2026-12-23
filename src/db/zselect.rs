@@ -1100,6 +1100,12 @@ pub struct Input {
     /// was set, since a build bought under a merge is one the landing
     /// supersedes. The selector as shipped reads nothing of it.
     pub rewriting: bool,
+    /// The interval's refaults are the block cache's doing: records its
+    /// copies keep out while the forms are on the way to standing down, or
+    /// records coming back into the room of forms given up. No evidence is
+    /// taken of the interval, the rent paid up to it is forgiven, and its
+    /// refaults are no pressure.
+    pub refilling: bool,
 }
 
 // ---- what comes back ----------------------------------------------------
@@ -1479,6 +1485,8 @@ pub struct ZSelect {
     excess: f64,
     /// When evidence was last added or the excess last halved.
     excess_anchor: Duration,
+    /// The last step whose refaults were a refill ([`Input::refilling`]).
+    refilled: Option<Duration>,
     last_switch: Option<Duration>,
     /// Whether the first build is bought at SUSPECT on the model's
     /// prediction once the sampler has priced it and the partitions have
@@ -1565,6 +1573,7 @@ impl ZSelect {
             faults_since_suspect: 0,
             excess: 0.0,
             excess_anchor: Duration::ZERO,
+            refilled: None,
             last_switch: None,
             eager: false,
             attach_eager: false,
@@ -1794,6 +1803,11 @@ impl ZSelect {
                 .ops
                 .saturating_add(input.census.scans.ops)
                 >= MIN_EVIDENCE_OPS;
+        if input.refilling {
+            self.refilled = Some(now);
+            self.excess = 0.0;
+            self.share.clear();
+        }
         let tick = self.absorb(input, now);
         if tick {
             self.read_s1(now);
@@ -2007,10 +2021,16 @@ impl ZSelect {
     }
 
     /// The pressure term: the group's refaults are above the threshold at the
-    /// latest reading.
+    /// latest reading, and the second it was taken over held no refill
+    /// ([`Input::refilling`]).
     fn pressure(&self) -> bool {
-        self.model
-            .is_some_and(|m| m.refault_rate > PRESSURE_REFAULTS_PER_S)
+        let refilled = self
+            .refilled
+            .is_some_and(|t| self.now.saturating_sub(t) <= S1_PERIOD);
+        !refilled
+            && self
+                .model
+                .is_some_and(|m| m.refault_rate > PRESSURE_REFAULTS_PER_S)
     }
 
     /// Whether a dwell has passed since the last switch.
@@ -2035,6 +2055,10 @@ impl ZSelect {
     /// for evidence needs: the trailing refault share, and the faults since
     /// SUSPECT where the platform has no refault counter.
     fn evidence(&mut self, census: &Census, now: Duration) -> Evidence {
+        if self.refilled == Some(now) {
+            self.last_evidence = Evidence::default();
+            return self.last_evidence;
+        }
         let faults = census.reads.faults.saturating_add(census.scans.faults);
         self.faults_since_suspect = self.faults_since_suspect.saturating_add(faults);
         self.share.push(
@@ -7325,6 +7349,7 @@ mod tests {
                     footprint: (rng.below(3) == 0).then(|| rng.next() >> rng.below(40)),
                     generation: rng.below(3),
                     rewriting: rng.below(4) == 0,
+                    refilling: rng.below(16) == 0,
                 };
                 let d = sel.step(&input);
                 let r = Rec {
@@ -7688,6 +7713,58 @@ mod tests {
         step += 1;
         let d = hand(&mut sel, step, 1, Some(reading(0.1, false, 1)));
         assert_eq!(d.event, Some(Event::BuildStart));
+    }
+
+    /// One step of reads that fault on 40% of them and refault, under a
+    /// model that reads the store to fit and a group past the pressure line,
+    /// the sampler's price a tenth of a second.
+    fn pressed(sel: &mut ZSelect, step: u64, refilling: bool) -> Decision {
+        sel.step(&Input {
+            now: DT * step as u32,
+            model: step.is_multiple_of(10).then_some(Model {
+                phi_raw: 0.0,
+                phi_z: Some(0.0),
+                phi_z_scan: Some(0.0),
+                refault_rate: 100.0 * PRESSURE_REFAULTS_PER_S,
+                budget: 870_000_000,
+            }),
+            census: Census {
+                reads: Window {
+                    ops: 5000,
+                    faults: 2000,
+                },
+                refaults: Some(2000),
+                ..Census::default()
+            },
+            sampler: Some(reading(0.1, false, 0)),
+            refilling,
+            ..Input::default()
+        })
+    }
+
+    #[test]
+    fn a_refill_of_room_given_up_pays_no_rent_and_is_no_pressure() {
+        // Pressure alone, against a model that says the store fits, buys.
+        let bought = |refill: std::ops::Range<u64>| {
+            let mut sel = ZSelect::new();
+            (1..=200).find(|&step| {
+                let d = pressed(&mut sel, step, refill.contains(&step));
+                if refill.contains(&step) {
+                    assert_eq!(sel.excess(), 0.0, "step {step}");
+                    assert!(!sel.pressure(), "step {step}");
+                }
+                d.event == Some(Event::BuildStart)
+            })
+        };
+        let alone = bought(0..0).expect("the pressure buys");
+        // A refill from the start keeps it in FITS and buys nothing.
+        assert_eq!(bought(1..201), None);
+        // One that begins the step before the buy forgives the rent paid by
+        // then, and refaults that go on past it buy as they did, no sooner
+        // than a second on.
+        let after = bought(alone - 1..alone + 20).expect("a loss that goes on buys");
+        assert!(after >= alone + 20 + 10, "{alone} {after}");
+        assert!(after <= alone + 20 + 40, "{alone} {after}");
     }
 
     #[test]

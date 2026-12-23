@@ -494,9 +494,13 @@ impl Reader {
     pub(super) fn give_up_blocks(&self, why: usize) {
         let bytes = self.fs().cache_bytes.get();
         self.drop_blocks_for(why);
+        self.shared.cache_seen.store(0, AtomicOrdering::Relaxed);
         let stride = self.opts.forms_trim_bytes;
         if stride > 0 && bytes >= stride {
             start_trimmer(&self.shared, &self.opts);
+            self.shared
+                .room_given
+                .fetch_add(bytes as u64, AtomicOrdering::Relaxed);
             self.shared
                 .trim_waiting
                 .fetch_add(bytes, AtomicOrdering::Relaxed);

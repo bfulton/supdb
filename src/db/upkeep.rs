@@ -1286,20 +1286,25 @@ pub(super) struct Unscanned {
     /// reads made.
     since: Option<std::time::Instant>,
     held: u64,
+    /// `Shared::fault_ns` then.
+    faulted: u64,
     points: u64,
     /// The forms asked for since: nothing more to ask until a scan.
     asked: bool,
 }
 
-/// Whether keeping the forms of `blocks` blocks current has cost the
-/// writer more than it can save: it has waited `held` nanoseconds for the
-/// filing since the last scan, which is what building every form again
-/// would take, and that wait is a share of the `wall` nanoseconds gone by
-/// that the writer would notice (`UNSCANNED_SHARE`). Up to there the forms
-/// are a bet on the next scan; past it, the scan that comes builds what it
-/// walks for less than the wait has cost already.
-pub(super) fn unscanned_costs(held: u64, blocks: u64, wall: u64) -> bool {
-    held >= blocks.saturating_mul(FORM_BUILD_NS) && held >= wall / UNSCANNED_SHARE
+/// Whether keeping the forms of `blocks` blocks current has cost more than
+/// it can save. Since the last scan the writer has waited `held`
+/// nanoseconds for the filing and the reads `faulted` on records the forms'
+/// memory keeps out, together what building every form again would take;
+/// and the wait is one somebody notices: a share of the `wall` nanoseconds
+/// gone by (`UNSCANNED_SHARE`), or the faults alone past the building. Up
+/// to there the forms are a bet on the next scan; past it, the scan that
+/// comes builds what it walks for less than the wait has cost already.
+pub(super) fn unscanned_costs(held: u64, faulted: u64, blocks: u64, wall: u64) -> bool {
+    let building = blocks.saturating_mul(FORM_BUILD_NS);
+    let waited = held.saturating_add(faulted);
+    waited >= building && (waited >= wall / UNSCANNED_SHARE || faulted >= building)
 }
 
 /// Whether reads are around: a scan over the store in its life, and no
@@ -1466,8 +1471,8 @@ impl Db {
 
     /// Whether the forms stand down for want of a scan: point reads have
     /// come since the last one, so the store is read and not by scans, and
-    /// keeping the forms current has cost the writer more than building
-    /// them again would (`unscanned_costs`). The thread is asked to give
+    /// keeping the forms current has cost the writer and those reads more
+    /// than building them again would (`unscanned_costs`). The thread is asked to give
     /// them up as a publish that outran it asks (`Db::ask_abandon`), at the
     /// store's scan count, and files nothing until a scan moves it. A
     /// stretch with no read at all keeps them: a burst's scans come after
@@ -1480,6 +1485,7 @@ impl Db {
     pub(super) fn unscanned_look(&mut self, keys: usize) -> bool {
         let scans = self.shared.scans_all();
         let held = self.shared.upkeep.hold_ns.load(AtomicOrdering::Relaxed);
+        let faulted = self.shared.fault_ns.load(AtomicOrdering::Relaxed);
         let points =
             || self.shared.mode_points.load(AtomicOrdering::Relaxed) + self.mode_note.points.get();
         let u = &self.unscanned;
@@ -1488,6 +1494,7 @@ impl Db {
                 scans,
                 since: Some(std::time::Instant::now()),
                 held,
+                faulted,
                 points: points(),
                 asked: false,
             };
@@ -1496,11 +1503,14 @@ impl Db {
         if u.asked {
             return true;
         }
-        let waited = held.saturating_sub(u.held);
+        let (held, faulted) = (
+            held.saturating_sub(u.held),
+            faulted.saturating_sub(u.faulted),
+        );
         let blocks = keys.div_ceil(CACHE_BLOCK) as u64;
-        if !unscanned_costs(waited, blocks, 0)
+        if !unscanned_costs(held, faulted, blocks, 0)
             || points() == u.points
-            || !unscanned_costs(waited, blocks, since.elapsed().as_nanos() as u64)
+            || !unscanned_costs(held, faulted, blocks, since.elapsed().as_nanos() as u64)
         {
             return false;
         }
@@ -2690,22 +2700,35 @@ mod unscanned_tests {
     #[test]
     fn the_wait_is_held_to_the_building_and_to_the_writers_time() {
         let building = 1_000 * FORM_BUILD_NS;
-        assert!(unscanned_costs(building, 1_000, building));
-        assert!(!unscanned_costs(building - 1, 1_000, building));
-        assert!(unscanned_costs(building, 1_000, building * UNSCANNED_SHARE));
-        assert!(!unscanned_costs(
-            building,
-            1_000,
-            (building + 1) * UNSCANNED_SHARE
-        ));
-        assert!(unscanned_costs(u64::MAX, 1_000, u64::MAX));
-        assert!(!unscanned_costs(1, u64::MAX, 0));
+        let share = building * UNSCANNED_SHARE;
+        let past = share + UNSCANNED_SHARE;
+        // The writer's wait alone, the two together, and the faults alone,
+        // which need no share.
+        for (held, faulted, wall, want) in [
+            (building, 0, building, true),
+            (building - 1, 0, building, false),
+            (building, 0, share, true),
+            (building, 0, past, false),
+            (building - 1, 1, share, true),
+            (building - 1, 1, past, false),
+            (1, building - 1, past, false),
+            (0, building, past, true),
+            (0, building - 1, 0, false),
+        ] {
+            assert_eq!(
+                unscanned_costs(held, faulted, 1_000, wall),
+                want,
+                "{held} {faulted} {wall}"
+            );
+        }
+        assert!(unscanned_costs(u64::MAX, u64::MAX, 1_000, u64::MAX));
+        assert!(!unscanned_costs(1, 1, u64::MAX, 0));
         // The suite's two shapes at a hundred thousand keys, a mix of
         // hundred-write commits and a rewrite beside a reader, by the wait
         // and the time each took.
         let blocks = 100_000u64.div_ceil(CACHE_BLOCK as u64);
         let ms = 1_000_000;
-        assert!(!unscanned_costs(9 * ms, blocks, 200 * ms));
-        assert!(unscanned_costs(42 * ms, blocks, 181 * ms));
+        assert!(!unscanned_costs(9 * ms, 0, blocks, 200 * ms));
+        assert!(unscanned_costs(42 * ms, 0, blocks, 181 * ms));
     }
 }
