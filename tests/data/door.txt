@@ -80,7 +80,7 @@ cfgout	src/db.rs	prefetch_lines	1	not x86_64: no prefetch
 cfgout	src/db/zfile.rs	<file>	2	not Linux: drop_behind and ask_ahead do nothing
 cfgout	src/db/zfile.rs	ask_file	1	not Linux: nothing asked
 cfgout	src/db/zfile.rs	drop_written_range	1	not Linux: nothing dropped
-cfgout	src/db/zfile.rs	read_budget	1	not Linux: no budget
+cfgout	src/db/zfile.rs	read_budget	1	not Linux: the machine's memory (blocks::machine_memory), or none
 cfgout	src/db/zfile.rs	swap_ahead	1	not Linux: nothing swapped
 cfgout	src/db/zlz4.rs	fast_turn	1	not x86_64: the wide decodes' arm falls to the flat loop
 cfgout	src/flatindex.rs	FlatIndex::ask_record	1	not x86_64: no prefetch

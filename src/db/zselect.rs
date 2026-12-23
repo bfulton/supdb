@@ -2669,6 +2669,29 @@ pub fn margin(limit: u64) -> u64 {
     (limit / 20).max(64 << 20)
 }
 
+/// What a stated memory (`Options::memory_budget`) leaves of itself to a
+/// store that holds its files' bytes in the process, read as `tables`, the
+/// count of its tables' bytes, moves: the statement less the twentieth left
+/// for the kernel's own (`Budget::stated`), the block cache's eighth and the
+/// tables, and an eighth at least, under which a store reads at the rate of
+/// its misses.
+pub fn stated_room(
+    memory: Option<u64>,
+    tables: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Option<impl Fn() -> u64 + Send + Sync + 'static> {
+    let tables = tables.clone();
+    memory.map(|memory| {
+        let b = Budget::stated(memory);
+        let eighth = b.limit / 8;
+        move || {
+            b.budget
+                .saturating_sub(eighth)
+                .saturating_sub(tables.load(std::sync::atomic::Ordering::Relaxed) as u64)
+                .max(eighth)
+        }
+    })
+}
+
 impl Budget {
     pub fn of(limit: u64, anon: u64, refaults: Option<u64>) -> Budget {
         Budget {

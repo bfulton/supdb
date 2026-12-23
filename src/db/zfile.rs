@@ -7562,7 +7562,6 @@ pub(super) fn swap_ahead(seg: &super::vault::File, at: u64, len: u64, form: &Pat
 /// The whole pages of `[at, at + len)` of `seg` dropped from the page cache:
 /// `swap_ahead`'s first half, and all of it for a form file the cache has no
 /// room for.
-#[cfg(target_os = "linux")]
 pub(super) fn drop_records(seg: &super::vault::File, at: u64, len: u64) {
     let page = ZPAGE as u64;
     let (a, b) = (at.next_multiple_of(page), (at + len) & !(page - 1));
@@ -7570,9 +7569,6 @@ pub(super) fn drop_records(seg: &super::vault::File, at: u64, len: u64) {
         seg.drop_range(a, b - a);
     }
 }
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn drop_records(_seg: &super::vault::File, _at: u64, _len: u64) {}
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn swap_ahead(_seg: &super::vault::File, _at: u64, _len: u64, _form: &Path) -> u64 {

@@ -617,14 +617,23 @@ fn a_builders_build_that_panics_is_said_ended() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
-    db.settle().unwrap();
-    assert!(
-        !db.shared.panic_zbuild.load(AtomicOrdering::Acquire),
-        "a build took the panic"
+    // The builds follow the flush on the segment work's thread, one at a
+    // time: the one that panicked is over once its end is counted with it.
+    crate::bytes::wait_for_with(
+        || {
+            let c = db.zpage_counts();
+            !db.shared.panic_zbuild.load(AtomicOrdering::Acquire)
+                && c.build_collected >= 1
+                && c.build_collected == c.build_starts
+                && c.job_ends == c.build_starts + c.warm_starts
+        },
+        || {
+            format!(
+                "a build taking the panic, and every job said ended: {:?}",
+                db.zpage_counts()
+            )
+        },
     );
-    let c = db.zpage_counts();
-    assert!(c.build_collected >= 1, "{c:?}");
-    assert_eq!(c.job_ends, c.build_starts + c.warm_starts, "{c:?}");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

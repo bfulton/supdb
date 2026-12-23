@@ -10333,20 +10333,26 @@ fn a_memory_limit_that_comes_down_is_followed() {
             (dir, db, model, inject)
         };
         let mut n = 0u32;
-        // The store's own work with a landing in it, past the second the
-        // landings leave between two readings.
-        let mut step = |db: &mut Db, model: &mut Model| {
-            if controller {
-                wait_secs(db, 2, 1);
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(1_050));
-            }
+        // A landing, and the store's looks until one has read `limit`: the
+        // clock's ticks, or the landings, which leave a second between two
+        // readings.
+        let mut land = |db: &mut Db, model: &mut Model| {
             let (k, v) = (format!("limit-{n:04}").into_bytes(), vec![b'l'; 64]);
             n += 1;
             db.append(&k, &v);
             model.insert(k, vec![v]);
             db.flush().unwrap();
             db.settle().unwrap();
+        };
+        let mut step = |db: &mut Db, model: &mut Model, limit: u64| {
+            if controller {
+                wait_secs(db, 2, 1);
+            }
+            common::wait_for("a look has read the limit", || {
+                land(db, model);
+                db.auto_cache_bytes() as u64 == limit / 8
+            });
+            land(db, model);
         };
         let sized = |db: &Db| {
             let top = db
@@ -10359,7 +10365,7 @@ fn a_memory_limit_that_comes_down_is_followed() {
         let (cache, frozen, _) = sized(&db);
         assert!(cache > 128 * MB && frozen > 128 * MB, "{what}: the open's");
         inject.set_room(1024 * MB, 0, 0);
-        step(&mut db, &mut model);
+        step(&mut db, &mut model, 1024 * MB);
         let (cache, frozen, top) = sized(&db);
         assert_eq!((cache, frozen), (128 * MB, 128 * MB), "{what}");
         assert!(top <= 1024 * MB / 3, "{what}: a table's top is {top}");
@@ -10368,7 +10374,7 @@ fn a_memory_limit_that_comes_down_is_followed() {
         // is, and is back at the budget once that has come down.
         inject.set_budget(1 << 40);
         inject.set_room(8 << 10, 0, 0);
-        step(&mut db, &mut model);
+        step(&mut db, &mut model, 8 << 10);
         assert_eq!(sized(&db).0, 1 << 10, "{what}");
         let keys: Vec<Vec<u8>> = model.keys().step_by(97).cloned().collect();
         for k in &keys {
@@ -10383,7 +10389,7 @@ fn a_memory_limit_that_comes_down_is_followed() {
             db.cache_place(1 << 40)
         );
         inject.set_room(4 << 10, 0, 0);
-        step(&mut db, &mut model);
+        step(&mut db, &mut model, 4 << 10);
         assert_eq!(db.cache_place(1 << 40).3, 512, "{what}: the handle's");
         check(&db, &model, &keys, &what);
         db.close().unwrap();
