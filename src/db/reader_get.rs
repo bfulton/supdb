@@ -3241,6 +3241,11 @@ impl Reader {
     /// scan's callback does. The cursor copies each value it hands over,
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
+    ///
+    /// One given to `std::mem::forget` keeps its state until the handle is
+    /// dropped. Where the cursor was the store's own (`Db::cursor`), that is
+    /// until the store closes, and under a cipher the store keeps in its
+    /// cache what its last write read as well.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.entered();
         self.note_read(true);

@@ -1776,6 +1776,32 @@ pub(super) fn nested(deep: u32) {
     DEEPEST.set(DEEPEST.get().max(deep));
 }
 
+/// The census counts a handle's outermost operation and none begun inside
+/// it, whatever the handle's depth carries beside the depth: a read while a
+/// cursor stands, whose store is under a cipher, and one in the callback of
+/// a read that moved the handle.
+#[test]
+fn the_census_takes_no_operation_inside_another_for_the_outermost() {
+    let db = store_of_keys("census-outermost", 2000);
+    let r = db.reader().unwrap();
+    let one = r.entered();
+    assert!(r.zcensus_outermost(), "alone");
+    r.snapshot();
+    let two = r.entered();
+    assert!(r.depth.get() & MOVED != 0, "the premise");
+    assert!(!r.zcensus_outermost(), "inside a call, the handle moved");
+    drop((two, one));
+    let c = r.cursor(b"", usize::MAX);
+    let one = r.entered();
+    assert!(r.depth.get() & RESTED != 0, "the premise");
+    assert!(!r.zcensus_outermost(), "while a cursor stands");
+    drop((one, c));
+    let op = db.r.enter_writer();
+    let read = db.r.entered();
+    assert!(db.r.zcensus_outermost(), "a read of the writer's operation");
+    drop((read, op));
+}
+
 /// The writer's operations nest -- a commit seals, and the seal takes the
 /// live table -- and however deep they go the handle's depth stays under
 /// the marks it carries beside it, a cursor of the store's own that nobody
