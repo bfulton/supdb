@@ -1,7 +1,7 @@
 //! What a store's background jobs hold in the allocator while they run: the
 //! peak of the live bytes by phase of a store's life and by thread, and the
 //! large allocations of the flush after scattered updates with where each
-//! was made. A measurement and no check, so its one test is ignored:
+//! was made. That one is a measurement and no check, so it is ignored:
 //!
 //! ```text
 //! RUST_BACKTRACE=1 cargo test --profile checked --test alloc_peaks -- --ignored --nocapture
@@ -201,6 +201,34 @@ fn got_len(v: &[u8]) {
 
 fn key(i: usize) -> Vec<u8> {
     format!("{i:016}").into_bytes()
+}
+
+/// An open reads its log where it is mapped: no allocation of it, on any
+/// thread, comes near the log's length, over a log a kill left with every
+/// commit in it.
+#[test]
+fn an_open_takes_no_buffer_of_its_logs_length() {
+    let dir = common::scratch_name("open-log-heap");
+    let opts = || Options {
+        direct_ingest: false,
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&dir, opts()).unwrap();
+    for i in 0..256 {
+        db.append(&key(i), &[0x5a; 64 << 10]);
+        db.commit().unwrap();
+    }
+    let (_, _, log) = db.wal_durable();
+    assert!(log > 16 << 20, "premise: every commit in one file: {log}");
+    db.crash();
+    BIG.store(0, Ordering::Relaxed);
+    let db = Db::open(&dir, opts()).unwrap();
+    let big = BIG.load(Ordering::Relaxed);
+    assert!(big > 0, "premise: the open's allocations are counted");
+    assert!(big < 4 << 20, "one allocation of {big} over a log of {log}");
+    assert_eq!(db.count(&key(255)).unwrap(), 1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
