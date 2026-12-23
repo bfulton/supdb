@@ -334,6 +334,7 @@ fn a_checkpoint_leaves_alone_the_one_being_made_for_the_same_place() {
     held.try_lock().unwrap();
     let e = db.checkpoint(&c).expect_err("the name is another's");
     assert!(e.to_string().contains("being written by another"), "{e}");
+    assert_eq!(e.kind(), supdb::ErrorKind::Locked, "{e}");
     assert_eq!(std::fs::read(tmp.join("linked")).unwrap(), b"by the other");
     assert!(!c.exists());
     // Given up, as its process's death gives it up: a crash's leaving.

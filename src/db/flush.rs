@@ -1513,7 +1513,7 @@ impl Db {
     /// store at every instant: a crash before the rename leaves a
     /// directory named `<dest>.checkpoint-tmp`, which the next checkpoint
     /// to `dest` removes. A second one to `dest` while the first is being
-    /// made is refused with `ErrorKind::Io` and touches nothing of it. An
+    /// made is refused with `ErrorKind::Locked` and touches nothing of it. An
     /// error from the last step, the sync of `dest`'s name in its parent,
     /// leaves the whole store at `dest`, its name not known durable.
     ///
