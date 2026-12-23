@@ -241,8 +241,9 @@ is `read-cold`: what a get costs when the machine's caches hold none of the
 store. It is timed last, on the store the mixes leave (`run::cold_reads`):
 
 1. The store is read through.
-2. Thirty-two rounds of 256 gets, each after the reading core's own caches
-   are walked over. These are the control and are not in the rate.
+2. Thirty-two rounds of 256 gets (of a sixty-fourth of the keys where that is
+   fewer), each after the reading core's own caches are walked over. These are
+   the control and are not in the rate.
 3. Thirty-two more rounds, each after every core's caches are churned by
    memory of no store's, as much as the last-level cache holds, walked twice.
    These are the cell.

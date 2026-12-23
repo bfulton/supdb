@@ -3510,7 +3510,10 @@ impl OnePass {
 
 /// The counts a bounded row records around one timed phase, per
 /// operation of the phase (`COUNTS`), from readings taken before its
-/// first operation and after its last and never between.
+/// first operation and after its last and never between. A phase that
+/// builds its store (`repeat_until_min`) is read from before the first
+/// build to after the last, the pool's priming, the opens and what closed
+/// a build before the next among its counts.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct PhaseCounts {
     /// The operating threads' own device bytes read, from each thread's
@@ -4979,7 +4982,10 @@ fn one_pass(
             .map(|(a, b)| b.saturating_sub(a));
         Ok((e, got))
     })?;
-    counting.end(c0, "load", "", None, size * loaded.loads, loaded.secs);
+    // A load the plan did not ask for is no cell, and neither are its counts.
+    if passes.load {
+        counting.end(c0, "load", "", None, size * loaded.loads, loaded.secs);
+    }
     let (load_s, wrote) = (loaded.secs / loaded.loads as f64, loaded.device);
     let load_tail = Tail::of(&loaded.commits);
     let load_commit_p99_us = load_tail.p99_us;
@@ -5423,14 +5429,16 @@ fn one_pass(
                 .map(|(a, b)| b.saturating_sub(a));
             Ok((e, got))
         })?;
-        counting.end(
-            c0,
-            "load-shuffled",
-            "",
-            None,
-            size * loaded.loads,
-            loaded.secs,
-        );
+        if passes.load {
+            counting.end(
+                c0,
+                "load-shuffled",
+                "",
+                None,
+                size * loaded.loads,
+                loaded.secs,
+            );
+        }
         prime_b = prime;
         shuf_s = loaded.secs / loaded.loads as f64;
         let tail = Tail::of(&loaded.commits);
@@ -6229,7 +6237,7 @@ const HOLD_CONTROLS: usize = 4;
 
 /// How far apart two growths of `snapshot_hold` may be and agree, in bytes a
 /// byte stored; and so how far under nothing a snapshot may read as keeping.
-const HOLD_SLACK: f64 = 0.05;
+pub(crate) const HOLD_SLACK: f64 = 0.05;
 
 /// What a snapshot held across a rewrite of the store keeps, on the store
 /// the lag sweep leaves: the store rewritten, every key updated once in key
@@ -8685,7 +8693,8 @@ fn flush_mix(b: &mut Batch, e: &mut dyn Engine, insert: bool) -> Result<(), Stri
 /// A pass's reads, scans and mixes in the pass's order, over an engine that
 /// models a store and holds none (`bench/examples/formfit.rs`): the read
 /// pass, the threaded reads, the scan pass, the threaded scans, the first
-/// family, the threaded scans again and the second family, each from the
+/// family, the threaded scans again and the second family, a read-through
+/// (`rewarm`) before each family, each from the
 /// generator and the seed the pass itself draws with and the mixes through
 /// `one_mix` itself, so a model is driven by the suite's own definition of a
 /// workload and not by a copy of it. `phase` is called after each with the
@@ -8822,8 +8831,15 @@ fn replay_row_w<const N: usize, E: Engine>(
         }
         Ok(())
     };
+    let through = |e: &mut E, phase: &mut dyn FnMut(&mut E, &str, u64)| -> Result<(), String> {
+        rewarm(e, "replay", size, &km, plan)?;
+        phase(e, "rewarm", reads);
+        Ok(())
+    };
+    through(e, &mut phase)?;
     family(e, "mix100", &MIX100, 0, &mut phase)?;
     threaded_scan(e, "scan-mixed", SCAN_MIXED_SEED, &mut phase)?;
+    through(e, &mut phase)?;
     family(e, "mix100s", &MIX100S, MIX100S_SEED_SALT, &mut phase)?;
     Ok(())
 }
@@ -12841,7 +12857,7 @@ mod tests {
             "scan",
             "mix100-D",
             "scan-lag",
-            "beside",
+            BESIDE_WORKLOAD,
             "multi",
             "load-put",
             "ycsb1-A",
@@ -12951,6 +12967,56 @@ mod tests {
         assert_eq!(n, 3, "the bursts that write");
         drop(e);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pass asked for no load builds its stores and records no load: the
+    /// seconds of a load nobody asked for are held to no minimum, and would
+    /// read as a short pass's.
+    #[test]
+    fn a_load_nobody_asked_for_is_no_cell() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-unasked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+        plan.min_pass_secs = 0.001;
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+        for (passes, loads) in [("read,beside", 0), ("load", 2)] {
+            plan.passes = Passes::parse(passes).unwrap();
+            let one = one_pass("supdb", &root, 2_000, 1, &plan, &payload, None).unwrap();
+            let ms = pass_measurements(2_000, "supdb", Guarantee::Durable, &one);
+            for q in ["secs", "ops"] {
+                let n = ms
+                    .iter()
+                    .filter(|m| m.workload.starts_with("load") && m.quantity == q)
+                    .count();
+                assert_eq!(n, loads, "{passes}: {q}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A model of a store is replayed the reads a pass makes, the two
+    /// read-throughs before the mix families among them, each of the read
+    /// pass's count.
+    #[test]
+    fn a_replayed_row_reads_the_store_through_before_each_family() {
+        let mut plan = Plan::new(Scale::Quick, vec![], 1_000, 4);
+        plan.threads = vec![2];
+        let mut e = Recording::loaded(1_000, &plan.keymap(1_000), None);
+        let mut phases: Vec<(String, u64, usize)> = Vec::new();
+        replay_row(&mut e, 1_000, &plan, |e, pass, ops| {
+            let gets = e.events.iter().filter(|x| matches!(x, Ev::Get(_)));
+            phases.push((pass.to_string(), ops, gets.count()));
+            e.events.clear();
+        })
+        .unwrap();
+        let at: Vec<usize> = (0..phases.len())
+            .filter(|&i| phases[i].0 == "rewarm")
+            .collect();
+        assert_eq!(at.len(), 2, "{phases:?}");
+        for (i, family) in at.into_iter().zip(["mix100-", "mix100s-"]) {
+            assert_eq!((phases[i].1, phases[i].2), (1_000, 1_000));
+            assert!(phases[i + 1].0.starts_with(family), "{phases:?}");
+        }
     }
 
     /// The snapshot cell (`snapshot_hold`): on the lag sweep's store, a
@@ -13324,15 +13390,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(count(&forced, "zpage_forced"), 2.0, "both stores forced");
-        // Every read of the pass, which made its count and went on to the
-        // minimum.
-        let reads = forced
-            .phase_ops
-            .iter()
-            .find(|(w, suffix, _)| w == "read" && suffix.is_empty())
-            .expect("the read pass's operations")
-            .2;
-        assert!(reads >= 30_000, "{reads}");
+        // Every read of the pass, the rate's and the latencies', which made
+        // its count and went on to the minimum.
+        let made = |workload: &str| {
+            let mut of = forced.phase_ops.iter().filter(|p| p.0 == workload);
+            let n = of.next().expect("the phase's operations").2;
+            assert!(n >= 30_000 && of.next().is_none(), "{workload}: {n}");
+            n
+        };
+        let reads = made("read") + made(READ_LATENCY);
         assert_eq!(count(&forced, "zpage_reads"), reads as f64, "every read");
         assert_eq!(count(&forced, "zpage_rawserves"), 0.0);
         assert!(
@@ -13576,6 +13642,7 @@ mod tests {
             Passes {
                 recover: true,
                 threads_held: true,
+                ycsb: true,
                 ..Passes::paired()
             },
             Passes::all()
@@ -13584,6 +13651,7 @@ mod tests {
         let mut old = serde_json::to_value(Passes::all()).unwrap();
         old.as_object_mut().unwrap().remove("recover").unwrap();
         old.as_object_mut().unwrap().remove("threads_held").unwrap();
+        old.as_object_mut().unwrap().remove("ycsb").unwrap();
         let old: Passes = serde_json::from_value(old).unwrap();
         assert_eq!(old, Passes::paired());
     }

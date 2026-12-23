@@ -1129,7 +1129,7 @@ pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
     };
     let count = if m.quantity.starts_with("commit_") {
         "commits"
-    } else if m.workload == crate::run::BESIDE_WORKLOAD {
+    } else if [crate::run::BESIDE_WORKLOAD, "beside"].contains(&m.workload.as_str()) {
         "reads"
     } else {
         "ops"
@@ -2422,17 +2422,18 @@ mod tests {
                 m("read", "ops", size, 100.0 - n),
                 m("load", "commit_p99_us", size, 9.0),
                 m("load", "commits", size, 100.0 - n),
-                m("beside", "p99_us", size, 7.0),
-                m("beside", "p999_us", size, 8.0),
-                m(
-                    "beside",
-                    "reads",
-                    size,
-                    if n == 0.0 { 1000.0 } else { 99.0 },
-                ),
-                m("beside", "commit_p999_us", size, 9.0),
-                m("beside", "commits", size, 1000.0 - n),
             ]);
+            // By its name today and by a banked row's.
+            for beside in ["beside-rewrite", "beside"] {
+                let reads = if n == 0.0 { 1000.0 } else { 99.0 };
+                ms.extend([
+                    m(beside, "p99_us", size, 7.0),
+                    m(beside, "p999_us", size, 8.0),
+                    m(beside, "reads", size, reads),
+                    m(beside, "commit_p999_us", size, 9.0),
+                    m(beside, "commits", size, 1000.0 - n),
+                ]);
+            }
         }
         let mut machine = crate::env::capture();
         machine.mem_limit_bytes = None;

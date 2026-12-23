@@ -171,8 +171,14 @@ pub fn diagnostic(quantity: &str) -> bool {
 /// What a sample of the quantity is raised to before it is read, where
 /// the quantity has such a floor: read amplification under one byte an
 /// operation is one byte, so that a cell both arms read next to nothing
-/// in is level and a round with a zero in it has a factor.
+/// in is level and a round with a zero in it has a factor; and what a held
+/// snapshot kept is no less than the measure's own slack
+/// (`run::HOLD_SLACK`), so that an arm that kept nothing is ahead of one
+/// that kept its store, and not left out.
 fn near_zero(quantity: &str) -> Option<f64> {
+    if base(quantity) == "kept_disk_bytes_per_byte" {
+        return Some(crate::run::HOLD_SLACK);
+    }
     read_amplification(quantity).map(|_| 1.0)
 }
 
@@ -920,6 +926,21 @@ mod tests {
         );
         assert_eq!(word(true, &[100.0; 3], &[0.0, 50.0, 50.0]), "won");
         assert_eq!(word(true, &[0.0, 50.0, 50.0], &[100.0; 3]), "lost");
+    }
+
+    /// An arm whose snapshot kept nothing on disk is ahead of one whose kept
+    /// its store, either way round, and two that kept nothing are level.
+    #[test]
+    fn a_snapshot_that_kept_nothing_stands_ahead_of_one_that_kept_its_store() {
+        let q = "kept_disk_bytes_per_byte";
+        let verdict = |m: &[f64], c: &[f64]| {
+            let of = |samples, whole| Reps { samples, whole };
+            standing(q, of(m, 3), of(c, 3)).map(|s| (s.verdict, s.factor))
+        };
+        let (none, store) = ([0.0; 3], [2.5; 3]);
+        assert_eq!(verdict(&store, &none), Some((Verdict::Lost, 0.02)));
+        assert_eq!(verdict(&none, &store), Some((Verdict::Won, 50.0)));
+        assert_eq!(verdict(&none, &[0.04; 3]), Some((Verdict::Level, 1.0)));
     }
 
     /// The cells are the times and three amplifications; a bounded
@@ -1709,7 +1730,7 @@ mod tests {
                 (
                     "supdb",
                     Durable,
-                    "ycsb-A",
+                    "ycsb1-A",
                     "ops_per_s",
                     30_000,
                     &[100.0, 100.0, 130.0],
@@ -1717,7 +1738,7 @@ mod tests {
                 (
                     "lmdb",
                     Durable,
-                    "ycsb-A",
+                    "ycsb1-A",
                     "ops_per_s",
                     30_000,
                     &[100.0, 101.0, 100.0],
@@ -1725,7 +1746,7 @@ mod tests {
                 (
                     "rocksdb-tuned",
                     Durable,
-                    "ycsb-A",
+                    "ycsb1-A",
                     "ops_per_s",
                     30_000,
                     &[200.0, 200.0, 100.0],
