@@ -9294,3 +9294,91 @@ fn an_open_frees_what_no_slot_names_before_it_needs_room() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A run whose last bytes are gone, its file ending at any place about the
+/// end of what a sync covered, before it, at it and past it, in the pages
+/// the last marker's word parts: the open answers with every commit whose
+/// marker the file holds and with no part of another, and what it answers
+/// stands past a cut.
+#[test]
+fn a_run_cut_before_at_and_past_its_last_syncs_end_is_read_to_its_last_marker() {
+    const PER: usize = 20;
+    let key = |i: usize, j: usize| format!("k{i:06}-{j:02}").into_bytes();
+    for (form, o) in forms() {
+        // A run under a cipher is memory until it closes.
+        if form.contains("cipher") {
+            continue;
+        }
+        let opts = Options {
+            sync: SyncPolicy::EveryN(1 << 30),
+            direct_ingest: true,
+            direct_puts: true,
+            seal_bytes: 4 << 20,
+            ..o
+        };
+        let d = scratch("run-cut");
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut ends = Vec::new();
+        for i in 0..30 {
+            for j in 0..PER {
+                db.put(&key(i, j), &[i as u8 + 1; 75]);
+            }
+            db.commit().unwrap();
+            if i == 19 || i == 29 {
+                db.sync().unwrap();
+                let run = names(&d).into_iter().find(|n| n.starts_with("direct-"));
+                let bytes = std::fs::read(d.join(run.expect("a run"))).unwrap();
+                ends.push(bytes.iter().rposition(|&b| b != 0).unwrap() + 1);
+            }
+        }
+        db.crash();
+        let [mid, end] = ends[..] else { panic!() };
+        assert!(end > mid + 8192, "{form}: premise: pages behind the mark");
+        for at in (mid - 26..mid + 30).chain([mid - 5000, mid + 4096, mid + 8192, end]) {
+            let tag = format!("{form} cut at {at} of {mid} and {end}");
+            let e = scratch("run-cut-at");
+            let s = cutfs::watch(&[&e]);
+            std::fs::create_dir_all(&e).unwrap();
+            for n in names(&d) {
+                let mut b = std::fs::read(d.join(&n)).unwrap();
+                if n.starts_with("direct-0") && !b.is_empty() && b.len() >= at {
+                    b.truncate(at);
+                }
+                std::fs::write(e.join(&n), b).unwrap();
+            }
+            let has = |db: &Db| -> usize {
+                let whole: Vec<bool> = (0..30)
+                    .map(|i| {
+                        let held = (0..PER)
+                            .filter(|&j| read_vec(db, &key(i, j)) == [[i as u8 + 1; 75]])
+                            .count();
+                        assert!([0, PER].contains(&held), "{tag}: whole or gone");
+                        held > 0
+                    })
+                    .collect();
+                let n = whole.iter().take_while(|&&b| b).count();
+                assert!(whole[n..].iter().all(|&b| !b), "{tag}: {whole:?}");
+                n
+            };
+            let db = Db::open(&e, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            let n = has(&db);
+            db.close().unwrap();
+            s.cut_now();
+            s.restore(Mode::Drop);
+            let db = Db::open(&e, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert_eq!(has(&db), n, "{tag}: past the cut");
+            drop(db);
+            // The marker's own last bytes may be zeroes: past them is sure.
+            match at as i64 - mid as i64 {
+                -4095..0 => assert_eq!(n, 19, "{tag}"),
+                ..0 => assert!(n < 19, "{tag}: {n}"),
+                0..24 => assert!([19, 20].contains(&n), "{tag}: {n}"),
+                24..4096 => assert_eq!(n, 20, "{tag}"),
+                _ => assert!(n > 20, "{tag}: {n}"),
+            }
+            drop(s);
+            let _ = std::fs::remove_dir_all(&e);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
