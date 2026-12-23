@@ -984,9 +984,14 @@ impl Reader {
             asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            upto: std::cell::Cell::new(u64::MAX),
+            reaching: std::cell::Cell::new(false),
+            look_slot: std::cell::Cell::new(None),
+            moved_pin: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
+            cursor_upto: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
@@ -2430,10 +2435,10 @@ impl Db {
 impl Db {
     /// The trim thread started at the open of a store that fits its forms
     /// from the start (`Options::forms_to_fit` with a stride), so that a
-    /// handle's first request has a thread to wake. A store that fits them
-    /// only while short of memory starts it at the segment work's look
-    /// that first finds it short (`Maint::short_look`), and a store that
-    /// is never short has none.
+    /// handle's first request has a thread to wake. Another store starts it
+    /// where one is first asked for: at the segment work's look that finds
+    /// it short (`Maint::short_look`) or finds enough resident to be worth
+    /// a look (`Maint::trim_ask`), and at a snapshot's release.
     pub(super) fn start_trimmer(&mut self) {
         if self.opts.forms_to_fit {
             start_trimmer(&self.shared, &self.opts);
@@ -2472,7 +2477,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trim_supported() -> bool {
-        heap::free_bytes().is_some()
+        heap::resident().is_some()
     }
 
     /// This process's anonymous bytes resident beyond the allocator's use,

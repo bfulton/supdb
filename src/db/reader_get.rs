@@ -3233,15 +3233,17 @@ impl Reader {
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
     ///
-    /// A cursor left standing keeps in memory and on disk what the store
-    /// replaces meanwhile, and what the batches rolled back or refused
-    /// beside it wrote.
+    /// A cursor left standing keeps in memory and on disk what it reads, as
+    /// a snapshot does (`snapshot`), the store's replacements of it beside
+    /// it. Made inside another operation of this handle's and kept past it,
+    /// it keeps everything the store replaces meanwhile.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.entered();
         self.note_read(true);
         self.read_begins::<true>(true);
         let view = self.view();
         self.cursor_made();
+        self.cursor_ends();
         Cursor {
             r: self,
             view,

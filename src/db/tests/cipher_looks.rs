@@ -162,6 +162,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         frozen: cur.frozen.clone(),
         gen: cur.gen + 1,
         lives: cur.lives,
+        born: 0,
         replaced: std::sync::Mutex::new(Vec::new()),
         mean_key_bytes: cur.mean_key_bytes,
         store_bytes: cur.store_bytes,

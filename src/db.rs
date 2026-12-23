@@ -620,6 +620,10 @@ mod trim_stride;
 mod sweep_gate;
 
 #[cfg(test)]
+#[path = "db/tests/snapshot_ends.rs"]
+mod snapshot_ends;
+
+#[cfg(test)]
 #[path = "db/tests/finish_coding.rs"]
 mod finish_coding;
 

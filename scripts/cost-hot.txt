@@ -112,7 +112,7 @@ supdb::db::zlz4::
 @supdb::db::Reader::settle_due
 @supdb::db::Reader::settle_room
 @supdb::db::Reader::sweep_retired_states
-@supdb::db::Readers::oldest_walk
+@supdb::db::Readers::pins_walk
 @supdb::db::Db::settle
 @supdb::db::MemTable::census
 # Noise (`~path BOUND`, instructions an operation), for the functions whose

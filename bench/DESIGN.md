@@ -271,8 +271,8 @@ those are cells of their own.
 is what the held rewrite grew the store and the process by, less what the same
 rewrite did with nothing held. That control is made until the store's files
 stop growing, six times at most. The engine's background work is joined after
-each batch of a rewrite, since a snapshot keeps what each merge beside it
-replaced, and one merge more or fewer is another figure. One entry is scanned
+each batch of a rewrite, since what a store holds as it is read is what its
+merges have left, and one merge more or fewer is another figure. One entry is scanned
 before the process's memory is read, since supdb keeps the tables a rewrite
 replaced until its upkeep looks at them, which a scan brings; so the figure is
 of a store that is scanned as well as written. Pages of its file an engine may

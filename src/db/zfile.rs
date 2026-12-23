@@ -4307,7 +4307,7 @@ impl ZFile {
 
     /// A check failed on page `p`: it and the form file leave service.
     #[cold]
-    fn fail(&self, p: usize) {
+    pub(super) fn fail(&self, p: usize) {
         if p < self.checked {
             set_bit(&self.bad, p);
         }
@@ -6500,6 +6500,14 @@ impl ZCell {
     /// walking it, and one after it finds `z`, never an empty cell.
     pub(super) fn replace(&self, z: ZFile) -> *mut ZFile {
         self.p.swap(Box::into_raw(Box::new(z)), Ordering::AcqRel)
+    }
+
+    /// The form file at `p`, which `take` answered, in the cell again where
+    /// it is empty; whether it was, `p` being the caller's still where not.
+    pub(super) fn put_back(&self, p: *mut ZFile) -> bool {
+        self.p
+            .compare_exchange(std::ptr::null_mut(), p, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// `z` installed if the cell is empty; whether it was.

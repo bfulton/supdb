@@ -426,6 +426,7 @@ impl Maint {
         if self.opts.forms_fit_when_short {
             self.short_look();
         }
+        self.trim_ask(now);
         if self.quiet_looks >= 1
             && self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_IDLE != 0
         {
@@ -618,6 +619,14 @@ impl Maint {
         if self.z_auto {
             self.shared.zgate.sleep();
         }
+        // After the flag too, which a handle that goes from here on reads:
+        // one that went since this turn's look at what is resident is
+        // looked for in the next (`Reader::leave_forms`).
+        if self.shared.handles_freed_due(self.opts.forms_trim_bytes) {
+            self.relook();
+            self.floor_look = true;
+            return Some(MAINT_POLL);
+        }
         // After the flag, which a retirement from here on reads and wakes
         // the thread by (`Shared::owe`): what is retired and waits, swept
         // (`Shared::sweep_quiet`).
@@ -677,7 +686,10 @@ impl Maint {
     /// (`Reader::bare_due`). A scan asks nothing of the segment work: a
     /// question at a scan's count was two to four instructions a scan by
     /// `cost`, and a store that holds nothing a plan merges has nothing
-    /// for a scan to start. None where nothing is.
+    /// for a scan to start. And the look at what is resident, until one has
+    /// found the store as the one before it did (`trim_ask`): a writer and
+    /// its handles free memory beside a loop that sleeps. None where
+    /// nothing is.
     pub(super) fn clock_due(&self) -> Option<std::time::Duration> {
         let (parts, plannable) = {
             let _op = self.op();
@@ -698,10 +710,8 @@ impl Maint {
                     .map(|t| SHORT_LOOK_PERIOD.saturating_sub(t.elapsed()))
             })
             .flatten();
-        match (plan, short) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let trim = self.trim_clock.then_some(SHORT_LOOK_PERIOD);
+        [plan, short, trim].into_iter().flatten().min()
     }
 
     /// `poll_floor` for the second form's settle, which waits for the
@@ -912,7 +922,7 @@ impl Maint {
         if !look && !self.shared.unshaped_wake.load(AtomicOrdering::Acquire) {
             return;
         }
-        let read = self.shared.readers.stat(|s| &s.unshaped)
+        let read = self.shared.handles_unshaped()
             + self
                 .shared
                 .seal_counts
@@ -1256,6 +1266,8 @@ impl Maint {
             replan_owed: false,
             short_last: None,
             quiet_looks: 0,
+            trim_stands: None,
+            trim_clock: false,
             floor_look: false,
             z_last_collect: None,
             z_epoch: std::time::Instant::now(),
@@ -1767,7 +1779,7 @@ impl Maint {
             // Bound by its records as every table the writer makes is
             // (`Db::fresh_table`): made unbound, it took writes past the key
             // section's limit and its seal was refused.
-            let t = self.opts.live_table(
+            let mut t = self.opts.live_table(
                 &self.shared.table_pool,
                 self.shared.shared_cap.load(AtomicOrdering::Relaxed),
                 // What a merge over the set this publishes would hold for
@@ -1777,6 +1789,7 @@ impl Maint {
                 &self.shared.seal_counts.publishes,
                 Platform::Unread,
             )?;
+            t.born = self.shared.readers.birth();
             t.recs_bound
                 .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
             Some(std::sync::Arc::new(t))
@@ -2458,6 +2471,7 @@ impl Maint {
         let segs_bare = segs.iter().any(|s| s.level > 0 && s.bare);
         let parts_scan = !segs_bare && segs.first().is_some_and(|s| s.level > 0);
         loop {
+            debug_assert!(self.r.depth.get() > 0, "a state read under no pin");
             let cur_p = self.shared.state.load(AtomicOrdering::Acquire);
             // SAFETY: this handle is pinned for its operation, and a state
             // is freed only past every pinned slot.
@@ -2519,6 +2533,7 @@ impl Maint {
                 mem,
                 frozen,
                 gen: cur.gen + 1,
+                born: 0,
                 lives: cur.lives + u64::from(swapped_live),
                 replaced: std::sync::Mutex::new(
                     cur.replaced_after(swapped_live.then_some(&cur.mem), from),
@@ -3223,6 +3238,8 @@ impl Maint {
     /// A segment this store wrote, opened to be installed: an index its
     /// open rebuilt is counted (`Db::ord_rebuilt_at_install`).
     pub(super) fn count_install(&self, seg: &Seg) {
+        seg.born
+            .store(self.shared.readers.birth(), AtomicOrdering::Relaxed);
         if seg.ord_rebuilt {
             self.shared
                 .ord_rebuilt_at_install

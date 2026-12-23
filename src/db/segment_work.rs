@@ -1489,6 +1489,12 @@ pub(super) struct Maint {
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,
+    /// The state's generation, its log's committed length and the caches'
+    /// bytes at the last look at what is resident (`trim_ask`), and whether
+    /// that look found them moved with a trim's worth resident: the clock's
+    /// to look at again (`clock_due`).
+    pub(super) trim_stands: Option<(u64, usize, usize)>,
+    pub(super) trim_clock: bool,
     /// The last quiet sweep left something a read in flight holds, and
     /// the park it asked for is a look again at the floor, no sleep
     /// (`fall_asleep`).
@@ -1767,12 +1773,11 @@ impl std::ops::Deref for Maint {
 }
 
 /// `old`, replaced in the state pointer by its caller, retired at an epoch
-/// the bump makes and freed once no reader is pinned before it.
+/// the bump makes and freed once no pin reaches it (`Pins::holds`).
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
     // SAFETY: the caller swapped it out of the state pointer and owns it.
-    retire_in(&shared.readers, &shared.retired, unsafe {
-        Box::from_raw(old)
-    });
+    let old = unsafe { Box::from_raw(old) };
+    retire_in(&shared.readers, &shared.retired, old.born, old);
     shared.owe();
 }
 
@@ -1860,7 +1865,7 @@ impl<T> QuietList for RetireList<T> {
         RetireList::len_quiet(self)
     }
     fn sweep_past(&self, rd: &Readers) {
-        self.sweep(|low| rd.oldest_for(low));
+        self.sweep(rd);
     }
 }
 
@@ -1878,7 +1883,8 @@ impl<T> QuietList for RetireList<T> {
 /// `Readers::read_in_flight`). Where no read stands, every list is swept
 /// once more: a read whose pin held something at the first sweep and has
 /// ended since is past it now, and a pin taken since is at an epoch past
-/// everything that waits. `hold` is a test's seam between the first sweep
+/// everything that waits, a look of a snapshot's handle among them
+/// (`Reader::reach`). `hold` is a test's seam between the first sweep
 /// and the look at the pins.
 pub(super) fn sweep_quiet_lists(
     rd: &Readers,
@@ -2080,6 +2086,21 @@ pub(super) fn write_is_out(s: &Slot, word: &crate::sync::AtomicBool) -> bool {
 /// only snapshots' pins sleeps on (`sweep_quiet_lists`).
 pub(super) fn release_and_sweep(rd: &Readers, s: &Slot, lists: &[&dyn QuietList]) {
     rd.unpin_snapshot(s);
+    sweep_waiting(rd, lists);
+}
+
+/// A snapshot taken inside an operation, at that operation's end
+/// (`Reader::snapshot_ends`): its slot moved to what the snapshot holds
+/// alone, and what waited for the operation's pin past that swept, as a
+/// release sweeps, since a quiet sweep that found it held sleeps on it.
+pub(super) fn move_and_sweep(rd: &Readers, s: &Slot, to: (u64, u64), lists: &[&dyn QuietList]) {
+    rd.move_up_at(s, to);
+    sweep_waiting(rd, lists);
+}
+
+/// Each list with anything in it swept, its length read sequentially
+/// consistent after its caller's store of a pin.
+fn sweep_waiting(rd: &Readers, lists: &[&dyn QuietList]) {
     for l in lists {
         if l.len_quiet() > 0 {
             l.sweep_past(rd);
@@ -2114,18 +2135,21 @@ pub(super) fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
 /// at (`Readers::read_in_flight`): an item pushed at the epoch past the
 /// current one before its bump is held by a pin at the current one, which
 /// that count passes over, and the thread slept on it.
-pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+/// `born` is the epoch the item was published at, or one before it, or
+/// `REACHED_OPEN`.
+pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
+    list.push(born, tag, item);
 }
 
 /// `item`, which its caller has just replaced in what readers follow,
 /// retired at an epoch the bump makes -- one no reader that pins from here
 /// on is below -- and the list swept past every pin.
-pub(super) fn retire_in<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+/// `born` is `retire_bumped`'s.
+pub(super) fn retire_in<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
-    list.sweep(|low| readers.oldest_for(low));
+    list.push(born, tag, item);
+    list.sweep(readers);
 }
 
 /// `p` published over `cur` in what readers follow, or nothing where

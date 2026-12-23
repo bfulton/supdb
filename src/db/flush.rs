@@ -411,6 +411,7 @@ impl Db {
                 .cloned()
                 .collect(),
             gen: cur.gen + 1,
+            born: 0,
             lives: cur.lives,
             replaced: std::sync::Mutex::new(Vec::new()),
             mean_key_bytes: cur.mean_key_bytes,
@@ -438,7 +439,7 @@ impl Db {
     /// for the next.
     pub(super) fn fresh_table(&self) -> Result<MemTable> {
         let shared = self.opts.shared_writers || self.share_next;
-        let t = self.opts.table_of(
+        let mut t = self.opts.table_of(
             shared,
             &self.shared.table_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
@@ -449,6 +450,7 @@ impl Db {
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
         t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
+        t.born = self.shared.readers.birth();
         t.recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
         // One made as the store closes takes no write: none of the store's
@@ -2151,6 +2153,7 @@ impl Db {
                 .chain(std::iter::once(cur.mem.clone()))
                 .collect(),
             gen: cur.gen + 1,
+            born: 0,
             lives: cur.lives + 1,
             replaced: std::sync::Mutex::new(cur.replaced_after(Some(&cur.mem), from)),
             mean_key_bytes: cur.mean_key_bytes,
@@ -2207,9 +2210,16 @@ impl Db {
         cur_p: *mut State,
         p: *mut State,
     ) -> bool {
+        // Taken before the publish, so that whoever loads the state reads
+        // this epoch or a later one after (`Readers::close_at`).
+        let born = shared.readers.birth();
+        // SAFETY: the caller's alone until the swap below publishes it.
+        unsafe { (*p).born = born };
         if !publish_over(&shared.state, cur_p, p) {
             return false;
         }
+        #[cfg(test)]
+        super::reader_enter::after_publish();
         if let Some(keep) = Db::replaced_from(opts, shared) {
             // SAFETY: just published by this call, whose caller is pinned.
             unsafe { &*p }.drop_replaced_before(keep.from);
@@ -2443,6 +2453,7 @@ impl Db {
                 mem: mem.clone(),
                 frozen: cur.frozen.clone(),
                 gen: cur.gen + 1,
+                born: 0,
                 lives: cur.lives + 1,
                 replaced: std::sync::Mutex::new(cur.replaced_after(Some(&cur.mem), from)),
                 mean_key_bytes: cur.mean_key_bytes,
@@ -2649,7 +2660,7 @@ impl Db {
     }
 
     /// The sweeps at an operation's end answered from the remembered pin
-    /// without a walk of the reader table (`Readers::oldest_for`).
+    /// without a walk of the reader table (`Readers::pins_for`).
     pub fn sweep_shortcuts(&self) -> u64 {
         self.r
             .shared

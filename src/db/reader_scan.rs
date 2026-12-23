@@ -108,6 +108,48 @@ impl Reader {
         self.shared.resume_forms.store(on, AtomicOrdering::Relaxed);
     }
 
+    /// Block `b` of partition `p` as published, for a snapshot's handle to
+    /// file into its own table where it would build one, or none where the
+    /// block is the handle's own to build. A snapshot's scan walks its own
+    /// table alone, so that no callback runs with a published form in hand
+    /// for a pin to hold: it takes the form's own `Arc`, under a look's pin
+    /// (`reach`), or the clean form where the table is complete and holds
+    /// none. The published forms are current to the handle's position once
+    /// the table's has reached it: what was replaced since says the later
+    /// position it was published at and is not taken, nor is a wide one,
+    /// which names what its maker holds.
+    pub(super) fn adopt_form(&self, p: usize, b: usize) -> Option<std::sync::Arc<Cached>> {
+        if self.reaches() || !self.opts.commit_forms() {
+            return None;
+        }
+        self.adopt_published(p, b)
+    }
+
+    /// `adopt_form` past its test, for a snapshot's handle alone.
+    #[cold]
+    #[inline(never)]
+    fn adopt_published(&self, p: usize, b: usize) -> Option<std::sync::Arc<Cached>> {
+        let bound = self.forms_bound()?;
+        let _reach = self.reach();
+        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
+        let st = self.state();
+        let at = st.forms_at.load(AtomicOrdering::Acquire);
+        if at == FORMS_AT_NONE || at < bound {
+            return None;
+        }
+        // Read before the slot: a block published after this, with the word
+        // it makes true, is not one that was empty for being clean.
+        let complete = st.forms_complete.load(AtomicOrdering::Acquire);
+        let e = st.forms.get(p)?.get(b)?.load(AtomicOrdering::Acquire);
+        if e.is_null() {
+            return complete.then(|| self.fs().clean.clone());
+        }
+        // SAFETY: loaded under the look's pin, and a form replaced in its
+        // slot is freed only past every pin with no end, as the look's is.
+        let e = unsafe { &*e };
+        (e.at <= bound && !matches!(*e.form, Cached::Wide(_))).then(|| e.form.clone())
+    }
+
     /// PROTOTYPE: the scan over partitions and everything above them,
     /// block by block: a cached copy is walked, a clean block is walked in
     /// the partition, a sparse one with its deltas, and a block not yet
@@ -180,18 +222,22 @@ impl Reader {
                 }
             }
         }
-        let canonical = self.opts.commit_forms()
+        let mut canonical = self.opts.commit_forms()
             && self
                 .forms_bound()
                 .is_some_and(|n| st.forms_at.load(AtomicOrdering::Acquire) == n);
+        let hit = canonical;
         if self.opts.commit_forms() && self.forms_bound().is_some() {
             match self.slot {
                 Some(_) => {
                     let s = self.own();
-                    s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                     if canonical {
                         s.hit.fetch_add(1, AtomicOrdering::Relaxed);
+                        // A snapshot's takes each into its own table
+                        // (`adopt_form`) and none in place.
+                        canonical = self.reaches();
                     }
+                    s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                 }
                 None => {
                     self.shared
@@ -668,7 +714,7 @@ impl Reader {
                 if resumed {
                     self.count_takes(takes);
                     self.fs().window_resumes.add(0, 1);
-                    self.fs().walk_cut.set(1 | (u8::from(canonical) << 1));
+                    self.fs().walk_cut.set(1 | (u8::from(hit) << 1));
                     return Ok(seen | WALK_CUT);
                 }
                 b += 1;
@@ -842,13 +888,15 @@ impl Reader {
                     );
                 }
             }
+            let _reach = self.reach();
             let published = st.forms.get(p).and_then(|f| f.get(b)).map(|s| {
                 let ptr = s.load(AtomicOrdering::Acquire);
                 if ptr.is_null() {
                     "null"
                 } else {
-                    // SAFETY: this handle is pinned, and a form retired
-                    // from a slot is freed only past every pin.
+                    // SAFETY: this handle is pinned with no end (`reach`),
+                    // and a form retired from a slot is freed only past
+                    // every such pin.
                     match &*unsafe { &*ptr }.form {
                         Cached::Clean => "clean",
                         Cached::Sparse(_) => "sparse",
@@ -1427,10 +1475,11 @@ impl Reader {
                 s.census(&mut seen, &mut snaps[0]);
             }
         }
-        let sp = st.snap.load(AtomicOrdering::Acquire);
+        let _reach = self.reach();
+        let sp = self.snap_of(st);
         if !sp.is_null() && seen.snaps.insert(sp as usize) {
-            // SAFETY: published into the state, which this read holds,
-            // and freed only past every pinned reader.
+            // SAFETY: published into the state, which this read holds
+            // with no end (`reach`), and freed only past every such pin.
             unsafe { &*sp }.census(&mut seen, &mut snaps[1]);
         }
         // The published forms: those a table shares, and those only the
@@ -1458,8 +1507,7 @@ impl Reader {
         let (mut retf_n, mut retf_shared) = (0u64, 0u64);
         self.shared.retired_forms.census(|rf| {
             retf_n += 1;
-            // SAFETY: held by the list until a sweep past every pinned
-            // reader drops it.
+            // SAFETY: held by the list until a sweep drops it.
             let cf = unsafe { &*rf.0 };
             if seen.forms.insert(std::sync::Arc::as_ptr(&cf.form) as usize) {
                 retf.add(&cf.form);

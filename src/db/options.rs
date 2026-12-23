@@ -2566,13 +2566,19 @@ pub struct Options {
     /// the commit's sweep or the next publish's.
     #[doc(hidden)]
     pub forms_fit_sweep: bool,
-    /// With `forms_to_fit`: one stride, counted twice. A handle that has
-    /// freed this many bytes of forms, by a shed or by dropping its
-    /// tables, asks the trim thread to look at the allocator; and the
-    /// thread trims (`malloc_trim`) when the allocator holds this much
-    /// more free than it did after its last trim, so a cache that frees
-    /// what its next build takes again, on one thread, is not trimmed at
-    /// all. A freed form goes back to the arena its thread took it from,
+    /// The stride the memory a store has freed goes back to the system by
+    /// (`malloc_trim`): where what is resident beyond the allocator's use
+    /// has come to this much more than the last trim left. The segment work
+    /// asks once a second, by a count of the kernel's that takes no lock of
+    /// the allocator's, and before it sleeps; and a handle that has freed
+    /// this many bytes of forms, by a snapshot's release or, with
+    /// `forms_to_fit`, by a shed or by dropping its tables, asks at once.
+    /// Where what a trim gave back was taken again by the next time one is
+    /// due, twice as much is let stand, from a sixty-fourth of the memory
+    /// available up to a sixteenth, so a cache that frees what its next
+    /// build takes again is left its pages; a store that has gone quiet
+    /// gives back all but the stride. A close gives back what the store leaves, past a stride.
+    /// A freed form goes back to the arena its thread took it from,
     /// and an arena gives memory to the system only from its top: the
     /// forms a burst's patches built on the upkeep thread and the scans
     /// after it shed stay as small free chunks in an arena nothing

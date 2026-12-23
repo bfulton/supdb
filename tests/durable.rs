@@ -21821,16 +21821,17 @@ fn a_table_made_again_is_kept_for_no_look() {
 }
 
 /// Where what dropped batches left outweighs the table, one table is made
-/// again and no other while a reader keeps the one it replaced.
+/// again and no other while a read in progress keeps the one it replaced,
+/// and would keep the next. A snapshot, and a cursor that stands, keep what
+/// they were made over and none after.
 #[test]
-fn a_snapshot_held_keeps_one_table_made_again_at_the_most() {
+fn a_read_in_progress_keeps_one_table_made_again_at_the_most() {
     let d = scratch("dur-contract-rollback-one");
     let mut db = Db::create(&d, base()).unwrap();
     db.append(b"k-2", b"two");
     db.append(b"k-1", b"one");
     db.commit().unwrap();
     let held = db.reader().unwrap();
-    held.snapshot();
     let want = whole(&held);
     let tries = |db: &mut Db| {
         let from = db.seal_waits();
@@ -21845,15 +21846,89 @@ fn a_snapshot_held_keeps_one_table_made_again_at_the_most() {
             now.remakes_put_off - from.remakes_put_off,
         )
     };
-    let (made, put_off) = tries(&mut db);
-    assert_eq!(made, 1, "while the snapshot is held");
+    let mut inside = None;
+    held.scan(
+        b"",
+        10,
+        kv(&mut |_, _| {
+            inside.get_or_insert_with(|| tries(&mut db));
+        }),
+    )
+    .unwrap();
+    let (made, put_off) = inside.unwrap();
+    assert_eq!(made, 1, "inside a scan");
     assert!(put_off > 10, "each due after it put off: {put_off}");
-    assert_eq!(whole(&held), want);
-    drop(held);
+    let mut cursor = held.cursor(b"", 10);
     let (made, put_off) = tries(&mut db);
-    assert!(made > 10, "once it is let go: {made}");
-    assert_eq!(put_off, 0);
+    assert!(made > 10, "while a cursor stands: {made}");
+    assert_eq!(put_off, 0, "while a cursor stands");
+    let mut read = BTreeMap::new();
+    while let Some((k, v)) = cursor.next_value().unwrap() {
+        read.insert(k.to_vec(), vec![v.to_vec()]);
+    }
+    assert_eq!(read, want, "by the cursor");
+    drop(cursor);
+    held.snapshot();
+    for when in ["while a snapshot is held", "once it is let go"] {
+        let (made, put_off) = tries(&mut db);
+        assert!(made > 10, "{when}: {made}");
+        assert_eq!(put_off, 0, "{when}");
+        assert_eq!(whole(&held), want, "{when}");
+        held.release();
+    }
+    drop(held);
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store whose device has failed refuses every commit, and neither
+/// a snapshot nor a cursor held beside a writer that goes on keeps anything
+/// of the batches refused.
+#[test]
+fn batches_refused_beside_a_snapshot_or_a_cursor_leave_no_bytes() {
+    for snapshot in [true, false] {
+        refused_beside(snapshot);
+    }
+}
+
+fn refused_beside(snapshot: bool) {
+    let d = scratch("dur-contract-refused-held");
+    let mut db = Db::create(&d, base()).unwrap();
+    db.append(b"k-2", b"two");
+    db.append(b"k-1", b"one");
+    db.commit().unwrap();
+    let held = db.reader().unwrap();
+    let want = whole(&held);
+    let cursor = match snapshot {
+        true => {
+            held.snapshot();
+            None
+        }
+        false => Some(held.cursor(b"", 10)),
+    };
+    let charged = |db: &Db| {
+        let of = |(k, v): (String, u64)| (k == "mem_charged").then_some(v as usize);
+        db.memory_census().into_iter().find_map(of).unwrap()
+    };
+    let before = charged(&db);
+    db.fail_next_wal_sync();
+    let batch = 1 << 20;
+    let mut most = 0;
+    for i in 0..200u32 {
+        for j in 0..batch / 1000 {
+            db.append(format!("z-{i}-{j}").as_bytes(), &[b'x'; 1000]);
+        }
+        assert!(db.commit().is_err(), "refused");
+        most = most.max(charged(&db));
+    }
+    assert!(
+        most < before + 32 * batch,
+        "{most} bytes of tables past {before}, for 200 batches of {batch}, a snapshot: {snapshot}"
+    );
+    assert_eq!(whole(&held), want);
+    drop(cursor);
+    assert_eq!(whole(&db), want);
+    drop((held, db));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -21864,25 +21939,34 @@ fn a_snapshot_held_keeps_one_table_made_again_at_the_most() {
 fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     let d = scratch("dur-contract-rollback-freeze");
     let mut db = Db::create(&d, logged()).unwrap();
-    // A pin from before the one table that is made again, so that the
-    // batches dropped after it stay where they lie.
+    db.append(b"0", b"kept");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    // A read in progress from before the one table that is made again, so
+    // that the batches dropped after it stay where they lie.
     let held = db.reader().unwrap();
-    held.snapshot();
-    for i in 0..20u32 {
-        for j in 0..5 {
-            db.put(format!("gone-{}", (i + j) % 7).as_bytes(), b"dropped");
-        }
-        db.rollback().unwrap();
-    }
+    held.scan(
+        b"",
+        10,
+        kv(&mut |_, _| {
+            for i in 0..20u32 {
+                for j in 0..5 {
+                    db.put(format!("gone-{}", (i + j) % 7).as_bytes(), b"dropped");
+                }
+                db.rollback().unwrap();
+            }
+        }),
+    )
+    .unwrap();
     assert!(
         db.seal_waits().remakes_put_off > 0,
         "premise: left in place"
     );
-    assert!(whole(&db).is_empty());
+    assert_eq!(whole(&db).len(), 1);
     db.seal().unwrap();
     db.flush().unwrap();
-    assert_eq!(db.segments(), 0, "no segment of no key");
-    assert!(whole(&db).is_empty());
+    assert_eq!(db.segments(), 1, "no segment of no key");
+    assert_eq!(whole(&db).len(), 1);
     // Committed keys beside the dropped ones, and a batch dropped last.
     db.append(b"b", b"kept");
     db.append(b"a", b"kept");
@@ -21893,7 +21977,7 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     db.delete(b"b");
     db.rollback().unwrap();
     let want = whole(&db);
-    assert_eq!(want.len(), 3);
+    assert_eq!(want.len(), 4);
     db.seal().unwrap();
     assert_eq!(whole(&db), want, "while its seal stands");
     for k in [&b"a"[..], b"b", b"gone-3"] {
@@ -21902,7 +21986,7 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
     db.flush().unwrap();
     db.settle().unwrap();
     assert_eq!(whole(&db), want, "sealed");
-    assert!(whole(&held).is_empty(), "the snapshot stands");
+    assert_eq!(whole(&held), want, "through a handle");
     drop(held);
     drop(db);
     reopens_as(&d, &logged(), &want, "reopened");

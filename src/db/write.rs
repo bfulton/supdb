@@ -117,10 +117,11 @@ impl Db {
     pub(super) fn open_direct_table(&mut self) {
         self.max_key_below.clone_from(&self.max_key);
         let old = self.mem().clone();
-        let table = MemTable::new_ordered(
+        let mut table = MemTable::new_ordered(
             self.opts.block_shape(&self.shared.table_pool),
             self.opts.segment.compact_records,
         );
+        table.born = self.shared.readers.birth();
         table
             .recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
@@ -2664,7 +2665,7 @@ impl Db {
         // The fresh table and its copy need blocks: one the kernel or the
         // allocator will not give leaves the batch where it is, and is
         // kept as any batch that cannot be dropped is (`rollback`).
-        let fresh = match MemTable::new(self.opts.block_shape(&self.shared.table_pool)) {
+        let mut fresh = match MemTable::new(self.opts.block_shape(&self.shared.table_pool)) {
             Ok(f) => f,
             Err(e) => return Err(self.keep_lost(e)),
         };
@@ -2709,6 +2710,7 @@ impl Db {
         self.shared
             .upkeep_lives
             .store(u64::MAX, AtomicOrdering::Relaxed);
+        fresh.born = self.shared.readers.birth();
         self.set_mem(std::sync::Arc::new(fresh));
         self.remade_at = self.shared.readers.bump();
         self.mem_bytes = bytes;
@@ -2721,11 +2723,13 @@ impl Db {
     }
 
     /// Whether no reader keeps the live table the last dropped batch had
-    /// made again (`remade_at`), asked where another is due: a refusal is
-    /// counted (`SealWaits::remakes_put_off`).
+    /// made again (`remade_at`) and would keep the one that stands now,
+    /// asked where another is due: a refusal is counted
+    /// (`SealWaits::remakes_put_off`). A snapshot from before the table that
+    /// stands was published reaches nothing of it, and puts nothing off.
     fn remade_is_gone(&self) -> bool {
         let at = self.remade_at;
-        if at == 0 || self.shared.readers.oldest_for(at) >= at {
+        if at == 0 || self.shared.readers.oldest_reaching(self.mem().born) >= at {
             return true;
         }
         SealCounts::add(&self.shared.seal_counts.remakes_put_off, 1);
