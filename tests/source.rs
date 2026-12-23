@@ -219,6 +219,7 @@ const DOOR: &[&str] = &[
     "traced_descriptors",
     "HeldDir",
     "hold_dir",
+    "lock_dir",
     "Watch",
     "watch",
     "mark_failed",

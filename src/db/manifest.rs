@@ -755,10 +755,11 @@ pub(super) fn unmake(dir: &Path, names: &[String]) -> Result<()> {
         }
     }
     vault::sync_dir(dir)?;
-    for n in [vault::MARKER, CREATE_TEMP] {
-        if names.iter().any(|m| m == n) || n == CREATE_TEMP && slot(0) {
-            vault::remove_file(dir.join(n))?;
-        }
+    for n in names.iter().filter(|n| says(n) && *n != CREATE_TEMP) {
+        vault::remove_file(dir.join(n))?;
+    }
+    if slot(0) || names.iter().any(|n| n == CREATE_TEMP) {
+        vault::remove_file(dir.join(CREATE_TEMP))?;
     }
     Ok(())
 }

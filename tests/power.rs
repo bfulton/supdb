@@ -7099,9 +7099,9 @@ fn the_manifest_thread_holds_a_directory_description_of_its_own() {
     drop(probe);
     assert_eq!(
         held.len(),
-        3,
-        "the writer's, the segment work's and the manifest thread's descriptions \
-         of the directory, one each: {held:?}"
+        4,
+        "the lock's, the writer's, the segment work's and the manifest thread's \
+         descriptions of the directory, one each: {held:?}"
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

@@ -536,3 +536,4 @@ src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	cryp
 src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	vault::tests	test	1	stays	a merge that failed, planned again under a cipher: the test names the store's cipher in its options
 src/db.rs	before	vault::hold_registered	code	1	stays	the door's lists held across a fork: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
 src/db.rs	type Lists	vault::Registered	code	1	stays	the door's lists held across a fork: a forked child holds no lock the fork caught and no store of its parent (src/db/forked.rs)
+src/db.rs	unmake	vault::MARKER	code	1	stays	a creation's names removed so that every step reads as unfinished: under a cipher its marker says so
