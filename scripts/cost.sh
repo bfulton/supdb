@@ -38,6 +38,13 @@
 # the option read the switch itself and printed it at each store's close),
 # which the run holds every head probe to (`run`).
 #
+# And under SUPDB_MEMORY_BUDGET, on both sides: every store a probe opens is
+# sized by eight gibibytes stated (`Options::memory_budget`) and reads nothing
+# of the platform's memory. Read, the room a store has follows what else the
+# machine holds, and with it which buffers are kept and which forms are made,
+# so a function nobody changed gained by the count's neighbours. No probe is
+# there to count the platform's reading.
+#
 # The probes carry no RELRO segment: each is linked with -z norelro, on
 # both sides alike. valgrind 3.22 reads no symbols of a binary lld laid out
 # with its data segment beginning on the page where its RELRO segment ends,
@@ -101,21 +108,15 @@
 # layouts before this one, are refused: the target's path is in the
 # binaries, so it is fixed with the build directory's.
 #
-# The count is otherwise sensitive to the memory group's state: the compact
-# form's controller reads the group's room and refaults on a clock, so on a
-# box whose other work fills the group's page cache near its limit one side
-# can be counted through the census and the asks out of core (in a count of
-# b3a043dc against itself in #38's review, scan_long's base ran
-# `zcensus_begin_slow`, `Blob::willneed_ranks` and `mincore` and its head
-# did not, -390 an op on the same binaries). Each probe's run starts with
-# the page cache dropped where /proc/sys/vm/drop_caches is writable, as
-# bench/scripts/room.sh drops it; where it is not, the count says so and
-# each side meets the group as the box leaves it. The drop is the whole
-# machine's page cache, so nothing else may run beside a count -- no other
-# check.sh, cargo test or test binary: a zpages test that reads what the
-# cache holds failed under a count's drops. The counts of the store's own
-# clock-driven work move with the machine's load as well
-# (scripts/cost-hot.txt).
+# What a count still takes of the machine is the page cache: which pages of
+# a store's files are resident, which its forms ask of the kernel. Each
+# probe's run starts with it dropped where /proc/sys/vm/drop_caches is
+# writable, as bench/scripts/room.sh drops it; where it is not, the count says
+# so and each side meets the cache as the box leaves it. The drop is the whole
+# machine's, so nothing else may run beside a count: no other check.sh, cargo
+# test or test binary, since a zpages test that reads what the cache holds
+# fails under a count's drops. The counts of the store's own clock-driven
+# work move with the machine's load as well (scripts/cost-hot.txt).
 set -eu
 # The probes' link (the header says why), and the red step's way to read it.
 PROBE_LINK=-Wl,-z,norelro
@@ -304,6 +305,22 @@ for e in $EX; do
     cp "$HEAD_TREE/bench/examples/$e.rs" "$SRC/bench/examples/$e.rs" ||
         { echo "cost: the head's probe $e could not be copied into the base"; exit 2; }
 done
+# Where the base's suite has no way to state the memory, the head's lines of it
+# (`memory_budget_env`) are written into the base's suite, so that both sides'
+# stores are sized alike.
+python3 - "$SRC/bench/src/engines.rs" "$HEAD_TREE/bench/src/engines.rs" <<'PY' ||
+import sys
+base, head = (open(p).read() for p in sys.argv[1:3])
+if "fn memory_budget_env(" not in base:
+    at = head.index("pub fn memory_budget_env(")
+    fn = head[at : head.index("\n}\n", at) + 3]
+    pin = "        opts.idle_sleep = idle_sleep_env();\n"
+    if base.count(pin) != 1:
+        sys.exit("cost: the base's suite pins no idle_sleep, where the memory is stated beside it")
+    base = base.replace(pin, pin + "        opts.memory_budget = memory_budget_env();\n")
+    open(sys.argv[1], "w").write(base + "\n" + fn)
+PY
+    { echo "cost: the base's stores could not be given a stated memory; nothing counted"; exit 2; }
 # The head's build in the base, so the two sides are compiled alike:
 # bench/.cargo/config.toml is the machine level and the code-generation
 # policy every engine of the suite is built with, read from the directory
@@ -452,7 +469,7 @@ run() { # side name
     # Every seed the head's stores draw pinned, so that each count walks
     # the same index (Options::hash_seed); a base from before seeds reads
     # no such variable.
-    if ! TMPDIR="$t" SUPDB_IDLE_SLEEP=off SUPDB_HASH_SEED=1,2 valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
+    if ! TMPDIR="$t" SUPDB_IDLE_SLEEP=off SUPDB_HASH_SEED=1,2 SUPDB_MEMORY_BUDGET=8589934592 valgrind -v --tool=callgrind --callgrind-out-file="$W/out/$side.$name.out" "$@" \
         "$BIN/$side/$bin" $args >"$W/out/$side.$name.stdout" 2>"$W/out/$side.$name.vg"; then
         echo "cost: $side $name exited non-zero; see $W/out/$side.$name.vg"
         said "$W/out/$side.$name.vg"

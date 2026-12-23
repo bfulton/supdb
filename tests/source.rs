@@ -4969,6 +4969,101 @@ fn a_line_the_tree_or_the_job_does_not_have_fails() {
     );
 }
 
+/// Where a probe the cost count runs could open a store that reads the
+/// platform's memory: `cost` is scripts/cost.sh, `suite` the suite's engines,
+/// `probes` each probe's binary and source. Each names every set of defaults
+/// it opens with beside the stated memory, and what it opens by the suite's
+/// arm is stated there.
+fn unstated_memory(cost: &str, suite: &str, probes: &[(String, String)]) -> Vec<String> {
+    let mut bad = Vec::new();
+    let runs = |l: &&str| l.contains(" valgrind ") && l.contains("SUPDB_HASH_SEED=");
+    let run: Vec<_> = cost.lines().filter(runs).collect();
+    if run.len() != 1 || !run[0].contains(" SUPDB_MEMORY_BUDGET=8589934592 ") {
+        bad.push("scripts/cost.sh: a probe's run states no memory".to_string());
+    }
+    if !suite.contains("\n        opts.memory_budget = memory_budget_env();\n") {
+        bad.push("bench/src/engines.rs: an arm's options take no stated memory".to_string());
+    }
+    for (name, text) in probes {
+        let code: String = (text.lines())
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| l.replace("SegmentOptions::default()", "") + "\n")
+            .collect();
+        let made = code.matches("Options::default()").count()
+            - code.matches("Options::default().inline_bytes").count();
+        let set = "memory_budget: supdb_bench::engines::memory_budget_env(),";
+        let stated = code.matches(set).count();
+        if made != stated || code.matches("memory_budget:").count() != stated {
+            bad.push(format!(
+                "bench/examples/{name}.rs: {made} sets of options and {stated} with the memory stated"
+            ));
+        }
+    }
+    bad
+}
+
+/// Every probe's store is sized by a stated memory, not by what else the
+/// machine holds: read, a function nobody changed gains by the count's
+/// neighbours.
+#[test]
+fn no_probe_of_the_cost_count_reads_the_platforms_memory() {
+    let read = |p: &str| std::fs::read_to_string(root().join(p)).expect("a source reads");
+    let (cost, suite) = (read("scripts/cost.sh"), read("bench/src/engines.rs"));
+    // `NAME) echo "OPS|TOGGLE|BINARY|ARGS" ;;`
+    let mut names: Vec<String> = (cost.lines())
+        .filter_map(|l| l.trim().split_once(") echo \""))
+        .filter_map(|(_, spec)| spec.split('|').nth(2).map(str::to_string))
+        .collect();
+    names.sort();
+    names.dedup();
+    assert!(names.len() >= 9, "{names:?}");
+    let probes: Vec<_> = (names.into_iter())
+        .map(|n| (n.clone(), read(&format!("bench/examples/{n}.rs"))))
+        .collect();
+    assert_eq!(
+        unstated_memory(&cost, &suite, &probes),
+        Vec::<String>::new()
+    );
+    // Red: the run, the suite and a probe without it, a probe with a memory
+    // of its own, and one that opens a second store by the defaults alone.
+    let of = |from: &str, to: &str, text: &str| {
+        assert!(text.contains(from), "{from}");
+        text.replacen(from, to, 1)
+    };
+    let e = unstated_memory(
+        &of(" SUPDB_MEMORY_BUDGET=8589934592", "", &cost),
+        &suite,
+        &probes,
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    let e = unstated_memory(
+        &cost,
+        &of("memory_budget = memory_budget_env()", "x = 1", &suite),
+        &probes,
+    );
+    assert_eq!(e.len(), 1, "{e:?}");
+    let work = probes
+        .iter()
+        .position(|p| p.0 == "work_probe")
+        .expect("a probe");
+    let set = "supdb_bench::engines::memory_budget_env()";
+    let field = format!("        memory_budget: {set},\n");
+    for (from, to) in [
+        (field.as_str(), ""),
+        (set, "Some(16 << 30)"),
+        (
+            "fn main() {",
+            "fn main() { let _ = Db::create(\"x\", Options::default());",
+        ),
+    ] {
+        let mut probes = probes.clone();
+        probes[work].1 = of(from, to, &probes[work].1);
+        let e = unstated_memory(&cost, &suite, &probes);
+        assert_eq!(e.len(), 1, "{to}: {e:?}");
+        assert!(e[0].contains("work_probe"), "{e:?}");
+    }
+}
+
 #[test]
 fn the_cost_job_names_its_probes_as_the_test_reads_them() {
     let (table, default) = cost_probes(&root()).unwrap();

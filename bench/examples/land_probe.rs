@@ -37,7 +37,7 @@ fn opts(pieces: usize) -> Options {
         upkeep: Upkeep::Inline,
         // In core: no form file and no controller on a clock.
         zpages: ZPages::Off,
-        ..budget_stated()
+        ..pinned()
     }
 }
 
@@ -73,12 +73,14 @@ fn rounds(db: &mut Db, order: &[u64], per: usize, val: &[u8]) -> u64 {
 }
 
 /// The engine's defaults with the count's pins (scripts/cost.sh) as
-/// options: every seed the store draws (`SUPDB_HASH_SEED`) and its threads
-/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`), read by the suite.
+/// options: every seed the store draws (`SUPDB_HASH_SEED`), its threads
+/// kept from sleeping (`SUPDB_IDLE_SLEEP=off`) and the memory it is sized by
+/// (`SUPDB_MEMORY_BUDGET`), read by the suite.
 fn pinned() -> Options {
     Options {
         hash_seed: supdb_bench::engines::hash_seed_env(),
         idle_sleep: supdb_bench::engines::idle_sleep_env(),
+        memory_budget: supdb_bench::engines::memory_budget_env(),
         ..Options::default()
     }
 }
@@ -92,18 +94,6 @@ fn idle_said() {
             "supdb-idle off=1 sleeps={}",
             supdb::db::idle_process_sleeps()
         );
-    }
-}
-
-/// The platform's memory stated rather than read (`Options::memory_budget`):
-/// read from the cgroup's files on a period, the budget and the group's
-/// refaults are counted by where the period falls. Sixteen gibibytes, about
-/// the memory of the hosts the count runs on, since what the store sizes by
-/// the memory is sized by this.
-fn budget_stated() -> Options {
-    Options {
-        memory_budget: Some(16 << 30),
-        ..pinned()
     }
 }
 
