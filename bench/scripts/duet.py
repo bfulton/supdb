@@ -18,12 +18,16 @@ many orders (`cc-layouts.sh`), of which each run takes the next.
 latest first, then `duet-seed.txt`'s, then the rest, the smallest stores
 first. Each is run until a rate of it is slower, or every one is not slower by
 MARGIN (a time by its own, TIMES, and printed as the rate it makes), or LOOKS
-is spent. A test whose first look cannot come in what is left of the clock, by
-a run of it or of its arm's pass at a smaller size, is passed over and named. One that reads slower has a second sitting of its own runs, GAP
-seconds or more after the first, and fails if it reads slower there too. The clock stops the run between two processes, and the test it
-cuts has no verdict; a second sitting owed is held past the clock, until a
-test has failed. Exit 1 where a test is slower, 2 where one did not run or the
-clock left none its verdict.
+is spent. The first test is carried to its end whatever the clock says. One
+after it whose next look cannot come in what is left of the clock, by a run of
+it or of its arm's pass at a smaller size, is passed over and named. One that
+reads slower has a second sitting of its own runs, GAP seconds or more after
+the first, and fails if it reads slower there too. The clock stops the run
+between two processes, and the test it cuts has no verdict; a second sitting
+owed is held past the clock, until a test has failed. Exit 1 where a test is
+slower, 2 where one did not run or none came to its end. A test that ends with
+LOOKS spent and a rate not settled fails nothing: it is printed with the loss
+its runs do not rule out and the one they do.
 
 A loss that is meant is a line of `slower.txt`, and the test is judged as if
 the base were that much slower. `--spent` is the base's copy of that file:
@@ -290,6 +294,11 @@ def verdict(q, runs):
     if mean <= -LEAST and mean + slow * off < 0 and flipped(runs) < CHANCE:
         return "slower"
     return "clear" if mean - clear * off > -margin(q) else None
+
+
+def loss(log):
+    """What a rate `log` lower in logs has lost, in percent."""
+    return 100 * (1 - math.exp(-log))
 
 
 def ruled_out(q, runs):
@@ -653,10 +662,10 @@ def perf(a, sample=run, pause=time.sleep):
             print(f"::warning title=perf: no verdict::{test} failed a run lately, and the clock left it none")
     for test, q, (_, m, n, out) in unsettled:
         # Rounded up, so that it claims no more than the runs say.
-        rest = f"one of {math.ceil(1000 * out) / 10:.1f}% is" if out is not None else "nor any other"
+        rest = f"one of {math.ceil(10 * loss(out)) / 10:.1f}% is" if out is not None else "nor any other"
         past = " past the declared" if allowed(test, q) else ""
         print(
-            f"perf: not settled after {n} runs, a loss of {100 * margin(q):.0f}%{past} not ruled out, {rest}: "
+            f"perf: not settled after {n} runs, a loss of {loss(margin(q)):.0f}%{past} not ruled out, {rest}: "
             f"{test} {q} {shown(test, q, m)}"
         )
     for test, slow in once:
@@ -1116,16 +1125,16 @@ def self_test():
             return code, said, [float(x) for x in re.findall(r"not ruled out, one of ([\d.]+)% is: ", said)]
 
         code, said, got = claims(lambda bins, test, cpu, i: {"scan ops_per_s": [0.5 * (-1) ** i]})
-        assert code == 0 and got == [19.5], said
+        assert code == 0 and got == [17.7], said
         assert f"not settled after {max(LOOKS)} runs, a loss of 3% not ruled out" in said, said
         lost = lambda bins, test, cpu, i: {"scan ops_per_s": [math.log(0.9) + 0.5 * (-1) ** i]}
         code, said, got = claims(lost)
-        assert code == 0 and got == [30.0], said
+        assert code == 0 and got == [26.0], said
         code, said, got = claims(lost, losses("supdb:scan:*\tscan ops_per_s\t-5.0%\twhy"))
-        assert code == 0 and "a loss of 3% past the declared not ruled out" in said and got == [24.9], said
+        assert code == 0 and "a loss of 3% past the declared not ruled out" in said and got == [22.1], said
         # One test is one, however many of its rates are open.
         code, said, got = claims(lambda bins, test, cpu, i: {f"scan {q}_per_s": [0.5 * (-1) ** i] for q in ("ops", "reads")})
-        assert got == [19.5] * 2 and "of 1 tests 0 settled, 1 ended unsettled, 0 cut" in said, said
+        assert got == [17.7] * 2 and "of 1 tests 0 settled, 1 ended unsettled, 0 cut" in said, said
         # A count that grew in most runs, by no more signs than luck has.
         grew = lambda bins, test, cpu, i: {"load bytes_on_disk_per_byte": [-0.05 if i % 5 < 3 else 0.05]}
         code, said, got = claims(grew)

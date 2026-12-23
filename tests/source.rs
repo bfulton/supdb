@@ -6469,6 +6469,52 @@ fn a_verdict_that_names_a_log_prints_what_it_says() {
     }
 }
 
+/// Each model of the loom group's is in its script's list and has a red input
+/// there: a model the list does not name ends the group, which runs on `main`
+/// alone.
+#[test]
+fn the_loom_groups_list_names_every_model() {
+    let models_in = |file: &str, from: &str, module: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(root().join(file)).expect("read");
+        let at = text.find(from).unwrap_or_else(|| panic!("{file}: {from}"));
+        let lines: Vec<&str> = text[at..].lines().map(str::trim).collect();
+        // The attributes between the test's own and its function are passed.
+        let tests = lines.iter().enumerate().filter(|(_, l)| **l == "#[test]");
+        let name = |i: usize| lines[i..].iter().find_map(|l| l.strip_prefix("fn "));
+        let named = tests.map(|(i, _)| name(i).expect("a function"));
+        named
+            .map(|l| format!("{module}::{}", l.split('(').next().expect("a name")))
+            .collect()
+    };
+    let mut models = models_in("src/db/loom_models.rs", "", "db::loom_models");
+    let mut of_pager = models_in(
+        "src/db/pager.rs",
+        "mod loom_models {",
+        "db::pager::loom_models",
+    );
+    // The module's own: what follows it in the file is a test of another's.
+    let pager = std::fs::read_to_string(root().join("src/db/pager.rs")).expect("read");
+    let at = pager.find("mod loom_models {").expect("the module");
+    let body = &pager[at..at + pager[at..].find("\n}\n").expect("its end")];
+    of_pager.retain(|m| body.contains(&format!("fn {}(", m.rsplit("::").next().expect("a name"))));
+    assert!(models.len() > 10 && of_pager.len() == 2, "{of_pager:?}");
+    models.append(&mut of_pager);
+    models.sort();
+    let script = std::fs::read_to_string(root().join("scripts/loom.sh")).expect("read");
+    let list = script.split("MODELS=\"\n").nth(1).expect("the list");
+    let mut listed: Vec<&str> = list.split('"').next().expect("its end").lines().collect();
+    listed.sort();
+    assert_eq!(models, listed);
+    let red = script.replace("\\\n", "");
+    for m in &models {
+        let has = |l: &str| l.starts_with("red ") && l.split_whitespace().any(|w| w == m);
+        assert!(
+            red.lines().any(has),
+            "{m} has no red input in scripts/loom.sh"
+        );
+    }
+}
+
 /// The miri group's verdict over a stand-in for cargo: every test it is to run
 /// has to end ok, its red input has to be stopped, and a module that has a
 /// case for Miri has to have a test.
@@ -6500,6 +6546,9 @@ esac
     let list = "blob::tests::a_segment_reads_wherever_its_bytes_lie: test\nblob::tests::other: test\nflatindex::tests::a: test\nflatindex::tests::b: test\n";
     for (f, text) in [
         ("bin/cargo", cargo),
+        // A Mac has neither, and the group runs on Linux.
+        ("bin/timeout", "#!/bin/sh\nshift\nexec \"$@\"\n"),
+        ("bin/nproc", "#!/bin/sh\necho 2\n"),
         ("scripts/tsan.sh", "echo nightly\n"),
         ("list", list),
         ("src/flatindex.rs", "// cfg!(miri)\n"),
@@ -6509,7 +6558,7 @@ esac
         std::fs::write(at.join(f), text).expect("written");
     }
     let run = |how: &str| {
-        let sh = "chmod +x bin/cargo && PATH=\"$PWD/bin:$PATH\" sh scripts/miri.sh 2>&1";
+        let sh = "chmod +x bin/* && PATH=\"$PWD/bin:$PATH\" sh scripts/miri.sh 2>&1";
         let out = std::process::Command::new("sh")
             .args(["-c", sh])
             .current_dir(&at)

@@ -147,7 +147,8 @@
 #   perf     the engine as it stands against the base scripts/base.sh
 #            decides, PERF_BASE the explicit override: the two builds run as
 #            duets on one CPU, the tests that failed most recently first,
-#            each to a verdict before the next (bench/scripts/duet.sh).
+#            each to its end before the next, but one that cannot come to it
+#            before the clock's (bench/scripts/duet.sh).
 #            `perf 5m` is that many minutes of measuring, the builds aside:
 #            the dev tier takes five and ci twenty. With no length it is
 #            every test, hours of them on one machine, which main.yml shares
@@ -264,11 +265,11 @@
 #            failed test and a binary that ran none, its red input (a read
 #            of a freed box) first. Not in the default set: it needs the
 #            tsan group's nightly
-#   miri     the library's tests of its unsafe code under Miri
-#            (scripts/miri.sh): those of each module in which one has a case
-#            for it, a process a test, failing what Miri stops, a test that
-#            fails and one past its minutes, its red input (a read past an
-#            end) first. Not in the default set: it needs Miri for the tsan
+#   miri     the tests of the key index, of the block decoder and of a
+#            segment's reads under Miri (scripts/miri.sh): those of each
+#            module in which one has a case for it, a process a test, failing
+#            what Miri stops, a test that fails and one past its minutes, its
+#            red input (a read past an end) first. Not in the default set: it needs Miri for the tsan
 #            group's nightly, and runs each test hundreds of times slower
 #   loom     the lock-free protocols under the model checker
 #            (scripts/loom.sh): the lib built with `--cfg loom`, under which
