@@ -301,7 +301,7 @@ fn a_run_behind_frames_that_are_gone_is_not_served() {
     logged_batch(&mut db, 20);
     drop(db);
     let db = Db::open(&d, buffered()).unwrap();
-    assert!(!values(&db, &key(1_020 * BATCH)).is_empty());
+    assert!(!values(&db, &key(980 * BATCH)).is_empty());
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
