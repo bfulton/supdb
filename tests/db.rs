@@ -7493,6 +7493,150 @@ fn a_slot_an_older_release_writes_has_the_partitions_walked() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store whose key sections are checked as they are read reads them by
+/// the piece, and reads a record of 33 MiB there as any other: after a
+/// reopen the long value and the keys on either side of it read by key and
+/// by a scan. The background check, which would give the reader the section
+/// whole, is kept from running (`publish_in_background`).
+#[test]
+fn a_long_record_of_a_section_checked_as_it_is_read_reads_whole() {
+    let dir = scratch("long-by-the-piece");
+    let opts = Options {
+        inline_bytes: 64 << 20,
+        key_check: supdb::KeyCheck::AtFirstRead,
+        publish_in_background: false,
+        ..common::options()
+    };
+    let long: Vec<u8> = (0..(33u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    db.put(b"a", b"short");
+    db.put(b"b", &long);
+    db.put(b"c", b"after");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&dir, opts).unwrap();
+    assert!(
+        db.segments_checked_as_read() > 0,
+        "the open left the segment on its checks"
+    );
+    let got = read_vec(&db, b"b");
+    assert_eq!(got.len(), 1, "the long key's values");
+    assert!(got[0] == long, "the long value whole");
+    assert_eq!(read_vec(&db, b"c"), [b"after".to_vec()]);
+    let mut keys = Vec::new();
+    db.scan(
+        b"",
+        10,
+        common::kv(&mut |k, v| keys.push((k.to_vec(), v.len()))),
+    )
+    .unwrap();
+    assert_eq!(
+        keys,
+        [
+            (b"a".to_vec(), 5),
+            (b"b".to_vec(), long.len()),
+            (b"c".to_vec(), 5)
+        ]
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The store at `d`, flushed to one partition whose slot says it holds no
+/// record without a value, with that partition written again so that every
+/// one of `keys` has none: a file no release of this engine writes, whose
+/// own checksums hold.
+fn forge_bare_partition(d: &std::path::Path, keys: &[Vec<u8>]) {
+    let seg = common::store_names(d)
+        .into_iter()
+        .find(|n| n.starts_with("par-") && n.ends_with(".sup"))
+        .expect("the partition's file");
+    let mut w = supdb::SegmentWriter::create(&d.join(&seg), &supdb::SegmentOptions::default())
+        .expect("create");
+    for k in keys {
+        w.begin(k).unwrap();
+        w.end().unwrap();
+    }
+    w.finish(1).unwrap();
+    // Its index is of the file it was written with: the open makes another.
+    for n in common::ord_names(d) {
+        std::fs::remove_file(d.join(n)).unwrap();
+    }
+}
+
+/// A page of keys a partition counts and hands no value for is an error to
+/// the walks that go on from the last key they were handed: with none
+/// handed, a cursor had no key to go on from and panicked, a scan with an
+/// end began the same page again for ever, and a page named itself as the
+/// next.
+#[test]
+fn a_page_of_counted_keys_with_no_value_is_an_error_and_not_a_loop() {
+    let d = scratch("bare-page");
+    let o = common::files(Options {
+        zpages: supdb::ZPages::Off,
+        ..common::options()
+    });
+    let keys: Vec<Vec<u8>> = (0..3000u32)
+        .map(|k| format!("key-{k:05}").into_bytes())
+        .collect();
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in &keys {
+        db.append(k, b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert_eq!(db.levels(), (1, 0), "one partition");
+    db.close().unwrap();
+    forge_bare_partition(&d, &keys);
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(db.bare_walks(), (0, 0), "the slot says it holds none");
+    let mut handed = 0;
+    assert_eq!(
+        db.scan(b"", 3, common::kv(&mut |_, _| handed += 1))
+            .unwrap(),
+        3,
+        "the premise: the walk counts the keys"
+    );
+    assert_eq!(handed, 0, "and hands over nothing for them");
+
+    let said = |what: &str, e: supdb::Error| {
+        assert!(
+            e.to_string().contains("keys with no value"),
+            "{what} says what was met: {e}"
+        );
+    };
+    // Past a walk's longest page, so that the first is full.
+    let mut c = db.cursor(b"", 100_000);
+    said(
+        "a cursor",
+        c.next_value().map(|_| ()).expect_err("a cursor"),
+    );
+    assert!(c.next_value().unwrap().is_none(), "the error ended it");
+    drop(c);
+    // On a thread of its own, for the walk that had no end.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let r = db.reader().unwrap();
+    let walk = std::thread::spawn(move || {
+        let range = r.scan_range(b"key-", b"key.", 100_000, |_, _| {});
+        let prefix = r.scan_prefix(b"key-", 100_000, |_, _| {});
+        let _ = tx.send((range, prefix, r.scan_page(b"", 1, |_, _| {})));
+    });
+    let (range, prefix, page) = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the walks end");
+    said("a scan of a range", range.expect_err("a range"));
+    said("a scan of a prefix", prefix.expect_err("a prefix"));
+    said("a page", page.map(|_| ()).expect_err("a page"));
+    walk.join().unwrap();
+    // The handle reads on.
+    let mut n = 0;
+    db.read_all(&keys[0], common::vf(&mut |_| n += 1)).unwrap();
+    assert_eq!(n, 0);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store of one partition of two thousand keys whose record of
 /// `key-01000` has a byte of its inline value changed on the device, made
 /// in a store of files with the compact form off, so that the raw record

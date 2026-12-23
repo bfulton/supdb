@@ -235,6 +235,7 @@ use supdb::{Blob, MmapBytes, SegmentOptions, SegmentWriter};
 
 let path = std::path::Path::new("./day.sup");
 let mut w = SegmentWriter::create(path, &SegmentOptions::default())?;
+w.set_inline_max(256);                // values up to this long lie in the index; 0, none
 for (key, values) in sorted_input {   // keys in byte order
     w.begin(key)?;
     for v in values { w.value(v); }

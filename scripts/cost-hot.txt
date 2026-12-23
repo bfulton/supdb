@@ -338,3 +338,13 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0025
+# A landing's walk of a segment lent by the piece asks for each record by the
+# record's own length, so that one longer than any window reads whole, and
+# answers a rank whose record does not read as damage and not as a key with no
+# values. The walk and the landing cost less in all.
++land: supdb::blob::Blob::values_at_pieces::{closure#0} 0.2505
++land: supdb::db::BuildCtx::copy_block 0.3985
+# Once a segment opened, out of line: how the header says the keys hash, and
+# where their slots lie.
++land: supdb::blob::Blob::key_hash 0.0027
++land: supdb::blob::Blob::slot_table 0.0025

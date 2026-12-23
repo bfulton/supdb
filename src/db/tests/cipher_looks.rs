@@ -111,6 +111,92 @@ fn a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher() {
     }
 }
 
+/// The walks that rest between their pages, as the outermost read of a
+/// store under a cipher does, answer an error at a page of counted keys
+/// that hands over nothing, as the walks of a store in the clear do
+/// (`tests/db.rs`,
+/// `a_page_of_counted_keys_with_no_value_is_an_error_and_not_a_loop`): a
+/// range of them and a scan. The partition of deletes is one an older
+/// release promoted, and the state says there is none, which no slot of a
+/// whole store says of one.
+#[test]
+fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-bare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(14)),
+        zpages: ZPages::Off,
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let key = |k: usize| format!("key-{k:05}").into_bytes();
+    let keys = SCAN_REST + 100;
+    let mut db = Db::create(&dir, opts).unwrap();
+    db.write_as_older_release(true);
+    db.put(&key(0), b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for k in 1..keys {
+        db.delete(&key(k));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (2, 0), "premise: the deletes promoted");
+    {
+        let _op = db.op();
+        assert!(db.r.state().segs_bare, "premise: and known to be");
+    }
+    let old = db.publish_writer(|cur| State {
+        forms: Reader::forms_for(&cur.segs),
+        forms_moved: std::sync::atomic::AtomicBool::new(false),
+        snap: AtomicPtr::new(std::ptr::null_mut()),
+        reader_scans: AtomicU64::new(0),
+        forms_at: AtomicUsize::new(FORMS_AT_NONE),
+        forms_complete: std::sync::atomic::AtomicBool::new(false),
+        scans: AtomicU64::new(0),
+        forms_bytes: AtomicUsize::new(0),
+        segs: cur.segs.clone(),
+        mem: cur.mem.clone(),
+        frozen: cur.frozen.clone(),
+        gen: cur.gen + 1,
+        lives: cur.lives,
+        replaced: std::sync::Mutex::new(Vec::new()),
+        mean_key_bytes: cur.mean_key_bytes,
+        store_bytes: cur.store_bytes,
+        data_bytes: cur.data_bytes,
+        l0_aligned: cur.l0_aligned,
+        parts: cur.parts,
+        piece_runs: cur.piece_runs.clone(),
+        fence_words: cur.fence_words.clone(),
+        segs_tombs: cur.segs_tombs,
+        segs_bare: false,
+        parts_scan: true,
+        layout: cur.layout.clone(),
+    });
+    db.published(old);
+    let mut handed = 0;
+    assert_eq!(db.scan(&key(1), 3, |_, _| handed += 1).unwrap(), 3);
+    assert_eq!(handed, 0, "premise: counted, and nothing handed over");
+    let r = db.reader().unwrap();
+    // On a thread of its own, since a walk that meets no end has none.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let walk = std::thread::spawn(move || {
+        let range = r.scan_range(&key(1), b"key.", usize::MAX, |_, _| {});
+        let _ = tx.send((range, r.scan(&key(1), usize::MAX, |_, _| {})));
+    });
+    let (range, scan) = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the walks end");
+    for (what, answer) in [("a range", range), ("a scan", scan)] {
+        let e = answer.expect_err(what).to_string();
+        assert!(e.contains("keys with no value"), "{what}: {e}");
+    }
+    walk.join().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A landing reads the top levels of the ordered indexes it publishes
 /// in a store under a cipher (`Maint::tops_before_publish`), where an
 /// index's level is read at its first seek and not at its open: every

@@ -740,12 +740,12 @@ Entry `i`, at `16 + 32i`:
 | 12 | 4 | u32 | `uncompressed` | Payload length | Used. Refused if above `255·stored`. |
 | 16 | 4 | u32 | `cap` | = `stored` | Ignored. |
 | 20 | 4 | u32 | `crc` | CRC-32C of the stored bytes, or 0 when superblock flag bit 0 is set | Checked for a plain or LZ4 block. |
-| 24 | 1 | u8 | `flags` | Bit 1: chunked. Bit 2: the chunk row is present. Other bits 0. | Bits 1 and 2 used. |
+| 24 | 1 | u8 | `flags` | Bit 1: chunked. Bit 2: the row holds chunk checksums. Bit 3: the row holds the entry's checksum. Other bits 0. | Bits 1 to 3 used. |
 | 25 | 7 | | | Zero | Ignored. |
 
-Chunk row `i`, at `16 + 32·nblocks + 64i`: sixteen `u32`. For a plain block of at most 16 × 4096 bytes, with block CRCs on, word `j` is the CRC-32C of stored bytes `[4096j, min(4096(j + 1), stored))`, flag bit 2 is set, and unused words are 0. Otherwise the row is all zero and bit 2 is clear. A reader may verify a part of a plain block by the chunks it spans, or the whole block by `crc`.
+Chunk row `i`, at `16 + 32·nblocks + 64i`: sixteen `u32`. For a plain block of at most 16 × 4096 bytes, with block CRCs on, word `j` is the CRC-32C of stored bytes `[4096j, min(4096(j + 1), stored))`, flag bit 2 is set, and unused words are 0. Otherwise bit 2 is clear, bit 3 is set, word 0 is the CRC-32C of the entry's 32 bytes and the other words are 0; a segment written by an earlier build may have bits 2 and 3 both clear and a row of zeros. A reader may verify a part of a plain block by the chunks it spans, or the whole block by `crc`.
 
-The table carries no checksum of its own.
+The table carries no checksum of its own, and the entry of a block with chunk checksums is held to nothing but those. An entry with bit 3 set is held to its checksum before its block is decoded, or verified whole where it is plain; bit 2 set on a block that is not plain, or bit 1 on one that is plain and verified whole, is damage.
 
 ### 6.13 Shapes a store does not write
 

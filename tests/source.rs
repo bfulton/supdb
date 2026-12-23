@@ -3453,11 +3453,13 @@ fn door_measure(src: &BTreeMap<String, String>) -> Result<DoorMeasured, String> 
         if f == "src/ordindex.rs" {
             let open: String = lines
                 .iter()
-                .filter(|l| !l.test && l.scope == "OrdIndex::open")
+                .filter(|l| !l.test && l.scope == "OrdIndex::open_bound")
                 .map(|l| l.code.as_str())
                 .collect();
             if !open.contains("vault::map(") {
-                errs.push("src/ordindex.rs: OrdIndex::open does not map through vault::map".into());
+                errs.push(
+                    "src/ordindex.rs: OrdIndex::open_bound does not map through vault::map".into(),
+                );
             }
         }
     }
@@ -3805,12 +3807,12 @@ fn the_ordered_index_opens_through_the_door() {
         t.replacen(
             "crate::db::vault::map(path)?",
             "crate::bytes::MmapBytes::open(path)?",
-            1,
+            2,
         )
     });
     let e = door_check(&src, &door_listed(&root())).expect_err("a map past the door");
     assert!(
-        e.contains("OrdIndex::open does not map through vault::map"),
+        e.contains("OrdIndex::open_bound does not map through vault::map"),
         "{e}"
     );
 }

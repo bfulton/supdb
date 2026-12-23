@@ -1896,12 +1896,20 @@ impl Cursor<'_> {
         // says the next begins, since it may have passed keys that hold
         // nothing; or the least above the page's last: the last with a zero
         // after it.
-        let next = over.or(on).unwrap_or_else(|| {
-            let last = self.bufs.items.last().expect("a page of keys");
-            let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
-            next.push(0);
-            next
-        });
+        let next = match (over.or(on), self.bufs.items.last()) {
+            (Some(next), _) => next,
+            (None, Some(last)) => {
+                let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
+                next.push(0);
+                next
+            }
+            (None, None) => {
+                if borrowed {
+                    r.shared.readers.page_idle_at(r.own());
+                }
+                return self.end(Err(page_of_no_values()));
+            }
+        };
         // A rest, where nothing but cursors is in progress on the handle
         // (`Reader::only_cursors`).
         if r.only_cursors() {

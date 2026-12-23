@@ -3107,6 +3107,9 @@ impl Reader {
             if ended || n < want {
                 break;
             }
+            if first {
+                return Err(page_of_no_values());
+            }
             // The least key above the last: the last with a zero after it.
             next.clear();
             next.extend_from_slice(&last);
@@ -3196,13 +3199,18 @@ impl Reader {
             });
         }
         let mut last: Vec<u8> = Vec::new();
+        let mut handed = false;
         let keys = self.scan(from, limit, |k, v| {
+            handed = true;
             if last.as_slice() != k {
                 last.clear();
                 last.extend_from_slice(k);
             }
             f(k, v)
         })?;
+        if keys == limit && !handed {
+            return Err(page_of_no_values().into());
+        }
         let next = (keys == limit).then(|| {
             last.push(0);
             last
@@ -3572,7 +3580,8 @@ impl Reader {
     /// of the `left` it has to go, and no more bytes than a rest allows
     /// (`rest_keys`): the keys it handed over, and where the next walk
     /// starts, the least key above the last this one passed, or `None` where
-    /// it reached the store's end or the scan's limit. Every walk of a scan
+    /// it reached the store's end or the scan's limit; an error where it
+    /// counted keys and handed none over. Every walk of a scan
     /// of `span` keys is advised by that and not by its own few.
     ///
     /// `since` is where a scan under `Isolation::Dirty` began (`since`).
@@ -3591,7 +3600,9 @@ impl Reader {
         // Whether another walk may follow, which starts from the last key of
         // this one: a scan of one walk copies no key.
         let more = want < left;
+        let mut handed = false;
         let see = |k: &[u8], v: &[u8]| {
+            handed = true;
             if more && last.as_slice() != k {
                 last.clear();
                 last.extend_from_slice(k);
@@ -3607,14 +3618,15 @@ impl Reader {
             None if fits.is_none() => self.scan_body::<_, true>(at, want, span, see),
             None => self.scan_body::<_, false>(at, want, span, see),
         }?;
-        let on = self.fs().stopped.take();
-        let next = on.or_else(|| {
+        let mut next = self.fs().stopped.take();
+        if next.is_none() && more && fits.is_some() && n == want {
+            if !handed {
+                return Err(page_of_no_values());
+            }
             // The least key above the last: the last with a zero after it.
-            (more && fits.is_some() && n == want).then(|| {
-                last.push(0);
-                last
-            })
-        });
+            last.push(0);
+            next = Some(last);
+        }
         Ok((n, next.filter(|_| n < left)))
     }
 

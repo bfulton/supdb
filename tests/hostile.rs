@@ -415,8 +415,9 @@ fn set_super(b: &mut [u8], i: usize, v: u64) {
 
 /// HI-2. Lengths in the file that sized an allocation before anything
 /// held them to the object: a block table entry's stored length
-/// (`bytes::take`'s scratch) and its uncompressed length (`Blob`'s decode
-/// buffer), which no checksum covers, and the superblock's section lengths
+/// (`bytes::take`'s scratch), which is read before the entry's checksum is
+/// asked, and its uncompressed length (`Blob`'s decode buffer), which an
+/// entry written with no checksum has nothing to hold, and the superblock's section lengths
 /// under a forged FNV (`Sec::read`), which panicked on a capacity overflow
 /// past `isize::MAX` and asked for the forged size below it. No reader asks
 /// for more than the bound; a section past the high water is refused.
@@ -849,11 +850,25 @@ fn a_value_past_4_gib_is_refused_at_every_write() {
 /// reservation took, at an offset whose slot was never published: a
 /// panic, in either build. Each value reads back whole, live, after a
 /// flush and after a reopen, beside the short ones either side of it.
+/// The reopened store reads its key sections whole or by the piece, as its
+/// check of them says (`KeyCheck`): a record past any window is no absent
+/// key.
 #[test]
 fn a_value_past_what_a_run_names_is_taken_whole() {
+    for check in [
+        supdb::KeyCheck::AtOpen,
+        supdb::KeyCheck::AtFirstRead,
+        supdb::KeyCheck::Never,
+    ] {
+        long_values_read_whole(check);
+    }
+}
+
+fn long_values_read_whole(key_check: supdb::KeyCheck) {
     let dir = common::scratch("direct-long");
     let opts = supdb::Options {
         inline_bytes: 32 << 20,
+        key_check,
         ..common::options()
     };
     let long: Vec<u8> = (0..(17u32 << 20)).map(|i| (i % 251) as u8).collect();

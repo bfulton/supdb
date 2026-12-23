@@ -306,6 +306,126 @@ fn a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory() {
     );
 }
 
+/// A value past 16 MiB held inline reads whole under a cipher, appended and
+/// put: live, after a flush, and after the open that finds it, with the
+/// short values beside it.
+#[test]
+fn a_long_inline_value_appended_or_put_reads_whole_under_a_cipher() {
+    let dir = common::scratch_name("long-inline");
+    let o = Options {
+        inline_bytes: 32 << 20,
+        ..under(1)
+    };
+    let long: Vec<u8> = (0..(17u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    db.append(b"a", b"short");
+    db.append(b"b", &long);
+    db.append(b"b", b"second");
+    db.commit().unwrap();
+    db.put(b"c", &long);
+    db.put(b"d", b"behind");
+    db.commit().unwrap();
+    let check = |db: &Db, what: &str| {
+        for (key, want) in [
+            (b"a", &[&b"short"[..]][..]),
+            (b"b", &[&long[..], b"second"]),
+            (b"c", &[&long[..]]),
+            (b"d", &[&b"behind"[..]]),
+        ] {
+            let mut got = Vec::new();
+            let n = db.read_all(key, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+            assert_eq!(n, want.len() as u64, "{what}: {key:?}");
+            assert!(got == want, "{what}: {key:?} as written");
+            assert_eq!(db.count(key).unwrap(), n, "{what}: {key:?}");
+        }
+    };
+    check(&db, "live");
+    db.flush().unwrap();
+    check(&db, "flushed");
+    db.close().unwrap();
+    let db = Db::open(&dir, o).unwrap();
+    check(&db, "reopened");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A value inline in a record of 40 MiB reads whole under a cipher, where
+/// every key section is read by the piece: out of a level-0 piece that lies
+/// over a partition holding the key's old value, through a scan, a crash and
+/// the open after it, which reads a level-0 piece's records, and a merge of
+/// the piece.
+#[test]
+fn a_record_longer_than_any_window_reads_whole_under_a_cipher() {
+    let dir = common::scratch_name("long-record");
+    let o = Options {
+        inline_bytes: 64 << 20,
+        l0_trigger: 8,
+        ..under(1)
+    };
+    let long: Vec<u8> = (0..(40u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let check = |db: &Db, what: &str| {
+        let mut got = Vec::new();
+        let n = db
+            .read_all(b"k", vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        assert_eq!(n, 1, "{what}: the long key's values");
+        assert!(
+            got[0] == long,
+            "{what}: a value of {} bytes read",
+            got[0].len()
+        );
+        let mut seen = Vec::new();
+        db.scan(
+            b"",
+            10,
+            kv(&mut |k, v| seen.push((k.to_vec(), v.len(), v == &long[..]))),
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                (b"a".to_vec(), 1, false),
+                (b"b".to_vec(), 300 << 10, false),
+                (b"k".to_vec(), long.len(), true),
+                (b"y".to_vec(), 300 << 10, false),
+                (b"z".to_vec(), 1, false),
+            ],
+            "{what}"
+        );
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    db.put(b"a", b"x");
+    db.put(b"k", b"old");
+    db.put(b"z", b"y");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for round in 0..3u8 {
+        db.put(b"b", &vec![round; 300 << 10]);
+        if round == 0 {
+            db.put(b"k", &long);
+        }
+        db.put(b"y", &vec![round; 300 << 10]);
+        db.commit().unwrap();
+        db.settle().unwrap();
+    }
+    let level0 = |db: &Db| db.levels().1;
+    assert!(level0(&db) > 1, "the record lies in a level-0 piece");
+    check(&db, "sealed");
+    // A crash leaves the pieces where a close would merge them.
+    db.crash();
+    let mut db = Db::open(&dir, o.clone()).unwrap();
+    assert!(level0(&db) > 1, "the open took the pieces as they stood");
+    check(&db, "recovered");
+    db.flush().unwrap();
+    assert_eq!(level0(&db), 0, "the piece was merged");
+    check(&db, "merged");
+    db.close().unwrap();
+    let db = Db::open(&dir, o).unwrap();
+    check(&db, "reopened");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A directory's files, each by name with its bytes.
 fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
     dir_names(dir)
