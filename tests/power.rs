@@ -1448,13 +1448,17 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
         }
     };
     let (d, c) = (scratch("cp-life"), scratch("cp-life-of"));
-    let _ = std::fs::remove_dir_all(&c);
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    commits(&mut db, 0, 2);
-    db.checkpoint(&c).unwrap();
-    drop(db);
-    let found = files_of(&c);
-    assert!(!found.iter().any(|(n, _)| n.starts_with("wal-")));
+    let checkpointed = |opts: &Options| {
+        clear(&d);
+        let _ = std::fs::remove_dir_all(&c);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        commits(&mut db, 0, 2);
+        db.checkpoint(&c).unwrap();
+        drop(db);
+        let found = files_of(&c);
+        assert!(!found.iter().any(|(n, _)| n.starts_with("wal-")));
+        found
+    };
     let life = |s: &cutfs::Session, opts: &Options| {
         let mut db = Db::open(&d, opts.clone()).unwrap();
         commits(&mut db, 2, 4);
@@ -1465,16 +1469,16 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
     };
     // A slot written before its segments are synced (`manifest_pending`)
     // comes before the directory's sync for their names: one for the
-    // log's comes first.
+    // log's comes first. In a store of files, the one such a slot is of.
     {
-        lay(&d, &found);
-        let s = cutfs::watch(&[&d]);
-        let pending = Options {
+        let pending = common::files(Options {
             manifest_pending: true,
             direct_puts: false,
             run_spare: false,
             ..opts.clone()
-        };
+        });
+        lay(&d, &checkpointed(&pending));
+        let s = cutfs::watch(&[&d]);
         life(&s, &pending);
         let root = std::fs::canonicalize(&d).unwrap();
         let trail = s.trail();
@@ -1493,6 +1497,7 @@ fn a_checkpoints_first_life_cut_at_any_step_is_not_refused_for_its_log() {
             "the slot says a log stands whose name is behind no barrier: {trail:#?}"
         );
     }
+    let found = checkpointed(&opts);
     lay(&d, &found);
     let s = cutfs::watch(&[&d]);
     life(&s, &opts);
