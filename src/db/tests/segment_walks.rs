@@ -197,3 +197,115 @@ fn the_pieces_of_every_partition_are_found_in_one_walk() {
         assert!(many * few_n < 2 * few * many_n, "{many} fences, {few}");
     }
 }
+
+/// Whether the look after a scan planned.
+fn planned(db: &mut Db) -> bool {
+    db.scan(b"", 10, |_, _| ()).unwrap();
+    let made = |db: &Db| db.shared.seal_counts.plans.load(AtomicOrdering::Relaxed);
+    let kept = |db: &Db| {
+        db.shared
+            .seal_counts
+            .plans_kept
+            .load(AtomicOrdering::Relaxed)
+    };
+    let (m, k) = (made(db), kept(db));
+    db.with_maint(|m| {
+        m.idle_plan();
+        Ok(())
+    })
+    .unwrap();
+    let (m, k) = (made(db) - m, kept(db) - k);
+    assert_eq!(m + k, 1, "one look, planned or not");
+    m == 1
+}
+
+/// A scan over a store whose last idle plan started nothing makes no
+/// other, until a publish changes the store or a failed merge's inputs are
+/// due again.
+#[test]
+fn an_idle_plan_that_found_nothing_is_not_made_again() {
+    let opts = Options {
+        publish_in_background: false,
+        l0_trigger: 1000,
+        ..Options::default()
+    };
+    let (mut db, d, _) = partitioned("idle", 4, opts);
+    assert!(planned(&mut db), "the first look plans");
+    assert!(!planned(&mut db), "and the next has nothing new to find");
+    assert!(!planned(&mut db));
+    db.put(&key(1), b"again");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert!(planned(&mut db), "a landing is a store not looked at");
+    assert!(!planned(&mut db));
+    // A failed merge's inputs, kept out for a while and then due.
+    db.with_maint(|m| {
+        let inputs = vec![m.segs()[0].name.clone()];
+        m.not_yet_again(inputs);
+        m.failing[0].until = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!planned(&mut db), "kept out still");
+    db.with_maint(|m| {
+        m.failing[0].until = std::time::Instant::now();
+        Ok(())
+    })
+    .unwrap();
+    assert!(planned(&mut db), "due again");
+    assert!(!planned(&mut db), "and looked at");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Nor is a plan that started a merge, or was refused a thread for one,
+/// taken for one that found nothing, and a merge that is joined and fails,
+/// which publishes nothing, leaves its ranges to the next.
+#[test]
+fn an_idle_plan_is_made_again_past_a_refused_thread_and_a_failed_merge() {
+    let opts = Options {
+        publish_in_background: false,
+        l0_trigger: 2,
+        ..Options::default()
+    };
+    let (mut db, d, _) = partitioned("idle-refused", 4, opts);
+    let refuse = |db: &Db| {
+        db.shared
+            .refuse_threads
+            .fetch_or(REFUSE_MERGE, AtomicOrdering::Release)
+    };
+    for _ in 0..2 {
+        db.put(&key(1), b"again");
+        db.commit().unwrap();
+        refuse(&db);
+        db.seal().unwrap();
+        crate::bytes::wait_for("the seal's landing", || {
+            db.commit().unwrap();
+            !db.in_flight().0
+        });
+    }
+    let flying = |db: &mut Db| db.with_maint(|m| Ok(m.compacting.len())).unwrap();
+    assert_eq!(db.levels().1, 2, "premise: a range due");
+    assert_eq!(flying(&mut db), 0, "premise: its merge refused a thread");
+    refuse(&db);
+    assert!(planned(&mut db));
+    assert_eq!(flying(&mut db), 0, "premise: refused again");
+    assert!(planned(&mut db), "due still");
+    assert_eq!(flying(&mut db), 1, "and started");
+    assert!(planned(&mut db), "the store with a merge in flight");
+    assert!(!planned(&mut db), "looked at");
+    let failed = db.with_maint(|m| {
+        let fails = std::thread::spawn(|| Err(err("the merge failed (injected)")));
+        let made = std::mem::replace(&mut m.compacting[0].handle, fails);
+        made.join().unwrap()?;
+        let gen = m.state().gen;
+        let failed = m.join_merge(0);
+        assert_eq!(m.state().gen, gen, "premise: nothing published");
+        Ok(failed)
+    });
+    assert!(failed.unwrap().is_err(), "premise: the merge failed");
+    assert!(planned(&mut db), "its ranges are in no merge");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}

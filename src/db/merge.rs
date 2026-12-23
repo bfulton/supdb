@@ -2102,6 +2102,9 @@ pub(super) struct SealCounts {
     pub(super) merge_ns: AtomicU64,
     pub(super) merges: AtomicU64,
     pub(super) plans: AtomicU64,
+    /// Looks of the idle plan that planned nothing again, the store being
+    /// as the last one left it (`Maint::idle_settled`).
+    pub(super) plans_kept: AtomicU64,
     pub(super) merges_beside: AtomicU64,
     /// Partition merges started past `merge_parallel`, in a write-only
     /// stretch (`Options::merge_parallel_quiet`).

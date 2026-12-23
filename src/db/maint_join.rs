@@ -478,6 +478,7 @@ impl Maint {
         if self.compacting.len() >= self.opts.merge_parallel().max(1) {
             SealCounts::add(&self.shared.seal_counts.merges_quiet, 1);
         }
+        self.idle_none = None;
         self.compacting.push(Merging {
             inputs,
             bytes,
@@ -796,6 +797,7 @@ impl Maint {
             taken,
             ..
         } = self.compacting.remove(i);
+        self.idle_none = None;
         self.z_cancel_inputs(&inputs);
         // The plan this landing is owed, marked before the merge is
         // counted out: a writer that waits on the merges for the pieces

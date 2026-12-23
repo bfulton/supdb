@@ -2369,7 +2369,8 @@ pub struct Options {
     pub merge_chains_writes: bool,
     /// Under `merge_chains`, the segment work's own loop plans a merge
     /// when none is in flight and a scan has come since its last look,
-    /// at the base trigger as a landing's chain does: the chain plans
+    /// at the base trigger as a landing's chain does, unless the store is
+    /// as the last such plan left it, having started none: the chain plans
     /// only at a merge's landing, so where no merge was in flight when a
     /// burst ended nothing started one while the store was only read,
     /// and the pieces stood through the pass. The full-rewrite pass at

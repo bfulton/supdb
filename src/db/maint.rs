@@ -1234,6 +1234,7 @@ impl Maint {
             flush_owed: false,
             chain_life: 0,
             idle_life: 0,
+            idle_none: None,
             wake: None,
             shaped_at: 0,
             zbuild: None,
@@ -2172,14 +2173,35 @@ impl Maint {
         }
         self.idle_life = life;
         let op = self.op();
+        if self.idle_settled() {
+            SealCounts::add(&self.shared.seal_counts.plans_kept, 1);
+            self.plan_made();
+            return;
+        }
         let base = self.opts.l0_trigger.max(1);
+        self.idle_none = Some((self.state().gen, std::time::Instant::now()));
+        self.merge_unstarted = None;
         let done = self.plan_merges(base);
+        // A merge the system refused a thread for is due still.
+        if done.is_err() || self.merge_unstarted.is_some() {
+            self.idle_none = None;
+        }
         SealCounts::add(&self.shared.seal_counts.plans, 1);
         self.plan_made();
         if let Err(e) = done {
             self.post(e);
         }
         drop(op);
+    }
+
+    /// Whether an idle plan now would find what the last one did, which
+    /// started nothing: a scan alone makes no range due, and the plan is a
+    /// walk of every segment at each turn of the loop beside the scans.
+    fn idle_settled(&self) -> bool {
+        self.idle_none.is_some_and(|(gen, looked)| {
+            let due = |f: &FailedMerge| f.until > looked && f.until <= std::time::Instant::now();
+            gen == self.state().gen && !self.failing.iter().any(due)
+        })
     }
 
     /// Whether the writer's block forms leave the store's pieces to its

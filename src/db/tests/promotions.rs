@@ -209,11 +209,14 @@ fn holds(db: &Db, model: &Model, what: &str) {
     }
 }
 
-/// The scans that make a plan of the segment work's, and a commit after
-/// each.
+/// The scans that have the segment work look for a plan, and a commit
+/// after each.
 fn scans_and_commits(db: &mut Db, what: &str) {
     for i in 0..3 {
-        let plans = |db: &Db| db.shared.seal_counts.plans.load(AtomicOrdering::Relaxed);
+        let plans = |db: &Db| {
+            let c = &db.shared.seal_counts;
+            c.plans.load(AtomicOrdering::Relaxed) + c.plans_kept.load(AtomicOrdering::Relaxed)
+        };
         let made = plans(db);
         db.scan(b"", 10, |_, _| ()).unwrap();
         // And what a point read of a store of pieces leaves for the look
@@ -221,7 +224,7 @@ fn scans_and_commits(db: &mut Db, what: &str) {
         SealCounts::add(&db.shared.seal_counts.unshaped, 1);
         db.shared.unshaped_wake.store(true, AtomicOrdering::Release);
         if db.opts.publish_in_background {
-            crate::bytes::wait_for("the plan a scan makes", || plans(db) > made);
+            crate::bytes::wait_for("the look a scan makes", || plans(db) > made);
         } else {
             db.with_maint(|m| {
                 m.idle_plan();
