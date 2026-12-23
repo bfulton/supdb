@@ -2029,7 +2029,7 @@ fn an_rmw_that_overwrites_holds_its_lock_from_its_read_to_its_write() {
                 let (done, given) = rmw(m, &mut l, &k, &[2u8; 100]);
                 return (matches!(done, SharedRmw::Whole(true)), given, l.rewrites);
             }
-            let mut old = super::Replaced::new();
+            let mut old = super::Replaced::by(&[2u8; 100]);
             let done = m.lean_overwrite(&mut l, m.hash(&k), &k, &[2u8; 100], Some(&mut old));
             let given = vec![old.bytes().to_vec()];
             (done == LeanWrite::Done, given, l.rewrites)
@@ -2082,7 +2082,7 @@ fn a_lean_overwrite_writes_its_length_where_it_lies_and_leaves_the_rest() {
     let head = |k: &[u8]| MemTable::head(m.probe_entry(m.hash(k), k).unwrap().1);
     let (h1, used, lock1) = (head(&k1), m.vals.shared_used(), lock_of(&m, &k1));
     let rewrites = l.rewrites;
-    let mut old = super::Replaced::new();
+    let mut old = super::Replaced::by(&[2u8; 100]);
     assert_eq!(
         m.lean_overwrite(&mut l, m.hash(&k1), &k1, &[2u8; 100], Some(&mut old)),
         LeanWrite::Done
@@ -2098,7 +2098,7 @@ fn a_lean_overwrite_writes_its_length_where_it_lies_and_leaves_the_rest() {
             .lean_find(m.hash(k), k, false)
             .unwrap()
             .map(|_| lock_of(m, k));
-        let mut old = super::Replaced::new();
+        let mut old = super::Replaced::by(v);
         assert_ne!(
             m.lean_overwrite(l, m.hash(k), k, v, Some(&mut old)),
             LeanWrite::Done
