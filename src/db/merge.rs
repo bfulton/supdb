@@ -20,6 +20,14 @@ pub(super) fn merge_refusal_named(
     vault::reworded(&e, format!("{e} (a merge {shape}, over {inputs} inputs)"))
 }
 
+/// The system's code where `e` says there was no room for what was asked, on
+/// the device, in a quota or in memory: a failure that may pass by itself.
+#[cold]
+#[inline(never)]
+pub(super) fn no_room(e: &std::io::Error) -> Option<i32> {
+    crate::error::raw_code(e).filter(|c| [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM].contains(c))
+}
+
 /// Whether `e` is a writer's refusal of a key section past its limit.
 pub(super) fn is_recs_refusal(e: &std::io::Error) -> bool {
     e.to_string().contains(RECS_REFUSED)

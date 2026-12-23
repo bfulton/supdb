@@ -3453,14 +3453,24 @@ fn on_a_merge() -> bool {
 }
 
 /// A device out of space at each write in turn of a merge's outputs, a
-/// partition's or its index's: every commit goes on, the merge is made again
-/// once there is room, by a flush that answers `Ok`, and a power cut after
-/// it leaves every commit.
+/// partition's or its index's: every commit and every seal goes on, the merge
+/// is made again once there is room, by a flush that answers `Ok`, and a
+/// power cut after it leaves every commit. A flush that merges answers the
+/// refusal it waited for; one that leaves the merges to the background
+/// (`partition_on_flush` off) answers none, and the settle after it may.
 #[test]
 fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
+    full_at_a_merges_write("full-merge", true);
+    full_at_a_merges_write("full-merge-later", false);
+}
+
+fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
     const COMMITS: usize = 24;
-    let opts = common::files(base());
-    let d = scratch("full-merge");
+    let opts = Options {
+        partition_on_flush,
+        ..common::files(base())
+    };
+    let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     let (mut met, mut answered) = (0, 0);
     for k in 1.. {
@@ -3493,18 +3503,32 @@ fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
             db.commit()
                 .unwrap_or_else(|e| panic!("write {k}: commit {c}: {e}"));
             match c % 7 {
-                3 => told("a seal", db.seal()),
-                5 => told("a flush", db.flush()),
+                3 => db
+                    .seal()
+                    .unwrap_or_else(|e| panic!("write {k}: a seal: {e}")),
+                5 if partition_on_flush => told("a flush", db.flush()),
+                5 => db
+                    .flush()
+                    .unwrap_or_else(|e| panic!("write {k}: a flush: {e}")),
                 _ => (),
             }
         }
-        told("a flush", db.flush());
+        match partition_on_flush {
+            true => told("a flush", db.flush()),
+            // Who waits for the merges here.
+            false => {
+                db.flush()
+                    .unwrap_or_else(|e| panic!("write {k}: a flush: {e}"));
+                told("a settle", db.settle());
+            }
+        }
         let hit = s.faults() - faults;
         assert!(hit <= 1, "write {k}: one write refused, and {hit} were");
-        assert_eq!(
-            full, hit,
-            "write {k}: refused, and answered this many times"
+        assert!(
+            full <= hit,
+            "write {k}: {hit} refused, and answered {full} times"
         );
+        assert_eq!(db.stats().merges_put_off, hit, "write {k}: counted");
         db.flush()
             .unwrap_or_else(|e| panic!("write {k}: a flush with room again: {e}"));
         db.settle().unwrap();
@@ -3520,8 +3544,120 @@ fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
             break;
         }
     }
-    eprintln!("full-merge: {met} writes refused, {answered} answered by a call");
+    eprintln!("{name}: {met} writes refused, {answered} answered by a call");
     assert!(met > 3, "premise: a merge's writes were refused: {met}");
+    // Off, whether the settle is what meets it is the background's timing.
+    assert!(
+        answered > 0 || !partition_on_flush,
+        "premise: a flush met one"
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store that leaves its merges to the background, every write of a merge's
+/// outputs refused with `code`, and the first call of its commits that
+/// answers: `None` once a merge was refused and `COMMITS` more were taken.
+/// With it the merges put off since that first refusal, and the seconds.
+fn refused_for_long(
+    d: &std::path::Path,
+    s: &cutfs::Session,
+    code: i32,
+    publish_in_background: bool,
+) -> (Db, Option<supdb::Error>, u64, u64) {
+    const COMMITS: usize = 400;
+    let opts = Options {
+        partition_on_flush: false,
+        publish_in_background,
+        ..common::files(base())
+    };
+    let mut db = Db::create(d, opts).unwrap();
+    s.fault(Box::new(move |w, p| {
+        let out = named(p, "par-") || named(p, "ord-");
+        (out && writes_to(w) && on_a_merge()).then_some(code)
+    }));
+    let faults = s.faults();
+    let began = std::time::Instant::now();
+    let mut c = 0;
+    while s.faults() == faults {
+        assert!(began.elapsed().as_secs() < 60, "premise: a merge writes");
+        write(&mut db, c);
+        if let Err(e) = db.commit() {
+            return (db, Some(e), 0, 0);
+        }
+        c += 1;
+    }
+    let since = std::time::Instant::now();
+    for c in c..c + COMMITS {
+        write(&mut db, c);
+        if let Err(e) = db.commit() {
+            return (db, Some(e), 0, 0);
+        }
+    }
+    let put_off = db.stats().merges_put_off;
+    (db, None, put_off, since.elapsed().as_secs())
+}
+
+/// A device that stays full to every merge, a quota or the memory as well:
+/// each commit is taken, the merges refused are counted with the reason, and
+/// they are begun by the store's own clock and not by the commits. With room
+/// again the store merges, and the reason is gone.
+#[test]
+fn a_device_that_stays_full_to_the_merges_is_not_asked_at_every_commit() {
+    for code in [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM] {
+        let d = scratch(&format!("full-for-long-{code}"));
+        let s = cutfs::watch(&[&d]);
+        let (mut db, told, put_off, secs) = refused_for_long(&d, &s, code, true);
+        assert!(told.is_none(), "{code}: a commit answered {told:?}");
+        eprintln!("full-for-long {code}: {put_off} merges put off, {secs} s");
+        assert!(put_off > 0, "{code}: a refused merge is counted");
+        assert_eq!(db.stats().merge_put_off_for, Some(code));
+        assert!(put_off <= 4 + 2 * secs, "{code}: {put_off} in {secs} s");
+        s.fault(Box::new(|_, _| None));
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let after = db.stats();
+        assert!(after.merges_put_off >= put_off, "the count only goes up");
+        assert_eq!(after.merge_put_off_for, None, "a merge landed since");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A settle answers the merge it waits for that found no room, which the
+/// flush before it began and did not wait for. The store has no thread of its
+/// own here, so that nobody but the settle can be the one to join it.
+#[test]
+fn a_settle_answers_the_merge_it_waits_for_that_found_no_room() {
+    let d = scratch("full-settle");
+    let s = cutfs::watch(&[&d]);
+    let (mut db, told, _, _) = refused_for_long(&d, &s, libc::ENOSPC, false);
+    assert!(told.is_none(), "a commit answered {told:?}");
+    db.flush().unwrap();
+    let e = db.settle().expect_err("no room, and pieces to merge");
+    assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}");
+    s.fault(Box::new(|_, _| None));
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.stats().merge_put_off_for, None, "a merge landed since");
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A merge's write that fails for anything but room is the next commit's to
+/// tell, and no merge put off.
+#[test]
+fn a_merges_failed_write_is_told_to_a_commit() {
+    let d = scratch("merge-eio");
+    let s = cutfs::watch(&[&d]);
+    let (db, told, _, _) = refused_for_long(&d, &s, libc::EIO, true);
+    let e = told.expect("a commit answers it");
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    let stats = db.stats();
+    assert_eq!((stats.merges_put_off, stats.merge_put_off_for), (0, None));
+    drop(db);
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }

@@ -1242,13 +1242,23 @@ fn a_merge_an_open_could_not_begin_refuses_no_commit() {
 }
 
 /// Merges that land in one turn chain merges nobody asked for only where
-/// nobody asked for any of them, whichever was joined last.
+/// nobody asked for any of them, whichever was joined last, and no seal has
+/// landed since the open, in that turn or before it.
 #[test]
 fn a_merge_chained_from_a_seals_beside_an_opens_is_asked_for() {
-    for unasked in [[true, true], [true, false], [false, true], [false, false]] {
-        let (d, mut db) = due_and_unmerged(&format!("dead-two-{unasked:?}"), 1);
+    for (unasked, sealed) in [
+        ([true, true], false),
+        ([true, true], true),
+        ([true, false], false),
+        ([false, true], false),
+        ([false, false], false),
+    ] {
+        let (d, mut db) = due_and_unmerged(&format!("dead-two-{unasked:?}-{sealed}"), 1);
         let chained = db
             .with_maint(|m| {
+                // The fixture's seal landed in this life: said and unsaid.
+                assert!(m.seal_landed, "a seal's landing is noted");
+                m.seal_landed = sealed;
                 let ranges = m.dead_ranges();
                 for (f, by_open) in ranges.into_iter().zip(unasked) {
                     m.unasked = by_open;
@@ -1264,8 +1274,11 @@ fn a_merge_chained_from_a_seals_beside_an_opens_is_asked_for() {
             })
             .unwrap();
         assert!(!chained.is_empty(), "premise: a merge chained");
-        let nobodys = unasked == [true, true];
-        assert!(chained.iter().all(|&c| c == nobodys), "{unasked:?}");
+        let nobodys = unasked == [true, true] && !sealed;
+        assert!(
+            chained.iter().all(|&c| c == nobodys),
+            "{unasked:?}, {sealed}"
+        );
         db.settle().unwrap();
         assert_eq!(db.levels(), (6, 0));
         drop(db);
@@ -1297,7 +1310,8 @@ fn a_settle_whose_merges_get_no_thread_answers_it() {
     let (d, mut db) = due_and_unmerged("dead-threads", MERGE_BYTES_CAP);
     for _ in 0..3 {
         refuse_a_merge(&db);
-        db.settle().expect_err("no thread, and the ranges due");
+        let e = db.settle().expect_err("no thread, and the ranges due");
+        assert!(e.to_string().contains("a merge's thread"), "{e}");
     }
     assert_eq!(db.levels(), (6, 6));
     db.settle().unwrap();
@@ -1315,11 +1329,15 @@ fn a_settle_over_a_merge_refused_for_good_answers_it() {
     inputs.sort_unstable();
     db.with_maint(|m| {
         m.merges_refused.push(inputs);
+        // What earlier plans left, which is no reason of this settle's.
+        assert!(m.merge_unstarted.is_some(), "premise: a refused thread");
+        m.refused_due = Some(err("another plan's"));
         Ok(())
     })
     .unwrap();
     for _ in 0..2 {
-        db.settle().expect_err("no merge may take what is due");
+        let e = db.settle().expect_err("no merge may take what is due");
+        assert!(e.to_string().contains("no merge may take"), "{e}");
     }
     assert_eq!(db.levels(), (6, 6));
     drop(db);

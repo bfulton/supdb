@@ -189,13 +189,18 @@ impl Maint {
                     return Ok(());
                 }
                 self.join_seal(true)?;
+                self.waited_for = self.opts.compact() && self.opts.partition_on_flush;
                 let out = self.drain();
+                self.waited_for = false;
                 self.shared.drain_steps.stamp(12);
                 out
             }
             MaintAsk::Settle => {
                 self.join_seal(false)?;
-                self.settle_merges()?;
+                self.waited_for = true;
+                let merged = self.settle_merges();
+                self.waited_for = false;
+                merged?;
                 // Every piece the open left to the reads verified, and the
                 // segments returned to the plain mapping
                 // (`KeyCheck::AtFirstRead`), while a turn makes progress.
@@ -352,7 +357,7 @@ impl Maint {
                 && (reads || writes || self.range_behind(base.saturating_mul(2)));
             if plans {
                 self.merge_why.1 = true;
-                self.unasked = self.landed_unasked;
+                self.unasked = self.landed_unasked && !self.seal_landed;
                 done = self.plan_merges(base);
                 self.unasked = false;
                 self.merge_why.1 = false;
@@ -1270,6 +1275,8 @@ impl Maint {
             merge_why: (0, false),
             unasked: false,
             landed_unasked: false,
+            seal_landed: false,
+            waited_for: false,
             replan_owed: false,
             short_last: None,
             quiet_looks: 0,
@@ -1800,6 +1807,7 @@ impl Maint {
         } else {
             None
         };
+        self.seal_landed = true;
         self.publish_segs_with(segs, Some(table), fresh);
         self.shared.drain_steps.stamp(17);
         // What the manifests on the device cover as this landing begins:
@@ -2250,6 +2258,8 @@ impl Maint {
             // the loads. What the drain would schedule is owed to that
             // merge's landing instead (`flush_owed`).
             self.join_finished()?;
+            // One that failed is scheduled again below, at once.
+            self.end_the_wait();
             if !self.compacting.is_empty() {
                 // What is owed is what `flush_schedule` decides at the
                 // landing, nothing where the flush schedules nothing.

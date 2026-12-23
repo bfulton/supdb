@@ -1095,10 +1095,16 @@ impl Maint {
         let merged = match self.merged_set(ran, &inputs, began, why) {
             Ok(merged) => merged,
             Err(e) => {
+                let no_room = no_room(&e);
+                if let Some(code) = no_room {
+                    self.shared.put_off(code);
+                }
+                let quiet = join || unasked || (no_room.is_some() && !self.waited_for);
                 let e = self.merge_failed(inputs, &taken, e);
                 // A merge nobody asked for answers nobody: a join
-                // (`join_ranges`), or one an open began (`unasked`).
-                if (join || unasked) && !vault::is_sync_failure(&e) && !panicked {
+                // (`join_ranges`), one an open began (`unasked`), or one
+                // no call waits for that wanted room (`waited_for`).
+                if quiet && !vault::is_sync_failure(&e) && !panicked {
                     return Ok(());
                 }
                 return Err(e);
@@ -1111,6 +1117,9 @@ impl Maint {
         );
         self.publish_segs(merged);
         self.publish()?;
+        self.shared
+            .merge_put_off_for
+            .store(0, AtomicOrdering::Relaxed);
         // The outputs' files built at their finish
         // (`Options::zpages_build_at_finish`) may cover the keys the attach
         // needs: the reading that refused it is dropped where they do.

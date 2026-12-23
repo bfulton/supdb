@@ -316,7 +316,9 @@ pub struct Options {
     /// instead of a Bloom check on each of several overlapping ones, at the
     /// price of a second pass over what was just sealed inside the flush. Off,
     /// the flush promotes what it can by link and leaves the rest to the
-    /// background merges, which start once a range is due one (`l0_trigger`).
+    /// background merges, which start once a range is due one (`l0_trigger`);
+    /// one that fails for want of room is made again, and told to no call
+    /// but a `settle` that waits for it (`Stats::merges_put_off` counts it).
     pub partition_on_flush: bool,
     /// The store's open fixes glibc's mmap threshold for the process at
     /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the

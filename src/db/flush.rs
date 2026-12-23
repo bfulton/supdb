@@ -1566,7 +1566,9 @@ impl Db {
     /// and what was owed is scheduled and lands before it returns. A store
     /// dropped before that landing, without its `close`, joins the merge,
     /// lands nothing of it and drops what was owed; the next open removes
-    /// the merge's outputs, which no manifest names.
+    /// the merge's outputs, which no manifest names. A merge that fails for
+    /// want of room is made again, and told to no call but a `settle` that
+    /// waits for it (`Stats::merges_put_off` counts it).
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) -- a failed
     /// sync of the log or of an ordered run's file, a seal that fails to

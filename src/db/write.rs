@@ -2046,13 +2046,15 @@ impl Db {
     /// a failure of it does not fail the commit that came before it. It is
     /// answered elsewhere:
     ///
-    /// - By the next `commit`, once, which commits nothing: a failure of
-    ///   what the writes led to, a seal or the merges it made due. So a
-    ///   store with a damaged segment that is due to be merged, and nothing
-    ///   else due, refuses one commit for each seal that lands.
-    /// - By no commit, and only by the `settle` or the `flush` that needs
-    ///   the range: a merge that opening the store began, or one that
-    ///   followed from it.
+    /// - By the next `commit`, once, which commits nothing: a seal that
+    ///   failed, or a merge that writes made due and that failed for
+    ///   anything but want of room. So a store with a damaged segment
+    ///   that is due to be merged, and nothing else due, refuses one commit
+    ///   for each seal that lands.
+    /// - By no commit, and only by the `settle` or the `flush` that waits
+    ///   for it: a merge that failed for want of room, which the store makes
+    ///   again by itself (`Stats::merges_put_off`); and any merge that opening the
+    ///   store began, or that followed from it.
     ///
     /// The block cache is upkeep a commit does too, and a failure of that is
     /// no commit's: the read that needs the bytes answers it.

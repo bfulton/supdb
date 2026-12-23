@@ -622,6 +622,14 @@ pub struct Stats {
     pub merges_in_flight: usize,
     /// The bytes of those merges' inputs.
     pub merge_in_flight_bytes: u64,
+    /// Merges that failed for want of room, on the device, in a quota or in
+    /// memory, over the store's life. Nothing is lost by one: the store
+    /// makes it again after a while, and tells a `settle` or a `flush` that
+    /// waited for it and no other call.
+    pub merges_put_off: u64,
+    /// The system's code for the last of them (`ENOSPC`, `EDQUOT`,
+    /// `ENOMEM`), and `None` once a merge has landed since.
+    pub merge_put_off_for: Option<i32>,
     /// The bytes the open walked of the log (the WAL's valid frames and the
     /// runs of ordered ingest it took), zero for a store `Db::create` made.
     pub open_replayed_log_bytes: u64,
