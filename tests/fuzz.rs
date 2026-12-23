@@ -267,11 +267,40 @@ mod cutfs;
 const DEFAULT_SEEDS: u64 = 4;
 
 fn env_u64(name: &str) -> Option<u64> {
-    std::env::var(name).ok().and_then(|v| v.parse().ok())
+    let v = std::env::var(name).ok()?;
+    let n = v.parse();
+    Some(n.unwrap_or_else(|_| panic!("{name}={v}: not a number")))
 }
 
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v == "1")
+    match std::env::var(name).as_deref() {
+        Ok("1") => true,
+        Err(_) | Ok("" | "0") => false,
+        Ok(v) => panic!("{name}={v}: a switch is 1 or 0, and this would run without it"),
+    }
+}
+
+/// A switch no line here reads is a range run without it, and green: the
+/// names of `ours` that are none of this file's.
+fn unread(ours: impl Iterator<Item = String>) -> Vec<String> {
+    let text = include_str!("fuzz.rs");
+    ours.filter(|n| n.starts_with("ZFUZZ_") && !text.contains(&format!("\"{n}\"")))
+        .collect()
+}
+
+fn known_switches() {
+    let none = unread(std::env::vars_os().filter_map(|(n, _)| n.into_string().ok()));
+    assert!(none.is_empty(), "no switch of the fuzz: {none:?}");
+}
+
+#[test]
+fn a_switch_the_fuzz_does_not_read_is_named() {
+    let odd = ["ZFUZZ_CIPHERS", "ZFUZZ_CIPHER", "PATH", "ZFUZZ_FROM"];
+    // Spelled in two, or it would be a name this file has.
+    let odd = odd
+        .iter()
+        .map(|n| n.replace("CIPHERS", concat!("CIPH", "RE")));
+    assert_eq!(unread(odd), [concat!("ZFUZZ_CIPH", "RE")]);
 }
 
 /// Whether the `z` store is kept in one file (`ZFUZZ_ONEFILE`).
@@ -4717,6 +4746,7 @@ fn fuzz_range_under_a_cipher_with_the_compact_form() {
 }
 
 fn run_range() {
+    known_switches();
     let from = env_u64("ZFUZZ_FROM").unwrap_or(0);
     let to = env_u64("ZFUZZ_TO").unwrap_or(from + DEFAULT_SEEDS);
     let want_cache =
@@ -5500,6 +5530,7 @@ const STRIDE_PAD: usize = 8;
 
 #[test]
 fn concurrent_range() {
+    known_switches();
     let from = env_u64("ZFUZZ_FROM").unwrap_or(0);
     let to = env_u64("ZFUZZ_TO").unwrap_or(from + 3);
     let ops = env_u64("ZFUZZ_OPS").unwrap_or(4000) as usize;
