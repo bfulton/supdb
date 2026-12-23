@@ -1237,11 +1237,14 @@ struct Kept {
     /// saves.
     known: [AtomicU64; KNOWN],
     /// For the tests: chunk states looked at by a borrow, chunks claimed for
-    /// a fill, and the look at the bound before a claim switched off.
+    /// a fill, the bytes of pages asked for ahead, and the look at the bound
+    /// before a claim switched off.
     #[cfg(test)]
     walked: AtomicU64,
     #[cfg(test)]
     claims: AtomicU64,
+    #[cfg(all(test, target_os = "linux"))]
+    asked: AtomicU64,
     #[cfg(test)]
     no_look: std::sync::atomic::AtomicBool,
 }
@@ -1279,6 +1282,8 @@ impl Kept {
             walked: AtomicU64::new(0),
             #[cfg(test)]
             claims: AtomicU64::new(0),
+            #[cfg(all(test, target_os = "linux"))]
+            asked: AtomicU64::new(0),
             #[cfg(test)]
             no_look: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1324,6 +1329,8 @@ impl Kept {
         if from < to {
             let page = crate::bytes::os_page_size();
             let (a, b) = (from as usize / page * page, to as usize);
+            #[cfg(all(test, target_os = "linux"))]
+            self.asked.fetch_add((b - a) as u64, Ordering::Relaxed);
             // SAFETY: a range inside this mapping, which lives as long as
             // `self`. The advice faults the pages in as a write would and
             // writes nothing: a chunk already kept reads the same after.
@@ -2651,17 +2658,10 @@ mod tests {
     fn pages_asked_for_ahead_stay_inside_the_bound() {
         let p = plain(1 << 20);
         let stored = envelope(&p, 12, 5, 11);
-        // The kept mapping's pages the kernel holds now.
-        let resident = |e: &Encrypted<SliceBytes, Toy>| {
-            let k = e.kept.as_ref().unwrap();
-            let mut vec = vec![0u8; k.map.len().div_ceil(4096)];
-            // SAFETY: the mapping lives as long as the reader, and `vec`
-            // has a byte for each of its pages.
-            let rc =
-                unsafe { libc::mincore(k.map.as_mut_ptr().cast(), k.map.len(), vec.as_mut_ptr()) };
-            assert_eq!(rc, 0);
-            vec.iter().filter(|&&b| b & 1 != 0).count()
-        };
+        // Counted where they are asked for: what the kernel then holds may be
+        // more, since it may fault a larger folio in around a page.
+        let asked =
+            |e: &Encrypted<SliceBytes, Toy>| e.kept.as_ref().unwrap().asked.load(Ordering::Relaxed);
         let bound = ReadOptions {
             keep_bytes: 16 * 4080,
         };
@@ -2671,16 +2671,14 @@ mod tests {
             "the whole object is past the bound"
         );
         assert_eq!(e.kept_bytes(), 16 * 4080);
-        assert!(
-            resident(&e) <= 17,
-            "pages taken past the bound: {}",
-            resident(&e)
-        );
+        assert_eq!(asked(&e), 16 * 4080, "asked for what it may keep");
         assert_eq!(read_whole(&e).unwrap(), p);
+        assert_eq!(asked(&e), 16 * 4080, "a reader at its bound asks no more");
 
         let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &ReadOptions::default())
             .unwrap();
         assert_eq!(e.slice_at(4096, 300_000).unwrap(), &p[4096..304_096]);
+        assert!(asked(&e) >= 300_000, "a long range is asked for whole");
         assert_eq!(e.slice_at(0, p.len()).unwrap(), &p[..]);
         assert_eq!(e.kept_bytes(), p.len() as u64);
     }
