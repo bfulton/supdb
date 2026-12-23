@@ -1086,18 +1086,49 @@ impl StoreChecks {
     }
 }
 
+/// A word a failed piece is said in: the protocol's view of an `AtomicU64`
+/// (`refuse_piece`, `piece_refused`), so that its code runs over the checks'
+/// own words and, under `cfg(loom)`, over a model's (`sync`).
+pub(crate) trait RefusalWord {
+    fn load(&self, order: std::sync::atomic::Ordering) -> u64;
+    fn fetch_or(&self, v: u64, order: std::sync::atomic::Ordering) -> u64;
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: std::sync::atomic::Ordering,
+        failure: std::sync::atomic::Ordering,
+    ) -> std::result::Result<u64, u64>;
+}
+
+impl RefusalWord for std::sync::atomic::AtomicU64 {
+    #[inline(always)]
+    fn load(&self, order: std::sync::atomic::Ordering) -> u64 {
+        std::sync::atomic::AtomicU64::load(self, order)
+    }
+    #[inline(always)]
+    fn fetch_or(&self, v: u64, order: std::sync::atomic::Ordering) -> u64 {
+        std::sync::atomic::AtomicU64::fetch_or(self, v, order)
+    }
+    #[inline(always)]
+    fn compare_exchange(
+        &self,
+        current: u64,
+        new: u64,
+        success: std::sync::atomic::Ordering,
+        failure: std::sync::atomic::Ordering,
+    ) -> std::result::Result<u64, u64> {
+        std::sync::atomic::AtomicU64::compare_exchange(self, current, new, success, failure)
+    }
+}
+
 /// Piece `p` found to fail its word: the damage kept for the store first
 /// (`keep`), then the failure of these checks, and the piece's bit in its
 /// word of `bad` last. Another thread that finds the bit hashes nothing and
 /// keeps nothing (`piece_refused`), and the bytes it is refused read as a
 /// key that is not there, so the damage its read's end asks for has to
 /// stand by then (`StoreChecks::damage`).
-pub(crate) fn refuse_piece(
-    bad: &crate::sync::AtomicU64,
-    failed: &crate::sync::AtomicU64,
-    p: usize,
-    keep: impl FnOnce(),
-) {
+pub(crate) fn refuse_piece<W: RefusalWord>(bad: &W, failed: &W, p: usize, keep: impl FnOnce()) {
     use std::sync::atomic::Ordering;
     keep();
     let _ = failed.compare_exchange(0, p as u64 + 1, Ordering::AcqRel, Ordering::Acquire);
@@ -1107,7 +1138,7 @@ pub(crate) fn refuse_piece(
 /// Whether piece `p` has failed, by its word of the bits: what was kept
 /// before the bit was set is seen by whoever finds it (`refuse_piece`).
 #[inline(always)]
-pub(crate) fn piece_refused(bad: &crate::sync::AtomicU64, p: usize) -> bool {
+pub(crate) fn piece_refused<W: RefusalWord>(bad: &W, p: usize) -> bool {
     bad.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (p % 64)) != 0
 }
 
@@ -1128,10 +1159,10 @@ pub struct PieceChecks {
     lead: usize,
     bits: Box<[std::sync::atomic::AtomicU64]>,
     /// The first piece that failed, plus one; zero while none has.
-    failed: crate::sync::AtomicU64,
+    failed: std::sync::atomic::AtomicU64,
     /// A bit a piece that failed, so that a touch of it after is refused
     /// by a load and not hashed again (`refuse_piece`).
-    bad: Box<[crate::sync::AtomicU64]>,
+    bad: Box<[std::sync::atomic::AtomicU64]>,
     /// Where a failure is kept for the store, with the segment's name
     /// (`StoreChecks`), set by the store as it opens the segment.
     damage: std::sync::OnceLock<(std::sync::Arc<StoreChecks>, String)>,
@@ -1158,9 +1189,9 @@ impl PieceChecks {
             bits: (0..n.div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            failed: crate::sync::AtomicU64::new(0),
+            failed: std::sync::atomic::AtomicU64::new(0),
             bad: (0..n.div_ceil(64))
-                .map(|_| crate::sync::AtomicU64::new(0))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             damage: std::sync::OnceLock::new(),
             all: std::sync::atomic::AtomicBool::new(n == 0),
@@ -4926,8 +4957,8 @@ mod block_tests {
     #[test]
     fn a_failed_piece_is_refused_only_once_its_damage_is_kept() {
         let (bad, failed) = (
-            crate::sync::AtomicU64::new(0),
-            crate::sync::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(0),
         );
         let mut kept = false;
         refuse_piece(&bad, &failed, 5, || {
