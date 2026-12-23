@@ -650,7 +650,7 @@ impl Maint {
             let mut out = Seg::open(
                 &self.dir,
                 name,
-                self.advice_random(),
+                self.maps_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 // Verified whole at its landing, whatever the store does at

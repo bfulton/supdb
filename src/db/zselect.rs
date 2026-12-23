@@ -2663,6 +2663,26 @@ pub struct Budget {
     pub kernel: Option<u64>,
 }
 
+/// The least room a fill is begun for (`fill_begins`).
+pub const FILL_LEAST: u64 = 16 << 20;
+
+/// Whether point reads of `total` bytes of files, `held` of them in the
+/// page cache, are read around while `room` more fits it: a page a read
+/// did not ask for costs it a longer transfer now and saves a later read a
+/// round trip where it is still held then, so it is taken where the cache
+/// would hold half the files or more once its room is full, and where the
+/// room is worth a change of advice.
+pub fn fill_begins(total: u64, held: u64, room: u64) -> bool {
+    let takes = total.saturating_sub(held).min(room);
+    takes >= FILL_LEAST && held.saturating_add(takes) >= total / 2
+}
+
+/// Whether a fill begun ends at `room`: what is read around from here on
+/// pushes out what the reads before it brought in.
+pub fn fill_ends(room: u64) -> bool {
+    room < FILL_LEAST / 4
+}
+
 /// A twentieth of the limit, and sixty-four mebibytes at least: what the
 /// model leaves for the kernel's own and the page cache's slack.
 pub fn margin(limit: u64) -> u64 {

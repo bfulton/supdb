@@ -7102,6 +7102,8 @@ impl Engine for Supdb {
             ("zpage_ask_join_ms", z.ask_join_ms as f64),
             ("zpage_rewarm_trims", z.rewarm_trims as f64),
             ("zpage_rewarm_trim_bytes", z.rewarm_trim_bytes as f64),
+            ("fills", z.fills as f64),
+            ("fill_ends", z.fill_ends as f64),
             ("zpage_raw_rewarms", z.raw_rewarms as f64),
             ("zpage_raw_rewarm_files", z.raw_rewarm_files as f64),
             ("zpage_raw_rewarm_bytes", z.raw_rewarm_bytes as f64),

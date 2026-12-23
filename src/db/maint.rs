@@ -1182,6 +1182,8 @@ impl Maint {
             z_handed_gen: u64::MAX,
             z_refresh_due: false,
             z_leaves_raw: false,
+            fill_due: None,
+            fill_faults: 0,
             z_misfit_caches: false,
             z_past_fill: false,
             z_coding_pick: None,
@@ -1638,7 +1640,7 @@ impl Maint {
             let seg = std::sync::Arc::new(Seg::open_landed(
                 &self.dir,
                 name,
-                self.advice_random(),
+                self.maps_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 facts.get(i).cloned().flatten(),
@@ -3057,7 +3059,7 @@ impl Maint {
                 Some(checks) if !checks.all() => Seg::open_first_read(
                     &self.dir,
                     &new,
-                    self.advice_random(),
+                    self.maps_random(),
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
                     &self.shared.store_checks,
@@ -3066,7 +3068,7 @@ impl Maint {
                 _ => Seg::open(
                     &self.dir,
                     &new,
-                    self.advice_random(),
+                    self.maps_random(),
                     self.opts.read_advice != ReadAdvice::Normal,
                     self.opts.segment.checksums,
                     KeyCheck::Never,

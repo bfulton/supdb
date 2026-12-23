@@ -488,6 +488,12 @@ pub struct ZCounts {
     /// trims gave back.
     pub rewarm_trims: u64,
     pub rewarm_trim_bytes: u64,
+    /// The looks at the page cache's unused room, the fills begun -- point
+    /// reads read around while it had room for the store's files -- and
+    /// those ended for want of room.
+    pub fill_looks: u64,
+    pub fills: u64,
+    pub fill_ends: u64,
     /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files short of the line left
     /// for want of room.

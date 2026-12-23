@@ -3626,7 +3626,8 @@ const GATE_STRIDE: u8 = 2;
 pub(super) struct ZFile {
     /// The file, mapped. Advised `MADV_RANDOM` at attach whenever the store
     /// advises its mappings at all (`ReadAdvice` other than `Normal`), and
-    /// then left alone, as the ordered companion's mapping is, whatever
+    /// then left so but while the page cache has room for what is read
+    /// around a fault (`Maint::fill_look`), whatever
     /// mode the store is in at that moment or later: only point reads and
     /// counts read a form file -- the scans of a covered partition are walked
     /// raw -- and a point read is random in every phase of the store, so
@@ -5732,6 +5733,16 @@ impl ZFile {
         popcount(&self.bad)
     }
 
+    /// The file's mapping advised for reads far apart, or by the kernel's
+    /// default (`Reader::advise_forms`).
+    pub(super) fn advise(&self, random: bool) {
+        if random {
+            self.map.advise_random();
+        } else {
+            self.map.advise_normal();
+        }
+    }
+
     /// The share of the file a read would find in memory now, asked of
     /// its mapping (`Bytes::resident_share`): whether a build that reads
     /// the form reads memory or the device. Over the whole file whichever
@@ -6612,6 +6623,11 @@ pub(super) struct ZEvents {
     /// trims gave back.
     pub rewarm_trims: AtomicU64,
     pub rewarm_trim_bytes: AtomicU64,
+    /// The looks at the page cache's unused room that read it, the fills
+    /// begun, and those ended for want of room (`Maint::fill_look`).
+    pub fill_looks: AtomicU64,
+    pub fills: AtomicU64,
+    pub fill_ends: AtomicU64,
     /// The rewarms that asked for the raw form's files, the files asked, the bytes of them
     /// the page cache did not hold, and the files left for want of room.
     pub raw_rewarms: AtomicU64,
@@ -10774,16 +10790,35 @@ impl ZInject {
 /// that costs a syscall and no file. `None` off Linux and where the call
 /// fails. `RUSAGE_THREAD` is Linux's 1, named here because the libc
 /// crate this tree builds with does not name it for this target.
-// The door (tests/data/door.txt): getrusage (G3: Memory).
-#[allow(clippy::disallowed_methods)]
 pub(super) fn thread_major_faults() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
         const RUSAGE_THREAD: libc::c_int = 1;
+        return major_faults_of(RUSAGE_THREAD);
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// The process's major faults, cumulative, every thread's
+/// (`getrusage(RUSAGE_SELF)`): whether anything it read lately came from
+/// the device. `None` off Linux and where the call fails.
+pub(super) fn process_major_faults() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return major_faults_of(libc::RUSAGE_SELF);
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+// The door (tests/data/door.txt): getrusage (G3: Memory).
+#[allow(clippy::disallowed_methods)]
+#[cfg(target_os = "linux")]
+fn major_faults_of(who: libc::c_int) -> Option<u64> {
+    {
         // SAFETY: a zeroed rusage is a valid out-buffer for the call's one
         // write.
         let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrusage(RUSAGE_THREAD, &mut ru) } == 0 {
+        if unsafe { libc::getrusage(who, &mut ru) } == 0 {
             return Some(ru.ru_majflt as u64);
         }
     }

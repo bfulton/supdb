@@ -305,28 +305,25 @@ impl Reader {
     #[cold]
     #[inline(never)]
     pub(super) fn advise_switch(&self, random: bool) {
-        self.set_advice_random(random);
-        // Segments only. A segment's pages are walked in whichever way the
-        // workload is walking them, so the advice follows the phase; the
-        // ordered companion is reached only by a binary search and a
-        // form file only by point reads and counts, and both are left on
-        // `MADV_RANDOM` in both.
-        for s in self.segs() {
-            if random {
-                s.blob.advise_random();
-            } else {
-                s.blob.advise_normal();
-            }
-        }
+        self.advise_set(ADVICE_FAR, random);
     }
 
-    /// Which mode the segment mappings are in: `true` is `MADV_RANDOM`.
+    /// Which phase the store advises its segment mappings by: `true` is
+    /// reads far apart, which are advised `MADV_RANDOM` but while the page
+    /// cache has room standing unused for what they bring in
+    /// (`Maint::fill_look`).
     ///
     /// The store's own record of what it last asked for, which is what a
     /// check needs to compare against the mappings themselves -- the
     /// interesting failure is the two disagreeing.
     pub fn advice_random(&self) -> bool {
-        self.shared.advice_random.load(AtomicOrdering::Relaxed)
+        self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0
+    }
+
+    /// Whether the segment mappings are `MADV_RANDOM` now: what a segment
+    /// opened now is given.
+    pub(super) fn maps_random(&self) -> bool {
+        advice_maps_random(self.shared.advice.load(AtomicOrdering::Acquire))
     }
 
     /// Whether reads route to the pieces over their range, for a test to
@@ -777,6 +774,9 @@ impl Reader {
             ask_join_ms: get(&ev.ask_join_ms),
             rewarm_trims: get(&ev.rewarm_trims),
             rewarm_trim_bytes: get(&ev.rewarm_trim_bytes),
+            fill_looks: get(&ev.fill_looks),
+            fills: get(&ev.fills),
+            fill_ends: get(&ev.fill_ends),
             raw_rewarms: get(&ev.raw_rewarms),
             raw_rewarm_files: get(&ev.raw_rewarm_files),
             raw_rewarm_bytes: get(&ev.raw_rewarm_bytes),

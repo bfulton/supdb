@@ -39,6 +39,11 @@ impl AskRoom {
     }
 }
 
+/// The form file `s`'s point reads are answered from, where one serves it.
+fn fill_form(s: &Seg, raw_gate: bool) -> Option<&zfile::ZFile> {
+    s.z.get().filter(|_| s.level > 0 && !raw_gate)
+}
+
 impl Maint {
     /// The partitions' ordered-index heads moved between their mappings
     /// and anonymous memory (`Options::heads_owned`). Away from the raw
@@ -279,7 +284,7 @@ impl Maint {
             match Seg::open_landed(
                 &self.dir,
                 &old.name,
-                self.advice_random(),
+                self.maps_random(),
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 facts,
@@ -344,7 +349,97 @@ impl Maint {
         true
     }
 
+    /// The look at whether the page cache has room standing unused for the
+    /// files the reads bring in, once a `CENSUS_INTERVAL` while something is
+    /// read from the device. A merge's inputs take their pages with them
+    /// when their files go, and leave its outputs largely out of the cache
+    /// beside the room; advised for reads far apart, the reads then bring
+    /// them back a page a fault, each a device round trip, where the
+    /// kernel's own advice reads a window around each. So while there is
+    /// room, and the cache can hold enough of the files that a page read
+    /// around is likely to be there when it is wanted
+    /// (`zselect::fill_begins`), the mappings keep the kernel's advice in a
+    /// phase of point reads too (`ADVICE_FILL`); once the room is gone they
+    /// are advised for reads far apart, and the form files, whose reads are
+    /// points whatever the phase, with them. Under `ReadAdvice::Adaptive` alone.
+    pub(super) fn fill_look(&mut self) {
+        let now = std::time::Instant::now();
+        if self.opts.read_advice != ReadAdvice::Adaptive || self.fill_due.is_some_and(|t| now < t) {
+            return;
+        }
+        self.fill_look_due(now);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_look_due(&mut self, now: std::time::Instant) {
+        self.fill_due = Some(now + zselect::CENSUS_INTERVAL);
+        let inject = self.opts.inject().filter(|i| i.budget().is_some()).cloned();
+        let faults = match &inject {
+            Some(i) => i.faults(),
+            None => zfile::process_major_faults(),
+        };
+        let Some(faults) = faults else { return };
+        if std::mem::replace(&mut self.fill_faults, faults) == faults {
+            return;
+        }
+        let filling = self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL != 0;
+        // The room, and the most of the store the cache can be holding.
+        let (room, most) = match &inject {
+            Some(i) => (i.slack(), u64::MAX),
+            None => {
+                let b = self.opts.platform_budget(zfile::Usage::Left);
+                (
+                    b.and_then(|b| b.slack()),
+                    b.and_then(|b| b.cache).unwrap_or(u64::MAX),
+                )
+            }
+        };
+        let Some(room) = room else { return };
+        zfile::ZEvents::add(&self.shared.z.fill_looks, 1);
+        let _op = self.op();
+        if filling {
+            if zselect::fill_ends(room) {
+                self.advise_set(ADVICE_FILL, false);
+                zfile::ZEvents::add(&self.shared.z.fill_ends, 1);
+            } else {
+                // A form file attached since the fill began is advised for
+                // reads far apart, as every attach advises its own.
+                self.advise_forms(false);
+            }
+            return;
+        }
+        // The files the reads are answered from: a partition's form file
+        // where one serves it, else the segment's own.
+        let raw_gate = self.shared.zgate.is_raw();
+        let total: u64 = self
+            .segs()
+            .iter()
+            .map(|s| fill_form(s, raw_gate).map_or_else(|| s.file_bytes(), |z| z.file_bytes()))
+            .sum();
+        // The pages are counted only where the answer rests on them: a walk
+        // of the store's pages in the kernel, not made where the cache
+        // holding all it could would not be enough.
+        if room >= zselect::FILL_LEAST && most.saturating_add(room) >= total / 2 {
+            let held: u64 = self
+                .segs()
+                .iter()
+                .map(|s| match fill_form(s, raw_gate) {
+                    Some(z) => (z.pages_resident() * z.file_bytes() as f64) as u64,
+                    None => (s.file_resident() * s.file_bytes() as f64) as u64,
+                })
+                .sum();
+            if zselect::fill_begins(total, held, room) {
+                self.advise_set(ADVICE_FILL, true);
+                zfile::ZEvents::add(&self.shared.z.fills, 1);
+                return;
+            }
+        }
+        self.fill_due = Some(now + zselect::S1_PERIOD);
+    }
+
     pub(super) fn z_step(&mut self) {
+        self.fill_look();
         self.z_heads_look();
         if self.z_auto {
             self.z_tick();

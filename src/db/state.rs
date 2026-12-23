@@ -580,11 +580,17 @@ pub(super) struct Shared {
     pub(super) raw_ahead: std::sync::atomic::AtomicBool,
     /// The out-of-core asks' counts (`AskCounts`), on a line of their own.
     pub(super) asks: AskCounts,
-    /// Which mode the segment mappings are in: `true` is `MADV_RANDOM`.
-    /// One flag for the whole store rather than one per segment, because
+    /// What the segment mappings are advised by, a bit each: whether the
+    /// store is in a phase of reads far apart (`ADVICE_FAR`), and whether
+    /// the page cache has room standing unused for the files such reads
+    /// bring in (`ADVICE_FILL`, `Maint::fill_look`). The mappings are
+    /// `MADV_RANDOM` in the first without the second (`advice_maps_random`).
+    /// One word for the whole store rather than one per segment, because
     /// the phase is a property of what the caller is doing and not of
-    /// which file answers; the mappings are shared, so the flag is.
-    pub(super) advice_random: std::sync::atomic::AtomicBool,
+    /// which file answers; and one word for the two bits, so that a thread
+    /// that changes either has one order of the changes to apply by
+    /// (`Reader::advise_set`).
+    pub(super) advice: std::sync::atomic::AtomicU8,
     /// Canonical forms the writer replaced, each with the
     /// epoch it was replaced at, freed once no reader is pinned at or
     /// before that epoch.
@@ -1389,6 +1395,19 @@ pub(super) struct Shared {
     /// sweep or skips one.
     pub(super) fit_swept: AtomicUsize,
     pub(super) fit_skips: std::sync::atomic::AtomicU32,
+}
+
+/// The store is in a phase of reads far apart (`Shared::advice`).
+pub(super) const ADVICE_FAR: u8 = 1;
+/// The page cache has room standing unused for what those reads bring in
+/// (`Shared::advice`).
+pub(super) const ADVICE_FILL: u8 = 2;
+
+/// Whether the segment mappings are `MADV_RANDOM` under `word`
+/// (`Shared::advice`).
+#[inline]
+pub(super) fn advice_maps_random(word: u8) -> bool {
+    word & (ADVICE_FAR | ADVICE_FILL) == ADVICE_FAR
 }
 
 /// A mapping's length, a paged one's included, whose slice is empty.

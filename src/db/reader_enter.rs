@@ -1507,10 +1507,57 @@ impl Reader {
         &self.state().frozen
     }
 
-    pub(super) fn set_advice_random(&self, random: bool) {
-        self.shared
-            .advice_random
-            .store(random, AtomicOrdering::Relaxed);
+    /// The form files' mappings advised for reads far apart, or left the
+    /// kernel's advice while the page cache has room for what is read
+    /// around them (`ADVICE_FILL`): by the segment work alone.
+    pub(super) fn advise_forms(&self, random: bool) {
+        for z in self.segs().iter().filter_map(|s| s.z.get()) {
+            z.advise(random);
+        }
+    }
+
+    /// `bit` of the advice word set to `on`, and every segment's mapping
+    /// given what the word then says. Two threads may change a bit each at
+    /// once, a reader the phase and the segment work the fill: each change
+    /// is a read-modify-write of the one word, and the word is read again
+    /// by one after the mappings are advised, so whichever change is later
+    /// in the word's order either is seen by the other's last reading or
+    /// begins its own advice after it, and the mappings end as the word
+    /// does.
+    pub(super) fn advise_set(&self, bit: u8, on: bool) {
+        let word = &self.shared.advice;
+        let was = if on {
+            word.fetch_or(bit, AtomicOrdering::AcqRel)
+        } else {
+            word.fetch_and(!bit, AtomicOrdering::AcqRel)
+        };
+        let now = if on { was | bit } else { was & !bit };
+        if bit == ADVICE_FILL {
+            self.advise_forms(!on);
+        }
+        if advice_maps_random(was) == advice_maps_random(now) {
+            return;
+        }
+        let mut random = advice_maps_random(now);
+        loop {
+            // Segments only. A segment's pages are walked in whichever way
+            // the workload is walking them, so the advice follows the
+            // phase; the ordered companion is reached only by a binary
+            // search and a form file only by point reads and counts, and
+            // neither follows it.
+            for s in self.segs() {
+                if random {
+                    s.blob.advise_random();
+                } else {
+                    s.blob.advise_normal();
+                }
+            }
+            let again = advice_maps_random(word.fetch_or(0, AtomicOrdering::AcqRel));
+            if again == random {
+                return;
+            }
+            random = again;
+        }
     }
 }
 
