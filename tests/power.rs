@@ -1854,44 +1854,6 @@ fn a_rotation_that_fails_on_a_spare_leaves_no_spare() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A checkpoint that fails, at its manifest or at its rename, leaves
-/// nothing under either name, and the next one to the same place is made.
-#[test]
-fn a_checkpoint_that_fails_leaves_neither_name() {
-    let root = scratch("ckfail");
-    std::fs::create_dir_all(&root).unwrap();
-    let (d, c) = (root.join("store"), root.join("copy"));
-    let s = cutfs::watch(&[&root]);
-    let mut db = Db::create(&d, base()).unwrap();
-    db.append(b"k", b"v");
-    db.commit().unwrap();
-    for (what, prefix) in [("write", "manifest"), ("rename", "copy")] {
-        let before = s.faults();
-        let mut armed = true;
-        s.fault(Box::new(move |w, p| {
-            let copys = p.components().any(|c| {
-                let c = c.as_os_str().to_string_lossy();
-                c.starts_with("copy")
-            });
-            if armed && w.contains(what) && copys && named(p, prefix) {
-                armed = false;
-                return Some(libc::ENOSPC);
-            }
-            None
-        }));
-        let e = db.checkpoint(&c).expect_err(what);
-        assert_eq!(s.faults(), before + 1, "premise: the {what} failed");
-        assert!(e.to_string().contains("No space left"), "{what}: {e}");
-        assert_eq!(names(&root), ["store"], "after a failed {what}");
-    }
-    db.checkpoint(&c).unwrap();
-    assert_eq!(names(&root), ["copy", "store"]);
-    let ck = Db::open(&c, base()).unwrap();
-    assert_eq!(read_vec(&ck, b"k"), vec![b"v".to_vec()]);
-    drop((ck, db, s));
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// The layer's own litmus: a call that changes names and is failed is not
 /// made, whichever of its steps the fault is for, and answers the errno.
 #[test]

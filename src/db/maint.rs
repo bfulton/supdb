@@ -3595,28 +3595,34 @@ impl Maint {
 
     /// The store as the state holds it made a store at `dest`
     /// (`Db::checkpoint`): built under a temp name beside `dest` and
-    /// renamed, so `dest` is either absent or a whole store. The temp name
-    /// is this call's while it holds the directory (`vault::ClaimedDir`):
-    /// what a crash left under it goes, a checkpoint to the same place
-    /// being made now is left alone and this one refused, and a failure
-    /// removes nothing past the rename, when the name may be another's.
-    /// The last step is the sync of `dest`'s own name, and one that fails
-    /// leaves the whole store there. An open of a directory with segments
+    /// renamed, so `dest` is either absent or a whole store, and a
+    /// directory a crash left under the temp name is removed by the next
+    /// checkpoint to the same place. An open of a directory with segments
     /// and no manifest takes every segment it finds for the store, which a
     /// half-made checkpoint under its final name would be.
+    // The door (tests/data/door.txt): the caller's destination; refused under a cipher in
+    // Db::checkpoint.
+    #[allow(clippy::disallowed_methods)]
     pub(super) fn checkpoint_into(&mut self, dest: &Path) -> Result<()> {
-        let tmp = vault::ClaimedDir::take(checkpoint_tmp(dest)?)?;
-        if let Err(e) = self.checkpoint_fill(tmp.path()) {
-            tmp.remove();
-            return Err(e);
+        let tmp = checkpoint_tmp(dest)?;
+        match std::fs::remove_dir_all(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
-        tmp.name(dest)?;
-        // The name itself durable: the parent's entry.
-        let parent = match dest.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        vault::sync_dir(parent)
+        std::fs::create_dir(&tmp)?;
+        let made = self.checkpoint_fill(&tmp).and_then(|()| {
+            vault::rename(&tmp, dest)?;
+            // The name itself durable: the parent's entry.
+            let parent = match dest.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            vault::sync_dir(parent)
+        });
+        if made.is_err() {
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+        made
     }
 
     /// The checkpoint's files in `tmp`: every live segment with the

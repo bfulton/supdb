@@ -44,8 +44,7 @@ pub enum ErrorKind {
     /// The store is open elsewhere: its `LOCK` is held under `flock`, by
     /// another process or by another open of it in this one; or, for a
     /// store under a cipher, this process holds it open already, which the
-    /// open asks before it reaches the lock. Or a checkpoint to the same
-    /// path is being made (`Db::checkpoint`).
+    /// open asks before it reaches the lock.
     Locked,
     /// The call is refused as asked: a key or a value longer than a store
     /// holds, an argument out of its range, a write through a handle that
