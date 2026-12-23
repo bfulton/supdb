@@ -777,7 +777,7 @@ pub(super) struct FormsState {
     /// room is read with every cache in it.
     pub(super) auto_grown: std::cell::Cell<usize>,
     /// The store's own budget `auto_grown` was grown from: one under it is
-    /// a memory limit come down (`Reader::auto_shrunk`).
+    /// a memory limit come down (`grown_under`).
     pub(super) auto_own: std::cell::Cell<usize>,
     /// Whether `auto_grown` is a grant of the raw records' place
     /// (`Options::scan_cache_copies_fit`), and the budget from before the
@@ -3133,6 +3133,12 @@ impl Reader {
                 .copies_stand
                 .fetch_sub(1, AtomicOrdering::Release);
         }
+        // Its forms go uncounted one by one: the store's count of them whole.
+        let gone = half.cache_bytes.get();
+        self.shared
+            .own()
+            .writers
+            .fetch_sub(gone, AtomicOrdering::Relaxed);
         drop(half);
         let _e = self.entered();
         self.forms_drop_all(false);
