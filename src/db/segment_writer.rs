@@ -4269,11 +4269,8 @@ impl std::fmt::Debug for JobBuffers {
 
 /// How a segment file is written.
 ///
-/// Three settings, which is what is left of a struct that once carried
-/// twenty-four: the rest described a writer that no longer exists -- its
-/// buffer, its shards, its redo log, its freelist, its checkpoint policy --
-/// and nothing read them. `Options::segment` carries one of these to the
-/// writer for every piece the engine seals or merges.
+/// `Options::segment` carries one of these to the writer for every piece the
+/// engine seals or merges.
 ///
 /// Compression is deliberately not here. It is a property of one file rather
 /// than of the engine's configuration, so `SegmentWriter::set_compress` takes
@@ -4283,7 +4280,9 @@ impl std::fmt::Debug for JobBuffers {
 #[derive(Clone, Debug)]
 pub struct SegmentOptions {
     /// Target size of a compression block. Bigger compresses better and costs
-    /// more to decompress on a point read; this is the size/read dial.
+    /// more to decompress on a point read; this is the size/read dial. From
+    /// zero, which gives each key's run of values a block of its own, to a
+    /// gibibyte; an open refuses more.
     pub block_size: usize,
     /// Compute and verify block checksums.
     ///
@@ -4325,7 +4324,8 @@ pub struct SegmentOptions {
     /// 2 MB folio takes a whole free 2 MB block, which a guest whose
     /// balloon reports free memory has handed back to its host, and the
     /// write pays the host's fault for every page of it. `supdb-pmd` and
-    /// `supdb-ingestpmd` price 2 MB.
+    /// `supdb-ingestpmd` price 2 MB. From 4 KiB to 64 MiB; an open refuses
+    /// any other.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long
     /// (`WriterHelper`): it syncs the file for every this many bytes the

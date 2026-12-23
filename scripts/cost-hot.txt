@@ -338,9 +338,9 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0025
-# A landing's questions of every segment about every partition, each a search
-# (`part_at`, `fences_met`, `Among`, the sorted names of `retire_segs`) where it
-# was a walk: the searches and the sorts gain what the walks around them lose
+# A landing's questions of every segment about every partition, but one
+# (`bound_pieces_of`) each a search (`part_at`, `fences_met`, `Among`, the sorted
+# names of `retire_segs`) where it was a walk: the searches and the sorts gain what the walks around them lose
 # many times over once the partitions are many (land_many, a seventh of what it
 # was), and the landing over few of them is no dearer (land).
 +land: alloc::vec::Vec::retain::{closure#0} (over the engine) 0.0019

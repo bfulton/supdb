@@ -53,12 +53,15 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
 /// The most a writer's piece may be (`SegmentOptions::write_piece`): each
-/// writer holds a buffer of it, and a seal has a writer a partition.
+/// writer holds a buffer of it, and there is one a seal and one a merge in
+/// flight.
 pub(super) const WRITE_PIECE_MOST: usize = 64 << 20;
-/// The least a stated memory may be (`Options::memory_budget`): under it a
-/// table is sealed at `SEAL_CAP_FLOOR` however large the store grows, and
-/// each merge rewrites a partition for the little one such table holds of
-/// it, so what a load costs grows with the square of what it loads.
+/// The least a stated memory may be (`Options::memory_budget`). What a
+/// store holds of its memory grows with its keys, and once a table is left
+/// no more than `SEAL_CAP_FLOOR` (`Options::room_top`), each merge rewrites
+/// a partition for the little one such table holds of it and what a load
+/// costs grows with the square of what it loads. The least memory puts that
+/// off and does not end it: the less is stated, the fewer keys it takes.
 const MEMORY_LEAST: u64 = 16 * MIB;
 /// The least a partition may be asked to hold (`Options::partition_bytes`).
 /// A partition is a file, a mapping and an index, and a seal over all of

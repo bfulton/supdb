@@ -204,7 +204,9 @@ impl Db {
     /// Creates a store in `dir`, which is absent, empty, or holds a
     /// creation a crash ended before it finished. Any other directory -- a
     /// store, whole or damaged, or files of another -- is refused with
-    /// `ErrorKind::Exists` and left as found.
+    /// `ErrorKind::Exists` and left as found. Options out of their bounds, or
+    /// that do not stand beside each other, are refused with
+    /// `ErrorKind::Unsupported` before anything is made.
     ///
     /// Never inlined: once a store, and inlined into a caller that also
     /// runs a loop an operation, the store's making -- the door, the lock,
@@ -1045,6 +1047,9 @@ impl Db {
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
     /// before the open removes anything.
+    ///
+    /// Options are refused as `Db::create` refuses them, before the
+    /// directory is read.
     pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&mut opts)?;
         // No directory: no store, said as an open says it of an empty one,

@@ -103,13 +103,6 @@ pub(super) fn cipher_controller(opts: &mut Options) {
     }
 }
 
-/// Combinations of options the engine cannot run soundly, refused before
-/// anything on disk is touched. An unpinned writer holds no state it
-/// reads, which is sound only while it is the one thread that publishes:
-/// the segment work on its own thread, or the keeper swapping the
-/// published snapshot, replaced a state and freed it under the writer's
-/// read, and the suite's unpinned arm faulted in a third of its runs once
-/// the segment work moved to a thread of its own.
 /// The most a write's record takes in a segment past its key's and its
 /// value's bytes: a record's header, its extent written whole, and a
 /// value's length.
@@ -299,7 +292,7 @@ impl OpenTurn {
     }
 }
 
-/// The options refused before a store is made or opened under them: a
+/// The options refused before anything of a store is touched: a
 /// number out of its bounds (`bounds::check`), and options that do not
 /// stand beside each other.
 pub(super) fn check_options(opts: &mut Options) -> Result<()> {
