@@ -790,7 +790,6 @@ impl Db {
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
-        let ord_durable = self.opts.ord_durable;
         self.wal.note_place();
         let limit = self.partition_limit();
         let mem = table.clone();
@@ -1022,30 +1021,24 @@ impl Db {
             let mut facts = Vec::new();
             // The files of the pieces not yet synced, `SEAL_FILES_HELD`
             // pieces' at most.
-            let mut files: Vec<(vault::File, vault::File)> = Vec::new();
+            let mut files: Vec<(vault::File, Option<OrdAhead>)> = Vec::new();
             // Those pieces made durable, each through its writer's own
             // handles, and the handles closed.
-            let settle = |names: &[String], files: Vec<(vault::File, vault::File)>| -> Result<()> {
-                if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
-                    && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
-                {
-                    return Err(err("a test failed this seal's fsync"));
-                }
-                // Under a cipher the pieces are memory files and their
-                // fsyncs below are of nothing: what makes each durable is
-                // its envelope, written here, where a plain seal pays its
-                // fsync.
-                let from = names.len() - files.len();
-                vault::persist(&dir, || Db::with_ords(&names[from..]))?;
-                for (seg, ordf) in files {
-                    seg.sync_all()?;
-                    shared.drain_steps.stamp(7);
-                    if ord_durable {
-                        ordf.sync_all()?;
+            let settle =
+                |names: &[String], files: Vec<(vault::File, Option<OrdAhead>)>| -> Result<()> {
+                    if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
+                        && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
+                    {
+                        return Err(err("a test failed this seal's fsync"));
                     }
-                }
-                Ok(())
-            };
+                    // Under a cipher the pieces are memory files and their
+                    // fsyncs below are of nothing: what makes each durable is
+                    // its envelope, written here, where a plain seal pays its
+                    // fsync.
+                    let from = names.len() - files.len();
+                    vault::persist(&dir, || Db::with_ords(&names[from..]))?;
+                    sync_landing(files, || shared.drain_steps.stamp(7))
+                };
             // In a store kept in one file each piece is given the room it
             // will fill, its share of the table's bytes by its keys with a
             // quarter over for what a segment adds (`piece_room`), so that a
@@ -1248,9 +1241,10 @@ impl Db {
                         hi.as_deref().map(fence_hex).unwrap_or_default()
                     )
                 };
-                // Before the segment's own rename, so the segment never
-                // exists without it.
-                let ordf = write_ord_unsynced(&dir, &name, &ord)?;
+                // Before the segment's own rename, so that whoever finds
+                // the segment finds its index too, under one name or the
+                // other (`Seg::open_landed`).
+                let ordf = write_ord_ahead(&dir, &name, &ord)?;
                 shared.drain_steps.stamp(4);
                 vault::rename(tmp.as_path(), dir.join(&name))?;
                 shared.drain_steps.stamp(5);

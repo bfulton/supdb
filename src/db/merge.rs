@@ -91,7 +91,6 @@ pub(super) struct MergePlan {
     pub(super) background_io: BackgroundIo,
     pub(super) sync_every: usize,
     pub(super) inline_max: usize,
-    pub(super) ord_durable: bool,
     /// Where the inputs' sources are counted (`Shared::merge_head_inputs`).
     pub(super) counts: Option<std::sync::Arc<Shared>>,
     /// The window the second pass asks ahead of its walk of each input
@@ -1165,10 +1164,8 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     pub(super) opts: &'a SegmentOptions,
     pub(super) sync_every: usize,
     pub(super) inline_max: usize,
-    pub(super) ord_durable: bool,
     /// A store kept in one file: each output's index is written ahead of
     /// the output's sync (`leave`).
-    pub(super) index_first: bool,
     pub(super) pieces: Vec<Piece>,
     pub(super) pi: usize,
     pub(super) r: usize,
@@ -1343,27 +1340,12 @@ impl<R: MergeRest> Emitter<'_, R> {
         #[cfg(test)]
         let id = self.ids.twin_id(id);
         let name = merge_output_name(id, self.end_seq, &p.lo, p.hi.as_deref());
-        if self.index_first {
-            // In a store kept in one file the index is written ahead
-            // of the piece's sync, which is a sync of the data file
-            // and covers both: the manifest that names the piece lists
-            // its index, where one written after would wait for the
-            // store's next sync and be composed again by an open that
-            // came first.
-            let (seg, ord) = w
-                .finish_unsynced()
-                .map_err(|e| vault::context(e, "compact finish"))?;
-            self.syncs += flushes.load(AtomicOrdering::Relaxed);
-            write_ord(self.dir, &name, &ord, self.ord_durable)?;
-            seg.sync_all()
-                .map_err(|e| vault::context(e, "compact finish"))?;
-        } else {
-            let ord = w
-                .finish()
-                .map_err(|e| vault::context(e, "compact finish"))?;
-            self.syncs += flushes.load(AtomicOrdering::Relaxed);
-            write_ord(self.dir, &name, &ord, self.ord_durable)?;
-        }
+        let (seg, ord) = w
+            .finish_unsynced()
+            .map_err(|e| vault::context(e, "compact finish"))?;
+        self.syncs += flushes.load(AtomicOrdering::Relaxed);
+        let ord = write_ord_ahead(self.dir, &name, &ord)?;
+        sync_landing(vec![(seg, ord)], || ()).map_err(|e| vault::context(e, "compact finish"))?;
         vault::rename(&tmp, self.dir.join(&name))?;
         self.out.push(name.clone());
         if std::mem::take(&mut self.fresh) == 0 {
@@ -1572,7 +1554,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         background_io,
         sync_every,
         inline_max,
-        ord_durable,
         counts,
         read_ahead,
         ahead_shares,
@@ -1655,10 +1636,12 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             let _ = vault::remove_file(&tmp);
             let w = PieceWriter::create(&tmp, &opts, sync_every, inline_max)
                 .map_err(|e| vault::context(e, "compact create"))?;
-            let ord = w
-                .finish()
+            let (seg, ord) = w
+                .finish_unsynced()
                 .map_err(|e| vault::context(e, "compact finish"))?;
-            write_ord(&dir, &name, &ord, ord_durable)?;
+            let ord = write_ord_ahead(&dir, &name, &ord)?;
+            sync_landing(vec![(seg, ord)], || ())
+                .map_err(|e| vault::context(e, "compact finish"))?;
             vault::rename(&tmp, dir.join(&name))?;
             empties.push(name);
             continue;
@@ -1680,8 +1663,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         opts: &opts,
         sync_every,
         inline_max,
-        ord_durable,
-        index_first: vault::one_under(&dir).is_some(),
         pieces,
         pi: 0,
         r: 0,

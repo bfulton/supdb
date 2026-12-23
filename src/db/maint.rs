@@ -855,7 +855,7 @@ impl Maint {
             // walk of every record. The walk and the row's check were three
             // quarters of the segment work's time over an ordered load,
             // inside the sync the load ends in.
-            segs.push(std::sync::Arc::new(Seg::open_landed(
+            segs.push(std::sync::Arc::new(Seg::open_landing(
                 &self.dir,
                 name,
                 self.advice_random(),
@@ -1201,7 +1201,10 @@ impl Maint {
     /// at once where `now` says so (the close), the data file is
     /// synced here. Only with no seal and no merge in flight, whose
     /// landing's manifest lists everything covered by then and whose
-    /// bytes a sync here would wait for; and never once a seal failed.
+    /// bytes a sync here would wait for; and never once a seal failed. A
+    /// sync that fails here is kept as a seal's is: it took the device's
+    /// only report of the writes it lost, and a segment laid over their
+    /// room would sync with an `Ok`.
     /// Nothing of a store of files but the first test.
     ///
     /// A look that found nothing left to do is not made again until what
@@ -1255,7 +1258,11 @@ impl Maint {
             let since = *self.one_wait.get_or_insert_with(std::time::Instant::now);
             if now || since.elapsed() >= ONE_RIDE_WAIT {
                 self.one_wait = None;
-                list |= one.sync().is_ok();
+                if let Err(e) = one.sync() {
+                    self.post(e);
+                    return;
+                }
+                list = true;
             }
         } else {
             self.one_wait = None;

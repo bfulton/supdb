@@ -296,7 +296,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 4. If the first slot has pending names and they do not all read back whole, it is passed over for the next. A pending segment reads back whole when all of these hold: it is in the directory, it opens (section 6.1) with its key section's checksum row verified (section 6.10), its superblock flag bit 0 is clear, and every block's CRC verifies over a walk of every record. A pending segment that carries superblock flags this release does not know refuses the store.
 5. With no valid slot, the open fails with the torn slot's error. A store with no slot at all is refused.
 6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses. Where it is 0 in a slot of format 4 or 5, `wal-00000000` is needed once any later `wal-` file is in the directory. A checkpoint's slot is written before that file is made. The open refuses too where bit 1 of `checks` is set and the directory holds no `wal-` file.
-7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Otherwise the open refuses.
+7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place, and past a slot that rule 1 or 4 passed over, the segment's first key must be one its name takes and its last key must not lie below its low fence. Otherwise the open refuses.
 8. A segment file the slot does not name is one a crash left, and the open removes it. The open refuses instead where such a file shows that the slot is not the store's newest. That is so in two cases, each for a file of `seg-`, `par-` or `pcs-` name:
    - Its `end` is above `covered`, it carries a run's note (section 6.3), and no `direct-` file of its id stands.
    - It opens, and its last key is in no segment that may hold it: none the slot names, and no unnamed one whose id has a `direct-` file. This is asked of a file with a merge note whose `end` is above `covered`, and of a file whose `end` is at most `covered` and whose id is above every named segment's.
@@ -915,7 +915,7 @@ The finished file is linked under a `seg-`, `pcs-` or `par-` name, and gets its 
 | 32 | 8 | u64 | `uniform` | `L + 1` when every key has one length `L` and `L ≤ pfx + 8`; else 0 | 0 = none. Otherwise `pfx ≤ uniform − 1 ≤ pfx + 8`. |
 | 40 | 8 | u64 | `facts_at` | 0, or `64 + 8n` when facts follow | Both facts words 0: no facts. |
 | 48 | 8 | u64 | `facts_len` | 0, or the facts' length | Otherwise `facts_at == 64 + 8n` and `facts_at + facts_len == length − 4`. |
-| 56 | 8 | u64 | `source` | `(1 << 32) \| row CRC` of the segment (section 6.10) | Must equal it as a whole `u64`. |
+| 56 | 8 | u64 | `source` | `(3 << 32) \| row CRC` of the segment (section 6.10). Bit 32: bound to the segment. Bit 33: the file was synced before it had its name. | Must equal it as a whole `u64`; an index without bit 33, which an older release wrote, is built again. |
 | 64 | 8·`n` | u64 **big-endian** | heads | Head of the key of each rank | Used. |
 | 64 + 8n | `facts_len` | | facts | Section 8.1 | |
 | length − 4 | 4 | u32 | `crc` | CRC-32C of bytes `[0, length − 4)` | Must match. |
@@ -1175,7 +1175,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Block entry `crc` of a chunked block | CRC of the stored bytes | ignored, under the rule below |
 | run | Marker bytes 0..4 | 0 | checked zero: they identify the marker |
 | run | Marker `named` | Set | used only by the search past the end (section 7.4) |
-| ordered index | `source` bits 33-63 | 0 | checked zero, as part of the whole word |
+| ordered index | `source` bits 34-63 | 0 | checked zero, as part of the whole word |
 | ordered index | `uniform`, `facts_at`, `facts_len` when unused | 0 | used: 0 means absent |
 | ordered index | Facts `flags` bits 2-63 | 0 | refused if set |
 | ordered index | Facts `row` bits 32-63 | 0 | checked zero, as part of the whole word |

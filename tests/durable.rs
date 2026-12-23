@@ -14622,18 +14622,18 @@ fn oo_dirty(path: &Path) {
 /// segments' names are no more durable than their bytes. The open after
 /// it reads them whole and writes a slot naming them durable, which covers
 /// the log frames that are the commits' only durable copy. A power cut
-/// after that open loses whatever of the segments, their ordered indexes
-/// and their names no fsync covered since, and every commit acknowledged
+/// after that open loses whatever of the segments and of every file's name
+/// no fsync covered since, and every commit acknowledged
 /// before the kill has to read back. What the open fsynced is its own
 /// record (`Db::open_synced_files`), held to the calls that made the
 /// fsyncs (`Db::trace_dir_io`), and where the kernel says to the page
-/// cache's word on each file's first page.
-fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: bool) {
-    let tag = format!("{how:?}-ord{ord_durable}-pieces{pieces}");
+/// cache's word on each file's first page. The segments' ordered indexes
+/// were synced before they had their names, and the open owes them nothing.
+fn a_pending_segment_adopted_by_an_open(how: OoTear, pieces: bool) {
+    let tag = format!("{how:?}-pieces{pieces}");
     let d = scratch(&format!("oo-pend-{tag}"));
     let opts = Options {
         manifest_pending: true,
-        ord_durable,
         direct_ingest: false,
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 10),
@@ -14690,6 +14690,8 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
     let files: Vec<&String> = pend.iter().chain(&ords).collect();
     for f in &files {
         assert!(d.join(f).is_file(), "{tag}: premise: {f} in place");
+    }
+    for f in &pend {
         oo_dirty(&d.join(f));
     }
     let kernel = os_page_unwritten(&d.join(&pend[0])).is_some();
@@ -14714,7 +14716,7 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
         .any(|(n, p)| pend.contains(n) && !p);
     // The order: the slot that names the segments durable covers the log
     // frames that were their writes' only durable copy, so every pending
-    // segment, its durable index and the directory's entries were durable
+    // segment and the directory's entries were durable
     // before it -- a power cut between that slot's fdatasync and any of
     // theirs leaves a durable slot naming what may be gone.
     assert!(durable, "{tag}: premise: the open adopted {pend:?}");
@@ -14724,11 +14726,7 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
             .iter()
             .position(|s| *s == slot)
             .unwrap_or_else(|| panic!("{tag}: the open records its slot {slot}: {synced:?}"));
-        let owed = pend
-            .iter()
-            .chain(ords.iter().filter(|_| ord_durable))
-            .cloned()
-            .chain(std::iter::once(".".to_string()));
+        let owed = pend.iter().cloned().chain(std::iter::once(".".to_string()));
         for f in owed {
             assert!(
                 synced[..at].contains(&f),
@@ -14759,7 +14757,7 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
         // And each file's fsync, returned before the slot was opened, read
         // off the call that made it: the record above is the open's word,
         // and the kernel's word below is read only by root.
-        for f in pend.iter().chain(ords.iter().filter(|_| ord_durable)) {
+        for f in &pend {
             assert!(
                 calls[..write]
                     .iter()
@@ -14783,17 +14781,11 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
                     Some(false),
                     "{tag}: {f}, which the open says it fsynced, is on the device"
                 );
-            } else if !ord_durable && f.starts_with("ord-") {
+            } else if f.starts_with("ord-") {
                 assert_eq!(
                     unwritten,
                     Some(false),
-                    "{tag}: an index no fsync covered, written back before the open read it"
-                );
-                assert!(
-                    !calls
-                        .iter()
-                        .any(|(what, p)| *what == "sync_file" && *p == d.join(f)),
-                    "{tag}: the control, an index not durable by the option: {calls:?}"
+                    "{tag}: {f}, which had its name once it was synced, is on the device"
                 );
             }
         }
@@ -14803,7 +14795,7 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
     // The power cut: nothing of this store runs on, a file no fsync covered
     // comes back torn, and a name no directory fsync covered is gone.
     db.crash();
-    for f in &files {
+    for f in &pend {
         if !synced.contains(f) {
             oo_tear(&d.join(f), how);
         }
@@ -14821,19 +14813,6 @@ fn a_pending_segment_adopted_by_an_open(how: OoTear, ord_durable: bool, pieces: 
         .unwrap_or_else(|e| panic!("{state}: the store refused its acknowledged commits: {e}"));
     oo_holds(&db, &model, &state);
     drop(db);
-    // An ordered index torn by the cut is composed again at the open, so
-    // the reads above cannot tell whether the open synced one; a store
-    // that keeps them durable (`ord_durable`) has each in the open's
-    // record, which the calls above, and where it says the kernel's word,
-    // hold to the device.
-    if ord_durable {
-        for o in &ords {
-            assert!(
-                synced.contains(o),
-                "{tag}: the open fsynced the durable index {o}: {synced:?}"
-            );
-        }
-    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -14910,19 +14889,15 @@ fn an_open_whose_pending_fsync_fails_names_nothing_durable() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A power cut between a seal's pending slot and its fsync, under
-/// `Options::ord_durable`: the slot's fdatasync returned, the segment's
-/// pages reached the device by write-back and its ordered index's name
-/// did not. The open's read of the segment back whole composes the index
-/// again where it is missing and writes it synced, so the fsync owed it
-/// before the slot that names the segment durable finds it there: the
-/// open answers with every acknowledged write, and the index is back.
+/// A power cut between a seal's pending slot and the sync of its names: the
+/// slot's fdatasync returned, the segment is there and its ordered index's
+/// name is not. The open's read of the segment back whole composes the index
+/// again: it answers with every acknowledged write, and the index is back.
 #[test]
-fn an_open_adopts_a_pending_segment_whose_durable_index_a_power_cut_took() {
+fn an_open_adopts_a_pending_segment_whose_ordered_index_a_power_cut_took() {
     let d = scratch("oo-pend-noord");
     let opts = Options {
         manifest_pending: true,
-        ord_durable: true,
         direct_ingest: false,
         seal_bytes: 1 << 20,
         l0_trigger: 1000,
@@ -14995,20 +14970,13 @@ fn an_open_adopts_a_pending_segment_whose_durable_index_a_power_cut_took() {
 #[test]
 fn acknowledged_commits_survive_a_power_cut_after_an_open_that_adopted_a_pending_segment() {
     for how in [OoTear::Run, OoTear::Empty] {
-        a_pending_segment_adopted_by_an_open(how, false, false);
-    }
-}
-
-#[test]
-fn an_open_that_adopts_a_pending_segment_makes_its_durable_index_durable() {
-    for how in [OoTear::Run, OoTear::Empty] {
-        a_pending_segment_adopted_by_an_open(how, true, false);
+        a_pending_segment_adopted_by_an_open(how, false);
     }
 }
 
 #[test]
 fn an_open_that_adopts_several_pending_pieces_makes_each_durable() {
-    a_pending_segment_adopted_by_an_open(OoTear::Run, true, true);
+    a_pending_segment_adopted_by_an_open(OoTear::Run, true);
 }
 
 // ---------------------------------------------------------------------

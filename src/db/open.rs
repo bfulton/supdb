@@ -1170,8 +1170,7 @@ impl Db {
     /// swept, and an open that passes over a damaged slot and is not refused
     /// answers without the writes only that slot named. Under
     /// `Options::manifest_pending` a pending segment the open reads back
-    /// whole is fsynced, with its ordered index under `Options::ord_durable`
-    /// and the directory, before the open writes the slot naming it durable.
+    /// whole is fsynced, and the directory, before the open writes the slot naming it durable.
     /// A store with one slot file, which the shape before the slots left,
     /// gets the other, the directory fsynced before it is made and after,
     /// before the open removes anything.
@@ -1707,9 +1706,6 @@ impl Db {
         }
         // The store is what the slot taken names: from here the open
         // removes what nothing names and writes what it owes.
-        if let Some(one) = vault::one_of(dir) {
-            one.zero_held();
-        }
         // A slot file made where a life under the shape before the slots
         // left one, the directory fsynced before it is made and after,
         // before anything is removed: the first fsync is what makes that
@@ -1759,8 +1755,7 @@ impl Db {
             // once the first is durable, and the first stays the newest.
             // A pending name the open read back whole was read out of the
             // page cache, where a kill leaves a seal's segments its fsync
-            // never covered: each made durable here, with its ordered index
-            // where the store keeps those durable and the directory's
+            // never covered: each made durable here, with the directory's
             // entries for them, before the slot covers the log frames that
             // were their writes' only durable copy. Under a cipher a
             // pending segment's envelope was written and synced before the
@@ -2415,9 +2410,15 @@ impl Db {
                 // its key section verified by that read: opened as one this
                 // process has read, under every check (`Seg::open`'s
                 // `verify_index`), so that nothing checks it again.
-                None if pending_read.iter().any(|n| n == name) => {
-                    Seg::open_full(dir, name, starts_random, advise_ord, checks, false, None)?
-                }
+                None if pending_read.iter().any(|n| n == name) => Seg::open_full(
+                    dir,
+                    name,
+                    starts_random,
+                    advise_ord,
+                    checks,
+                    KeyRow::Known,
+                    None,
+                )?,
                 None => {
                     again += u64::from(pending_read.iter().any(|n| n == name));
                     Seg::open(
@@ -2479,6 +2480,13 @@ impl Db {
         // creation's crash or a rewrap left.
         if let Some(h) = &held {
             h.vault().sweep()?;
+        }
+        // The log is replayed and every segment open, so nothing of what the
+        // store holds is refused from here: the free room of its data file
+        // whose pages the last life left is zeroed. What the open itself
+        // wrote before this went to other room.
+        if let Some(one) = vault::one_of(dir) {
+            one.zero_held();
         }
         // A walk that found every partition clean is said in a slot, once,
         // at the first open after a slot that said nothing of them, so that

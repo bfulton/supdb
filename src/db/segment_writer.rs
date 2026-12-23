@@ -5854,18 +5854,10 @@ impl PieceWriter {
         self.0.write_out()
     }
 
-    /// The segment, then its ordered index's bytes for the caller to write
-    /// beside it. Returning them rather than writing them keeps the naming
-    /// with the two callers that know the segment's final name.
-    pub(super) fn finish(self) -> Result<crate::ordindex::IndexBytes> {
-        let (file, ord) = self.finish_unsynced()?;
-        file.sync_all()?;
-        Ok(ord)
-    }
-
-    /// `finish` with the segment's fsync left to the caller: the segment's
-    /// file, complete and unsynced, and the ordered index's bytes, bound to
-    /// the segment's key section (`ordindex::SOURCE_AT`).
+    /// The segment's file, complete and unsynced, and the ordered index's
+    /// bytes, bound to the segment's key section (`ordindex::SOURCE_AT`),
+    /// for the caller to write beside it, sync with it (`sync_landing`) and
+    /// name: it is who knows the segment's final name.
     pub(super) fn finish_unsynced(self) -> Result<(vault::File, crate::ordindex::IndexBytes)> {
         let (file, row) = (*self.0).finish_unsynced_row(1)?;
         Ok((file, self.1.finish_bound_in(row)))

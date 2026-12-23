@@ -1843,9 +1843,9 @@ fn a_look_ahead_of_a_seal_is_made_again_once_the_seal_has_landed() {
 /// A sync of the data file through the table's description that fails --
 /// the sync the segment work makes, a while after a file rode with no
 /// other sync to cover it, for the files that ride: ordered indexes and
-/// form files -- lists none of them, and a store killed then reopens as
-/// itself, those files made again where it wants them; the store goes on
-/// sealing after it. The store in the clear alone: under a cipher the
+/// form files -- lists none of them and is kept, as any failed sync of the
+/// store's files is, and a store killed then reopens as itself, those files
+/// made again where it wants them. The store in the clear alone: under a cipher the
 /// files that ride are envelopes its vault keeps. Linux's: a form build
 /// waits for its file's writeback before it reads it back, and off Linux,
 /// where nothing waits for a range, that wait is the file's own sync
@@ -1941,14 +1941,14 @@ fn a_failed_sync_of_the_tables_description_lists_nothing_it_was_for() {
         let k = Db::open(&killed, small(true)).unwrap();
         assert_eq!(dump(&k), model, "reopened after a kill");
     }
-    // The store goes on: a seal after, its own sync and its landing.
-    load(&mut db, &mut model, 2000, "b");
-    db.flush().unwrap();
-    db.settle().unwrap();
+    // Nothing is committed past it, and reads go on.
+    db.put(&key(0), b"refused");
+    let e = db.commit().unwrap_err();
+    assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{e}");
     assert_eq!(dump(&db), model);
     let d = kill(db, &d);
     let db = Db::open(&d, small(true)).unwrap();
-    assert_eq!(dump(&db), model, "reopened after the seal");
+    assert_eq!(dump(&db), model, "reopened");
 }
 
 /// `load`, stopping at the first commit that fails, with its error: the

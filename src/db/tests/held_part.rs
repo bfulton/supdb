@@ -35,6 +35,13 @@ fn rows(n: usize, of: impl Fn(usize) -> Vec<usize>) -> Rows {
         .collect()
 }
 
+/// The segment finished and its file synced.
+fn finish(w: PieceWriter) -> Result<crate::ordindex::IndexBytes> {
+    let (file, ord) = w.finish_unsynced()?;
+    file.sync_all()?;
+    Ok(ord)
+}
+
 /// A segment's settings under which a small file does what a large one
 /// does at the defaults: pieces that reach the file, and the helper thread
 /// behind them.
@@ -77,7 +84,7 @@ fn written(path: &Path, o: &SegmentOptions, rows: &Rows, bounded: bool, lz4: boo
         was = w.0.mode;
     }
     let held = w.0.held_most;
-    w.finish().unwrap();
+    finish(w).unwrap();
     (held, turns)
 }
 
@@ -307,7 +314,7 @@ fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
             was = w.0.mode;
         }
         let (held, turns, twice) = (w.0.held_most, w.0.turns, w.0.rewritten);
-        w.finish().unwrap();
+        finish(w).unwrap();
         let (blocks, recs) = parts(&path);
         // A turn to the records doubles the blocks before it, and is paid
         // by those since.
@@ -354,7 +361,7 @@ fn a_turn_whose_write_fails_leaves_no_file_to_finish() {
         w.0.fail_next_write();
         let e = write(&mut w, &rows[at..at + 1].to_vec()).unwrap_err();
         assert!(!e.to_string().is_empty());
-        assert!(w.finish().is_err(), "a file with a hole in it finished");
+        assert!(finish(w).is_err(), "a file with a hole in it finished");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -399,7 +406,7 @@ fn a_turn_hears_the_helper_and_starts_another() {
             assert!(turned.is_err(), "{what}: the turn lost the failure");
             // No later sync says so again: the failure was told once.
             w.0.out.fail_helper = None;
-            assert!(w.finish().is_err(), "{what}: the file finished");
+            assert!(finish(w).is_err(), "{what}: the file finished");
             continue;
         }
         turned.unwrap();
@@ -409,7 +416,7 @@ fn a_turn_hears_the_helper_and_starts_another() {
         );
         let n = w.0.rec_offs.len();
         write(&mut w, &rows[n..].to_vec()).unwrap();
-        w.finish().unwrap();
+        finish(w).unwrap();
         read_by_all(&path, &rows, &what);
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -430,14 +437,14 @@ fn a_large_block_or_run_does_not_stand_to_the_output_end() {
     write(&mut w, &large).unwrap();
     assert_eq!(w.0.turns, 1, "to the records, once");
     assert!(w.0.held_most < 8 << 20, "held {}", w.0.held_most);
-    w.finish().unwrap();
+    finish(w).unwrap();
     read_by_all(&path, &large, "blocks of 4 MiB");
     let one = rows(3, |i| vec![if i == 1 { 8 << 20 } else { 100 }]);
     let mut w = PieceWriter::create(&path, &small(), 0, 256).unwrap();
     write(&mut w, &one).unwrap();
     let kept = w.0.raw.capacity() + w.0.run.capacity();
     assert!(kept < 1 << 20, "{kept} bytes of a run written");
-    w.finish().unwrap();
+    finish(w).unwrap();
     read_by_all(&path, &one, "a run of 8 MiB");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -467,7 +474,7 @@ fn a_section_started_with_no_helper_is_hashed_by_the_writer() {
     let whole = (w.0.out.own_at - w.0.out.own_from) >> flatindex::PIECE_SHIFT;
     assert!(whole >= 8, "pieces of the section: {whole}");
     assert_eq!(w.0.out.own_row.len() as u64, whole, "the writer's own row");
-    w.finish().unwrap();
+    finish(w).unwrap();
     read_by_all(&path, &rows, "a helper refused");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -521,7 +528,7 @@ fn a_turn_refuses_records_the_file_no_longer_holds() {
         assert_eq!(w.0.turns, 1, "{what}: premise: the writer turned");
         assert_eq!(turned.is_err(), lost, "{what}: {turned:?}");
         if lost {
-            assert!(w.finish().is_err(), "{what}: the file finished");
+            assert!(finish(w).is_err(), "{what}: the file finished");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -545,7 +552,7 @@ fn a_finish_refuses_a_piece_the_file_no_longer_holds() {
         let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
         write(&mut w, &rows).unwrap();
         lose_a_page(&w, &path, lost, &what);
-        let ended = w.finish();
+        let ended = finish(w);
         assert_eq!(ended.is_err(), lost, "{what}: {:?}", ended.err());
         if let Err(e) = ended {
             assert!(e.to_string().contains("no longer holds"), "{what}: {e}");

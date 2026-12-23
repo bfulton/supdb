@@ -130,8 +130,8 @@ ordered ingest of at most 4 GiB; a larger one is refused. The store as a
 whole has no fixed size limit. The browser's
 reader refuses an object of 4 GiB or more.
 
-**Platforms.** The engine runs on little-endian Unix. The checks run it on
-Linux on x86-64 and arm64, and on macOS on arm64. Choosing a layout at run
+**Platforms.** The engine runs on little-endian 64-bit Unix. The checks run
+it on Linux on x86-64 and arm64, and macOS on arm64. Choosing a layout at run
 time, and both ways of encrypting a live store, need Linux. The reader alone
 also builds for `wasm32`.
 
@@ -520,8 +520,8 @@ leaves a state the open understands.
   an append and a sync of the run's file. The batch is durable whole, or its
   frames fail their check and replay stops before it.
 - **A seal** writes its segment under a temporary name, renames it, syncs
-  it, gives it to readers, and only then writes a manifest that names it:
-  a failed sync leaves the table answering. A crash before the
+  it and its index, gives them to readers, and only then names it in a
+  manifest: a failed sync leaves the table answering. A crash before the
   manifest leaves a file none names, and the open replays the log.
 - **A manifest** is written into whichever slot does not hold the newest
   manifest known durable, and synced. A crash tears at most that slot, and

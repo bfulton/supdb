@@ -1059,6 +1059,19 @@ impl SegLazy {
     }
 }
 
+/// What an open of a segment knows of the bytes it opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyRow {
+    /// Nothing: the key index's checksum row is read back.
+    Verify,
+    /// That this process has just read them, or written them.
+    Known,
+    /// That this process has just written them and their sync has not
+    /// answered: the ordered index may stand under its temp name
+    /// (`sync_landing`).
+    Landing,
+}
+
 pub(super) struct Seg {
     pub(super) blob: SegBlob,
     /// The identity of this partition's key sequence: its own blob's id,

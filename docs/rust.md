@@ -5,7 +5,7 @@
 supdb = { git = "https://github.com/bfulton/supdb" }
 ```
 
-It needs Rust 1.95 or later. The engine runs on little-endian Unix. Choosing a layout at run time and
+It needs Rust 1.95 or later. The engine runs on little-endian 64-bit Unix. Choosing a layout at run time and
 encrypting a live store need Linux, and `wasm32-unknown-unknown` gets the
 reader alone.
 
