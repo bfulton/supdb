@@ -691,6 +691,9 @@ for g in $groups; do
       # checked in under tests/data/v4: every segment of a store of files
       # read against the list the engine's reader made of it.
       node web/fixture.test.mjs web/supdb.wasm || exit 1
+      # What the browser library makes of a caller's arguments, a full cache
+      # and a failure, and what its worker answers.
+      node web/reader.test.mjs web/supdb.wasm || exit 1
       ;;
     ships)
       say "ships"

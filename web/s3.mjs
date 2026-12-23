@@ -15,6 +15,8 @@
 // fetcher and are never persisted -- the cache stores bytes, not requests,
 // and nothing here writes a credential anywhere.
 
+import { rangeAnswer } from "./cache.mjs";
+
 const enc = new TextEncoder();
 
 function hex(buf) {
@@ -112,13 +114,6 @@ export function s3RangeFetcher({
     if (sessionToken) req.headers["x-amz-security-token"] = sessionToken;
 
     const res = await fetch(`${base}/${key}`, req);
-    if (res.status !== 206) {
-      throw new Error(`supdb s3: ${bucket}/${key} answered ${res.status} to a range request`);
-    }
-    const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
-    if (!m || Number(m[1]) !== off) {
-      throw new Error(`supdb s3: unusable content-range for ${off}+${len}`);
-    }
-    return { bytes: new Uint8Array(await res.arrayBuffer()), total: Number(m[3]) };
+    return rangeAnswer(res, off, len, `supdb s3: ${bucket}/${key}`);
   };
 }

@@ -333,7 +333,7 @@ await suite(record(), { context: CONTEXT });
   };
   globalThis.fetch = async (url) => {
     const b = served[url];
-    return { arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) };
+    return { ok: true, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.length) };
   };
   await import("./worker.mjs");
   const opened = async (context) => {

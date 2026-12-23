@@ -16,7 +16,9 @@
 //   node web/cache.test.mjs
 
 import assert from "node:assert/strict";
-import { CachedBytes } from "./cache.mjs";
+import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
+import { s3RangeFetcher } from "./s3.mjs";
+import { SparseReader, fetchIntoOpfs } from "./supdb.mjs";
 
 // ---- the storage ---------------------------------------------------------
 
@@ -32,6 +34,12 @@ class Storage {
     // Of a write the kill lands in: the bytes of it that are made.
     this.cut = 0;
     this.dead = false;
+    // The files' names with a handle open, each of which is exclusive.
+    this.locked = new Set();
+    // Once each, for the file named: no handle is made; a write makes half
+    // of its bytes and answers how many, as a full disk leaves it.
+    this.refuse = null;
+    this.short = null;
   }
   // The ways call `k` (from 1) of a session like this one can be cut short.
   cuts(k) {
@@ -60,9 +68,19 @@ class Storage {
   }
   directory() {
     return {
-      getFileHandle: async (name) => ({
-        createSyncAccessHandle: async () => new Handle(this, this.file(name)),
-      }),
+      getFileHandle: async (name) => {
+        if (/[/\\]/.test(name) || name === "." || name === "..") throw new TypeError(`Name is not allowed: ${name}`);
+        return {
+          createSyncAccessHandle: async () => {
+            if (this.refuse === name || this.locked.has(name)) {
+              if (this.refuse === name) this.refuse = null;
+              throw named(new Error(`${name} is open`), "NoModificationAllowedError");
+            }
+            this.locked.add(name);
+            return new Handle(this, name);
+          },
+        };
+      },
     };
   }
   // What the next session finds: every file as the dead worker left it.
@@ -107,10 +125,16 @@ class Storage {
   }
 }
 
+function named(e, name) {
+  e.name = name;
+  return e;
+}
+
 class Handle {
-  constructor(st, f) {
+  constructor(st, name) {
     this.st = st;
-    this.f = f;
+    this.name = name;
+    this.f = st.file(name);
   }
   getSize() {
     if (this.st.dead) throw new Killed("dead");
@@ -130,6 +154,11 @@ class Handle {
     this.f.since.push({ truncate: n });
   }
   write(buf, { at }) {
+    const short = this.st.short === this.name;
+    if (short) {
+      this.st.short = null;
+      buf = buf.subarray(0, buf.length >>> 1);
+    }
     const n = this.st.step(buf.length);
     if (at + n > this.f.now.length) {
       const b = new Uint8Array(at + n);
@@ -146,7 +175,9 @@ class Handle {
     this.f.flushed = this.f.now.slice();
     this.f.since = [];
   }
-  close() {}
+  close() {
+    this.st.locked.delete(this.name);
+  }
 }
 
 function mount(st) {
@@ -684,6 +715,364 @@ powered.push(await poweredAnywhere(1001, 9 * 1001 + 1, 16));
     assert.equal(unasked(c7, o2, "after a drop"), 1);
     c7.close();
   }
+}
+
+// ---- plans that overlap -----------------------------------------------------
+
+const tick = (ms = 5) => new Promise((go) => setTimeout(go, ms));
+
+// Two callers over a full cache of four slots, the first held in its second
+// fetch while the second asks: each caller's pages are resident when its
+// `ensure` resolves, and a page read later is itself and never another that
+// was given its slot.
+{
+  const ps = 512;
+  const o = new Obj(0, 64 * ps, ps);
+  const P = (p) => [p * ps, ps];
+  mount(new Storage());
+  let auto = true;
+  const held = new Map();
+  const c = await CachedBytes.open({
+    name: "obj",
+    fetcher: (off, n) => {
+      const r = { bytes: o.bytes(off, n), total: o.len };
+      if (auto || off === 10 * ps) return Promise.resolve(r);
+      return new Promise((go) => held.set(off / ps, () => go(r)));
+    },
+    budgetBytes: 4 * ps,
+    pageSize: ps,
+  });
+  await c.ensure([[0, 4 * ps]]);
+  assert.equal(c.free.length, 0, "every slot holds a page");
+  auto = false;
+  const reads = (pages, what) => () => {
+    for (const p of pages) {
+      const out = new Uint8Array(ps);
+      c.readInto(p * ps, out);
+      same(out, o.page(p), `${what}: page ${p}`);
+    }
+  };
+  const a = c.ensure([P(10), P(20)]).then(reads([10, 20], "the first plan"));
+  await tick();
+  const b = c.ensure([P(30), P(32), P(34)]).then(reads([30, 32, 34], "the second plan"));
+  await tick();
+  assert.deepEqual([...held.keys()], [20], "the second plan waits for the first");
+  held.get(20)();
+  await a;
+  auto = true;
+  await tick();
+  for (const go of held.values()) go();
+  await b;
+  await c.ensure([P(40)]);
+  await c.ensure([P(30)]);
+  reads([30], "after both")();
+  unasked(c, o, "after overlapping plans");
+}
+
+// The same by chance: four callers over 32 slots, eight pages a plan, each
+// answer up to two milliseconds late.
+{
+  const ps = 256;
+  const o = new Obj(0, 400 * ps, ps);
+  mount(new Storage());
+  let x = 7;
+  const draw = (n) => (x = (Math.imul(x, 1103515245) + 12345) >>> 0) % n;
+  const c = await CachedBytes.open({
+    name: "obj",
+    fetcher: async (off, n) => {
+      const late = draw(3);
+      if (late) await tick(late);
+      return { bytes: o.bytes(off, n), total: o.len };
+    },
+    budgetBytes: 32 * ps,
+    pageSize: ps,
+  });
+  const caller = async (who) => {
+    for (let i = 0; i < 40; i++) {
+      const pages = Array.from({ length: 8 }, () => draw(400));
+      await c.ensure(pages.map((p) => [p * ps, ps]));
+      for (const p of pages) {
+        const out = new Uint8Array(ps);
+        c.readInto(p * ps, out);
+        same(out, o.page(p), `caller ${who}, plan ${i}, page ${p}`);
+      }
+    }
+  };
+  await Promise.all([0, 1, 2, 3].map(caller));
+  assert.ok(c.stats.evicted > 100, `${c.stats.evicted} evicted`);
+}
+
+// ---- a plan's fetches together ----------------------------------------------
+
+// Forty scattered pages are fetched several at once and never more than a
+// host's connections. One that fails, or one that answers for another
+// object, ends the plan only once every fetch it started has: no slot is
+// free and resident, or free twice. Of a failure and then an answer for
+// another object, the caller is told the second, which says to open again.
+for (const how of ["whole", "fails", "stale", "both"]) {
+  const ps = 256;
+  const o = new Obj(0, 300 * ps, ps);
+  mount(new Storage());
+  let live = 0;
+  let most = 0;
+  let calls = 0;
+  let armed = false;
+  const c = await CachedBytes.open({
+    name: "obj",
+    fetcher: async (off, n) => {
+      calls += 1;
+      const bad = armed && off === 11 * ps;
+      const other = how === "stale" ? bad : how === "both" && armed && off === 15 * ps;
+      live += 1;
+      most = Math.max(most, live);
+      // The bad answer first, with the others of its lanes in flight.
+      await tick(bad ? 2 : other ? 6 : 15);
+      live -= 1;
+      if (bad && how !== "stale") throw new Error("the server failed");
+      return { bytes: o.bytes(off, n), total: other ? o.len + 1 : o.len };
+    },
+    budgetBytes: 200 * ps,
+    pageSize: ps,
+  });
+  armed = how !== "whole";
+  const before = calls;
+  const plan = Array.from({ length: 40 }, (_, i) => [(3 + 4 * i) * ps, ps]);
+  if (how === "whole") {
+    await c.ensure(plan);
+    assert.equal(calls - before, 40);
+    assert.equal(unasked(c, o, "forty pages at once"), 41);
+  } else {
+    const e = await rejects(c.ensure(plan), how === "fails" ? "Error" : "SupdbCacheStale");
+    if (how === "fails") assert.match(e.message, /the server failed/);
+    assert.equal(live, 0, `${how}: the plan ended with fetches in flight`);
+    assert.ok(calls - before < 40, `${how}: ${calls - before} fetches after one failed`);
+    const slots = [...c.free, ...c.slotOf.values()];
+    if (how !== "fails") {
+      await tick(30);
+      assert.equal(c.slotOf.size, 0, "a page of the old object after the drop");
+      assert.equal(unasked(c, o, "after a drop"), 0);
+      continue;
+    }
+    assert.equal(new Set(slots).size, 200, "a slot is free and resident, or free twice");
+    assert.equal(slots.length, 200);
+    armed = false;
+    await c.ensure(plan);
+    unasked(c, o, "the plan again");
+  }
+  assert.ok(most > 1 && most <= 6, `${how}: ${most} fetches at once`);
+}
+
+// ---- an open that fails -----------------------------------------------------
+
+// The first answer short of the page asked for, no answer at all, or no
+// second handle: the open throws that, leaves no map and no handle open, and
+// the next open over the same files succeeds.
+for (const how of ["short", "offline", "refused", "full"]) {
+  const ps = 4096;
+  const o = new Obj(0, 8 * ps, ps);
+  const st = new Storage();
+  mount(st);
+  let first = true;
+  const log = [];
+  const open = () =>
+    CachedBytes.open({
+      name: "obj",
+      fetcher: async (off, n) => {
+        const f = first;
+        first = false;
+        log.push(off);
+        if (f && how === "offline") throw new TypeError("Failed to fetch");
+        return { bytes: o.bytes(off, f && how === "short" ? n >> 2 : n), total: o.len };
+      },
+      budgetBytes: 4 * ps,
+      pageSize: ps,
+    });
+  if (how === "refused") st.refuse = "obj.meta";
+  if (how === "full") st.short = "obj.pages";
+  const e = await rejects(
+    open(),
+    { offline: "TypeError", refused: "NoModificationAllowedError" }[how] ?? "Error",
+  );
+  if (how === "short") assert.match(e.message, /asked 4096 bytes at 0, got 1024/);
+  if (how === "full") assert.match(e.message, /made 2048 of them/);
+  assert.equal(st.file("obj.meta").now.length, 0, `${how}: a map was left`);
+  assert.equal(st.locked.size, 0, `${how}: a handle was left open`);
+  log.length = 0;
+  const c = await open();
+  assert.deepEqual(log, [0], `${how}: page 0 asked for again`);
+  assert.equal(unasked(c, o, `${how}, then an open`), 1);
+  c.close();
+  assert.equal(st.locked.size, 0);
+}
+
+// An object shorter than a page opens, one of no bytes does not, and a cache
+// is named by a URL or an ETag as it is.
+{
+  const o = new Obj(0, 100, 4096);
+  const st = new Storage();
+  mount(st);
+  const name = 'https://h/a/day.sup?v=1#W/"etag"';
+  const c = await CachedBytes.open({ name, fetcher: o.fetcher(st), budgetBytes: 4096, pageSize: 4096 });
+  assert.equal(unasked(c, o, "a short object"), 1);
+  c.close();
+  const none = async () => ({ bytes: new Uint8Array(0), total: 0 });
+  const e = await rejects(CachedBytes.open({ name: "none", fetcher: none, budgetBytes: 4096, pageSize: 4096 }), "Error");
+  assert.match(e.message, /no bytes/);
+}
+
+// ---- a full disk --------------------------------------------------------------
+
+// A page's write that makes half of it: the plan throws, the page is not
+// resident, and asked for again it is the object's.
+{
+  const ps = 1024;
+  const o = new Obj(0, 9 * ps, ps);
+  const st = new Storage();
+  const c = await o.open(st, [], 3);
+  st.short = "obj.pages";
+  const e = await rejects(c.ensure([[ps, ps]]), "Error");
+  assert.match(e.message, /a write of 1024 bytes made 512 of them/);
+  throwsNamed(() => c.readInto(ps, new Uint8Array(ps)), "SupdbCacheMiss");
+  await c.ensure([[ps, ps]]);
+  assert.equal(unasked(c, o, "after a short write"), 2);
+  c.close();
+}
+
+// The map's write that makes half of it, in a plan that evicts: the plan
+// throws with its evictions made and the old map still in the file, naming
+// them. The next plan writes the map before it writes over their slots, so a
+// session that dies with that plan's second fetch in flight leaves nothing
+// that names a slot for a page it does not hold.
+{
+  const ps = 1024;
+  const o = new Obj(0, 64 * ps, ps);
+  const st = new Storage();
+  mount(st);
+  const c = await CachedBytes.open({
+    name: "obj",
+    fetcher: (off, n) =>
+      off === 50 * ps ? new Promise(() => {}) : Promise.resolve({ bytes: o.bytes(off, n), total: o.len }),
+    budgetBytes: 4 * ps,
+    pageSize: ps,
+  });
+  await c.ensure([[0, 4 * ps]]);
+  st.short = "obj.meta";
+  await rejects(c.ensure([[10 * ps, ps], [12 * ps, ps]]), "Error");
+  assert.equal(st.short, null, "the map's write was the one cut");
+  assert.ok(c.free.length >= 2, "the evicted slots are free");
+  c.ensure([[40 * ps, ps], [50 * ps, ps]]);
+  await tick();
+  assert.ok(c.slotOf.has(40), "the plan wrote over a slot");
+  const log = [];
+  const c2 = await o.open(st.after(), log, 4);
+  assert.equal(log.length, 0, "the next session resumed");
+  assert.ok(unasked(c2, o, "after a map cut short") > 0);
+}
+
+// An object downloaded whole: a write that makes half of it is an error, and
+// the handle is closed for the next try.
+{
+  const o = new Obj(0, 5000, 5000);
+  const st = new Storage();
+  mount(st);
+  globalThis.fetch = async () => new Response(o.bytes(0, o.len));
+  st.short = "day";
+  const e = await rejects(fetchIntoOpfs("https://h/day", "day"), "Error");
+  assert.match(e.message, /made 2500 of them/);
+  const h = await fetchIntoOpfs("https://h/day", "day");
+  assert.equal(h.getSize(), o.len);
+  h.close();
+}
+
+// ---- the fetchers ---------------------------------------------------------------
+
+// The caller's headers go out however they are given; an answer whose range
+// this page may not read says what the server has to send; and an object
+// replaced by a shorter one, which answers 416 past its new end, drops the
+// cache as one of any other length does.
+{
+  const ps = 1024;
+  const o = new Obj(0, 8 * ps, ps);
+  const o2 = new Obj(1, 5 * ps, ps);
+  let sent;
+  let now = o;
+  let bare = false;
+  globalThis.fetch = async (url, init) => {
+    sent = new Headers(init.headers);
+    const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(sent.get("range")).map(Number);
+    if (a >= now.len) return new Response("", { status: 416, headers: { "content-range": `bytes */${now.len}` } });
+    const n = Math.min(b + 1, now.len) - a;
+    const headers = bare ? {} : { "content-range": `bytes ${a}-${a + n - 1}/${now.len}` };
+    return new Response(now.bytes(a, n), { status: 206, headers });
+  };
+  for (const headers of [new Headers({ authorization: "t" }), [["authorization", "t"]], { authorization: "t" }]) {
+    const r = await httpRangeFetcher("https://h/o", { headers })(10, 20);
+    same(r.bytes, o.bytes(10, 20), "a range");
+    assert.equal(sent.get("authorization"), "t", "the caller's header was not sent");
+    assert.equal(sent.get("range"), "bytes=10-29");
+  }
+  const s3 = { region: "r", bucket: "b", key: "k", accessKeyId: "i", secretAccessKey: "s" };
+  for (const [what, fetcher] of [
+    ["http", httpRangeFetcher("https://h/o")],
+    ["s3", s3RangeFetcher(s3)],
+  ]) {
+    bare = true;
+    await assert.rejects(fetcher(0, 10), /Access-Control-Expose-Headers/, what);
+    bare = false;
+    now = o;
+    const st = new Storage();
+    mount(st);
+    const c = await CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * ps, pageSize: ps });
+    now = o2;
+    await rejects(c.ensure([[6 * ps, ps]]), "SupdbCacheStale");
+    assert.equal(st.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
+  }
+}
+
+// ---- a range of a dictionary ------------------------------------------------------
+
+// The sparse reader's plans run in phases, each named by what the one before
+// made resident, and the read after them walks every phase's bytes again: all
+// are resident when the last ends, however full the cache, and a range whose
+// phases cannot all be is refused by the budget's name. The module's plans
+// stood in for: a directory page, the records it names, the values behind.
+{
+  const ps = 256;
+  const o = new Obj(0, 2040 * ps, ps);
+  const c = await o.open(new Storage(), [], 64);
+  let x = 11;
+  const draw = (n) => (x = (Math.imul(x, 1103515245) + 12345) >>> 0) % n;
+  const r = new SparseReader(null, 0, c);
+  let d, q, v, records;
+  r.dictPlan = (lo, hi, phase) => {
+    if (phase === 1) return [[d * ps, ps]];
+    c.readInto(d * ps, new Uint8Array(ps));
+    return [[q * ps, records * ps]];
+  };
+  r.dictRanges = () => {
+    c.readInto(d * ps, new Uint8Array(ps));
+    c.readInto(q * ps, new Uint8Array(records * ps));
+    return [[v * ps, 32 * ps]];
+  };
+  const pages = (p, n, what) => {
+    const out = new Uint8Array(n * ps);
+    c.readInto(p * ps, out);
+    same(out, o.bytes(p * ps, n * ps), what);
+  };
+  for (let i = 0; i < 200; i++) {
+    [d, q, v] = [draw(40), 40 + draw(900), 1000 + draw(1000)];
+    records = 32;
+    await r.ensureDict("a", null);
+    pages(d, 1, `round ${i}: the directory`);
+    pages(q, 32, `round ${i}: the records`);
+    records = 3;
+    await r.ensureDictValues("a", null);
+    pages(d, 1, `round ${i}: the directory, with values`);
+    pages(q, 3, `round ${i}: the records, with values`);
+    pages(v, 32, `round ${i}: the values`);
+  }
+  records = 64;
+  await rejects(r.ensureDict("a", null), "SupdbCacheBudget");
 }
 
 for (const s of sweeps) {

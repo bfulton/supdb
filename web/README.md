@@ -17,6 +17,7 @@ web/build.sh           # build the module and the floor, print their sizes
 | `crypt.test.mjs` | holds `crypt.mjs` to the envelope the Rust writer is held to; runs under Node |
 | `cache.test.mjs` | holds `cache.mjs` to its contract over a worker killed at every storage call, and a machine that fails there losing what no flush covered; runs under Node |
 | `fixture.test.mjs` | holds the reader to the segments of the stores under `tests/data/v4`, as the engine's reader lists them; runs under Node |
+| `reader.test.mjs` | holds `supdb.mjs` and `worker.mjs` to what they make of a caller's arguments, a full cache and a failure; runs under Node |
 | `hostile.test.mjs` | holds every open to the damaged segments `tests/hostile.rs` builds: refused, read as written, or an error thrown, never a trap; runs under Node |
 | `cache.time.mjs` | times a plan's fill and a reloaded session's first reads, and counts their flushes; runs under Node |
 | `build.sh` | builds the module and the floor, and prints their sizes |
@@ -80,12 +81,25 @@ fetches: a read outside what `ensure()` fetched throws `SupdbCacheMiss`,
 because a zero-filled miss would answer a different question. Pages are 64
 KiB by default, the engine's default block size, so one page usually holds
 one block. A range request costs by count, not by size, and `ensure` joins
-adjacent missing pages into one request.
+adjacent missing pages into one request and has up to six in flight. One
+`ensure` runs at a time, in the order asked, and what it fetched stays until
+the next one starts: read what a caller ensured before awaiting anything
+else, since a later `ensure` may evict it. A plan that needs more pages at
+once than the budget holds throws `SupdbCacheBudget`.
 
 The fetcher is a parameter, `(offset, length) -> {bytes, total}`.
 `httpRangeFetcher` covers any server that honours `Range`, and `s3.mjs`
 adds SigV4 for S3. Credentials, the bucket and the object stay with the
-caller and are never stored.
+caller and are never stored. A fetch that never settles holds every later
+`ensure` of its cache, so a timeout belongs in the fetcher.
+
+An object on another origin than the page's needs its server to allow the
+request by CORS: `Access-Control-Allow-Origin` for the page,
+`Access-Control-Allow-Headers` for `range` and, with `s3.mjs`,
+`authorization` and the `x-amz-*` headers, and
+`Access-Control-Expose-Headers: Content-Range`, without which the page cannot
+read the object's length and the first fetch throws. For a bucket these are
+its CORS rule's `AllowedOrigins`, `AllowedHeaders` and `ExposeHeaders`.
 
 A segment read over ranged HTTP, from a Web Worker:
 
@@ -107,9 +121,11 @@ const values = reader.lookup(key);      // then read synchronously, with no miss
 Some reads need no data at all. Every extent carries its record count, so
 `count` and `scanCounts` are sums over the resident extents, and a browser
 ranks a segment's whole term dictionary over ranged HTTP with no fetch after
-open. A run of values up to 256 bytes (`Options::inline_bytes`) lives inside
-its index record (`Ext::INLINE`), so `readAll` of such a key is answered from
-the resident index and its plan is empty.
+open. A run of values short enough lives inside its index record
+(`Ext::INLINE`), so a `lookup` of such a key is answered from the resident
+index and its plan is empty. How short is the publisher's to say: a
+`SegmentWriter` keeps every run in a block until `set_inline_max` is called,
+and a store's segments inline runs up to `Options::inline_bytes`.
 
 `readConcat(key)` returns a key's values back to back in one buffer, with the
 count: one boundary crossing and one copy per key, where `lookup` frames one
@@ -294,8 +310,9 @@ round trips from a page-sized probe:
   plan's first phase is empty and a lookup after open is one round trip, the
   records.
 
-Cold, a search is open, records, postings. A run of up to 256 bytes is inline
-in its index record and costs no postings round trip.
+Cold, a search is open, records, postings. A run the publisher inlined
+(`SegmentWriter::set_inline_max`) is in its index record and costs no
+postings round trip.
 
 ## Size
 

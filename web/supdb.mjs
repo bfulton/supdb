@@ -28,19 +28,49 @@
 // runs synchronously and cannot miss. The await lives out here; nothing
 // inside the module ever suspends, so no Asyncify, no JSPI, no size cost.
 
+import { writeWhole } from "./cache.mjs";
+
 const NO_HANDLE = -1;
+
+/// A key as bytes: a Uint8Array as it is, a string as its UTF-8. Anything
+/// else has no `length` in bytes and would cross as another key.
+function keyBytes(enc, key) {
+  if (typeof key === "string") return enc.encode(key);
+  if (key instanceof Uint8Array) return key;
+  throw new TypeError("supdb: a key is a string or a Uint8Array");
+}
+
+/// A scan's limit as the u32 the module takes: any count past one is every
+/// key there can be, `Infinity` with them, where a wasm call would have
+/// taken it for 0.
+function limitU32(limit) {
+  if (typeof limit !== "number" || !(limit >= 0)) {
+    throw new TypeError(`supdb: a limit is a number of keys, not ${limit}`);
+  }
+  return Math.min(limit, 0xffffffff);
+}
+
+/// A value's width as the u32 the module takes.
+function widthU32(width) {
+  if (!Number.isInteger(width) || width < 0 || width > 0xffffffff) {
+    throw new TypeError(`supdb: a width is a number of bytes, not ${width}`);
+  }
+  return width;
+}
 
 /// One instantiated module, bound to one byte source.
 ///
 /// Bound, because the host import is fixed when the module is instantiated;
 /// an index is one instance. They are small -- see the size record -- and a
 /// browser holds one per open day index.
-class Module {
+export class Module {
   constructor(instance, source) {
     this.instance = instance;
     this.source = source;
     this.enc = new TextEncoder();
     this.dec = new TextDecoder();
+    // What the host's last refused read threw.
+    this.readError = null;
   }
 
   // Never cache this. Growing the wasm memory detaches the old ArrayBuffer,
@@ -55,9 +85,9 @@ class Module {
 
   lastError() {
     const e = this.instance.exports;
-    const len = e.supdb_error_len();
+    const len = e.supdb_error_len() >>> 0;
     if (len === 0) return "supdb: unspecified failure";
-    const ptr = e.supdb_error_ptr();
+    const ptr = e.supdb_error_ptr() >>> 0;
     return this.dec.decode(this.mem.subarray(ptr, ptr + len));
   }
 
@@ -72,20 +102,35 @@ class Module {
     return this.dec.decode(this.mem.subarray(ptr, ptr + len));
   }
 
-  // The last failure as an Error to throw: its words, with `why` after
-  // them, and its kind as `kind`.
-  failure(why = "") {
-    const err = new Error(this.lastError() + why);
+  // The last failure as an Error to throw: its words, and its kind as
+  // `kind`. The module knows only that the host refused a read, so where it
+  // failed for that, the Error is named as the host's own and carries it as
+  // `cause`, its words after the module's: a `SupdbCacheMiss` out of a
+  // cached reader is what tells its caller to `ensure` and read again.
+  failure() {
+    const err = new Error(this.lastError());
     err.kind = this.lastErrorKind();
+    const host = this.readError;
+    if (host && err.kind === "Io") {
+      err.message += ` (${host})`;
+      err.name = host.name;
+      err.cause = host;
+    }
     return err;
+  }
+
+  // Where the module put the answer of the last call that has one. A
+  // pointer is a wasm u32 as a length is, and arrives signed.
+  outPtr() {
+    return this.instance.exports.supdb_out_ptr() >>> 0;
   }
 
   // Copy a key into wasm memory. Keys are short and there are a handful per
   // query, so a scratch allocation per call is not what this costs.
   withKey(key, f) {
-    const bytes = typeof key === "string" ? this.enc.encode(key) : key;
+    const bytes = keyBytes(this.enc, key);
     const e = this.instance.exports;
-    const ptr = e.supdb_alloc(bytes.length);
+    const ptr = e.supdb_alloc(bytes.length) >>> 0;
     try {
       this.mem.set(bytes, ptr);
       return f(ptr, bytes.length);
@@ -98,7 +143,7 @@ class Module {
   // (u32 off, u32 len). Absolute file offsets -- nothing here assumes the
   // caller holds any other part of the file.
   ranges() {
-    const base = this.instance.exports.supdb_out_ptr();
+    const base = this.outPtr();
     const dv = this.view;
     const n = dv.getUint32(base, true);
     const out = new Array(n);
@@ -153,7 +198,7 @@ export class SupdbReader {
       this.check(this.exports.supdb_lookup(this.handle, p, l), 0xffffffff),
     );
     if (n === 0) return [];
-    const base = this.exports.supdb_out_ptr();
+    const base = this.mod.outPtr();
     const dv = m.view;
     const count = dv.getUint32(base, true);
     const out = new Array(count);
@@ -182,7 +227,7 @@ export class SupdbReader {
       this.check(this.exports.supdb_read_concat(this.handle, p, l), 0xffffffff),
     );
     if (n === 0) return { count: 0, bytes: new Uint8Array(0) };
-    const base = this.exports.supdb_out_ptr();
+    const base = this.mod.outPtr();
     const count = m.view.getUint32(base, true);
     // Sliced, not subarrayed, for the same reason as `lookup`.
     return { count, bytes: m.mem.slice(base + 4, base + n) };
@@ -207,11 +252,17 @@ export class SupdbReader {
   /// fall back to `count`. A posting list of four-byte ordinals is the case
   /// this exists for.
   countFixed(key, width) {
+    width = widthU32(width);
     const v = this.mod.withKey(key, (p, l) =>
       this.exports.supdb_count_fixed(this.handle, p, l, width),
     );
     // Signed on arrival, like every i64 return -- normalize before comparing.
-    if (BigInt.asUintN(64, v) === 0xffffffffffffffffn) return null;
+    if (BigInt.asUintN(64, v) === 0xffffffffffffffffn) {
+      // The one sentinel for no such width and for a failure, which has its
+      // words beside it.
+      if (this.exports.supdb_error_len() >>> 0) throw this.mod.failure();
+      return null;
+    }
     return Number(v);
   }
 
@@ -229,7 +280,9 @@ export class SupdbReader {
   ///
   /// This form costs a walk over every posting in the range, which for a day
   /// index is the whole file. Prefer `scanCountsFixed` for a posting list.
+  /// `limit` is a number of keys, `Infinity` for all of them.
   scanCounts(from, limit) {
+    limit = limitU32(limit);
     return this.scanFrame((p, l) =>
       this.exports.supdb_scan_counts(this.handle, p, l, limit),
       from,
@@ -242,6 +295,8 @@ export class SupdbReader {
   /// touched. A key whose values are not all `width` bytes comes back with
   /// `count: null`; fall back to `count(key)` for that one key.
   scanCountsFixed(from, limit, width) {
+    limit = limitU32(limit);
+    width = widthU32(width);
     return this.scanFrame(
       (p, l) => this.exports.supdb_scan_counts_fixed(this.handle, p, l, limit, width),
       from,
@@ -263,7 +318,7 @@ export class SupdbReader {
   /// this file, not the ABI.
   planRanges(keys) {
     const m = this.mod;
-    const packed = keys.map((k) => (typeof k === "string" ? m.enc.encode(k) : k));
+    const packed = keys.map((k) => keyBytes(m.enc, k));
     let total = 4;
     for (const k of packed) total += 4 + k.length;
     const buf = new Uint8Array(total);
@@ -293,7 +348,7 @@ export class SupdbReader {
   scanFrame(call, from) {
     const m = this.mod;
     m.withKey(from, (p, l) => this.check(call(p, l), 0xffffffff));
-    const base = this.exports.supdb_out_ptr();
+    const base = this.mod.outPtr();
     const dv = m.view;
     const count = dv.getUint32(base, true);
     const out = new Array(count);
@@ -338,7 +393,7 @@ export class SupdbReader {
 /// The host's imports over a byte source read synchronously: the object's
 /// length, and a read of `len` bytes at `off` into the module's memory at
 /// `ptr`, by `readInto(off, dst)`, which throws for a byte it cannot give
-/// (`onError` is told which). A wasm `u32` arrives in JavaScript signed, so
+/// (`onError` is told which: `Module.failure` names it). A wasm `u32` arrives in JavaScript signed, so
 /// each is normalized to unsigned here, at the boundary: an offset at or
 /// past 2^31 arrived negative, and every read there was refused. The read
 /// goes into a detached buffer first: a view of wasm memory is invalidated
@@ -384,6 +439,14 @@ async function instantiate(wasm, host) {
 /// second copy.
 export async function openMemory(wasm, bytes) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  // One allocation of the module's is below 2^31 bytes, and it traps on a
+  // longer one.
+  if (u8.length >= 2 ** 31) {
+    throw new Error(
+      `supdb: an object of ${u8.length} bytes is too long to hold in the module's memory: ` +
+        `open it over OPFS or a cache`,
+    );
+  }
   // The host imports must exist even on this path -- the module declares
   // them unconditionally -- and must never be called on it.
   const unreachable = () => {
@@ -394,7 +457,7 @@ export async function openMemory(wasm, bytes) {
     supdb_host_read: unreachable,
   });
   const mod = new Module(instance, "memory");
-  const ptr = instance.exports.supdb_alloc(u8.length);
+  const ptr = instance.exports.supdb_alloc(u8.length) >>> 0;
   new Uint8Array(instance.exports.memory.buffer).set(u8, ptr);
   // `>>> 0`, because the u32 handle arrives as a signed i32 and u32::MAX as
   // -1. This exact comparison was dead for as long as it compared raw, and a
@@ -413,6 +476,7 @@ export async function openMemory(wasm, bytes) {
 export async function openSyncHandle(wasm, handle) {
   const size = handle.getSize();
   let mem = null;
+  let mod = null;
   const host = hostImports(
     size,
     (off, tmp) => {
@@ -420,11 +484,11 @@ export async function openSyncHandle(wasm, handle) {
       if (got !== tmp.length) throw new Error(`short read at ${off}`);
     },
     () => mem,
-    () => {},
+    (e) => (mod.readError = e),
   );
   const instance = await instantiate(wasm, host);
   mem = instance.exports.memory;
-  const mod = new Module(instance, "opfs");
+  mod = new Module(instance, "opfs");
   const h = instance.exports.supdb_open_host() >>> 0;
   if (h === 0xffffffff) throw mod.failure();
   return new SupdbReader(mod, h);
@@ -446,19 +510,16 @@ export async function openSyncHandle(wasm, handle) {
 /// cache throws `SupdbCacheMiss` rather than serve a byte it does not hold.
 export async function openCached(wasm, cache) {
   let mem = null;
+  let mod = null;
   const host = hostImports(
     cache.length,
     (off, tmp) => cache.readInto(off, tmp),
     () => mem,
-    // Surfaced on the JS side too: the module reports "host refused",
-    // and this names which byte was not resident.
-    (e) => {
-      cache.lastReadError = e;
-    },
+    (e) => (mod.readError = e),
   );
   const instance = await instantiate(wasm, host);
   mem = instance.exports.memory;
-  const mod = new Module(instance, "cached");
+  mod = new Module(instance, "cached");
   const e = instance.exports;
 
   const probe = e.supdb_open_probe();
@@ -470,10 +531,7 @@ export async function openCached(wasm, cache) {
   await cache.ensure(mod.ranges());
 
   const h = e.supdb_open_host() >>> 0;
-  if (h === 0xffffffff) {
-    const why = cache.lastReadError ? ` (${cache.lastReadError})` : "";
-    throw mod.failure(why);
-  }
+  if (h === 0xffffffff) throw mod.failure();
   const reader = new SupdbReader(mod, h);
   reader.cache = cache;
   return reader;
@@ -496,9 +554,15 @@ export async function fetchIntoOpfs(url, name, { decrypt } = {}) {
   let bytes = new Uint8Array(await res.arrayBuffer());
   if (decrypt) bytes = await decrypt(bytes);
   const handle = await file.createSyncAccessHandle();
-  handle.truncate(0);
-  handle.write(bytes, { at: 0 });
-  handle.flush();
+  try {
+    handle.truncate(0);
+    writeWhole(handle, bytes, 0);
+    handle.flush();
+  } catch (e) {
+    // Exclusive while it is open: left so, it would refuse the next try.
+    handle.close();
+    throw e;
+  }
   return handle;
 }
 
@@ -558,10 +622,17 @@ export class SparseReader {
   }
 
   /// Fetch what a range needs, in its two phases. After this resolves,
-  /// `dictCounts` for the range runs synchronously with no miss.
+  /// `dictCounts` for the range runs synchronously with no miss. The second
+  /// phase's plan names the first's ranges too, since the read walks the
+  /// directory again and a cache may evict what a plan does not name; what
+  /// cannot all be resident at once is refused here (`SupdbCacheBudget`).
+  /// Answers the ranges it made resident.
   async ensureDict(lo, hi) {
-    await this.cache.ensure(this.dictPlan(lo, hi, 1));
-    await this.cache.ensure(this.dictPlan(lo, hi, 2));
+    const ranges = this.dictPlan(lo, hi, 1);
+    await this.cache.ensure(ranges);
+    ranges.push(...this.dictPlan(lo, hi, 2));
+    await this.cache.ensure(ranges);
+    return ranges;
   }
 
   /// Every key in `[lo, hi)` with its count, in key order. `hi === null`
@@ -571,7 +642,7 @@ export class SparseReader {
     this.withRange(lo, hi, (lp, ll, hp, hl) =>
       this.check(this.exports.supdb_dict_counts(this.handle, lp, ll, hp, hl), 0xffffffff),
     );
-    const base = this.exports.supdb_out_ptr();
+    const base = this.mod.outPtr();
     const dv = m.view;
     const count = dv.getUint32(base, true);
     const out = new Array(count);
@@ -604,8 +675,8 @@ export class SparseReader {
   /// `ensureDict`, then the blocks behind the range's values, so
   /// `dictReadConcat` on any key in it cannot miss.
   async ensureDictValues(lo, hi) {
-    await this.ensureDict(lo, hi);
-    await this.cache.ensure(this.dictRanges(lo, hi));
+    const ranges = await this.ensureDict(lo, hi);
+    await this.cache.ensure([...ranges, ...this.dictRanges(lo, hi)]);
   }
 
   /// One key's values back to back with the count, as `readConcat`.
@@ -615,7 +686,7 @@ export class SparseReader {
       this.check(this.exports.supdb_dict_read_concat(this.handle, p, l), 0xffffffff),
     );
     if (n === 0) return { count: 0, bytes: new Uint8Array(0) };
-    const base = this.exports.supdb_out_ptr();
+    const base = this.mod.outPtr();
     const count = m.view.getUint32(base, true);
     return { count, bytes: m.mem.slice(base + 4, base + n) };
   }
@@ -639,38 +710,33 @@ export class SparseReader {
 /// after open is one round trip -- the records -- instead of two.
 export async function openSparse(wasm, cache, opts = {}) {
   let mem = null;
+  let mod = null;
   const host = hostImports(
     cache.length,
     (off, tmp) => cache.readInto(off, tmp),
     () => mem,
-    // Surfaced on the JS side too: the module reports "host refused",
-    // and this names which byte was not resident.
-    (e) => {
-      cache.lastReadError = e;
-    },
+    (e) => (mod.readError = e),
   );
   const instance = await instantiate(wasm, host);
   mem = instance.exports.memory;
-  const mod = new Module(instance, "sparse");
+  mod = new Module(instance, "sparse");
   const e = instance.exports;
 
   const flags = opts.directory ? 1 : 0;
   const probe = Math.max(e.supdb_open_probe(), opts.probe | 0);
   await cache.ensure([[0, probe]]);
+  // What the open reads, each phase's ranges beside those before it: the
+  // module reads the superblock again in each, and a cache may evict what a
+  // plan does not name. A probe longer than the module's is not all read.
+  const needs = [[0, e.supdb_open_probe()]];
   for (const phase of [1, 2]) {
     const framed = e.supdb_open_sparse_plan_opts(phase, flags) >>> 0;
-    if (framed === 0xffffffff) {
-      const why = cache.lastReadError ? ` (${cache.lastReadError})` : "";
-      throw mod.failure(why);
-    }
+    if (framed === 0xffffffff) throw mod.failure();
     // An empty plan costs no round trip; the cache skips it.
-    const ranges = mod.ranges();
-    if (ranges.length) await cache.ensure(ranges);
+    needs.push(...mod.ranges());
+    await cache.ensure(needs);
   }
   const h = e.supdb_open_host_sparse_opts(flags) >>> 0;
-  if (h === 0xffffffff) {
-    const why = cache.lastReadError ? ` (${cache.lastReadError})` : "";
-    throw mod.failure(why);
-  }
+  if (h === 0xffffffff) throw mod.failure();
   return new SparseReader(mod, h, cache);
 }
