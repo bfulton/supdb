@@ -14,7 +14,9 @@
 #      it, and a probe in which no hot line names a function is red; a line
 #      ending in `::` takes in its module, and a `!` line takes one back out;
 #      an `@` line takes one out with no toggle alone, and out of the total
-#      the cipher's build is held by;
+#      the cipher's build is held by, and one that names its probes in those
+#      alone, under a toggle too: the seal's wait in `land` by the tree's list,
+#      with what stands beside it held;
 #      a line is no prefix of a name, so `read_all` is not `read_all_untimed`.
 #      A function moved into a part of `src/db.rs` is the function it was.
 #      The slacks: with no toggle, an instruction every sixty-four operations
@@ -240,6 +242,37 @@ printf '%s\n' 'supdb::db::zfile::' '@supdb::db::zfile::read_budget' >"$hot"
 [ "$(diffs a8 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::zfile::read_budget' "$R/fx/a8.out" ||
     fail "A: under a toggle, a function an @ line names was not held"
 [ "$(diffs a9 whole "$LIST")" = 1 ] || fail "A: beside an @ line, the rest of its module was not held"
+# One that names its probes takes it out there, under a toggle too, and in no
+# other; what is beside it is held. The tree's own, in `land`: the seal's wait
+# gains and is green, and what calls it gains and is red.
+for m in toggle whole; do
+    printf '%s\n' 'supdb::db::zfile::' '@a8,a9: supdb::db::zfile::read_budget' >"$hot"
+    [ "$(diffs a8 $m "$OWN")" = 0 ] || fail "A: $m: a function an @ line takes out of its probe was held"
+    [ "$(diffs a9 $m "$OWN")" = 1 ] || fail "A: $m: beside an @ line of its probe, the rest was not held"
+    printf '%s\n' 'supdb::db::zfile::' '@a9: supdb::db::zfile::read_budget' >"$hot"
+    [ "$(diffs a8 $m "$OWN")" = 1 ] || fail "A: $m: an @ line of another probe took its function out"
+done
+printf '%s\n' 'supdb::db::zfile::' '@a8 supdb::db::zfile::read_budget' >"$hot"
+[ "$(diffs a8 toggle "$OWN")" = 2 ] || fail "A: an @ line of no shape was not refused"
+lands() { # wait-count caller-count -> a listing of land
+    row 60,000,000 'supdb::db::Reader::read_all'
+    row "$1" '<supdb::db::Maint>::seal_phase_wait'
+    row "$1" 'std::thread::functions::park_timeout' /rustc/0000/library/std/src/thread/functions.rs
+    row "$1" '<std::sys::pal::unix::time::Timespec>::now' /rustc/0000/library/std/src/sys/pal/unix/time.rs
+    row "$2" '<supdb::db::Maint>::land_sealed'
+}
+cp "$R/fx/base" "$R/fx/base.kept"
+hot=$ROOT/scripts/cost-hot.txt
+lands 100,000 100,000 >"$R/fx/base"
+lands 900,000 100,000 >"$R/fx/land"
+[ "$(diffs land toggle "$OWN")" = 0 ] || fail "A: a longer wait of the seal's in land was red: $(cat "$R/fx/land.out")"
+lands 100,000 100,100 >"$R/fx/land"
+[ "$(diffs land toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: supdb::db::Maint::land_sealed ' "$R/fx/land.out" ||
+    fail "A: a gain beside the seal's wait in land was not red"
+hot="$R/fx/hot.txt"
+mv "$R/fx/base.kept" "$R/fx/base"
+printf '%s\n' 'supdb::db::zfile::' '@supdb::db::zfile::read_budget' >"$hot"
+[ "$(diffs a8 whole "$LIST")" = 0 ] && [ "$(diffs a9 whole "$LIST")" = 1 ] || fail "A: the @ line's fixtures did not stand"
 held() { python3 "$ROOT/scripts/cost-diff.py" held "$R/fx/$1.t" "$hot" held; }
 [ "$(held a8)" = 1000000 ] && [ "$(held a9)" = 1900000 ] ||
     fail "A: what an @ line leaves of a total is $(held a8) and $(held a9), not 1000000 and 1900000"

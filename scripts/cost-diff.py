@@ -58,7 +58,8 @@ clock, or one a wait makes at each look. A slower machine counts more of it
 on one build, so no bound tells its noise from its cost. In a probe with no
 toggle it is held to nothing, and is left out of the total the cipher's
 build is held by (`cost-diff.py held LISTING HOT NAME`, which prints what is
-left); under a toggle it is hot as any other.
+left); under a toggle it is hot as any other, but in the probes a line written
+`@probe,probe: path` names, which hold it to nothing in either mode.
 
 Every line of HOT (scripts/cost-hot.txt, one path a line, as below) is hot
 in both modes, at the mode's slack. A line that begins with `!` takes the
@@ -255,13 +256,22 @@ def norm(l):
 
 
 def hot_list(path, name, mode):
-    """The hot lines, the lines taken out (the `!` lines, and with no toggle
-    the `@` lines), and the bounds of the `~` lines that
+    """The hot lines, the lines taken out (the `!` lines, the `@` lines that
+    name the probe, and with no toggle those that name none), and the bounds of the `~` lines that
     apply to probe `name` in `mode`: an unscoped `~` line every probe's with
     no toggle, one written `~probe,probe: path BOUND` those probes' alone."""
     lines = [l.strip() for l in open(path) if l.strip() and not l.startswith("#")]
     fns = [norm(l) for l in lines if l[0] not in "!~@+"]
-    out = [norm(l[1:]) for l in lines if l[0] == "!" or (l[0] == "@" and mode == "whole")]
+    out = [norm(l[1:]) for l in lines if l[0] == "!"]
+    for l in lines:
+        if l[0] != "@":
+            continue
+        m = re.match(r"^@(?:([\w,]+): +)?(\S+)$", l)
+        if m is None:
+            print(f"cost: the `@` line `{l}` is not `@path` or `@probe,probe: path`")
+            sys.exit(2)
+        if mode == "whole" if m.group(1) is None else name in m.group(1).split(","):
+            out.append(norm(m.group(2)))
     bounds, named = [], set()
     for l in lines:
         if l[0] != "~":

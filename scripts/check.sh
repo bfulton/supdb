@@ -172,7 +172,7 @@
 #            scripts/cost-hot.txt names past the bound the line gives it,
 #            or past the gain a `+` line new since the base declares
 #            (one an `@` line names follows the machine's speed and is held
-#            under a toggle alone)
+#            under a toggle alone, or not in the probes the line names)
 #            (scripts/cost-diff.py). Not in the
 #            default set: it builds the suite's probes twice more and runs
 #            them under callgrind, most of an hour, and needs valgrind
