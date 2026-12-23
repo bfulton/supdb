@@ -4981,7 +4981,7 @@ fn unstated_memory(cost: &str, suite: &str, probes: &[(String, String)]) -> Vec<
     if run.len() != 1 || !run[0].contains(" SUPDB_MEMORY_BUDGET=8589934592 ") {
         bad.push("scripts/cost.sh: a probe's run states no memory".to_string());
     }
-    if !suite.contains("\n        opts.memory_budget = memory_budget_env();\n") {
+    if !suite.contains("\n        opts.memory_budget = memory_budget_env().or(opts.memory_budget);\n") {
         bad.push("bench/src/engines.rs: an arm's options take no stated memory".to_string());
     }
     for (name, text) in probes {

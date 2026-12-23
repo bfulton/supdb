@@ -122,8 +122,11 @@ fn main() {
             }
             db.commit().unwrap();
             db.seal().unwrap();
+            // The seal landed before the next piece is written: each write
+            // that ends while a thread's pin holds what a landing retired
+            // sweeps for it, as many as the clock has them.
+            db.settle().unwrap();
         }
-        db.settle().unwrap();
         eprintln!("base levels {:?}", db.levels());
         // Dropped, not closed: a close's flush would merge the pieces.
         drop(db);

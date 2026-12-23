@@ -317,7 +317,7 @@ if "fn memory_budget_env(" not in base:
     pin = "        opts.idle_sleep = idle_sleep_env();\n"
     if base.count(pin) != 1:
         sys.exit("cost: the base's suite pins no idle_sleep, where the memory is stated beside it")
-    base = base.replace(pin, pin + "        opts.memory_budget = memory_budget_env();\n")
+    base = base.replace(pin, pin + "        opts.memory_budget = memory_budget_env().or(opts.memory_budget);\n")
     open(sys.argv[1], "w").write(base + "\n" + fn)
 PY
     { echo "cost: the base's stores could not be given a stated memory; nothing counted"; exit 2; }

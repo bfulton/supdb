@@ -4938,7 +4938,7 @@ impl Supdb {
         // from sleeping with no deadline, and the memory it is sized by.
         opts.hash_seed = hash_seed_env();
         opts.idle_sleep = idle_sleep_env();
-        opts.memory_budget = memory_budget_env();
+        opts.memory_budget = memory_budget_env().or(opts.memory_budget);
         // The shapes a store under a cipher is priced against itself in:
         // an ordered load through the log with no run, the shape before,
         // and the compact form's controller on, the shape not shipped.
