@@ -1519,7 +1519,7 @@ impl Db {
             listed.retain(|n| !n.ends_with(vault::GUARD_SUFFIX));
             listed.sort_unstable();
             if restored {
-                vault::sync_dir(dir)?;
+                Db::sync_names(dir)?;
             }
         }
         // A segment whose name is past what a directory takes stands
@@ -1689,14 +1689,15 @@ impl Db {
             &mut open_synced,
             &mut wal_opened,
         )?;
-        // The last life kept a directory failure it could not guard
-        // (`vault::DIR_LOST_MARK`): its names, seen here in the kernel's cache, may
-        // be ones the failed fsync dropped, which an fsync through this
-        // open's descriptor says nothing of. Each log file and run temp
-        // name gets a guard, a new entry the sync after it covers -- or,
-        // where links are refused, its own entry made anew, and where a
-        // guard stands, which may be another name a failed sync dropped, the
-        // guard's -- before the mark goes.
+        // The last life kept a directory failure it could not guard, or an
+        // open's own sync of the directory failed (`vault::DIR_LOST_MARK`):
+        // the names, seen here in the kernel's cache, may be ones the failed
+        // fsync dropped, which an fsync through this open's descriptor says
+        // nothing of. Each log file and run temp name gets a guard, a new
+        // entry the sync after it covers -- or, where links are refused, its
+        // own entry made anew, and where a guard stands, which may be another
+        // name a failed sync dropped, the guard's -- and a range's note its
+        // own entry made anew, before the mark goes.
         if listed.iter().any(|n| n == vault::DIR_LOST_MARK) {
             for n in &listed {
                 if Db::log_id(n).is_some() || Db::run_id(n).is_some() {
@@ -1709,6 +1710,8 @@ impl Db {
                         vault::Linked::Made => {}
                         vault::Linked::NoLinks(_) => vault::renew_entry(&file)?,
                     }
+                } else if Db::cov_range(n).is_some() {
+                    vault::renew_entry(&dir.join(n))?;
                 }
             }
             vault::sync_dir(dir)?;
@@ -1773,7 +1776,7 @@ impl Db {
             // slot naming it was (`manifest_image`).
             if !pending.is_empty() && held.is_none() {
                 Db::sync_pending(dir, &opts, &pending, &heard_pending, &mut open_synced)?;
-                vault::sync_dir(dir)?;
+                Db::sync_names(dir)?;
                 open_synced.push(".".into());
             }
             mseq += 1;
@@ -2015,7 +2018,7 @@ impl Db {
                 vault::remove_file(&tmp)?;
             }
             if cut {
-                vault::sync_dir(dir)?;
+                Db::sync_names(dir)?;
             }
         }
         if !noteless.is_empty() {
@@ -2361,7 +2364,7 @@ impl Db {
         // to be read after them once those frames are durable. A spare a
         // cut brings back is removed by the next open again.
         if !wal_later.is_empty() {
-            vault::sync_dir(dir)?;
+            Db::sync_names(dir)?;
         }
         // The same for ordered indexes, which outlive their segment by a
         // crash window at either end: written before a seal's rename, and
@@ -2609,7 +2612,7 @@ impl Db {
                 wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
                 cut = true;
                 if applied.get(live_wal) == Some(&true) && !log_synced.contains(&wal_id) {
-                    vault::sync_dir(dir)?;
+                    Db::sync_names(dir)?;
                     open_synced.push(".".into());
                 }
             }

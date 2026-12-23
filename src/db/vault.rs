@@ -7240,8 +7240,10 @@ pub(crate) fn guard_path(path: &Path) -> PathBuf {
 pub(crate) const GUARD_SUFFIX: &str = ".guard";
 
 /// The empty file a store leaves where it kept a directory failure it could
-/// not guard (`Db::guard_names`): the next open makes an entry anew for every
-/// log file and run temp name it lists, syncs the directory and removes it.
+/// not guard (`Db::guard_names`), or where an open's own sync of the directory
+/// failed (`Db::sync_names`): the next open makes an entry anew for every log
+/// file, run temp name and range's note it lists, syncs the directory and
+/// removes it.
 pub(crate) const DIR_LOST_MARK: &str = "dir-lost";
 
 /// A second directory entry made for the file at `path`, a hard link

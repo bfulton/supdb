@@ -7812,6 +7812,150 @@ fn an_open_syncs_what_it_replays_under_every_policy() {
     }
 }
 
+/// A store under `opts` killed after a loose rotation, no sync of the
+/// directory behind the new log file's name: the commits it made, and the
+/// log file it was writing. `torn` with a batch behind the last commit that
+/// the kill came in the middle of, `alone` with that file the only one.
+fn killed_past_a_loose_rotation(
+    name: &str,
+    d: &Path,
+    opts: &Options,
+    torn: bool,
+    alone: bool,
+) -> (usize, String) {
+    let logs = |d: &Path| -> Vec<String> {
+        names(d)
+            .into_iter()
+            .filter(|n| n.starts_with("wal-") && !n.ends_with(".aside"))
+            .collect()
+    };
+    use std::io::Write;
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    let mut made = 0;
+    let mut commit = |db: &mut Db| {
+        write(db, made);
+        db.commit().unwrap();
+        made += 1;
+        made
+    };
+    let mut c = 0;
+    if alone {
+        // The one log file of the store, as a rotation leaves the
+        // file it makes: the kill, and then the file made again
+        // under its name with what it held, so that its name is
+        // behind no barrier and no other file stands for the
+        // reopen to replay. A rotation with nothing in the file
+        // before it is not to be had from a store.
+        for _ in 0..4 {
+            c = commit(&mut db);
+        }
+        let live = logs(d).pop().unwrap();
+        db.crash();
+        let held = std::fs::read(d.join(&live)).unwrap();
+        std::fs::remove_file(d.join(&live)).unwrap();
+        std::fs::write(d.join(&live), &held).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.join(&live))
+            .unwrap()
+            .write_all(&[9, 0, 0, 0, 1, 2, 3])
+            .unwrap();
+        return (c, live);
+    }
+    // No seal's landing syncs the directory behind the rotation.
+    db.hold_seal_durable(true);
+    let start = logs(d).pop().unwrap();
+    let mut past = 0;
+    while past < 3 {
+        c = commit(&mut db);
+        assert!(c < 4000, "{name}: premise: a rotation");
+        past += usize::from(logs(d).pop().unwrap() != start);
+    }
+    let live = logs(d).pop().unwrap();
+    db.crash();
+    if torn {
+        // A batch the kill came in the middle of: the open cuts
+        // it off and syncs the file, which says the frames before
+        // it are durable.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(d.join(&live))
+            .unwrap()
+            .write_all(&[9, 0, 0, 0, 1, 2, 3])
+            .unwrap();
+    }
+    (c, live)
+}
+
+/// An open whose own sync of the directory fails leaves a mark that says so
+/// (`dir-lost`), and the next open makes each log file's name anew before it
+/// rests on a sync of the directory. The kernel answers a sync asked again
+/// `Ok` with nothing written, which is said here by taking each sync of the
+/// directory as not made until the log file's name is made again: without
+/// the mark, the commits a later `sync` acknowledged in that file go with its
+/// name at a power cut. The failure is that of the open's sync of what it
+/// replayed, and with a torn batch in the one file there is, that of the
+/// cut's.
+#[test]
+fn an_open_whose_directory_sync_failed_has_the_next_make_the_logs_names_anew() {
+    for (name, torn, alone) in [
+        ("open-dir-lost", false, false),
+        ("open-dir-lost-torn", true, false),
+        ("open-dir-lost-torn-alone", true, true),
+    ] {
+        let opts = Options {
+            recycle_wal: false,
+            run_spare: false,
+            ..no_runs(every(u32::MAX))
+        };
+        let d = scratch(name);
+        let s = cutfs::watch(&[&d]);
+        let (made, live) = killed_past_a_loose_rotation(name, &d, &opts, torn, alone);
+        let anew = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (seen, mut armed) = (anew.clone(), true);
+        let of_live = live.clone();
+        s.fault(Box::new(move |w, p| {
+            if (w == "link" || w == "rename") && named(p, &of_live) {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if armed && a_dir_sync(w, p) {
+                armed = false;
+                return Some(libc::EIO);
+            }
+            None
+        }));
+        let made_anew = anew.clone();
+        s.skip(Box::new(move |w, p| {
+            a_dir_sync(w, p) && !made_anew.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+        assert_eq!(s.faults(), 1, "{name}: premise, one sync failed: {e}");
+        assert!(
+            !anew.load(std::sync::atomic::Ordering::SeqCst),
+            "{name}: premise, the open that failed made no name anew"
+        );
+        assert!(
+            names(&d).iter().any(|n| n == "dir-lost"),
+            "{name}: the open that failed says so: {:?}",
+            names(&d)
+        );
+        let mut db = Db::open(&d, opts.clone()).unwrap();
+        assert!(
+            !d.join("dir-lost").exists(),
+            "{name}: the mark is taken once the names are made anew"
+        );
+        write(&mut db, made);
+        db.commit().unwrap();
+        db.sync().unwrap();
+        s.cut_now();
+        drop(db);
+        s.restore(Mode::Drop);
+        holds_a_prefix(&d, &opts, made + 1, made + 1).unwrap_or_else(|e| panic!("{name}: {e}"));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A log file whose name no sync of the directory covered, replayed by an
 /// open after a kill, is owed that sync: the first `sync` by policy that
 /// answers `Ok` after the open covers the file's name as well as its
@@ -7847,72 +7991,7 @@ fn a_sync_after_a_reopen_covers_the_name_of_a_log_file_no_barrier_had() {
         let opts = rotating(no_runs(every(u32::MAX)));
         let d = scratch(name);
         let s = cutfs::watch(&[&d]);
-        let logs = |d: &Path| -> Vec<String> {
-            names(d)
-                .into_iter()
-                .filter(|n| n.starts_with("wal-") && !n.ends_with(".aside"))
-                .collect()
-        };
-        // The life killed after a loose rotation: the commits it made, and
-        // the log file it was writing.
-        let first_life = |d: &Path| {
-            use std::io::Write;
-            let mut db = Db::create(d, opts.clone()).unwrap();
-            let mut made = 0;
-            let mut commit = |db: &mut Db| {
-                write(db, made);
-                db.commit().unwrap();
-                made += 1;
-                made
-            };
-            let mut c = 0;
-            if alone {
-                // The one log file of the store, as a rotation leaves the
-                // file it makes: the kill, and then the file made again
-                // under its name with what it held, so that its name is
-                // behind no barrier and no other file stands for the
-                // reopen to replay. A rotation with nothing in the file
-                // before it is not to be had from a store.
-                for _ in 0..4 {
-                    c = commit(&mut db);
-                }
-                let live = logs(d).pop().unwrap();
-                db.crash();
-                let held = std::fs::read(d.join(&live)).unwrap();
-                std::fs::remove_file(d.join(&live)).unwrap();
-                std::fs::write(d.join(&live), &held).unwrap();
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(d.join(&live))
-                    .unwrap()
-                    .write_all(&[9, 0, 0, 0, 1, 2, 3])
-                    .unwrap();
-                return (c, live);
-            }
-            // No seal's landing syncs the directory behind the rotation.
-            db.hold_seal_durable(true);
-            let start = logs(d).pop().unwrap();
-            let mut past = 0;
-            while past < 3 {
-                c = commit(&mut db);
-                assert!(c < 4000, "{name}: premise: a rotation");
-                past += usize::from(logs(d).pop().unwrap() != start);
-            }
-            let live = logs(d).pop().unwrap();
-            db.crash();
-            if torn {
-                // A batch the kill came in the middle of: the open cuts
-                // it off and syncs the file, which says the frames before
-                // it are durable.
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(d.join(&live))
-                    .unwrap()
-                    .write_all(&[9, 0, 0, 0, 1, 2, 3])
-                    .unwrap();
-            }
-            (c, live)
-        };
+        let first_life = |d: &Path| killed_past_a_loose_rotation(name, d, &opts, torn, alone);
         // The life after it: a commit, a sync, three commits more.
         let second_life = |d: &Path, s: &cutfs::Session, from: usize| -> (usize, usize) {
             let mut db = Db::open(d, opts.clone()).unwrap();
@@ -8261,8 +8340,9 @@ fn a_commit_after_an_open_covers_the_name_of_a_log_file_that_held_nothing() {
 
 /// Under every policy, a sync of what the open replayed that fails fails
 /// the open, in words that name what it could not make durable, and
-/// leaves the directory as found: with nothing else for the open to do,
-/// and with a name for it to sweep, which it has not swept. The log's sync
+/// leaves the directory as found, but for the mark that says the
+/// directory's sync failed (`dir-lost`): with nothing else for the open to
+/// do, and with a name for it to sweep, which it has not swept. The log's sync
 /// and the directory's, in the clear and under a cipher, over a store a
 /// life under a policy that syncs nothing left.
 #[test]
@@ -8338,7 +8418,14 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                 };
                 assert_eq!(s.faults(), 1, "{tag}: premise, one sync failed");
                 assert!(e.contains(words), "{tag}: {e}");
-                let after = files_of(&d);
+                let mut after = files_of(&d);
+                let marked = after.len();
+                after.retain(|(n, _)| n != "dir-lost");
+                assert_eq!(
+                    marked - after.len(),
+                    usize::from(what == "directory"),
+                    "{tag}: the mark"
+                );
                 assert!(
                     after == found,
                     "{tag}: the directory was changed: {:?} to {:?}",
