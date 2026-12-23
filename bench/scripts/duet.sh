@@ -81,6 +81,12 @@ if own; then
     exit 2
   }
   echo "perf: the base's suite over both engines, since the head's does not build over the base's"
+  # Its passes and what it calls their rates are its own (scripts/duet.py).
+  git show "$base:./scripts/duet.py" > "$bin/suite.py" || {
+    echo "perf: the base has no scripts/duet.py to say what its suite times" >&2
+    exit 2
+  }
+  length="$length --suite $bin/suite.py"
 fi
 echo "perf: both builds in $(($(date +%s) - at)) s; the base is $base"
 # The lines the base has: an ask git refuses is no empty file.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """duet.py: two builds of the suite run as a duet, on one CPU at one moment.
 
-    duet.py run BASE HEAD [--seconds N] [--shard I/N] [--cpu C] [--spent FILE] [TEST...]
+    duet.py run BASE HEAD [--seconds N] [--shard I/N] [--cpu C] [--spent FILE]
+                          [--suite FILE] [TEST...]
     duet.py collect BASE HEAD OUT --runs N [--cpu C] TEST...
     duet.py --self-test
 
@@ -25,6 +26,11 @@ A loss that is meant is a line of `slower.txt`, and the test is judged as if
 the base were that much slower. `--spent` is the base's copy of that file:
 the lines it lacks are the change's own and are counted, and without it none is.
 
+Where both builds carry the base's suite (`duet.sh`), `--suite` is the base's
+copy of this file. The tests are then the passes and the arms both suites have,
+each other named in a line and not run, and a quantity is judged, left out or
+less-is-better by what either suite says of its name.
+
 A shard is every Nth test from the Ith, for N machines to share them, and is
 run in the same order.
 
@@ -36,6 +42,7 @@ import concurrent.futures
 import contextlib
 import fnmatch
 import glob
+import importlib.util
 import io
 import json
 import math
@@ -49,6 +56,7 @@ import sys
 import tempfile
 import time
 import traceback
+import types
 import unittest.mock
 
 # Short, since a run is of one order of the functions and it is over many
@@ -122,6 +130,29 @@ def margin(q):
 def lower(q):
     """Whether less of `q` is better."""
     return bool(COUNTS.search(q)) or margin(q) != MARGIN
+
+
+@contextlib.contextmanager
+def speaking(theirs):
+    """This module's rules with those of `theirs`, the base's copy of it, for
+    rows whose names are the base's suite's."""
+
+    def either(name):
+        return re.compile("|".join(m.pattern for m in (globals()[name], getattr(theirs, name))))
+
+    rules = {name: either(name) for name in ("RATE", "UNPAIRED", "COUNTS")}
+    # A base older than the times has none.
+    rules["TIMES"] = TIMES + tuple(getattr(theirs, "TIMES", ()))
+    with unittest.mock.patch.multiple(sys.modules[__name__], **rules):
+        yield
+
+
+def suite_at(path):
+    """The base's copy of this file, as a module."""
+    spec = importlib.util.spec_from_file_location("duet_of_the_base", path)
+    theirs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(theirs)
+    return theirs
 
 
 def build(path, i):
@@ -327,7 +358,7 @@ def beside(name):
 Loss = collections.namedtuple("Loss", "test rate log said")
 
 
-def losses(text, spent=""):
+def losses(text, spent="", passes=PASSES):
     """The losses `text` declares, less the lines `spent` has: slower.txt's."""
     out, old = [], set(spent.splitlines())
     for line in text.splitlines():
@@ -337,8 +368,8 @@ def losses(text, spent=""):
         if len(cols) != 4 or not all(cols):
             raise DidNotRun(f"slower.txt: not a test, a rate, a loss and a reason, with tabs between: {line!r}")
         test, rate, loss, _ = cols
-        if test.count(":") != 2 or test.split(":")[1] not in PASSES:
-            raise DidNotRun(f"slower.txt: {test} is no ARM:PASS:SIZE, its pass one of {' '.join(PASSES)}")
+        if test.count(":") != 2 or test.split(":")[1] not in passes:
+            raise DidNotRun(f"slower.txt: {test} is no ARM:PASS:SIZE, its pass one of {' '.join(passes)}")
         m = re.fullmatch(r"-(\d+(?:\.\d+)?)%", loss)
         if not m or not 0 < float(m.group(1)) < 100:
             raise DidNotRun(f"slower.txt: {loss} is no loss as perf prints one, such as -5.2%")
@@ -352,7 +383,42 @@ def meant(declared, test, q):
     return [d for d in declared if fnmatch.fnmatchcase(test, d.test) and fnmatch.fnmatchcase(q, d.rate)]
 
 
-def every_test(binary):
+def roster(text):
+    """The engine's arms of a row, from the source of the suite."""
+    m = re.search(r"macro_rules! roster \{(.*?)\npub const ARMS_EVERYWHERE[^\n]*", text, re.S)
+    arms = re.findall(r'"(supdb[\w-]*)"', m.group(0)) if m else []
+    if not arms:
+        raise DidNotRun("src/engines.rs has no roster to read the head's arms from")
+    return list(dict.fromkeys(arms))
+
+
+def shared(plan, asked, passes, arms):
+    """The tests both suites have, and the head's alone, each side's own said.
+
+    `plan` is every test of the base's suite, `passes` and `arms` the head's.
+    """
+    plan_arms, plan_passes, rungs = (list(dict.fromkeys(c)) for c in zip(*(t.split(":") for t in plan)))
+    sides = ((passes, plan_passes), (arms, plan_arms))
+    alone = [x for ours, theirs in sides for x in ours if x not in theirs]
+    more = [x for ours, theirs in sides for x in theirs if x not in ours]
+    if more:
+        print(f"perf: in the base's suite alone, and not run: {' '.join(more)}")
+    if alone:
+        print(f"perf: no base to compare with: {' '.join(alone)}")
+
+    def of(test, names):
+        return not set(test.split(":")[:2]).isdisjoint(names)
+
+    # An arm asked for by name may be on neither roster.
+    ours = asked or [f"{a}:{p}:{s}" for s in rungs for p in passes for a in arms]
+    new = [t for t in ours if of(t, alone)]
+    tests = [t for t in ours if t not in new] if asked else [t for t in plan if not of(t, more)]
+    if not tests:
+        raise DidNotRun("no test is in both suites")
+    return tests, new
+
+
+def every_test(binary, passes=PASSES):
     with tempfile.TemporaryDirectory() as d:
         p = subprocess.run(
             [binary, "run", "--scale", "quick", "--print-plan", "--out", d], capture_output=True, text=True
@@ -361,7 +427,7 @@ def every_test(binary):
     if p.returncode or "arms" not in said or "rungs" not in said:
         raise DidNotRun(f"{binary} printed no plan: {p.stderr[-500:]}")
     arms = [a for a in said["arms"].split(",") if a.startswith("supdb")]
-    return [f"{a}:{p}:{s}" for s in sorted(said["rungs"].split(","), key=int) for p in PASSES for a in arms]
+    return [f"{a}:{p}:{s}" for s in sorted(said["rungs"].split(","), key=int) for p in passes for a in arms]
 
 
 def in_order(tests, *firsts):
@@ -375,9 +441,15 @@ def percent(x):
 
 def perf(a, sample=run, pause=time.sleep):
     """The verdict: `run`'s, each test in the order, second sittings between."""
-    tests = a.tests or every_test(build(a.head, 0))
+    new = []
+    if a.suite:
+        with open(beside("../src/engines.rs")) as f:
+            arms = roster(f.read())
+        tests, new = shared(every_test(build(a.head, 0), a.suite.PASSES), a.tests, PASSES, arms)
+    else:
+        tests = a.tests or every_test(build(a.head, 0))
     for d in a.declared:
-        if not a.tests and not fnmatch.filter(tests, d.test):
+        if not a.tests and not fnmatch.filter(tests + new, d.test):
             raise DidNotRun(f"slower.txt: {d.test} names no test")
     if a.shard:
         # Taken before the order, which asks GitHub: machines told different
@@ -540,6 +612,27 @@ def self_test():
     names = [n[1:-1] if n[0] == '"' else re.search(rf'pub const {n}: &str = "(.*?)";', rs).group(1) for n in names]
     assert not set(PASSES) & set(UNTIMED)
     assert sorted(names) == sorted([*PASSES, *UNTIMED]), f"the suite's passes and the duet's: {names}"
+    with open(beside("../src/engines.rs")) as f:
+        assert {"supdb", "supdb-ingest", "supdb-heldnoframes"} <= set(roster(f.read()))
+    try:
+        roster("no roster")
+        raise AssertionError("a source with no roster was read as one")
+    except DidNotRun:
+        pass
+    # The names of a base's suite are judged as that suite judges them: a
+    # reader beside the rewrite it calls `beside`, a count it calls held.
+    old = types.SimpleNamespace(
+        RATE=RATE,
+        UNPAIRED=re.compile(r"^scan-lag updates_per_s|^(beside|multi) reads_per_s"),
+        COUNTS=re.compile(r"^snapshot-hold held_disk_bytes_per_byte$"),
+    )
+    left, held = "beside reads_per_s", "snapshot-hold held_disk_bytes_per_byte"
+    assert judged(left) and not judged(held)
+    with speaking(old):
+        assert not judged(left) and judged(held) and lower(held)
+        assert not judged("beside-rewrite reads_per_s") and judged("recover open_ms")
+        assert all(judged(q) for q in ("ycsbs-A ops_per_s", "scan-lag entries_per_s_lag10pct", "beside updates_per_s"))
+    assert judged(left) and not judged(held)
     # A total over as many loads as the run made, and the device's own.
     assert not judged("load secs") and not judged("load commits")
     assert not judged("load device_bytes_per_byte")
@@ -592,9 +685,9 @@ def self_test():
             os.chmod(path, 0o755)
             return path
 
-        def go(base, head, *tests, seconds=None, shard=None, gap=0, sample=run, declared=()):
+        def go(base, head, *tests, seconds=None, shard=None, gap=0, sample=run, declared=(), suite=None):
             a = argparse.Namespace(
-                base=base, head=head, tests=list(tests), seconds=seconds, shard=shard, cpu=0, gap=gap
+                base=base, head=head, tests=list(tests), seconds=seconds, shard=shard, cpu=0, gap=gap, suite=suite
             )
             a.declared = list(declared)
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
@@ -669,6 +762,28 @@ def self_test():
         halves = [go(a, b, *three, shard=f"{i}/2")[1] for i in (1, 2)]
         assert [sum(t in h for h in halves) for t in three] == [1, 1, 1], halves
         assert go(a, b, *three, shard="3/2")[0] == 2
+        # The base's suite over both engines: the passes and the arms both
+        # have, each side's own named and not run; a pass the head added is no
+        # failure, asked for by name or not, nor is a loss declared of it.
+        def suite_of(passes):
+            return types.SimpleNamespace(PASSES=passes)
+
+        level = lambda *_: {"scan entries_per_s": [0.0]}
+        less = suite_of([p for p in PASSES if p != "load-put"])
+        put = losses("supdb:load-put:*\tload-put ops_per_s\t-5.0%\twhy")
+        code, said = go(a, b, suite=less, sample=level, declared=put)
+        assert code == 0 and "supdb:scan:10000" in said and "supdb:load-put:" not in said.split("declared")[0], said
+        assert re.search(r"^perf: no base to compare with: load-put supdb-nozpages ", said, re.M), said
+        assert f"{2 * len(less.PASSES)} of {2 * len(less.PASSES)} tests" in said, said
+        code, said = go(a, b, "supdb:load-put:10000", "supdb:scan:10000", suite=less, sample=level)
+        assert code == 0 and "1 of 1 tests" in said, said
+        code, said = go(a, b, "supdb:load-put:10000", suite=less, sample=level)
+        assert code == 2 and "no test is in both suites" in said, said
+        code, said = go(a, b, suite=suite_of(["scan", "gone"]), sample=level)
+        assert code == 0 and "in the base's suite alone, and not run: gone" in said and ":gone:" not in said, said
+        assert go(a, b, suite=suite_of(["gone"]), sample=level)[0] == 2
+        plan = [f"{x}:scan:10000" for x in ("supdb", "supdb-old")]
+        assert shared(plan, [], ["scan"], ["supdb", "supdb-new"]) == (["supdb:scan:10000"], ["supdb-new:scan:10000"])
         # A build of many orders: each run takes the next, and one slow
         # order among them is not a slower build.
         orders = os.path.join(d, "orders")
@@ -694,6 +809,7 @@ def main():
     r.add_argument("--shard")
     r.add_argument("--gap", type=float, default=GAP)
     r.add_argument("--spent")
+    r.add_argument("--suite")
     r.add_argument("--cpu", type=int, default=(os.cpu_count() or 1) - 1)
     c = sub.add_parser("collect")
     c.add_argument("base")
@@ -707,11 +823,14 @@ def main():
     try:
         if a.cmd == "collect":
             return collect(a)
+        a.suite = suite_at(a.suite) if a.suite else None
         a.declared = []
         if a.spent:
+            passes = [*PASSES, *(a.suite.PASSES if a.suite else ())]
             with open(beside("slower.txt")) as ours, open(a.spent) as base:
-                a.declared = losses(ours.read(), base.read())
-        return perf(a)
+                a.declared = losses(ours.read(), base.read(), passes)
+        with speaking(a.suite) if a.suite else contextlib.nullcontext():
+            return perf(a)
     except DidNotRun as e:
         print(f"duet: did not run: {e}", file=sys.stderr)
         return 2
