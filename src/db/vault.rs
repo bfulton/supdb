@@ -7712,17 +7712,17 @@ pub(crate) fn map(path: impl AsRef<Path>) -> Result<MmapBytes> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => round(&p, |p| map(p)),
-        Behind::Plain => MmapBytes::open_store(path).map_err(|e| unmapped(path, e)),
+        Behind::Plain => MmapBytes::open_store_or(path, |e| unmapped(path, e)),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => {
             let path = v.real().join(name);
-            MmapBytes::open_store(&path).map_err(|e| unmapped(&path, e))
+            MmapBytes::open_store_or(&path, |e| unmapped(&path, e))
         }
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => Ok(MmapBytes::paged(v.page_of(&name)?)),
         Behind::One(o, name) => match o.map(&name) {
             Some(m) => m,
-            None => MmapBytes::open_store(path).map_err(|e| unmapped(path, e)),
+            None => MmapBytes::open_store_or(path, |e| unmapped(path, e)),
         },
     }
 }
@@ -7775,6 +7775,32 @@ pub(crate) mod tests {
     /// where their hashes collide, which is made here by a hash that
     /// answers every name alike, and never where the names' segments
     /// differ.
+    /// A file that may not be opened is refused in the system's own words:
+    /// the words for a mapping (`unmapped`) are for the mapping's refusal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_may_not_be_opened_is_not_told_as_a_mapping_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = std::env::temp_dir().join(format!("supdb-next-unread-{}", std::process::id()));
+        std::fs::write(&p, b"bytes").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // On a thread of its own, which the call is of: root reads any file
+        // until its file calls are made as another user.
+        let (at, q) = (p.clone(), p.clone());
+        let e = std::thread::spawn(move || {
+            // SAFETY: a call that takes a number and touches no memory.
+            unsafe { libc::setfsuid(65_534) };
+            assert!(std::fs::read(&at).is_err(), "premise: it may not be read");
+            map(&q).err()
+        })
+        .join()
+        .unwrap();
+        std::fs::remove_file(&p).unwrap();
+        let e = e.expect("mapped a file that may not be read");
+        assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
+        assert!(!e.to_string().contains(MAPS), "{e}");
+    }
+
     #[test]
     fn a_long_name_stands_under_its_fields_and_a_hash_of_the_whole() {
         let short = "par-00000007-0000000000000042-6b30-6b31.sup";
