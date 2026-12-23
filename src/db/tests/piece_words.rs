@@ -6,8 +6,8 @@ fn key(k: u32) -> Vec<u8> {
 
 /// A level-0 piece of the keys `keys`, in order, written under a seed
 /// of its own (`id`'s) and opened under the fences `lo` and `hi`, as a
-/// seal's aligned piece is. The file may hold keys outside the fences,
-/// as a piece's does that a cut left under two names.
+/// seal's aligned piece is. The file may hold keys below the low fence
+/// (`Db::name_fits`).
 fn piece(dir: &Path, id: u64, keys: &[u32], lo: &[u8], hi: Option<&[u8]>) -> std::sync::Arc<Seg> {
     let opts = Options::default();
     let mut sopts = Db::segment_opts(&opts);
@@ -49,7 +49,7 @@ fn piece(dir: &Path, id: u64, keys: &[u32], lo: &[u8], hi: Option<&[u8]>) -> std
 /// that piece's hash of the key; it is handed for the lookup where the
 /// piece's fences hold the key and its filter lets the key through,
 /// as the tests' own ask says (`Seg::may_hold`), and nowhere else, a
-/// key the piece's file holds outside its fences included; and the
+/// key the piece's file holds below its fence included; and the
 /// lookup by it finds the key in every piece that holds it and in no
 /// other. A word taken under another piece's seed finds nothing, and
 /// under debug assertions the piece refuses it (`Seg::bits`).
@@ -74,7 +74,10 @@ fn a_read_hands_each_piece_its_own_word() {
     };
     // What a piece's file holds, its fences aside, and what the piece
     // holds: the file's keys within the fences.
-    let filed = |s: u32, k: u32| k < 4_000 && (k % PIECES == s || k % 5 == s % 5);
+    let filed = |s: u32, k: u32| {
+        let end = if s % 3 == 1 { 3_000 } else { 4_000 };
+        k < end && (k % PIECES == s || k % 5 == s % 5)
+    };
     let holds = |s: u32, k: u32| filed(s, k) && within(s, k);
     let l0: Vec<std::sync::Arc<Seg>> = (0..PIECES)
         .map(|s| {
