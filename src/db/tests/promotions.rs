@@ -663,6 +663,20 @@ fn a_piece_over_a_partition_a_merge_is_rewriting_is_not_promoted() {
     plans.unwrap();
     assert!(db.in_flight().1, "premise: the merge still held");
     assert_eq!(db.levels(), (2, 1), "the piece waits for the landing");
+    // The merge's partition is found among the inputs in flight and the
+    // other is not, and a plan beside a damaged input leaves it out.
+    let found = db.with_maint(|m| {
+        let parts: Vec<_> = m.segs().iter().filter(|s| s.level > 0).cloned().collect();
+        let (bare, other): (Vec<_>, Vec<_>) = parts.iter().partition(|s| s.bare);
+        let flying = m.in_flight_inputs();
+        let found = (flying.has(&bare[0].name), flying.has(&other[0].name));
+        m.refused.push((other[0].name.clone(), "damaged".into()));
+        let due = vec![(bare[0].lo.clone(), bare[0].hi.clone())];
+        let (due, _) = m.past_kept_out(due, 1, false);
+        m.refused.pop();
+        Ok((found, due.len()))
+    });
+    assert_eq!(found.unwrap(), ((true, false), 0));
     db.hold_merge_start(false);
     db.settle().unwrap();
     db.flush().unwrap();

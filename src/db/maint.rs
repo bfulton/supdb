@@ -1379,16 +1379,16 @@ impl Maint {
         hi.is_none()
     }
 
-    /// Whether `name` is an input of a merge in flight. A promotion renames what it promotes, and a merge's landing
+    /// The inputs of the merges in flight, to ask names among them: once
+    /// for a look over the partitions, and not a walk of them a partition.
+    /// A promotion renames what it promotes, and a merge's landing
     /// replaces its inputs by name, so a partition promoted under a merge
     /// survived its landing beside the outputs that replaced it: two
     /// generations of partitions over one range, and the next merge over
     /// them found keys outside every fence it was given. The ranges it
     /// holds wait for it instead.
-    pub(super) fn in_flight_input(&self, name: &str) -> bool {
-        self.compacting
-            .iter()
-            .any(|m| m.inputs.iter().any(|n| n == name))
+    pub(super) fn in_flight_inputs(&self) -> Among<'_> {
+        Among::of(self.compacting.iter().flat_map(|m| &m.inputs))
     }
 
     /// A merge's writers' options (`Db::segment_opts`), their arrays
@@ -3196,11 +3196,8 @@ impl Maint {
             .filter(|(_, s)| s.level == 0)
             .map(|(i, _)| i)
             .collect();
-        if pieces.is_empty()
-            || pieces
-                .iter()
-                .any(|&i| self.in_flight_input(&self.segs()[i].name))
-        {
+        let in_flight = self.in_flight_inputs();
+        if pieces.is_empty() || pieces.iter().any(|&i| in_flight.has(&self.segs()[i].name)) {
             if !pieces.is_empty() {
                 self.z_refused("promotion: a full-range piece is a merge's input");
             }

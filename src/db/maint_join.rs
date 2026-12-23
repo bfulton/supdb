@@ -735,16 +735,14 @@ impl Maint {
         }
         out = self.cover_inputs(out);
         // Nor a range a merge in flight holds, as the plan leaves it out.
-        out.extend(
-            self.compacting
-                .iter()
-                .flat_map(|m| m.fences.iter().flatten().cloned()),
-        );
+        // Each is a merge's own fences, disjoint and in key order.
+        let merging = self.compacting.iter().filter_map(|m| m.fences.as_deref());
+        let held: Vec<&[Fence]> = merging.chain([&out[..]]).collect();
         let parts: Vec<std::sync::Arc<Seg>> = self
             .segs()
             .iter()
             .filter(|s| s.level > 0)
-            .filter(|p| !out.iter().any(|o| fences_overlap(&o.0, &o.1, &p.lo, &p.hi)))
+            .filter(|p| held.iter().all(|h| fences_met(h, &p.lo, &p.hi).is_empty()))
             .cloned()
             .collect();
         (self.merge_due_in(&parts, threshold, every), why)
