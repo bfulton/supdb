@@ -145,6 +145,98 @@ fn a_writer_with_no_helper_keeps_its_own_row() {
     assert_eq!(blob.count(b"key-00002999").unwrap(), 1);
 }
 
+/// Nor does a thread the system refuses fail the write that asked for it:
+/// the writer goes on alone, its row and every key in the file.
+#[test]
+fn a_helpers_thread_refused_is_no_failure_of_the_write() {
+    let dir = fresh("no-helper-thread");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.refuse_thread(true);
+    let sopts = SegmentOptions {
+        write_piece: 4096,
+        sync_ahead: 16384,
+        helper_fault: Some(fault.clone()),
+        ..Default::default()
+    };
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+    w.set_inline_max(256);
+    let key = |i: u32| format!("key-{i:08}");
+    for i in 0..3000u32 {
+        w.put_one(key(i).as_bytes(), format!("value-{i:0100}").as_bytes())
+            .unwrap();
+    }
+    assert_eq!(fault.refused(), 1, "asked for once");
+    assert!(w.out.helper.is_none(), "no helper runs");
+    let whole = (w.out.own_at - w.out.own_from) >> crate::flatindex::PIECE_SHIFT;
+    assert!(whole >= 8, "premise: pieces of the section: {whole}");
+    assert_eq!(w.out.own_row.len() as u64, whole, "the writer's own row");
+    w.finish(1).unwrap();
+    reads_verified(&path, 3000, key);
+}
+
+/// Every key of a finished segment read back under checks at its open.
+fn reads_verified(path: &Path, keys: u32, key: impl Fn(u32) -> String) {
+    let blob = crate::blob::Blob::open_with(
+        crate::bytes::MmapBytes::open_store(path).unwrap(),
+        crate::blob::BlobOptions {
+            verify_index: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..keys {
+        assert_eq!(blob.count(key(i).as_bytes()).unwrap(), 1, "{i}");
+    }
+}
+
+/// A helper is handed the row the writer hashed before it is told of a byte
+/// to hash, whatever the writer had synced by then: held to the hand-over
+/// made wide (`HelperFault::hold_row`), it begins no pass ahead of it, and
+/// the finished section's checksums are its pieces'.
+#[test]
+fn a_helper_hashes_nothing_before_it_is_handed_the_row() {
+    let dir = fresh("helper-handed");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    let ahead = 65_536;
+    let sopts = SegmentOptions {
+        write_piece: 4096,
+        sync_ahead: ahead,
+        helper_fault: Some(fault.clone()),
+        ..Default::default()
+    };
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+    w.set_inline_max(256);
+    let key = |i: u32| format!("key-{i:08}");
+    let mut n = 0;
+    let mut put_to = |w: &mut SegmentWriter, upto: u64| {
+        while w.file_written() < upto {
+            w.put_one(key(n).as_bytes(), format!("value-{n:0100}").as_bytes())
+                .unwrap();
+            n += 1;
+        }
+        n
+    };
+    put_to(&mut w, 48 << 10);
+    w.sync().unwrap();
+    assert!(
+        w.out.helper.is_none() && (48 << 10..ahead).contains(&w.out.synced),
+        "premise: synced {} with no helper yet",
+        w.out.synced
+    );
+    fault.hold_row(true);
+    let keys = put_to(&mut w, 1 << 20);
+    assert!(w.out.helper.is_some(), "premise: a helper started");
+    let (_, hashed) = w.helper_counts();
+    w.finish(1).unwrap();
+    assert!(
+        hashed.load(AtomicOrdering::Relaxed) > 0,
+        "premise: the helper hashed"
+    );
+    reads_verified(&path, keys, key);
+}
+
 /// The row the helper hashes as the pieces land is the row a re-read
 /// of the finished section gives: a segment written with the helper
 /// verifies, and is byte-identical past the superblock, whose
