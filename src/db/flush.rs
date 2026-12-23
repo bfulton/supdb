@@ -1496,6 +1496,10 @@ impl Db {
     /// does not hold: it is opened with `Db::open` under its own lock
     /// while this store runs on, and neither sees what the other writes.
     ///
+    /// A write another thread makes through a handle (`Reader::put`) before
+    /// the call is in it, and one made while the call runs may be or may
+    /// not.
+    ///
     /// The store is flushed, so that everything committed is in segments
     /// the manifest names and the log holds nothing they do not. The
     /// segment work, the one side that retires a segment, then links every
@@ -1549,13 +1553,20 @@ impl Db {
             vault::dir_exists(parent)?;
         }
         self.flush()?;
-        let unsealed = self.unsealed_keys();
+        let _op = self.op();
+        // The live table's keys where it is the one writer's, which the
+        // flush froze: a shared one takes the handles' writes from the
+        // freeze on, none of them made before this call.
+        let live = match &self.mem().shared {
+            Some(_) => 0,
+            None => self.mem().len(),
+        };
+        let unsealed = live + self.frozen().iter().map(|f| f.len()).sum::<usize>();
         if unsealed != 0 {
-            return Err(crate::Error::from(err(&format!(
+            return Err(crate::Error::from(std::io::Error::other(format!(
                 "a checkpoint is of a drained store, and the flush left {unsealed} keys unsealed"
             ))));
         }
-        let _op = self.op();
         self.maint_request(MaintAsk::Checkpoint(dest.to_path_buf()))
             .map_err(crate::Error::from)
     }
