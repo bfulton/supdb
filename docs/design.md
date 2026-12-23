@@ -65,9 +65,8 @@ It departs from a textbook LSM-tree in five ways:
   compressed layout, or a plain array of values, beside a partition's own
   file where what it measures of the workload says that is faster, and
   switches back when it is not ([Forms](#forms)).
-- **Files are read through `mmap`.** The page cache is the buffer pool. The
-  known objections are answered in
-  [Reading through a mapping](#reading-through-a-mapping).
+- **Files are read through `mmap`.** The page cache is the
+  buffer pool ([Reading through a mapping](#reading-through-a-mapping)).
 - **Readers use epochs.** A read pins an epoch and follows one pointer to an
   immutable version of the store. It takes no lock and touches no reference
   count.
@@ -114,8 +113,8 @@ isolation is one of three:
 | `Dirty` | the writer's staged batch as well, which may yet be rolled back | read uncommitted |
 
 Under `SyncPolicy::Always` a handle reads a batch only once its sync has
-returned. Under the other policies it reads a batch from its commit, before
-the batch is durable.
+returned. Under the other policies it
+reads a batch from its commit.
 
 An experiment, which no documented option opens, lets handles
 write the live table beside the writer (`Reader::put`). There each write is
@@ -128,7 +127,7 @@ One segment's index records are bounded at 4 GiB (`flatindex::MAX_RECS`),
 and seals and merges cut their output below that. A batch is one memtable,
 of at most 4 GiB of keys, 16 GiB of values and 2^28 writes, or a run of
 ordered ingest of at most 4 GiB; a larger one is refused. The store as a
-whole has no fixed size limit: it grows by adding partitions. The browser's
+whole has no fixed size limit. The browser's
 reader refuses an object of 4 GiB or more.
 
 **Platforms.** The engine runs on little-endian Unix. The checks run it on
@@ -188,10 +187,9 @@ index. Its regions, each found by its place in the superblock:
   packs the runs of many keys and is checksummed by the chunk;
 - the **block table**, which says where each block lies.
 
-The key section follows the superblock and the blocks follow it, until the
-blocks outweigh the records as the file is written: the blocks, or the first
-of them, are then ahead of the key section, since the writer holds the
-smaller of the two in memory and streams the other.
+The key section comes before the blocks, unless the blocks outweigh the
+records as the file is written: all or the first of them then come before
+it, since the writer holds the smaller of the two in memory.
 
 The hash table has 8-byte slots, each a tag and the offset of the key's
 record, and is at most three-quarters full. A point read hashes the key,
@@ -296,10 +294,8 @@ are merged (`Maint::join_ranges`): under 128 KiB, or a 4096th of a store past
 small between two larger.
 
 A delete writes a tombstone, and so does a `put`, whose value lies above it.
-A read starts at the newest source with a tombstone for its key. A merge
-writes level 1, which has nothing below it, so no tombstone outlives a
-merge: the values under it are dropped, and a key with nothing left is left
-out.
+A merge writes level 1, which has nothing below it, so no tombstone outlives
+a merge, nor do the values under it.
 
 ## Reading
 

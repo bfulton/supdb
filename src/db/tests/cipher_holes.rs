@@ -745,7 +745,8 @@ fn a_hole_in_the_records_of_a_covered_run_leaves_the_commits_behind_it() {
 /// names, so the open refuses the file, the directory as found. One cut
 /// short of the place, or torn before it, holds nothing past what the slot
 /// covers: the open goes on from the place, over the file made as long as
-/// that, and a file whose header is gone begun again there.
+/// that. One whose header is gone is refused: the open that went on in it had
+/// synced what it replayed, and the slot says so.
 #[test]
 fn a_live_log_file_is_held_to_the_place_the_slot_says() {
     let (dir, log, _) = store("place", 0, 8);
@@ -805,13 +806,10 @@ fn a_live_log_file_is_held_to_the_place_the_slot_says() {
     );
     let mut torn = own.clone();
     torn[end - 1] ^= 1;
-    let mut headless = own.clone();
-    headless.fill(0);
     for (what, file) in [
         ("cut short", own[..end - 1].to_vec()),
         ("cut to its header", own[..WAL_SEALED_LEN].to_vec()),
         ("its last covered record torn", torn),
-        ("its header gone", headless),
     ] {
         lay(&ours);
         std::fs::write(&log, &file).unwrap();
@@ -823,6 +821,12 @@ fn a_live_log_file_is_held_to_the_place_the_slot_says() {
             db.sync().unwrap();
         }
     }
+    lay(&ours);
+    std::fs::write(&log, vec![0; own.len()]).unwrap();
+    let before = read();
+    let e = Db::open(&dir, opts()).err().expect("its header gone");
+    assert!(e.to_string().contains("says that file was synced"), "{e}");
+    assert!(read() == before, "the directory as found");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
