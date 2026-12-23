@@ -16405,6 +16405,7 @@ fn dl_reopened_loose_with(
     });
     let mut db = Db::open(d, opts.clone()).unwrap();
     db.trace_wal_syncs(true);
+    db.drop_loose_wal_files();
     let logged = (0..i).map(|i| format!("a{i:07}").into_bytes()).collect();
     (db, opts, one, logged)
 }

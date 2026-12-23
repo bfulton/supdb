@@ -3438,4 +3438,13 @@ impl Db {
             })
             .collect()
     }
+
+    /// A test's: the store keeps no handle of a log file a rotation or the
+    /// open left loose, as where the process had no descriptor left to keep
+    /// one by, so the next sync by policy opens it by its name.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn drop_loose_wal_files(&mut self) {
+        self.loose_wal_files.clear();
+    }
 }

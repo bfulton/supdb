@@ -791,6 +791,7 @@ impl Db {
     pub(super) fn pending_whole(
         dir: &Path,
         opts: &Options,
+        in_clear: bool,
         names: &[String],
         kept: &mut Vec<String>,
         heard: &mut Vec<(String, vault::File)>,
@@ -801,8 +802,7 @@ impl Db {
         // cipher an envelope is synced before a slot names it, and the open
         // syncs none.
         heard.clear();
-        let synced_here = vault::under(dir).is_none();
-        for name in names.iter().filter(|_| synced_here) {
+        for name in names.iter().filter(|_| in_clear) {
             match vault::open(dir.join(name)) {
                 Ok(f) => heard.push((name.clone(), f)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

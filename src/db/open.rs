@@ -1296,7 +1296,14 @@ impl Db {
         let (skipped, pending_read) = match slots.first() {
             Some(m) if !m.pending.is_empty() => {
                 let decided = kept.len();
-                match Db::pending_whole(dir, &opts, &m.pending, &mut kept, &mut heard_pending)? {
+                match Db::pending_whole(
+                    dir,
+                    &opts,
+                    held.is_none(),
+                    &m.pending,
+                    &mut kept,
+                    &mut heard_pending,
+                )? {
                     true => (false, m.pending.clone()),
                     false => {
                         // Swept below, not copied.
@@ -1469,9 +1476,10 @@ impl Db {
                 // The suffix twice is a guard's own entry being made anew.
                 let name = g.trim_end_matches(vault::GUARD_SUFFIX);
                 let file = dir.join(name);
-                if let Err(at) = listed.binary_search_by(|n| n.as_str().cmp(name)) {
+                let place = listed.partition_point(|n| n.as_str() < name);
+                if listed.get(place).is_none_or(|n| n != name) {
                     vault::rename(dir.join(g), &file)?;
-                    listed.insert(at, name.to_string());
+                    listed.insert(place, name.to_string());
                     restored = true;
                 } else {
                     let own = vault::guard_path(&file);
@@ -1633,7 +1641,14 @@ impl Db {
         if !kept.is_empty() && Db::copy_held(dir, &kept, &mut heard)? {
             guarded.retain(|n| !kept.contains(n));
             if read(&manifest_read_all(dir)?.0) != slots_read
-                || !Db::pending_whole(dir, &opts, &pending, &mut Vec::new(), &mut heard_pending)?
+                || !Db::pending_whole(
+                    dir,
+                    &opts,
+                    held.is_none(),
+                    &pending,
+                    &mut Vec::new(),
+                    &mut heard_pending,
+                )?
             {
                 return Err(crate::Error::from(err(
                     "refused: what the manifest's slots name read otherwise once the files the \
