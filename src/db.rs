@@ -562,6 +562,10 @@ mod merge_runs;
 #[cfg(test)]
 #[path = "db/tests/trim_stride.rs"]
 mod trim_stride;
+#[cfg(test)]
+#[path = "db/tests/owed_slot.rs"]
+mod owed_slot;
+
 
 #[cfg(test)]
 #[path = "db/tests/sweep_gate.rs"]
