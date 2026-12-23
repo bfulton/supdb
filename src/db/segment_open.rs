@@ -3,6 +3,14 @@
 use super::*;
 
 impl Seg {
+    /// What `old`, the same file's reader before this one, learned of its
+    /// records as it was opened or published, carried over: the file may
+    /// have been damaged since, and this open read it unverified.
+    pub(super) fn learned_from(&mut self, old: &Seg) {
+        self.bare = old.bare;
+        self.last.clone_from(&old.last);
+    }
+
     /// What this segment's values alone come to where its keys are of its
     /// first key's width: its payload, keys and values, less a key of that
     /// width for each of its keys. The stride form's size for a partition
@@ -860,6 +868,18 @@ impl Seg {
                     let why = match checks.as_ref().and_then(|c| c.failed()) {
                         Some(p) => format!("key index checksum mismatch in piece {p}"),
                         None => "its first key does not read".to_string(),
+                    };
+                    return Err(Seg::refused(dir, name, err(&why)));
+                }
+            }
+            // The last key again too, through the checks: the store counts
+            // its greatest key from it (`Seg::last`).
+            match seg.blob.0.key_at(seg.blob.0.keys() - 1) {
+                Some(last) => seg.last = last.into(),
+                None => {
+                    let why = match checks.as_ref().and_then(|c| c.failed()) {
+                        Some(p) => format!("key index checksum mismatch in piece {p}"),
+                        None => "its last key does not read".to_string(),
                     };
                     return Err(Seg::refused(dir, name, err(&why)));
                 }

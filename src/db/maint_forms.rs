@@ -248,7 +248,7 @@ impl Maint {
                 facts,
             ) {
                 Ok(mut seg) => {
-                    seg.bare = old.bare;
+                    seg.learned_from(old);
                     seg.ord_rebuilt = old.ord_rebuilt;
                     // The fences the open gave it and not its name's again:
                     // a piece laid below its name's low fence was widened

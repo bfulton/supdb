@@ -20913,13 +20913,14 @@ fn a_table_overwritten_in_place_is_sealed_by_its_log() {
 
 /// A segment's last key damaged on its file after the open is still the
 /// greatest the store counts from (`Db::recount_max_key`), at the open and
-/// where a seal published it: past a dropped batch, a put of a key the
+/// where a seal published it, and past a promotion, which opens the file
+/// again: past a dropped batch, a put of a key the
 /// store holds replaces its values. Counted from the file, the store took a
 /// lower key as its greatest and laid the put in an ordered run, as an
 /// append.
 #[test]
 fn a_put_past_a_dropped_batch_and_a_damaged_last_key_replaces() {
-    for reopened in [true, false] {
+    for how in ["reopened", "published", "promoted"] {
         let d = scratch("dur-recount-damaged");
         let opts = Options {
             sync: SyncPolicy::Always,
@@ -20928,16 +20929,33 @@ fn a_put_past_a_dropped_batch_and_a_damaged_last_key_replaces() {
         };
         let key = |i: u32| format!("key-{i:05}").into_bytes();
         let mut db = Db::create(&d, opts.clone()).unwrap();
-        for i in 0..3_000 {
+        // Above a partition a drain promotes a piece by its name alone.
+        let from = if how == "promoted" { 1_000 } else { 0 };
+        if from > 0 {
+            for i in 0..from {
+                db.append(&key(i), format!("again-{i:05}").as_bytes());
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+        }
+        for i in from..3_000 {
             db.append(&key(i), format!("again-{i:05}").as_bytes());
         }
         db.commit().unwrap();
-        db.flush().unwrap();
-        if reopened {
+        if how == "promoted" {
+            db.seal().unwrap();
+            db.settle().unwrap();
+        } else {
+            db.flush().unwrap();
+        }
+        if how == "reopened" {
             drop(db);
             db = Db::open(&d, opts).unwrap();
         }
-        let segs = common::seg_names(&d);
+        let mut segs = common::seg_names(&d);
+        if how == "promoted" {
+            segs.retain(|n| !n.starts_with("par-"));
+        }
         assert_eq!(segs.len(), 1, "premise: one segment: {segs:?}");
         let bytes = std::fs::read(d.join(&segs[0])).unwrap();
         let mut hit = 0;
@@ -20954,15 +20972,15 @@ fn a_put_past_a_dropped_batch_and_a_damaged_last_key_replaces() {
             }
         }
         assert!(hit > 0, "premise: the last key damaged");
+        if how == "promoted" {
+            db.flush().unwrap();
+            assert_eq!(db.promotions().0, 1, "premise: promoted");
+        }
         db.put(&key(9_999), b"dropped");
         db.rollback().unwrap();
         db.put(&key(2_500), b"new");
         db.commit().unwrap();
-        assert_eq!(
-            read_vec(&db, &key(2_500)),
-            vec![b"new".to_vec()],
-            "reopened {reopened}"
-        );
+        assert_eq!(read_vec(&db, &key(2_500)), vec![b"new".to_vec()], "{how}");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }

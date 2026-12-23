@@ -95,8 +95,8 @@ pub enum KeyCheck {
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's
     /// reader (`blob::Blob::check_as_read`), and the pieces the open
-    /// itself reads at the open: a segment's header and its first key. A
-    /// read that meets a piece that fails its word is answered with the
+    /// itself reads at the open: a segment's header, its first key and its
+    /// last. A read that meets a piece that fails its word is answered with the
     /// damage, and so is every read of the store after it until the store
     /// is opened again, since a piece that failed stays failed; the read
     /// does not answer from the damaged bytes, nor take them for an absent

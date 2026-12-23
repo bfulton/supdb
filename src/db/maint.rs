@@ -3351,7 +3351,7 @@ impl Maint {
             // file: a partition the open found holding a record with no
             // value, its fence closed by the pieces promoted above it,
             // holds it still (`Seg::bare`).
-            seg.bare = segs[si].bare;
+            seg.learned_from(&segs[si]);
             // A file nothing verified is not verified by a new name, and a
             // file verified is not unverified by one: the plain open above
             // is `Never`'s for a segment whose checks were done or that
