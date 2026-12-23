@@ -1348,7 +1348,8 @@ pub(super) struct Maint {
     /// (`FailedMerge`).
     pub(super) failing: Vec<FailedMerge>,
     /// The kept refusal of the last plan that found a range due over a
-    /// refused input and nothing it could start (`past_kept_out`):
+    /// refused input (`past_kept_out`), or a store with no partitions due
+    /// over one (`plan_once`), and nothing it could start:
     /// answered by the seal's landing that planned it
     /// (`landed_decisions`).
     pub(super) refused_due: Option<std::io::Error>,

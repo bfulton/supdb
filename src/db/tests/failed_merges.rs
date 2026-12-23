@@ -215,6 +215,231 @@ fn a_merge_that_meets_a_damaged_block_leaves_nothing_and_its_range_alone_waits()
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The last byte but a quarter of a live segment's file flipped, in its
+/// values, while no store has it open.
+fn damage(d: &Path, name: &str) {
+    use std::os::unix::fs::FileExt;
+    let at = d.join(name);
+    let bytes = std::fs::read(&at).unwrap();
+    let off = bytes.len() / 4 * 3;
+    let f = std::fs::OpenOptions::new().write(true).open(at).unwrap();
+    f.write_all_at(&[bytes[off] ^ 1], off as u64).unwrap();
+}
+
+/// A store with no partitions yet, one of whose pieces is damaged, tells
+/// its refusal at a seal's landing and to a flush, and not at the plans
+/// the scans make: told at each, it refused every commit that followed a
+/// scan.
+#[test]
+fn a_store_of_no_partitions_over_a_damaged_piece_goes_on_committing() {
+    let d = scratch("unpartitioned");
+    let mut model = Model::new();
+    let laying = || Options {
+        l0_trigger: 100,
+        ..opts()
+    };
+    let mut db = Db::create(&d, laying()).unwrap();
+    for round in 0..2 {
+        write(&mut db, &mut model, 0..600, round);
+        landed(&mut db);
+    }
+    assert_eq!(db.levels(), (0, 2), "premise: two pieces");
+    let bad = live(&db).pop().unwrap();
+    drop(db);
+    damage(&d, &bad);
+    let mut db = Db::open(&d, opts()).unwrap();
+    let scan_and_plan = |db: &mut Db| {
+        db.scan(b"", 1, |_, _| ()).unwrap();
+        db.with_maint(|m| {
+            m.idle_plan();
+            while !m.compacting.is_empty() {
+                m.join_merge(0)?;
+            }
+            Ok(())
+        })
+    };
+    // The merge that meets the damage, and its answer.
+    let e = scan_and_plan(&mut db).expect_err("the merge's failure");
+    assert!(e.to_string().contains(&bad), "{e}");
+    let ids = next_id(&db);
+    for i in 0..20 {
+        scan_and_plan(&mut db).unwrap();
+        db.append(&key(9000 + i), b"after");
+        db.commit().unwrap_or_else(|e| panic!("commit {i}: {e}"));
+        model.insert(key(9000 + i), vec![b"after".to_vec()]);
+    }
+    assert_eq!(next_id(&db), ids, "no merge planned over it");
+    // At a landing the refusal is told, once.
+    db.seal().unwrap();
+    let mut told = 0;
+    crate::bytes::wait_for("the landing's answer", || {
+        if let Err(e) = db.commit() {
+            assert!(e.to_string().contains(&bad), "{e}");
+            told += 1;
+        }
+        told > 0
+    });
+    for _ in 0..5 {
+        db.commit().unwrap();
+    }
+    let e = db.flush().expect_err("the damage answered");
+    assert!(e.to_string().contains(&bad), "{e}");
+    assert_eq!(strays(&db), Vec::<String>::new());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A flush that leaves the merges to the background answers a range it
+/// can schedule none for, since an input of it is refused.
+#[test]
+fn a_flush_that_schedules_its_merges_answers_a_refused_input() {
+    let d = scratch("scheduled");
+    let mut model = Model::new();
+    let o = || Options {
+        partition_on_flush: false,
+        flush_schedules: true,
+        ..opts()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    write(&mut db, &mut model, 0..2000, 0);
+    db.flush().unwrap();
+    let last = live(&db).pop().unwrap();
+    drop(db);
+    damage(&d, &last);
+    let mut db = Db::open(&d, o()).unwrap();
+    // One piece over the last range alone: nothing else is due.
+    write(&mut db, &mut model, 1990..2000, 1);
+    db.flush().expect("the merge scheduled");
+    let e = db.settle().expect_err("the merge that met the damage");
+    assert!(e.to_string().contains(&last), "{e}");
+    db.commit().expect("answered");
+    let e = db.flush().expect_err("the refusal");
+    assert!(e.to_string().contains(&last), "{e}");
+    assert!(!db.in_flight().1, "no merge started");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A form a commit's upkeep cannot build, over a damaged block, is no
+/// commit's failure: every commit is taken, on the upkeep's thread and on
+/// the writer's own, the block is read for a form once, and the scan that
+/// walks it answers the damage.
+#[test]
+fn a_form_over_a_damaged_block_fails_the_scan_that_walks_it_and_no_commit() {
+    for upkeep in [Upkeep::Inline, Upkeep::Background(1)] {
+        let d = scratch(&format!("form-{upkeep:?}").replace(['(', ')'], "-"));
+        let mut model = Model::new();
+        let o = || Options {
+            l0_trigger: 100,
+            upkeep,
+            ..opts()
+        };
+        let mut db = Db::create(&d, o()).unwrap();
+        write(&mut db, &mut model, 0..2000, 0);
+        db.flush().unwrap();
+        let last = live(&db).pop().unwrap();
+        drop(db);
+        damage(&d, &last);
+        let mut db = Db::open(&d, o()).unwrap();
+        let h = db.reader().unwrap();
+        let first = |r: &Reader| {
+            let mut got = Model::new();
+            r.scan(b"", 500, |k, v| {
+                got.entry(k.to_vec()).or_default().push(v.to_vec())
+            })
+            .unwrap();
+            got
+        };
+        let sh = db.shared.clone();
+        let unmade = || sh.forms_not_made.load(AtomicOrdering::Relaxed);
+        for i in 0..60u32 {
+            for k in (i..2000).step_by(97) {
+                db.append(&key(k), format!("late-{i}").as_bytes());
+                model
+                    .get_mut(&key(k))
+                    .unwrap()
+                    .push(format!("late-{i}").into_bytes());
+            }
+            db.commit()
+                .unwrap_or_else(|e| panic!("{upkeep:?}, commit {i}: {e}"));
+            let want: Model = model
+                .iter()
+                .take(500)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert!(first(&h) == want, "{upkeep:?}: a handle's scan, {i}");
+            assert!(first(&db) == want, "{upkeep:?}: the writer's scan, {i}");
+        }
+        db.settle().unwrap();
+        db.commit().unwrap();
+        let n = unmade();
+        assert!(n > 0, "premise, {upkeep:?}: a form over the damage");
+        assert!(n <= 4, "{upkeep:?}: {n} builds over one damaged block");
+        for r in [&h, &*db] {
+            let e = r
+                .scan(b"", usize::MAX, |_, _| ())
+                .expect_err("the scan that walks it");
+            assert!(e.to_string().contains("checksum"), "{e}");
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// And over a damaged block of a piece, whose partition is sound: the
+/// forms are not called whole over the block that has none, which would
+/// have a handle read it as one no piece writes to.
+#[test]
+fn a_block_whose_piece_is_damaged_is_never_read_as_clean() {
+    for upkeep in [Upkeep::Inline, Upkeep::Background(1)] {
+        let d = scratch(&format!("piece-{upkeep:?}").replace(['(', ')'], "-"));
+        let mut model = Model::new();
+        let o = || Options {
+            l0_trigger: 100,
+            upkeep,
+            ..opts()
+        };
+        let mut db = Db::create(&d, o()).unwrap();
+        write(&mut db, &mut model, 0..2000, 0);
+        db.flush().unwrap();
+        let parts = live(&db);
+        write(&mut db, &mut model, 1700..2000, 1);
+        landed(&mut db);
+        let piece = live(&db)
+            .into_iter()
+            .rfind(|n| !parts.contains(n))
+            .expect("premise: a piece");
+        drop(db);
+        damage(&d, &piece);
+        let mut db = Db::open(&d, o()).unwrap();
+        let h = db.reader().unwrap();
+        for i in 0..40u32 {
+            for r in [&h, &*db] {
+                r.scan(b"", 200, |_, _| ()).unwrap();
+            }
+            db.append(&key(i), b"late");
+            db.commit().unwrap();
+            // After each fill, whatever it left the forms called.
+            h.scan(b"", usize::MAX, |_, _| ())
+                .expect_err("a handle's scan of the damage");
+        }
+        db.settle().unwrap();
+        db.commit().unwrap();
+        let n = db.shared.forms_not_made.load(AtomicOrdering::Relaxed);
+        assert!(n > 0, "premise, {upkeep:?}: a form over the damage");
+        for r in [&h, &*db] {
+            let e = r
+                .scan(b"", usize::MAX, |_, _| ())
+                .expect_err("the scan that walks it");
+            assert!(e.to_string().contains("checksum"), "{e}");
+        }
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Two pieces over one partition, their merge held before its landing,
 /// and an output taken from its name: what the landing opens is not
 /// there.
@@ -237,19 +462,40 @@ fn a_landing_that_fails(db: &mut Db, model: &mut Model, start: impl FnOnce(&mut 
 /// every scan of a store nothing writes; a flush waits for no such while.
 #[test]
 fn a_merge_that_failed_is_planned_again_after_a_while_and_by_a_flush_at_once() {
-    planned_again_after_a_while(true);
+    planned_again_after_a_while("files", true, opts());
 }
 
 /// And so for the merge that makes the first partitions.
 #[test]
 fn a_first_partitioning_that_failed_is_planned_again_after_a_while() {
-    planned_again_after_a_while(false);
+    planned_again_after_a_while("files", false, opts());
 }
 
-fn planned_again_after_a_while(partitioned: bool) {
-    let d = scratch(&format!("passing-{partitioned}"));
+/// And in a store kept in one file, whose table gives the room back.
+#[test]
+fn a_merge_that_failed_in_one_file_is_planned_again_after_a_while() {
+    let o = Options {
+        one_file: true,
+        ..opts()
+    };
+    planned_again_after_a_while("one", true, o);
+}
+
+/// And under a cipher.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while() {
+    let o = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(12)),
+        ..opts()
+    };
+    planned_again_after_a_while("cipher", true, o);
+}
+
+fn planned_again_after_a_while(name: &str, partitioned: bool, o: Options) {
+    let d = scratch(&format!("passing-{name}-{partitioned}"));
     let mut model = Model::new();
-    let mut db = Db::create(&d, opts()).unwrap();
+    let mut db = Db::create(&d, o).unwrap();
     if partitioned {
         write(&mut db, &mut model, 0..1000, 0);
         db.flush().unwrap();

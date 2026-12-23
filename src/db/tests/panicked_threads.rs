@@ -300,6 +300,59 @@ fn a_drop_past_the_segment_works_panic_joins_its_seals() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// And so a seal handed after the panic, which waits in the channel, and a
+/// merge that was in flight.
+#[test]
+fn a_drop_past_the_segment_works_panic_joins_a_merge_and_a_seal_in_the_channel() {
+    for merge in [false, true] {
+        let d = scratch(&format!("work-{merge}"));
+        let mut db = store(&d);
+        if merge {
+            // Held before it reads anything, so that the drop, which lifts
+            // the hold, has the whole of it to wait for.
+            db.hold_merge_start(true);
+            for round in 0..16u32 {
+                for i in 0..KEYS {
+                    let mut v = format!("round-{round}-{i}").into_bytes();
+                    v.resize(2048, b'.');
+                    db.put(&key(i), &v);
+                }
+                db.commit().unwrap();
+                db.seal().unwrap();
+                if db.in_flight().1 {
+                    break;
+                }
+            }
+            crate::bytes::wait_for("a merge in flight", || {
+                db.commit().unwrap();
+                db.in_flight().1
+            });
+            assert!(db.panic_segment_work());
+        } else {
+            let paused = db.pause_segment_work().expect("the segment work paused");
+            assert!(db.panic_segment_work());
+            db.hold_seal_landing(true);
+            db.put(&key(0), b"sealed");
+            db.commit().unwrap();
+            db.seal().unwrap();
+            drop(paused);
+        }
+        let sh = db.shared.clone();
+        crate::bytes::wait_for("the seal queue stopped", || {
+            sh.seal_wedged.load(AtomicOrdering::Acquire)
+        });
+        assert!(threads(&sh) > 1, "premise: a thread in flight");
+        drop(db);
+        assert_eq!(threads(&sh), 0, "threads past the drop, merge {merge}");
+        let db = Db::open(&d, Options::default()).unwrap();
+        let mut n = 0;
+        db.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
+        assert_eq!(n, KEYS, "merge {merge}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A crash ends the segment work past its panic as it ends it before one.
 #[test]
 fn a_crash_past_the_segment_works_panic_returns() {
