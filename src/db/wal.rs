@@ -2577,14 +2577,8 @@ impl Wal {
             self.batch_at, self.held_from,
             "a log synced with batches held and not written"
         );
-        let to = self.written;
-        self.file.plain().sync_data_at(&self.path, to)?;
-        // What `durable` names below is in every byte up to here, and an
-        // open takes the pages from the first that names it as all that was
-        // written since (`doubted`): a write beside the sync would lay the
-        // word before it in a page the sync did not cover.
-        debug_assert_eq!(to, self.written, "nothing written beside a log's sync");
-        self.synced = to;
+        self.file.plain().sync_data_at(&self.path, self.written)?;
+        self.synced = self.written;
         #[cfg(feature = "cipher")]
         {
             self.head_synced = true;
@@ -3343,7 +3337,7 @@ impl Wal {
     pub(super) fn sync_replayed(
         dir: &Path,
         ids: &[u64],
-        heard: &[(u64, vault::File)],
+        heard: &[(String, vault::File)],
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
         traced: &mut Vec<(u64, u64)>,
@@ -3354,11 +3348,11 @@ impl Wal {
                 continue;
             }
             let path = Db::wal_path(dir, id);
-            debug_assert!(
-                heard.iter().any(|(i, _)| *i == id),
-                "wal-{id:08} held open from before its pages were given back"
-            );
-            let held = heard.iter().find(|(i, _)| *i == id).map(|(_, f)| f);
+            let held = heard
+                .iter()
+                .find(|(n, _)| path.ends_with(n))
+                .map(|(_, f)| f);
+            // One let go was synced there, and is clean.
             held.map_or_else(
                 || vault::open(&path).and_then(|f| f.sync_data_at(&path)),
                 |f| f.sync_data_at(&path),
@@ -3413,98 +3407,6 @@ impl Wal {
         // holds the store's lock over, dropped before anything writes it.
         let mapped = vault::mapped(unsafe { memmap2::Mmap::map(file.as_os()?) })?;
         Ok(Wal::named_in(&mapped, id))
-    }
-
-    /// From where each of the log's files, `ids` in order, may hold bytes a
-    /// failed sync lost while the page cache kept them: the first page
-    /// written since the last sync that returned, before which the device
-    /// holds what the cache does.
-    ///
-    /// The files say it. One begun chained (`WAL_CHAINED`), or made so,
-    /// says that every file before it had been synced; and a page's header
-    /// names the sequence below which every commit was on the device
-    /// (`Wal::durable`), which moves only behind a sync of every byte
-    /// written, and which each write lays in the page it begins in
-    /// (`Wal::ride`): so a page that names less than the last does was
-    /// written before that sync. A writer whose sync failed writes nothing
-    /// after it (`Db::lost`). Read from the cache, both are the writer's
-    /// words or fail their check. Nothing is said of the files after the
-    /// last one chained: each is in doubt whole.
-    ///
-    /// A header that names no more than the slot covers, `covered`, may say
-    /// it for the slot (`Wal::name_covered`), whose segments hold commits
-    /// no sync of the log did. The open replays none of them, but writes on
-    /// behind them, and what it syncs there a hole before it would end the
-    /// next walk short of: the file is in doubt whole. A file before one
-    /// chained that a slot covers is written no more, and may have gone
-    /// unsynced: its frames are passed over whatever they read as.
-    pub(super) fn doubted(dir: &Path, ids: &[u64], covered: u64) -> Result<Vec<u64>> {
-        let mut from = vec![0; ids.len()];
-        for (i, &id) in ids.iter().enumerate().rev() {
-            if let Some(at) = Wal::doubted_in(&Db::wal_path(dir, id), id, covered)? {
-                from[i] = at;
-                from[..i].fill(u64::MAX);
-                break;
-            }
-        }
-        Ok(from)
-    }
-
-    /// `doubted` of one file, none where it is not begun chained. A few
-    /// headers are read and no more, since what a sync covered may be long
-    /// out of the cache: the names only rise along the file, so the last
-    /// page and the first that names what it does are each searched for by
-    /// halves. A page whose header does not check, past the log's end or
-    /// lost by the device and out of the cache, stands at or past the first
-    /// in doubt, and either search goes on before it.
-    fn doubted_in(path: &Path, id: u64, covered: u64) -> Result<Option<u64>> {
-        const KIND: u8 = WAL_CHAINED | WAL_PAGED;
-        let file = match vault::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let len = file.len()?;
-        let mut first = [0; WAL_PAGE as usize];
-        let n = len.min(first.len() as u64) as usize;
-        file.read_exact_at(&mut first[..n], 0)?;
-        let first = &first[..n];
-        let Some(begun) = Wal::head_len(first)
-            .filter(|_| first.get(WAL_HEAD.len()) == Some(&KIND))
-            .and_then(|head| wal_page_durable(first.get(head..)?, id, 0))
-        else {
-            return Ok(None);
-        };
-        let named = |page: u64| -> Result<Option<u64>> {
-            if page == 0 {
-                return Ok(Some(begun));
-            }
-            let mut h = [0; WAL_PAGE_HEAD];
-            file.read_exact_at(&mut h, page * WAL_PAGE)?;
-            Ok(wal_page_durable(&h, id, page))
-        };
-        // The pages that hold a whole header.
-        let pages = (len + WAL_PAGE - WAL_PAGE_HEAD as u64) / WAL_PAGE;
-        let (mut last, mut durable, mut past) = (0, begun, pages);
-        while last + 1 < past {
-            let page = last + (past - last) / 2;
-            match named(page)? {
-                Some(d) => (last, durable) = (page, d),
-                None => past = page,
-            }
-        }
-        if durable <= covered {
-            return Ok(Some(0));
-        }
-        let (mut from, mut to) = (0, last);
-        while from < to {
-            let page = from + (to - from) / 2;
-            match named(page)? {
-                Some(d) if d < durable => from = page + 1,
-                _ => to = page,
-            }
-        }
-        Ok(Some(from * WAL_PAGE))
     }
 
     /// The length of the header a log file's bytes begin with, before page

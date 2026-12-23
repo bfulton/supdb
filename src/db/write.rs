@@ -32,6 +32,11 @@ impl Drop for Leaving {
     }
 }
 
+/// The files of the log and the runs an open holds from before it gives
+/// their pages back, at most (`Db::drop_pages`): more than a state's tables
+/// leave, and few beside the descriptors a process has.
+const HEARD_MAX: usize = 16;
+
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
     /// which is the read-your-writes contract `Store::read_all` set.
@@ -657,51 +662,44 @@ impl Db {
     /// file, which a slot lists once a sync has covered it. Under a cipher an
     /// index is its envelope, and each chunk read of it is held to its tag.
     ///
-    /// The slots go first, alone (`Db::drop_slots`), since they say whether
-    /// the log's own words are to be taken for what a sync covered
-    /// (`Wal::doubted`, `RunWalk::doubted`): `said` is what the slot taken
-    /// covers where they are, and of each file of the log and each run only
-    /// what no returned sync covered goes, with the first bytes, which are
-    /// written again in place.
+    /// The slots go apart from the rest (`Db::drop_slots`).
     ///
-    /// Each file of the log is opened before its pages go and handed back in
-    /// `heard` with its id, for every sync this life makes of it: a
+    /// Of a run only what no returned sync covered goes, as its last marker
+    /// says (`RunWalk::doubted`), with the first bytes, which are written
+    /// again in place: a synced run's pages stand in the cache. A log's file
+    /// goes whole, since what a sync covered of it is out of the cache
+    /// already where a seal has read it, and its last commits are few.
+    ///
+    /// Each file of the log and each run is opened before its pages go and
+    /// handed back in `heard`, for every sync this life makes of it: a
     /// writeback error is told once to each description open when the
     /// kernel recorded it, and one opened after another party was told
-    /// answers `Ok` over what the open read and that failure lost.
+    /// answers `Ok` over what the open read and that failure lost. Past
+    /// `HEARD_MAX` of them, which lives killed one after another each before
+    /// a seal landed can leave, a file is synced behind its drop instead and
+    /// let go: the open then reads of it what the device holds.
     pub(super) fn drop_pages(
         dir: &Path,
-        said: Option<u64>,
         kept: &mut Vec<String>,
-        heard: &mut Vec<(u64, vault::File)>,
+        heard: &mut Vec<(String, vault::File)>,
     ) -> Result<()> {
         let clear = vault::under(dir).is_none();
         let names = vault::names(dir)?;
-        let logs = Db::log_ids(&{
-            let mut l = names.clone();
-            l.sort_unstable();
-            l
-        });
-        let doubted = match said {
-            Some(covered) => Wal::doubted(dir, &logs, covered)?,
-            None => vec![0; logs.len()],
-        };
         for on_disk in &names {
             let name = on_disk.trim_end_matches(vault::GUARD_SUFFIX);
             if name != on_disk && names.iter().any(|m| m == name) {
                 continue;
             }
-            let (head, from) = if let Some(id) = Db::log_id(name) {
-                let i = logs.binary_search(&id);
-                let f =
-                    vault::open_append(dir.join(on_disk)).map_err(|e| not_taken(on_disk, &e))?;
-                heard.push((id, f));
-                (WAL_PAGE, i.map_or(0, |i| doubted[i]))
-            } else if Db::run_id(name).is_some() {
-                let from = match said.is_some() && name == on_disk {
-                    true => RunWalk::doubted(&dir.join(name))?,
+            let run = Db::run_id(name).is_some();
+            let mut file = None;
+            let (head, from) = if run || Db::log_id(name).is_some() {
+                let p = dir.join(on_disk);
+                let f = vault::open_rw(&p).map_err(|e| not_taken(on_disk, &e))?;
+                let from = match run && name == on_disk {
+                    true => RunWalk::doubted(&p)?,
                     false => 0,
                 };
+                file = Some(f);
                 (RunWalk::BASE as u64, from)
             } else if Db::cov_range(name).is_some()
                 || clear && matches!(name_kind(name), Some((Named::Index, _)))
@@ -710,14 +708,17 @@ impl Db {
             } else {
                 continue;
             };
-            // The page before the place too: a run's place is inside one,
-            // and a log's page the device holds as an earlier write left it
-            // names less than it was last written with.
-            let from = from.saturating_sub(1);
             if vault::drop_pages_but(dir.join(on_disk), head, from)
                 .map_err(|e| not_taken(on_disk, &e))?
             {
                 kept.push(name.to_string());
+            }
+            match file {
+                Some(f) if heard.len() >= HEARD_MAX => {
+                    f.sync_data().map_err(|e| not_taken(on_disk, &e))?;
+                }
+                Some(f) => heard.push((name.to_string(), f)),
+                None => {}
             }
         }
         Ok(())
@@ -745,26 +746,37 @@ impl Db {
     /// torn, it is composed again from its segment (`Seg::open_ord`).
     ///
     /// Whether a copy was made, which may read otherwise than the open read:
-    /// off Linux each is written again where it lies, and none is.
+    /// off Linux each is written again where it lies, and none is. `heard`'s
+    /// description of a file copied is taken anew, of the copy.
     #[cold]
     #[inline(never)]
-    pub(super) fn copy_held(dir: &Path, names: &[String]) -> Result<bool> {
+    pub(super) fn copy_held(
+        dir: &Path,
+        names: &[String],
+        heard: &mut [(String, vault::File)],
+    ) -> Result<bool> {
         let mut copied = false;
         let (slots, others): (Vec<&String>, Vec<&String>) = names
             .iter()
             .partition(|n| MANIFEST_SLOTS.contains(&n.as_str()));
         for name in slots.into_iter().chain(others) {
             let p = dir.join(name);
-            vault::copy_held(&p, !name.ends_with(".oidx"))
-                .and_then(|written| {
-                    copied |= !written;
-                    match written {
-                        // Which no step after this syncs, written where it lies.
-                        true if Db::cov_range(name).is_some() => vault::open(&p)?.sync_data(),
-                        _ => Ok(()),
+            let taken = match vault::copy_held(&p, !name.ends_with(".oidx")) {
+                // Which no step after this syncs, written where it lies.
+                Ok(true) if Db::cov_range(name).is_some() => {
+                    vault::open(&p).and_then(|f| f.sync_data())
+                }
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    copied = true;
+                    match heard.iter_mut().find(|(n, _)| n == name) {
+                        Some((_, f)) => vault::open_rw(&p).map(|new| *f = new),
+                        None => Ok(()),
                     }
-                })
-                .map_err(|e| not_taken(name, &e))?;
+                }
+                Err(e) => Err(e),
+            };
+            taken.map_err(|e| not_taken(name, &e))?;
         }
         Ok(copied)
     }
@@ -992,6 +1004,7 @@ impl Db {
         opts: &Options,
         id: u64,
         tmp: &Path,
+        held: Option<vault::File>,
         run: &RunWalk,
         run_start: Option<(u64, bool)>,
         sealed: u64,
@@ -1008,7 +1021,7 @@ impl Db {
             Some(lo) => format!("pcs-{id:08}-{sealed:016}-{lo}-.sup"),
             None => Db::seg_name(id, sealed),
         };
-        let w = PieceWriter::resume_run(tmp, &Db::segment_opts(opts), run, run_start)?;
+        let w = PieceWriter::resume_run(tmp, held, &Db::segment_opts(opts), run, run_start)?;
         // A piece, whose open takes the Bloom the finish composes.
         let (seg, ord, fact) = w.finish_unsynced_from(run, true)?;
         let fact = fact.expect("a Bloom asked for");
@@ -1427,6 +1440,7 @@ impl Db {
         mut next: u64,
         upto: u64,
         runs: &mut std::collections::BTreeMap<u64, (u64, PathBuf, bool)>,
+        heard: &mut Vec<(String, vault::File)>,
         walks: &mut RunWalks,
         covs: &mut Vec<(u64, u64)>,
         live: &mut Vec<String>,
@@ -1459,11 +1473,13 @@ impl Db {
                 vault::sync_dir(dir)?;
                 break;
             }
+            let held = heard.iter().position(|(n, _)| tmp.ends_with(n));
             Db::finish_run(
                 dir,
                 opts,
                 id,
                 &tmp,
+                held.map(|i| heard.swap_remove(i).1),
                 &run,
                 Some((next, chained)),
                 sealed,
@@ -2623,7 +2639,7 @@ impl Db {
                 d.w.0
                     .retire_helper()
                     .and_then(|()| SegmentWriter::cut_run(&d.tmp, n))
-                    .and_then(|run| PieceWriter::resume_run(&d.tmp, &opts, &run, run_start));
+                    .and_then(|run| PieceWriter::resume_run(&d.tmp, None, &opts, &run, run_start));
             let w = match made {
                 Ok(w) => w,
                 Err(e) => {

@@ -1500,7 +1500,7 @@ impl RunWalk {
     }
 
     /// From where the run's file at `path` may hold bytes a failed sync lost
-    /// while the page cache kept them, as `Wal::doubted` of a log's: the
+    /// while the page cache kept them: the
     /// place its last marker says a returned sync had covered
     /// (`DIRECT_MARK_NAMED`), before which only the head is written again;
     /// the section's start where it has none to say. A marker stands at the
@@ -2853,8 +2853,14 @@ impl SegmentWriter {
     /// most of the device time of the open of a killed store of three
     /// hundred thousand keys, for bytes the file already held in the
     /// form a segment keeps them.
+    ///
+    /// The finish goes on in `held`, the description the open has had of the
+    /// file from before it gave the file's pages back (`Db::drop_pages`), so
+    /// that the sync after it hears of what was lost since; opened here for
+    /// a run of this life's own.
     pub(crate) fn resume_run(
         path: &Path,
+        held: Option<vault::File>,
         opts: &SegmentOptions,
         run: &RunWalk,
         run_start: Option<(u64, bool)>,
@@ -2866,7 +2872,7 @@ impl SegmentWriter {
         // open asked this of every run before it changed anything
         // (`Db::run_refusals`), and it is asked again where the cut is.
         run.whole(path)?;
-        let mut file = vault::open_rw(path)?;
+        let mut file = held.map_or_else(|| vault::open_rw(path), Ok)?;
         // What stands past the last good marker is what no returned sync
         // covered (`DIRECT_MARK`), or the index an earlier finish wrote
         // here before a crash took the open that made it.
@@ -4968,11 +4974,12 @@ impl PieceWriter {
     /// run left, its keys deferred to the walk that found them.
     pub(super) fn resume_run(
         path: &Path,
+        held: Option<vault::File>,
         opts: &SegmentOptions,
         run: &RunWalk,
         run_start: Option<(u64, bool)>,
     ) -> Result<PieceWriter> {
-        let w = SegmentWriter::resume_run(path, opts, run, run_start)?;
+        let w = SegmentWriter::resume_run(path, held, opts, run, run_start)?;
         Ok(PieceWriter(
             Box::new(w),
             crate::ordindex::Builder::new(),

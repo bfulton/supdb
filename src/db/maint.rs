@@ -3470,10 +3470,9 @@ impl Maint {
     /// seal was handed (`SealJob::wal_unsynced`), so nothing the log holds
     /// ends below what that slot covers, and the next publish tells it.
     ///
-    /// The log's pages name it (`Wal::name_covered`), and an open takes a
-    /// page that names more than its slot covers for a sync's word
-    /// (`Wal::doubted`): so never of a slot whose sync has not returned
-    /// `Ok`, or failed.
+    /// The log's pages name it (`Wal::name_covered`), and an open whose
+    /// history ends before what a page names refuses the store: so never of
+    /// a slot whose sync has not returned `Ok`, or failed.
     pub(super) fn note_covered(&self, covered: u64) {
         debug_assert!(!self.slot_unsynced, "a slot no sync has answered for");
         self.shared
