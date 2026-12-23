@@ -2989,10 +2989,20 @@ impl Memo {
         }
     }
 
+    /// What an entry of `len` bytes in `group` takes of the cap: its bytes,
+    /// or where the buffer has more than a page past them its room less
+    /// that page. A buffer is made in whole pages and is as long as the
+    /// longest group it has held (`recycle`): counted by the group alone, a
+    /// memo over groups of mixed lengths held the longest's room in every
+    /// slot against the sum of the lengths.
+    fn charge(group: &GroupBuf, len: usize) -> usize {
+        len.max(group.capacity_bytes().saturating_sub(ZPAGE))
+    }
+
     /// A displaced entry's buffer kept for a later decode, where no read
     /// still holds its group.
     fn recycle(&mut self, old: MemoEntry) {
-        self.bytes -= old.len;
+        self.bytes -= Memo::charge(&old.group, old.len);
         if self.free.len() < ZMEMO_FREE {
             if let Ok(buf) = Arc::try_unwrap(old.group) {
                 self.free.push(buf);
@@ -3110,6 +3120,7 @@ impl Memo {
         if self.slots.is_empty() {
             self.slots = (0..self.n).map(|_| None).collect();
         }
+        let charge = Memo::charge(&group, len);
         let i = self.slot(zfile, page, index, hashed);
         if let Some(old) = self.slots[i].take() {
             self.recycle(old);
@@ -3123,7 +3134,7 @@ impl Memo {
             first,
             count,
         });
-        self.bytes += len;
+        self.bytes += charge;
         let n = self.slots.len();
         let mut turns = 0;
         while self.bytes > self.cap && turns < n {
@@ -13630,6 +13641,48 @@ mod tests {
         assert!(m.get(1, 0, 0, false).is_some(), "the group kept");
         assert!(!m.take_free().is_cell());
         assert_eq!(m.slab_refusal.refused(), 1, "nothing asked again");
+    }
+
+    /// The cap is on the buffers a memo keeps, to a page a slot, and not on
+    /// the groups in them alone: over groups of mixed lengths, where a
+    /// buffer that held a long one goes round to hold short ones, what the
+    /// slots' buffers have room for stays within it.
+    #[test]
+    fn the_memo_holds_its_cap_in_the_buffers_it_keeps() {
+        const SLOTS: usize = 64;
+        let cap = 64 * ZPAGE;
+        let mut m = Memo::new(SLOTS, cap);
+        let mut longest = 0;
+        // Lengths that leave the sum of them under the cap: one group in
+        // eight is of three pages, the rest of half a one.
+        for i in 0..4_000u32 {
+            let len = if i % 8 == 0 { 3 * ZPAGE } else { ZPAGE / 2 };
+            let mut b = m.take_free();
+            b.sized(len);
+            longest = longest.max(b.capacity_bytes());
+            m.put(1, i, 0, true, Arc::new(b), len, 0, 1);
+            let (mut lens, mut room, mut held) = (0, 0, 0);
+            for e in m.slots.iter().flatten() {
+                lens += e.len;
+                room += e.group.capacity_bytes();
+                held += 1;
+            }
+            assert!(lens <= cap, "group {i}: {lens} bytes of groups");
+            assert!(
+                room <= cap + held * ZPAGE,
+                "group {i}: {room} bytes of buffers in {held} slots"
+            );
+        }
+        assert_eq!(longest, 3 * ZPAGE, "premise: whole pages, and no more");
+        // A buffer no longer than its group's pages is charged the group.
+        let mut m = Memo::new(SLOTS, cap);
+        for i in 0..SLOTS as u32 {
+            let mut b = GroupBuf::new();
+            b.sized(ZPAGE / 2);
+            m.put(1, i, 0, false, Arc::new(b), ZPAGE / 2, 0, 1);
+        }
+        let held = m.slots.iter().flatten().count();
+        assert_eq!(m.bytes, held * (ZPAGE / 2));
     }
 
     /// The memo: a direct-mapped table under a byte cap. An entry put is

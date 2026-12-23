@@ -854,6 +854,12 @@ impl GroupBuf {
 }
 
 impl GroupBuf {
+    /// The buffer sized as a decode of `n` bytes sizes it.
+    #[cfg(test)]
+    pub(crate) fn sized(&mut self, n: usize) {
+        self.bytes_for(n);
+    }
+
     /// The first `n` bytes and up to `slack` more, as many as the buffer's
     /// whole pages hold past `n`: room for a decoder's wide copies past a
     /// group's end that grows the buffer no further than the group does.
