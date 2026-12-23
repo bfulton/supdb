@@ -167,9 +167,16 @@ Every thread reads through a handle of its own (`Db::reader`, an LMDB read
 transaction, RocksDB's shared handle), draws its own keys and runs as many
 operations as one thread does. The threads are released together, and the
 rate is all their operations over the span from the first release to the
-last finish. The bytes each returns are held to what the store holds, since a
-reader that answered from another store would post a rate like any other. An
-engine's background threads are its own: the count is of threads reading.
+last finish. An engine's background threads are its own: the count is of
+threads reading.
+
+### Answers
+
+Every measured read and scan, on one thread or several, is held to what the
+store holds. The pass sums the bytes it was handed and compares them once its
+clock has stopped (`answered`), and a pass that differs fails the run: an
+engine that ended its scans early or missed a key would post a higher rate
+for it.
 
 `threads` runs on a store loaded fresh for it, each thread's updates
 committed a hundred at a time. It is FASTER's own benchmark, so an in-core
