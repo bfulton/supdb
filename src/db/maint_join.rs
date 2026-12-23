@@ -934,7 +934,8 @@ impl Drop for Db {
     fn drop(&mut self) {
         let _op = self.op();
         self.end_writes();
-        // A test's holds on the seal thread, on the form's builder, on the
+        // A test's holds on the seal thread, on the form's builder and its
+        // sampler's and rewarm's threads, on the
         // upkeep thread, on a landing's swap or a look, and on the merges
         // are lifted: the close joins the threads they hold, and a test
         // that failed under a hold hung here in the builder's join before
@@ -943,6 +944,7 @@ impl Drop for Db {
         self.shared.seal_hold.store(0, AtomicOrdering::Release);
         self.shared.merge_hold.store(0, AtomicOrdering::Release);
         self.shared.zbuild_hold.store(0, AtomicOrdering::Release);
+        self.shared.zthread_hold.store(0, AtomicOrdering::Release);
         self.shared.upkeep_hold_at.store(0, AtomicOrdering::Release);
         self.shared.kept_hold.store(0, AtomicOrdering::Release);
         self.shared
