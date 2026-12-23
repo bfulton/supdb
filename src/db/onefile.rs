@@ -86,6 +86,10 @@ const BIG: u64 = 1 << 20;
 /// one run of them, and the test binary that ran next died of a full
 /// disk.
 const STEP: u64 = 16 * GRAIN;
+/// The bytes of free room an open looks at in the page cache at a time
+/// (`One::still_held`).
+#[cfg(target_os = "linux")]
+const LOOK: usize = 256 << 20;
 /// The most the data file is made longer by beyond what is asked for: a
 /// gibibyte, the eighth of a store of eight (`One::room`).
 const AHEAD_MOST: u64 = 1024 * BIG;
@@ -247,6 +251,48 @@ impl Space {
     fn bytes(&self) -> u64 {
         self.free.values().sum()
     }
+}
+
+/// The free ranges of `space` less the ranges `named`, which may lie
+/// anywhere.
+fn unnamed(space: &Space, mut named: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    named.sort_unstable();
+    let (mut out, mut past) = (Vec::new(), 0);
+    for (&off, &n) in &space.free {
+        let (mut at, end) = (off, off + n);
+        while named.get(past).is_some_and(|&(b, len)| b + len <= at) {
+            past += 1;
+        }
+        for &(b, len) in named[past..].iter().take_while(|r| r.0 < end) {
+            if b > at {
+                out.push((at, b - at));
+            }
+            at = at.max((b + len).min(end));
+        }
+        if at < end {
+            out.push((at, end - at));
+        }
+    }
+    out
+}
+
+/// The parts of the `len` bytes at `at` whose pages the page cache still
+/// has by `pages`, its count of them (`mincore`'s, a byte a page from the
+/// page `at` is in): every byte of them where it could not be counted.
+#[cfg(target_os = "linux")]
+fn unlet(pages: Option<&[u8]>, at: u64, len: u64) -> Vec<(u64, u64)> {
+    let Some(pages) = pages else {
+        return vec![(at, len)];
+    };
+    let page = crate::bytes::os_page_size() as u64;
+    let first = at / page * page;
+    let has = pages.iter().enumerate().filter(|(_, b)| *b & 1 != 0);
+    has.map(|(i, _)| {
+        let from = first + i as u64 * page;
+        let to = (from + page).min(at + len);
+        (from.max(at), to - from.max(at))
+    })
+    .collect()
 }
 
 // ------------------------------------------------------------- one file --
@@ -430,6 +476,10 @@ struct Inner {
     /// table's lock, by whoever let them go (`One::release`,
     /// `One::dropped`), each with the sequence that listed it.
     dropping: Vec<(u64, u64, u64)>,
+    /// Ranges no slot names whose pages an open could not give back
+    /// (`One::still_held`), which no file is given: zeroed once the open
+    /// has taken the store (`One::zero_held`), or out of use for this life.
+    held: Vec<(u64, u64)>,
 }
 
 /// A descriptor a store owns and a crash closes: the data file of a
@@ -626,6 +676,7 @@ impl One {
                 waiting: Vec::new(),
                 durable: 0,
                 dropping: Vec::new(),
+                held: Vec::new(),
             }),
             sync_begun: AtomicU64::new(0),
             sync_done: AtomicU64::new(0),
@@ -735,6 +786,11 @@ impl One {
     /// but room or a device's failure: a filesystem or a filter of the
     /// process's that has no such call says so in one of many ways, and a
     /// store that took its writes is not refused for it.
+    ///
+    /// Room new in this life needs no look at its pages (`still_held`): a
+    /// segment's write that the device refuses there is kept (`Db::lost`)
+    /// and no segment is written after it, so only the next open's life
+    /// could write over what it left.
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
         if self.no_room.load(Ordering::Acquire) != 0 {
             return Err(Error::from_raw_os_error(libc::ENOSPC));
@@ -1439,7 +1495,12 @@ impl One {
     /// and named by that manifest, and every byte past the head that no
     /// row holds free. Refused where two rows overlap or one lies outside
     /// the data file, which is a manifest that is not this file's.
-    pub(crate) fn adopt(&self, seq: u64, rows: &[Row]) -> Result<()> {
+    ///
+    /// `other` is what the slot not taken lists. Of the free room, what
+    /// neither slot names is taken from the page cache first, and what stays
+    /// there is given to no file (`still_held`). What the other names was
+    /// written and synced before a slot named it, and is left as it is.
+    pub(crate) fn adopt(&self, seq: u64, rows: &[Row], other: &[Row]) -> Result<()> {
         let mut s = self.s();
         if s.names
             .values()
@@ -1492,12 +1553,112 @@ impl One {
             }
             names.insert(name.clone(), e);
         }
+        let named: Vec<(u64, u64)> = other
+            .iter()
+            .filter(|r| r.1 >= HEAD && r.1 % GRAIN == 0 && r.2 <= end)
+            .map(|r| (r.1, up(r.2, GRAIN)))
+            .collect();
+        let held = self.still_held(&unnamed(&space, named));
+        for &(at, len) in &held {
+            let free = space.take_at(at, len);
+            debug_assert!(free, "a range held was free");
+        }
         s.names = names;
         s.space = space;
+        s.held = held;
         s.waiting.clear();
         s.durable = seq;
         Ok(())
     }
+
+    /// What the page cache holds of `free`, ranges no slot names, once it
+    /// has been asked for them back.
+    ///
+    /// A life whose device refused a write left the pages of it there,
+    /// clean. ext4 keeps a block whose first write failed marked unwritten
+    /// while its page counts as mapped: a file written over that page and
+    /// synced with an `Ok` read as zeroes once the page went. So the pages
+    /// are dropped before any file is given their room, and a drop, which
+    /// skips a page another process has mapped and says nothing, is believed
+    /// only by the kernel's count after it (`mincore`). Pages a killed
+    /// process left dirty are written back and the drop asked again.
+    ///
+    /// Where the count cannot be made the range is taken as held. A
+    /// filesystem that is memory holds every page and has no write to fail.
+    /// Nothing off Linux, which has neither the advice nor the count.
+    #[cfg(target_os = "linux")]
+    fn still_held(&self, free: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut held: Vec<(u64, u64)> = Vec::new();
+        let Ok(file) = super::vault::data_file(&self.path) else {
+            return free.to_vec();
+        };
+        let parts = free
+            .iter()
+            .flat_map(|&(at, n)| (at..at + n).step_by(LOOK).map(move |a| (a, at + n - a)));
+        for (at, left) in parts {
+            let len = left.min(LOOK as u64);
+            let mut pages = None;
+            for ask in 0..=super::vault::DROP_ASKS {
+                if ask > 0 {
+                    // Its error is of pages no file has: they are clean now.
+                    let _ = file.written_back(at, len);
+                }
+                file.drop_range(at, len);
+                pages = file.pages_cached(at, len);
+                if pages.as_ref().is_some_and(|p| p.iter().all(|b| b & 1 == 0)) {
+                    break;
+                }
+                if file.in_memory() {
+                    return Vec::new();
+                }
+            }
+            for (from, n) in unlet(pages.as_deref(), at, len) {
+                match held.last_mut() {
+                    Some((h, m)) if *h + *m == from => *m += n,
+                    _ => held.push((from, n)),
+                }
+            }
+        }
+        held
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn still_held(&self, _: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+
+    /// The ranges `still_held` found zeroed where they lie, and free from
+    /// here: the filesystem takes their pages itself, a mapped one too, and
+    /// marks their blocks as none written, so that a file written there is
+    /// written as on new room. Called once the open has taken the store: an
+    /// open that refuses has changed no byte of the data file. A range the
+    /// filesystem will not zero is given to no file in this life.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn zero_held(&self) {
+        use std::os::fd::AsRawFd;
+        let mut s = self.s();
+        for (at, len) in std::mem::take(&mut s.held) {
+            let zeroed = self.file.with(|f| {
+                // SAFETY: a call over a descriptor this owns, which stands
+                // while it runs; no memory of ours is read or written.
+                Ok(unsafe {
+                    libc::fallocate(
+                        f.as_raw_fd(),
+                        libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE,
+                        at as libc::off_t,
+                        len as libc::off_t,
+                    )
+                } == 0)
+            });
+            match zeroed {
+                Ok(true) => s.space.give(at, len),
+                _ => s.held.push((at, len)),
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn zero_held(&self) {}
 
     /// The file under `name` copied to `to`, a file of its own, and
     /// synced: one file of a copy of the store. `None` where it is no file
@@ -2306,6 +2467,113 @@ mod tests {
         );
     }
 
+    /// Free room whose pages another process holds mapped is given to no
+    /// file until it has been zeroed: at the table's making nothing of the
+    /// data file changes, what the slot not taken names is no part of it,
+    /// and after the zeroing the room is free and reads as never written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn free_room_something_maps_is_given_to_no_file_until_it_is_zeroed() {
+        let d = scratch("still-held");
+        let len = 1u64 << 20;
+        let names = ["seg-1.sup", "seg-2.sup", "seg-3.sup"];
+        let one = One::create(&d).unwrap();
+        for (i, n) in names.iter().enumerate() {
+            put(&one, n, &bytes(len as usize, i as u64 + 1));
+        }
+        one.sync().unwrap();
+        let at = names.map(|n| one.place(n).unwrap().0);
+        drop(one);
+        let row = |i: usize| {
+            let head = One::head_sum(&bytes(len as usize, i as u64 + 1)[..GRAIN as usize]);
+            (names[i].to_string(), at[i], len, head)
+        };
+        let path = d.join(NAME);
+        let whole = || std::fs::read(&path).unwrap();
+        let was = whole();
+        let f = OsFile::open(&path).unwrap();
+        // SAFETY: a file of the test's own, not cut while it is mapped.
+        let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
+        assert_eq!(m[..], was[..], "premise: every page is mapped");
+        let one = One::open(&d).unwrap();
+        // The slot taken names the first file, the other the second, and
+        // neither the third.
+        one.adopt(3, &[row(0)], &[row(1)]).unwrap();
+        let within = |held: &[(u64, u64)], i: usize| {
+            let (a, b) = (at[i], at[i] + len);
+            held.iter()
+                .map(|&(h, n)| (h + n).min(b).saturating_sub(h.max(a)))
+                .sum::<u64>()
+        };
+        let held = one.s().held.clone();
+        assert_eq!([0, 1, 2].map(|i| within(&held, i)), [0, 0, len], "{held:?}");
+        assert_eq!(whole(), was, "the table made changes no byte");
+        assert!(
+            !one.s().space.take_at(at[2], GRAIN),
+            "the room is no file's"
+        );
+        one.zero_held();
+        let mut want = was;
+        for (h, n) in held {
+            want[h as usize..(h + n) as usize].fill(0);
+        }
+        assert_eq!(whole(), want, "the room held alone is zeroed");
+        assert!(one.s().held.is_empty());
+        assert!(one.s().space.take_at(at[2], len), "and is free");
+    }
+
+    /// Room whose pages the kernel would not count is held whole, and of
+    /// room it counted the pages still there alone, cut to the room.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn room_whose_pages_are_not_counted_is_held() {
+        let p = crate::bytes::os_page_size() as u64;
+        assert_eq!(unlet(None, 3 * p, 4 * p), [(3 * p, 4 * p)]);
+        assert_eq!(unlet(Some(&[0; 4]), 3 * p, 4 * p), []);
+        // The other bits of a count's byte say nothing of the page.
+        assert_eq!(
+            unlet(Some(&[1, 2, 3, 0]), 3 * p, 4 * p),
+            [(3 * p, p), (5 * p, p)]
+        );
+        // Room that begins and ends within a page.
+        assert_eq!(
+            unlet(Some(&[1, 0, 1]), 3 * p + 8, 2 * p),
+            [(3 * p + 8, p - 8), (5 * p, 8)]
+        );
+    }
+
+    /// Pages a process killed before their sync left dirty are given back
+    /// with the clean ones, and none is taken for held.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn free_room_a_killed_process_left_dirty_is_given_back() {
+        let d = scratch("held-dirty");
+        let one = One::create(&d).unwrap();
+        let f = one.make("seg-1.sup").unwrap();
+        f.write_all_at(&bytes(4 << 20, 5), 0).unwrap();
+        drop(f);
+        let (at, len) = one.place("seg-1.sup").unwrap();
+        assert!(resident(&one, at, len) > 512, "premise: its pages stand");
+        drop(one);
+        let one = One::open(&d).unwrap();
+        one.adopt(3, &[], &[]).unwrap();
+        assert_eq!(one.s().held, []);
+        assert_eq!(resident(&one, at, len), 0);
+    }
+
+    /// What neither slot names of the free room: less every range the other
+    /// names, whichever way the two lie over each other.
+    #[test]
+    fn the_room_neither_slot_names_is_the_free_room_less_the_others() {
+        let mut space = Space::default();
+        for (at, len) in [(10, 10), (30, 10), (50, 10), (70, 10)] {
+            space.give(at, len);
+        }
+        let named = vec![(72, 3), (5, 7), (16, 20), (30, 2), (55, 20)];
+        assert_eq!(unnamed(&space, named), [(12, 4), (36, 4), (50, 5), (75, 5)]);
+        assert_eq!(unnamed(&space, vec![]).len(), 4);
+    }
+
     #[test]
     fn a_writer_grows_where_it_stands_and_is_moved_where_it_cannot() {
         let d = scratch("grow");
@@ -2789,7 +3057,7 @@ mod tests {
         };
         let one = One::open(&d).unwrap();
         let rows = One::parse(7, &image).unwrap();
-        one.adopt(7, &rows).unwrap();
+        one.adopt(7, &rows, &[]).unwrap();
         assert_eq!(read(&one, "par-1.sup"), a);
         assert_eq!(read(&one, "par-2.sup"), a);
         assert_eq!(read(&one, "ord-1.oidx"), b);
@@ -2817,9 +3085,9 @@ mod tests {
         // Rows that overlap, or lie outside the file, are another file's.
         let mut bad_rows = rows.clone();
         bad_rows.push(("x".into(), rows[0].1 + 4096, 10, 0));
-        assert!(One::open(&d).unwrap().adopt(7, &bad_rows).is_err());
+        assert!(One::open(&d).unwrap().adopt(7, &bad_rows, &[]).is_err());
         let far = vec![("x".to_string(), 1u64 << 40, 10u64, 0u32)];
-        assert!(One::open(&d).unwrap().adopt(7, &far).is_err());
+        assert!(One::open(&d).unwrap().adopt(7, &far, &[]).is_err());
         // A section cut or changed is torn.
         assert!(One::parse(7, &image[..image.len() - 1]).is_err());
         let mut flipped = image.clone();
@@ -2854,7 +3122,7 @@ mod tests {
         for good in ["seg-1.sup", &long] {
             let rows = One::parse(3, &section(good)).unwrap();
             assert_eq!(rows[0].0, good);
-            one.adopt(3, &rows).unwrap();
+            one.adopt(3, &rows, &[]).unwrap();
         }
         for bad in ["../seg-1.sup", "a/b.sup", "/abs.sup", "..", ".", ""] {
             assert!(One::parse(3, &section(bad)).is_err(), "{bad:?}");
@@ -2867,7 +3135,7 @@ mod tests {
             (HEAD + 1, 0),
             (0, 8),
         ] {
-            let e = one.adopt(3, &[row("seg-1.sup", base, len)]);
+            let e = one.adopt(3, &[row("seg-1.sup", base, len)], &[]);
             assert!(e.is_err(), "a place at {base} of {len}");
         }
         let _ = std::fs::remove_dir_all(&d);

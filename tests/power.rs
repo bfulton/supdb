@@ -2181,6 +2181,149 @@ fn an_open_after_a_failed_sync_takes_only_what_the_device_holds() {
     }
 }
 
+/// Room of a store's one data file whose first write the device refused is
+/// given to nothing while the page cache holds that write: ext4 leaves its
+/// blocks marked unwritten and its pages as mapped, a segment written there
+/// by the next life syncs with an `Ok`, and reads as zeroes once the pages
+/// go. The seal that fails is over room no file has had, the life after it
+/// seals into the same room, and the power goes behind its slot: every
+/// commit stands, whether or not the pages could be given back, and where
+/// the filesystem will not zero the room they are in.
+#[test]
+fn a_seal_after_a_failed_seal_stands_in_the_room_the_failure_was_in() {
+    for (form, o) in forms().into_iter().filter(|(_, o)| o.one_file) {
+        for i in 0..16 {
+            let [kept, base, crash, refused] = [1, 2, 4, 8].map(|bit| i & bit != 0);
+            let tag = &format!("{form}-{kept}-{base}-{crash}-{refused}");
+            let d = scratch(&format!("room-{tag}"));
+            let opts = Options {
+                sync: SyncPolicy::Always,
+                ..o.clone()
+            };
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            let k = |b: usize, j: usize| format!("b{b:04}-{j:04}").into_bytes();
+            let batch = |db: &mut Db, b: usize| {
+                for j in (0..200).rev() {
+                    db.put(&k(b, j), &[b as u8 + 1; 100]);
+                }
+                db.commit()
+            };
+            let mut batches = 1;
+            if base {
+                batch(&mut db, 0).unwrap();
+                db.flush().unwrap();
+                db.settle().unwrap();
+                batches = 2;
+            }
+            batch(&mut db, batches - 1).unwrap();
+            let mut armed = true;
+            s.fault(Box::new(move |w: &str, p: &Path| {
+                let hit = armed && w == "fdatasync" && named(p, "store.one");
+                armed &= !hit;
+                hit.then_some(libc::EIO)
+            }));
+            db.flush()
+                .and_then(|()| db.settle())
+                .expect_err("the device's error is answered");
+            assert_eq!(
+                s.faults(),
+                1,
+                "{tag}: premise: a sync of the data file failed"
+            );
+            if crash {
+                db.crash();
+            } else {
+                drop(db);
+            }
+            if kept {
+                s.keep_pages();
+            }
+            let asks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let n = asks.clone();
+            s.fault(Box::new(move |w: &str, p: &Path| {
+                if w != "zero_range" || !named(p, "store.one") {
+                    return None;
+                }
+                n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                refused.then_some(libc::EOPNOTSUPP)
+            }));
+            let mut db = Db::open(&d, opts.clone())
+                .unwrap_or_else(|e| panic!("{tag}: the open after the failure: {e}"));
+            // Room whose pages would not go is zeroed by the open itself, so
+            // that it is of use in this life. A page may stay where none are
+            // kept: one the kernel holds in one piece with a live file's.
+            if kept {
+                let asked = asks.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(asked > 0, "{tag}: the open zeroes the room held");
+            }
+            db.flush().unwrap();
+            db.settle().unwrap();
+            s.cut_now();
+            gone(db, &opts);
+            s.restore(Mode::Drop);
+            drop(s);
+            let db = Db::open(&d, opts.clone())
+                .unwrap_or_else(|e| panic!("{tag}: the open after the cut: {e}"));
+            for b in 0..batches {
+                let n = (0..200).filter(|&j| read_vec(&db, &k(b, j)) == [[b as u8 + 1; 100]]);
+                assert_eq!(n.count(), 200, "{tag}: batch {b} stands");
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// An open that refuses a store kept in one file leaves its data file as it
+/// found it, the free room included whose pages it could not give back.
+#[test]
+fn an_open_that_refuses_zeroes_no_room_of_the_data_file() {
+    let d = scratch("room-refused");
+    let opts = one(Options {
+        sync: SyncPolicy::Always,
+        ..base()
+    });
+    let s = cutfs::watch(&[&d]);
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let batch = |db: &mut Db, b: usize| {
+        for j in (0..200).rev() {
+            db.put(format!("b{b}-{j:04}").as_bytes(), &[7; 100]);
+        }
+        db.commit()
+    };
+    batch(&mut db, 0).unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // A segment the slot names, taken before the seal that fails adds one
+    // that no slot does.
+    let names = Db::one_names(&d);
+    let seg = names.iter().find(|n| n.ends_with(".sup"));
+    let seg = seg.expect("premise: a segment in the data file");
+    let place = Db::one_place(&d, seg);
+    let (at, _) = place.expect("premise: it has a place");
+    batch(&mut db, 1).unwrap();
+    s.fault(Box::new(|w: &str, p: &Path| {
+        (w == "fdatasync" && named(p, "store.one")).then_some(libc::EIO)
+    }));
+    db.flush().expect_err("the device's error is answered");
+    s.fault(Box::new(|_: &str, _: &Path| None));
+    assert_eq!(Db::one_place(&d, seg), place, "premise: it stands");
+    db.crash();
+    s.keep_pages();
+    let path = d.join("store.one");
+    let f = std::fs::File::options().write(true).open(&path).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, &[0xa5; 64], at).unwrap();
+    let was = std::fs::read(&path).unwrap();
+    let e = Db::open(&d, opts)
+        .err()
+        .expect("a damaged segment is refused");
+    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
+    assert!(std::fs::read(&path).unwrap() == was, "no byte changed: {e}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A log whose pages an open could not give back is copied, synced and named
 /// before the open trusts it, and no step of that loses a commit: a cut
 /// before each of the open's steps, and each of the copy's calls refused,

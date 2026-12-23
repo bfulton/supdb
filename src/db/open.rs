@@ -1345,6 +1345,7 @@ impl Db {
         // directory is listed, which the table's names are part of.
         // Nothing is written by it: the room no row holds is free in
         // memory alone until the open has taken the store.
+        let other = slots.first().map_or(&[][..], |o| &o.extents);
         let one = match &manifest {
             m if store_format_in_one(m.format) => {
                 let refused = |what: String| {
@@ -1363,7 +1364,7 @@ impl Db {
                     None => {
                         let one =
                             onefile::One::open(dir).map_err(|e| refused(format!("and {e}")))?;
-                        one.adopt(m.seq, &m.extents)
+                        one.adopt(m.seq, &m.extents, other)
                             .map_err(|e| refused(format!("and {e}")))?;
                         Some(vault::hold_one(one))
                     }
@@ -1376,7 +1377,7 @@ impl Db {
                         let v = h.vault();
                         let one = onefile::One::open(v.real_dir())
                             .map_err(|e| refused(format!("and {e}")))?;
-                        one.adopt(m.seq, &m.extents)
+                        one.adopt(m.seq, &m.extents, other)
                             .map_err(|e| refused(format!("and {e}")))?;
                         v.keep_in(one);
                         v.adopt_ords(&Db::with_ords(&m.names));
@@ -1590,6 +1591,9 @@ impl Db {
         }
         // The store is what the slot taken names: from here the open
         // removes what nothing names and writes what it owes.
+        if let Some(one) = vault::one_of(dir) {
+            one.zero_held();
+        }
         // A slot file made where a life under the shape before the slots
         // left one, the directory fsynced before it is made and after,
         // before anything is removed: the first fsync is what makes that

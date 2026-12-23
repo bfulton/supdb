@@ -5722,7 +5722,7 @@ impl File {
 
     /// `mincore`'s answer for each page of the range `cached_pages` counts:
     /// the low bit set where the page cache holds it.
-    fn pages_cached(&self, at: u64, len: u64) -> Option<Vec<u8>> {
+    pub(crate) fn pages_cached(&self, at: u64, len: u64) -> Option<Vec<u8>> {
         #[cfg(target_os = "linux")]
         {
             let (fd, at, len) = self.fd_range(at, len)?;
@@ -5965,7 +5965,7 @@ impl File {
     /// writes it to no device: Linux's tmpfs and ramfs.
     #[cold]
     #[inline(never)]
-    fn in_memory(&self) -> bool {
+    pub(crate) fn in_memory(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some((fd, ..)) = self.fd_range(0, 0) {
             const RAMFS_MAGIC: i64 = 0x8584_58f6;
@@ -6551,6 +6551,15 @@ pub(crate) fn from_device(path: impl AsRef<Path>, synced: bool) -> Result<bool> 
         return at.map_or(Ok(false), |p| taken(&p, HELD_ENVELOPE, synced));
     }
     taken(path, HELD, synced)
+}
+
+/// A store's one data file at `path`, whole, opened for the look its open
+/// takes at its free room (`onefile::One::still_held`).
+#[cfg(target_os = "linux")]
+pub(crate) fn data_file(path: &Path) -> Result<File> {
+    Ok(File::os(
+        OsFile::options().read(true).write(true).open(path)?,
+    ))
 }
 
 /// The temp names a held file is copied under (`copied_anew`): of a seal's
