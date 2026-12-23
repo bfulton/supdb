@@ -24,7 +24,7 @@ use crate::hist::Hist;
 use crate::ledger::{Head, Ledger, RepState};
 use crate::multi::{self, Multi, HELDOUT_WORKLOAD, MULTI_WORKLOAD};
 use crate::row::{ColdRefused, Cut, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row};
-use crate::workload::{db_key_into, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
+use crate::workload::{KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
 use crate::ycsb;
 use crate::{ladder_from, Scale};
 use serde::{Deserialize, Serialize};
@@ -6013,12 +6013,14 @@ fn crash_load(
 
 /// A reopened store held to what its dead writer was acknowledged
 /// (`recover_store`): the batches it does not hold, the newest of them,
-/// or the refusal of a store nobody was promised. A batch is read by its
-/// first and last key. The refusals: a batch in part; a batch held behind
-/// one that is not, since what a crash takes is a tail; any batch missing
-/// from a durable arm's store; a key of the staged tail; and a timed read
-/// of the last committed key, `got` bytes, that does not agree with what
-/// this read of the last batch.
+/// or the refusal of a store nobody was promised. A batch is read by every
+/// key of it, each held to the value the writer drew for it; under a memory
+/// bound by its first and its last, since the store is then larger than the
+/// memory it is read through. The refusals: a value that is not the one
+/// written; a batch in part; a batch held behind one that is not, since what
+/// a crash takes is a tail; any batch missing from a durable arm's store; a
+/// key of the staged tail; and a timed read of the last committed key, `got`
+/// bytes, that does not agree with what this read of the last batch.
 fn unrecovered_w<const N: usize>(
     e: &mut dyn Engine,
     who: &str,
@@ -6032,30 +6034,46 @@ fn unrecovered_w<const N: usize>(
     let km = plan.keymap(size);
     let batch = plan.batch as u64;
     let batches = size.div_ceil(batch);
-    let whole = [plan.value_size; 2];
+    // The values as the writer drew them (`crash_load_into`).
+    let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+    let mut vrng = Rng::new(0xE1);
     // The first batch the store does not hold; `batches` while it holds
     // every one so far.
     let mut held = batches;
     for b in 0..batches {
         let (first, last) = (b * batch, ((b + 1) * batch).min(size) - 1);
-        let mut read = [0usize; 2];
-        for (slot, i) in read.iter_mut().zip([first, last]) {
+        let (mut asked, mut there) = (0u64, 0u64);
+        for i in first..=last {
+            let value = payload.get(&mut vrng);
+            if plan.bound.is_some() && i != first && i != last {
+                continue;
+            }
             km.key_into(load_key(perm, i), &mut kb);
-            *slot = e.get(&kb)?;
+            asked += 1;
+            if e.holds(&kb, value)? {
+                there += 1;
+            } else {
+                let n = e.get(&kb)?;
+                if n != 0 {
+                    return Err(format!(
+                        "{who} holds {n} bytes for the key loaded at {i}, in batch {b}, and not \
+                         the {} written for it",
+                        plan.value_size
+                    ));
+                }
+            }
         }
-        if read == whole {
+        if there == asked {
             if held != batches {
                 return Err(format!(
                     "{who} holds batch {b} and not batch {held} before it"
                 ));
             }
-        } else if read == [0; 2] {
+        } else if there == 0 {
             held = held.min(b);
         } else {
             return Err(format!(
-                "{who} holds batch {b} in part: its first and last keys read back {} and {} \
-                 bytes of {}",
-                read[0], read[1], plan.value_size
+                "{who} holds batch {b} in part: {there} of the {asked} keys read of it"
             ));
         }
     }
@@ -11737,7 +11755,7 @@ mod tests {
             let mut keys = Vec::new();
             for i in 0..30_000u64 {
                 let mut k = [0u8; KEY_SIZE];
-                db_key_into(step * i, &mut k);
+                crate::workload::db_key_into(step * i, &mut k);
                 keys.push(k);
             }
             for chunk in keys.chunks(1_000) {
@@ -11772,7 +11790,8 @@ mod tests {
         below: u64,
         gone: Vec<u64>,
         stray: Vec<u64>,
-        value: usize,
+        /// The value of each key, in the keys' order.
+        values: std::rc::Rc<Vec<Vec<u8>>>,
     }
 
     impl Engine for Holding {
@@ -11796,7 +11815,11 @@ mod tests {
         fn get(&mut self, key: &[u8]) -> engines::Res<usize> {
             let k = key_number(key);
             let held = (k < self.below && !self.gone.contains(&k)) || self.stray.contains(&k);
-            Ok(if held { self.value } else { 0 })
+            Ok(if held {
+                engines::consume(&self.values[k as usize])
+            } else {
+                0
+            })
         }
         fn range(&mut self, _: &[u8], _: usize) -> engines::Res<usize> {
             Ok(0)
@@ -11851,11 +11874,18 @@ mod tests {
             batch, 1_000,
             "the fixtures below are in batches of a thousand"
         );
+        let payload = Payload::new(value, plan.compress, 0xE1);
+        let mut vrng = Rng::new(0xE1);
+        let values: std::rc::Rc<Vec<Vec<u8>>> = std::rc::Rc::new(
+            (0..size + 2 * batch)
+                .map(|_| payload.get(&mut vrng).to_vec())
+                .collect(),
+        );
         let store = |below: u64, gone: &[u64], stray: &[u64]| Holding {
             below,
             gone: gone.to_vec(),
             stray: stray.to_vec(),
-            value,
+            values: values.clone(),
         };
         let ask = |mut e: Holding, durable: bool, got: usize| {
             unrecovered(&mut e, "holding", size, &plan, None, durable, got)
@@ -11873,13 +11903,59 @@ mod tests {
         );
         // Every batch gone is still a prefix, of none.
         assert_eq!(ask(store(0, &[], &[]), false, 0), Ok(10));
-        // A batch in part, by either end.
-        for gone in [3_000, 3_999] {
+        // A batch in part, by either end and by a key between them.
+        for gone in [3_000, 3_501, 3_999] {
             let why = ask(store(size, &[gone], &[]), false, value).unwrap_err();
-            assert!(why.contains("holds batch 3 in part"), "{why}");
+            assert!(
+                why.contains("holds batch 3 in part: 999 of the 1000 keys"),
+                "{why}"
+            );
+        }
+        // One key of a batch the store does not hold.
+        let why = ask(store(8_000, &[], &[9_001]), false, 0).unwrap_err();
+        assert!(
+            why.contains("holds batch 9 in part: 1 of the 1000"),
+            "{why}"
+        );
+        // A value of the right length that is another key's, and one short.
+        for (at, other) in [(3_501, values[0].clone()), (3_501, vec![7; value - 1])] {
+            let mut lies = (*values).clone();
+            let n = other.len();
+            lies[at] = other;
+            let mut e = store(size, &[], &[]);
+            e.values = std::rc::Rc::new(lies);
+            let why = ask(e, false, value).unwrap_err();
+            assert!(
+                why.contains(&format!(
+                    "holds {n} bytes for the key loaded at 3501, in batch 3"
+                )),
+                "{why}"
+            );
+        }
+        // Under a bound a batch is read by its two ends and nothing between.
+        let mut bounded = Plan::new(Scale::Quick, vec![], 10_000, 4);
+        bounded.bound = Some(
+            serde_json::from_str(
+                r#"{"group":"/nonexistent","parent":"/nonexistent","limit":1073741824}"#,
+            )
+            .unwrap(),
+        );
+        let two = |gone: u64| {
+            let mut e = store(size, &[gone], &[]);
+            unrecovered(&mut e, "holding", size, &bounded, None, false, value)
+        };
+        assert_eq!(two(3_501), Ok(0));
+        for gone in [3_000, 3_999] {
+            let why = two(gone).unwrap_err();
+            assert!(why.contains("in part: 1 of the 2 keys"), "{why}");
         }
         // A batch held behind one that is not.
-        let why = ask(store(5_000, &[], &[7_000, 7_999]), false, 0).unwrap_err();
+        let why = ask(
+            store(5_000, &[], &(7_000..8_000).collect::<Vec<_>>()),
+            false,
+            0,
+        )
+        .unwrap_err();
         assert!(why.contains("holds batch 7 and not batch 5"), "{why}");
         // A key of the staged tail, anywhere in it.
         for stray in [size, size + batch - 1] {
@@ -11898,7 +11974,7 @@ mod tests {
                 "{below} {got}: {why}"
             );
         }
-        // A last batch shorter than the others is read by its own ends.
+        // A last batch shorter than the others is whole at its own length.
         let short = |below: u64, durable: bool, got: usize| {
             let mut e = store(below, &[], &[]);
             unrecovered(&mut e, "holding", 9_500, &plan, None, durable, got)

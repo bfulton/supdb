@@ -366,6 +366,13 @@ pub trait Engine {
     }
     /// Bytes returned for the key; 0 for a miss.
     fn get(&mut self, key: &[u8]) -> Res<usize>;
+    /// Whether the store holds `value` under `key`, byte for byte: a `get`,
+    /// and the copy it left in the thread's buffer (`consume`). For the
+    /// checks made outside the clock. An engine that copies its values
+    /// somewhere else answers for itself.
+    fn holds(&mut self, key: &[u8], value: &[u8]) -> Res<bool> {
+        Ok(self.get(key)? == value.len() && sink_holds(value))
+    }
     /// Bytes visited scanning `n` entries from `from`.
     fn range(&mut self, from: &[u8], n: usize) -> Res<usize>;
     /// Make everything written durable and readable.
@@ -5165,7 +5172,7 @@ thread_local! {
 /// instructions of a point read's 539, which FASTER's arm, copying a
 /// constant hundred bytes into an array of its own, never paid.
 #[inline]
-fn consume(v: &[u8]) -> usize {
+pub(crate) fn consume(v: &[u8]) -> usize {
     const N: usize = crate::run::VALUE_SIZE;
     if v.len() == N {
         SINK_BUF.with(|s| {
@@ -5211,9 +5218,8 @@ fn consume_any(v: &[u8]) {
     }
 }
 
-/// A test's: whether this thread's buffer holds `v`, as the `consume` of
-/// it leaves it.
-#[cfg(test)]
+/// Whether this thread's buffer holds `v`, as the `consume` of it leaves
+/// it.
 fn sink_holds(v: &[u8]) -> bool {
     if v.len() <= SINK_FIXED {
         // SAFETY: read on the thread that owns the buffer, with no call

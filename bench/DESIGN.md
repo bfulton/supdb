@@ -294,8 +294,9 @@ the shuffled load a log to replay. RocksDB replays its log, and LMDB's file
 is consistent at every commit.
 
 Outside the clock the opened store is held to what was acknowledged. The
-batches it holds are a prefix of those acknowledged, each whole, and no key
-of the staged batch is there; anything else fails the run. A durable arm
+batches it holds are a prefix of those acknowledged, each whole, every key of
+it with the bytes written for it (under a memory bound its first and its last
+key), and no key of the staged batch is there; anything else fails the run. A durable arm
 holds every batch. A buffered arm's loss is a quantity
 (`unrecovered_batches`).
 
