@@ -4586,6 +4586,7 @@ impl MemTable {
     /// (`len_written`), past the bound: that is the table's length as the
     /// operation began, which stops below the first entry not yet written,
     /// and the handle's own writes may stand above it.
+    #[inline(always)]
     pub(super) fn log_end(&self, bound: usize) -> usize {
         // An ordered table is answered first, as `len` answers it: it is
         // never shared, and it is the table a load of keys in order reads.
