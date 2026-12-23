@@ -38,6 +38,12 @@ the open, and refuses a newer one by its version.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
 
+### Fixed
+
+- A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
+  raised that far, reads back from a store opened under
+  `KeyCheck::AtFirstRead`, where it read as absent.
+
 ## 0.1.0 (2026-12-03)
 
 The first tagged release: the engine, the browser reader and the benchmark

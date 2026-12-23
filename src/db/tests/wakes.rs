@@ -171,19 +171,21 @@ fn a_seal_thread_that_ends_unnamed_wakes_its_join() {
     db.set_wait_floor(WAKE_TEST_FLOOR);
     let before = db.wake_counts().seal;
     let shared = db.shared.clone();
-    let _ = db.hand_seal(
-        move |_| {
-            let t = std::time::Instant::now();
-            crate::bytes::wait_for("the join's park, or the deadline", || {
-                shared.seal_wakers.counts().0 > before.0 || t.elapsed() >= WAKE_TEST_DEADLINE
-            });
-            Err(err("a seal that fails before it names anything"))
-        },
-        table,
-        Vec::new(),
-        None,
-        false,
-    );
+    let _ = db
+        .hand_seal(
+            move |_| {
+                let t = std::time::Instant::now();
+                crate::bytes::wait_for("the join's park, or the deadline", || {
+                    shared.seal_wakers.counts().0 > before.0 || t.elapsed() >= WAKE_TEST_DEADLINE
+                });
+                Err(err("a seal that fails before it names anything"))
+            },
+            table,
+            Vec::new(),
+            None,
+            false,
+        )
+        .unwrap();
     assert!(db.land_seal().is_err(), "the seal's failure answered");
     let after = db.wake_counts().seal;
     assert!(after.0 > before.0, "the join waited for the seal");

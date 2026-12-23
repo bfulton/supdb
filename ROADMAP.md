@@ -17,6 +17,14 @@ such citation to its commit.
 
 ### Correctness and durability
 
+- [ ] **A partition's form history is lost when its segment returns to the
+  plain mapping.** Under `KeyCheck::AtFirstRead`, once every piece is
+  verified `Maint::key_check_return` publishes a new segment and attaches its
+  form file again: the file's attach and any damage met in it are counted
+  twice, and the partition's rebuild count and its decline start over, so
+  the cap of `ZREBUILDS` rebuilds is not held across the return. Done when
+  that state is carried or the return waits for it, and the form tests of
+  `tests/zpages.rs` pass with the check at first read as the default.
 - [ ] **A read-modify-write inside a read-modify-write's closure, through
   another handle, leaves the thread waiting on its own hold.**
   (`Options::shared_writers`, experimental.) A thread says which stripe it
@@ -131,7 +139,7 @@ such citation to its commit.
   scoped to the builder's files did not cure it: whatever state the starved
   builder shares with the evictor waits on it in turn, a chunk it left
   mid-fill first. Beside the builds, `supdb-cipher`'s scan after the
-  ten-percent burst, ycsb-D and ycsb-E lean slower for it
+  ten-percent burst, the mixes D and E lean slower for it
   (`release/findings/cipher-bound.md` at `07dec03b`). Wanted (the owner,
   2026-11-29):
   nothing the evictor or a read waits on is held by a thread of the idle
@@ -558,24 +566,28 @@ such citation to its commit.
 
 ### Performance past memory
 
-- [ ] **Point reads of values that do not compress, beside LMDB.** At 4.3
-  times the bound the form is no smaller than LMDB's file at such values,
-  both take a fault a read, and LMDB leads the uniform reads by 6 to 14
-  percent, D by 6 and E by a quarter; at the suite's values the same cells
-  are level or ahead but the one-thread read (`docs/measurements.md`,
-  *Beside LMDB and RocksDB at four times the bound*). What is left is the
-  work a read does beside its fault, and the resident index and filters,
-  which take their share of the bound from the pages. Done when every
-  uniform read at `--compress 0` is level with `lmdb-nordahead` or ahead.
-- [ ] **The turn to scans, and to reads, on a pass that is short.** Under
-  the same bound the first pass of a new shape reads 0.7 to 1.5 GB in the
-  background while it runs: the one-thread scan pass, 2,273 scans, is over
-  before the conversion is and reads 0.46 to 0.62 of every comparator's
-  rate, and the first read pass's p99 is behind them all. Candidates: a
-  conversion paced by what the foreground's faults leave of the device, and
-  one a partition at a time in the order the scans meet them. Done when
-  both cells are level with the comparators at their first pass, with the
-  passes after them no slower.
+- [ ] **An open reads every segment whole.** Under the default
+  (`KeyCheck::AtOpen`) the open's time follows the store's size, behind LMDB
+  and RocksDB. The check at first read opens three to eleven times faster at
+  ten million keys under a 256 MiB bound, and then reads at 0.88 to 0.91 of
+  the default's rate, and at 0.70 to 0.73 on the scrambled mixes A, B and C
+  (`sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000
+  --reps 3 --arms supdb,supdb-keyatopen --passes
+  read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled,recover` at
+  `a863b79`, where the check at first read was the default). Candidates: reads
+  verified from what the background verify read ahead; an open that checks
+  the key section's headers and leaves the rest to a verify paced behind the
+  reads. Done when the open is level with the comparators with the passes
+  after it no slower.
+- [ ] **The first read pass past memory beside the load's builds.** At 4.3
+  times the bound the first pass of reads runs while the store finishes the
+  form builds its load left, reading 260 to 900 MB in the background: its
+  p99 is behind RocksDB's at either value and LMDB's at the suite's, and its
+  one-thread rate 0.94 of LMDB's there (`docs/measurements.md`, *Beside LMDB
+  and RocksDB at four times the bound*). Candidates: builds paced by what the
+  foreground's faults leave of the device, and builds finished as the load
+  writes. Done when the pass's rate and p99 are level with every comparator
+  or ahead, with the load and the passes after it no slower.
 - [ ] **The full rewrite of a store ten times its bound at the writer's
   pace.** Under a bound the writer waits on the merges once the pieces
   standing cost more than a table's share (`Db::pieces_over`;
@@ -728,11 +740,11 @@ such citation to its commit.
   now divides a bounded rung's read passes by ten times its ratio to the
   bound (`Plan::at_rung`) and draws a point read against that ratio
   across rows (`figures::render_ratios`), the bounded figure. At ten
-  times its bound supdb was killed, its own anonymous memory at 282 MB of
-  a 332 MiB bound at thirty million keys (`sh bench/scripts/ooc.sh
-  348127232 --arms supdb,lmdb-nordahead --top 30000000 --bottom 30000000
-  --reps 1`, at `77e9cd88`), the engine's to fix before that row is
-  banked. Done when
+  times its bound supdb is killed in the pass that updates beside a
+  reader, its group at 162 MB of anonymous memory and 127 MB of cache of
+  a 332 MiB bound at the last reading (`sh bench/scripts/ooc.sh
+  348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1`, at
+  `f4ea9119`), the engine's to fix before that row is banked. Done when
   the bounded roster (`supdb`, `supdb-nozpages`, `lmdb-nordahead`,
   `rocksdb-tuned`, `rocksdb-tuned-lz4`, and `supdb-heldpart` beside
   `faster` where FASTER is built) is banked at the final tree at twice the
@@ -1439,8 +1451,8 @@ such citation to its commit.
   where the pieces have fences and the filter is asked before them, the
   two are level. In the quick gate against `80ca119` at `b8468908b`, two
   sittings (`ci` runs 49818891242 and 49818968650), `read-cold` reads
-  within a tenth in every arm at every size and `ycsbs-D` at three
-  hundred thousand keys in every arm; `ycsbs-D` at a hundred thousand
+  within a tenth in every arm at every size and `mix100s-D` at three
+  hundred thousand keys in every arm; `mix100s-D` at a hundred thousand
   reads 0.96x to 1.00x across the nine arms, one cell of the eighteen
   worse (`supdb-nocache`, 0.963x [0.937, 0.993]) and that cell within in
   the other sitting. Open, each to be priced by a pairing: the filter's

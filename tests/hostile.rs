@@ -877,8 +877,21 @@ fn long_values_read_whole(key_check: supdb::KeyCheck) {
     db.flush().unwrap();
     check(&db, "flushed");
     db.close().unwrap();
-    let db = supdb::Db::open(&dir, opts).unwrap();
+    let db = supdb::Db::open(&dir, opts.clone()).unwrap();
     check(&db, "reopened");
+    db.close().unwrap();
+    // Read by the piece, as a store checked at first read is: a record
+    // that holds its value inline is as long as the value, past any window
+    // a reader starts with.
+    let db = supdb::Db::open(
+        &dir,
+        supdb::Options {
+            key_check: supdb::KeyCheck::AtFirstRead,
+            ..opts
+        },
+    )
+    .unwrap();
+    check(&db, "reopened, read by the piece");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
