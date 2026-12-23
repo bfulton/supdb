@@ -1690,6 +1690,77 @@ fn keys_sharing_a_long_prefix_partition_as_keys_that_part_early_do() {
     }
 }
 
+/// A partition of large values is split by its bytes. The cut has a floor
+/// in keys, so that small partitions are not cut to slivers, and the floor
+/// is itself held to 4 MiB: at a thousand keys whatever they held, a range
+/// of 64 KiB values stood at 64 MiB under a target of 4, and the merge
+/// that wrote it held those values in memory until its output's finish.
+/// The store is partitioned on a few keys first, since the first
+/// partitioning is cut by bytes alone.
+#[test]
+fn a_partition_of_large_values_is_split_by_its_bytes() {
+    const PARTITION: u64 = 4 << 20;
+    let d = scratch("large-values-split");
+    let mut db = Db::create(
+        &d,
+        Options {
+            seal_bytes: 4 << 20,
+            partition_bytes: Some(PARTITION as usize),
+            l0_trigger: 2,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let key = |i: usize| format!("k{i:05}").into_bytes();
+    // Bytes no form can shrink, and no two values alike.
+    let value = |i: usize| -> Vec<u8> {
+        let mut x = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (0..8192)
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()
+            })
+            .collect()
+    };
+    const N: usize = 1331;
+    for i in (0..N).step_by(11) {
+        db.put(&key(i), &value(i));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let first = db.partition_ranges().len();
+    assert!((2..=4).contains(&first), "{first} partitions to begin with");
+    let rest: Vec<usize> = (0..N)
+        .map(|j| j * 577 % N)
+        .filter(|i| i % 11 != 0)
+        .collect();
+    assert_eq!(rest.len(), N - 121);
+    for batch in rest.chunks(16) {
+        for &i in batch {
+            db.put(&key(i), &value(i));
+        }
+        db.commit().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let parts = db.partition_ranges();
+    let largest = parts.iter().map(|p| p.bytes).max().unwrap_or(0);
+    assert!(
+        parts.len() >= 10 && largest <= 2 * PARTITION,
+        "{} partitions, the largest of {largest} bytes",
+        parts.len()
+    );
+    assert_eq!(parts.iter().map(|p| p.keys).sum::<usize>(), N);
+    for i in 0..N {
+        assert!(values_of(&db, &key(i)) == [value(i)], "key {i}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Keys that agree for more than two kilobytes, past the 1,024 bytes a
 /// fence was once held to, are cut into partitions as any keys are: the
 /// fences are as long as the keys need, each boundary one value, every key

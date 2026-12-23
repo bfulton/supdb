@@ -1155,8 +1155,9 @@ pub struct Options {
     /// stores every value in a block.
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
-    /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
-    /// default; `None` takes `seal_bytes`.
+    /// cuts, and how many keys one holds before a merge splits it. A target
+    /// below 4 MiB is not held to where it would leave a partition fewer
+    /// than a thousand keys. 64 MiB by default; `None` takes `seal_bytes`.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.

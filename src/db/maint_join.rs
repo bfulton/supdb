@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// The bytes a merge's output may take past a smaller
+/// `Options::partition_bytes`: what the floor of a thousand keys an output
+/// is held to (`Maint::start_compact`).
+const PART_FLOOR: usize = 4 << 20;
+
 impl Maint {
     /// The next run's file made, where the writer has reserved its id and
     /// it is not made yet (`Options::run_spare`): the empty file under
@@ -360,8 +365,15 @@ impl Maint {
             let per_out_key = (recs_bytes as f64 / distinct as f64).max(1.0);
             (recs_cut as f64 / per_out_key) as usize
         };
+        // The floor keeps small partitions, whose files are mostly their
+        // heads, indexes and filters, from being cut to slivers: a
+        // thousand keys, but no more of them than take `PART_FLOOR`, or a
+        // range of large values stood at a thousand of them whatever the
+        // target, and the merge that writes an output holds its values in
+        // memory until it finishes.
+        let floor = ((PART_FLOOR as f64 / per_key) as usize).clamp(1, 1_000);
         let max_keys = ((pb as f64 / per_key) as usize)
-            .max(1_000)
+            .max(floor)
             .min(recs_keys.max(1));
         // A merge from every key is cut by its parts alone
         // (`Slicer::finish`), so the limit is held there by their count:
