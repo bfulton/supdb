@@ -5249,6 +5249,47 @@ fn a_checkpoint_cut_at_every_step_is_absent_or_whole_and_whole_once_it_returned(
     }
 }
 
+/// A checkpoint whose parent's sync failed after the rename answers the
+/// failure and leaves the whole store under its name, which the next call
+/// there refuses, as any path that exists, and nothing under the temp name;
+/// the store it is of goes on, and makes one elsewhere.
+#[test]
+fn a_checkpoint_whose_parents_sync_failed_says_so_and_leaves_a_whole_store() {
+    let root = std::fs::canonicalize(scratch("ckpt-parent")).unwrap();
+    let (store, dest) = (root.join("store"), root.join("ckpt"));
+    let mut db = Db::create(&store, common::files(base())).unwrap();
+    for i in 0..60 {
+        db.append(&key(i), &val(i));
+        db.commit().unwrap();
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let s = cutfs::watch(&[&root]);
+    let parent = root.clone();
+    s.fault(Box::new(move |w: &str, p: &Path| {
+        (w == "fsync" && p == parent).then_some(libc::EIO)
+    }));
+    let e = db
+        .checkpoint(&dest)
+        .expect_err("a checkpoint whose name was not made durable answered Ok");
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    assert_eq!(s.faults(), 1, "premise: the parent's sync failed, once");
+    drop(s);
+    assert_eq!(names(&root), ["ckpt", "store"], "no temp name left");
+    let e = db.checkpoint(&dest).expect_err("over a path that exists");
+    assert!(e.to_string().contains("does not exist"), "{e}");
+    db.append(&key(60), &val(60));
+    db.commit().unwrap();
+    db.checkpoint(root.join("again")).unwrap();
+    drop(db);
+    for (at, n) in [("ckpt", 60), ("again", 61)] {
+        let ck = Db::open(root.join(at), common::files(base())).unwrap();
+        let held = (0..61).filter(|&i| read_vec(&ck, &key(i)).contains(&val(i)));
+        assert_eq!(held.count(), n, "{at}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Two parties sync a run's file -- the writer, for a commit its policy
 /// owes, and the segment work, at the run's close -- and each is told of a
 /// writeback error by its own description: here the close's fsync takes
