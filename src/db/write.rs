@@ -2969,9 +2969,11 @@ impl Db {
             // The blocks the device has taken whole given up, their records
             // read through the run's mapping from here on: its length
             // published first, so a reader that finds a block gone finds
-            // the bytes. Taken, by a sync or a writeback waited for, since
-            // a page the device refuses is clean and may leave the cache,
-            // and a block given up above it was its records' other copy. And only of a batch that is
+            // the bytes. A reader is given bytes from memory, or from a
+            // file whose sync, or whose waited-for writeback, has returned
+            // `Ok`: a page the device refuses is clean and may leave the
+            // cache, and a block given up above it was its records' other
+            // copy. And only of a batch that is
             // committed: a failure cuts the file back to the commit before
             // (`unwrite_run_batch`), and a reader of the batch staged reads
             // it in its blocks.

@@ -6990,6 +6990,54 @@ fn a_run_gives_its_blocks_up_behind_their_writeback() {
     }
 }
 
+/// Where the kernel or the filesystem waits for no range, its word is no
+/// failure and gives up no block: the blocks wait for the helper's sync,
+/// `sync_ahead` on, and no commit or sync is refused.
+#[test]
+fn a_runs_blocks_wait_for_the_sync_where_no_range_is_waited_for() {
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let val = |i: u32| vec![b'a' + (i % 26) as u8; 200];
+    for code in [libc::ENOSYS, libc::EINVAL] {
+        let d = scratch(&format!("dur-run-norange-{code}"));
+        let fault = std::sync::Arc::new(HelperFault::default());
+        fault.no_range(code);
+        let opts = Options {
+            segment: SegmentOptions {
+                helper_fault: Some(fault.clone()),
+                ..Default::default()
+            },
+            ..sr_opts(SyncPolicy::EveryN(u32::MAX), base())
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        let mut n = 0;
+        let mut commit = |db: &mut Db, keys: u32| {
+            for i in n..n + keys {
+                db.append(&key(i), &val(i));
+            }
+            n += keys;
+            db.commit().unwrap();
+            n
+        };
+        commit(&mut db, 20_000);
+        wait_count_fault(&fault, "the wait that was not answered");
+        (0..20).for_each(|_| _ = commit(&mut db, 1));
+        assert_eq!(db.stream_recycled(), 0, "{code}: a block given up");
+        assert_eq!(db.run_device_synced(), Some((0, 0)), "{code}: premise");
+        commit(&mut db, 25_000);
+        wait_for("the helper's sync of the run", || {
+            db.run_device_synced().is_some_and(|(to, _)| to > 0)
+        });
+        let last = commit(&mut db, 1);
+        assert!(db.stream_recycled() >= 7, "{code}: a synced block kept");
+        db.sync().unwrap();
+        for i in 0..last {
+            assert_eq!(read_vec(&db, &key(i)), [val(i)], "{code}: key {i}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The same of the syncs the run's helper makes behind its writer: the
 /// blocks they covered are given up, and none past one that failed, whose
 /// extent covers nothing; those given up before it still read.

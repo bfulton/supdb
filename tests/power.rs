@@ -5396,20 +5396,27 @@ fn a_rotation_refused_its_files_handle_loses_no_failure_of_the_file() {
 }
 
 /// A run's blocks are given up behind a writeback its helper waited for,
-/// and none behind one the device refused: the next sync answers the
-/// failure, whatever its own fdatasync is told, and every record committed
-/// is still read.
+/// and none behind one the device refused. The refusal is told once, to the
+/// helper's wait, and every wait and sync after it answers `Ok`: the store
+/// has kept it all the same, and answers it to the commit whose sync comes
+/// due and to every commit and `sync` after it. Every record committed
+/// before is still read.
 #[test]
 fn a_run_gives_up_no_block_behind_a_refused_writeback() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const DUE: u32 = 60;
     let d = scratch("run-back");
     let s = cutfs::watch(&[&d]);
     let opts = Options {
         seal_bytes: 64 << 20,
-        ..common::files(every(u32::MAX))
+        ..common::files(every(DUE))
     };
     let mut db = Db::create(&d, opts).unwrap();
-    s.fault(Box::new(|w, p| {
-        (w == "sync_file_range" && named(p, "direct-")).then_some(libc::EIO)
+    let waits = std::sync::Arc::new(AtomicU64::new(0));
+    let w2 = waits.clone();
+    s.fault(Box::new(move |w, p| {
+        (w == "sync_file_range" && named(p, "direct-") && w2.fetch_add(1, Ordering::SeqCst) == 0)
+            .then_some(libc::EIO)
     }));
     let k = |i: usize| format!("key {i:08}").into_bytes();
     let mut n = 0;
@@ -5418,24 +5425,28 @@ fn a_run_gives_up_no_block_behind_a_refused_writeback() {
             db.append(&k(i), &[7; 200]);
         }
         n += keys;
-        db.commit().unwrap();
-        n
+        db.commit().map(|_| n)
     };
-    commit(&mut db, 15_000);
+    commit(&mut db, 15_000).unwrap();
     assert!(
         db.run_written_and_held().unwrap().0 > 3 << 20,
         "premise: a run past the helper's start"
     );
-    common::wait_for("the helper's refused writeback", || s.faults() > 0);
-    // The refusal is stored before the extent moves, so whichever of the
-    // two these commits find gives up nothing.
-    let last = (0..50).fold(0, |_, _| commit(&mut db, 1));
+    common::wait_for("the helper's refused writeback", || s.faults() == 1);
+    commit(&mut db, 15_000).unwrap();
+    common::wait_for("a wait answered after it", || {
+        waits.load(Ordering::SeqCst) >= 2
+    });
+    let last = (2..DUE - 1).fold(0, |_, _| commit(&mut db, 1).unwrap());
     assert_eq!(db.stream_recycled(), 0, "a block given up behind it");
+    let e = commit(&mut db, 1).expect_err("the due commit's sync");
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    commit(&mut db, 1).expect_err("a commit after a kept failure");
+    db.sync().expect_err("a sync after a kept failure");
+    assert_eq!(s.faults(), 1, "premise: the device refused once");
     for i in (0..last).step_by(97) {
         assert_eq!(read_vec(&db, &k(i)), [[7; 200]], "key {i}");
     }
-    let e = db.sync().expect_err("a sync over a refused writeback");
-    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
     db.crash();
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
