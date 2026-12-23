@@ -20457,6 +20457,69 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
     }
 }
 
+/// A batch dropped in a store opened over a run of ordered ingest between
+/// frames of the log, whose numbers the log does not hold: the open's
+/// table, which holds both sides of the run, is sealed at the open, and the
+/// table made again begins behind it. The store goes on.
+#[test]
+fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run() {
+    let d = scratch("dur-in-place-run");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        put_in_place: true,
+        scan_block_cache: false,
+        upkeep: supdb::Upkeep::Inline,
+        wal_hold_bytes: 0,
+        ..common::files(base())
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_landing(true);
+    for k in ["b", "a"] {
+        db.append(k.as_bytes(), b"logged-1");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.append(b"m", b"of-a-run");
+    db.commit().unwrap();
+    assert!(db.runs_unsynced().0.is_some(), "premise: a run");
+    // Under the greatest key: the log again, behind the run.
+    db.put(b"c", b"logged-2");
+    db.commit().unwrap();
+    assert!(db.runs_unsynced().0.is_none(), "premise: the run closed");
+    db.sync().unwrap();
+    db.crash();
+    assert!(
+        open_run(&d),
+        "premise: the run's file is the open's to take"
+    );
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    let before = whole(&db);
+    assert_eq!(before.len(), 4, "premise: both sides of the run");
+    db.put(b"d", b"in-place");
+    db.commit().unwrap();
+    let before = {
+        assert_eq!(whole(&db).len(), before.len() + 1);
+        whole(&db)
+    };
+    // Values the open replayed, and one written since, which lies in the
+    // table and is overwritten there.
+    for k in ["a", "c", "m", "d"] {
+        db.put(k.as_bytes(), b"XXXXXXXX");
+    }
+    assert!(db.puts_in_place() > 0, "premise: overwritten in place");
+    db.rollback().unwrap();
+    assert_eq!(whole(&db), before, "the rollback");
+    db.put(b"a", b"after---");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    let after = whole(&db);
+    drop(db);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(whole(&db), after, "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A table made again from a log that does not reach the last commit --
 /// here the live log file gone from under the store -- is no table: the
 /// drop fails, the failure is kept, and nothing commits until a reopen.

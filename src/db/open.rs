@@ -2092,7 +2092,13 @@ impl Db {
         // after. The builder ahead of the reader found it missing, reading
         // a reopened store at its watermark.
         mem.commit(wkey.writing());
-        let seal_replayed = opts.shared_writers && !mem.is_empty();
+        // Where the table is to be made again from the log
+        // (`Db::remake_live`) and the numbers of a run stand among what the
+        // replay laid into it, it is sealed as well: the log alone does not
+        // reach over a run's numbers, and a table begun after it asks
+        // nothing of them.
+        let seal_replayed =
+            (opts.shared_writers || opts.put_in_place && !covs.is_empty()) && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
             opts.live_table(
                 &block_pool,
@@ -2881,10 +2887,10 @@ impl Db {
             let _ = vault::remove_file(&tmp);
         }
         // What the replay laid into the one writer's table, sealed before
-        // the store is handed out: the freeze makes the next table the
-        // shared one (`Db::fresh_table`), so while a shared table stands,
-        // nothing stands in the live table that a handle's write cannot
-        // reach.
+        // the store is handed out. In a store whose tables are shared the
+        // freeze makes the next one the shared one (`Db::fresh_table`), so
+        // while a shared table stands, nothing stands in the live table
+        // that a handle's write cannot reach.
         if seal_replayed {
             db.seal_live(false)?;
         }
