@@ -362,9 +362,12 @@ pub struct Options {
     /// The I/O class of the seal and merge threads: `Normal`, the default, or
     /// `Idle`, the kernel's idle class (Linux only).
     pub background_io: BackgroundIo,
-    /// The bytes a segment's writer streams between fdatasyncs, so its dirty
-    /// pages leave in slices rather than in one flush at the end. Zero, the
-    /// default, syncs at the end only.
+    /// The bytes a segment's writer hands its file between fdatasyncs of its
+    /// own, so its dirty pages leave in slices rather than in one flush at
+    /// the end; it hands them a piece at a time
+    /// (`SegmentOptions::write_piece`), so a value below one syncs at each. Zero,
+    /// the default, leaves them to the writer's helper thread
+    /// (`SegmentOptions::sync_ahead`) and the end.
     pub seal_sync_every: usize,
     /// Promote pieces instead of merging them when nothing needs merging:
     /// a range's pieces whose keys all lie above its partition's last key,

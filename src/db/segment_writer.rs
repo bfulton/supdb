@@ -55,6 +55,9 @@ pub(super) struct AlignedWriter {
     pub(super) helper: Option<WriterHelper>,
     pub(super) helper_done: bool,
     pub(super) synced: u64,
+    /// The bytes the writer hands the file between fdatasyncs of its own
+    /// (`SegmentWriter::set_sync_every`); zero for none.
+    pub(super) spread: u64,
     pub(super) section: Option<u64>,
     /// The file's head, written as its own small write ahead of the first
     /// piece so the superblock, the reserve and the section header -- the
@@ -145,6 +148,7 @@ impl AlignedWriter {
             helper: None,
             helper_done: false,
             synced: 0,
+            spread: 0,
             section: None,
             prefix: 0,
             flushes: std::sync::Arc::new(AtomicU64::new(0)),
@@ -375,7 +379,27 @@ impl AlignedWriter {
         if self.ahead > 0 {
             self.landed()?;
         }
+        if self.spread > 0 {
+            self.spread_sync()?;
+        }
         Ok(())
+    }
+
+    /// The file synced where `spread` bytes have landed on it since a sync
+    /// last covered it, the writer's own or its helper's. One that fails is
+    /// kept, as every sync of the file is (`lose`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn spread_sync(&mut self) -> std::io::Result<()> {
+        let helper = self
+            .helper
+            .as_ref()
+            .map_or(0, |h| h.shared.synced.load(AtomicOrdering::Acquire));
+        if self.written.saturating_sub(self.synced.max(helper)) < self.spread {
+            return Ok(());
+        }
+        let r = self.file.sync_data().and_then(|()| self.synced_all());
+        r.map_err(|e| self.lose(e))
     }
 
     /// Bytes of the stream hashed and not yet on the file.
@@ -768,6 +792,9 @@ impl AlignedWriter {
         self.buf.clear();
         if self.ahead > 0 {
             self.landed()?;
+        }
+        if self.spread > 0 {
+            self.spread_sync()?;
         }
         Ok(())
     }
@@ -1578,9 +1605,6 @@ pub struct SegmentWriter {
     pub(super) last: usize,
     pub(super) records: u32,
     pub(super) parallel_index: bool,
-    /// fdatasync every this many block bytes; zero for the end only.
-    pub(super) sync_every: u64,
-    pub(super) since_sync: u64,
     /// Runs up to this many bytes go into the record's tail instead of a
     /// block (`Ext::INLINE`); zero keeps every run in blocks.
     pub(super) inline_max: usize,
@@ -1673,7 +1697,7 @@ pub struct SegmentWriter {
     pub(super) batch_buf: Vec<u8>,
     /// Records-first mode: block bytes held until the section is complete,
     /// with their table rows (offsets filled in when they are written).
-    pub(super) pending_blocks: Vec<Vec<u8>>,
+    pub(super) pending_blocks: HeldBlocks,
     /// Where the last record's value bytes land in the file, and their
     /// length, for a one-value inline record in the records-first layout.
     pub(super) last_value: (u64, u32),
@@ -1699,8 +1723,8 @@ pub struct SegmentWriter {
 /// kernel writes them back behind the pass.
 ///
 /// `RecordsFirst` is for inline runs: the key section comes first in the
-/// file and its records stream as keys arrive, the few block-backed runs
-/// are held and written after it, and the hash slots, directory and fences
+/// file and its records stream as keys arrive, the block-backed runs
+/// are held and written after it (`HeldBlocks`), and the hash slots, directory and fences
 /// go after the records. Without it an inline segment wrote nothing during
 /// the pass and its whole section at `finish`, which measured as
 /// 0.807x on ingest for the same bytes.
@@ -1708,6 +1732,95 @@ pub struct SegmentWriter {
 pub(super) enum Layout {
     BlocksFirst,
     RecordsFirst,
+}
+
+/// The most bytes of blocks a records-first writer holds in memory before
+/// it moves them to a file beside the segment (`HeldBlocks`).
+pub(super) const HOLD_BLOCKS: usize = 16 << 20;
+
+/// The blocks a records-first segment holds until its key section is
+/// complete, in order. Past `HOLD_BLOCKS` they go to a file of their own,
+/// made beside the segment and unlinked as it is made, and are copied from
+/// it at the finish. A store's own writers have no such file and hold them
+/// in memory: a table bounds a seal's and `Options::partition_bytes` a
+/// merge's, and under a cipher a second file would be a second envelope.
+#[derive(Default)]
+pub(super) struct HeldBlocks {
+    pub(super) mem: Vec<Vec<u8>>,
+    /// The bytes of `mem`.
+    pub(super) bytes: usize,
+    /// The segment's path, where its blocks may go to a file beside it.
+    pub(super) beside: Option<Box<Path>>,
+    pub(super) file: Option<vault::File>,
+    /// The bytes on `file`, all ahead of `mem`'s.
+    pub(super) spilled: u64,
+}
+
+impl HeldBlocks {
+    pub(super) fn is_empty(&self) -> bool {
+        self.mem.is_empty() && self.spilled == 0
+    }
+
+    pub(super) fn hold(&mut self, block: Vec<u8>) -> Result<()> {
+        self.bytes += block.len();
+        self.mem.push(block);
+        if self.bytes > HOLD_BLOCKS && self.beside.is_some() {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    /// What `mem` holds written behind what the file does. One that fails
+    /// leaves the blocks where they were.
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self) -> Result<()> {
+        if self.file.is_none() {
+            static SPILLS: AtomicU64 = AtomicU64::new(0);
+            let mut name = self
+                .beside
+                .as_ref()
+                .expect("asked by the caller")
+                .to_path_buf()
+                .into_os_string();
+            name.push(format!(
+                ".{}-{}.blocks",
+                std::process::id(),
+                SPILLS.fetch_add(1, AtomicOrdering::Relaxed)
+            ));
+            let f = vault::create_rw(&name)?;
+            vault::remove_file(&name)?;
+            self.file = Some(f);
+        }
+        let f = self.file.as_ref().expect("made above");
+        let mut at = self.spilled;
+        for b in &self.mem {
+            f.write_all_at(b, at)?;
+            at += b.len() as u64;
+        }
+        self.spilled = at;
+        self.mem.clear();
+        self.bytes = 0;
+        Ok(())
+    }
+
+    /// Every block written to `out`, in the order they were held.
+    fn write_to(self, out: &mut AlignedWriter) -> Result<()> {
+        if let Some(f) = &self.file {
+            let mut buf = vec![0u8; 1 << 20];
+            let mut at = 0;
+            while at < self.spilled {
+                let n = (self.spilled - at).min(buf.len() as u64) as usize;
+                f.read_exact_at(&mut buf[..n], at)?;
+                out.write_all(&buf[..n])?;
+                at += n as u64;
+            }
+        }
+        for b in self.mem {
+            out.write_all(&b)?;
+        }
+        Ok(())
+    }
 }
 
 /// One superblock slot, field for field what `store::Super::encode` writes:
@@ -1873,7 +1986,9 @@ impl SegmentWriter {
         // was never finished is a file no reader accepts rather than a
         // segment with some of its keys.
         out.write_all(&[0u8; crate::format::SUPER as usize])?;
-        Ok(SegmentWriter::over(out, opts))
+        let mut w = SegmentWriter::over(out, opts);
+        w.pending_blocks.beside = Some(path.into());
+        Ok(w)
     }
 
     /// The writer over `out`, which holds the file's zeroed head and
@@ -1904,8 +2019,6 @@ impl SegmentWriter {
             last: 0,
             records: 0,
             parallel_index: opts.parallel_index,
-            sync_every: 0,
-            since_sync: 0,
             inline_max: 0,
             max_extent: u32::MAX as usize,
             marks: false,
@@ -1935,14 +2048,16 @@ impl SegmentWriter {
             seed: opts.seed.unwrap_or_else(flatindex::Seed::draw),
             rec_buf: Vec::new(),
             batch_buf: Vec::new(),
-            pending_blocks: Vec::new(),
+            pending_blocks: HeldBlocks::default(),
         }
     }
 
-    /// Spread the writer's syncs: fdatasync every `bytes` of blocks written
-    /// instead of once at `finish`. Zero restores the single sync.
+    /// Spread the writer's syncs: an fdatasync at the first piece handed to
+    /// the file (`SegmentOptions::write_piece`) once `bytes` have been since
+    /// the last, in either layout. Zero, as a writer starts, makes none
+    /// before `finish` but the helper thread's (`SegmentOptions::sync_ahead`).
     pub fn set_sync_every(&mut self, bytes: usize) {
-        self.sync_every = bytes as u64;
+        self.out.spread = bytes as u64;
     }
 
     /// Room for `n` keys of `key_bytes` in all, so the per-key buffers
@@ -3397,20 +3512,10 @@ impl SegmentWriter {
         if self.mode == Some(Layout::RecordsFirst) {
             // Held until the section is complete; `off` is set when it is
             // written, and nothing reads the row before then.
-            self.pending_blocks.push(bytes);
-            return Ok(());
+            return self.pending_blocks.hold(bytes);
         }
         self.out.write_all(&bytes)?;
         self.pos += bytes.len() as u64;
-        if self.sync_every > 0 {
-            self.since_sync += bytes.len() as u64;
-            if self.since_sync >= self.sync_every {
-                self.out.flush()?;
-                self.out.get_ref().sync_data()?;
-                self.out.synced_all()?;
-                self.since_sync = 0;
-            }
-        }
         Ok(())
     }
 
@@ -3756,11 +3861,11 @@ impl SegmentWriter {
                 // Now the blocks that were held, each row taking its offset
                 // as it lands.
                 let held = std::mem::take(&mut self.pending_blocks);
-                for (i, bytes) in held.into_iter().enumerate() {
-                    self.blocks[i].off = self.pos;
-                    self.out.write_all(&bytes)?;
-                    self.pos += bytes.len() as u64;
+                for b in &mut self.blocks {
+                    b.off = self.pos;
+                    self.pos += u64::from(b.stored);
                 }
+                held.write_to(&mut self.out)?;
                 (key_off, total, Some(header))
             }
             Layout::BlocksFirst => (0, 0, None),
@@ -4007,13 +4112,16 @@ impl SegmentWriter {
 #[derive(Clone, Debug, Default)]
 pub struct SegmentWrite {
     /// Runs up to this many bytes go inline in the index record, and the
-    /// segment is written records-first so they stream. Zero keeps every run
-    /// in a block and writes the blocks-first layout `Store` writes.
+    /// segment is written records-first so they stream. Longer runs are then
+    /// held until `finish`, 16 MiB of them in memory and the rest in a file
+    /// beside the segment, unlinked as it is made. Zero keeps every run in a
+    /// block and writes the blocks-first layout, whose blocks stream.
     pub inline_max: usize,
     /// LZ4 the blocks. Off by default, as it is on the writer.
     pub compress: bool,
-    /// fdatasync every this many bytes of blocks rather than once at the end.
-    /// Zero for the single sync.
+    /// fdatasync about every this many bytes handed to the file rather than
+    /// leave them to the end ([`SegmentWriter::set_sync_every`]). Zero for
+    /// none.
     pub sync_every: usize,
 }
 
@@ -4580,6 +4688,7 @@ impl PieceWriter {
         inline_max: usize,
     ) -> Result<PieceWriter> {
         let mut w = SegmentWriter::create(path, opts)?;
+        w.pending_blocks.beside = None;
         w.set_sync_every(sync_every);
         w.set_inline_max(inline_max);
         Ok(PieceWriter(

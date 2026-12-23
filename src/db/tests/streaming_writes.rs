@@ -292,6 +292,126 @@ fn a_sync_before_the_marker_keeps_its_records_recoverable() {
     assert_eq!(recs[150].1, b"value-150".to_vec());
 }
 
+/// The syncs a writer is told to spread (`set_sync_every`) are made in the
+/// layout inline values take as in the one values in blocks do, with no
+/// helper thread to make them, and a writer told of none makes none before
+/// its finish.
+#[test]
+fn a_writers_syncs_are_spread_in_either_layout() {
+    let dir = fresh("spread");
+    let write = |inline: usize, every: usize| {
+        let sopts = SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 0,
+            ..Default::default()
+        };
+        let path = dir.join(format!("{inline}-{every}.sup"));
+        let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+        w.set_inline_max(inline);
+        w.set_sync_every(every);
+        // The bytes ahead of the sync that covered them, at their most.
+        let (mut synced, mut most) = (0, 0);
+        for i in 0..4000u32 {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(format!("value-{i:0100}").as_bytes());
+            w.end().unwrap();
+            most = most.max(w.out.written - w.out.synced);
+            synced = w.out.synced;
+        }
+        let ahead = w.out.written;
+        assert!(ahead > 256 << 10, "inline {inline}: {ahead} bytes streamed");
+        w.finish(1).unwrap();
+        (synced, most)
+    };
+    for inline in [0, 256] {
+        assert_eq!(
+            write(inline, 0).0,
+            0,
+            "inline {inline}: a sync nobody asked"
+        );
+        let (synced, most) = write(inline, 64 << 10);
+        assert!(synced > 0, "inline {inline}: no sync was spread");
+        assert!(
+            most < (64 << 10) + (64 << 10),
+            "inline {inline}: {most} bytes went unsynced"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The blocks a records-first writer holds until its finish are held to a
+/// bound: past it they go to a file with no name, and the segment is byte
+/// for byte what a writer that held them all in memory makes. A store's own
+/// writer (`PieceWriter`) is the one that holds them all.
+#[test]
+fn a_records_first_writers_blocks_are_held_to_a_bound() {
+    let dir = fresh("held-blocks");
+    const VALUE: usize = 1 << 20;
+    let sopts = SegmentOptions {
+        seed: Some(flatindex::Seed::draw()),
+        ..Default::default()
+    };
+    let value = |i: u32| -> Vec<u8> {
+        (0..VALUE as u32)
+            .map(|b| (b.wrapping_mul(2654435761) >> 13) as u8 ^ i as u8)
+            .collect()
+    };
+    let write = |name: &str, bound: bool| {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = sub.join("seg.sup");
+        let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+        w.set_inline_max(256);
+        if !bound {
+            w.pending_blocks.beside = None;
+        }
+        let mut most = 0;
+        for i in 0..40u32 {
+            w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+            w.value(&value(i));
+            w.end().unwrap();
+            assert_eq!(
+                w.pending_blocks.bytes,
+                w.pending_blocks.mem.iter().map(Vec::len).sum::<usize>()
+            );
+            most = most.max(w.pending_blocks.bytes);
+            assert_eq!(
+                std::fs::read_dir(&sub).unwrap().count(),
+                1,
+                "a second name beside the segment"
+            );
+        }
+        let spilled = w.pending_blocks.spilled;
+        w.finish(1).unwrap();
+        (path, most, spilled)
+    };
+    let (a, most, spilled) = write("bound", true);
+    assert!(most <= HOLD_BLOCKS, "{most} bytes of blocks in memory");
+    assert!(spilled > 0 && (spilled as usize) < 40 * VALUE, "{spilled}");
+    let (b, all, none) = write("all", false);
+    assert_eq!((all, none), (40 * VALUE, 0));
+    // Past the superblock, which says the second each was made in.
+    let body = |p: &Path| {
+        std::fs::read(p)
+            .unwrap()
+            .split_off(crate::format::SUPER as usize)
+    };
+    assert!(body(&a) == body(&b), "the two segments differ");
+    let blob = crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&a).unwrap()).unwrap();
+    for i in 0..40u32 {
+        let mut got = Vec::new();
+        blob.read_all(format!("key-{i:08}").as_bytes(), |v| got.push(v.to_vec()))
+            .unwrap();
+        assert!(got == [value(i)], "key {i} reads another value");
+    }
+    let own = PieceWriter::create(&dir.join("own.sup"), &sopts, 0, 256).unwrap();
+    assert!(
+        own.0.pending_blocks.beside.is_none(),
+        "a store's writer spills"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A memtable entry is three words: a load first-touches one per key,
 /// and the row's faults priced the fourth.
 #[test]

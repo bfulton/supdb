@@ -18363,7 +18363,7 @@ fn reader_handles_across_seals_see_every_value_once_and_in_order() {
 /// created only to be deleted, all committed and none sealed. The seal
 /// is landed by nothing but the settle, since the segment work is
 /// inline, so the reads below are made while it runs; and the table has
-/// a few megabytes of values and the seal syncs at every block, so the
+/// a few megabytes of values and the seal syncs at every piece, so the
 /// seal outlasts the writer's commits below by a wide margin -- only a
 /// writer's commit could land a finished seal under them. A table of a
 /// few hundred kilobytes did not: this disk's syncs are fast, and the
