@@ -7863,16 +7863,10 @@ fn a_store_that_shares_its_live_table_returns_its_segments_to_the_plain_mapping(
     };
     let mut db = Db::open(&d, o).unwrap();
     assert!(db.shares(), "the premise: the store shares on demand");
-    // The segments the open left to their reads: those still checked and
-    // those the upkeep's turns have returned since, read with no return
-    // between, since a return a millisecond after the open is one of them.
-    let lazy = loop {
-        let returned = db.key_check_counts()[0];
-        let checked = db.segments_checked_as_read();
-        if db.key_check_counts()[0] == returned {
-            break checked + returned;
-        }
-    };
+    // The open left every segment to its reads. Taken from what the store
+    // holds: the upkeep's turns return them from the open on, and publish a
+    // return before they count it.
+    let lazy = (db.levels().0 + db.levels().1) as u64;
     assert!(lazy > 0);
     // The return made by the upkeep's own turns, not inside the settle.
     wait_for_with(
