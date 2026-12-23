@@ -1543,14 +1543,25 @@ impl Reader {
         if advice_maps_random(was) == advice_maps_random(now) {
             return;
         }
-        let mut random = advice_maps_random(now);
+        self.advise_segs(advice_maps_random(now));
+    }
+
+    /// Every segment of the state published now advised `random`, what the
+    /// word said, and again until the word says what was done. Called in an
+    /// operation: its pin holds the state read here as it holds its own,
+    /// which may be older and lack a segment published since.
+    pub(super) fn advise_segs(&self, mut random: bool) {
+        let word = &self.shared.advice;
         loop {
+            // SAFETY: this handle is pinned for its operation, and a state
+            // is freed only past every pinned slot.
+            let st = unsafe { &*self.shared.state.load(AtomicOrdering::Acquire) };
             // Segments only. A segment's pages are walked in whichever way
             // the workload is walking them, so the advice follows the
             // phase; the ordered companion is reached only by a binary
             // search and a form file only by point reads and counts, and
             // neither follows it.
-            for s in self.segs() {
+            for s in &st.segs {
                 if random {
                     s.blob.advise_random();
                 } else {

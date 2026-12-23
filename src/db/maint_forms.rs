@@ -285,10 +285,11 @@ impl Maint {
                     },
                 )
             });
+            let random = self.open_random();
             match Seg::open_landed(
                 &self.dir,
                 &old.name,
-                self.maps_random(),
+                random,
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 facts,
@@ -374,7 +375,9 @@ impl Maint {
     /// Taken at the controller's step, and only where the platform counts
     /// the page cache against a limit (`fill_bounded`, read with the
     /// model): elsewhere no room is known to stand unused, and the store
-    /// makes no call for it.
+    /// makes no call for it. Whether something was read from the device is
+    /// the whole process's count of faults, so a host whose own files fault
+    /// keeps the look going, at one read of the group's files a step.
     #[inline]
     pub(super) fn fill_look(&mut self) {
         if self.fill_bounded {
@@ -438,18 +441,12 @@ impl Maint {
             .iter()
             .map(|s| fill_form(s, raw_gate).map_or_else(|| s.file_bytes(), |z| z.file_bytes()))
             .sum();
-        // The pages are counted only where the answer rests on them: a walk
-        // of the store's pages in the kernel, not made where the cache
-        // holding all it could would not be enough.
+        // The pages are counted only where the answer rests on them, not
+        // where the cache holding all it could would not be enough, and
+        // over a sample of bounded length (`zselect::fill_ranges`): the
+        // kernel's count is a walk of the pages it is asked for.
         if room >= zselect::FILL_LEAST && most.saturating_add(room) >= total / 2 {
-            let held: u64 = self
-                .segs()
-                .iter()
-                .map(|s| match fill_form(s, raw_gate) {
-                    Some(z) => (z.pages_resident() * z.file_bytes() as f64) as u64,
-                    None => (s.file_resident() * s.file_bytes() as f64) as u64,
-                })
-                .sum();
+            let held = self.fill_held(total, raw_gate);
             if zselect::fill_begins(total, held, room) {
                 self.advise_set(ADVICE_FILL, true);
                 zfile::ZEvents::add(&self.shared.z.fills, 1);
@@ -457,6 +454,38 @@ impl Maint {
                 self.fill_wait = FILL_WAIT;
             }
         }
+    }
+
+    /// The bytes the page cache holds of the files the reads are answered
+    /// from, `total` of them laid end to end, by the share of a sample.
+    fn fill_held(&self, total: u64, raw_gate: bool) -> u64 {
+        let mut files = self.segs().iter().map(|s| {
+            let z = fill_form(s, raw_gate);
+            (s, z, z.map_or_else(|| s.file_bytes(), |z| z.file_bytes()))
+        });
+        let (mut file, mut base) = (files.next(), 0u64);
+        let (mut held, mut asked) = (0f64, 0u64);
+        for (mut at, end) in zselect::fill_ranges(total) {
+            while let Some((s, z, len)) = file.filter(|_| at < end) {
+                if at >= base + len {
+                    base += len;
+                    file = files.next();
+                    continue;
+                }
+                let n = end.min(base + len) - at;
+                let share = match z {
+                    Some(z) => z.resident_in(at - base, n as usize),
+                    None => s.file_resident(at - base, n as usize),
+                };
+                held += share * n as f64;
+                asked += n;
+                at += n;
+            }
+        }
+        if asked == 0 {
+            return 0;
+        }
+        (held / asked as f64 * total as f64) as u64
     }
 
     /// Whether a merge or a seal is in flight, as the selector takes it

@@ -5111,6 +5111,41 @@ fn check_long_scan(db: &Db) {
     assert!(n >= 20_000);
 }
 
+/// A phase that changes between a segment's open by the segment work and
+/// its publish reaches the segment: the change walked a state without it,
+/// and the publish holds what it opened to the phase as it then stands,
+/// either way round.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_segment_opened_as_the_phase_changes_is_advised_by_the_phase_it_is_published_in() {
+    let dir = scratch("advice-at-open");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    let mut db = Db::create(
+        &dir,
+        forced_files(|o| {
+            o.zpages = ZPages::Off;
+            o.partition_bytes = Some(160 << 10);
+            o.zpages_inject = Some(inject.clone());
+        }),
+    )
+    .unwrap();
+    for turn in 0..4 {
+        let random = db.advice_random();
+        inject.switch_at_open();
+        ordered_load(&mut db, 3000, 0xAD73 + turn);
+        db.settle().unwrap();
+        assert_eq!(db.advice_random(), !random, "premise: switched at an open");
+        let segments = advised(&dir, ".sup");
+        assert!(segments.len() >= 2, "{segments:?}");
+        assert!(
+            segments.iter().all(|&r| r != random),
+            "turn {turn}: from random {random}: {segments:?}"
+        );
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_form_file_is_advised_random_whatever_mode_the_store_was_in_when_it_was_attached() {

@@ -2719,6 +2719,27 @@ pub fn fill_begins(total: u64, held: u64, room: u64) -> bool {
     takes >= FILL_LEAST && held.saturating_add(takes) >= total / 2
 }
 
+/// The ranges a fill's look counts the pages of, of `total` bytes of files
+/// laid end to end: all of it where that is little, else as many bytes in
+/// `FILL_RANGES` ranges spread evenly, so that a look at a large store asks
+/// for no more pages than one at a small one.
+pub fn fill_ranges(total: u64) -> impl Iterator<Item = (u64, u64)> {
+    let whole = total <= FILL_RANGES * FILL_RANGE;
+    let (n, len) = if whole {
+        (1, total)
+    } else {
+        (FILL_RANGES, FILL_RANGE)
+    };
+    (0..n).map(move |i| {
+        let at = (u128::from(total) * u128::from(i) / u128::from(n)) as u64;
+        (at, at + len)
+    })
+}
+
+/// How many ranges `fill_ranges` spreads, and the bytes of each.
+const FILL_RANGES: u64 = 64;
+const FILL_RANGE: u64 = 2 << 20;
+
 /// Whether a fill begun ends at `room`: what is read around from here on
 /// pushes out what the reads before it brought in.
 pub fn fill_ends(room: u64) -> bool {
@@ -3322,6 +3343,37 @@ mod tests {
             assert_eq!((b.anon, b.refaults, b.slack()), (0, None, None));
         }
         assert_eq!(Budget::stated(0).budget, 0);
+    }
+
+    /// The pages a look asks the kernel about are the store's while it is
+    /// small and never more than a hundred and twenty-eight mebibytes of
+    /// them, spread over the whole of it, in order and apart.
+    #[test]
+    fn a_fills_look_asks_for_a_bounded_number_of_pages() {
+        const MOST: u64 = 128 << 20;
+        for total in [
+            0,
+            1,
+            4096,
+            MOST - 1,
+            MOST,
+            MOST + 1,
+            1 << 30,
+            120 << 30,
+            1 << 50,
+        ] {
+            let ranges: Vec<(u64, u64)> = fill_ranges(total).collect();
+            let asked: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+            assert_eq!(asked, total.min(MOST), "{total}");
+            assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0), "{total}");
+            assert!(ranges.iter().all(|r| r.1 <= total), "{total}");
+            if total >= 1 << 30 {
+                assert_eq!(ranges.len(), 64, "{total}");
+                let gap = total / 64 + 1;
+                assert!(ranges.windows(2).all(|w| w[1].0 - w[0].0 <= gap), "{total}");
+                assert!(total - ranges[63].0 <= gap, "{total}");
+            }
+        }
     }
 
     /// A fill is begun for room worth it, by the files' own missing bytes

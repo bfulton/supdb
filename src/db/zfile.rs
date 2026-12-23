@@ -5749,9 +5749,12 @@ impl ZFile {
     /// body it holds, so a stride file's row and trailer count as region B
     /// and the trailer do.
     pub(super) fn pages_resident(&self) -> f64 {
-        self.map
-            .resident_share(0, self.map.len() as usize)
-            .unwrap_or(0.0)
+        self.resident_in(0, self.map.len() as usize)
+    }
+
+    /// `pages_resident` of `len` bytes at `at`.
+    pub(super) fn resident_in(&self, at: u64, len: usize) -> f64 {
+        self.map.resident_share(at, len).unwrap_or(0.0)
     }
 
     /// Heap bytes the form file keeps resident: the fence and the filter, and
@@ -10371,6 +10374,9 @@ pub struct ZInject {
     /// the drops (`ZInject::skip_drops`): a drop that takes nothing, as one
     /// over pages dirty, under writeback, locked or mapped leaves its range.
     pub drop_skips: AtomicU64,
+    /// Opens of the segment work's after each of which the store's phase is
+    /// switched, counted down by the opens (`ZInject::switch_at_open`).
+    pub open_switches: AtomicU64,
     /// Second drops of an ordered index whose count after is read as every
     /// page the cache held under writeback, counted down by the drops
     /// (`ZInject::redrop_busy`): the kernel's answer under another
@@ -10413,6 +10419,7 @@ impl Default for ZInject {
             late_ask_ms: AtomicU64::new(0),
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
+            open_switches: AtomicU64::new(0),
             redrop_busies: AtomicU64::new(0),
             room_limit: AtomicU64::new(0),
             room_others: AtomicU64::new(0),
@@ -10499,6 +10506,18 @@ impl ZInject {
     /// nothing leaves it.
     pub fn skip_drops(&self, drops: u64) {
         self.drop_skips.store(drops, Ordering::Release);
+    }
+
+    /// The next open of a segment by the segment work is given the advice
+    /// of the store's phase, and the phase then switched before the segment
+    /// is published, as a read of the other kind between the two does.
+    pub fn switch_at_open(&self) {
+        self.open_switches.store(1, Ordering::Release);
+    }
+
+    /// Whether this open is the one (`switch_at_open`).
+    pub(super) fn switches_at_open(&self) -> bool {
+        take_one(&self.open_switches)
     }
 
     /// The next `drops` second drops of an ordered index

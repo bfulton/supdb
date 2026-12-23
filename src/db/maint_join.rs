@@ -647,10 +647,11 @@ impl Maint {
         let mut merged = Vec::with_capacity(outputs.len() + kept.len());
         let mut kept_seqs = 0u64;
         for name in &outputs {
+            let random = self.open_random();
             let mut out = Seg::open(
                 &self.dir,
                 name,
-                self.maps_random(),
+                random,
                 self.opts.read_advice != ReadAdvice::Normal,
                 self.opts.segment.checksums,
                 // Verified whole at its landing, whatever the store does at

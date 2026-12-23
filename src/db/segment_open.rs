@@ -198,10 +198,10 @@ impl Seg {
         crate::bytes::Bytes::len(self.blob.for_zfile().source())
     }
 
-    /// The share of the segment's file a read would find in memory now
-    /// (`Bytes::resident_share`).
-    pub(super) fn file_resident(&self) -> f64 {
-        map_resident_share(self.blob.for_zfile().source())
+    /// The share of `len` bytes at `at` of the segment's file a read would
+    /// find in memory now (`Bytes::resident_share`).
+    pub(super) fn file_resident(&self, at: u64, len: usize) -> f64 {
+        crate::bytes::Bytes::resident_share(self.blob.for_zfile().source(), at, len).unwrap_or(0.0)
     }
 
     /// The share of the record region a read would find in memory now,
