@@ -761,6 +761,9 @@ pub(super) struct Shared {
     /// and not only not returned yet.
     #[cfg(test)]
     pub(super) finish_joining: std::sync::atomic::AtomicBool,
+    /// The same of a build of the segment work's own (`Maint::join_forms`).
+    #[cfg(test)]
+    pub(super) form_joining: std::sync::atomic::AtomicBool,
     /// A test's: a build at a merge's finish that has said it ended
     /// (`ZFinishEnd`) stays there, its thread not yet gone, while this is
     /// set: what the thread still holds past its word is then read.

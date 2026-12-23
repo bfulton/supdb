@@ -440,6 +440,187 @@ fn a_block_whose_piece_is_damaged_is_never_read_as_clean() {
     }
 }
 
+/// The bytes of `v`, a value no compression shrinks, in the segment
+/// `name`, one of them flipped until it is given back.
+struct Flipped {
+    f: std::fs::File,
+    at: u64,
+    was: u8,
+}
+
+impl Flipped {
+    fn of(d: &Path, name: &str, v: &[u8]) -> Flipped {
+        let path = d.join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        let at = bytes
+            .windows(v.len())
+            .position(|w| w == v)
+            .expect("the value as it was written");
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let it = Flipped {
+            f,
+            at: at as u64 + 8,
+            was: bytes[at + 8],
+        };
+        it.write(it.was ^ 1);
+        it
+    }
+
+    fn write(&self, b: u8) {
+        use std::os::unix::fs::FileExt;
+        self.f.write_all_at(&[b], self.at).unwrap();
+    }
+}
+
+/// A store of two thousand keys in partitions, and the rank its first
+/// partition's third block begins at: with `ahead` a builder ahead for it,
+/// of any size, and the upkeep on the writer, and otherwise no builder and
+/// the upkeep on its thread, whose fill makes a form of four keys dense.
+fn blocks_of_a_partition(d: &Path, model: &mut Model, ahead: bool) -> (Db, u32) {
+    let o = Options {
+        l0_trigger: 100,
+        upkeep: if ahead {
+            Upkeep::Inline
+        } else {
+            Upkeep::Background(1)
+        },
+        scan_cache_ahead: ahead,
+        scan_cache_ahead_min_blocks: 0,
+        ahead_in_core_scans_div: 0,
+        // A value a block, so that one is damaged alone.
+        segment: SegmentOptions {
+            block_size: 1024,
+            ..SegmentOptions::default()
+        },
+        ..opts()
+    };
+    let mut db = Db::create(d, o).unwrap();
+    write(&mut db, model, 0..2000, 0);
+    db.flush().unwrap();
+    let lo = 2 * CACHE_BLOCK as u32;
+    let _op = db.op();
+    let keys = db.segs()[0].blob.keys();
+    assert!(keys > 3 * CACHE_BLOCK, "premise: {keys} keys");
+    assert_eq!(db.segs()[0].raw().key_at(lo as usize), Some(&key(lo)[..]));
+    drop(_op);
+    (db, lo)
+}
+
+/// The rows `r` gives of the `n` keys from `from`, against the model's.
+fn scans_as(r: &Reader, model: &Model, from: u32, n: usize, what: &str) {
+    let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    r.scan(&key(from), n, |k, v| got.push((k.to_vec(), v.to_vec())))
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    let want: Vec<(Vec<u8>, Vec<u8>)> = model
+        .range(key(from)..)
+        .flat_map(|(k, vs)| vs.iter().map(move |v| (k.clone(), v.clone())))
+        .take(got.len())
+        .collect();
+    assert!(got.len() >= n && got == want, "{what}: {} rows", got.len());
+}
+
+/// A sparse form over a damaged value it never read, grown dense: the copy
+/// that would replace it reads the value, and cannot be made. The forms are
+/// not called whole over the block, and its rows ahead of the damage read.
+#[test]
+fn a_form_that_cannot_be_made_dense_leaves_no_block_called_clean() {
+    let d = scratch("dense");
+    let mut model = Model::new();
+    let (mut db, lo) = blocks_of_a_partition(&d, &mut model, false);
+    let bad = lo + CACHE_BLOCK as u32 - 1;
+    let _flipped = Flipped::of(&d, &live(&db)[0], &value(bad, 0));
+    let h = db.reader().unwrap();
+    // Every write here replaces, so that none reads what it is over.
+    let mut put = |db: &mut Db, keys: &[u32]| {
+        for &k in keys {
+            db.put(&key(k), b"later");
+            model.insert(key(k), vec![b"later".to_vec()]);
+        }
+        db.commit().unwrap();
+        model.clone()
+    };
+    let m = put(&mut db, &[lo, lo + 1]);
+    scans_as(&db, &m, lo, 4, "the writer, a sparse form");
+    let m = put(&mut db, &[lo + 2]);
+    let unmade = |db: &Db| db.shared.forms_not_made.load(AtomicOrdering::Relaxed);
+    assert_eq!(unmade(&db), 0, "premise: no read of the damage");
+    scans_as(&h, &m, lo, 4, "a handle, a sparse form");
+    scans_as(&db, &m, lo, 4, "the writer again");
+    // Past four keys, and a key in a block with no form, for which the
+    // fill walks the tables and meets the other.
+    put(&mut db, &[0, lo + 3, lo + 4, lo + 5, lo + 6]);
+    let _op = db.op();
+    crate::bytes::wait_for("the forms at the last commit", || {
+        db.state().forms_at.load(AtomicOrdering::Acquire) == db.mem().committed_log()
+    });
+    drop(_op);
+    assert!(unmade(&db) > 0, "premise: a dense form over the damage");
+    // The claim itself: the block carries a mark that has a reader build
+    // its own (`publish_marker`), so no scan here tells it from a true one.
+    let _op = db.op();
+    assert!(
+        !db.state().forms_complete.load(AtomicOrdering::Acquire),
+        "the forms are called whole over a block that has none"
+    );
+    drop(_op);
+    // The rows ahead of the damage read, with every write.
+    scans_as(&h, &model, lo, 16, "a handle, no form");
+    scans_as(&db, &model, lo, 16, "the writer, no form");
+    scans_as(&h, &model, 0, 16, "a block beside");
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A form of the builder ahead's, installed with a write since that cannot
+/// be spliced into it, the value under the write unreadable at that moment:
+/// it is not kept without the write.
+#[test]
+fn a_form_built_ahead_that_a_write_cannot_be_spliced_into_is_not_kept() {
+    let d = scratch("splice");
+    let mut model = Model::new();
+    let (mut db, lo) = blocks_of_a_partition(&d, &mut model, true);
+    db.put(&key(lo), b"later");
+    model.insert(key(lo), vec![b"later".to_vec()]);
+    db.commit().unwrap();
+    {
+        let _op = db.op();
+        db.start_ahead();
+        let fs = db.fs();
+        let ahead = fs.ahead.borrow();
+        let a = ahead.as_ref().expect("premise: a builder ahead");
+        crate::bytes::wait_for("the builder's form", || {
+            a.posted.load(AtomicOrdering::Acquire)
+        });
+    }
+    let bad = lo + CACHE_BLOCK as u32 / 2;
+    let flipped = Flipped::of(&d, &live(&db)[0], &value(bad, 0));
+    let count = |db: &Db| {
+        (
+            db.shared.forms_events[3].load(AtomicOrdering::Relaxed),
+            db.shared.forms_not_made.load(AtomicOrdering::Relaxed),
+        )
+    };
+    assert_eq!(count(&db), (0, 0), "premise: nothing installed");
+    db.append(&key(bad), b"since");
+    model.get_mut(&key(bad)).unwrap().push(b"since".to_vec());
+    db.commit().unwrap();
+    // Installed by the commit or by the scan.
+    let _ = db.scan(&key(lo), 1, |_, _| ());
+    let (installed, unmade) = count(&db);
+    assert!(
+        installed == 1 && unmade > 0,
+        "premise: {installed} installed, {unmade} not made"
+    );
+    flipped.write(flipped.was);
+    let h = db.reader().unwrap();
+    scans_as(&db, &model, lo, CACHE_BLOCK, "the writer");
+    scans_as(&h, &model, lo, CACHE_BLOCK, "a handle");
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Two pieces over one partition, their merge held before its landing,
 /// and an output taken from its name: what the landing opens is not
 /// there.

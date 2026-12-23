@@ -1027,6 +1027,10 @@ impl Maint {
             .flatten()
         {
             b.cancel.store(true, AtomicOrdering::Release);
+            #[cfg(test)]
+            self.shared
+                .form_joining
+                .store(true, AtomicOrdering::Release);
             b.job.join();
         }
         if let Some(s) = self.z_sampling.take() {

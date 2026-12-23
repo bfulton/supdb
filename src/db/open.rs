@@ -553,6 +553,8 @@ impl Db {
                 #[cfg(test)]
                 finish_joining: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
+                form_joining: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
                 finish_end_pause: std::sync::atomic::AtomicBool::new(false),
                 z_finish_names: std::sync::Mutex::new(Vec::new()),
                 z_finish_coded: std::sync::Mutex::new(Vec::new()),
@@ -2529,6 +2531,8 @@ impl Db {
             panics: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             finish_joining: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            form_joining: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             finish_end_pause: std::sync::atomic::AtomicBool::new(false),
             z_finish_names: std::sync::Mutex::new(Vec::new()),

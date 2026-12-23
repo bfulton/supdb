@@ -3125,13 +3125,14 @@ impl Reader {
                         Cached::Block(copied)
                     } else {
                         self.shared.forms_events[5].fetch_add(1, AtomicOrdering::Relaxed);
+                        // Past the wide bound, where the block's own bytes
+                        // are not read: no damage of the block's to pass by.
                         match ctx.materialize(src, None, table, b, unsealed) {
                             Ok(form) => form,
-                            Err(e) if self.block_not_made(table, b, &e) => {
-                                whole = false;
-                                continue;
+                            Err(e) => {
+                                self.form_not_made(&e);
+                                return false;
                             }
-                            Err(_) => return false,
                         }
                     };
                     stamp.build_ns += t_build.elapsed().as_nanos() as u64;
