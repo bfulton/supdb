@@ -1451,7 +1451,7 @@ impl Reader {
     #[inline]
     pub(super) fn forms_off_scan(&self, from: &[u8]) -> bool {
         // The writer's own scans alone, and only while no handle the
-        // caller holds is live: the forms are published for the handles,
+        // caller holds is live: the forms are published for those that scan,
         // whose reads of one block across threads are a reuse no handle's
         // own starts show (the threaded scans beside the mixes read 0.85x
         // with every handle keeping none). The test is in the scan and
@@ -1667,6 +1667,15 @@ impl Reader {
             .fetch_add(self.walked.take(), AtomicOrdering::Relaxed);
     }
 
+    /// This handle's first scan: one the forms are published for from here.
+    pub(super) fn note_scanner(&self) {
+        if self.counted && !self.scanned.replace(true) {
+            self.shared
+                .scan_handles
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
     /// A scan said to the regimes that follow scans, as the block path
     /// says it (`scan_blocks`): once a commit for a handle, at every scan
     /// for the writer.
@@ -1679,6 +1688,7 @@ impl Reader {
         if self.slot.is_none() || self.signalled.replace(now) != now {
             st.scans.fetch_add(1, AtomicOrdering::Relaxed);
             self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+            self.note_scanner();
             if self.counted {
                 st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
             }
@@ -1691,6 +1701,7 @@ impl Reader {
             if self.signalled.replace(now) == now {
                 return;
             }
+            self.note_scanner();
         }
         self.shared
             .scans_merged
@@ -1759,13 +1770,16 @@ impl Reader {
     }
 
     /// Whether the forms are published now: always when `force`d, else
-    /// only for a handle the caller holds. A publish is an `Arc` clone of
-    /// the writer's own form, so every patch after it copies the block
-    /// first; with no handle live the writer settles and leaves the forms
-    /// dirty, and a claim files the backlog and publishes every dirty
-    /// form.
+    /// only for a handle that has scanned and that the caller holds: the
+    /// forms are there for scans, and one nobody scans is published for
+    /// nobody, as it is kept for nobody (`Db::unscanned_look`). A publish
+    /// is an `Arc` clone of the writer's own form, so every patch after it
+    /// copies the block first: for handles that only get, a rewrite would
+    /// copy a block a write. With no handle that scans the writer settles
+    /// and leaves the forms dirty, and a claim files the backlog and
+    /// publishes every dirty form, for the scan the handle may be for.
     pub(super) fn publishing(&self, force: bool) -> bool {
-        force || self.shared.live_handles.load(AtomicOrdering::Relaxed) > 0
+        force || self.shared.scan_handles.load(AtomicOrdering::Relaxed) > 0
     }
 
     /// Every block this handle built or patched since the

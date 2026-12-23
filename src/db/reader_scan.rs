@@ -176,6 +176,7 @@ impl Reader {
             if signal {
                 st.scans.fetch_add(1, AtomicOrdering::Relaxed);
                 self.shared.scans_life.fetch_add(1, AtomicOrdering::Relaxed);
+                self.note_scanner();
                 if self.counted {
                     st.reader_scans.fetch_add(1, AtomicOrdering::Relaxed);
                 }

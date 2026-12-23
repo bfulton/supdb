@@ -992,6 +992,7 @@ impl Reader {
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
             signalled: std::cell::Cell::new((0, usize::MAX)),
+            scanned: std::cell::Cell::new(false),
             walked: std::cell::Cell::new(0),
             mode_note: ModeNote::default(),
             log_bound: std::cell::Cell::new(usize::MAX),
@@ -1532,11 +1533,6 @@ impl Db {
     /// that comes first leaves what is owed, and the next look asks again.
     /// A stretch with no read at all keeps them: a burst's scans come after
     /// it. Read at a commit's hand-over, of the waits before it.
-    ///
-    /// A handle the caller holds is what the forms are published for, and a
-    /// published form is copied at the next write into its block; a handle
-    /// that only gets made a rewrite copy a block a write, which held the
-    /// writer for three quarters of its time at three million keys.
     pub(super) fn unscanned_look(&mut self, keys: usize) -> bool {
         let (r, u) = (&self.r, &mut self.unscanned);
         let sh = &r.shared;
@@ -1585,8 +1581,8 @@ impl Db {
     /// commit while it has it, and woken for a batch worth waking it for;
     /// and what the commit does after its barrier decided: see `Hand`.
     pub(super) fn hand_over_upkeep(&mut self, syncs: bool) {
-        // A handle the caller holds is what the forms are published for:
-        // the writer that gave its forms up takes them back at its next
+        // A handle that keeps block tables may scan the forms the writer
+        // publishes: the writer that gave its forms up takes them back at its next
         // commit, as it would at its next scan, since it may make none
         // while the handles read (`Options::scan_forms_off_unreused`).
         if self.forms_off_now.get()
@@ -2821,8 +2817,56 @@ mod unscanned_tests {
         assert_eq!(sums(3, 10, 5), 5);
     }
 
-    /// Both terms at their edges: the wait against the building of every
-    /// block's form, and against the writer's own time.
+    /// What the look for forms nobody scans does with its state: an ask that
+    /// stands is not made again, a walk the writer's own scans have not said is
+    /// said first, and with nothing owed the time and the reads begin anew.
+    #[test]
+    fn a_look_asks_once_and_begins_anew_with_nothing_owed() {
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-unscanned-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(
+            &d,
+            Options {
+                publish_in_background: false,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let asks = |db: &Db| db.shared.abandons_unscanned.load(AtomicOrdering::Relaxed);
+        let op = db.op();
+        let at = db.shared.scans_all();
+        db.unscanned.asked = Some(at);
+        db.shared.outran_at.store(at + 1, AtomicOrdering::Release);
+        assert!(db.unscanned_look(5_000), "the ask stands");
+        assert_eq!((db.unscanned.asked, asks(&db)), (Some(at), 0));
+
+        db.unscanned = Unscanned::default();
+        db.r.walked.set(3);
+        let said = db.shared.blocks_walked.load(AtomicOrdering::Relaxed);
+        assert!(!db.unscanned_look(5_000));
+        let now = db.shared.blocks_walked.load(AtomicOrdering::Relaxed);
+        assert_eq!((now - said, db.r.walked.get()), (3, 0));
+
+        db.unscanned.since = Some((std::time::Instant::now(), Default::default()));
+        db.unscanned.points = u64::MAX;
+        assert!(!db.unscanned_look(5_000));
+        assert!(db.unscanned.since.is_none());
+        assert_eq!(db.unscanned.points, 0, "no point read yet");
+        drop(op);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The waits outgrow what is paid at twice it, and none outgrow none.
+    #[test]
+    fn waits_outgrow_what_the_scans_pay_at_twice_it() {
+        assert!(!outgrown((0, 0)));
+        assert!(outgrown((1, 0)));
+        assert!(outgrown((100, 50)));
+        assert!(!outgrown((100, 51)));
+    }
+
     #[test]
     fn a_rest_is_no_part_of_the_time_around_it() {
         let ms = std::time::Duration::from_millis;

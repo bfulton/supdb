@@ -86,3 +86,64 @@ fn a_refill_counts_the_refaults_from_where_it_begins() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The forms are published for a handle once it has scanned, and while it
+/// is held: a handle that only gets leaves them the writer's own, which a
+/// write patches without a copy.
+#[test]
+fn forms_are_published_for_the_handles_that_scan() {
+    let (d, mut db) = store("scanners");
+    let key = |i: u32| i.to_be_bytes();
+    let scanners = |db: &Db| db.shared.scan_handles.load(AtomicOrdering::Relaxed);
+    let r = db.reader().unwrap();
+    db.scan(b"", usize::MAX, |_, _| ()).unwrap();
+    // Whether a commit's write into a block left it for a publish to come.
+    let left = |db: &mut Db| {
+        db.put(&key(7), b"w");
+        db.commit().unwrap();
+        db.settle().unwrap();
+        db.fs().dirty_any.get()
+    };
+    r.read_all(&key(7), |_| ()).unwrap();
+    assert!(left(&mut db), "a handle that gets");
+    assert_eq!(scanners(&db), 0);
+    let mut seen = 0;
+    r.scan(&key(7), 2, |_, v| seen += usize::from(v == b"w"))
+        .unwrap();
+    assert_eq!(seen, 1, "the write, which nothing published");
+    r.scan(&key(7), 2, |_, _| ()).unwrap();
+    assert_eq!(scanners(&db), 1, "one handle, counted once");
+    assert!(!left(&mut db), "a handle that scans");
+    let _gets = db.reader().unwrap();
+    drop(r);
+    assert_eq!(scanners(&db), 0);
+    assert!(left(&mut db), "and none once it is dropped");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What was waited on faults is the point reads' to charge the cache with
+/// only where point reads faulted: a scan's own is its own.
+#[test]
+fn faults_of_scans_alone_are_not_charged_to_the_cache() {
+    let (d, mut db) = store("scans-fault");
+    db.with_maint(|m| {
+        let now = std::time::Duration::from_secs(100);
+        let owed = |m: &Maint| m.shared.fault_ns.load(AtomicOrdering::Relaxed);
+        m.z_misfit_caches = true;
+        m.z_kept = (u64::MAX, now);
+        let mut census = zselect::Census::default();
+        census.scans.faults = 9;
+        m.z_census_last.cwait += 500;
+        assert!(!m.z_faults_are_the_caches(&census, now));
+        assert_eq!(owed(m), 0);
+        census.reads.faults = 1;
+        m.z_census_last.cwait += 700;
+        assert!(m.z_faults_are_the_caches(&census, now));
+        assert_eq!(owed(m), 700);
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}

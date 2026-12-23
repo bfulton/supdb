@@ -493,12 +493,12 @@ The threads of a store:
 - **seal threads**, one a seal in flight;
 - the **segment work**, which installs seals in order, starts merges, each
   on a thread of its own, and writes manifests;
-- the **upkeep thread**, which keeps the block cache current. That work is
-  the writer's, lent: one atomic word says who holds it, and the writer
-  never takes a lock the upkeep thread holds. The forms are
-  given up until the next scan where writer and point reads have waited
-  for them longer, less what scans used, than a rebuild takes,
-  and for an eighth of the time or on faults alone;
+- the **upkeep thread**, which keeps the block cache current, work lent by
+  the writer: one atomic word says who holds it, and the writer never takes
+  a lock that thread holds. Its forms go to handles that scan, given up
+  until a scan where writer and point reads have waited for them longer,
+  less what scans used, than a rebuild takes, for an eighth of the time or
+  on faults alone;
 - the **manifest thread**, which syncs the slots;
 - a segment writer's **helper**, which syncs a file in slices as it is
   written;

@@ -145,6 +145,8 @@ pub struct Reader {
     /// The commit -- generation and committed log length -- this handle
     /// last signalled a scan at, so it signals once per commit.
     pub(super) signalled: std::cell::Cell<(u64, usize)>,
+    /// Whether this handle is counted in `Shared::scan_handles`.
+    pub(super) scanned: std::cell::Cell<bool>,
     /// The blocks this handle's scans have walked and not yet added to the
     /// store's count (`Shared::blocks_walked`).
     pub(super) walked: std::cell::Cell<u64>,
@@ -2024,6 +2026,11 @@ impl Drop for Reader {
                     .writes_departed
                     .fetch_add(mine, AtomicOrdering::Relaxed);
                 w.retain(|&s| s != slot);
+            }
+            if self.scanned.get() {
+                self.shared
+                    .scan_handles
+                    .fetch_sub(1, AtomicOrdering::Relaxed);
             }
             if self.counted {
                 // A release: a writer that overwrites in place once the
