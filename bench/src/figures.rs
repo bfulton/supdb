@@ -439,8 +439,9 @@ const OVERVIEW: [(&str, &str, &str); 8] = [
 
 /// Small multiples of the durable engines over the ladder, from the newest
 /// row of the suite's shape that holds every panel for every arm over the
-/// scale's whole ladder, into `LATEST`: one panel a workload, one machine,
-/// one sitting. Nothing where no row holds it.
+/// scale's whole ladder, into `LATEST`, and from the newest such row of ids
+/// into `LATEST_IDS`: one panel a workload, one machine, one sitting.
+/// Nothing where no row holds it.
 fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rendered>> {
     let Ok(rd) = std::fs::read_dir(runs.join(scale.as_str())) else {
         return Ok(Vec::new());
@@ -452,24 +453,40 @@ fn render_overview(runs: &Path, scale: Scale, out: &Path) -> io::Result<Vec<Rend
         .collect();
     // A row's file is named by when it was measured.
     files.sort();
+    let mut rendered: Vec<Rendered> = Vec::new();
+    let mut wanted = vec![LATEST, LATEST_IDS];
     for p in files.iter().rev() {
+        if wanted.is_empty() {
+            break;
+        }
         let row = Row::read(p)?;
-        if !row.suite_shape() {
+        let dir = if row.suite_shape() {
+            LATEST
+        } else if row.keys == crate::workload::KeyShape::Ids
+            && row.value_size == VALUE_SIZE
+            && row.compress == crate::run::COMPRESS
+        {
+            LATEST_IDS
+        } else {
+            continue;
+        };
+        if !wanted.contains(&dir) {
             continue;
         }
         let Some(svg) = overview(&row) else { continue };
-        let to = out.join(LATEST);
+        wanted.retain(|w| *w != dir);
+        let to = out.join(dir);
         std::fs::create_dir_all(&to)?;
         let path = to.join(format!("{}-{OVERVIEW_FIGURE}.svg", scale.as_str()));
         std::fs::write(&path, svg)?;
-        return Ok(vec![Rendered {
+        rendered.push(Rendered {
             path,
             title: OVERVIEW_FIGURE.into(),
             guarantee: Guarantee::Durable,
             utc: row.utc,
-        }]);
+        });
     }
-    Ok(Vec::new())
+    Ok(rendered)
 }
 
 /// The overview of one row, or `None` where a panel lacks an arm or a rung
@@ -2512,6 +2529,41 @@ mod tests {
                 "{workload} without a rung of one engine"
             );
         }
+        // The newest whole row of each shape of key has its overview, at one
+        // name in the copies' two directories; a row that wants a rung, or
+        // of other values, takes neither's place.
+        let root =
+            std::env::temp_dir().join(format!("supdb-next-figoverview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runs = root.join("runs");
+        let ids = crate::workload::KeyShape::Ids;
+        let put = |utc: &str, keys, value_size, leave| {
+            let mut r = whole(leave);
+            (r.utc, r.keys, r.value_size) = (utc.to_string(), keys, value_size);
+            r.write(&runs).unwrap();
+        };
+        let v = crate::run::VALUE_SIZE;
+        let lacks = Some(("load", "lmdb", 30_000));
+        put("20260101T000000Z", Default::default(), v, None);
+        put("20260102T000000Z", ids, v, None);
+        put("20260103T000000Z", ids, v, lacks);
+        put("20260104T000000Z", ids, 1024, None);
+        put("20260105T000000Z", Default::default(), v, lacks);
+        let drawn = render_overview(&runs, Scale::Quick, &root.join("figs")).unwrap();
+        let mut at: Vec<(PathBuf, &str)> =
+            drawn.iter().map(|r| (r.path.clone(), &r.utc[..])).collect();
+        at.sort();
+        let name = "quick-overview.svg";
+        let to = |dir: &str| root.join("figs").join(dir).join(name);
+        assert_eq!(
+            at,
+            [
+                (to(LATEST), "20260101T000000Z"),
+                (to(LATEST_IDS), "20260102T000000Z")
+            ]
+        );
+        assert!(at.iter().all(|(p, _)| p.exists()));
+        let _ = std::fs::remove_dir_all(&root);
         // One curve of the engine's a guarantee.
         let drawn: Vec<&str> = crate::engines::ARMS_EVERYWHERE
             .into_iter()

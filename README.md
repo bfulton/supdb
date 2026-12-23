@@ -48,7 +48,7 @@ Supdb files can be up to 2.2x the size of input data, while LMDB's are up to 1.1
 
 <!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
 
-The benchmark suite runs loads, point reads, scans, the six [YCSB](https://github.com/brianfrankcooper/YCSB) mixes, and crash recovery. Workloads range from 10K to 10M keys and run both in memory and out of core. All engines run in one process, interleaved, with durability matched. A cell is one measurement of one workload at one size against one competitor. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
+The benchmark suite runs loads, point reads, scans, the six [YCSB](https://github.com/brianfrankcooper/YCSB) mixes, and crash recovery. Workloads range from 10K to 10M keys and run both in memory and out of core. Keys are 16 bytes and values 100, on a machine of four cores. The keys above are consecutive numbers, whose values Supdb can place by arithmetic; [random ids](docs/figures/full/latest-ids/full-overview.svg), whose values it cannot, are run beside them. All engines run in one process, interleaved, with durability matched. A cell is one measurement of one workload at one size against one competitor. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
 
 ## How it selects
 

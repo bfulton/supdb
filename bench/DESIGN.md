@@ -102,7 +102,8 @@ of its own.
 What an engine can make of a key is part of what is measured. Supdb reads a
 value by arithmetic where a partition's keys are a run of numbers, and
 cannot where they are ids, so every figure of numbered keys has its figure
-of ids beside it (`latest/` and `latest-ids/`).
+of ids beside it (`latest/` and `latest-ids/`), drawn wherever a row of ids
+is banked at the scale.
 
 A row of another value length is a series of its own too (`--value-size
 1024`). At 100 bytes every supdb value lies inline in its index record
@@ -954,6 +955,11 @@ from the newest full row that holds every rung for each of them, so that it
 is of one machine and one sitting:
 
 ![Supdb, LMDB and RocksDB over the ladder, every commit durable](../docs/figures/full/latest/full-overview.svg)
+
+The same panels over random ids, from the newest such row of theirs, drawn
+into `latest-ids/`:
+
+![Supdb, LMDB and RocksDB over the ladder of random ids, every commit durable](../docs/figures/full/latest-ids/full-overview.svg)
 
 One figure is drawn across rows rather than from one: a bounded point
 read against the store's records over its bound
