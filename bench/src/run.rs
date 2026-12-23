@@ -173,6 +173,12 @@ pub fn append_phase(workload: &str) -> String {
     format!("{workload}-append")
 }
 
+/// The phase a workload's reads are timed one by one under, apart from the
+/// pass that gives their rate: `READ_LATENCY`'s name for any workload.
+pub fn latency_phase(workload: &str) -> String {
+    format!("{workload}-latency")
+}
+
 /// The cell holding the seconds of the window a rate cell was taken over,
 /// as (workload, quantity), or none for a quantity that is no pass's rate.
 /// A rate is `<base>_per_s` under a suffix or none, and its seconds are
@@ -641,6 +647,23 @@ pub fn more_ops(made: u64, secs: f64, min: f64) -> u64 {
     (half.ceil() as u64).clamp(1, 1 << 40)
 }
 
+/// The clock a timed pass reads around its operations, counted a thread in
+/// this library's tests: a pass whose cell is a rate reads it at its ends
+/// and never beside an operation, where the clock's own cost would be in
+/// the rate.
+#[inline(always)]
+pub(crate) fn now() -> Instant {
+    #[cfg(test)]
+    CLOCK_READS.with(|c| c.set(c.get() + 1));
+    Instant::now()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has read the clock through `now`.
+    pub(crate) static CLOCK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A timed pass's operations from `start`: `count` of them, and then, while
 /// it has lasted less than `min` seconds, more of the same until it has.
 /// `step(from, n)` makes operations `from..from + n`, drawing on from where
@@ -888,6 +911,17 @@ pub(crate) fn threaded_workloads() -> Vec<String> {
 /// The seeds the read and scan passes draw their keys with, named once
 /// since `replay_row` draws the same keys for a model of a store.
 const READ_SEED: u64 = 7;
+/// The draws of the pass that times each read (`read_latency_w`).
+const READ_LATENCY_SEED: u64 = 0x7A11;
+/// The workload a point read's latency is under, apart from the rate's.
+pub const READ_LATENCY: &str = "read-latency";
+/// The reads a latency pass times at most, unless they fall short of the
+/// minimum: ten thousand samples past the p99.
+pub(crate) const LATENCY_READS: u64 = 1_000_000;
+/// The suffix of a rate one thread took with no clock read between its
+/// operations: a rate under no suffix on the same workload is a banked
+/// row's, whose window held two reads of the clock an operation.
+pub const ONE_THREAD: &str = "_1t";
 const SCAN_SEED: u64 = 11;
 const READ_THREADED_SEED: u64 = 0x7EAD;
 const SCAN_THREADED_SEED: u64 = 0x5CA0;
@@ -1999,8 +2033,16 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
     ] {
         if let Some(m) = m {
             s.push(w, sz, arm, g, ("ops_per_s", "values/s"), m.appends_s);
-            s.push(w, sz, arm, g, ("reads_per_s", "keys/s"), m.reads_s);
-            s.push(w, sz, arm, g, ("p99_us", "µs"), m.read_p99_us);
+            let q = threaded_quantity("reads_per_s", 1);
+            s.push(w, sz, arm, g, (q.as_str(), "keys/s"), m.reads_s);
+            s.push(
+                &latency_phase(w),
+                sz,
+                arm,
+                g,
+                ("p99_us", "µs"),
+                m.read_p99_us,
+            );
         }
     }
     if let Some((l, b)) = one.sst_levels {
@@ -2070,8 +2112,16 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
         ("device_bytes_per_byte", "B/B"),
         one.shuffled_bpb,
     );
-    s.push("read", sz, arm, g, ("reads_per_s", "reads/s"), one.reads_s);
-    s.push("read", sz, arm, g, ("p99_us", "µs"), one.p99_us);
+    let one_thread = threaded_quantity("reads_per_s", 1);
+    s.push(
+        "read",
+        sz,
+        arm,
+        g,
+        (one_thread.as_str(), "reads/s"),
+        one.reads_s,
+    );
+    s.push(READ_LATENCY, sz, arm, g, ("p99_us", "µs"), one.p99_us);
     s.push(
         "scan",
         sz,
@@ -3216,8 +3266,8 @@ impl OnePass {
                 "load-shuffled device_bytes_per_byte".into(),
                 self.shuffled_bpb,
             ),
-            ("read reads_per_s".into(), self.reads_s),
-            ("read p99_us".into(), self.p99_us),
+            ("read reads_per_s_1t".into(), self.reads_s),
+            (format!("{READ_LATENCY} p99_us"), self.p99_us),
             ("scan entries_per_s".into(), self.scan_entries_s),
             (format!("{COLD_WORKLOAD} reads_per_s"), self.read_cold_s),
         ];
@@ -3297,8 +3347,8 @@ impl OnePass {
         ] {
             if let Some(m) = m {
                 v.push((format!("{w} ops_per_s"), m.appends_s));
-                v.push((format!("{w} reads_per_s"), m.reads_s));
-                v.push((format!("{w} p99_us"), m.read_p99_us));
+                v.push((format!("{w} reads_per_s_1t"), m.reads_s));
+                v.push((format!("{} p99_us", latency_phase(w)), m.read_p99_us));
             }
         }
         for (pct, x) in &self.scan_lag {
@@ -3881,12 +3931,14 @@ fn zpages_refusal(arm: &str, size: u64, stage: ZStage, z: Option<ZState>) -> Res
     }
 }
 
-/// The single-threaded point reads of a pass: `reads` of them and on to
-/// the minimum (`stretch`), each over a key drawn uniformly from the
-/// loaded set and timed into `h`, the phase counted around, and the reads
-/// made and their seconds returned. Then the question whether a forced arm
-/// read through its form, asked here and not left to the row: reads that
-/// went to the raw form post its throughput under the form's name.
+/// The single-threaded point reads of a pass, for their rate: `reads` of
+/// them and on to the minimum (`stretch`), each over a key drawn uniformly
+/// from the loaded set, with no clock read between them, the phase counted
+/// around, and the reads made and their seconds returned. How long a read
+/// takes is a pass of its own (`read_latency_w`). Then the question whether
+/// a forced arm read through its form, asked here and not left to the row:
+/// reads that went to the raw form post its throughput under the form's
+/// name.
 #[allow(clippy::too_many_arguments)]
 fn read_phase_w<const N: usize>(
     e: &mut dyn Engine,
@@ -3895,33 +3947,81 @@ fn read_phase_w<const N: usize>(
     km: &KeyMap,
     reads: u64,
     min: f64,
-    h: &mut Hist,
     counting: &mut Counting<'_>,
 ) -> Result<(u64, f64), String> {
     let mut kb = [0u8; N];
     let mut g = KeyGen::new(KeyDist::Uniform, size, READ_SEED);
     let c0 = counting.begin();
-    let tail = std::env::var_os("SUPDB_READ_TAIL").is_some();
-    let u0 = if tail { thread_usage() } else { [0; 4] };
     phase_mark(arm, "read", "start");
-    let t = Instant::now();
+    let t = now();
     let reads = stretch(t, reads, min, |_, n| {
         for _ in 0..n {
             km.key_into(g.next(), &mut kb);
-            let t1 = Instant::now();
+            e.get(&kb)?;
+        }
+        Ok(())
+    })?;
+    let read_s = t.elapsed().as_secs_f64();
+    phase_mark(arm, "read", "end");
+    counting.end(c0, "read", ONE_THREAD, None, reads, read_s);
+    zpages_refusal(arm, size, ZStage::Read, e.zpages_state())?;
+    Ok((reads, read_s))
+}
+
+/// `read_phase_w` at the keys' width, chosen once.
+#[allow(clippy::too_many_arguments)]
+fn read_phase(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    km: &KeyMap,
+    reads: u64,
+    min: f64,
+    counting: &mut Counting<'_>,
+) -> Result<(u64, f64), String> {
+    by_width!(
+        km.width(),
+        read_phase_w::<N>(e, arm, size, km, reads, min, counting)
+    )
+}
+
+/// How long a point read takes, over the store the rate's pass read: the
+/// rate's reads again, `LATENCY_READS` of them at most and on to the
+/// minimum, over keys of its own draw and with the clock read on either
+/// side of each. Its p99 in microseconds, the clock's own cost in it.
+#[allow(clippy::too_many_arguments)]
+fn read_latency_w<const N: usize>(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    km: &KeyMap,
+    reads: u64,
+    min: f64,
+    counting: &mut Counting<'_>,
+) -> Result<f64, String> {
+    let mut kb = [0u8; N];
+    let mut g = KeyGen::new(KeyDist::Uniform, size, READ_LATENCY_SEED);
+    let mut h = Hist::new();
+    let c0 = counting.begin();
+    let tail = std::env::var_os("SUPDB_READ_TAIL").is_some();
+    let u0 = if tail { thread_usage() } else { [0; 4] };
+    phase_mark(arm, READ_LATENCY, "start");
+    let t = now();
+    let reads = stretch(t, reads.min(LATENCY_READS), min, |_, n| {
+        for _ in 0..n {
+            km.key_into(g.next(), &mut kb);
+            let t1 = now();
             e.get(&kb)?;
             h.record(t1.elapsed().as_nanos() as u64);
         }
         Ok(())
     })?;
     let read_s = t.elapsed().as_secs_f64();
-    phase_mark(arm, "read", "end");
-    counting.end(c0, "read", "", None, reads, read_s);
+    phase_mark(arm, READ_LATENCY, "end");
+    counting.end(c0, READ_LATENCY, "", None, reads, read_s);
     // The pass's reads by percentile, where the row carries the ninety-ninth
     // alone, and the reading thread's faults of each kind beside them: the
-    // percentile the faults begin at is one minus their share of the reads,
-    // and a pass in a process of its own makes the first touch of every
-    // page it reads.
+    // percentile the faults begin at is one minus their share of the reads.
     if tail {
         let u = thread_usage();
         let us = |p: f64| h.percentile(p) as f64 / 1000.0;
@@ -3937,25 +4037,23 @@ fn read_phase_w<const N: usize>(
             u[3] - u0[3]
         );
     }
-    zpages_refusal(arm, size, ZStage::Read, e.zpages_state())?;
-    Ok((reads, read_s))
+    Ok(h.percentile(99.0) as f64 / 1e3)
 }
 
-/// `read_phase_w` at the keys' width, chosen once.
+/// `read_latency_w` at the keys' width, chosen once.
 #[allow(clippy::too_many_arguments)]
-fn read_phase(
+fn read_latency(
     e: &mut dyn Engine,
     arm: &str,
     size: u64,
     km: &KeyMap,
     reads: u64,
     min: f64,
-    h: &mut Hist,
     counting: &mut Counting<'_>,
-) -> Result<(u64, f64), String> {
+) -> Result<f64, String> {
     by_width!(
         km.width(),
-        read_phase_w::<N>(e, arm, size, km, reads, min, h, counting)
+        read_latency_w::<N>(e, arm, size, km, reads, min, counting)
     )
 }
 
@@ -4749,8 +4847,8 @@ fn one_pass(
     // The point reads: `size` of them, or the divided count out of core
     // (`Plan::divided`), each a key drawn uniformly over the loaded set.
     let reads = plan.divided(size);
-    let mut h = Hist::new();
     let mut read_s = f64::NAN;
+    let mut p99_us = f64::NAN;
     let mut reads_made = reads;
     if passes.read {
         (reads_made, read_s) = read_phase(
@@ -4760,7 +4858,15 @@ fn one_pass(
             &km,
             reads,
             plan.min_pass_secs,
-            &mut h,
+            &mut counting,
+        )?;
+        p99_us = read_latency(
+            e.as_mut(),
+            arm,
+            size,
+            &km,
+            reads,
+            plan.min_pass_secs,
             &mut counting,
         )?;
     }
@@ -5367,20 +5473,29 @@ fn one_pass(
         counting.end(c0, &append_phase(workload), "", None, values, append_s);
         let c1 = counting.begin();
         let reads = plan.divided(shape.keys_for(size));
-        let (reads, read_s, read_p99_us) = multi::read(
-            e.as_mut(),
-            arm,
-            size,
-            reads,
-            plan,
-            &shape,
-            form,
-            plan.min_pass_secs,
-        )?;
-        counting.end(c1, workload, "", None, reads, read_s);
+        let mut read = |reads, clocked| {
+            multi::read(
+                e.as_mut(),
+                arm,
+                size,
+                reads,
+                plan,
+                &shape,
+                form,
+                clocked,
+                plan.min_pass_secs,
+            )
+        };
+        let (made, read_s, _) = read(reads, false)?;
+        counting.end(c1, workload, ONE_THREAD, None, made, read_s);
+        // How long a read takes, in a pass of its own, as `read`'s.
+        let c2 = counting.begin();
+        let (timed, timed_s, read_p99_us) = read(reads.min(LATENCY_READS), true)?;
+        let latency = latency_phase(workload);
+        counting.end(c2, &latency, "", None, timed, timed_s);
         *slot = Some(Multi {
             appends_s: values as f64 / append_s,
-            reads_s: reads as f64 / read_s,
+            reads_s: made as f64 / read_s,
             read_p99_us,
         });
         drop(e);
@@ -5521,11 +5636,7 @@ fn one_pass(
         scan_lag,
         burst_lag,
         reads_s: reads_made as f64 / read_s,
-        p99_us: if passes.read {
-            h.percentile(99.0) as f64 / 1000.0
-        } else {
-            f64::NAN
-        },
+        p99_us,
         scan_entries_s: (scans_made * plan.scan_len as u64) as f64 / scan_s,
         read_cold_s,
         cold_refused,
@@ -10724,7 +10835,6 @@ mod tests {
         };
         let mut phase = |z: Option<ZState>| {
             let mut e = Telling { z, gets: 0 };
-            let mut h = Hist::new();
             let r = read_phase(
                 &mut e,
                 "supdb-nocachezpages",
@@ -10732,7 +10842,6 @@ mod tests {
                 &KeyMap::numbered(),
                 50,
                 0.0,
-                &mut h,
                 &mut counting,
             );
             // The reads were made whatever the answer: it is asked after.
@@ -10768,6 +10877,52 @@ mod tests {
         }))
         .unwrap_err();
         assert!(leaked.contains("not forced"), "{leaked}");
+    }
+
+    /// A rate's window holds no clock read but the pass's own start,
+    /// however many reads it makes, and the pass that times each read reads
+    /// the clock at each and is counted under a workload of its own: a rate
+    /// with a clock in its loop is the clock's as much as the store's.
+    #[test]
+    fn the_read_rates_window_reads_no_clock_beside_a_get() {
+        let km = KeyMap::numbered();
+        let mut counting = Counting::new(None, Path::new("."), None).unwrap();
+        let mut e = Telling { z: None, gets: 0 };
+        let clocks = || CLOCK_READS.with(|c| c.get());
+        let c0 = clocks();
+        let (made, _) = read_phase(&mut e, "telling", 1_000, &km, 500, 0.0, &mut counting).unwrap();
+        assert_eq!((made, e.gets), (500, 500));
+        assert_eq!(clocks() - c0, 1, "the pass's start alone");
+        let c0 = clocks();
+        read_latency(&mut e, "telling", 1_000, &km, 500, 0.0, &mut counting).unwrap();
+        assert_eq!(e.gets, 1_000, "as many reads again, each timed");
+        assert_eq!(clocks() - c0, 501, "the start and one a read");
+        // Never more than the tail needs, whatever the rate's count.
+        read_latency(
+            &mut e,
+            "telling",
+            1_000,
+            &km,
+            LATENCY_READS + 1,
+            0.0,
+            &mut counting,
+        )
+        .unwrap();
+        assert_eq!(e.gets, 1_000 + LATENCY_READS);
+        let named: Vec<(&str, &str, u64)> = counting
+            .ops
+            .iter()
+            .map(|(w, s, n)| (w.as_str(), s.as_str(), *n))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("read", "_1t", 500),
+                (READ_LATENCY, "", 500),
+                (READ_LATENCY, "", LATENCY_READS)
+            ]
+        );
+        assert_eq!(latency_phase("read"), READ_LATENCY);
     }
 
     /// The shuffled load asks, after it, whether a forced arm's form covers
@@ -11260,9 +11415,9 @@ mod tests {
     #[test]
     fn only_the_liar_reports_an_engine_a_tenth_worse() {
         let flat: Vec<(String, f64)> = vec![
-            ("read reads_per_s".into(), 100.0),
+            ("read reads_per_s_1t".into(), 100.0),
             ("read reads_per_s_3t".into(), 300.0),
-            ("read p99_us".into(), 9.0),
+            ("read-latency p99_us".into(), 9.0),
             ("load device_bytes_per_byte".into(), 2.0),
         ];
         assert_eq!(reported("lmdb", flat.clone()), flat);

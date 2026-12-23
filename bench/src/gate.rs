@@ -2200,8 +2200,8 @@ mod tests {
             samples: s,
         };
         let whole = vec![
-            cell("read", "reads_per_s", vec![1.0; 5]),
-            cell("read", "secs", vec![min; 5]),
+            cell("read", "reads_per_s_1t", vec![1.0; 5]),
+            cell("read", "secs_1t", vec![min; 5]),
             cell("read", "reads_per_s_3t", vec![1.0; 5]),
             cell("read", "secs_3t", vec![2.0 * min; 5]),
             cell("scan-lag", "entries_per_s_lag1pct", vec![1.0; 5]),
@@ -2210,14 +2210,15 @@ mod tests {
             cell("lag-burst", "secs_lag1pct", vec![min / 100.0; 5]),
             cell("multi", "ops_per_s", vec![1.0; 5]),
             cell("multi-append", "secs", vec![min; 5]),
-            cell("multi", "reads_per_s", vec![1.0; 5]),
-            cell("multi", "secs", vec![min; 5]),
+            cell("multi", "reads_per_s_1t", vec![1.0; 5]),
+            cell("multi", "secs_1t", vec![min; 5]),
             cell("beside", "reads_per_s", vec![1.0; 5]),
             cell("beside", "updates_per_s", vec![1.0; 5]),
             cell("beside", "secs", vec![min; 5]),
             cell("read-cold", "reads_per_s", vec![1.0; 5]),
             cell("read-cold", "secs", vec![min / 50.0; 5]),
-            cell("read", "p99_us", vec![1.0; 5]),
+            cell("read-latency", "p99_us", vec![1.0; 5]),
+            cell("read-latency", "secs", vec![min; 5]),
         ];
         let mut new = row("20260201T000000Z", 4, [1.0; 5], [1.0; 5]);
         new.measurements = whole.clone();
@@ -2268,6 +2269,10 @@ mod tests {
         let cell = |w: &str, q: &str| crate::run::secs_cell(w, q).map(|(w, q)| format!("{w} {q}"));
         assert_eq!(cell("read", "reads_per_s").as_deref(), Some("read secs"));
         assert_eq!(
+            cell("read", "reads_per_s_1t").as_deref(),
+            Some("read secs_1t")
+        );
+        assert_eq!(
             cell("read", "reads_per_s_3t").as_deref(),
             Some("read secs_3t")
         );
@@ -2296,8 +2301,8 @@ mod tests {
             Some("heldout-append secs")
         );
         assert_eq!(
-            cell("heldout", "reads_per_s").as_deref(),
-            Some("heldout secs")
+            cell("heldout", "reads_per_s_1t").as_deref(),
+            Some("heldout secs_1t")
         );
         assert_eq!(
             cell("beside", "updates_per_s").as_deref(),
@@ -2307,7 +2312,7 @@ mod tests {
             cell("ycsbs-E", "ops_per_s").as_deref(),
             Some("ycsbs-E secs")
         );
-        assert_eq!(cell("read", "p99_us"), None);
+        assert_eq!(cell("read-latency", "p99_us"), None);
         assert_eq!(cell("audit", "ops_div"), None);
         for q in ["secs", "secs_3t", "secs_lag100pct"] {
             assert!(crate::run::is_secs(q), "{q}");

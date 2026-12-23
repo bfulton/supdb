@@ -87,7 +87,7 @@ RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
 # A burst of a few hundred updates, over before the two sides have shared it;
 # and readers beside writers on one CPU, whose rate is the kernel's division of
 # it between them.
-UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside|multi) reads_per_s")
+UNPAIRED = re.compile(r"^scan-lag updates_per_s|^(beside|multi) reads_per_s(_1t)?$")
 # Read off the store and the calls it made: the same at every run of one
 # build, so one that moved is the change's.
 COUNTS = re.compile(

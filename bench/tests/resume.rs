@@ -273,8 +273,14 @@ fn a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept() {
     assert!(!err.contains("taken again whole"), "{err}");
     let row = row_in(&kept_out.join("quick"));
     let c = counts(&row);
-    assert_eq!(c[&("read".into(), "supdb".into(), "reads_per_s".into())], 1);
-    assert_eq!(c[&("read".into(), "lmdb".into(), "reads_per_s".into())], 1);
+    assert_eq!(
+        c[&("read".into(), "supdb".into(), "reads_per_s_1t".into())],
+        1
+    );
+    assert_eq!(
+        c[&("read".into(), "lmdb".into(), "reads_per_s_1t".into())],
+        1
+    );
 
     // Whole: both arms run again, in the plan's order.
     let whole = resume(&ledger, &tmp, &[]);
@@ -289,8 +295,14 @@ fn a_rep_cut_between_arms_is_taken_again_whole_unless_passes_are_kept() {
     assert!(supdb_at < lmdb_at, "supdb first, as the plan orders them");
     let row = row_in(&out.join("quick"));
     let c = counts(&row);
-    assert_eq!(c[&("read".into(), "supdb".into(), "reads_per_s".into())], 1);
-    assert_eq!(c[&("read".into(), "lmdb".into(), "reads_per_s".into())], 1);
+    assert_eq!(
+        c[&("read".into(), "supdb".into(), "reads_per_s_1t".into())],
+        1
+    );
+    assert_eq!(
+        c[&("read".into(), "lmdb".into(), "reads_per_s_1t".into())],
+        1
+    );
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&kept_base);
 }
@@ -490,8 +502,14 @@ fn a_kill_in_a_rep_cut_and_taken_again_stays_the_rows_and_fails_the_gate() {
     assert_eq!(k[0]["after_phase"], "load");
     assert_eq!(k[0]["retaken"], true);
     let c = counts(&row);
-    assert_eq!(c[&("read".into(), "supdb".into(), "reads_per_s".into())], 1);
-    assert_eq!(c[&("read".into(), "lmdb".into(), "reads_per_s".into())], 1);
+    assert_eq!(
+        c[&("read".into(), "supdb".into(), "reads_per_s_1t".into())],
+        1
+    );
+    assert_eq!(
+        c[&("read".into(), "lmdb".into(), "reads_per_s_1t".into())],
+        1
+    );
     assert!(!ledger.exists(), "the ledger goes with the row");
 
     // The gate, over an empty series: every cell without a band, and the
@@ -584,7 +602,7 @@ fn a_pairing_loses_a_killed_reps_pair_and_goes_on() {
         "{err}"
     );
     assert!(
-        stdout.contains("read reads_per_s"),
+        stdout.contains("read reads_per_s_1t"),
         "the table is the pairs that ran: {stdout}"
     );
     let _ = std::fs::remove_dir_all(&base);

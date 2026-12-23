@@ -56,7 +56,8 @@ bytes unless a row says otherwise.
 | `load` | n keys in key order, a commit a batch under the arm's guarantee | ops/s; p99 of a commit; device bytes written and bytes on disk, each per byte stored |
 | `load-shuffled` | the same keys in shuffled order | ops/s; p99 of a commit; device bytes per byte stored |
 | `load-put` | `load` again on a store of its own, by the call that replaces a key's value | ops/s; p99 of a commit |
-| `read` | uniform point reads over the loaded keys, on one thread and on several | reads/s for each thread count; p99 |
+| `read` | uniform point reads over the loaded keys, on one thread and on several | reads/s for each thread count |
+| `read-latency` | point reads on one thread again, each timed, a million at most | p99 of a read |
 | `scan` | scans of 100 entries from uniform starts, on one thread and on several | entries/s for each thread count |
 | `ycsb-A..F` | YCSB's core mixes with the hot keys the lowest and contiguous ([Mixes](#mixes)) | ops/s for each mix |
 | `scan-mixed` | the threaded scans again, on the store the mixes leave | entries/s for each thread count |
@@ -67,13 +68,17 @@ bytes unless a row says otherwise.
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
 | `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
 | `beside` | one thread reads while the writer updates the whole store | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit |
-| `multi` | keys of eight values: appended a value a round, then read whole | values/s; keys/s; p99 of a key's read |
+| `multi` | keys of eight values: appended a value a round, then read whole, and read again with each read timed (`multi-latency`) | values/s; keys/s; p99 of a key's read |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
 
 A read or a scan consumes what it returns: every value is copied into the
 reading thread's own buffer, on every arm and in every workload. A read that
 only measured the length of what it was lent would price the lookup and
 nothing after it.
+
+A point read's rate is taken with no clock read between the reads, whose own
+cost would be in it. How long a read takes is a pass of its own, over the same
+store.
 
 Every timed pass lasts at least a tenth of a second ([The minimum
 pass](#the-minimum-pass)).

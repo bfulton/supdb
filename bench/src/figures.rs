@@ -94,12 +94,28 @@ fn pretty(arm: &str) -> &'static str {
     }
 }
 
+/// The cell that asks today what a banked row's cell asked, by its name
+/// now: a cell renamed when what it holds changed is read under either name
+/// where one figure is drawn of one row, and is a series of its own
+/// everywhere else.
+fn asked_today<'a>(workload: &'a str, quantity: &'a str) -> (&'a str, &'a str) {
+    match (workload, quantity) {
+        ("read", "reads_per_s") => ("read", "reads_per_s_1t"),
+        same => same,
+    }
+}
+
 fn workload_noun(w: &str) -> &'static str {
     match w {
         "load" => "Ordered load",
         "load-shuffled" => "Shuffled load",
         "load-put" => "Ordered load, each key put",
         "read" => "Point reads",
+        crate::run::READ_LATENCY => "Point reads, each timed",
+        "multi" => "Reads of keys of eight values",
+        "multi-latency" => "Reads of keys of eight values, each timed",
+        "heldout" => "Reads of the held-out keys",
+        "heldout-latency" => "Reads of the held-out keys, each timed",
         "read-cold" => "Point reads, cold: every core's caches walked over before each 256 gets, each key read once",
         "scan" => "Ordered scans",
         "scan-mixed" => "Ordered scans on the store the mixes leave",
@@ -425,7 +441,7 @@ const OVERVIEW_ARMS: [&str; 3] = ["supdb", "lmdb", "rocksdb-tuned"];
 const OVERVIEW: [(&str, &str, &str); 8] = [
     ("load", "ops_per_s", "Load in key order, keys/s"),
     ("load-shuffled", "ops_per_s", "Load shuffled, keys/s"),
-    ("read", "reads_per_s", "Point reads, reads/s"),
+    ("read", "reads_per_s_1t", "Point reads, reads/s"),
     ("scan", "entries_per_s", "Ordered scans, entries/s"),
     ("ycsb-A", "ops_per_s", "YCSB A, half updates, ops/s"),
     ("ycsb-B", "ops_per_s", "YCSB B, 5% updates, ops/s"),
@@ -479,7 +495,8 @@ fn overview(row: &Row) -> Option<String> {
     let mut panels: Vec<Vec<&Curve>> = Vec::new();
     for (workload, quantity, _) in OVERVIEW {
         let c = comparisons.iter().find(|c| {
-            c.workload == workload && c.quantity == quantity && c.guarantee == Guarantee::Durable
+            asked_today(&c.workload, &c.quantity) == (workload, quantity)
+                && c.guarantee == Guarantee::Durable
         })?;
         panels.push(
             OVERVIEW_ARMS
@@ -688,8 +705,7 @@ fn render_ratios(latest: &BTreeMap<String, Row>, out: &Path) -> io::Result<Vec<R
                 }
             }
             for m in r.measurements.iter().filter(|m| {
-                m.workload == "read"
-                    && m.quantity == "reads_per_s"
+                asked_today(&m.workload, &m.quantity) == ("read", "reads_per_s_1t")
                     && m.guarantee == Guarantee::Durable
                     && !prices_a_mechanism(&m.arm)
             }) {
@@ -1610,6 +1626,7 @@ fn message(
                 "device bytes read per operation, every thread's ({})",
                 suffix.trim_start_matches('_')
             ),
+            (None, Some(1)) => "throughput on one thread".to_string(),
             (None, Some(t)) => format!("aggregate throughput on {t} threads"),
             (None, None) => q.to_string(),
         },

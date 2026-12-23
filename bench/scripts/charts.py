@@ -113,6 +113,15 @@ MARKERS = {"supdb": "o", "LMDB": "s", "RocksDB": "^"}
 LOWER = {"p99_us", "bytes_on_disk_per_byte", "device_bytes_per_byte"}
 
 
+# What a banked row called a cell that asks the same question under a name of
+# its own today: a chart is of one row, so it is drawn from whichever the row
+# holds.
+TODAY = {
+    ("read", "reads_per_s"): ("read", "reads_per_s_1t"),
+    ("read", "p99_us"): ("read-latency", "p99_us"),
+}
+
+
 def load_row(path):
     row = json.load(open(path))
     present = {m["arm"] for m in row["measurements"]}
@@ -131,7 +140,8 @@ def load_row(path):
         eng, g = a
         s = [float(x) for x in m["samples"]]
         lo, hi = median_ci(s)
-        cells[(m["workload"], m["quantity"], g, eng, m["size"])] = dict(
+        wl, q = TODAY.get((m["workload"], m["quantity"]), (m["workload"], m["quantity"]))
+        cells[(wl, q, g, eng, m["size"])] = dict(
             arm=m["arm"], unit=m["unit"], samples=s, med=quantile(s, 0.5), lo=lo, hi=hi
         )
     sizes = sorted({k[4] for k in cells})
@@ -467,9 +477,9 @@ def lines_figure(T, cells, sizes, fig_spec, foot):
 SUMMARY_ROWS = [
     ("Ordered load", "load", "ops_per_s"),
     ("Shuffled load", "load-shuffled", "ops_per_s"),
-    ("Point reads", "read", "reads_per_s"),
+    ("Point reads", "read", "reads_per_s_1t"),
     ("Point reads, 3 threads", "read", "reads_per_s_3t"),
-    ("Read p99 latency", "read", "p99_us"),
+    ("Read p99 latency", "read-latency", "p99_us"),
     ("Scans", "scan", "entries_per_s"),
     ("Scans, 3 threads", "scan", "entries_per_s_3t"),
     ("Scans after the mixes, 3 thr.", "scan-mixed", "entries_per_s_3t"),
@@ -579,10 +589,10 @@ def summary_figure(T, cells, sizes, foot, title):
 OOC_ROWS = [
     ("Ordered load", "load", "ops_per_s"),
     ("Shuffled load", "load-shuffled", "ops_per_s"),
-    ("Point reads", "read", "reads_per_s"),
+    ("Point reads", "read", "reads_per_s_1t"),
     ("Point reads, 2 threads", "read", "reads_per_s_2t"),
     ("Point reads, 3 threads", "read", "reads_per_s_3t"),
-    ("Read p99 latency", "read", "p99_us"),
+    ("Read p99 latency", "read-latency", "p99_us"),
     ("Scans", "scan", "entries_per_s"),
     ("Scans, 2 threads", "scan", "entries_per_s_2t"),
     ("Scans, 3 threads", "scan", "entries_per_s_3t"),
@@ -606,7 +616,7 @@ def parse_ab(path):
         p = line.split()
         if len(p) >= 5 and p[4].endswith("x") and p[0] != "quantity":
             try:
-                vals[(p[0], p[1])] = {arms[0]: float(p[2]), arms[1]: float(p[3])}
+                vals[TODAY.get((p[0], p[1]), (p[0], p[1]))] = {arms[0]: float(p[2]), arms[1]: float(p[3])}
             except ValueError:
                 pass
     return arms, vals
@@ -848,10 +858,10 @@ FIGURES = [
         title="Point reads",
         grid=two_rows(
             [
-                dict(workload="read", quantity="reads_per_s", title="1 thread", sub="point reads, uniform keys"),
+                dict(workload="read", quantity="reads_per_s_1t", title="1 thread", sub="point reads, uniform keys"),
                 dict(workload="read", quantity="reads_per_s_2t", title="2 threads", sub="point reads"),
                 dict(workload="read", quantity="reads_per_s_3t", title="3 threads", sub="point reads"),
-                dict(workload="read", quantity="p99_us", title="Read latency", sub="p99, 1 thread", ylabel="µs"),
+                dict(workload="read-latency", quantity="p99_us", title="Read latency", sub="p99, 1 thread", ylabel="µs"),
             ],
             "reads / s",
         ),
@@ -921,7 +931,7 @@ FIGURES = [
 
 QUANTITY_TEXT = {
     "ops_per_s": "operations / s",
-    "reads_per_s": "reads / s",
+    "reads_per_s_1t": "reads / s, 1 thread",
     "reads_per_s_2t": "reads / s, 2 threads",
     "reads_per_s_3t": "reads / s, 3 threads",
     "p99_us": "p99 read latency (µs)",
@@ -956,7 +966,7 @@ def captions(cells, top, groups):
         f"{r('load', 'ops_per_s', 'durable', 'LMDB')} LMDB and {r('load', 'ops_per_s', 'durable', 'RocksDB')} RocksDB; "
         f"the shuffled load {r('load-shuffled', 'ops_per_s', 'durable', 'LMDB')} and {r('load-shuffled', 'ops_per_s', 'durable', 'RocksDB')}.",
         "fig2-reads": f"Point reads on one, two and three threads, and the single-thread p99 latency. At {T} keys, one thread, durable: "
-        f"{r('read', 'reads_per_s', 'durable', 'LMDB')} LMDB, {r('read', 'reads_per_s', 'durable', 'RocksDB')} RocksDB.",
+        f"{r('read', 'reads_per_s_1t', 'durable', 'LMDB')} LMDB, {r('read', 'reads_per_s_1t', 'durable', 'RocksDB')} RocksDB.",
         "fig3-scans": f"Ordered scans of 100 entries on one, two and three threads. At {T} keys, one thread, durable: "
         f"{r('scan', 'entries_per_s', 'durable', 'LMDB')} LMDB, {r('scan', 'entries_per_s', 'durable', 'RocksDB')} RocksDB.",
         "fig3b-scans-after-mixes": "Threaded scans on the store the six mixes leave: a sixth of the keys rewritten and in the memtable or level 0. "
@@ -1211,7 +1221,7 @@ def main():
     if comp:
         crow, ccells, csizes = comp
         top = csizes[-1]
-        rd = advantage(ccells, "read", "reads_per_s", "durable", "LMDB", top)[0]
+        rd = advantage(ccells, "read", "reads_per_s_1t", "durable", "LMDB", top)[0]
         sc = advantage(ccells, "scan", "entries_per_s", "durable", "LMDB", top)[0]
         ccap = (
             f"The same matrix from the {crow['scale']} row the pull-request gate reads ({os.path.basename(args.companion)}): "
