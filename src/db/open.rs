@@ -191,6 +191,14 @@ impl Db {
         hi.is_empty() || unhex(hi).is_none_or(|h| key < h.as_slice())
     }
 
+    /// The low fence a partition's or a piece's name gives.
+    pub(super) fn name_low(name: &str) -> Option<Vec<u8>> {
+        let rest = name
+            .strip_prefix("par-")
+            .or_else(|| name.strip_prefix("pcs-"))?;
+        unhex(rest.split('-').nth(2)?)
+    }
+
     pub(super) fn name_end_seq(name: &str) -> Option<u64> {
         Db::name_field(name, 1)
     }
@@ -200,7 +208,13 @@ impl Db {
         // A store's jobs map their large arrays whatever its memory.
         s.job_buffers.mapped = true;
         // A seed of the writer's own, drawn as its keys are about to be
-        // fixed: a seal's, a merge's and a run's alike.
+        // fixed: a seal's, a merge's and a run's alike. A one-file store's
+        // rows rest on it: a row holds a file by its length and its first
+        // page's CRC-32C, and of what tells one job's file from another's of
+        // that length the page holds this seed. A job that drew an earlier
+        // one's could have its file taken for that job's. The sequence in
+        // the page's note does not tell them apart: it stands beside its own
+        // CRC-32C, and a CRC-32C over both is the same whatever it is.
         s.seed = Some(opts.draw_seed());
         s
     }
@@ -1295,7 +1309,6 @@ impl Db {
                 && slots.first().is_none_or(|o| o.seq <= manifest.seq),
             "the slot taken is the newest that checks and is not passed over"
         );
-        #[cfg(feature = "testing")]
         let slot_fell_back = passed_over.is_some()
             || (slots.is_empty()
                 && slot_files[1 - manifest.slot]
@@ -1514,6 +1527,7 @@ impl Db {
             &listed,
             held.is_some(),
             one.as_ref().map(|o| &**o.one()),
+            slot_fell_back,
         )?;
         Db::number_refusal(&live, &listed)?;
         let said = (told, manifest.has_log);

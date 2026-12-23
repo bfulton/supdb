@@ -272,7 +272,9 @@ pub struct Options {
     /// where without them each draws its own that nobody can predict
     /// (`Options::draw_seed`). For a count that must walk the same index in
     /// two builds (`scripts/cost.sh`) and a test that holds two stores to
-    /// one byte, and for nothing a store anyone can reach should run under.
+    /// one byte, and for nothing a store anyone can reach should run under:
+    /// a one-file store gives up with it what tells one job's file from
+    /// another's in the same place (`Db::segment_opts`).
     /// The suite sets it from `SUPDB_HASH_SEED=A,B` where that is set.
     #[doc(hidden)]
     pub hash_seed: Option<[u64; 2]>,
