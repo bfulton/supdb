@@ -41,6 +41,36 @@ pub const FIRST: [&str; 2] = ["supdb-v0", "supdb-v0held"];
 /// length, which the series does not take.
 pub const FIRST_RUNS: &str = "runs/first-version";
 
+/// The default with one of the choices it makes at run time held fixed,
+/// each an arm of the roster: how large its cache is, whether it advises
+/// the kernel, whether readers share snapshots, whether it keeps the page
+/// form, and whether a commit files its frames. What the default picked is
+/// read against the best of them (`siblings`).
+pub const SIBLINGS: [&str; 7] = [
+    "supdb-cache256",
+    "supdb-cache256tofit",
+    "supdb-noadvice",
+    "supdb-nocache",
+    "supdb-nosnap",
+    "supdb-nozpages",
+    "supdb-settle",
+];
+
+/// The encrypted roster's pairs (`bench run --arms enc`; ARMS.md, "The
+/// encrypted comparators"): the store under a cipher in each guarantee,
+/// against each encrypted comparator and its own plain twin.
+pub const ENCRYPTED: [(&str, [&str; 3]); 2] = [
+    ("supdb-cipher", ["lmdb3-enc", "rocksdb-tuned-enc", "supdb"]),
+    (
+        "supdb-ingestcipher",
+        [
+            "lmdb3-nosync-enc",
+            "rocksdb-tuned-nosync-enc",
+            "supdb-ingest",
+        ],
+    ),
+];
+
 /// The comparators a cell is read against, in the order they are said.
 pub const COMPARATORS: [&str; 10] = [
     "lmdb",
@@ -128,15 +158,12 @@ fn read_amplification(quantity: &str) -> Option<&str> {
 /// The amplifications a row records under their own names: write, the
 /// load's device bytes written a byte stored; space, the store's files a
 /// byte stored; and space under a held snapshot.
-pub const AMPLIFICATIONS: [&str; 3] = [
-    "device_bytes_per_byte",
-    "bytes_on_disk_per_byte",
-    "held_disk_bytes_per_byte",
-];
+pub const AMPLIFICATIONS: [&str; 3] =
+    ["device_bytes_per_byte", "bytes_on_disk_per_byte", HELD_DISK];
 
 /// A quantity's name less the suffix of its threads (`_3t`) or of its lag
 /// (`_lag10pct`).
-fn base(quantity: &str) -> &str {
+pub(crate) fn base(quantity: &str) -> &str {
     let Some((head, tail)) = quantity.rsplit_once('_') else {
         return quantity;
     };
@@ -170,11 +197,20 @@ pub fn diagnostic(quantity: &str) -> bool {
     !(time || base == READ_AMPLIFICATION || AMPLIFICATIONS.contains(&base))
 }
 
+/// The disk a held snapshot keeps, a byte stored: a cell, and one an engine
+/// that writes nothing beside the snapshot reads zero in.
+const HELD_DISK: &str = "held_disk_bytes_per_byte";
+
 /// What a sample of the quantity is raised to before it is read, where
 /// the quantity has such a floor: read amplification under one byte an
-/// operation is one byte, so that a cell both arms read next to nothing
-/// in is level and a round with a zero in it has a factor.
+/// operation is one byte, and the disk a held snapshot keeps under a
+/// hundredth of the bytes stored is a hundredth, so that a cell both arms
+/// read next to nothing in is level, a round with a zero in it has a
+/// factor, and an arm that kept nothing is held against one that did.
 fn near_zero(quantity: &str) -> Option<f64> {
+    if base(quantity) == HELD_DISK {
+        return Some(0.01);
+    }
     read_amplification(quantity).map(|_| 1.0)
 }
 
@@ -350,24 +386,27 @@ impl First {
     }
 }
 
-/// The share of today's cells each engine won: of every cell of today's
-/// engine's (`Cell`), the ones it won and the ones the first version won,
-/// the cells the first version cannot run among the cells. A mixed win is
-/// not a win here. None where no cell carries the first version, which is
-/// a row with no arm of it.
+/// The share of the cells each engine won, over the cells the first
+/// version ran: of every cell of today's engine's (`Cell`), how many the
+/// first version has an arm and samples in, and of those the ones it won
+/// and the ones today's engine won. A cell it cannot run is in neither
+/// share, and how many there are is said beside them. A mixed win is not a
+/// win here. None where the first version ran no cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shares {
+    /// Every cell, and today's engine's wins of them.
     pub cells: usize,
     pub today: usize,
+    /// The cells the first version ran, and each engine's wins of those.
+    pub ran: usize,
+    pub today_ran: usize,
     pub first: usize,
 }
 
-impl Shares {
-    /// `n` of the cells in whole percent, a half rounded up: the figure
-    /// `bench cells` prints and the README says.
-    pub fn percent(&self, n: usize) -> usize {
-        (200 * n + self.cells) / (2 * self.cells)
-    }
+/// `n` of `of` in whole percent, a half rounded up: the figure `bench
+/// cells` prints and the README says.
+pub fn percent(n: usize, of: usize) -> usize {
+    (200 * n + of) / (2 * of)
 }
 
 /// The shares of `cells` (`Shares`): the one count `bench cells` prints
@@ -376,20 +415,217 @@ pub fn shares<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> Option<Shares> {
     let mut sh = Shares {
         cells: 0,
         today: 0,
+        ran: 0,
+        today_ran: 0,
         first: 0,
     };
-    let mut any = false;
     for c in cells {
-        any |= c.first.is_some();
+        let won = c.standing.verdict == Verdict::Won;
         sh.cells += 1;
-        sh.today += usize::from(c.standing.verdict == Verdict::Won);
+        sh.today += usize::from(won);
+        if c.first.and_then(First::arm).is_none() {
+            continue;
+        }
+        sh.ran += 1;
+        sh.today_ran += usize::from(won);
         sh.first += usize::from(
             c.first
                 .and_then(First::standing)
                 .is_some_and(|(_, st)| st.verdict == Verdict::Won),
         );
     }
-    (any && sh.cells > 0).then_some(sh)
+    (sh.ran > 0).then_some(sh)
+}
+
+/// The row's cells of one arm against others named beside it, whichever
+/// arms they are: `standing`'s rule, over every cell both have.
+pub fn between(class: &str, row: &Row, own: &str, others: &[&str]) -> Vec<Cell> {
+    each_cell(class, row, own, |quantity, at| {
+        let mine = at(own)?;
+        Some(
+            others
+                .iter()
+                .filter_map(|o| Some((*o, standing(quantity, mine, at(o)?)?)))
+                .map(|(o, st)| (o.to_string(), st))
+                .collect(),
+        )
+    })
+}
+
+/// The row's durable times, `arm`'s against the best by median of the
+/// siblings it is not (`SIBLINGS`), one cell each. The best is chosen by
+/// the samples it is then read by, so noise leans against `arm`, and by
+/// more the more siblings a row holds: `render_siblings` prints each
+/// sibling read the same way beside the default. An amplification is no
+/// cell here, being what the design spends for a time.
+pub fn siblings(class: &str, row: &Row, arm: &str) -> Vec<Cell> {
+    each_cell(class, row, arm, |quantity, at| {
+        if AMPLIFICATIONS.contains(&base(quantity)) || read_amplification(quantity).is_some() {
+            return None;
+        }
+        let mine = at(arm)?;
+        let up = up(quantity);
+        let median = |r: Reps| Samples::new(r.samples.to_vec()).median();
+        let (best, reps) = SIBLINGS
+            .iter()
+            .filter(|s| **s != arm)
+            .filter_map(|s| Some((*s, at(s)?)))
+            .filter(|(_, r)| median(*r) > 0.0)
+            .max_by(|a, b| {
+                let (a, b) = (median(a.1), median(b.1));
+                if up {
+                    a.total_cmp(&b)
+                } else {
+                    b.total_cmp(&a)
+                }
+            })?;
+        Some(vec![(best.to_string(), standing(quantity, mine, reps)?)])
+    })
+}
+
+/// An arm's reps of the cell in hand, by the arm's name.
+type At<'a> = dyn Fn(&str) -> Option<Reps<'a>> + 'a;
+
+/// The row's cells of `own`, a quantity at a rung at a time: `against`
+/// gives the arms it is held against there and its standing against each.
+fn each_cell(
+    class: &str,
+    row: &Row,
+    own: &str,
+    against: impl Fn(&str, &At) -> Option<Vec<(String, Standing)>>,
+) -> Vec<Cell> {
+    let (comparisons, _) = comparisons(row, &[]);
+    let mut cells = Vec::new();
+    for c in comparisons.iter().filter(|c| !diagnostic(&c.quantity)) {
+        let Some(mine) = c.curves.iter().find(|k| k.arm == own) else {
+            continue;
+        };
+        for size in mine.points.iter().map(|p| p.size) {
+            let at = |arm: &str| c.curves.iter().find(|k| k.arm == arm)?.at(size);
+            for (comparator, standing) in against(&c.quantity, &at).unwrap_or_default() {
+                cells.push(Cell {
+                    class: class.to_string(),
+                    utc: row.utc.clone(),
+                    sha: row.sha.clone(),
+                    guarantee: c.guarantee,
+                    workload: c.workload.clone(),
+                    quantity: c.quantity.clone(),
+                    size,
+                    own: own.to_string(),
+                    comparator,
+                    standing,
+                    first: None,
+                });
+            }
+        }
+    }
+    cells
+}
+
+/// How far a choice stood from the best it could have made: the cells, the
+/// ones within five percent of the best by the medians, and the ones lost
+/// to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Picks {
+    pub cells: usize,
+    pub near: usize,
+    pub lost: usize,
+}
+
+/// The count of `siblings`' cells.
+pub fn picks(cells: &[Cell]) -> Picks {
+    Picks {
+        cells: cells.len(),
+        near: cells
+            .iter()
+            .filter(|c| c.standing.factor * AHEAD >= 1.0)
+            .count(),
+        lost: cells
+            .iter()
+            .filter(|c| c.standing.verdict == Verdict::Lost)
+            .count(),
+    }
+}
+
+/// How many of the default's cells `render_siblings` lists, the furthest
+/// behind first.
+const WORST: usize = 10;
+
+/// What the default picked against the best of its fixed siblings, over
+/// `rows`, as `bench cells --siblings` prints it: the default's count
+/// (`picks`), each sibling's read the same way, which is what the choosing
+/// of a best after the fact costs an arm, and the default's ten cells
+/// furthest behind.
+pub fn render_siblings(rows: &[(String, Row)]) -> String {
+    let mut s = String::new();
+    let of = |arm: &str| -> Vec<Cell> {
+        rows.iter()
+            .flat_map(|(class, r)| siblings(class, r, arm))
+            .collect()
+    };
+    for arm in [OWN[0]].iter().chain(&SIBLINGS) {
+        let p = picks(&of(arm));
+        if p.cells == 0 {
+            continue;
+        }
+        let _ = writeln!(
+            s,
+            "  {arm:<20} within 5% of the best of the others in {} of {} cells, {}%, and lost \
+             to it in {}, {}%",
+            p.near,
+            p.cells,
+            percent(p.near, p.cells),
+            p.lost,
+            percent(p.lost, p.cells)
+        );
+    }
+    let mut own = of(OWN[0]);
+    own.sort_by(|a, b| a.standing.factor.total_cmp(&b.standing.factor));
+    for c in own.iter().take(WORST) {
+        s.push_str(&line(c));
+    }
+    s
+}
+
+/// The encrypted roster's row as `bench cells --encrypted` prints it: each
+/// pair's counts (`ENCRYPTED`), and with `list` every cell.
+pub fn render_encrypted(row: &Row, list: bool) -> String {
+    let mut s = String::new();
+    for (own, others) in ENCRYPTED {
+        for other in others {
+            let cells = between(&row.class(), row, own, &[other]);
+            if cells.is_empty() {
+                continue;
+            }
+            let _ = writeln!(s, "  {own} against {other}: {}", tally(&cells));
+            if list {
+                cells.iter().for_each(|c| s.push_str(&line(c)));
+            }
+        }
+    }
+    s
+}
+
+/// The counts of `cells` by the six words.
+fn tally<'a>(cells: impl IntoIterator<Item = &'a Cell>) -> String {
+    let mut n: BTreeMap<Verdict, usize> = BTreeMap::new();
+    let mut all = 0;
+    for c in cells {
+        *n.entry(c.standing.verdict).or_default() += 1;
+        all += 1;
+    }
+    let by: Vec<String> = [
+        Verdict::Won,
+        Verdict::MixedWin,
+        Verdict::Level,
+        Verdict::MixedLoss,
+        Verdict::Lost,
+        Verdict::Unpaired,
+    ]
+    .iter()
+    .map(|v| format!("{} {}", v.word(), n.get(v).copied().unwrap_or(0)))
+    .collect();
+    format!("{}, of {all} cells", by.join(", "))
 }
 
 /// The first version at a rung of a comparison, against `comparator`,
@@ -482,6 +718,45 @@ fn guarantee_word(g: Guarantee) -> &'static str {
     }
 }
 
+/// One cell on a line: the verdict, the rounds' mean and the medians'
+/// ratio, whose it is, and the first version beside it where the row holds
+/// it.
+fn line(c: &Cell) -> String {
+    // The rounds' mean where the arms have rounds, and the reps
+    // each holds where they have not.
+    let by = match c.standing.mean {
+        Some(mean) => format!("{mean:>8.3}x over {} rounds", c.standing.samples.0),
+        None if c.standing.verdict == Verdict::Level => "next to nothing on both sides".to_string(),
+        None => format!(
+            "{} and {} samples, no rounds",
+            c.standing.samples.0, c.standing.samples.1
+        ),
+    };
+    let first = match c.first {
+        None => String::new(),
+        Some(First::CannotRun) => "; the first version cannot run it".to_string(),
+        Some(First::NoStanding(arm)) => {
+            format!("; the first version has no standing, {arm}")
+        }
+        Some(First::Ran(arm, st)) => format!(
+            "; the first version {}, medians {:.3}x, {arm}",
+            st.verdict.word(),
+            st.factor
+        ),
+    };
+    format!(
+        "  {:<10} {by}, medians {:.3}x  {} against {}  {}  {} {} at {} keys{first}\n",
+        c.standing.verdict.word(),
+        c.standing.factor,
+        c.own,
+        c.comparator,
+        guarantee_word(c.guarantee),
+        c.workload,
+        c.quantity,
+        c.size
+    )
+}
+
 /// The cells of one scale as `bench cells` prints them: class by class,
 /// the rows read, the counts by comparator, and with `list` every cell on
 /// a line of its own. A diagnostic (`diagnostic`) is no cell and is not
@@ -514,22 +789,14 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             if of.is_empty() {
                 continue;
             }
-            let n = |v: Verdict| of.iter().filter(|c| c.standing.verdict == v).count();
             let mut own: Vec<&str> = of.iter().map(|c| c.own.as_str()).collect();
             own.sort_unstable();
             own.dedup();
             let _ = writeln!(
                 s,
-                "  {} against {comp}: won {}, mixed win {}, level {}, mixed loss {}, lost {}, \
-                 unpaired {}, of {} cells",
+                "  {} against {comp}: {}",
                 own.join(" and "),
-                n(Verdict::Won),
-                n(Verdict::MixedWin),
-                n(Verdict::Level),
-                n(Verdict::MixedLoss),
-                n(Verdict::Lost),
-                n(Verdict::Unpaired),
-                of.len()
+                tally(of.iter().map(|c| **c))
             );
         }
         // The first version in the same cells, by comparator, and the
@@ -585,13 +852,15 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             if let Some(sh) = shares(cells.iter().copied()) {
                 let _ = writeln!(
                     s,
-                    "  of the {} cells, today's engine won {}, {}%, and the first version won {}, \
-                     {}%",
+                    "  of the {} cells the first version can run {}, and of those it won {}, {}%, \
+                     and today's engine {}, {}%; today's engine won {} of them all",
                     sh.cells,
-                    sh.today,
-                    sh.percent(sh.today),
+                    sh.ran,
                     sh.first,
-                    sh.percent(sh.first)
+                    percent(sh.first, sh.ran),
+                    sh.today_ran,
+                    percent(sh.today_ran, sh.ran),
+                    sh.today
                 );
             }
         }
@@ -609,42 +878,7 @@ pub fn render(scale: Scale, cells: &[Cell], list: bool) -> String {
             ))
         });
         for c in cells {
-            // The rounds' mean where the arms have rounds, and the reps
-            // each holds where they have not.
-            let by = match c.standing.mean {
-                Some(mean) => format!("{mean:>8.3}x over {} rounds", c.standing.samples.0),
-                None if c.standing.verdict == Verdict::Level => {
-                    "next to nothing on both sides".to_string()
-                }
-                None => format!(
-                    "{} and {} samples, no rounds",
-                    c.standing.samples.0, c.standing.samples.1
-                ),
-            };
-            let first = match c.first {
-                None => String::new(),
-                Some(First::CannotRun) => "; the first version cannot run it".to_string(),
-                Some(First::NoStanding(arm)) => {
-                    format!("; the first version has no standing, {arm}")
-                }
-                Some(First::Ran(arm, st)) => format!(
-                    "; the first version {}, medians {:.3}x, {arm}",
-                    st.verdict.word(),
-                    st.factor
-                ),
-            };
-            let _ = writeln!(
-                s,
-                "  {:<10} {by}, medians {:.3}x  {} against {}  {}  {} {} at {} keys{first}",
-                c.standing.verdict.word(),
-                c.standing.factor,
-                c.own,
-                c.comparator,
-                guarantee_word(c.guarantee),
-                c.workload,
-                c.quantity,
-                c.size
-            );
+            s.push_str(&line(c));
         }
     }
     s
@@ -679,6 +913,7 @@ mod tests {
             rotational: None,
             write_cache: None,
             device: None,
+            filesystem: None,
         }
     }
 
@@ -703,6 +938,8 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            commits: Default::default(),
+            fresh_process: None,
             measurements: measurements
                 .iter()
                 .map(
@@ -1024,9 +1261,210 @@ mod tests {
         assert_eq!((s.verdict, s.factor), (Verdict::Won, 500.0));
         assert_eq!(read(&[500.0; 3], &[0.0; 3]).verdict, Verdict::Lost);
         // And no other quantity has the floor: a cost of nothing on both
-        // sides has no standing, as before.
+        // sides has no standing.
         let reps = |samples| Reps { samples, whole: 3 };
         assert!(standing("p50_us", reps(&[0.0; 3]), reps(&[0.0; 3])).is_none());
+    }
+
+    /// The disk a held snapshot keeps under a hundredth of the bytes stored
+    /// is a hundredth: an engine that kept none is a cell against one that
+    /// kept some, lost by the one that did, and two that kept next to none
+    /// are level.
+    #[test]
+    fn an_engine_that_kept_no_disk_under_a_snapshot_is_held_against_one_that_did() {
+        let kept = |mine: &[f64], theirs: &[f64]| {
+            let reps = |samples| Reps { samples, whole: 3 };
+            standing("held_disk_bytes_per_byte", reps(mine), reps(theirs)).expect("a standing")
+        };
+        let s = kept(&[5.0; 3], &[0.0; 3]);
+        assert_eq!((s.verdict, s.factor), (Verdict::Lost, 0.002));
+        assert_eq!(kept(&[0.0; 3], &[1.8; 3]).verdict, Verdict::Won);
+        assert_eq!(kept(&[0.0; 3], &[0.0; 3]).verdict, Verdict::Level);
+        assert_eq!(kept(&[0.009; 3], &[0.001; 3]).verdict, Verdict::Level);
+        // At the floor and over it the medians are read as they stand.
+        assert_eq!(kept(&[0.02; 3], &[0.01; 3]).verdict, Verdict::Lost);
+    }
+
+    /// The default is read against the best of its fixed siblings in each
+    /// durable time, the best by the direction the quantity is good, and an
+    /// amplification, another guarantee and an arm that is no sibling are
+    /// in no such cell. A sibling is read against the others and never
+    /// itself.
+    #[test]
+    fn the_default_is_read_against_the_best_of_its_fixed_siblings() {
+        let mut ms: Vec<M> = vec![
+            ("supdb", Durable, "read", "reads_per_s", 10_000, &[96.0; 3]),
+            (
+                "supdb-nocache",
+                Durable,
+                "read",
+                "reads_per_s",
+                10_000,
+                &[100.0; 3],
+            ),
+            (
+                "supdb-nosnap",
+                Durable,
+                "read",
+                "reads_per_s",
+                10_000,
+                &[50.0; 3],
+            ),
+            ("lmdb", Durable, "read", "reads_per_s", 10_000, &[900.0; 3]),
+            ("supdb", Durable, "read", "p50_us", 10_000, &[4.0; 3]),
+            (
+                "supdb-nocache",
+                Durable,
+                "read",
+                "p50_us",
+                10_000,
+                &[8.0; 3],
+            ),
+            ("supdb-nosnap", Durable, "read", "p50_us", 10_000, &[1.0; 3]),
+        ];
+        for arm in ["supdb", "supdb-nocache"] {
+            for q in [
+                "bytes_on_disk_per_byte",
+                "read_bytes_per_op",
+                "bg_read_bytes_per_op",
+            ] {
+                ms.push((arm, Durable, "load", q, 10_000, &[9.0; 3]));
+            }
+        }
+        let r = row("20260101T000000Z", &ms);
+        let said = |arm: &str| -> Vec<String> {
+            siblings("c", &r, arm)
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {} {:.2} {}",
+                        c.quantity,
+                        c.comparator,
+                        c.standing.factor,
+                        c.standing.verdict.word()
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            said("supdb"),
+            [
+                "p50_us supdb-nosnap 0.25 lost",
+                "reads_per_s supdb-nocache 0.96 level"
+            ]
+        );
+        assert_eq!(
+            said("supdb-nocache"),
+            [
+                "p50_us supdb-nosnap 0.12 lost",
+                "reads_per_s supdb-nosnap 2.00 won"
+            ]
+        );
+        assert_eq!(
+            picks(&siblings("c", &r, "supdb")),
+            Picks {
+                cells: 2,
+                near: 1,
+                lost: 1
+            }
+        );
+        let text = render_siblings(&[("c".into(), r)]);
+        assert!(
+            text.starts_with(
+                "  supdb                within 5% of the best of the others in 1 of 2 cells, \
+                 50%, and lost to it in 1, 50%\n"
+            ),
+            "{text}"
+        );
+        // The furthest behind is listed first.
+        let at = |q: &str| text.find(q).expect("the cell is listed");
+        assert!(at("read p50_us at") < at("read reads_per_s at"), "{text}");
+    }
+
+    /// The encrypted roster's pairs are read by the one rule and the one
+    /// direction a quantity has: more commits a second is better, a longer
+    /// tail and more bytes are worse, whichever arm they are of.
+    #[test]
+    fn the_encrypted_pairs_are_read_by_the_same_rule_and_direction() {
+        let r = row(
+            "20260101T000000Z",
+            &[
+                (
+                    "supdb-cipher",
+                    Durable,
+                    "load",
+                    "ops_per_s",
+                    10_000,
+                    &[200.0; 3],
+                ),
+                (
+                    "lmdb3-enc",
+                    Durable,
+                    "load",
+                    "ops_per_s",
+                    10_000,
+                    &[100.0; 3],
+                ),
+                ("supdb", Durable, "load", "ops_per_s", 10_000, &[400.0; 3]),
+                ("supdb-cipher", Durable, "read", "p50_us", 10_000, &[2.0; 3]),
+                ("lmdb3-enc", Durable, "read", "p50_us", 10_000, &[4.0; 3]),
+                (
+                    "supdb-cipher",
+                    Durable,
+                    "recover",
+                    "cold_open_ms",
+                    10_000,
+                    &[8.0; 3],
+                ),
+                (
+                    "lmdb3-enc",
+                    Durable,
+                    "recover",
+                    "cold_open_ms",
+                    10_000,
+                    &[4.0; 3],
+                ),
+                (
+                    "supdb-ingestcipher",
+                    Buffered,
+                    "load",
+                    "ops_per_s",
+                    10_000,
+                    &[100.0; 3],
+                ),
+                (
+                    "rocksdb-tuned-nosync-enc",
+                    Buffered,
+                    "load",
+                    "ops_per_s",
+                    10_000,
+                    &[100.0; 3],
+                ),
+            ],
+        );
+        let text = render_encrypted(&r, false);
+        assert_eq!(
+            text,
+            "  supdb-cipher against lmdb3-enc: won 2, mixed win 0, level 0, mixed loss 0, lost 1, \
+             unpaired 0, of 3 cells\n  \
+             supdb-cipher against supdb: won 0, mixed win 0, level 0, mixed loss 0, lost 1, \
+             unpaired 0, of 1 cells\n  \
+             supdb-ingestcipher against rocksdb-tuned-nosync-enc: won 0, mixed win 0, level 1, \
+             mixed loss 0, lost 0, unpaired 0, of 1 cells\n"
+        );
+        assert!(render_encrypted(&r, true).contains(
+            "supdb-cipher against lmdb3-enc  durable  recover cold_open_ms at 10000 keys\n"
+        ));
+        // Every arm named is one the suite has.
+        for (own, others) in ENCRYPTED {
+            for a in [own].iter().chain(&others) {
+                assert!(
+                    crate::engines::ENC_ARMS.contains(a)
+                        || crate::engines::ENC_BUFFERED_ARMS.contains(a),
+                    "{a}"
+                );
+            }
+        }
     }
 
     /// A bounded row's read amplification is its two read counts summed
@@ -1328,17 +1766,18 @@ mod tests {
             Shares {
                 cells: 5,
                 today: 2,
+                // The cell with no standing is one it ran and did not win;
+                // the two it cannot run are in neither share.
+                ran: 3,
+                today_ran: 1,
                 first: 1
             }
         );
         // A half is rounded up, and the shares are whole percent.
-        assert_eq!((sh.percent(2), sh.percent(1), sh.percent(0)), (40, 20, 0));
-        let three = Shares {
-            cells: 8,
-            today: 0,
-            first: 0,
-        };
-        assert_eq!((three.percent(1), three.percent(3)), (13, 38));
+        assert_eq!(
+            [(2, 5), (1, 3), (0, 3), (1, 8), (3, 8)].map(|(n, of)| percent(n, of)),
+            [40, 33, 0, 13, 38]
+        );
         let text = render(Scale::Quick, &cells, false);
         assert!(
             text.contains(
@@ -1357,7 +1796,8 @@ mod tests {
         );
         assert!(
             text.contains(
-                "  of the 5 cells, today's engine won 2, 40%, and the first version won 1, 20%"
+                "  of the 5 cells the first version can run 3, and of those it won 1, 33%, and \
+                 today's engine 1, 33%; today's engine won 2 of them all\n"
             ),
             "{text}"
         );

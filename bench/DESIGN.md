@@ -348,8 +348,10 @@ on the load, the point reads and the scans at every rung, or the job fails.
 The two are run once, one after the other, so a quantity is believed under
 the margin where it is under in run after run.
 
-**All arms run in one process, a rep at a time,** so a machine that drifts
-drifts across all of them. Each rep takes the arms in an order of its own
+**All arms run in one sitting, a rep at a time,** so a machine that drifts
+drifts across all of them: seven reps in one process in memory, and three
+under a bound, where each arm's rep is a process of its own in a group of its
+own. Each rep takes the arms in an order of its own
 (`run::rep_order`), since what a pass leaves is a variable of the pass after
 it. Every shipping option is an arm because a user can choose it, and no two
 arms open the store alike.
@@ -540,7 +542,8 @@ machine:
   arch, cpu_model, cpus, mem_total_kb, page_size,
   cache_line, cache_line_detected, l1d, l2, l3,
   kernel, governor, thp, smt_on, pmu_available, aslr_disabled,
-  virtualised
+  virtualised, filesystem, device
+keys, value_size, compress, commits, fresh_process
 measurements[]:
   workload, arm, size, quantity, unit, samples[]
 ```
@@ -558,8 +561,18 @@ so a change to the statistic recomputes history rather than stranding it.
 `machine` is read, not classified. The class — which rows are comparable —
 is derived when reading `runs/`, from `arch`, `cpu_model`, `cpus`,
 `mem_total_kb` and `virtualised`. Change the classifier and history
-re-buckets. `virtualised` is `kvm`, `firecracker` or `none`, from DMI or
-the cpuinfo hypervisor flag. A noisy VM is a class like any other.
+re-buckets. `virtualised` is what DMI names the product, or the kernel its
+hypervisor (`firecracker`, `kvm`, `qemu`, `hyper-v`, `xen` and the clouds'
+own), `hypervisor` where cpuinfo's flag says only that there is one, and
+`none`. A noisy VM is a class like any other. `filesystem` and `device` are
+what the stores are on. Stores in memory are refused, on a filesystem there
+(`tmpfs`, `ramfs`) or on a RAM-backed block device: a durable commit to one
+is no commit to a disk.
+
+`commits` is the operations a commit holds, in the loads, the mixes of each
+family and the threaded mixes; a sentence or a figure about a durable rate
+says it. `fresh_process` is whether each arm's rep had a process of its own.
+A row from before a field existed is read as it was run (`src/row.rs`).
 
 Rows are committed like any other change. `main.yml`'s `perf-record` jobs
 on the hosted runners publish theirs as artifacts, and the next request's
@@ -884,7 +897,9 @@ size: a bar hides the knee, and the knee is the finding.
   rounds' factors, and behind by more than 5% in no round. A mixed win:
   ahead by more than 5% on average, with a round behind by more than 5%.
   Lost and a mixed loss are the mirrors, the two arms exchanged.
-  Otherwise level: the average within 5% either way. Where the two arms'
+  Otherwise level: the average within 5% either way. The bytes a held
+  snapshot keeps are read as a hundredth of a byte stored where they are
+  fewer, so a cell where both arms keep next to nothing is level. Where the two arms'
   samples are not the same rounds (they hold different counts, or one
   holds fewer than the reps it ran, as after a cold cell refused) the
   cell is unpaired and has no verdict. The titles word a comparator by
@@ -899,11 +914,22 @@ size: a bar hides the knee, and the knee is the finding.
   a cell where it has no such arm or no samples is one it cannot run.
   It prints both engines' counts by comparator and the share of the
   cells each won, from the one row (`cells::shares`): a mixed win is not
-  a win there, and a cell the first version cannot run, or has no
-  standing in, counts as one it did not win. The row the README's two
+  a win there, the shares are over the cells the first version ran, and
+  the count it could not run is said beside them. The row the README's two
   shares are read from runs today's roster and both arms of the first
   version under a limit of five seconds on a mix, so it is no row of the
   series, and is kept beside it (`runs/first-version`, `cells::FIRST_RUNS`).
+- The default is held to its own fixed choices as well: `bench cells
+  --siblings ROW.json...` reads `supdb` against each arm that fixes one of
+  the choices it makes at run time (`cells::SIBLINGS`), over the times, and
+  counts the cells where the default is near the best of them and the ones it
+  loses to one. `bench cells --encrypted ROW.json` reads a row of the
+  encrypted roster, each store under a cipher against the encrypted
+  comparators and its own plain twin.
+- The README's results are written by `bench readme --print` from the rows
+  the README names, and `bench readme`, in the `figures` group, refuses a
+  passage that is not what those rows count, and a figure or a comparator's
+  name in those sections that no passage holds.
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a
@@ -951,7 +977,8 @@ bench/scripts/figures.sh`).
 
 The overview is the durable engines over the ladder, a panel a workload,
 from the newest full row that holds every rung for each of them, so that it
-is of one machine and one sitting:
+is of one machine and one sitting. Its mixes are `ycsbs-*`, the family drawn
+as YCSB draws, and its second line says what a commit holds:
 
 ![Supdb, LMDB and RocksDB over the ladder, every commit durable](../docs/figures/full/latest/full-overview.svg)
 

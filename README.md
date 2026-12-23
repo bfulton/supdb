@@ -2,7 +2,7 @@
 
 [![main](https://github.com/bfulton/supdb/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/bfulton/supdb/actions/workflows/main.yml)
 
-Supdb is an embedded storage engine for Rust that selects the fastest layout for each workload. It wins most performance benchmarks, at the cost of more stored bytes and more code. Coding agents manage the necessary complexity and hill climb toward a general engine that outperforms specialists on their own terrain.
+Supdb is an embedded storage engine for Rust that picks its data layouts at run time, from what it measures. It wins most of its [benchmarks](#results) against RocksDB and LMDB and fewer than half against FASTER, at the cost of more stored bytes and more code. Coding agents manage the necessary complexity and hill climb toward a general engine that outperforms specialists on their own terrain.
 
 A key holds one value or an ordered list of them. The store is a log-structured merge-tree read through `mmap`, with one writer, any number of reader threads, snapshots, atomic batches, and a commit that is durable when it returns.
 
@@ -39,16 +39,30 @@ The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and ma
 | Competitor | Won | Mixed win | Level | Mixed loss | Lost |
 |---|---|---|---|---|---|
 | [RocksDB](https://github.com/facebook/rocksdb) | 871 | 46 | 141 | 32 | 146 |
-| [LMDB](https://github.com/LMDB/lmdb) | 619 | 61 | 94 | 30 | 126 |
+| [LMDB](https://github.com/LMDB/lmdb) | 619 | 61 | 94 | 30 | 128 |
 | [FASTER](https://github.com/microsoft/FASTER) | 145 | 55 | 82 | 40 | 124 |
 
-Supdb currently loses 396 of 2,612 cells. Opening a store after a crash is slower than LMDB at every size. FASTER leads when one thread reads while another updates, in the shuffled load, and in about half the update-heavy mixes. On a store four times larger than memory, LMDB leads point reads of [values that do not compress](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound).
+Supdb loses 398 of 2,614 cells: 146 of 1,236 to RocksDB, 128 of 932 to LMDB and 124 of 446 to FASTER. It loses more than half of these kinds:
 
-Supdb files can be up to 2.2x the size of input data, while LMDB's are up to 1.1x and RocksDB's up to 1.0x, or less with compression.
+- To RocksDB: after a crash, open time from a cold cache (18 of 24) and open time (13 of 24); in the ordered load, stored bytes (14 of 20); under a held snapshot, bytes kept (12 of 12); while one thread reads and another updates, p99 commit latency (10 of 16).
+- To LMDB: after a crash, open time (24 of 24) and open time from a cold cache (24 of 24); in the ordered load, stored bytes (16 of 16) and bytes written (11 of 16); under a held snapshot, bytes kept (12 of 12).
+- To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99 read latency (9 of 10), p99.9 read latency (9 of 10), read rate (8 of 10), median read latency (7 of 10), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8) and bytes read (3 of 4); in YCSB F, rate (6 of 10); in the mix with adjacent hot keys, F, rate (6 of 10).
+
+The other 169 lost cells are of kinds it loses half of or fewer.
+
+The largest store reopened after a crash holds 3M keys. With a cold cache Supdb opens it in 248 ms, against 9.3 ms for RocksDB and 1.6 ms for LMDB.
+
+| Most bytes on disk per byte stored | Supdb | LMDB | RocksDB | RocksDB with LZ4 | FASTER |
+|---|---|---|---|---|---|
+| Files after the load, any size | 2.2x | 1.2x | 4.7x | 0.6x | 87x |
+| Files after the load, 1M keys and up | 2.2x | 1.1x | 1.0x | 0.6x | 2.3x |
+| Kept for a held snapshot, any size | 5.2x | 1.8x | 1.0x | not run | not run |
 
 <!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
 
-The benchmark suite runs loads, point reads, scans, the six [YCSB](https://github.com/brianfrankcooper/YCSB) mixes, and crash recovery. Workloads range from 10K to 10M keys and run both in memory and out of core. All engines run in one process, interleaved, with durability matched. A cell is one measurement of one workload at one size against one competitor. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
+The benchmark suite runs loads, point reads, scans, the six [YCSB](https://github.com/brianfrankcooper/YCSB) mixes, held snapshots, and crash recovery, with durability matched. The rows are of virtual machines with 4 CPUs (Intel Xeon @ 2.10GHz, Intel Xeon @ 2.30GHz and Intel Xeon @ 2.80GHz) and 16 GB of memory. In memory stores hold 10K to 3M keys, over 7 rounds with every engine in one process, interleaved. Under a memory limit of 1 or 1.25 GiB stores hold 3M to 10M keys, over 3 rounds with each engine's round in a process of its own. Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible. A commit holds 1,000 puts in the loads and 100 updates in YCSB's mixes.
+
+A cell is one measure of one workload at one size against one competitor. It is counted once for each durability, each configuration of the competitor and each memory limit it ran under, so the 2,614 cells are 1,164 different ones. Another 5 have no verdict, a round of theirs being missing. Supdb wins a cell when it is more than 5% ahead on average and more than 5% behind in no round, and a mixed win is ahead on average with a round more than 5% behind. Losses mirror these, and the rest are level.
 
 ## How it selects
 
@@ -57,9 +71,11 @@ Each layout and path below ships in some engine, where the application picks it.
 - **Read layout:** a hash index over uncompressed records while the store fits in memory, records compressed into pages when it does not, or a plain array of values when keys are consecutive numbers. The last two are extra copies of the same records. RocksDB ships the first two as its PlainTable and block-based formats, and [Berkeley DB](https://docs.oracle.com/database/bdb181/html/gsg/JAVA/accessmethods.html) the third as Recno, each picked by the application.
 - **Write path:** through the write-ahead log, or appended straight to a data file when keys arrive above the greatest key. LMDB appends this way only when the caller says the keys are in order.
 
+The suite also runs Supdb with one of its choices fixed at a time. Of 514 rates and latencies of the durable store, the default is within 5% of the best fixed choice in 143, or 28%, and loses 114 to it, or 22%.
+
 ## How it climbs
 
-On today's suite at 10K to 300K keys, the first version wins 8% of cells, and today's engine wins 72%.
+On today's suite at 10K to 300K keys, the first version can run 492 of the 1,002 cells. It wins 16% of those, and today's engine wins 70%.
 
 <!-- first-version: bench/runs/first-version/quick/20261219T145815Z-f0e2f38.json -->
 

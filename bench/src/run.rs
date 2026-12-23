@@ -23,7 +23,9 @@ use crate::gate;
 use crate::hist::Hist;
 use crate::ledger::{Head, Ledger, RepState};
 use crate::multi::{self, Multi, HELDOUT_WORKLOAD, MULTI_WORKLOAD};
-use crate::row::{ColdRefused, Cut, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row};
+use crate::row::{
+    ColdRefused, Commits, Cut, Guarantee, Kill, MachineInfo, Measurement, Resumption, Row,
+};
 use crate::workload::{db_key_into, KeyDist, KeyGen, KeyMap, KeyShape, Payload, Permutation, Rng};
 use crate::{ladder_from, Scale};
 use serde::{Deserialize, Serialize};
@@ -1695,6 +1697,21 @@ pub fn build() -> &'static str {
     option_env!("SUPDB_BUILD").unwrap_or("unknown")
 }
 
+/// What a run of `arms` is built from, the row's `build` and its ledger's:
+/// the binary's own (`build`), and for a run with an arm of the first
+/// version the stamp of the library it opens for them, which is built
+/// apart and by another compiler (`v0::stamp`).
+pub fn build_of(arms: &[String]) -> Result<String, String> {
+    if !arms
+        .iter()
+        .any(|a| crate::cells::FIRST.contains(&a.as_str()))
+    {
+        return Ok(build().to_string());
+    }
+    let first = crate::v0::stamp()?;
+    Ok(format!("{}; the first version: {first}", build()))
+}
+
 /// A run taken up from its ledger (`bench run --resume DIR`): the ledger
 /// and its head, and whether a cut rep keeps the passes it holds
 /// (`--resume-passes`) rather than being taken again whole.
@@ -2253,7 +2270,7 @@ pub fn run(
                         utc: utc.clone(),
                         sha: sha().to_string(),
                         rustc: rustc().to_string(),
-                        build: build().to_string(),
+                        build: build_of(&plan.arms)?,
                         machine: machine.clone(),
                         plan: plan.clone(),
                         resumptions: Vec::new(),
@@ -2350,7 +2367,7 @@ pub fn run(
                     utc: utc.clone(),
                     sha: sha.clone(),
                     rustc: rustc.clone(),
-                    build: build().to_string(),
+                    build: build_of(&plan.arms)?,
                     machine: machine.clone(),
                     plan: plan.clone(),
                     resumptions: resumptions.clone(),
@@ -2761,8 +2778,16 @@ fn row_of(
         keys: plan.keys,
         value_size: plan.value_size,
         compress: plan.compress,
-        build: build().to_string(),
+        // The run stopped at its ledger's head where this is an error.
+        build: build_of(&plan.arms).unwrap_or_else(|e| format!("{}; {e}", build())),
         left_out: left_out(plan),
+        commits: Commits {
+            load: plan.batch as u64,
+            mix: YCSB_BATCH as u64,
+            ycsb: YCSB_BATCH as u64,
+            threads: YCSB_BATCH as u64,
+        },
+        fresh_process: Some(plan.fresh_process),
     }
 }
 
@@ -10258,6 +10283,27 @@ mod tests {
                 row.build
             );
             assert_eq!(row.build, build());
+            // And of what a commit of it holds.
+            assert_eq!(row.commits.load, plan.batch as u64);
+            assert_eq!(row.commits.ycsb, YCSB_BATCH as u64);
+        }
+    }
+
+    /// A row of the first version's arms says which library it opened, and
+    /// a row without them is of this binary alone.
+    #[test]
+    fn a_row_of_the_first_version_carries_its_librarys_stamp() {
+        let arms = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(build_of(&arms(&["supdb", "lmdb"])).unwrap(), build());
+        for first in crate::cells::FIRST {
+            match (build_of(&arms(&["supdb", first])), crate::v0::stamp()) {
+                (Ok(b), Ok(s)) => {
+                    assert_eq!(b, format!("{}; the first version: {s}", build()));
+                    assert!(!s.is_empty());
+                }
+                // Where its library is not built, no row of it is begun.
+                (b, s) => assert_eq!(b.unwrap_err(), s.unwrap_err()),
+            }
         }
     }
 
@@ -11841,6 +11887,8 @@ mod tests {
             compress: COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            commits: Default::default(),
+            fresh_process: None,
             measurements: ms,
         };
         assert_eq!(crate::gate::short_passes(&row), Vec::<String>::new());

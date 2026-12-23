@@ -421,15 +421,17 @@ pub const OVERVIEW_FIGURE: &str = "overview";
 /// The overview's arms, in the order its key names them.
 const OVERVIEW_ARMS: [&str; 3] = ["supdb", "lmdb", "rocksdb-tuned"];
 
-/// The overview's panels: workload, quantity and the panel's words.
+/// The overview's panels: workload, quantity and the panel's words. The
+/// mixes named YCSB are the family that draws its keys as YCSB does
+/// (`ycsbs-*`), and no panel gives another family that name.
 const OVERVIEW: [(&str, &str, &str); 8] = [
     ("load", "ops_per_s", "Load in key order, keys/s"),
     ("load-shuffled", "ops_per_s", "Load shuffled, keys/s"),
     ("read", "reads_per_s", "Point reads, reads/s"),
     ("scan", "entries_per_s", "Ordered scans, entries/s"),
-    ("ycsb-A", "ops_per_s", "YCSB A, half updates, ops/s"),
-    ("ycsb-B", "ops_per_s", "YCSB B, 5% updates, ops/s"),
-    ("ycsb-F", "ops_per_s", "YCSB F, half RMW, ops/s"),
+    ("ycsbs-A", "ops_per_s", "YCSB A, half updates, ops/s"),
+    ("ycsbs-B", "ops_per_s", "YCSB B, 5% updates, ops/s"),
+    ("ycsbs-F", "ops_per_s", "YCSB F, half RMW, ops/s"),
     (
         "recover-shuffled",
         "open_ms",
@@ -535,8 +537,10 @@ fn overview(row: &Row) -> Option<String> {
         r#"<text x="12" y="46" font-size="11" fill="{MUTED}">{}</text>
 <text x="12" y="61" font-size="11" fill="{MUTED}">{}</text>"#,
         esc(&format!(
-            "One thread, {}-byte values, every commit durable. Across: keys in the store. Median of {reps} rounds; the band is its interval.",
-            row.value_size
+            "One thread, {}-byte values. Commits are durable: {} each in the loads, {} in the mixes. Across: keys in the store. Median of {reps} rounds, and its interval.",
+            row.value_size,
+            of_a_commit(row.commits.load, "put"),
+            of_a_commit(row.commits.ycsb, "update")
         )),
         esc(&format!(
             "{} · {} · {}-{}-{}",
@@ -621,6 +625,12 @@ fn overview(row: &Row) -> Option<String> {
     }
     s.push_str("</svg>\n");
     Some(s)
+}
+
+/// What a commit holds, in words: `1,000 puts`, `1 update`.
+pub(crate) fn of_a_commit(n: u64, what: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{} {what}{s}", crate::readme::count(n as usize))
 }
 
 /// A stroke's dash as an attribute, or nothing for a whole line.
@@ -1978,6 +1988,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: vec![m("supdb", 2.0e6), m("lmdb", 1.0e6)],
             }
         };
@@ -2150,6 +2162,8 @@ mod tests {
                 compress,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: vec![m("supdb", reads), m("lmdb-nordahead", reads / 2.0)],
             }
         };
@@ -2304,6 +2318,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements,
             }
         };
@@ -2413,6 +2429,8 @@ mod tests {
             compress: crate::run::COMPRESS,
             build: String::new(),
             left_out: Vec::new(),
+            commits: Default::default(),
+            fresh_process: None,
             measurements: ms,
         };
         for q in &row.measurements {
@@ -2497,13 +2515,32 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements: ms,
             }
         };
         let svg = overview(&whole(None)).expect("a whole row has its overview");
-        for (_, _, words) in OVERVIEW {
+        for (workload, _, words) in OVERVIEW {
             assert!(svg.contains(&esc(words)), "a panel says {words:?}");
+            // YCSB's name is the family's whose keys are drawn as YCSB
+            // draws them, by its letter, and no other's.
+            assert_eq!(
+                words.contains("YCSB"),
+                workload.starts_with("ycsbs-"),
+                "{workload}: {words}"
+            );
+            if let Some(letter) = workload.strip_prefix("ycsbs-") {
+                assert!(words.starts_with(&format!("YCSB {letter},")), "{words}");
+            }
         }
+        // And what a commit holds is said, as the row was run.
+        assert!(svg.contains(": 1,000 puts each in the loads, 100 updates in the mixes."));
+        let mut one = whole(None);
+        one.commits.ycsb = 1;
+        assert!(overview(&one)
+            .unwrap()
+            .contains(": 1,000 puts each in the loads, 1 update in the mixes."));
         // A band and a curve an engine a panel.
         assert_eq!(svg.matches("<path").count(), 2 * 3 * OVERVIEW.len());
         for (workload, _, _) in OVERVIEW {
@@ -2555,6 +2592,8 @@ mod tests {
                 compress: crate::run::COMPRESS,
                 build: String::new(),
                 left_out: Vec::new(),
+                commits: Default::default(),
+                fresh_process: None,
                 measurements,
             }
         };

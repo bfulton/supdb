@@ -1529,18 +1529,18 @@ is the comparator's latency over ours.
 | Scans of 100, 1 thread | 0.59 | 0.61 | 0.62 | 0.46 | 0.50 | 0.49 |
 | Scans of 100, 2 threads | 1.94 | 2.09 | 1.82 | 1.64 | 1.77 | 1.74 |
 | Scans of 100, 3 threads | 1.92 | 1.97 | 1.63 | 1.78 | 1.93 | 1.90 |
-| YCSB A | 3.77 | 1.85 | 1.64 | 3.34 | 1.65 | 1.74 |
-| YCSB B | 1.34 | 1.77 | 1.56 | 1.20 | 1.45 | 1.62 |
-| YCSB C | 1.19 | 1.60 | 1.43 | 1.05 | 1.44 | 1.52 |
-| YCSB D | 1.31 | 1.62 | 1.58 | 0.94 | 1.30 | 1.38 |
-| YCSB E | 0.99 | 2.51 | 2.27 | 0.74 | 2.14 | 2.21 |
-| YCSB F | 2.10 | 1.83 | 1.63 | 1.69 | 1.57 | 1.71 |
-| YCSB A, scrambled | 3.41 | 1.50 | 1.62 | 2.65 | 1.35 | 1.33 |
-| YCSB B, scrambled | 1.27 | 1.43 | 1.31 | 0.93 | 1.26 | 1.25 |
-| YCSB C, scrambled | 1.15 | 1.63 | 1.36 | 1.01 | 1.41 | 1.40 |
-| YCSB D, scrambled | 1.17 | 1.58 | 1.55 | 0.94 | 1.34 | 1.36 |
-| YCSB E, scrambled | 1.02 | 1.44 | 1.18 | 0.85 | 1.36 | 1.32 |
-| YCSB F, scrambled | 1.64 | 1.48 | 1.48 | 1.43 | 1.43 | 1.33 |
+| A's mix, hot keys adjacent | 3.77 | 1.85 | 1.64 | 3.34 | 1.65 | 1.74 |
+| B's mix, hot keys adjacent | 1.34 | 1.77 | 1.56 | 1.20 | 1.45 | 1.62 |
+| C's mix, hot keys adjacent | 1.19 | 1.60 | 1.43 | 1.05 | 1.44 | 1.52 |
+| D's mix, hot keys adjacent | 1.31 | 1.62 | 1.58 | 0.94 | 1.30 | 1.38 |
+| E's mix, hot keys adjacent | 0.99 | 2.51 | 2.27 | 0.74 | 2.14 | 2.21 |
+| F's mix, hot keys adjacent | 2.10 | 1.83 | 1.63 | 1.69 | 1.57 | 1.71 |
+| YCSB A | 3.41 | 1.50 | 1.62 | 2.65 | 1.35 | 1.33 |
+| YCSB B | 1.27 | 1.43 | 1.31 | 0.93 | 1.26 | 1.25 |
+| YCSB C | 1.15 | 1.63 | 1.36 | 1.01 | 1.41 | 1.40 |
+| YCSB D | 1.17 | 1.58 | 1.55 | 0.94 | 1.34 | 1.36 |
+| YCSB E | 1.02 | 1.44 | 1.18 | 0.85 | 1.36 | 1.32 |
+| YCSB F | 1.64 | 1.48 | 1.48 | 1.43 | 1.43 | 1.33 |
 
 Beside RocksDB every rate but the one-thread scan's is level or ahead, at
 either value. Beside LMDB most of the read lead is of values that compress.

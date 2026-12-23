@@ -16,15 +16,18 @@ cd bench
 cargo build --release
 ./target/release/bench run --scale quick        # tens of minutes
 ./target/release/bench run --scale full         # hours, on a quiet machine
-sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux, cgroup v1
+sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux (DESIGN.md, The bounded scale)
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
 ./target/release/bench gate runs/quick/<row>.json # a row against the series
 ./target/release/bench figures --scale quick    # every figure, from runs/
 ./target/release/bench cells --scale quick      # every cell against each comparator, from runs/
+./target/release/bench cells --siblings ROW...   # the default against the arms that fix its choices
+./target/release/bench cells --encrypted ROW     # a row of the encrypted roster
+./target/release/bench readme --print ../README.md  # the README's results, from the rows it names
 ./target/release/bench machine                  # the host as a row records it
-python3 scripts/charts.py ROW OUT                # the published figure set, from one row
+python3 scripts/charts.py ROW OUT                # a printable set of one row's durable and buffered arms
 sh scripts/pair.sh A B SIZE [ab options]          # two arms paired, a sitting in each order
-sh scripts/zram.sh -- pair.sh A B SIZE --bound BYTES --passes read  # the same on a RAM-backed device, for counts only; never a row
+sh scripts/zram.sh -- pair.sh A B SIZE --bound BYTES --passes read  # the same in memory, for counts only; never a row
 ```
 
 `quick` tops its ladder at 300 000 keys. `full` sizes its ladder to the
@@ -68,5 +71,7 @@ Linux x86-64 alone, and the script does nothing anywhere else.
 
 ## Checks
 
-`sh scripts/check.sh` runs build, test, lint and one quick run; the engine's
-`scripts/check.sh` and CI call the same groups by the same names.
+`sh scripts/check.sh` runs the groups build, test, lint, figures and perf;
+the engine's `scripts/check.sh` and CI call the same groups by the same names.
+`perf` is a timing run against `PERF_BASE`, by default the commit
+`scripts/base.sh` names, and needs the machine to itself.
