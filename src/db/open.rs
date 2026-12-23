@@ -542,6 +542,8 @@ impl Db {
                 merge_wakers: Wakers::new(),
                 z_job_wakers: Wakers::new(),
                 #[cfg(test)]
+                panic_zbuild: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
                 panic_finish: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 fail_finish_spawn: std::sync::atomic::AtomicBool::new(false),
@@ -2518,6 +2520,8 @@ impl Db {
             room_wakers: Wakers::new(),
             merge_wakers: Wakers::new(),
             z_job_wakers: Wakers::new(),
+            #[cfg(test)]
+            panic_zbuild: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             panic_finish: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

@@ -806,6 +806,20 @@ pub(super) fn z_job_end(shared: &Shared, wake: Option<std::thread::Thread>) {
     }
 }
 
+/// `z_job_end` at a job's end, whichever way it ends: a job that unwound
+/// past it left the ends one short of the starts for the store's life, and
+/// a settle waiting out its long floor.
+pub(super) struct ZJobEnd {
+    pub(super) shared: std::sync::Arc<Shared>,
+    pub(super) wake: Option<std::thread::Thread>,
+}
+
+impl Drop for ZJobEnd {
+    fn drop(&mut self) {
+        z_job_end(&self.shared, self.wake.take());
+    }
+}
+
 /// `f` run and gone, with everything it captured, when this returns: for a
 /// thread whose guards have to outlive what its body holds. A closure
 /// called where it is written is a temporary of its caller's last

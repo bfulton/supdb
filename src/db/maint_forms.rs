@@ -5145,6 +5145,16 @@ impl Maint {
                 // segment it was to read is one, never handed to a build
                 // that was cancelled or made to fail.
                 spent(move || {
+                    // Counted before the wake, so that a turn the wake brings
+                    // finds the job ended (`ZCounts::job_ends`).
+                    let _end = ZJobEnd {
+                        shared: io_ev.clone(),
+                        wake,
+                    };
+                    #[cfg(test)]
+                    if io_ev.panic_zbuild.swap(false, AtomicOrdering::AcqRel) {
+                        panic!("a form file's build made to panic");
+                    }
                     // Derived data, built when the store is short of memory
                     // and the readers are faulting: the device's queue after
                     // the store's other threads, at the lowest best-effort
@@ -5164,17 +5174,13 @@ impl Maint {
                         .z
                         .build_cpu_idle
                         .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
-                    let r = if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
+                    if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
                         Ok(zfile::Outcome::Cancelled)
                     } else if fail {
                         Err(err("the form file's build was made to fail"))
                     } else {
                         zfile::build_file(file, &seg_path, &out, id, end, &plan)
-                    };
-                    // Counted before the wake, so that a turn the wake brings
-                    // finds the job ended (`ZCounts::job_ends`).
-                    z_job_end(&io_ev, wake);
-                    r
+                    }
                 })
             });
         match spawned {
@@ -5586,18 +5592,20 @@ impl Maint {
             .name("supdb-zwarm".into())
             .spawn(move || {
                 let _live = live.on_thread();
+                let _end = ZJobEnd {
+                    shared: shared.clone(),
+                    wake,
+                };
                 // As the builder's: the lowest best-effort level, in the
                 // store's own scheduling class (`Maint::z_start`).
                 low_background(low_io, &shared.z.warm_io_class, &shared.z.warm_io_level);
                 // A test's hold before the warm reads anything; in a store
                 // that was crashed the warm ends there, its work undone.
-                let r = if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
+                if zbuild_hold_wait(&hold, ZHOLD_WARM, Some(&shared.life)) {
                     Err(err("a warm held in a store that was crashed"))
                 } else {
                     zfile::warm_file(&path, Some(&flag), fits)
-                };
-                z_job_end(&shared, wake);
-                r
+                }
             });
         if spawned.is_err() {
             zfile::ZEvents::add(&self.shared.z.job_ends, 1);
