@@ -5645,47 +5645,22 @@ mod tests {
             around_then_back, back_then_around, clear_told, dying, era_moved, evicting, held_past,
             lend_rescued, stand_at, tell, Flag, DYING, EVICTING, HOT, LIVE,
         };
+        use crate::litmus;
         use std::sync::atomic::{
             AtomicBool, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, Release},
         };
         use std::sync::{Arc, OnceLock};
 
-        /// `at` waited for until it reads `v`: spun, then yielded.
+        /// `at` waited for until it reads `v`.
         fn wait(at: &AtomicU64, v: u64) {
-            let mut spins = 0u32;
-            while at.load(Acquire) != v {
-                if spins < 256 {
-                    spins += 1;
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::yield_now();
-                }
-            }
+            litmus::until(|| at.load(Acquire) == v);
         }
 
         fn delay(n: u64) {
             for k in 0..n {
                 std::hint::black_box(k);
             }
-        }
-
-        /// These tests' spinning one at a time, as the engine's litmus
-        /// tests are (`db::spin_alone`, which the wall keeps this module
-        /// from naming): two at once on a box of four cores leave a round's
-        /// threads descheduled a quantum at a time.
-        fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
-            static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            ALONE.lock().unwrap_or_else(|p| p.into_inner())
-        }
-
-        /// A litmus's rounds and misses on the process's standard error,
-        /// past the test harness's capture, as the engine's are
-        /// (`db::litmus_line`, which the wall keeps this module from
-        /// naming): read from the hosted logs.
-        fn litmus_line(line: &str) {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr().lock(), "litmus {line}");
         }
 
         /// A round's delay for a side: 0 to 15 turns, from the round and
@@ -5815,27 +5790,26 @@ mod tests {
 
         #[test]
         fn a_fills_telling_and_the_evictors_look_never_miss_each_other() {
-            let _alone = spin_alone();
-            let missed = telling::<true>(2_000_000);
-            litmus_line(&format!("cache telling: 2000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = telling::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache telling: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a telling and a look that missed each other");
         }
 
         /// Without the fence the processors show the pair's outcome: the
         /// evictor's clear is a release store and its look a relaxed load,
-        /// which x86-64 and aarch64 both let pass the store. Rounds of a
-        /// million until one shows it, twenty at most. Under qemu-user,
-        /// which orders the guest's accesses its own way, the outcome is
-        /// not asked for (`supdb_emulated`).
+        /// which x86-64 and aarch64 both let pass the store. Rounds until
+        /// some show it, twenty million at most (`litmus::missed_of`). Under
+        /// qemu-user, which orders the guest's accesses its own way, the
+        /// outcome is not asked for (`supdb_emulated`).
         #[test]
         fn a_fills_telling_and_a_look_without_the_fence_can_miss_each_other() {
-            let _alone = spin_alone();
-            let (mut ran, mut missed) = (0, 0);
-            while missed == 0 && ran < 20_000_000 {
-                missed += telling::<false>(1_000_000);
-                ran += 1_000_000;
-            }
-            litmus_line(&format!(
+            let _alone = litmus::alone();
+            let (ran, missed) = litmus::missed_of(20_000_000, telling::<false>);
+            litmus::line(&format!(
                 "cache telling bare: {ran} rounds, {missed} missed"
             ));
             #[cfg(not(supdb_emulated))]
@@ -5852,9 +5826,12 @@ mod tests {
         /// advice_reads_the_other`, `scripts/loom.sh`'s red input `set`).
         #[test]
         fn an_envelopes_set_and_an_advice_never_miss_each_other() {
-            let _alone = spin_alone();
-            let missed = advice::<true>(1_000_000);
-            litmus_line(&format!("cache advice: 1000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = advice::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache advice: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a set and an advice that missed each other");
         }
 
@@ -5950,37 +5927,39 @@ mod tests {
 
         #[test]
         fn a_holds_stand_and_the_evictors_move_never_miss_each_other() {
-            let _alone = spin_alone();
-            let missed = eras::<true>(1_000_000);
-            litmus_line(&format!("cache era: 1000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = eras::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache era: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a hold stood at an era the evictor moved past");
         }
 
         /// Relaxed, the hold's store of its era is a plain store, which its
-        /// read of the era again may pass on x86-64 and aarch64 both, so
-        /// the processors show the evictor reading the hold empty while the
-        /// hold stands at the era before the move. Rounds of a million until
-        /// one shows it, twenty at most; under qemu-user and the cover
-        /// group's instrumentation the outcome is not asked for
+        /// read of the era again may pass on x86-64 and aarch64 both, so the
+        /// processors show the evictor reading the hold empty while the hold
+        /// stands at the era before the move. Rounds until some show it,
+        /// twenty million at most (`litmus::missed_of`); under qemu-user and
+        /// the cover group's instrumentation the outcome is not asked for
         /// (`supdb_emulated`, `supdb_cover`).
         #[test]
         fn a_holds_stand_and_the_evictors_move_relaxed_can_miss_each_other() {
-            let _alone = spin_alone();
-            let (mut ran, mut missed) = (0, 0);
-            while missed == 0 && ran < 20_000_000 {
-                missed += eras::<false>(1_000_000);
-                ran += 1_000_000;
-            }
-            litmus_line(&format!("cache era bare: {ran} rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let (ran, missed) = litmus::missed_of(20_000_000, eras::<false>);
+            litmus::line(&format!("cache era bare: {ran} rounds, {missed} missed"));
             #[cfg(not(any(supdb_emulated, supdb_cover)))]
             assert!(missed > 0, "the processors never showed the pair's outcome");
         }
 
         #[test]
         fn a_rescue_and_a_mark_never_leave_a_chunk_lent_in_a_marked_unit() {
-            let _alone = spin_alone();
-            let missed = rescues::<true>(1_000_000);
-            litmus_line(&format!("cache rescue: 1000000 rounds, {missed} missed"));
+            let _alone = litmus::alone();
+            let missed = rescues::<true>(litmus::ROUNDS);
+            litmus::line(&format!(
+                "cache rescue: {} rounds, {missed} missed",
+                litmus::ROUNDS
+            ));
             assert_eq!(missed, 0, "a chunk left lent in a unit the evictor marked");
         }
 
@@ -5989,18 +5968,22 @@ mod tests {
         /// cannot show, and nothing is asked there. On aarch64 a relaxed
         /// compare-and-swap is followed by no barrier, and the load after it
         /// passes its store: hosted ARM Linux showed 729,864 rounds of a
-        /// million. Rounds of a million until one shows it, twenty at most;
-        /// under qemu-user and the cover group's instrumentation the outcome
-        /// is not asked for (`supdb_emulated`, `supdb_cover`).
+        /// million. Rounds until some show it, twenty million at most, and on
+        /// x86-64 `litmus::ROUNDS` (`litmus::missed_of`); under qemu-user and the cover group's
+        /// instrumentation the outcome is not asked for (`supdb_emulated`,
+        /// `supdb_cover`).
         #[test]
         fn a_rescue_and_a_mark_relaxed_can_leave_a_chunk_lent_in_a_marked_unit() {
-            let _alone = spin_alone();
-            let (mut ran, mut missed) = (0, 0);
-            while missed == 0 && ran < 20_000_000 {
-                missed += rescues::<false>(1_000_000);
-                ran += 1_000_000;
-            }
-            litmus_line(&format!(
+            let _alone = litmus::alone();
+            let (ran, missed) = litmus::missed_of(
+                if cfg!(target_arch = "x86_64") {
+                    litmus::ROUNDS
+                } else {
+                    20_000_000
+                },
+                rescues::<false>,
+            );
+            litmus::line(&format!(
                 "cache rescue bare: {ran} rounds, {missed} missed{}",
                 if cfg!(target_arch = "x86_64") {
                     " (x86-64 cannot show it: its read-modify-writes are full barriers)"

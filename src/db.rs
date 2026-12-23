@@ -532,27 +532,6 @@ mod table_ends;
 /// together, for many rounds. The outcome the pair allows -- the leave
 /// reads the list empty and the retirement reads the pin still there --
 /// is counted, and has to show.
-/// The lib's spinning litmus tests, one at a time: each starts threads
-/// that spin on each other's stores round after round, and two at once
-/// on a box of four cores leave a round's threads descheduled a quantum at
-/// a time.
-#[cfg(test)]
-pub(crate) fn spin_alone() -> std::sync::MutexGuard<'static, ()> {
-    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    ALONE.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// A litmus test's rounds and misses, one line on the process's standard
-/// error, written there itself rather than through `eprintln!`, which the
-/// test harness captures: so every litmus's counts, fenced and bare, stand
-/// in the hosted logs whether it passed or not, and the arm64 jobs' are
-/// read from them.
-#[cfg(test)]
-pub(crate) fn litmus_line(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "litmus {line}");
-}
-
 #[cfg(test)]
 #[path = "db/tests/quiet_litmus.rs"]
 mod quiet_litmus;
