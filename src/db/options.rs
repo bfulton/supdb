@@ -2070,7 +2070,7 @@ pub struct Options {
     /// slot naming the seal's segments as PENDING, first thing, and hands
     /// its fdatasync and the directory's fsync to a thread kept for it, so
     /// that they run beside the publish, and the durable landing writes
-    /// nothing. The open
+    /// nothing. The segments' own fsyncs have returned by then. The open
     /// takes a pending name only once the segment reads back whole -- its
     /// key section's checksum row and every block's checksum, so never
     /// without block checksums (`SegmentOptions::checksums`), where it falls
@@ -2082,15 +2082,16 @@ pub struct Options {
     /// the newest slot's pending names are in doubt. The open and the close
     /// write a slot with every name durable, the open once it has fsynced
     /// the pending segments it read back, their ordered indexes under
-    /// `ord_durable`, and the directory. Off, the default: the
-    /// slot written at the durable landing. On, `supdb-manifestpending` and `supdb-ingestmanifestpending`.
+    /// `ord_durable`, and the directory. Off, the default: the slot written
+    /// at the durable landing. On, `supdb-manifestpending` and
+    /// `supdb-ingestmanifestpending`.
     #[doc(hidden)]
     pub manifest_pending: bool,
     /// A flush whose writes were all durable before it -- every commit
     /// synced, by `SyncPolicy::Always`, so that nothing is owed a sync
     /// (`Db::owes_sync`) and the drain's own run of ordered ingest, if it
     /// closed one, has every commit synced and its name behind a barrier
-    /// -- is answered once its seal's segments are published, and the
+    /// -- is answered once its seal's segments are synced and published, and the
     /// rest of the seal's landing follows in the segment work's loop: the
     /// directory's fsync of the segments' names, its
     /// manifest slot and the retirement of the log and the temp name it

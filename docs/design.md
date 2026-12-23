@@ -514,9 +514,11 @@ leaves a state the open understands.
   frames fail their check and replay stops before it.
 - **A seal** writes its segment under a temporary name, renames it, syncs
   it, publishes it to readers, and only then is a manifest written that
-  names it. A sync that fails leaves the table answering. A crash before the manifest leaves a file no manifest names
-  beside a log that still holds its writes: the open removes the one and
-  replays the other.
+  names it. A reader is given bytes from memory, or from a file whose sync
+  has returned `Ok`, so a sync that fails leaves the table answering. A
+  crash before the manifest leaves a file no manifest names beside a log
+  that still holds its writes: the open removes the one and replays the
+  other.
 - **A manifest** is written into whichever slot does not hold the newest
   manifest known durable, and synced. A crash tears at most that slot, and
   the open takes the other.

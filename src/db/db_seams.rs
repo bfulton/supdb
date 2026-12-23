@@ -1493,6 +1493,18 @@ impl Db {
         self.set_seal_hold(SEAL_HOLD_DURABLE, on);
     }
 
+    /// A test's: while `on`, every seal thread waits with its segments in
+    /// place under their names, before any of them is synced or readable:
+    /// the table still answers, and a failure armed for the sync
+    /// (`fail_next_seal_sync`) is met once the hold is lifted. Lifted
+    /// before a `settle`, a `flush` or the next seal, as
+    /// `hold_seal_durable` is.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_seal_sync(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_SYNC, on);
+    }
+
     /// A test's: while `on`, the segment work's own turn (`Maint::collect`)
     /// waits once a seal's landing there has failed, the seal counted out
     /// of those in flight and the turn's rest to come, so a test can call
@@ -1614,7 +1626,7 @@ impl Db {
     }
 
     /// A test's: a seal thread's next step that makes its segments durable
-    /// fails -- after its readable landing, where the seal reached it.
+    /// fails, and with it the seal: nothing of it is published.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_seal_sync(&self) {
@@ -2138,7 +2150,8 @@ impl Db {
     }
 
     /// A test's: the seal threads waiting now at a hold of
-    /// `hold_seal_landing`, each having written nothing.
+    /// `hold_seal_landing`, each having written nothing, or of
+    /// `hold_seal_sync`, its segments in place and unsynced.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn seals_at_landing_hold(&self) -> usize {
@@ -2481,7 +2494,7 @@ impl Db {
     }
 
     #[cfg(feature = "testing")]
-    pub(super) fn set_seal_hold(&self, bit: u8, on: bool) {
+    pub(super) fn set_seal_hold(&self, bit: u16, on: bool) {
         if on {
             self.shared.seal_hold.fetch_or(bit, AtomicOrdering::AcqRel);
         } else {

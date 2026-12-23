@@ -101,27 +101,30 @@ pub(super) const PRESYNC_HOLD: u8 = 2;
 pub(super) const PRESYNC_WAITING: u8 = 4;
 
 /// The bits of `Shared::seal_hold`.
-pub(super) const SEAL_HOLD_LANDING: u8 = 1;
-pub(super) const SEAL_HOLD_DURABLE: u8 = 2;
+pub(super) const SEAL_HOLD_LANDING: u16 = 1;
+pub(super) const SEAL_HOLD_DURABLE: u16 = 2;
 /// The fdatasync of a slot a drain left owed (`Db::hold_owed_slot`).
-pub(super) const SEAL_HOLD_OWED_SLOT: u8 = 4;
+pub(super) const SEAL_HOLD_OWED_SLOT: u16 = 4;
 /// The segment work's poll landing nothing while a seal's readable phase
 /// is due (`Db::hold_readable_landing`).
-pub(super) const SEAL_HOLD_READABLE: u8 = 8;
+pub(super) const SEAL_HOLD_READABLE: u16 = 8;
 /// The writer held between handing a loose run to its seal and noting it
 /// loose (`Reader::hold_loose_note`).
-pub(super) const SEAL_HOLD_LOOSE: u8 = 32;
+pub(super) const SEAL_HOLD_LOOSE: u16 = 32;
 /// The segment work's turn held past a landing that failed, the seal
 /// counted out and the rest of the turn to come
 /// (`Db::hold_failed_seal_collect`).
-pub(super) const SEAL_HOLD_FAILED: u8 = 16;
+pub(super) const SEAL_HOLD_FAILED: u16 = 16;
 /// The segment work's turn held before its look at the table of a store
 /// kept in one file, with nothing of the look read yet
 /// (`Db::hold_one_look`).
-pub(super) const SEAL_HOLD_LOOK: u8 = 64;
+pub(super) const SEAL_HOLD_LOOK: u16 = 64;
 /// The segment work's look that would sleep held before it looks
 /// (`Db::hold_idle_sleep`).
-pub(super) const SEAL_HOLD_IDLE: u8 = 128;
+pub(super) const SEAL_HOLD_IDLE: u16 = 128;
+/// A seal's thread held with its segments in place under their names and
+/// none of them synced or told of (`Db::hold_seal_sync`).
+pub(super) const SEAL_HOLD_SYNC: u16 = 256;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -403,14 +406,14 @@ pub(super) fn zbuild_hold_wait(
 
 /// A seal thread's wait under a test's hold bit, if it is set; under one
 /// in a store that was crashed it stays (`Life::held`).
-pub(super) fn seal_hold_wait(shared: &Shared, bit: u8) {
+pub(super) fn seal_hold_wait(shared: &Shared, bit: u16) {
     #[cfg(feature = "testing")]
     let mut at = None;
     while shared.seal_hold.load(AtomicOrdering::Acquire) & bit != 0 {
         #[cfg(feature = "testing")]
-        if bit == SEAL_HOLD_LANDING {
+        if bit & (SEAL_HOLD_LANDING | SEAL_HOLD_SYNC) != 0 {
             at.get_or_insert_with(|| AtLandingHold::new(shared));
-            if landing_hold_expired(shared) {
+            if bit == SEAL_HOLD_LANDING && landing_hold_expired(shared) {
                 break;
             }
         }
@@ -422,7 +425,8 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u8) {
 }
 
 /// A test's: a seal thread counted as waiting at a hold of
-/// `SEAL_HOLD_LANDING` for as long as it is (`Db::seals_at_landing_hold`).
+/// `SEAL_HOLD_LANDING` or `SEAL_HOLD_SYNC` for as long as it is
+/// (`Db::seals_at_landing_hold`).
 #[cfg(feature = "testing")]
 pub(super) struct AtLandingHold<'a>(pub(super) &'a Shared);
 
@@ -1203,9 +1207,10 @@ pub(super) struct Maint {
     /// or joined failed, a slot's write or sync or another sync of this
     /// work's failed (`stop_seals_as`), or, seen at this work's next look
     /// at the queue (`seal_phases_due`), the writer's presync of a closing
-    /// run's records did, or a sync the writer heard. The failed seal's segments may be published and
-    /// are durable never, so the work holds every manifest from here as it
-    /// holds one while a seal is between its phases
+    /// run's records did, or a sync the writer heard. A seal that failed at
+    /// its landing may have its segments published under names no fsync of
+    /// the directory covers, so the work holds every manifest from here as
+    /// it holds one while a seal is between its phases
     /// (`seal_between_phases`).
     pub(super) seals_stopped: bool,
     /// The segment work's own description of the store's directory, held
@@ -1367,7 +1372,8 @@ pub(super) struct Maint {
     /// oldest, and the only one whose phases land (`seal_phases_due`): a
     /// seal behind it waits until it is durable, so one seal at most is
     /// between its phases, and while the front's `landed` is set no
-    /// manifest is written, since it would name segments not yet durable.
+    /// manifest is written, since it would name segments whose names may
+    /// not be durable yet.
     pub(super) sealing: std::collections::VecDeque<SealJob>,
     /// The thread this work runs on, when it has one of its own: the seal
     /// and merge threads wake it when they finish, so a finished one is

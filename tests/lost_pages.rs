@@ -19,6 +19,11 @@ use common::{scratch, vf};
 
 const KEYS: u64 = 400;
 
+/// The reader's passes the segment's fsync is held for before it fails: a
+/// segment told of before its sync is published well within them, and one
+/// told of after is not, however many there are.
+const PASSES: u64 = 300;
+
 fn key(i: u64) -> Vec<u8> {
     format!("k{i:06}").into_bytes()
 }
@@ -54,18 +59,22 @@ fn wrong(r: &Reader, keys: u64) -> Vec<String> {
     bad
 }
 
+/// A segment's file, by its name or its temp name.
+fn a_segment(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "sup" || e == "tmp")
+}
+
 /// A seal whose segment's fsync fails, its pages gone at once, beside a
 /// reader that reads every key in a loop.
-fn a_failed_seal(name: &str, ordered: bool) {
+fn a_failed_seal(name: &str, ordered: bool, sync: SyncPolicy, closes_inline: u64) {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     s.evict_lost();
     s.fault(Box::new(|w: &str, p: &Path| {
-        (w == "fsync" && p.extension().is_some_and(|e| e == "sup" || e == "tmp"))
-            .then_some(libc::EIO)
+        (w == "fsync" && a_segment(p)).then_some(libc::EIO)
     }));
     let opts = Options {
-        sync: SyncPolicy::Always,
+        sync,
         ..common::files(Options::default())
     };
     let mut db = Db::create(&d, opts).unwrap();
@@ -89,12 +98,36 @@ fn a_failed_seal(name: &str, ordered: bool) {
         })
     };
     common::wait_for("a pass before the seal", || passes.load(SeqCst) > 0);
+    let held = Arc::new(AtomicU64::new(0));
+    s.before_sync({
+        let (passes, held) = (passes.clone(), held.clone());
+        Arc::new(move |w: &str, p: &Path| {
+            if w == "fsync" && a_segment(p) {
+                let from = passes.load(SeqCst);
+                common::wait_for("the reader's passes", || {
+                    passes.load(SeqCst) >= from + PASSES
+                });
+                held.fetch_add(1, SeqCst);
+            }
+        })
+    });
     let told = db.flush();
     stop.store(true, SeqCst);
     let bad = t.join().unwrap();
+    assert_eq!(
+        db.seal_waits().closes_inline,
+        closes_inline,
+        "premise: the runs closed on the writer"
+    );
+    assert!(held.load(SeqCst) > 0, "premise: the fsync was held");
     assert!(s.evicted() > 0, "premise: a failed sync lost pages");
     assert!(told.is_err(), "the flush over a failed fsync answered Ok");
-    assert!(bad.is_empty(), "{} wrong, the first {:?}", bad.len(), bad[0]);
+    assert!(
+        bad.is_empty(),
+        "{} wrong, the first {:?}",
+        bad.len(),
+        bad[0]
+    );
     drop(db);
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
@@ -102,10 +135,17 @@ fn a_failed_seal(name: &str, ordered: bool) {
 
 #[test]
 fn a_table_whose_seal_fails_its_sync_is_read_right() {
-    a_failed_seal("lost-seal", false);
+    a_failed_seal("lost-seal", false, SyncPolicy::Always, 0);
 }
 
+/// The run's close on the writer, whose commits were synced.
 #[test]
 fn an_ordered_run_whose_sync_fails_is_read_right() {
-    a_failed_seal("lost-run", true);
+    a_failed_seal("lost-run", true, SyncPolicy::Always, 1);
+}
+
+/// The run's close on the seal's thread, which a run owed a sync takes.
+#[test]
+fn an_ordered_run_closed_on_the_seal_thread_whose_sync_fails_is_read_right() {
+    a_failed_seal("lost-run-seal", true, SyncPolicy::EveryN(1000), 0);
 }

@@ -22837,8 +22837,8 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
         let asker = db.reader().unwrap();
         db.hold_seal_durable(true);
         asker.hold_drain_ask(wide);
-        // The ask let go once the segment is published under the held
-        // fsyncs, the flush held at it.
+        // The ask let go once the segment is published under the hold, the
+        // flush held at it.
         let opener = std::thread::spawn(move || {
             if !wide {
                 return true;
@@ -22852,7 +22852,7 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
             asker.release_drain_ask();
             held
         });
-        // The seal's fsyncs held until a handle has seen the segment
+        // The seal's end held until a handle has seen the segment
         // published, and let go then from the handle's thread: published
         // under the hold, or never, which ends the wait at its own bound.
         // Where the flush answers early, the hold stands until it has: let
@@ -22895,18 +22895,18 @@ fn a_flush_publishes_its_seal_before_the_seal_is_durable() {
              seal was held"
         );
         if background && early {
-            // Answered at the seal's readable landing with its fsyncs held,
+            // Answered at the seal's readable landing with its end held,
             // which a handle's thread lets go once the answer has come.
             assert!(
                 !answered_after_lift,
-                "the early flush waited for the held fsyncs"
+                "the early flush waited for the seal's held end"
             );
             assert_eq!(db.seal_waits().drains_early, 1);
         } else {
             assert!(
                 answered_after_lift,
-                "background {background}, early {early}: the flush answered before the held \
-                 fsyncs were let go"
+                "background {background}, early {early}: the flush answered before the \
+                 seal's held end was let go"
             );
             assert_eq!(db.seal_waits().drains_early, 0);
         }
@@ -26659,7 +26659,7 @@ fn a_durable_flush_is_answered_at_its_seals_readable_landing() {
         db.flush().unwrap();
         assert!(
             t.elapsed() < std::time::Duration::from_secs(15),
-            "ordered {ordered}: the flush waited for its seal's fsync ({:?})",
+            "ordered {ordered}: the flush waited for its seal's end ({:?})",
             t.elapsed()
         );
         let w = db.seal_waits();

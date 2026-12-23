@@ -4,23 +4,23 @@
 use super::*;
 
 impl Db {
-    /// Freeze the memtable and hand the frozen table to a thread that writes it as one immutable segment in today's store
-    /// format: its index and then the
-    /// segment renamed into place (the name carrying the covered
-    /// end-sequence) and synced, and the segment work told, which lands it
-    /// in two phases. Readable: it publishes the segment to readers and
-    /// retires the frozen table. Durable: it writes the manifest,
-    /// syncs the directory, and retires the log files it covers. Readers
-    /// have the frozen table until the segment's sync has returned `Ok`,
-    /// and for good where it fails: a reader is given bytes from memory,
-    /// or from a file whose sync has returned `Ok`, since the kernel drops
-    /// the pages of a write it could not make. The WAL holds the writes
-    /// until the manifest names the segment; a crash before that leaves a
-    /// segment the manifest does not name, swept at open, and a WAL that
-    /// replays it. Commits continue into the log while it runs. A trigger
-    /// with `FROZEN_CAP` tables frozen waits for room, which the oldest
-    /// seal's readable landing makes (`land_seal`, the writer's
-    /// backpressure); a table a `sync` handed without a freeze
+    /// Freeze the memtable and hand the frozen table to a thread that
+    /// writes it as one immutable segment in today's store format: its
+    /// index and then the segment renamed into place (the name carrying
+    /// the covered end-sequence) and synced, and the segment work told,
+    /// which lands it in two phases. Readable: it publishes the segment to
+    /// readers and retires the frozen table. Durable: it writes the
+    /// manifest, syncs the directory, and retires the log files it covers.
+    /// Readers have the frozen table until the segment's sync has returned
+    /// `Ok`, and for good where it fails: a reader is given bytes from
+    /// memory, or from a file whose sync has returned `Ok`, since the
+    /// kernel drops the pages of a write it could not make. The WAL holds
+    /// the writes until the manifest names the segment; a crash before
+    /// that leaves a segment the manifest does not name, swept at open,
+    /// and a WAL that replays it. Commits continue into the log while it
+    /// runs. A trigger with `FROZEN_CAP` tables frozen waits for room,
+    /// which the oldest seal's readable landing makes (`land_seal`, the
+    /// writer's backpressure); a table a `sync` handed without a freeze
     /// (`hand_tail`) is a seal in flight beside them, holding no place in
     /// the list, and the seals land in the order they were handed.
     pub fn seal(&mut self) -> crate::Result<()> {
@@ -1085,6 +1085,7 @@ impl Db {
                 files.push((seg, ordf));
             }
             shared.drain_steps.stamp(6);
+            seal_hold_wait(&shared, SEAL_HOLD_SYNC);
             // Under a cipher the pieces are memory files and their fsyncs
             // below are of nothing: what makes each durable is its
             // envelope, written here, where a plain seal pays its fsync.

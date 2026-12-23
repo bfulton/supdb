@@ -3256,6 +3256,7 @@ impl Db {
                     let (seg, ordf, names, fact) = rx.recv().map_err(|_| {
                         std::io::Error::other("the writer's close of the run went away")
                     })??;
+                    seal_hold_wait(&shared, SEAL_HOLD_SYNC);
                     if shared.fail_seal_sync.load(AtomicOrdering::Relaxed)
                         && shared.fail_seal_sync.swap(false, AtomicOrdering::AcqRel)
                     {
@@ -3386,6 +3387,7 @@ impl Db {
                 shared.drain_steps.stamp(5);
                 let names = vec![name];
                 shared.drain_steps.stamp(6);
+                seal_hold_wait(&shared, SEAL_HOLD_SYNC);
                 // Under a cipher the run's file is a memory file and the
                 // syncs below are of nothing: what makes the segment
                 // durable is its envelope, written here, as a seal's is.

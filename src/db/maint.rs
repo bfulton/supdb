@@ -307,11 +307,11 @@ impl Maint {
             seal_hold_wait(&self.shared, SEAL_HOLD_FAILED);
         }
         // A merge's landing writes the manifest, and a manifest written
-        // while a seal is between its phases names segments that are not
-        // durable, with a covered sequence past the WAL that holds their
-        // writes: a crash then opens a torn segment the manifest trusts,
-        // or replays the WAL over a whole one. The landing waits for phase
-        // D, two fsyncs at most.
+        // while a seal is between its phases names segments whose names no
+        // fsync of the directory may cover yet, with a covered sequence
+        // past the WAL that holds their writes: a crash then opens a
+        // manifest that names a file the directory has lost. The landing
+        // waits for phase D.
         let between = self.seal_between_phases();
         if between && merged {
             SealCounts::add(&self.shared.seal_counts.held_landings, 1);
@@ -1655,15 +1655,15 @@ impl Maint {
                 "a seal landed out of its order: a table frozen before its own has no seal",
             ));
         }
-        // The pending publish first, before anything else this landing does:
-        // the slot naming the seal's segments as pending, written now and
-        // made durable with the directory's entries by the sync helper, so
-        // that its fsyncs run while this thread opens and publishes the
-        // segments. The open takes a pending name only once the
-        // segment reads back whole, and the slot before otherwise, so a slot
-        // that names a torn segment is the crash window's and not the
-        // store's; the WAL retires only behind a durable slot that names the
-        // segments durable (`retire_covered`).
+        // The pending publish first, before anything else this landing
+        // does: the slot naming the seal's segments as pending, written
+        // now and made durable with the directory's entries by the sync
+        // helper, so that its fsyncs run while this thread opens and
+        // publishes the segments. The open takes a pending name only once
+        // the segment reads back whole, and the slot before otherwise, so
+        // a slot that names a torn segment is the crash window's and not
+        // the store's; the WAL retires only behind a durable slot that
+        // names the segments durable (`retire_covered`).
         let tp = std::time::Instant::now();
         let pending_sync = if self.pending_on() && !names.is_empty() {
             SealCounts::add(&self.shared.seal_counts.publishes, 1);
@@ -1953,11 +1953,11 @@ impl Maint {
         }
     }
 
-    /// Phase D of a seal's landing, once its thread has returned: the manifest, then the WAL and the temp name
-    /// it retires -- this seal's own, `wal` and `tmp`, and whatever the
-    /// open left. `t` is when the landing began, for the counters. The
-    /// seal's end and the decisions a landing makes are the caller's
-    /// (`land_front`), past the count.
+    /// Phase D of a seal's landing, once its thread has returned: the
+    /// manifest, then the WAL and the temp name it retires -- this seal's
+    /// own, `wal` and `tmp`, and whatever the open left. `t` is when the
+    /// landing began, for the counters. The seal's end and the decisions a
+    /// landing makes are the caller's (`land_front`), past the count.
     pub(super) fn land_durable(
         &mut self,
         t: std::time::Instant,
@@ -2128,10 +2128,11 @@ impl Maint {
         if !(self.opts.merge_plan_idle && self.opts.merge_chains() && self.opts.compact()) {
             return;
         }
-        // As the landing's chain: no plan while a merge runs, and none while a seal is between its phases, since a
-        // promotion the plan makes publishes a manifest that would name
-        // the seal's segments before they are durable; the count is left
-        // as it was, so the next turn of the loop looks again.
+        // As the landing's chain: no plan while a merge runs, and none
+        // while a seal is between its phases, since a promotion the plan
+        // makes publishes a manifest that would name the seal's segments
+        // before their names are durable; the count is left as it was, so
+        // the next turn of the loop looks again.
         if self.compacting.len() >= self.merges_room() || self.seal_between_phases() {
             return;
         }
