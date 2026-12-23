@@ -2025,6 +2025,9 @@ impl Drop for Reader {
             self.shared.write_counts[slot]
                 .snapshot
                 .store(false, AtomicOrdering::SeqCst);
+            // Nor any compact page, which only a handle that counts its own
+            // clears (`zfootprint_track`).
+            self.own().zcpages.store(0, AtomicOrdering::Relaxed);
             self.shared.readers.release(slot);
         }
     }
