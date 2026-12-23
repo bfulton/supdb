@@ -47,7 +47,7 @@ pub struct Head {
     pub utc: String,
     pub sha: String,
     pub rustc: String,
-    /// The flags the run's binary was built with (`run::build`): empty for
+    /// What the run's engines were built with (`run::build_of`): empty for
     /// a ledger from before the field, which no binary since may resume.
     #[serde(default)]
     pub build: String,
@@ -193,6 +193,9 @@ impl Ledger {
     fn cut_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
         self.dir.join(format!("cut-{size}-{rep}-{arm}.json"))
     }
+    fn left_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
+        self.dir.join(format!("left-{size}-{rep}-{arm}.json"))
+    }
     fn kill_path(&self, size: u64, rep: usize, arm: &str) -> PathBuf {
         self.dir.join(format!("kill-{size}-{rep}-{arm}.json"))
     }
@@ -294,6 +297,29 @@ impl Ledger {
         Ok(read_json(&self.cut_path(size, rep, arm))?.unwrap_or_default())
     }
 
+    /// What the pass has no value for, each with why (`Row::left_out`),
+    /// written before its pass as its cuts are.
+    pub fn write_left(
+        &self,
+        size: u64,
+        rep: usize,
+        arm: &str,
+        left: &[(String, String)],
+    ) -> io::Result<()> {
+        let p = self.left_path(size, rep, arm);
+        if left.is_empty() {
+            return match std::fs::remove_file(&p) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_at(&p, e)),
+                _ => Ok(()),
+            };
+        }
+        write_json(&p, &left)
+    }
+
+    pub fn read_left(&self, size: u64, rep: usize, arm: &str) -> io::Result<Vec<(String, String)>> {
+        Ok(read_json(&self.left_path(size, rep, arm))?.unwrap_or_default())
+    }
+
     pub fn write_kill(&self, k: &Kill) -> io::Result<()> {
         write_json(&self.kill_path(k.size, k.rep, &k.arm), k)
     }
@@ -352,6 +378,7 @@ impl Ledger {
         for arm in arms {
             self.write_refused(size, rep, arm, None)?;
             self.write_cut(size, rep, arm, &[])?;
+            self.write_left(size, rep, arm, &[])?;
             let p = self.pass_path(size, rep, arm);
             match std::fs::remove_file(&p) {
                 Ok(()) => {}
@@ -418,6 +445,7 @@ mod tests {
             rotational: None,
             write_cache: None,
             device: None,
+            filesystem: None,
         }
     }
 
@@ -612,6 +640,23 @@ mod tests {
             l.read_kill(3_000_000, 1, "supdb").unwrap(),
             Some(kill("supdb", 1, "another rep"))
         );
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// What a pass has no value for reads back as its own, and goes with
+    /// it where the rep is taken again.
+    #[test]
+    fn what_a_pass_left_out_is_its_own_and_goes_with_it() {
+        let out = scratch("left");
+        let l = Ledger::create(&out, &head()).unwrap();
+        let arms = vec!["supdb".to_string()];
+        let left = vec![("supdb".to_string(), "a cell: why".to_string())];
+        l.write_left(10_000, 2, "supdb", &left).unwrap();
+        l.write_pass(10_000, 2, "supdb", &[]).unwrap();
+        assert_eq!(l.read_left(10_000, 2, "supdb").unwrap(), left);
+        assert_eq!(l.read_left(10_000, 1, "supdb").unwrap(), vec![]);
+        l.forget_rep(10_000, 2, &arms).unwrap();
+        assert_eq!(l.read_left(10_000, 2, "supdb").unwrap(), vec![]);
         let _ = std::fs::remove_dir_all(&out);
     }
 

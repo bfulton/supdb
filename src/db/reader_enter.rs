@@ -1563,19 +1563,38 @@ impl Reader {
         if parts.is_empty() {
             return None;
         }
+        Some(self.merge_due_in(parts, threshold, every))
+    }
+
+    /// `merge_due` over the partitions' ranges `parts` alone, which are
+    /// every range a piece over one of them is over.
+    #[inline]
+    pub(super) fn merge_due_in(
+        &self,
+        parts: Vec<Fence>,
+        threshold: usize,
+        every: bool,
+    ) -> Vec<Fence> {
+        // The overlap is every such piece's where `parts` are all the
+        // partitions, which tile the keys; of fewer, a piece aligned to
+        // one left out is over none of them.
         let wide: Vec<&std::sync::Arc<Seg>> = self
             .segs()
             .iter()
-            .filter(|s| s.level == 0 && !parts.iter().any(|f| s.lo == f.0 && s.hi == f.1))
+            .filter(|s| {
+                s.level == 0
+                    && !parts.iter().any(|f| s.lo == f.0 && s.hi == f.1)
+                    && parts
+                        .iter()
+                        .any(|f| fences_overlap(&s.lo, &s.hi, &f.0, &f.1))
+            })
             .take(if every { usize::MAX } else { 1 })
             .collect();
         if !wide.is_empty() {
-            return Some(
-                parts
-                    .into_iter()
-                    .filter(|(lo, hi)| wide.iter().any(|w| fences_overlap(&w.lo, &w.hi, lo, hi)))
-                    .collect(),
-            );
+            return parts
+                .into_iter()
+                .filter(|(lo, hi)| wide.iter().any(|w| fences_overlap(&w.lo, &w.hi, lo, hi)))
+                .collect();
         }
         // A partition an older release left holding a record with no value
         // (`Seg::bare`) is due whatever stands over it: the merge leaves
@@ -1591,21 +1610,19 @@ impl Reader {
         } else {
             Vec::new()
         };
-        Some(
-            parts
-                .into_iter()
-                .filter(|f| {
-                    bare(f)
-                        || dead.contains(f)
-                        || self
-                            .segs()
-                            .iter()
-                            .filter(|s| s.level == 0 && s.lo == f.0 && s.hi == f.1)
-                            .count()
-                            >= threshold
-                })
-                .collect(),
-        )
+        parts
+            .into_iter()
+            .filter(|f| {
+                bare(f)
+                    || dead.contains(f)
+                    || self
+                        .segs()
+                        .iter()
+                        .filter(|s| s.level == 0 && s.lo == f.0 && s.hi == f.1)
+                        .count()
+                        >= threshold
+            })
+            .collect()
     }
 
     /// The ranges due by the deletes in their pieces (`dead_due`). Out of

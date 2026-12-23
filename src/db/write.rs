@@ -1759,11 +1759,15 @@ impl Db {
     /// what is staged under every policy.
     ///
     /// What the store does after a commit -- the seal at the threshold,
-    /// a finished seal's or merge's landing, the upkeep of its forms --
-    /// is no part of the commit, and a failure of it does not fail the
-    /// commit that came before it: it is kept for the next `commit`,
-    /// which answers it once and commits nothing, as the first commit
-    /// after a failure the segment work met on its own does. A failed
+    /// a finished seal's or merge's landing -- is no part of the commit,
+    /// and a failure of it does not fail the commit that came before it:
+    /// it is kept for the next `commit`, which answers it once and commits
+    /// nothing, as the first commit after a failure the segment work met
+    /// on its own does. So a store with a damaged segment that is due to be
+    /// merged, and nothing else due, refuses one commit for each seal that
+    /// lands. The block cache is upkeep a commit does too, and a failure of
+    /// that is no commit's: the read that needs the bytes answers it. A
+    /// failed
     /// sync or barrier, a seal's step or a manifest slot's is the
     /// store's to keep (`SyncPolicy`, `Db::lost`): the commit that meets
     /// it, and every commit after it until the store is reopened, is
@@ -1881,12 +1885,9 @@ impl Db {
                 tail!(self.with_maint(|m| m.join_finished()));
             }
             let lent = if background {
-                if let Some(e) = self.shared.upkeep.take_err() {
-                    return self.owed(e).map_err(crate::Error::from);
-                }
-                tail!(self.finish_hand())
+                self.finish_hand()
             } else {
-                tail!(self.maintain_forms());
+                self.maintain_forms();
                 false
             };
             // Taking the upkeep home drops the commit no pass has begun on:
@@ -1949,7 +1950,7 @@ impl Db {
                         self.hand_over_upkeep(false);
                         self.shared.upkeep.wake();
                     }
-                    tail!(self.finish_hand());
+                    self.finish_hand();
                 }
             }
         }
@@ -3281,7 +3282,7 @@ impl Db {
             self.hand_early = self.opts.drain_answers_readable
                 && matches!(self.maint, MaintHome::Away(_))
                 && !self.owes_sync();
-            let readable = self.hand_seal(job, table, wals, Some(retiring), false);
+            let readable = self.hand_seal(job, table, wals, Some(retiring), false)?;
             self.shared.drain_steps.stamp(1);
             let closed = (|| -> Synced {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
@@ -3419,13 +3420,15 @@ impl Db {
         // and writes nothing to the log -- so its landing covers the
         // files a size rotation closed as a seal's does.
         let wals = std::mem::take(&mut self.closed_wals);
-        {
+        let handed = {
             let job = move |readable: &SealReadable| -> Result<Vec<String>> {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
                 let done = finish(w, &keys);
                 after(readable, done)
             };
-            self.hand_seal(job, table, wals, Some(retiring), presync.is_some());
+            self.hand_seal(job, table, wals, Some(retiring), presync.is_some())
+        };
+        if handed.is_ok() {
             // The records' sync, on this thread while the seal thread
             // composes the trailer: the writer waits for the drain anyway,
             // and the seal's fsync then flushes the trailer alone. Its
@@ -3462,9 +3465,12 @@ impl Db {
         }
         if let Some(run) = loose {
             seal_hold_wait(&self.shared, SEAL_HOLD_LOOSE);
-            self.note_loose_run(run)?;
+            let noted = self.note_loose_run(run);
+            // The hand-over's failure is the answer, whatever this says.
+            handed?;
+            return noted;
         }
-        Ok(())
+        handed.map(|_| ())
     }
 
     /// A run that closed with a commit no sync had covered, or with its

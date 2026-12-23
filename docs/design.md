@@ -376,7 +376,7 @@ it.
 
 What the suite measures of these is
 `device_read_bytes_per_op`, `device_bytes_per_byte` over the ordered load,
-`bytes_on_disk_per_byte` and `held_disk_bytes_per_byte`
+`bytes_on_disk_per_byte` and `kept_disk_bytes_per_byte`
 ([`bench/DESIGN.md`](../bench/DESIGN.md)).
 
 ## Forms

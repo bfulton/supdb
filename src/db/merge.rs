@@ -76,7 +76,7 @@ pub(super) struct MergePlan {
     /// The store's counter each output takes its id from as it is made
     /// (`Emitter::take_id`), and the ids taken.
     pub(super) ids: std::sync::Arc<Shared>,
-    pub(super) taken: Option<std::sync::Arc<std::sync::Mutex<Vec<u64>>>>,
+    pub(super) taken: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
     /// Whether an output is ended ahead of a key whose record could take
     /// it past the limit (`Emitter::cut`): off under a test's
     /// `Options::merge_past_recs`; and a test's cut point short of it
@@ -704,9 +704,10 @@ impl<'a> Slicer<'a> {
     }
 
     /// The slices, their fences and the count of keys pushed, or nothing
-    /// when no key was.
+    /// when no key was and no fence was given: a given fence is an input's
+    /// range, which the set that lands has to hold.
     pub(super) fn finish(mut self) -> Option<MergeSlices> {
-        if self.total == 0 {
+        if self.total == 0 && self.fences.is_none() {
             return None;
         }
         match self.fences {
@@ -1171,7 +1172,7 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     /// and the ids taken, for a refusal's removal of what it wrote
     /// (`remove_merge_leavings`).
     pub(super) ids: &'a Shared,
-    pub(super) taken: Option<&'a std::sync::Mutex<Vec<u64>>>,
+    pub(super) taken: &'a std::sync::Mutex<Vec<u64>>,
     /// The outputs ended ahead of a key whose record could take them past
     /// the key section's limit (`Emitter::cut`), and whether they are: off
     /// under a test's `Options::merge_past_recs`, which reaches the
@@ -1418,7 +1419,7 @@ impl<R: MergeRest> Emitter<'_, R> {
     #[cold]
     pub(super) fn take_id(&mut self) -> u64 {
         let id = self.ids.next_seg.fetch_add(1, AtomicOrdering::Relaxed);
-        if let Some(mut t) = self.taken.and_then(|t| t.lock().ok()) {
+        if let Ok(mut t) = self.taken.lock() {
             t.push(id);
         }
         id
@@ -1635,7 +1636,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         let (lo, hi) = given[pi].clone();
         if from >= to {
             let id = ids.next_seg.fetch_add(1, AtomicOrdering::Relaxed);
-            if let Some(mut t) = taken.as_ref().and_then(|t| t.lock().ok()) {
+            if let Ok(mut t) = taken.lock() {
                 t.push(id);
             }
             let name = merge_output_name(id, end_seq, &lo, hi.as_deref());
@@ -1679,7 +1680,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         w: None,
         end_seq,
         ids: &ids,
-        taken: taken.as_deref(),
+        taken: &taken,
         cuts: 0,
         cut_on,
         cut_at,
@@ -1725,7 +1726,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             for &(i, rank) in &tied[start..] {
                 blobs[i]
                     .values_at(rank, |v| w.value(v))
-                    .map_err(|e| vault::context(std::io::Error::from(e), "compact read"))?;
+                    .map_err(|e| input_read_failed(&inputs[i], e.into()))?;
             }
             Ok(())
         })
@@ -1759,8 +1760,8 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
     Ok(out)
 }
 
-/// A merge's input refused by its own open as damaged (`ErrorKind::
-/// InvalidData`): its name and the refusal's words, carried in the merge's
+/// A merge's input refused as damaged (`ErrorKind::InvalidData`), by the
+/// merge's open of it or by a read of its values: its name and the refusal's words, carried in the merge's
 /// error so that its landing keeps the damage for the store
 /// (`Maint::join_merge`) and no merge reads the input again.
 #[derive(Debug)]
@@ -1784,6 +1785,25 @@ impl InputDamage {
     /// The damage `e` carries, if it is a merge input's.
     pub(super) fn of(e: &std::io::Error) -> Option<&InputDamage> {
         e.get_ref()?.downcast_ref::<InputDamage>()
+    }
+}
+
+/// A merge's read of a value out of the input `name` that failed: the
+/// input's damage, kept as its open's refusal is, where a block did not
+/// read as it was written, and otherwise the error, the input with it.
+#[cold]
+#[inline(never)]
+pub(super) fn input_read_failed(name: &str, e: std::io::Error) -> std::io::Error {
+    input_failed("compact", name, e)
+}
+
+/// `input_read_failed`, for the work `what` names: a merge's read, or a
+/// promotion's open of a segment under its new name.
+pub(super) fn input_failed(what: &str, name: &str, e: std::io::Error) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
+        InputDamage::error(name, format!("{what} input {name}: {e}"))
+    } else {
+        vault::context(e, &format!("{what} input {name}"))
     }
 }
 

@@ -17,9 +17,9 @@
 cd "$(dirname "$0")/.." || exit 2
 t=$(sh scripts/target.sh) || exit 2
 bin=$t/release/bench
-if [ ! -x "$bin" ]; then
-  cargo build --release --bin bench || exit 2
-fi
+# Built whether or not it is there: a binary of an earlier tree draws that
+# tree's figures.
+cargo build --release --bin bench || exit 2
 out=../docs/figures
 tmp=$(mktemp -d) || exit 2
 trap 'rm -rf "$tmp"' EXIT

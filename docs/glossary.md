@@ -464,7 +464,8 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
 - **ordered load, shuffled load.** The same keys loaded in key order and in
   shuffled order. Quoted together.
 - **mix.** A workload of [YCSB](https://github.com/brianfrankcooper/YCSB)'s
-  proportions, `ycsb` over the key space and `ycsbs` under YCSB's own
-  distributions.
+  proportions that commits a hundred writes at a time, `mix100` over the key
+  space and `mix100s` under YCSB's own distributions. YCSB's workloads, a
+  commit an operation, are `ycsb1`.
 - **acceptable loss.** A quantity the design is willing to lose, stated with
   what it buys.
