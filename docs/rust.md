@@ -308,8 +308,8 @@ newer one. A snapshot is taken as a read is made, and stays there.
 
 One read is older. A read made inside another read's callback, or through a
 handle while one of its cursors stands, is part of that read or cursor and sees
-the state it began with, unless the callback has moved the handle's isolation
-since. A thread that keeps a cursor and wants the latest state reads through a
+the state it began with, unless the callback has changed the handle's isolation
+since or taken a snapshot. A thread that keeps a cursor and wants the latest state reads through a
 second handle (`Db::reader`).
 
 ```rust,no_run
