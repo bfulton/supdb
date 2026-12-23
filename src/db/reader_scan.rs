@@ -374,6 +374,7 @@ impl Reader {
                     self.list_built_bytes(pi, b, table, bytes);
                     self.shed(pi, b, table);
                 }
+                let mut grew = 0;
                 if let (None, Some(Cached::Wide(w))) = (canon, wide_mut(&mut table.slots[b])) {
                     // Filed since the order was made: sorted and merged in.
                     let filed = &table.added[b];
@@ -394,11 +395,13 @@ impl Reader {
                                 j += 1;
                             }
                         }
-                        let grew = (merged.len() - w.sorted.len()) * 8;
+                        grew = (merged.len() - w.sorted.len()) * 8;
                         w.sorted = merged;
                         w.seen = filed.len();
-                        self.set_cache_bytes(self.fs().cache_bytes.get() + grew);
                     }
+                }
+                if grew > 0 {
+                    self.count_listed(pi, b, table, grew);
                 }
                 // This block's cold lines, and the next block's when the
                 // scan will cross into it, fetched while this one walks.

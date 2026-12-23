@@ -3855,8 +3855,16 @@ impl Reader {
         if self.opts.commit_forms() && self.slot.is_none() {
             self.mark_dirty(p, b, table);
         }
+        self.count_listed(p, b, table, bytes);
+    }
+
+    /// `bytes` more counted for a block's form, which is on the list from
+    /// its first: a wide form made with no key filed holds none, and is
+    /// listed once a scan sorts one in. The list is what a form is let go
+    /// from, and what a carry of the tables counts by (`carry_tables`).
+    pub(super) fn count_listed(&self, p: usize, b: usize, table: &mut BlockTable, bytes: usize) {
         self.set_cache_bytes(self.fs().cache_bytes.get() + bytes);
-        if bytes > 0 {
+        if bytes > 0 && table.listed[b] == u32::MAX {
             let mut built = self.fs().built.borrow_mut();
             table.listed[b] = built.len() as u32;
             built.push((p as u32, b as u32));

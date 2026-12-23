@@ -1,6 +1,7 @@
 use super::*;
 use crate::blob::KEYS_ASKED;
 use reader_forms::{BLOCKS_TABLED, DIRTY_ASKED};
+use std::collections::BTreeMap;
 
 /// The blobs `f` asked for their keys on this thread.
 fn keys_asked(f: impl FnOnce()) -> u64 {
@@ -23,13 +24,23 @@ fn in_op<T>(db: &Db, f: impl FnOnce(&State) -> T) -> T {
 
 /// A store flushed into partitions, `least` of them or more, and its keys.
 fn partitioned(name: &str, least: usize, opts: Options) -> (Db, std::path::PathBuf, u32) {
+    let (mut db, d) = empty(name, opts);
+    let keys = fill(&mut db, least);
+    (db, d, keys)
+}
+
+fn empty(name: &str, opts: Options) -> (Db, std::path::PathBuf) {
     let d = std::env::temp_dir().join(format!("supdb-next-walks-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         partition_bytes: Some(4 << 10),
         ..opts
     };
-    let mut db = Db::create(&d, opts).unwrap();
+    (Db::create(&d, opts).unwrap(), d)
+}
+
+/// What `partitioned` puts in its store.
+fn fill(db: &mut Db, least: usize) -> u32 {
     let keys = least as u32 * 1100;
     for k in 0..keys {
         db.put(&key(k), b"value-of-a-few-bytes");
@@ -37,9 +48,9 @@ fn partitioned(name: &str, least: usize, opts: Options) -> (Db, std::path::PathB
     db.commit().unwrap();
     db.flush().unwrap();
     db.settle().unwrap();
-    let parts = in_op(&db, |st| st.parts);
+    let parts = in_op(db, |st| st.parts);
     assert!(parts >= least, "premise: {parts} partitions of {least}");
-    (db, d, keys)
+    keys
 }
 
 /// A commit, a scan through a handle and the writer's own ask no more
@@ -513,19 +524,29 @@ fn a_landing_leaves_a_handle_its_tables() {
 
 /// The blobs of the partitions this handle holds a table over, with each
 /// table held to its place: the forms' list and the tables name each other,
-/// and a table holds nothing of a base its snapshot has not.
+/// a form that holds bytes is on the list and counted, and a table holds
+/// nothing of a base its snapshot has not.
 fn tabled(h: &Reader) -> Vec<u64> {
     let fs = h.fs();
     let tables = fs.tables.borrow();
     let built = fs.built.borrow();
-    let mut bytes = 0;
     for (i, &(p, b)) in built.iter().enumerate() {
         let held = tables[p as usize].borrow();
         let t = held.as_ref().expect("a table for each form listed");
         assert_eq!(t.listed[b as usize], i as u32, "form {i} of the list");
-        bytes += h.fbytes(t.slots[b as usize].as_ref().expect("a form listed"));
+        assert!(t.slots[b as usize].is_some(), "a form listed");
     }
-    assert_eq!(fs.cache_bytes.get(), bytes, "the bytes of the forms listed");
+    let held = tables.iter().map(|c| {
+        let t = c.borrow();
+        let forms = t.iter().flat_map(|t| t.slots.iter().zip(&t.listed));
+        let bytes = forms.map(|(f, &at)| {
+            let bytes = f.as_ref().map_or(0, |f| h.fbytes(f));
+            assert!(bytes == 0 || at != u32::MAX, "{bytes} bytes on no list");
+            bytes
+        });
+        bytes.sum::<usize>()
+    });
+    assert_eq!(fs.cache_bytes.get(), held.sum::<usize>(), "the bytes held");
     let bases = fs.scan_keys.borrow().as_ref().unwrap().1.bases.len();
     let tables = tables.iter().filter_map(|c| {
         c.borrow().as_ref().map(|t| {
@@ -536,11 +557,66 @@ fn tabled(h: &Reader) -> Vec<u64> {
     tables.collect()
 }
 
+/// The next of `x`'s draws below `n`.
+fn draw(x: &mut u64, n: u32) -> u32 {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    (*x % u64::from(n)) as u32
+}
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// `n` writes to the keys from `at` and between them, committed.
+fn crowd(db: &mut Db, model: &mut Model, x: &mut u64, (at, round, n): (u32, u32, u32)) {
+    for _ in 0..n {
+        let k = at + draw(x, 90);
+        let mut name = key(k);
+        if draw(x, 3) == 0 {
+            name.extend_from_slice(format!("-{}", draw(x, 200)).as_bytes());
+        }
+        if draw(x, 8) == 0 {
+            db.delete(&name);
+            model.remove(&name);
+        } else {
+            let v = format!("{round}-{k}").into_bytes();
+            db.put(&name, &v);
+            model.insert(name, v);
+        }
+    }
+    db.commit().unwrap();
+}
+
+/// Scans of `h` from the crowded range and from anywhere, held to `model`.
+fn scans(h: &Reader, model: &Model, x: &mut u64, (at, keys): (u32, u32), what: &str) {
+    for i in 0..12 {
+        let from = key(if i < 4 {
+            at + draw(x, 90)
+        } else {
+            draw(x, keys)
+        });
+        let mut got = Vec::new();
+        h.scan(&from, 90, |k, v| got.push((k.to_vec(), v.to_vec())))
+            .unwrap();
+        let want = model.range(from..).take(90);
+        let want: Vec<_> = want.map(|(k, v)| (k.clone(), v.clone())).collect();
+        assert_eq!(got, want, "{what}, from {at}");
+    }
+}
+
 /// A handle's scans across landings and merges, which move the partitions
 /// and the pieces under the tables it carries, answer what the store holds.
 #[test]
 fn a_handles_carried_tables_answer_what_the_store_holds() {
-    for (forms, cache) in [(false, 0), (false, 64 << 10), (true, 0)] {
+    // One kilobyte, which another handle holds forms in, leaves a handle
+    // no room, and it holds its blocks wide.
+    for (forms, cache) in [
+        (false, 0),
+        (false, 64 << 10),
+        (true, 0),
+        (false, 1 << 10),
+        (true, 1 << 10),
+    ] {
         let opts = Options {
             upkeep: Upkeep::Inline,
             publish_in_background: false,
@@ -550,18 +626,16 @@ fn a_handles_carried_tables_answer_what_the_store_holds() {
             scan_cache_bytes: cache,
             ..Options::default()
         };
-        let (mut db, d, keys) = partitioned(&format!("carried-{forms}-{cache}"), 8, opts);
-        let mut model: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = (0..keys)
+        let (mut db, d) = empty(&format!("carried-{forms}-{cache}"), opts);
+        // Claimed before there are partitions, whose tables the least
+        // budget would refuse them.
+        let beside = db.reader().unwrap();
+        let h = db.reader().unwrap();
+        let keys = fill(&mut db, 8);
+        let mut model: Model = (0..keys)
             .map(|k| (key(k), b"value-of-a-few-bytes".to_vec()))
             .collect();
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = move |n: u32| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x % u64::from(n)) as u32
-        };
-        let h = db.reader().unwrap();
         let (mut stood, mut rewritten, mut shifted) = (0, 0, 0);
         let parts = |db: &Db| {
             in_op(db, |st| {
@@ -573,43 +647,25 @@ fn a_handles_carried_tables_answer_what_the_store_holds() {
         for round in 0..60 {
             // The writes crowd one range a round, and add keys to it, so
             // that its partition is rewritten and split and others stand.
-            let at = next(2) * keys / 2;
-            for _ in 0..400 {
-                let k = at + next(90);
-                let mut name = key(k);
-                if next(3) == 0 {
-                    name.extend_from_slice(format!("-{}", next(200)).as_bytes());
-                }
-                if next(8) == 0 {
-                    db.delete(&name);
-                    model.remove(&name);
-                } else {
-                    let v = format!("{round}-{k}").into_bytes();
-                    db.put(&name, &v);
-                    model.insert(name, v);
-                }
-            }
-            db.commit().unwrap();
-            let mut scans = |what: &str| {
-                for i in 0..12 {
-                    let from = key(if i < 4 { at + next(90) } else { next(keys) });
-                    let mut got = Vec::new();
-                    h.scan(&from, 90, |k, v| got.push((k.to_vec(), v.to_vec())))
-                        .unwrap();
-                    let want = model.range(from..).take(90);
-                    let want: Vec<_> = want.map(|(k, v)| (k.clone(), v.clone())).collect();
-                    assert_eq!(got, want, "{what}, round {round}");
-                }
-            };
-            scans("after a commit");
+            // Some come between a freeze and its landing, and are filed in
+            // the forms the scans before them made: a wide one is made
+            // with nothing filed, on no list, and holds bytes from there.
+            let at = draw(&mut x, 2) * keys / 2;
+            crowd(&mut db, &mut model, &mut x, (at, round, 400));
+            scans(&h, &model, &mut x, (at, keys), "after a commit");
             db.hold_seal_landing(true);
             db.seal().unwrap();
-            scans("after a freeze");
+            if cache == 1 << 10 {
+                scans(&beside, &model, &mut x, (at, keys), "beside");
+            }
+            scans(&h, &model, &mut x, (at, keys), "after a freeze");
+            crowd(&mut db, &mut model, &mut x, (at, round, 40));
+            scans(&h, &model, &mut x, (at, keys), "after the writes between");
             let held = tabled(&h);
             let before = db.shared.snap_stood.load(AtomicOrdering::Relaxed);
             db.hold_seal_landing(false);
             db.settle().unwrap();
-            scans("after a landing");
+            scans(&h, &model, &mut x, (at, keys), "after a landing");
             let carried = db.shared.snap_stood.load(AtomicOrdering::Relaxed) - before;
             stood += carried;
             let now = parts(&db);
@@ -631,11 +687,80 @@ fn a_handles_carried_tables_answer_what_the_store_holds() {
         }
         assert!(stood > 20, "premise: tables carried, {stood}");
         assert!(
-            rewritten > 5 && shifted > 0,
+            rewritten > 5 && (shifted > 0 || cache == 1 << 10),
             "premise: merges, {rewritten}, and tables moved, {shifted}"
         );
-        drop(h);
+        drop((beside, h));
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A wide form made with no key filed holds no bytes and is on no list. The
+/// first key filed in it puts it there: it counts, it can be let go, and a
+/// carry of the tables finds it.
+#[test]
+fn a_wide_form_is_listed_once_a_key_is_filed_in_it() {
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        publish_in_background: false,
+        l0_trigger: 1000,
+        zpages: ZPages::Off,
+        commit_forms: false,
+        scan_cache_bytes: 1 << 10,
+        ..Options::default()
+    };
+    let (mut db, d) = empty("wide-listed", opts);
+    // Claimed before there are partitions, whose tables a budget this small
+    // would refuse them. The forms of the one leave the other no room, and
+    // it holds its blocks wide.
+    let first = db.reader().unwrap();
+    let h = db.reader().unwrap();
+    let keys = fill(&mut db, 8);
+    let at = [5, keys / 2, keys - 50];
+    let scan = |r: &Reader, want: u32| {
+        for from in at {
+            let mut n = 0;
+            r.scan(&key(from), 10, |_, v| n += u32::from(v == b"again"))
+                .unwrap();
+            assert_eq!(n, want, "from {from}");
+        }
+    };
+    let wides = || {
+        let mut n = (0, 0);
+        for c in h.fs().tables.borrow().iter() {
+            for f in c.borrow().iter().flat_map(|t| t.slots.iter().flatten()) {
+                if matches!(**f, Cached::Wide(_)) {
+                    n = (n.0 + 1, n.1 + usize::from(h.fbytes(f) > 0));
+                }
+            }
+        }
+        n
+    };
+    let write = |db: &mut Db, more: &[u8]| {
+        for from in at {
+            db.put(&[&key(from)[..], more].concat(), b"again");
+        }
+        db.commit().unwrap();
+    };
+    write(&mut db, b"");
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    scan(&first, 1);
+    scan(&h, 1);
+    assert_eq!(wides(), (3, 0), "premise: wide forms with nothing filed");
+    write(&mut db, b"-new");
+    scan(&h, 2);
+    assert_eq!(wides(), (3, 3), "premise: a key filed in each");
+    tabled(&h);
+    let before = db.shared.snap_stood.load(AtomicOrdering::Relaxed);
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    scan(&h, 2);
+    let stood = db.shared.snap_stood.load(AtomicOrdering::Relaxed);
+    assert!(stood > before, "premise: the tables were carried");
+    tabled(&h);
+    drop((first, h));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
