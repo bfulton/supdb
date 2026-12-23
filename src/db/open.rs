@@ -382,7 +382,13 @@ impl Db {
             drop(held);
             return Err(crate::Error::from(put_back(dir, found, lock, e)));
         }
-        let mut lock = Some(lock.expect("the creation's lock, taken above"));
+        let mut lock = lock.expect("the creation's lock, taken above");
+        if held.is_none() {
+            if let Err(e) = lock.hold_dir(dir) {
+                return Err(crate::Error::from(put_back(dir, found, Some(lock), e)));
+            }
+        }
+        let mut lock = Some(lock);
         let real = dir.to_path_buf();
         // Every step from the barrier to the store returned, as one: one
         // that fails is put back as those before the barrier are, the
@@ -1176,10 +1182,13 @@ impl Db {
         // not name, which beside a live store are the seal and the merges
         // it has in flight. Taken already where the directory read as an
         // unfinished creation (above).
-        let lock = match lock_taken {
+        let mut lock = match lock_taken {
             Some(l) => l,
             None => StoreLock::take(dir)?,
         };
+        if held.is_none() {
+            lock.hold_dir(dir)?;
+        }
         if let Some(owed) = owed {
             owed()?;
         }

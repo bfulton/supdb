@@ -1385,9 +1385,9 @@ pub struct Db {
 pub(super) struct StoreLock {
     pub(super) file: vault::File,
     /// The store's directory, under a `flock` of its own where its
-    /// filesystem has one: it excludes a second open where the name `LOCK`
-    /// was removed under the first and made again. Taken after `LOCK` and
-    /// given up before it, so whoever holds `LOCK` finds it free.
+    /// filesystem has one (`hold_dir`): it excludes a second open where the
+    /// name `LOCK` was removed under the first and made again. Given up
+    /// before `LOCK`, so whoever holds `LOCK` finds it free.
     pub(super) dir: Option<vault::File>,
     /// The process that took the lock.
     pub(super) pid: u32,
@@ -1417,7 +1417,7 @@ impl StoreLock {
                 Ok(()) if !vault::is_at(&f, &path)? => continue,
                 Ok(()) => {
                     return Ok(StoreLock {
-                        dir: vault::lock_dir(dir).map_err(|e| StoreLock::refusal(dir, e))?,
+                        dir: None,
                         file: f,
                         pid: std::process::id(),
                     })
@@ -1425,6 +1425,14 @@ impl StoreLock {
                 Err(e) => return Err(StoreLock::refusal(dir, e)),
             }
         }
+    }
+
+    /// The directory held with its `LOCK`, for the life of a store in the
+    /// clear. Not under a cipher, where a `flock` on the directory is what
+    /// the writers of its marker take turns by (`vault::marker_excl`).
+    pub(super) fn hold_dir(&mut self, dir: &Path) -> Result<()> {
+        self.dir = vault::lock_dir(dir).map_err(|e| StoreLock::refusal(dir, e))?;
+        Ok(())
     }
 
     pub(super) fn refusal(dir: &Path, e: std::fs::TryLockError) -> std::io::Error {

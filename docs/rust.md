@@ -147,7 +147,8 @@ A store is open in one place at a time. A second open, from another process
 or from the same one, fails at once while the first holds the store's
 `LOCK` and the lock on its directory, and both go with the process that holds
 them. The second keeps a second open out where `LOCK` was removed by hand;
-a filesystem that locks no directory has the first alone. A close gives it
+a filesystem that locks no directory, and a store under a cipher, have the
+first alone. A close gives them
 up at once, whether or not a child the process forked still holds a copy of
 its descriptors.
 

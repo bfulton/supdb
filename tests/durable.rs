@@ -15244,9 +15244,9 @@ fn osl_pending_of(whole: &[u8], seq: u64, pending: &[String]) -> Vec<u8> {
 /// `b`, a publish after the owed one -- forged here, the owed publish's new
 /// segments flagged pending under the next sequence, and one of them lost
 /// -- and whose device may hold the owed publish whole there. The open's
-/// own slot write torn (`Options::tear_open_slot_write`) stops it after the
-/// sweep has removed what the slot it takes does not name and before
-/// anything rewrites `b`; a power cut then hands the next open what the
+/// own slot write torn (`Options::tear_open_slot_write`) stops it before
+/// anything rewrites `b`, and before the sweep of what the slot it takes
+/// does not name; a power cut then hands the next open what the
 /// device holds of `b`, which must not be the owed publish.
 fn osl_skipped(
     tag: &str,
@@ -15294,7 +15294,7 @@ fn osl_skipped(
         OS_SLOTS[a]
     );
     let _ = std::fs::remove_dir_all(&w);
-    // The open stopped between its sweep and its own write over `b`.
+    // The open stopped at its own write over `b`.
     let from = Db::trace_dir_io(k, true).len();
     let refused = match Db::open(
         k,
@@ -15313,8 +15313,8 @@ fn osl_skipped(
     let calls = osl_calls(k, from);
     Db::trace_dir_io(k, false);
     assert!(
-        new.iter().all(|n| !k.join(n).exists()),
-        "{tag}: premise: the open swept {new:?} before its slot write"
+        new.iter().all(|n| k.join(n).exists()),
+        "{tag}: the open swept some of {new:?} before its slot write"
     );
     // The power cut: every file as the page cache holds it, and `b` the
     // owed publish whole where no fdatasync of that file ran since the kill.
@@ -23262,6 +23262,17 @@ fn a_creation_v010_never_finished_is_no_store() {
             drop(db);
             let _ = std::fs::remove_dir_all(&c);
         }
+        // A log whose page says that something in it was durable, and holds
+        // nothing: its frames were lost.
+        let c = state("word");
+        let log = c.join("wal-00000000");
+        let mut b = std::fs::read(&log).unwrap();
+        b[12] ^= 1;
+        std::fs::write(&log, &b).unwrap();
+        let e = Db::create(&c, opts.clone()).err().expect("word");
+        assert!(e.to_string().contains("holds a store"), "word: {e}");
+        assert_eq!(std::fs::read(&log).unwrap(), b, "word: left");
+        let _ = std::fs::remove_dir_all(&c);
         let files = [
             "wal-00000000",
             "direct-00000000.tmp",
