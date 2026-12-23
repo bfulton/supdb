@@ -7040,6 +7040,19 @@ fn long_commit(db: &mut Db, n: &mut usize, keys: usize) -> supdb::Result<()> {
     Ok(())
 }
 
+/// The megabytes of its file a run's helper waits for at a time
+/// (`RUN_BACK`), a block of the run's table each.
+#[cfg(target_os = "linux")]
+const RUN_WAIT: u64 = 2;
+
+/// The blocks of a run's table that lie whole below `waits` waits: the
+/// first block begins behind the file's head, so the last of them ends past
+/// what was waited for.
+#[cfg(target_os = "linux")]
+fn blocks_below(waits: u64) -> u64 {
+    (waits * RUN_WAIT).saturating_sub(1)
+}
+
 /// A run's blocks are given up behind a writeback its helper waited for,
 /// and none behind one the device refused, the first or a later one. The
 /// refusal is told once, to the helper's wait, and every wait and sync
@@ -7072,7 +7085,8 @@ fn a_run_gives_up_no_block_behind_a_refused_writeback() {
         let e = told.unwrap();
         assert_eq!(e.raw_os_error(), Some(code), "{nth}: {e}");
         let gone = db.stream_recycled();
-        assert!(gone < nth, "{nth}: a block given up behind it");
+        let most = blocks_below(nth - 1);
+        assert!(gone <= most, "{nth}: {gone} given up, {most} waited for");
         long_commit(&mut db, &mut n, 1).expect_err("a commit after a kept failure");
         db.sync().expect_err("a sync after a kept failure");
         assert_eq!(db.stream_recycled(), gone, "{nth}: a block given up since");
@@ -7146,8 +7160,8 @@ fn a_runs_blocks_go_behind_a_sync_where_no_wait_for_a_range_is_believed() {
 /// a range: on a device no faster than the writer a wait is due at every
 /// turn, and the sync would be left to the run's close. The third wait is
 /// held until the writer is past `sync_ahead`, and the call after it is the
-/// sync. Each wait covers the megabyte it was made of and gives up no block
-/// past it, whatever has landed.
+/// sync. Each wait covers the bytes it was made of (`RUN_WAIT`) and gives up
+/// no block past them, whatever has landed.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_runs_helper_syncs_by_its_bytes_whatever_waits_are_due() {
@@ -7189,7 +7203,7 @@ fn a_runs_helper_syncs_by_its_bytes_whatever_waits_are_due() {
     made(3);
     let to = db.run_written_and_held().unwrap().0 + 1;
     grow(&mut db, to);
-    assert_eq!(db.stream_recycled(), 1, "two megabytes were waited for");
+    assert_eq!(db.stream_recycled(), blocks_below(2), "two waits were made");
     grow(&mut db, 12 << 20);
     go.send(()).unwrap();
     made(4);
