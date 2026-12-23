@@ -40,8 +40,9 @@ the open, and refuses a newer one by its version.
   from misuse, a refused store and a failure of the system's. A mistake in a
   call to a `SegmentWriter` is `ErrorKind::Refused`.
 - `SegmentWriter::finish` refuses a segment that is not what its caller wrote:
-  after a write or a sync that failed, and where the inline limit, the head
-  reserve or the marking changed after the first key.
+  after a write or a sync that failed, after a value given with no key open, and
+  where the inline limit, the head reserve or the marking changed after the
+  first key.
 - `Db::create` and `Db::open` remove nothing they did not make: a directory
   that is not a store is refused and left as found.
 - A `put` of a key above every key in the store is written as an append is,
