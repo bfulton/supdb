@@ -108,6 +108,22 @@ impl Reader {
         self.shared.resume_forms.store(on, AtomicOrdering::Relaxed);
     }
 
+    /// `scan_blocks` of a snapshot's handle over the published forms, each
+    /// of which may be published past the snapshot's end: made again with
+    /// the end taken away for as long as the walk goes on (`reach`).
+    #[cold]
+    #[inline(never)]
+    fn scan_blocks_reaching<F: FnMut(&[u8], &[u8])>(
+        &self,
+        from: &[u8],
+        limit: usize,
+        unsealed: &Snapshot,
+        f: &mut F,
+    ) -> Result<usize> {
+        let _reach = self.reach();
+        self.scan_blocks(from, limit, unsealed, f)
+    }
+
     /// PROTOTYPE: the scan over partitions and everything above them,
     /// block by block: a cached copy is walked, a clean block is walked in
     /// the partition, a sparse one with its deltas, and a block not yet
@@ -188,10 +204,13 @@ impl Reader {
             match self.slot {
                 Some(_) => {
                     let s = self.own();
-                    s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                     if canonical {
+                        if !self.reaches() {
+                            return self.scan_blocks_reaching(from, limit, unsealed, f);
+                        }
                         s.hit.fetch_add(1, AtomicOrdering::Relaxed);
                     }
+                    s.tried.fetch_add(1, AtomicOrdering::Relaxed);
                 }
                 None => {
                     self.shared
@@ -203,8 +222,6 @@ impl Reader {
                 }
             }
         }
-        // A form published past a snapshot's end is one the walk may load.
-        let _reach = canonical.then(|| self.reach());
         let complete = canonical && st.forms_complete.load(AtomicOrdering::Acquire);
         // One context for the scan: its tombstone flag is a walk over every
         // segment, which a context per block paid on every sparse walk.
