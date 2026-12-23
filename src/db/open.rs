@@ -1142,30 +1142,31 @@ impl Db {
             Encryption::Cipher(c) => c.expected().map(|mark| mark.seq()),
             _ => None,
         };
-        #[cfg(feature = "cipher")]
-        let mut under = None;
-        let held = match std::mem::take(&mut opts.encryption) {
+        // The store under a cipher and, beside it, what is left to do of
+        // its opening once the lock is taken.
+        type Owed = Box<dyn FnOnce() -> Result<()>>;
+        let (held, owed): (_, Option<Owed>) = match std::mem::take(&mut opts.encryption) {
             Encryption::None => {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 vault::refuse_marked(dir)?;
-                None
+                (None, None)
             }
             Encryption::Kernel(key) => {
                 dirkey::unlock(dir, &key)?;
                 lock_taken = Db::open_verdict(dir)?;
                 vault::refuse_marked(dir)?;
-                None
+                (None, None)
             }
             #[cfg(feature = "cipher")]
             Encryption::Cipher(cipher) => {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
-                let cipher = cipher.within(opts.stated_room());
-                let held = vault::Vault::open(dir, &cipher)?;
-                under = Some(cipher);
-                Some(held)
+                let given = cipher.within(opts.stated_room());
+                let held = vault::Vault::open(dir, &given)?;
+                let owed = held.owed_under_lock(given);
+                (Some(held), Some(Box::new(owed)))
             }
         };
         // The lock on the directory itself, once the encryption the store
@@ -1179,9 +1180,8 @@ impl Db {
             Some(l) => l,
             None => StoreLock::take(dir)?,
         };
-        #[cfg(feature = "cipher")]
-        if let (Some(h), Some(cipher)) = (&held, under.take()) {
-            h.vault().owe_under_lock(&cipher)?;
+        if let Some(owed) = owed {
+            owed()?;
         }
         let decoy = held.as_ref().map(vault::Held::dir);
         // The directory the caller named, which a refusal names.
