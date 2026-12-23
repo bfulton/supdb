@@ -1374,6 +1374,17 @@ impl Reader {
         }
     }
 
+    /// Asserted in a checked build where a state is read off the store's
+    /// pointer and not off an operation's (`state`): the caller is inside
+    /// an operation, without which the state may be freed as it is read.
+    #[inline(always)]
+    pub(super) fn reads_pinned(&self) {
+        debug_assert!(
+            self.depth.get() > 0,
+            "the store's state is read outside an operation"
+        );
+    }
+
     pub(super) fn segs(&self) -> &[std::sync::Arc<Seg>] {
         &self.state().segs
     }
