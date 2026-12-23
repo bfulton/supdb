@@ -2038,9 +2038,10 @@ impl Reader {
     /// close, as with any write under the held log. `Ok(false)`, with
     /// nothing written, where the live table is full: the writer's next
     /// `commit` freezes it, and the write is made again after that.
-    /// `InvalidInput`, with nothing written, for a key longer than
-    /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`], and
-    /// through a handle that holds a snapshot.
+    /// `ErrorKind::Refused`, with nothing written, for a key longer than
+    /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`], through a
+    /// handle that holds a snapshot, and once the store has closed or
+    /// dropped.
     ///
     /// Inside a read of this handle's -- its callback, or while a cursor of
     /// it stands -- the write goes to the store as it is and not as the
@@ -2113,7 +2114,7 @@ impl Reader {
         let st = self.state();
         if st.mem.shared.is_none() {
             // As `write_shared` answers a put to the one writer's table.
-            return Ok(CondWrite::Full);
+            return self.no_table().map(|_| CondWrite::Full);
         }
         // The handle's table-local state taken out of its cell for the
         // write, since the read below the table reads through this handle.
@@ -2140,7 +2141,7 @@ impl Reader {
         // `Reader::leave_idle`): read after the pin, for a handle and for
         // the writer alike.
         if write_reads_closed(&mem.closed) {
-            return Ok(CondWrite::Full);
+            return self.no_table().map(|_| CondWrite::Full);
         }
         let hash = mem.hash(key);
         let rd = Some(&self.shared.readers);
@@ -2508,13 +2509,13 @@ impl Reader {
             // -- commit, and write again -- and the commit finds this
             // handle among the writers and installs a shared table
             // (`Db::share_look`).
-            return Ok(false);
+            return self.no_table();
         }
         // A table its freeze has closed takes no write (`Db::close_shared`):
         // read after the write has said it is in flight, so that one that
         // reads it open is one the freeze waits for.
         if write_reads_closed(&mem.closed) {
-            return Ok(false);
+            return self.no_table();
         }
         let hold = self
             .shared
@@ -2604,11 +2605,11 @@ impl Reader {
         if mem.shared.is_none() {
             // As a put to the one writer's table is answered
             // (`write_shared`).
-            return Ok(false);
+            return self.no_table().map_err(crate::Error::from);
         }
         // And as a put to a table its freeze has closed is.
         if write_reads_closed(&mem.closed) {
-            return Ok(false);
+            return self.no_table().map_err(crate::Error::from);
         }
         let hash = mem.hash(key);
         let mut l = self.held_local()?;
@@ -2676,6 +2677,20 @@ impl Reader {
             self.write_inside();
         }
         Ok((w, self.entered()))
+    }
+
+    /// The answer to a write no live table is there to take: `false`, the
+    /// caller's to commit and write again, or once the store has ended
+    /// (`Db::end_writes`), where no commit will come, the refusal.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn no_table(&self) -> Result<bool> {
+        if self.shared.ended.load(AtomicOrdering::SeqCst) {
+            return Err(misuse(
+                "the store this handle writes to is closed: nothing is left to keep the write",
+            ));
+        }
+        Ok(false)
     }
 
     /// A write inside an operation of its handle's: the handle's reads

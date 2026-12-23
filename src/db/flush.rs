@@ -367,6 +367,12 @@ impl Db {
         t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
         t.recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
+        // One made as the store closes takes no write: none of the store's
+        // seals would come for it.
+        if shared && self.shared.ended.load(AtomicOrdering::Relaxed) {
+            t.closed.store(true, AtomicOrdering::Relaxed);
+            t.settled.store(true, AtomicOrdering::Relaxed);
+        }
         // The table the writer installs for its handles, made whole here,
         // before anyone else has it.
         if shared && self.share_flip.take() {
@@ -1848,6 +1854,20 @@ impl Db {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             hold.fetch_and(!8, AtomicOrdering::AcqRel);
+        }
+    }
+
+    /// The handles' writes ended with the store: each from here on is
+    /// refused (`Reader::no_table`), whether the live table is a shared
+    /// one, closed here, or the one writer's. The flag is stored before
+    /// the table is closed, for a write that reads it closed to read. A
+    /// write that read it open is not waited for: a close waits for it
+    /// (`close_shared`), and a drop, which keeps nothing of it, does not.
+    pub(super) fn end_writes(&self) {
+        self.shared.ended.store(true, AtomicOrdering::SeqCst);
+        let mem = self.mem();
+        if mem.shared.is_some() {
+            mem.closed.store(true, AtomicOrdering::SeqCst);
         }
     }
 

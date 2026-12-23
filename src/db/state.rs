@@ -955,6 +955,10 @@ pub(super) struct Shared {
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.
     pub(super) shares: bool,
+    /// Whether the store is closing, or gone (`Db::end_writes`): a handle's
+    /// write that no table is there to take asks it, and is refused where
+    /// it would be answered to come again after a commit.
+    pub(super) ended: std::sync::atomic::AtomicBool,
     /// Whether a seal's ordered index carries its piece's facts
     /// (`KeyCheck::AtFirstRead`), read by the seal's job from the state
     /// it already holds rather than captured beside it.
