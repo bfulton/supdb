@@ -35,6 +35,7 @@ use crate::blob::{Blob, SparseBlob};
 use crate::bytes::{short, Bytes, VecBytes};
 use crate::Result;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 /// The largest object this ABI addresses.
 const MAX_OBJECT: u64 = u32::MAX as u64;
@@ -148,14 +149,73 @@ fn sparse_only(what: &str) -> std::io::Error {
     )
 }
 
+/// A call's answer, as the host reads it out of the module's memory. An
+/// answer there is no memory for is an error of the call (`framed`): grown
+/// as a `Vec` grows itself, it would end the module, and every reader open
+/// in it.
+#[derive(Default)]
+struct Out {
+    buf: Vec<u8>,
+    /// The length of an answer that did not fit, counted on past where it
+    /// stopped fitting, and zero while it fits.
+    lost: usize,
+}
+
+impl Out {
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.lost = 0;
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if self.lost == 0 && self.room(bytes.len()) {
+            self.buf.extend_from_slice(bytes);
+            return;
+        }
+        // The first that did not fit gives back what did.
+        self.lost += std::mem::take(&mut self.buf).len();
+        self.lost = self.lost.saturating_add(bytes.len());
+    }
+
+    /// Room for `n` bytes more: twice the buffer where it has to grow, as a
+    /// `Vec` takes, then an eighth more of it, and then no more than asked.
+    fn room(&mut self, n: usize) -> bool {
+        self.buf.capacity() - self.buf.len() >= n
+            || self.buf.try_reserve(n).is_ok()
+            || self
+                .buf
+                .try_reserve_exact(n.max(self.buf.len() / 8))
+                .is_ok()
+            || self.buf.try_reserve_exact(n).is_ok()
+    }
+
+    /// One key of a count's frame: its length, its count and its bytes.
+    fn key(&mut self, k: &[u8], count: u64) {
+        self.push(&(k.len() as u32).to_le_bytes());
+        self.push(&count.to_le_bytes());
+        self.push(k);
+    }
+
+    /// The answer's length, once its first word says how many it holds.
+    fn framed(&mut self, n: usize) -> Result<u32> {
+        if self.lost != 0 {
+            return Err(crate::bytes::no_room(self.lost).into());
+        }
+        self.buf[..4].copy_from_slice(&(n as u32).to_le_bytes());
+        Ok(self.buf.len() as u32)
+    }
+}
+
 /// Everything the module holds between calls.
 ///
 /// One thread, because wasm32-unknown-unknown is one thread and a Web Worker
 /// is one thread. A `RefCell` here is a real check rather than a formality:
 /// a host callback that re-entered would be caught instead of corrupting.
 struct State {
-    blobs: Vec<Option<AnyBlob>>,
-    out: Vec<u8>,
+    /// A reader in use is held by the call beside this, so a call that
+    /// ends the module's run half way leaves it open.
+    blobs: Vec<Option<Rc<AnyBlob>>>,
+    out: Out,
     err: String,
     /// The last failure's kind, by its name (`ErrorKind::name`), beside its
     /// words: the browser is handed the name, so no list of kinds is kept
@@ -166,7 +226,10 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State {
         blobs: Vec::new(),
-        out: Vec::new(),
+        out: Out {
+            buf: Vec::new(),
+            lost: 0,
+        },
         err: String::new(),
         kind: "",
     });
@@ -194,28 +257,23 @@ fn fail_as<T>(kind: crate::ErrorKind, msg: String, sentinel: T) -> T {
 }
 
 /// Run `f` against the blob at `h`, reporting an error rather than trapping.
-fn with_blob<T>(h: u32, sentinel: T, f: impl FnOnce(&AnyBlob, &mut Vec<u8>) -> Result<T>) -> T {
-    let taken = STATE.with(|s| {
+fn with_blob<T>(h: u32, sentinel: T, f: impl FnOnce(&AnyBlob, &mut Out) -> Result<T>) -> T {
+    let held = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.err.clear();
         st.kind = "";
-        match st.blobs.get_mut(h as usize) {
-            Some(slot) => slot.take(),
-            None => None,
-        }
+        st.blobs.get(h as usize).cloned().flatten()
     });
-    let Some(blob) = taken else {
+    let Some(blob) = held else {
         return fail(format!("no open reader with handle {h}"), sentinel);
     };
-    // The blob is out of the table for the duration, so a host callback that
-    // re-enters cannot alias it. Put back before returning, always.
+    // The answer is out of the state for the duration, so that a host
+    // callback that re-enters does not find it borrowed.
     let mut out = STATE.with(|s| std::mem::take(&mut s.borrow_mut().out));
     out.clear();
     let r = f(&blob, &mut out);
     STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        st.out = out;
-        st.blobs[h as usize] = Some(blob);
+        s.borrow_mut().out = out;
     });
     match r {
         Ok(v) => v,
@@ -228,7 +286,7 @@ fn put(state_blob: AnyBlob) -> u32 {
         let mut st = s.borrow_mut();
         st.err.clear();
         st.kind = "";
-        st.blobs.push(Some(state_blob));
+        st.blobs.push(Some(Rc::new(state_blob)));
         (st.blobs.len() - 1) as u32
     })
 }
@@ -236,18 +294,22 @@ fn put(state_blob: AnyBlob) -> u32 {
 // ------------------------------------------------------------------ memory --
 
 /// Allocate `len` bytes in this module's memory. The host writes an object
-/// into it and hands the pointer to `supdb_open_mem`.
+/// into it and hands the pointer to `supdb_open_mem`. Null where there is
+/// no room for them.
 ///
 /// # Safety
 /// The returned pointer is only valid until `supdb_free` is called with the
 /// same pointer and length.
 #[no_mangle]
 pub extern "C" fn supdb_alloc(len: u32) -> *mut u8 {
-    // `vec![0u8; n]` allocates exactly `n`, where `with_capacity` may
-    // allocate more. `supdb_free` and `supdb_open_mem` both reconstruct the
+    // Exactly `len`, where `with_capacity` may allocate more. `supdb_free` and `supdb_open_mem` both reconstruct the
     // `Vec` with capacity `len`, and handing the allocator back a capacity it
     // did not give out is undefined behaviour rather than a leak.
-    let mut v = vec![0u8; len as usize];
+    let mut v = Vec::new();
+    if v.try_reserve_exact(len as usize).is_err() {
+        return std::ptr::null_mut();
+    }
+    v.resize(len as usize, 0u8);
     let p = v.as_mut_ptr();
     std::mem::forget(v);
     p
@@ -292,7 +354,7 @@ pub extern "C" fn supdb_error_kind_len() -> u32 {
 /// Pointer to the framed result of the last call that produced one.
 #[no_mangle]
 pub extern "C" fn supdb_out_ptr() -> *const u8 {
-    STATE.with(|s| s.borrow().out.as_ptr())
+    STATE.with(|s| s.borrow().out.buf.as_ptr())
 }
 
 // ------------------------------------------------------------------ plans --
@@ -301,14 +363,14 @@ pub extern "C" fn supdb_out_ptr() -> *const u8 {
 /// u32 len`. Offsets fit, because this ABI refuses objects at or over 4 GiB
 /// at open (`MAX_OBJECT`), and an open plan is bounded by the `object_len`
 /// the caller passes.
-fn frame_ranges(ranges: &[(u64, u64)], out: &mut Vec<u8>) -> u32 {
+fn frame_ranges(ranges: &[(u64, u64)], out: &mut Out) -> Result<u32> {
     out.clear();
-    out.extend_from_slice(&(ranges.len() as u32).to_le_bytes());
+    out.push(&0u32.to_le_bytes());
     for (off, len) in ranges {
-        out.extend_from_slice(&(*off as u32).to_le_bytes());
-        out.extend_from_slice(&(*len as u32).to_le_bytes());
+        out.push(&(*off as u32).to_le_bytes());
+        out.push(&(*len as u32).to_le_bytes());
     }
-    out.len() as u32
+    out.framed(ranges.len())
 }
 
 /// How many leading bytes of the object the host must have before
@@ -344,15 +406,15 @@ pub unsafe extern "C" fn supdb_open_plan(ptr: *const u8, len: u32, object_len: f
     // SAFETY: the pointer and length this function's `# Safety` asks for.
     let head = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
     match crate::blob::open_ranges(head, object_len) {
-        Ok(ranges) => STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.err.clear();
-            st.kind = "";
-            let mut out = std::mem::take(&mut st.out);
-            let n = frame_ranges(&ranges, &mut out);
-            st.out = out;
-            n
-        }),
+        Ok(ranges) => {
+            let framed = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.err.clear();
+                st.kind = "";
+                frame_ranges(&ranges, &mut st.out)
+            });
+            framed.unwrap_or_else(|e| fail_err(e, u32::MAX))
+        }
         Err(e) => fail_err(e, u32::MAX),
     }
 }
@@ -485,7 +547,7 @@ pub unsafe extern "C" fn supdb_ranges(h: u32, ptr: *const u8, len: u32) -> u32 {
             keys.push(key);
         }
         let ranges = on!(b, ranges_for_many, &keys)?;
-        Ok(frame_ranges(&ranges, out))
+        frame_ranges(&ranges, out)
     })
 }
 
@@ -501,10 +563,12 @@ pub extern "C" fn supdb_index_bytes(h: u32) -> u32 {
     with_blob(h, u32::MAX, |b, _| Ok(any!(b, index_bytes) as u32))
 }
 
-/// Checkpoint generation this reader opened.
+/// Checkpoint generation this reader opened, or `u64::MAX` on failure,
+/// which leaves words behind it where an object of that generation leaves
+/// none (`supdb_error_len`).
 #[no_mangle]
-pub extern "C" fn supdb_generation(h: u32) -> u32 {
-    with_blob(h, u32::MAX, |b, _| Ok(any!(b, version).0 as u32))
+pub extern "C" fn supdb_generation(h: u32) -> u64 {
+    with_blob(h, u64::MAX, |b, _| Ok(any!(b, version).0))
 }
 
 /// Values under a key, without decoding them.
@@ -566,13 +630,12 @@ pub unsafe extern "C" fn supdb_lookup(h: u32, kptr: *const u8, klen: u32) -> u32
     // SAFETY: the pointer and length this function's `# Safety` asks for.
     let key = unsafe { std::slice::from_raw_parts(kptr, klen as usize) };
     with_blob(h, u32::MAX, |b, out| {
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(&0u32.to_le_bytes());
         let n = on!(b, read_all, key, |v: &[u8]| {
-            out.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            out.extend_from_slice(v);
+            out.push(&(v.len() as u32).to_le_bytes());
+            out.push(v);
         })?;
-        out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-        Ok(out.len() as u32)
+        out.framed(n as usize)
     })
 }
 
@@ -592,12 +655,11 @@ pub unsafe extern "C" fn supdb_read_concat(h: u32, kptr: *const u8, klen: u32) -
     // SAFETY: the pointer and length this function's `# Safety` asks for.
     let key = unsafe { std::slice::from_raw_parts(kptr, klen as usize) };
     with_blob(h, u32::MAX, |b, out| {
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(&0u32.to_le_bytes());
         let n = on!(b, read_all, key, |v: &[u8]| {
-            out.extend_from_slice(v);
+            out.push(v);
         })?;
-        out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-        Ok(out.len() as u32)
+        out.framed(n as usize)
     })
 }
 
@@ -616,16 +678,12 @@ pub unsafe extern "C" fn supdb_scan_counts(h: u32, fptr: *const u8, flen: u32, l
     // SAFETY: the pointer and length this function's `# Safety` asks for.
     let from = unsafe { std::slice::from_raw_parts(fptr, flen as usize) };
     with_blob(h, u32::MAX, |b, out| {
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(&0u32.to_le_bytes());
         let n = on!(b, scan_counts, from, limit as usize, |k: &[u8], c: u64| {
-            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(c as u32).to_le_bytes());
-            out.extend_from_slice(&((c >> 32) as u32).to_le_bytes());
-            out.extend_from_slice(k);
+            out.key(k, c);
             true
         })?;
-        out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-        Ok(out.len() as u32)
+        out.framed(n as usize)
     })
 }
 
@@ -650,7 +708,7 @@ pub unsafe extern "C" fn supdb_scan_counts_fixed(
     // SAFETY: the pointer and length this function's `# Safety` asks for.
     let from = unsafe { std::slice::from_raw_parts(fptr, flen as usize) };
     with_blob(h, u32::MAX, |b, out| {
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(&0u32.to_le_bytes());
         let n = on!(
             b,
             scan_counts_fixed,
@@ -659,15 +717,11 @@ pub unsafe extern "C" fn supdb_scan_counts_fixed(
             width,
             |k: &[u8], c: Option<u64>| {
                 let c = c.unwrap_or(u64::MAX);
-                out.extend_from_slice(&(k.len() as u32).to_le_bytes());
-                out.extend_from_slice(&(c as u32).to_le_bytes());
-                out.extend_from_slice(&((c >> 32) as u32).to_le_bytes());
-                out.extend_from_slice(k);
+                out.key(k, c);
                 true
             }
         )?;
-        out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-        Ok(out.len() as u32)
+        out.framed(n as usize)
     })
 }
 
@@ -707,15 +761,15 @@ pub extern "C" fn supdb_open_sparse_plan_opts(phase: u32, flags: u32) -> u32 {
         .into()),
     };
     match r {
-        Ok(ranges) => STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.err.clear();
-            st.kind = "";
-            let mut out = std::mem::take(&mut st.out);
-            let n = frame_ranges(&ranges, &mut out);
-            st.out = out;
-            n
-        }),
+        Ok(ranges) => {
+            let framed = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.err.clear();
+                st.kind = "";
+                frame_ranges(&ranges, &mut st.out)
+            });
+            framed.unwrap_or_else(|e| fail_err(e, u32::MAX))
+        }
         Err(e) => fail_err(e, u32::MAX),
     }
 }
@@ -799,7 +853,7 @@ pub unsafe extern "C" fn supdb_dict_plan(
                 )))
             }
         };
-        Ok(frame_ranges(&ranges, out))
+        frame_ranges(&ranges, out)
     })
 }
 
@@ -820,16 +874,12 @@ pub unsafe extern "C" fn supdb_dict_counts(
     let (lo, hi) = unsafe { range_args(lptr, llen, hptr, hlen) };
     with_blob(h, u32::MAX, |b, out| {
         let sb = as_sparse(b, "supdb_dict_counts")?;
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(&0u32.to_le_bytes());
         let n = sb.dictionary_counts(lo, hi, |k: &[u8], c: u64| {
-            out.extend_from_slice(&(k.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(c as u32).to_le_bytes());
-            out.extend_from_slice(&((c >> 32) as u32).to_le_bytes());
-            out.extend_from_slice(k);
+            out.key(k, c);
             true
         })?;
-        out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-        Ok(out.len() as u32)
+        out.framed(n as usize)
     })
 }
 
@@ -866,19 +916,8 @@ pub unsafe extern "C" fn supdb_dict_ranges(
         if let Some(e) = failed {
             return Err(crate::Error::from(e));
         }
-        all.sort_unstable();
-        // Merge the overlapping and the adjacent, as every plan is.
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (off, len) in all {
-            match merged.last_mut() {
-                Some(last) if off <= last.0 + last.1 => {
-                    let end = (off + len).max(last.0 + last.1);
-                    last.1 = end - last.0;
-                }
-                _ => merged.push((off, len)),
-            }
-        }
-        Ok(frame_ranges(&merged, out))
+        crate::blob::merge_ranges(&mut all);
+        frame_ranges(&all, out)
     })
 }
 
@@ -896,7 +935,7 @@ pub unsafe extern "C" fn supdb_dict_read_concat(h: u32, kptr: *const u8, klen: u
         let sb = as_sparse(b, "supdb_dict_read_concat")?;
         let mut hi = key.to_vec();
         hi.push(0);
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(&0u32.to_le_bytes());
         let mut n = 0u64;
         let mut failed: Option<std::io::Error> = None;
         sb.dictionary_walk(key, Some(hi.as_slice()), |k, exts, tail| {
@@ -905,7 +944,7 @@ pub unsafe extern "C" fn supdb_dict_read_concat(h: u32, kptr: *const u8, klen: u
             }
             if let Err(e) = sb.read_exts(exts, tail, |v: &[u8]| {
                 n += 1;
-                out.extend_from_slice(v);
+                out.push(v);
             }) {
                 failed = Some(std::io::Error::from(e));
             }
@@ -914,7 +953,6 @@ pub unsafe extern "C" fn supdb_dict_read_concat(h: u32, kptr: *const u8, klen: u
         if let Some(e) = failed {
             return Err(crate::Error::from(e));
         }
-        out[0..4].copy_from_slice(&(n as u32).to_le_bytes());
-        Ok(out.len() as u32)
+        out.framed(n as usize)
     })
 }

@@ -30,6 +30,11 @@ impl Reader {
     /// nothing while a handle is live (`Db::put_pinned`), so what a handle
     /// claimed after a commit reads was committed, and stays as it read it,
     /// and a handle claimed from a handle is refused nothing.
+    ///
+    /// A handle may outlive the store, and reads on what it held. The last
+    /// one of a store under a cipher ends the thread that gives the store's
+    /// cache back, which until then keeps those reads within
+    /// `StoreCipher::cache_bytes`.
     pub fn reader(&self) -> crate::Result<Reader> {
         let _e = self.entered();
         let mem = self.mem();
@@ -89,7 +94,6 @@ impl Reader {
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
-            rests_broken: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
@@ -155,7 +159,6 @@ impl Reader {
                 snap_owed: std::cell::Cell::new(false),
                 moved: std::cell::Cell::new(None),
                 moved_under: std::cell::RefCell::new(Vec::new()),
-                rests_broken: std::cell::RefCell::new(Vec::new()),
                 cursors: std::cell::Cell::new(0),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
@@ -248,6 +251,9 @@ impl Reader {
         // a half instructions a key of the writer's round, in a function
         // no line of it runs (the same count's `work` at `e002b04`).
         let rests = self.shared.pager.is_some();
+        if let (true, Some(p)) = (counted, self.shared.pager.as_ref()) {
+            p.enter();
+        }
         let tables_off = counted && self.tables_refused();
         if counted && !tables_off {
             self.shared
@@ -294,7 +300,6 @@ impl Reader {
             snap_owed: std::cell::Cell::new(false),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
-            rests_broken: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
@@ -778,11 +783,28 @@ impl Db {
     /// `WriterOp` for what this one says besides. Out of line, as it was
     /// while a pin indexed the table: inlined once the pin reached its
     /// slot by address, it moved its instructions into every caller's
-    /// count (`scripts/cost.sh`, the land probe).
-    #[inline(never)]
+    /// count (`scripts/cost.sh`, the land probe). The start is what is out
+    /// of line (`op_begin`) and the guard is made here, of the handle the
+    /// caller has, as `Reader::entered` makes a read's and for its reason.
+    #[inline(always)]
     pub(super) fn op(&self) -> WriterOp {
-        std::mem::forget(self.r.enter_writer());
+        std::mem::forget(self.op_begin());
         WriterOp(&self.r)
+    }
+
+    /// `op`'s start, whose last step may be a jump (`Reader::enter_marked`).
+    #[inline(never)]
+    fn op_begin(&self) -> Entered<'_> {
+        self.r.enter_writer()
+    }
+
+    /// The guard of a look at the store through `&self`, begun and ended as
+    /// a read of the writer's handle is: a cursor of the store may stand
+    /// beside it, whose slot says again at the look's end that it holds
+    /// nothing, which the end of an operation that holds the store by
+    /// `&mut` (`op`) has no cursor to say for.
+    pub(super) fn look(&self) -> Entered<'_> {
+        self.r.entered()
     }
 
     /// The segment work moved to a thread of its own where the options
@@ -1269,7 +1291,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_tables(&self) -> usize {
-        let _op = self.op();
+        let _op = self.look();
         self.state().frozen.len()
     }
 
@@ -1290,26 +1312,8 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_bytes_held(&self) -> (u64, u64) {
-        let _op = self.op();
+        let _op = self.look();
         (Db::frozen_held(self.state()), self.shared.frozen_bytes)
-    }
-
-    /// A test's: `hold_seal_landing(false)` after `after`, from a thread
-    /// of its own, for a test whose thread is the writer waiting on the
-    /// seals the hold keeps.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn release_seal_landing_after(
-        &self,
-        after: std::time::Duration,
-    ) -> std::thread::JoinHandle<()> {
-        let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(after);
-            shared
-                .seal_hold
-                .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
-        })
     }
 
     /// A test's: `hold_seal_landing(false)` from a thread of its own once
@@ -1392,7 +1396,7 @@ impl Db {
     #[doc(hidden)]
     pub fn zpage_left_seals(&self) -> usize {
         let names: std::collections::HashSet<String> = {
-            let _op = self.op();
+            let _op = self.look();
             self.segs()
                 .iter()
                 .filter(|s| s.level > 0)
@@ -1448,7 +1452,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_nos(&self) -> Vec<u8> {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter(|s| s.level > 0)
@@ -1462,7 +1466,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_foot(&self) -> u64 {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter(|s| s.level > 0 && s.z.get().is_some_and(|z| z.is_stride()))
@@ -1479,7 +1483,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn partition_ranges(&self) -> Vec<PartitionRange> {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter(|s| s.level > 0)
@@ -1493,7 +1497,7 @@ impl Db {
     }
 
     pub fn segments(&self) -> usize {
-        let _op = self.op();
+        let _op = self.look();
         // The segments and the seals in flight from one state: the frozen
         // table stands for the segment its seal has not yet published, and
         // so does a table a `sync` handed without a freeze (`hand_tail`)
@@ -2158,14 +2162,6 @@ impl Db {
             .1
     }
 
-    /// A test's: the seal threads waiting now at a hold of
-    /// `hold_seal_landing`, each having written nothing.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn seals_at_landing_hold(&self) -> usize {
-        self.shared.seals_at_landing.load(AtomicOrdering::Acquire)
-    }
-
     /// A test's: while `on`, the segment work's poll lands nothing while a
     /// seal's readable phase is due -- the seal's phases and a merge's
     /// landing alike -- so a seal thread that has signalled its segments
@@ -2348,7 +2344,7 @@ impl Db {
     /// read as one opened with `Options::shared_writers` is, its block
     /// cache standing down.
     pub fn sharing(&self) -> bool {
-        let _op = self.op();
+        let _op = self.look();
         self.r.sharing()
     }
 
@@ -2357,7 +2353,7 @@ impl Db {
     /// state may hold shared tables still on their way to the segments
     /// (`sharing`), and a handle's write asks again.
     pub fn live_shared(&self) -> bool {
-        let _op = self.op();
+        let _op = self.look();
         self.mem().shared.is_some()
     }
 
@@ -2877,18 +2873,6 @@ pub(super) struct ZAttachLines {
 /// for.
 pub(super) const ZSETTLE_ROUNDS: usize = 4;
 
-/// Where in a round of `Db::zpages_settle_with` its seam is called.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ZRound {
-    /// The partitions the round will give form files are listed and none is
-    /// built: what lands now retires a partition before its build opens it.
-    Listed,
-    /// They are built and attached, and the segment work has not been joined
-    /// again: what lands now retires a partition whose form file is made.
-    Built,
-}
-
 /// The second form's building and attaching (`Options::zpages`), on the
 /// calling thread: there is no builder thread, no controller and nothing
 /// that retires a form file before its segment goes.
@@ -3173,19 +3157,6 @@ impl Db {
     /// arm would measure the raw form.
     #[doc(hidden)]
     pub fn zpages_settle(&mut self) -> crate::Result<()> {
-        self.zpages_settle_with(&mut |_, _| {})
-    }
-
-    /// `zpages_settle`, with `between` called on the store at two points of
-    /// every round that has a partition to give a form file (`ZRound`): a
-    /// test's seam for what lands between the steps of a round, which no
-    /// schedule of the segment work makes happen on purpose. It is not
-    /// called by a round that has nothing to give.
-    #[doc(hidden)]
-    pub fn zpages_settle_with(
-        &mut self,
-        between: &mut dyn FnMut(&mut Db, ZRound),
-    ) -> crate::Result<()> {
         if self.opts.zpages != ZPages::Always {
             // Nothing is forced, and a failure the store keeps, one the
             // writer has not heard yet too, is this call's answer as it is
@@ -3197,8 +3168,7 @@ impl Db {
         }
         // Where the segment work has a thread of its own, the builds are
         // its (`Maint::z_step`): this waits for every partition to have
-        // its form file or its reason, and the seams below are the inline
-        // home's alone.
+        // its form file or its reason.
         if matches!(self.maint, MaintHome::Away(_)) {
             self.settle()?;
             self.maint_request(MaintAsk::ZSettle)?;
@@ -3244,7 +3214,6 @@ impl Db {
                 }
                 break;
             }
-            between(self, ZRound::Listed);
             for seg in &todo {
                 let ev = &self.shared.z;
                 if seg.z.get().is_some_and(|z| z.damaged()) {
@@ -3279,7 +3248,6 @@ impl Db {
                     self.z_give(seg);
                 }
             }
-            between(self, ZRound::Built);
             self.settle()?;
             let live: Vec<String> = {
                 let _op = self.op();
@@ -3476,7 +3444,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_form_files(&self) -> Vec<(String, u64, usize, bool)> {
-        let _op = self.op();
+        let _op = self.look();
         self.segs()
             .iter()
             .filter_map(|s| {

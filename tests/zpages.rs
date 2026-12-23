@@ -726,16 +726,6 @@ fn one_partition(name: &str, n: usize, seed: u64) -> (PathBuf, Model, Vec<Vec<u8
     (dir, model, keys)
 }
 
-fn copy_dir(from: &Path, to: &Path) {
-    let _ = std::fs::remove_dir_all(to);
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap().flatten() {
-        if e.file_type().unwrap().is_file() {
-            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-        }
-    }
-}
-
 /// Keys around `k`: it, one byte either side of it, a proper prefix of it,
 /// and two keys that extend it.
 fn around(k: &[u8]) -> Vec<Vec<u8>> {
@@ -1036,7 +1026,7 @@ impl std::ops::DerefMut for Opened {
 /// of twelve beside a build).
 fn open_changed(dir: &Path, name: &str, change: impl FnOnce(&Path)) -> Opened {
     let copy = scratch(name);
-    copy_dir(dir, &copy);
+    common::copy_dir(dir, &copy);
     let files = form_files(&copy);
     assert_eq!(files.len(), 1);
     change(&files[0]);
@@ -1078,7 +1068,7 @@ fn a_flipped_byte_in_a_form_file_is_never_an_answer() {
     assert!(pages > 40, "{pages} pages");
     let sampled = supdb::db::zpage_samples(pages);
     let work = scratch("flips-work");
-    copy_dir(&dir, &work);
+    common::copy_dir(&dir, &work);
     let target = form_files(&work).remove(0);
     let f = std::fs::OpenOptions::new()
         .read(true)
@@ -1211,7 +1201,7 @@ fn a_file_that_is_not_a_form_file_is_refused_and_the_partition_is_read_raw() {
     }
     // No file at all is no rejection.
     let copy = scratch("notside-none");
-    copy_dir(&dir, &copy);
+    common::copy_dir(&dir, &copy);
     std::fs::remove_file(&form_files(&copy)[0]).unwrap();
     let db = Db::open(&copy, forced(|o| o.zpages_eager = false)).unwrap();
     let c = db.zpage_counts();
@@ -4178,14 +4168,8 @@ fn at_the_census_the_controller_copies_heads_only_where_the_model_says_the_store
 #[cfg(target_os = "linux")]
 #[test]
 fn the_injected_clock_waits_for_a_sample_on_its_thread() {
-    let (dir, db, model, _inject) = auto_store_with(
-        "sample-in-flight",
-        1 << 40,
-        1_000_000.0,
-        FAULT_40US,
-        |_| {},
-        |db| db.hold_zpage_thread(supdb::db::ZThread::Sample, true, std::time::Duration::ZERO),
-    );
+    let (dir, db, model, _inject) =
+        auto_store_sampling_held("sample-in-flight", std::time::Duration::ZERO);
     let parts = db.zpage_counts().partitions;
     common::wait_for("the sample at its hold", || {
         db.zpage_thread_held(supdb::db::ZThread::Sample)
@@ -4253,20 +4237,8 @@ fn the_injected_clock_waits_for_a_sample_on_its_thread() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sample_held_at_a_crash_ends_and_says_so() {
-    let (dir, db, _model, _inject) = auto_store_with(
-        "sample-held-crash",
-        1 << 40,
-        1_000_000.0,
-        FAULT_40US,
-        |_| {},
-        |db| {
-            db.hold_zpage_thread(
-                supdb::db::ZThread::Sample,
-                true,
-                std::time::Duration::from_millis(50),
-            )
-        },
-    );
+    let (dir, db, _model, _inject) =
+        auto_store_sampling_held("sample-held-crash", std::time::Duration::from_millis(50));
     common::wait_for("the sample at its hold", || {
         db.zpage_thread_held(supdb::db::ZThread::Sample)
     });
@@ -4281,6 +4253,28 @@ fn a_sample_held_at_a_crash_ends_and_says_so() {
         "the crash returned past the thread's end, nothing sampled: {c:?}"
     );
     drop(r);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store dropped with a sample held on its thread closes: the drop lifts
+/// the hold, as it lifts a test's others, and joins the thread. A test that
+/// failed under the hold waited in its own drop for good.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_dropped_with_a_sample_held_closes() {
+    let (dir, db, _model, _inject) =
+        auto_store_sampling_held("sample-held-drop", std::time::Duration::ZERO);
+    common::wait_for("the sample at its hold", || {
+        db.zpage_thread_held(supdb::db::ZThread::Sample)
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let closing = std::thread::spawn(move || {
+        drop(db);
+        tx.send(()).expect("the test waits");
+    });
+    rx.recv_timeout(common::WAIT)
+        .expect("the drop waited for the sample it holds");
+    closing.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5015,7 +5009,7 @@ fn a_stale_temp_name_and_a_form_file_no_segment_claims_are_swept_at_open() {
     let good = common::store_file(&live);
     for (setting, opts) in [("Always", forced(|_| {})), ("Off", off())] {
         let copy = scratch(&format!("sweep-{setting}"));
-        copy_dir(&dir, &copy);
+        common::copy_dir(&dir, &copy);
         let stamp = std::fs::metadata(copy.join(&name))
             .unwrap()
             .modified()
@@ -5081,7 +5075,7 @@ fn a_refused_file_is_counted_once_however_often_it_is_met() {
     // it looks at the same file again and must not count it a second time.
     let (dir, model, keys) = one_partition("once-src", 3000, 0x0CE);
     let copy = scratch("once");
-    copy_dir(&dir, &copy);
+    common::copy_dir(&dir, &copy);
     let file = form_files(&copy).remove(0);
     let mut bytes = common::store_file(&file);
     let at = bytes.len() - 100;
@@ -5119,7 +5113,7 @@ fn a_refused_file_of_a_partition_the_build_declines_does_not_stay_to_be_met_agai
     // lives.
     let (dir, model, keys) = one_partition("declined-src", 3000, 0x5A1);
     let copy = scratch("declined");
-    copy_dir(&dir, &copy);
+    common::copy_dir(&dir, &copy);
     let file = form_files(&copy).remove(0);
     let mut bytes = common::store_file(&file);
     let at = bytes.len() - 100;
@@ -5866,7 +5860,7 @@ fn flip_page(path: &Path, p: usize, all: &[Vec<u8>]) -> Vec<Vec<u8>> {
 fn a_damaged_form_file_is_retired_and_rebuilt_at_most_three_times() {
     let (dir, model, keys) = one_partition("rebuild-src", 4500, 0x2EB1);
     let work = scratch("rebuild-work");
-    copy_dir(&dir, &work);
+    common::copy_dir(&dir, &work);
     let mut db = Db::open(&work, forced(|_| {})).unwrap();
     let mut taken: Vec<usize> = Vec::new();
     for round in 1..=4u64 {
@@ -5966,7 +5960,7 @@ fn a_damaged_form_file_is_retired_and_rebuilt_at_most_three_times() {
 fn a_retired_form_file_outlives_its_last_reader_and_no_longer() {
     let (dir, model, keys) = one_partition("retire-pin-src", 4500, 0x9E71);
     let work = scratch("retire-pin-work");
-    copy_dir(&dir, &work);
+    common::copy_dir(&dir, &work);
     let mut db = Db::open(&work, forced(|o| o.zpages_eager = false)).unwrap();
     check(&db, &model, &keys[..50], "before");
     let old = zpg_mappings(&work);
@@ -6245,7 +6239,7 @@ fn every_crash_window_of_a_form_file_is_survived_at_open() {
     ];
     for (i, case) in cases.iter().enumerate() {
         let work = scratch(&format!("crash-{i}"));
-        copy_dir(&dir, &work);
+        common::copy_dir(&dir, &work);
         (case.make)(&work);
         // The builds left to the settle, so that what the directory holds
         // after the open is what the open left and not a build's temp name
@@ -6314,7 +6308,7 @@ fn every_crash_window_of_a_form_file_is_survived_at_open() {
     // One torn page in the middle under a good trailer and good samples:
     // attached, met at the page's first decode, and the settle rebuilds.
     let work = scratch("crash-page");
-    copy_dir(&dir, &work);
+    common::copy_dir(&dir, &work);
     let p = an_untouched_page(&work.join(&live), &[]);
     {
         use std::os::unix::fs::FileExt;
@@ -6833,7 +6827,7 @@ fn a_warm_under_a_cipher_asks_for_the_envelope_and_decrypts_nothing() {
 fn a_refused_form_file_is_built_again_at_the_open_without_a_settle() {
     let (dir, model, keys) = one_partition("refused-eager-src", 3000, 0x3A6E);
     let copy = scratch("refused-eager");
-    copy_dir(&dir, &copy);
+    common::copy_dir(&dir, &copy);
     let file = form_files(&copy).remove(0);
     let mut bytes = common::store_file(&file);
     let at = bytes.len() - 100;
@@ -7720,6 +7714,36 @@ fn auto_store_with(
         extra,
         prep,
         |db| ordered_load(db, 20_000, 0x4A9),
+    )
+}
+
+/// `auto_store_with` with room for every byte in a group that refaults, the
+/// store's samples held on their thread from the first, each to end `for_`
+/// after its hold is lifted. The group refaults only once the hold is set:
+/// refaulting from the store's making, it had the first sample begin before
+/// a test thread that lost its core there set the hold.
+#[cfg(target_os = "linux")]
+fn auto_store_sampling_held(
+    name: &str,
+    for_: std::time::Duration,
+) -> (PathBuf, Db, Model, std::sync::Arc<supdb::ZInject>) {
+    let inject = std::cell::OnceCell::new();
+    auto_store_with(
+        name,
+        1 << 40,
+        0.0,
+        FAULT_40US,
+        |o| drop(inject.set(o.zpages_inject.clone().expect("the store's inject"))),
+        |db| {
+            assert_eq!(
+                db.zpage_counts().samples,
+                0,
+                "premise: none before the hold"
+            );
+            db.hold_zpage_thread(supdb::db::ZThread::Sample, true, for_);
+            let inject: &std::sync::Arc<supdb::ZInject> = inject.get().expect("the inject");
+            inject.set_refault_rate(1_000_000.0);
+        },
     )
 }
 
@@ -17811,7 +17835,7 @@ fn stride_oracle(name: &str, cache: bool, cipher: Option<u64>) {
 fn the_block_cache_walks_a_stride_partition_through_its_cursor() {
     let (dir, mut model, keys) = stride_partition("stride-cache-src", 3000, 0x5CAC);
     let work = scratch("stride-cache-work");
-    copy_dir(&dir, &work);
+    common::copy_dir(&dir, &work);
     let mut db = Db::open(&work, stride_forced(|o| o.scan_block_cache = true)).unwrap();
     // A first scan, so the tables stand before the writes and the writes
     // reach them through a settle; then a few keys over the run, unsealed,
@@ -17889,7 +17913,7 @@ fn the_block_cache_walks_a_stride_partition_through_its_cursor() {
 fn a_scan_over_partitions_reads_a_stride_record_under_an_unsealed_key_through_the_file() {
     let (dir, mut model, keys) = stride_partition("stride-emit-src", 3000, 0x5E31);
     let work = scratch("stride-emit-work");
-    copy_dir(&dir, &work);
+    common::copy_dir(&dir, &work);
     let mut db = Db::open(&work, stride_forced(|_| {})).unwrap();
     // Ranks whose slots lie on pages no other of them touches: rank 40's
     // hundred bytes run from 4,000 to 4,099, across the first page's end.
@@ -22576,7 +22600,7 @@ fn a_flipped_byte_in_a_stride_file_is_never_an_answer() {
     let (_, v) = stride_of(&file);
     let (samples, clear) = stride_samples(v);
     let work = scratch("stride-flips-work");
-    copy_dir(&dir, &work);
+    common::copy_dir(&dir, &work);
     let target = form_files(&work).remove(0);
     let f = std::fs::OpenOptions::new()
         .read(true)
@@ -22658,7 +22682,7 @@ fn a_flipped_byte_in_a_stride_file_is_never_an_answer() {
 fn a_damaged_stride_file_is_rebuilt_at_most_three_times_and_then_declined() {
     let (dir, model, keys) = stride_partition("stride-rebuild-src", 3000, 0x5EB1);
     let work = scratch("stride-rebuild-work");
-    copy_dir(&dir, &work);
+    common::copy_dir(&dir, &work);
     let opts = || stride_forced(|o| o.zpages_stride_trust_built = false);
     let mut db = Db::open(&work, opts()).unwrap();
     let live = |dir: &Path| {
@@ -22827,7 +22851,7 @@ fn every_crash_window_of_a_stride_file_is_survived_at_open_with_the_form_or_with
         for form in [ZStride::Forced, ZStride::Off] {
             let what = format!("{name}, {form:?}");
             let work = scratch(&format!("stride-crash-{i}-{form:?}"));
-            copy_dir(&dir, &work);
+            common::copy_dir(&dir, &work);
             make(&work);
             let opts = || {
                 forced(|o| {
@@ -23563,7 +23587,7 @@ fn a_scan_through_a_form_file_that_leaves_service_is_walked_raw_from_where_it_st
     };
     for cache in [true, false] {
         let work = scratch(&format!("scan-leaves-{cache}"));
-        copy_dir(&dir, &work);
+        common::copy_dir(&dir, &work);
         let target = form_files(&work).remove(0);
         {
             use std::os::unix::fs::FileExt;

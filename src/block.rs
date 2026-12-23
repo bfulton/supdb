@@ -459,7 +459,8 @@ pub fn compress(src: &[u8]) -> Option<Vec<u8>> {
 
 /// Decompress into a caller-owned buffer, allocating nothing. A stream
 /// that decodes to another length than `uncompressed` is refused: the
-/// length is the block table's, which no checksum covers, and a stream
+/// length is the block table's, which a table written by an earlier build
+/// has under no checksum, and a stream
 /// that ends short of it leaves the rest of the buffer as it was.
 pub fn decompress_into(src: &[u8], dst: &mut Vec<u8>, uncompressed: usize) -> crate::Result<()> {
     if dst.len() < uncompressed {
