@@ -203,12 +203,13 @@ impl<'s> BuildCtx<'s> {
     /// The values a build was handed past what its form holds, counted
     /// (`Reader::form_bounds`): a long run is refused by its extents, and
     /// what comes to one is a memtable's chain or a sum of short runs.
-    pub(super) fn refused(&self, n: u64) {
-        if n > 0 {
+    pub(super) fn refused(&self, _n: u64) {
+        #[cfg(feature = "testing")]
+        if _n > 0 {
             self.rd
                 .shared
                 .forms_refused
-                .fetch_add(n, AtomicOrdering::Relaxed);
+                .fetch_add(_n, AtomicOrdering::Relaxed);
         }
     }
     /// The form of a block whose keys are too many, or whose values too

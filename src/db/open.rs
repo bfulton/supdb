@@ -665,7 +665,9 @@ impl Db {
                 snap_sealed: AtomicU64::new(0),
                 snap_on_table: AtomicU64::new(0),
                 apply_abandons: AtomicU64::new(0),
+                #[cfg(feature = "testing")]
                 settle_run_bytes: AtomicU64::new(0),
+                #[cfg(feature = "testing")]
                 forms_refused: AtomicU64::new(0),
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
@@ -2644,7 +2646,9 @@ impl Db {
             snap_sealed: AtomicU64::new(0),
             snap_on_table: AtomicU64::new(0),
             apply_abandons: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             settle_run_bytes: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             forms_refused: AtomicU64::new(0),
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),

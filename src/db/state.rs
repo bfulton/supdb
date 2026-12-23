@@ -1215,7 +1215,9 @@ pub(super) struct Shared {
     /// The bytes of the runs settles wrote into forms, counted where a
     /// test reads them, and the values builds and settles were handed past
     /// what a form holds (`Reader::form_bounds`).
+    #[cfg(feature = "testing")]
     pub(super) settle_run_bytes: AtomicU64,
+    #[cfg(feature = "testing")]
     pub(super) forms_refused: AtomicU64,
     /// A test's (`Reader::move_forms_at_resume`).
     pub(super) resume_forms: std::sync::atomic::AtomicBool,
