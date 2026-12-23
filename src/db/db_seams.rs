@@ -2780,9 +2780,10 @@ impl Db {
             drop(std::ptr::read(&me.drain_run));
         }
         me.lock.release();
-        // The lock's own description last, as the kernel closes a dead
-        // process's: given up above by its unlock.
+        // The lock's own descriptions last, `LOCK`'s and the directory's, as
+        // the kernel closes a dead process's: given up above by its unlock.
         // SAFETY: as above.
+        drop(unsafe { std::ptr::read(&me.lock.dir) });
         drop(unsafe { std::ptr::read(&me.lock.file) });
     }
 
