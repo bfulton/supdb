@@ -179,6 +179,9 @@ fn a_close_leaves_what_the_program_freed() {
         closed + 16 * MB > open,
         "{open} before the close and {closed} after"
     );
+    // Given back while the keeper stands: free up to its arena's top it
+    // would stay, and be the next test's.
+    Db::trim_now();
     drop(keeper);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -278,6 +281,10 @@ fn what_stood_beside_scans_goes_back_once_they_end() {
     Db::trim_now();
     let base = beyond();
     let keeper = dead_arena(32 * MB);
+    // The arena may lie over what another test's thread left resident at the
+    // top of its own.
+    let died = beyond();
+    assert!(died > base + 2 * stride, "premise: {base} -> {died}");
     let mut readers = vec![db.reader().unwrap()];
     let before = readers[0].idle_counts();
     let mut turn = 0u32;
@@ -301,8 +308,8 @@ fn what_stood_beside_scans_goes_back_once_they_end() {
     // At work it is left more than the arena, a sixty-fourth of the memory.
     let stood = beyond();
     assert!(
-        stood > base + 16 * MB,
-        "{stood} bytes stand beside the scans, {base} before"
+        stood + 2 * stride > died,
+        "{stood} bytes stand beside the scans of {died}"
     );
     goes_back_to(base + 2 * stride, "the arena");
     wait_for_with(
