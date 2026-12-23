@@ -20855,10 +20855,10 @@ fn a_table_frozen_behind_a_dropped_batch_seals_its_commits_alone() {
 }
 
 /// Reads of the staged batch (`Isolation::Dirty`) beside a writer that
-/// stages and rolls back answer a key's committed values or those with the
-/// staged one after them: never fewer than the committed, by every way of
-/// reading, over a key the live table holds and over one an older source
-/// does.
+/// stages and rolls back answer a key's committed values or what the batch
+/// makes of them -- those with the staged one after them, or the staged put
+/// alone -- and never fewer than the committed, by every way of reading,
+/// over a key the live table holds, one an older source does and one both do.
 #[test]
 fn a_dirty_read_beside_rollbacks_answers_the_commit_or_the_batch() {
     let d = scratch("dur-contract-rollback-dirty");
@@ -20873,21 +20873,35 @@ fn a_dirty_read_beside_rollbacks_answers_the_commit_or_the_batch() {
     }
     db.append(b"live", b"old");
     db.commit().unwrap();
-    let keys = [&b"live"[..], b"m-0250"];
+    // One key appended to and one put over, each in the table and in the
+    // segment: a put's tombstone ends what the older sources hold.
+    db.append(b"put", b"old");
+    db.append(b"m-0300", b"old2");
+    db.commit().unwrap();
+    let appended = [&b"live"[..], b"m-0250"];
+    let put = [&b"put"[..], b"m-0350", b"m-0300"];
     let h = db.reader().unwrap();
     h.set_isolation(supdb::Isolation::Dirty);
     std::thread::scope(|s| {
         let reads = s.spawn(move || {
-            let one = vec![b"old".to_vec()];
-            let two = vec![b"old".to_vec(), b"new".to_vec()];
+            let old = b"old".to_vec();
+            let of = |vs: &[&[u8]]| vs.iter().map(|v| v.to_vec()).collect::<Vec<_>>();
             let mut staged = 0;
-            for _ in 0..20_000 {
-                for k in keys {
+            for _ in 0..10_000 {
+                for k in appended.iter().chain(&put).copied() {
+                    let one = match k {
+                        b"m-0300" => of(&[&old, b"old2"]),
+                        _ => of(&[&old]),
+                    };
+                    let two = match put.contains(&k) {
+                        true => of(&[b"new"]),
+                        false => of(&[&old, b"new"]),
+                    };
                     let got = read_vec(&h, k);
                     assert!(got == one || got == two, "read_all: {got:?}");
                     staged += (got == two) as u64;
-                    let n = h.count(k).unwrap();
-                    assert!(n == 1 || n == 2, "count: {n}");
+                    let n = h.count(k).unwrap() as usize;
+                    assert!(n == one.len() || n == two.len(), "count: {n}");
                     let mut got = Vec::new();
                     h.scan(
                         k,
@@ -20905,8 +20919,11 @@ fn a_dirty_read_beside_rollbacks_answers_the_commit_or_the_batch() {
             staged
         });
         while !reads.is_finished() {
-            for k in keys {
+            for k in appended {
                 db.append(k, b"new");
+            }
+            for k in put {
+                db.put(k, b"new");
             }
             db.rollback().unwrap();
         }

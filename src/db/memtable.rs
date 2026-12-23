@@ -692,6 +692,11 @@ pub(super) struct MemTable {
     /// entries' range, nothing is pushed to `log`, and `log_len` is the
     /// entry count.
     pub(super) log_range: bool,
+    /// The writer is taking this table from the live place, and what it
+    /// has staged is cut from here before the table that has it instead is
+    /// published (`Db::close_direct_under`): set before the cut, for a read
+    /// under `Isolation::Dirty` that begins in between (`Reader::dirty_at`).
+    pub(super) leaving: std::sync::atomic::AtomicBool,
     /// Under `ordered` and `stream`: an
     /// entry is a word of `slim`, and `entries` holds only the fat ones a
     /// word points at with `SLIM_FAT`.
@@ -2389,6 +2394,17 @@ impl ByteArena {
                 return Ok(());
             }
             self.grow_tail(t, n)
+        })
+    }
+
+    /// Writer: whether reservations of `n` bytes together are sure to fit
+    /// below the arena's end. Of two blocks in a row the second's first
+    /// range did not fit in the first, and a range of over a block takes its
+    /// length rounded up behind a block it may leave near empty: three
+    /// blocks for each block of bytes at the most.
+    pub(super) fn takes(&self, w: Writing<'_>, n: usize) -> bool {
+        self.tail.with(w, |t| {
+            Self::fits(t, n) || t.next_block + 3 * (n >> self.shift) + 3 <= self.top
         })
     }
 
@@ -4585,6 +4601,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: false,
             log_range: false,
+            leaving: std::sync::atomic::AtomicBool::new(false),
             slim_entries: false,
             records: false,
             rewrites: false,
@@ -4841,6 +4858,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: true,
             log_range: true,
+            leaving: std::sync::atomic::AtomicBool::new(false),
             slim_entries: true,
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),
@@ -5228,6 +5246,57 @@ impl MemTable {
         self.marks.take()
     }
 
+    /// Where the writes made so far end, the staged ones with them: the log
+    /// length, the entry count and the watermark a read under
+    /// `Isolation::Dirty` is held to for its length (`Reader::dirty_at`).
+    /// The writer marks a commit and no other write, so the three are taken
+    /// from what every write leaves: its log entry, pushed last, and its
+    /// chunk, at an offset above every earlier write's.
+    ///
+    /// With nothing staged they are the commit's own. Otherwise the last
+    /// write logged names its entry, whose newest chunk is that write's, or
+    /// one still being made to the same key; the watermark ends at it. The
+    /// log unmoved across the loads says that no other write came between,
+    /// so every write below the length lies below the watermark, and none
+    /// above but that one, which only its own key shows. An entry the count
+    /// takes in of a write not yet logged holds no chunk below the
+    /// watermark, and reads as a key the table does not have. And while a
+    /// batch is dropped where it lies (`unlink_staged`), the last entry may
+    /// be one put back at an older chunk than another key's committed one,
+    /// or at none: the watermark is never short of the commit's. An ordered
+    /// table's entries are its log, and hide a write by the count alone; a
+    /// shared table's reads are unbounded, as they are under `Latest`.
+    ///
+    /// Out of line, where no read under a commit goes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn written_at(&self) -> (usize, usize, u64) {
+        if self.shared.is_some() {
+            return (usize::MAX, usize::MAX, SEE_ALL);
+        }
+        if self.log_range {
+            let n = self.len();
+            return (n, n, SEE_ALL);
+        }
+        loop {
+            let n = self.log.len();
+            let at = self.committed_at();
+            if at.0 == n {
+                return at;
+            }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::LogRead);
+            if n > 0 {
+                let (id, _) = self.log_at(n - 1);
+                let wm = MemTable::head(self.entry(id)).wrapping_add(1).max(at.2);
+                let len = self.len();
+                if self.log.len() == n {
+                    return (n, len, wm);
+                }
+            }
+        }
+    }
+
     /// The write log's length at the last commit.
     pub(super) fn committed_log(&self) -> usize {
         self.committed_at().0
@@ -5316,6 +5385,23 @@ impl MemTable {
 
     /// The bytes of the value arena a delete takes: a tombstone.
     pub(super) const DELETE_BYTES: usize = CHUNK_HDR;
+
+    /// Writer, the one writer's hashed table: whether a batch whose frames
+    /// take `n` bytes of a log is sure to fit in what is left of what the
+    /// table addresses. A record's frame is longer than its key and what the
+    /// value arena keeps of it (`FRAME_HEADER`, a sequence and a kind), so
+    /// `n` bounds the batch in either arena, and by the shortest frame its
+    /// records in the two slabs. An empty table is not asked: it holds any
+    /// batch that a table held.
+    pub(super) fn takes(&self, mut w: Writing<'_>, n: usize) -> bool {
+        const _: () = assert!(CHUNK_HDR <= FRAME_HEADER + 9);
+        let records = n / (FRAME_HEADER + 9);
+        let numbers = SLAB_BLOCKS << SLAB_SHIFT;
+        self.vals.takes(w.by_ref(), n)
+            && self.keys.takes(w, n)
+            && self.log.len() + records <= numbers
+            && self.len() + records <= numbers
+    }
 
     /// Writer, the one writer's hashed table: room made for one write --
     /// an append, a put or a delete -- of a key `klen` bytes long whose
@@ -5624,6 +5710,8 @@ impl MemTable {
             };
             e.count.store(count, AtomicOrdering::Relaxed);
             e.head.store(at.wrapping_add(1), AtomicOrdering::Release);
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::HeadBack);
             if id >= len {
                 debug_assert_eq!(at, NO_CHUNK, "a key no commit wrote");
                 let key = self.key_of(Entry::fat(e));
