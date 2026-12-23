@@ -1109,8 +1109,9 @@ impl Replaced {
             // SAFETY: the caller's.
             return self.keep_long(unsafe { std::slice::from_raw_parts(src, len) });
         }
+        // A plain copy: a reader beside it only reads.
         // SAFETY: the caller's, and the frame's buffer holds `len`.
-        unsafe { racy_copy_out(src, self.frame.as_mut_ptr() as *mut u8, len) };
+        unsafe { src.copy_to_nonoverlapping(self.frame.as_mut_ptr() as *mut u8, len) };
     }
 
     #[cold]
