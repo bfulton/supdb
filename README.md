@@ -42,7 +42,7 @@ The engine runs on little-endian Unix; CI covers Linux on x86-64 and ARM, and ma
 | [LMDB](https://github.com/LMDB/lmdb) | 619 | 61 | 94 | 30 | 126 |
 | [FASTER](https://github.com/microsoft/FASTER) | 145 | 55 | 82 | 40 | 124 |
 
-Supdb currently loses 396 of 2,612 cells. Opening a store after a crash is slower than LMDB at every size. FASTER leads when one thread reads while another updates, in the shuffled load, and in about half the update-heavy mixes. On a store four times larger than memory, LMDB leads point reads of [values that do not compress](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound).
+Supdb currently loses 396 of 2,612 cells. Opening a store after a crash is slower than LMDB at every size. FASTER leads when one thread reads while another updates, in the shuffled load, and in about half the update-heavy mixes.
 
 Supdb files can be up to 2.2x the size of input data, while LMDB's are up to 1.1x and RocksDB's up to 1.0x, or less with compression.
 

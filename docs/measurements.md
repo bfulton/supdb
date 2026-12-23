@@ -1526,45 +1526,37 @@ is the comparator's latency over ours.
 
 | | LMDB | RocksDB | RocksDB, LZ4 | LMDB, `--compress 0` | RocksDB, `--compress 0` | RocksDB, LZ4, `--compress 0` |
 |---|---|---|---|---|---|---|
-| Point reads, 1 thread | 0.95 | 1.18 | 1.02 | 0.86 | 1.05 | 1.02 |
-| Point reads, 2 threads | 1.06 | 1.34 | 1.22 | 0.89 | 1.17 | 1.12 |
-| Point reads, 3 threads | 1.07 | 1.35 | 1.29 | 0.94 | 1.26 | 1.22 |
-| Point read p99 | 0.86 | 0.89 | 0.88 | 0.77 | 0.82 | 0.80 |
-| Scans of 100, 1 thread | 0.59 | 0.61 | 0.62 | 0.46 | 0.50 | 0.49 |
-| Scans of 100, 2 threads | 1.94 | 2.09 | 1.82 | 1.64 | 1.77 | 1.74 |
-| Scans of 100, 3 threads | 1.92 | 1.97 | 1.63 | 1.78 | 1.93 | 1.90 |
-| Mix A | 3.77 | 1.85 | 1.64 | 3.34 | 1.65 | 1.74 |
-| Mix B | 1.34 | 1.77 | 1.56 | 1.20 | 1.45 | 1.62 |
-| Mix C | 1.19 | 1.60 | 1.43 | 1.05 | 1.44 | 1.52 |
-| Mix D | 1.31 | 1.62 | 1.58 | 0.94 | 1.30 | 1.38 |
-| Mix E | 0.99 | 2.51 | 2.27 | 0.74 | 2.14 | 2.21 |
-| Mix F | 2.10 | 1.83 | 1.63 | 1.69 | 1.57 | 1.71 |
-| Mix A, scrambled | 3.41 | 1.50 | 1.62 | 2.65 | 1.35 | 1.33 |
-| Mix B, scrambled | 1.27 | 1.43 | 1.31 | 0.93 | 1.26 | 1.25 |
-| Mix C, scrambled | 1.15 | 1.63 | 1.36 | 1.01 | 1.41 | 1.40 |
-| Mix D, scrambled | 1.17 | 1.58 | 1.55 | 0.94 | 1.34 | 1.36 |
-| Mix E, scrambled | 1.02 | 1.44 | 1.18 | 0.85 | 1.36 | 1.32 |
-| Mix F, scrambled | 1.64 | 1.48 | 1.48 | 1.43 | 1.43 | 1.33 |
+| Point reads, 1 thread | 0.94 | 1.02 | 1.03 | 1.02 | 1.16 | 1.17 |
+| Point reads, 2 threads | 1.01 | 1.18 | 1.14 | 1.03 | 1.20 | 1.26 |
+| Point reads, 3 threads | 1.06 | 1.32 | 1.27 | 1.02 | 1.25 | 1.27 |
+| Point read p99 | 0.85 | 0.72 | 0.87 | 0.96 | 0.83 | 0.85 |
+| Scans of 100, 1 thread | 1.46 | 1.60 | 1.52 | 1.21 | 1.34 | 1.37 |
+| Scans of 100, 2 threads | 1.80 | 1.85 | 1.82 | 2.54 | 2.59 | 2.74 |
+| Scans of 100, 3 threads | 1.79 | 1.82 | 1.79 | 2.35 | 2.49 | 2.46 |
+| Mix A | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
+| Mix B | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
+| Mix C | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
+| Mix D | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
+| Mix E | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
+| Mix F | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
+| Mix A, scrambled | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
+| Mix B, scrambled | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
+| Mix C, scrambled | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
+| Mix D, scrambled | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
+| Mix E, scrambled | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
+| Mix F, scrambled | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
 
-Beside RocksDB every rate but the one-thread scan's is level or ahead, at
-either value. Beside LMDB most of the read lead is of values that compress.
-With values that do not, the bound holds no more of the form's pages than of
-LMDB's file, a read takes 0.86 major faults against 0.84, and LMDB leads the
-uniform reads, D and E in both key orders, and the scrambled B, while the mixes
-that write half their operations and the threaded scans stay ahead.
-
-The one-thread scan is lost in every column, and it is a pass of 2,273 scans
-that takes two thirds of a second: the store turns to scans inside it, reading
-0.7 to 1.1 GB in the background, and the passes after it on two and three
-threads read none or little and lead. The first pass of reads carries a
-conversion too, 1.1 to 1.5 GB of it, and its p99 is behind in every column.
+The first pass of reads runs beside the form builds the load left: at the
+suite's values supdb reads 260 to 320 MB in the background during its
+one-thread pass, and its faults wait 56 to 64 µs against LMDB's 38 to 48. That
+pass's p99, and its rate beside LMDB at the suite's values, are behind for it
+(`ROADMAP.md`). A read takes fewer major faults than LMDB's at either value,
+0.78 and 0.81 against 0.84.
 
 `sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000 --reps 3
 --arms supdb,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4 --passes
-read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, at `d8c6e453`,
-and with `--compress 0`, at `b5ee51c1`. In the first, another program held a
-core for part of the first round's LZ4 passes, whose point reads are within a
-tenth of the other rounds'.
+read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and with
+`--compress 0`, at `f4ea9119`.
 
 ### Beside LMDB over random ids
 
