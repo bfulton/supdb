@@ -5639,11 +5639,22 @@ fn a_checkpoint_cut_at_every_step_is_absent_or_whole_and_whole_once_it_returned(
         let real = std::fs::canonicalize(&root).unwrap();
         let (tmp, named) = (real.join("ckpt.checkpoint-tmp"), real.join("ckpt"));
 
+        // The checkpoint's own steps: what the store's threads do beside it
+        // falls under the root too, and moves no cut.
+        let own = {
+            let (tmp, named, real) = (tmp.clone(), named.clone(), real.clone());
+            move |_: &str, p: &Path| p.starts_with(&tmp) || p.starts_with(&named) || p == real
+        };
         let s = cutfs::watch(&[&root]);
+        s.count_only(Box::new(own.clone()));
         db.checkpoint(&dest).unwrap();
         let total = s.steps();
-        let steps: Vec<(String, PathBuf)> = s
-            .trail()
+        let whole_trail = s.trail();
+        let beside: Vec<&String> = whole_trail.iter().filter(|l| l.starts_with('-')).collect();
+        if !beside.is_empty() {
+            eprintln!("{form}: calls of the store at rest beside its checkpoint: {beside:#?}");
+        }
+        let steps: Vec<(String, PathBuf)> = whole_trail
             .iter()
             .filter(|l| l.starts_with('s'))
             .map(|l| {
@@ -5686,10 +5697,17 @@ fn a_checkpoint_cut_at_every_step_is_absent_or_whole_and_whole_once_it_returned(
                 // The store stays open beside the state laid, which is
                 // read under a name of its own.
                 let s = cutfs::watch(&[&root]);
+                s.count_only(Box::new(own.clone()));
                 s.cut_at(at);
                 db.checkpoint(&dest).unwrap();
                 let returned = !s.taken();
-                assert_eq!(returned, at > total, "{form}: {total} steps, cut at {at}");
+                assert_eq!(
+                    returned,
+                    at > total,
+                    "{form}: {total} steps, cut at {at}; the first checkpoint's {whole_trail:#?}, \
+                     this one's {:#?}",
+                    s.trail()
+                );
                 s.cut_now();
                 let laid = scratch(&format!("ckpt-laid-{form}"));
                 s.restore_into(mode, &laid);
