@@ -19901,6 +19901,62 @@ fn the_seal_takes_the_order_the_writers_freeze_carried() {
     db.close().unwrap();
 }
 
+/// The writer's snapshot carried across its freeze names every entry of the
+/// table, one a dropped batch left with no value among them, and the seal
+/// orders the entries that hold a write. It writes its records by a list of
+/// those alone, whichever side set the table's copy first, and every key
+/// committed is in the segment, the table's greatest too.
+#[test]
+fn a_carried_order_that_names_a_dropped_key_is_not_the_seals() {
+    let d = scratch("seal-refuses-carried-order");
+    let opts = Options {
+        seal_bytes: 1 << 30,
+        partition_bytes: Some(64 << 10),
+        snapshot_carry: true,
+        direct_ingest: false,
+        freeze_settles: true,
+        seal_snapshot_far: true,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut m = ScanModel::default();
+    for k in 0..3000u32 {
+        m.append(&mut db, &format!("key-{k:05}"), "p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    m.flushed();
+    m.check(&db, "the writer over its partitions");
+    // The copy the first seal publishes, taken by the writer over an empty
+    // live table: its snapshot from there holds each key's chain.
+    m.append(&mut db, "key-00000a", "first");
+    db.commit().unwrap();
+    let snaps = db.seal_snapshots();
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    wait_for("the seal's snapshot", || db.seal_snapshots() > snaps);
+    m.check(&db, "the writer over the first seal");
+    db.hold_seal_landing(false);
+    for k in ["y", "b", "z", "c"] {
+        m.append(&mut db, k, "kept");
+    }
+    db.commit().unwrap();
+    db.append(b"a", b"dropped");
+    db.rollback().unwrap();
+    assert_eq!(db.seal_waits().tables_remade, 0, "premise: where it lay");
+    let extends = db.snapshot_extends();
+    db.seal().unwrap();
+    assert!(db.snapshot_extends() > extends, "premise: an order carried");
+    m.check(&db, "the writer during the seal");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    m.check(&db, "the writer after the landing");
+    db.close().unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    m.check(&db, "reopened");
+    db.close().unwrap();
+}
+
 /// A key the frozen table holds and the live table writes again is one
 /// key on every path a scan takes, read from the snapshot's base -- the
 /// frozen table's own run -- and its live runs together: a live
