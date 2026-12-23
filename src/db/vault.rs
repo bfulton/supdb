@@ -227,7 +227,7 @@
 // The door (scripts/door/clippy.toml, tests/data/door.txt): the door itself.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use crate::bytes::MmapBytes;
+use crate::bytes::{store_open, MmapBytes};
 #[cfg(feature = "cipher")]
 use crate::crypt::{self, random, EncryptOptions};
 use crate::crypt::{Aead, KeyWrap, NONCE, TAG};
@@ -1020,7 +1020,7 @@ fn marker_key_id(bytes: &[u8]) -> Result<u64> {
 /// The caller's name for the key of the store in `dir`, read without the
 /// key; `None` for a directory that holds no store under a cipher.
 pub fn key_id(dir: &Path) -> crate::Result<Option<u64>> {
-    match std::fs::read(dir.join(MARKER)) {
+    match read_plain(&dir.join(MARKER)) {
         Ok(bytes) => marker_key_id(&bytes).map(Some).map_err(crate::Error::from),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(crate::Error::from(e)),
@@ -1032,7 +1032,7 @@ pub fn key_id(dir: &Path) -> crate::Result<Option<u64>> {
 /// holds no store under a cipher. Drawn at random where the store is made
 /// and never changed, a copy of the store's directory included.
 pub fn store_id(dir: &Path) -> crate::Result<Option<[u8; 16]>> {
-    match std::fs::read(dir.join(MARKER)) {
+    match read_plain(&dir.join(MARKER)) {
         Ok(bytes) => marker_read(&bytes)
             .map(|m| Some(m.store_id))
             .map_err(crate::Error::from),
@@ -1150,7 +1150,7 @@ pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result
     // open has begun writing. Read again where it changed; an open writes
     // it once, so a marker that keeps changing is another's rewraps.
     for _ in 0..MARKER_TRIES {
-        let read = std::fs::read(dir.join(MARKER))?;
+        let read = read_plain(&dir.join(MARKER))?;
         let m = marker_read(&read)?;
         let key = marker_unwrap(&m, from.master()?)?;
         let old = m.version == MARKER_V2;
@@ -1170,7 +1170,7 @@ pub fn rewrap(dir: &Path, from: &StoreCipher, to: &StoreCipher) -> crate::Result
             None
         };
         let _excl = marker_excl(dir)?;
-        if std::fs::read(dir.join(MARKER))? == read && (!old || first_bound(dir)? == bound) {
+        if read_plain(&dir.join(MARKER))? == read && (!old || first_bound(dir)? == bound) {
             return write_marker(dir, &bytes).map_err(crate::Error::from);
         }
     }
@@ -1190,14 +1190,11 @@ const MARKER_TRIES: usize = 4;
 /// `LOCK` is not it. Under it a writer reads the marker as it stands, decides, and
 /// writes (`rewrap`, `Vault::finish_open`), and the one temporary name
 /// has one user, the sweep that removes it among them (`Vault::sweep`).
+///
+/// Whoever can read the directory can take this lock, and a writer holds it
+/// for as long as it takes to write one small file: it is waited for that
+/// long many times over, and not for good.
 fn marker_excl(dir: &Path) -> Result<OsFile> {
-    let d = OsFile::open(dir)?;
-    match d.try_lock() {
-        Ok(()) => Ok(Some(d)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
-    }
-}
     let until = std::time::Instant::now() + MARKER_WAIT;
     loop {
         if let Some(d) = marker_excl_now(dir)? {
@@ -1223,6 +1220,13 @@ const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// `marker_excl` where it is to be had at once, `None` where another holds
 /// it.
 fn marker_excl_now(dir: &Path) -> Result<Option<OsFile>> {
+    let d = OsFile::open(dir)?;
+    match d.try_lock() {
+        Ok(()) => Ok(Some(d)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
 
 /// The marker `bytes` written whole and durable: under a temporary name,
 /// synced, renamed into place, and the directory synced. By a creation,
@@ -1230,7 +1234,7 @@ fn marker_excl_now(dir: &Path) -> Result<Option<OsFile>> {
 fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
-        let mut f = OsFile::create(&tmp)?;
+        let mut f = create_plain(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
@@ -2668,7 +2672,7 @@ impl Vault {
     fn env_create(&self, name: &str) -> Result<File> {
         match self.one() {
             Some(one) => one.make(name).and_then(File::ext),
-            None => OsFile::create(self.real.join(name)).map(File::os),
+            None => create_plain(&self.real.join(name)).map(File::os),
         }
     }
 
@@ -2679,7 +2683,7 @@ impl Vault {
                 .reopen(name, false)
                 .unwrap_or_else(|| Err(Error::from(ErrorKind::NotFound)))
                 .and_then(File::ext),
-            None => OsFile::open(self.real.join(name)).map(File::os),
+            None => open_plain(&self.real.join(name)).map(File::os),
         }
     }
 
@@ -2791,7 +2795,7 @@ impl Vault {
     pub(crate) fn open(real: &Path, cipher: &StoreCipher) -> Result<Held> {
         // A platform with no memory files opens no store, as it makes none.
         drop(memfile()?);
-        let bytes = match std::fs::read(real.join(MARKER)) {
+        let bytes = match read_plain(&real.join(MARKER)) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // A directory with nothing of a store in it -- nothing, or a
@@ -2900,7 +2904,7 @@ impl Vault {
             return Ok(());
         };
         let _excl = marker_excl(&self.real)?;
-        let stands = std::fs::read(&self.decoy)?;
+        let stands = read_plain(&self.decoy)?;
         let bound = if stands == *read {
             write_marker(&self.real, anew)?;
             u64::from_le_bytes(anew[40..48].try_into().unwrap())
@@ -6122,19 +6126,40 @@ fn door_asked(what: &'static str) {
     }
 }
 
+/// A file of the directory's own, for reading (`store_open`).
+fn open_plain(path: &Path) -> Result<OsFile> {
+    store_open(OpenOptions::new().read(true), path)
+}
+
+/// A file of the directory's own made, or cut to nothing, and open for
+/// writing (`store_open`).
+fn create_plain(path: &Path) -> Result<OsFile> {
+    store_open(
+        OpenOptions::new().write(true).create(true).truncate(true),
+        path,
+    )
+}
+
+/// The bytes of a file of the directory's own (`store_open`).
+fn read_plain(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_plain(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// `File::create`: the file made, or cut to nothing, and open for writing.
 pub(crate) fn create(path: impl AsRef<Path>) -> Result<File> {
     door("creates a file");
     let path = path.as_ref();
     let f = match behind(path) {
         Behind::Fitted(p) => return create(p),
-        Behind::Plain => OsFile::create(path),
+        Behind::Plain => create_plain(path),
         #[cfg(feature = "cipher")]
-        Behind::Vault(v, name) if passes(&name) => OsFile::create(v.real().join(name)),
+        Behind::Vault(v, name) if passes(&name) => create_plain(&v.real().join(name)),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.make(&name),
         Behind::One(o, name) if onefile::takes(&name) => return o.make(&name).and_then(File::ext),
-        Behind::One(..) => OsFile::create(path),
+        Behind::One(..) => create_plain(path),
     };
     f.map(File::os)
 }
@@ -6164,12 +6189,14 @@ pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
     door("creates a file");
     let path = path.as_ref();
     let plain = |p: &Path| {
-        OpenOptions::new()
-            .read(true)
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(p)
+        store_open(
+            OpenOptions::new()
+                .read(true)
+                .create(true)
+                .write(true)
+                .truncate(true),
+            p,
+        )
     };
     let f = match behind(path) {
         Behind::Fitted(p) => return create_rw(p),
@@ -6190,14 +6217,14 @@ pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
     let path = path.as_ref();
     let f = match behind(path) {
         Behind::Fitted(p) => return open(p),
-        Behind::Plain => OsFile::open(path),
+        Behind::Plain => open_plain(path),
         #[cfg(feature = "cipher")]
-        Behind::Vault(v, name) if passes(&name) => OsFile::open(v.real().join(name)),
+        Behind::Vault(v, name) if passes(&name) => open_plain(&v.real().join(name)),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.reopen_written(&name),
         Behind::One(o, name) => match o.reopen(&name, false) {
             Some(r) => return r.and_then(File::ext),
-            None => OsFile::open(path),
+            None => open_plain(path),
         },
     };
     f.map(File::os)
@@ -6208,7 +6235,7 @@ pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
 pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
     door("opens a file");
     let path = path.as_ref();
-    let plain = |p: &Path| OpenOptions::new().write(true).open(p);
+    let plain = |p: &Path| store_open(OpenOptions::new().write(true), p);
     let f = match behind(path) {
         Behind::Fitted(p) => return open_write(p),
         Behind::Plain => plain(path),
@@ -6229,7 +6256,7 @@ pub(crate) fn open_write(path: impl AsRef<Path>) -> Result<File> {
 pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {
     door("opens a file");
     let path = path.as_ref();
-    let plain = |p: &Path| OpenOptions::new().read(true).write(true).open(p);
+    let plain = |p: &Path| store_open(OpenOptions::new().read(true).write(true), p);
     let f = match behind(path) {
         Behind::Fitted(p) => return open_rw(p),
         Behind::Plain => plain(path),
@@ -6253,12 +6280,14 @@ pub(crate) fn open_append(path: impl AsRef<Path>) -> Result<File> {
     door("opens a file");
     let path = path.as_ref();
     let plain = |p: &Path| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(p)
+        store_open(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+            p,
+        )
     };
     let f = match behind(path) {
         Behind::Fitted(p) => return open_append(p),
@@ -6283,13 +6312,15 @@ pub(crate) fn open_append(path: impl AsRef<Path>) -> Result<File> {
 /// under, a file of no bytes that only the kernel's lock on it means
 /// anything, and nothing the vault's door stands in front of.
 pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map(File::os)
+    store_open(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+        path.as_ref(),
+    )
+    .map(File::os)
 }
 
 /// A file opened to be written in place, made if it is not there and cut
@@ -6301,11 +6332,10 @@ pub(crate) fn open_slot(path: impl AsRef<Path>) -> Result<File> {
         io_trace("open_slot", &real(path));
     }
     let plain = |p: &Path| {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(p)
+        store_open(
+            OpenOptions::new().write(true).create(true).truncate(false),
+            p,
+        )
     };
     let f = match behind(path) {
         Behind::Fitted(p) => return round(&p, |p| open_slot(p)),
@@ -6352,9 +6382,9 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => read(p),
-        Behind::Plain => std::fs::read(path),
+        Behind::Plain => read_plain(path),
         #[cfg(feature = "cipher")]
-        Behind::Vault(v, name) if passes(&name) => std::fs::read(v.real.join(name)),
+        Behind::Vault(v, name) if passes(&name) => read_plain(&v.real.join(name)),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => {
             let page = v.page_of(&name)?;
@@ -6372,7 +6402,7 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
                 f.read_exact_at(&mut buf, 0)?;
                 Ok(buf)
             }
-            None => std::fs::read(path),
+            None => read_plain(path),
         },
     }
 }
@@ -6380,7 +6410,7 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
 /// A plain file copied and synced through the handle that wrote it
 /// (`copy_synced`).
 fn plain_copy_synced(from: &Path, to: &Path) -> Result<u64> {
-    let mut src = OsFile::open(from)?;
+    let mut src = open_plain(from)?;
     let mut out = OsFile::create_new(to)?;
     let n = std::io::copy(&mut src, &mut out)?;
     out.sync_all().map_err(sync_failed)?;
@@ -6600,10 +6630,10 @@ pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => open_mapped(p),
-        Behind::Plain => Ok((File::os(OsFile::open(path)?), Mapped(None))),
+        Behind::Plain => Ok((File::os(open_plain(path)?), Mapped(None))),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => {
-            Ok((File::os(OsFile::open(v.real().join(name))?), Mapped(None)))
+            Ok((File::os(open_plain(&v.real().join(name))?), Mapped(None)))
         }
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => {
@@ -6612,7 +6642,7 @@ pub(crate) fn open_mapped(path: impl AsRef<Path>) -> Result<(File, Mapped)> {
         }
         Behind::One(o, name) => match o.reopen(&name, false) {
             Some(f) => Ok((File::ext(f?)?, Mapped(None))),
-            None => Ok((File::os(OsFile::open(path)?), Mapped(None))),
+            None => Ok((File::os(open_plain(path)?), Mapped(None))),
         },
     }
 }
@@ -6803,23 +6833,32 @@ pub(crate) fn is_file(path: impl AsRef<Path>) -> bool {
     }
 }
 
-/// The file's length, as `std::fs::metadata` has it.
+/// The file's length.
 pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     let path = path.as_ref();
     match behind(path) {
         Behind::Fitted(p) => len(p),
-        Behind::Plain => Ok(std::fs::metadata(path)?.len()),
+        Behind::Plain => len_plain(path),
         #[cfg(feature = "cipher")]
-        Behind::Vault(v, name) if passes(&name) => {
-            Ok(std::fs::metadata(v.real().join(name))?.len())
-        }
+        Behind::Vault(v, name) if passes(&name) => len_plain(&v.real().join(name)),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.len(&name),
         Behind::One(o, name) => match o.len(&name) {
             Some(n) => Ok(n),
-            None => Ok(std::fs::metadata(path)?.len()),
+            None => len_plain(path),
         },
     }
+}
+
+/// The length of a file of the directory's own. What is no regular file --
+/// a link, a pipe -- has none, as it has no open (`store_open`): a pipe's
+/// reads as zero, which in a run's place said that it held nothing.
+fn len_plain(path: &Path) -> Result<u64> {
+    let m = std::fs::symlink_metadata(path)?;
+    if !m.is_file() {
+        return Err(crate::bytes::not_of_a_store(path, "no regular file"));
+    }
+    Ok(m.len())
 }
 
 /// The names of the files in a store's directory, as `std::fs::read_dir`

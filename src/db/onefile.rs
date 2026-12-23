@@ -54,7 +54,7 @@
 // store kept in one, opened, written, synced and mapped here.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use crate::bytes::MmapBytes;
+use crate::bytes::{store_open, MmapBytes};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Result};
@@ -579,12 +579,14 @@ impl One {
     /// nothing in it.
     pub(crate) fn create(dir: &Path) -> Result<Arc<One>> {
         let path = dir.join(NAME);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        let file = store_open(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true),
+            &path,
+        )?;
         file.write_all_at(&One::head_page(), 0)?;
         file.set_len(HEAD)?;
         file.sync_all()?;
@@ -595,7 +597,7 @@ impl One {
     /// manifest's is taken (`adopt`).
     pub(crate) fn open(dir: &Path) -> Result<Arc<One>> {
         let path = dir.join(NAME);
-        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let file = store_open(OpenOptions::new().read(true).write(true), &path)?;
         let mut h = vec![0u8; 16];
         file.read_exact_at(&mut h, 0)
             .map_err(|_| bad(format!("{} is no supdb data file", path.display())))?;
@@ -1543,7 +1545,7 @@ impl Using {
         // through the table's one open, every mapping of the store shared
         // both, a merge's and a build's misses counted against the scans
         // of every other file, where a store of files has them a segment.
-        let own = OpenOptions::new().read(true).open(&hold.one.path)?;
+        let own = store_open(OpenOptions::new().read(true), &hold.one.path)?;
         // SAFETY: the contract `MmapBytes::open` takes: the bytes mapped
         // are not cut under the mapping. The extent is held by `hold` for
         // the mapping's life, and nothing is written over a file once it
@@ -1636,10 +1638,7 @@ impl ExtFile {
     /// A handle over a use of a file: a description of the data file
     /// opened for it.
     fn over(u: Using, write: bool) -> Result<ExtFile> {
-        let os = OpenOptions::new()
-            .read(true)
-            .write(write)
-            .open(&u.one.path)?;
+        let os = store_open(OpenOptions::new().read(true).write(write), &u.one.path)?;
         if write {
             u.ext.writers.fetch_add(1, Ordering::AcqRel);
         }
