@@ -270,6 +270,7 @@ Db::heads_owned_counts	-	a test seam or a counter: reads or sets the store's boo
 Db::writes_since_scan	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::heads_retired_waiting	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::memory_census	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
+Db::own_bytes	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::forms_by_partition	-	the writer's handle on the same probe's listing, never inside a pass
 Db::manifest_seq	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::next_seq	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation

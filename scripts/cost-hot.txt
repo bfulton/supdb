@@ -537,6 +537,13 @@ scan_at_probe::scans
 ~read_z,read_s: supdb::db::Reader::read_placed 2
 ~read_z: supdb::db::zpages::group_seek 0.45
 ~read_z: supdb::db::zpages::ZFence::entry_of 0.15
+# A run of a fence's ties is searched by a call of its own, which holds the
+# compares `entry_of` had inlined: against 09832fd55 at 34508821c the total of
+# `read_z` moves by +0.03 an op and that of `scan_z` by -14.7.
+~read_z: supdb::db::zpages::ZFence::at_or_below 0.98
+~read_z: supdb::db::zpages::ZFence::tied_at_or_below 0.59
+~scan_z,scan_long_z: supdb::db::zpages::ZFence::at_or_below 1.41
+~scan_z,scan_long_z: supdb::db::zpages::ZFence::tied_at_or_below 0.85
 ~read_z: supdb::db::zfile::ZFile::open_group_with 0.12
 ~read_z: supdb::db::zpages::view_with 0.11
 ~read_z: supdb::db::zpages::PageView::group_of_key 0.07
@@ -572,7 +579,18 @@ scan_at_probe::scans
 # (`key_hash_of`, `Header::parse`, `FlatIndex::parse`); the landing's
 # settle inlines the table's hash (`settle_each` +0.875, `put_pinned`
 # -1.547).
-~land: supdb::db::Reader::settle_each 0.9
+~land: supdb::db::Reader::settle_each 0.99
+# In `land` (total +0.20 against 09832fd55 at 34508821c): an instruction a
+# key in `settle_each`, whose source did not move; the thread's
+# buffer is taken where the thread may be ending, asked at each block
+# (`Blob::with_extent`), and a stated memory is charged with what the store
+# holds each time the block cache would grow into it (`StoreBytes`).
+~land: supdb::blob::Blob::values_at_pieces 0.13
+~land: supdb::db::Maint::answer 0.003
+~land: supdb::db::Reader::cache_budget 0.001
+~land: supdb::db::Reader::cache_page_budget 0.007
+~land: supdb::db::Reader::threshold_for 0.004
+~land: supdb::db::StoreBytes::promised 0.002
 # `index_insert`: the keyed hash's price on the base, 5,894 over the run
 # (accepted by the owner with keyed hashes, 076aa7e4), and the reader
 # table's walk inlined through `rebuild_index`'s retire, three

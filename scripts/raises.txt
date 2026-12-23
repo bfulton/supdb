@@ -533,3 +533,4 @@ tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	200	216	ea
 tests/data/couplings.txt	src/db/vault.rs kind of form file test	10	12	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	62	72	each kind of envelope failed at its sync: the test names the segments, the index and the form it persists
 tests/data/cost-entries.txt	Db::forms_not_made	0	1	a test seam (testing) that counts the forms the upkeep could not make, read by tests/durable.rs, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Db::own_bytes	0	1	a test seam: what the store counts itself holding by owner, which a test holds to the memory stated, at no key, entry, block or step of an operation
