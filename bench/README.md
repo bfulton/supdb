@@ -43,6 +43,12 @@ was cut is resumed rather than repeated
 killed lands under `runs/killed/` instead, with the kill named, and the
 command exits 137.
 
+The rows the README counts are taken by name, each whole on a machine of its
+own: `python3 scripts/final_rows.py --list` prints them. The call that takes
+one checks the machine first, starts it apart from the shell, and is the call
+that says how it stands, takes it up after a restart and reads `bench gate` at
+its end.
+
 Build from `bench/`. Its `.cargo/config.toml` compiles every engine, the
 Rust and the comparators' C and C++, to one machine level and one
 code-generation policy, and cargo reads that file from the directory it runs
@@ -79,7 +85,7 @@ snapshots, and crash recovery, with durability matched
 | Stores under a memory limit of 1 or 1.25 GiB | 3M to 10M keys, over 3 rounds, each engine's round in a process of its own |
 | Records | Keys are sixteen digits, numbered with no gap, and values are 100 bytes, 50% of them compressible |
 | A commit | 1,000 new keys in the loads and 100 updates in the mixes |
-| A pass | makes its count of operations and goes on until it has lasted 0.1 s. Half of the rates and latencies rest on a pass of Supdb's of 0.12 s or less, and the longest, in the shuffled load of 10M keys, takes 24 s |
+| A pass | makes its count of operations and goes on until it has lasted 0.1 s, but for a burst of updates and a cold read, which end at their count, and an open and the first read after it, which are one event. Of the 1,846 rates and latencies with a pass's time recorded, half rest on a pass of Supdb's of 0.12 s or less, and the longest, in the shuffled load of 10M keys, takes 24 s |
 | Mixes A to F | the proportions of [YCSB](https://github.com/brianfrankcooper/YCSB)'s workloads A to F. One family draws its keys as YCSB does; in the other the hot keys lie side by side, and D's are uniform. YCSB itself commits each write alone, and no row counted here holds that |
 
 <!-- /printed -->
@@ -92,7 +98,7 @@ A cell is one measure of one workload at one size against one competitor. It is 
 
 <!-- printed: what chance decides -->
 
-How much of this is chance shows between two arms that do the same work: Supdb, and Supdb with its second layout off, in memory, where none is built. Of 345 rates and latencies between them the rule calls 21 won or lost. The cells of an arm's round move together: taken a round at a time, all rates at once, the first stands at 0.93x to 1.04x of the second. So a verdict rests on its rounds, and many cells that agree are not as many pieces of evidence.
+How much of this is chance shows between two arms that do the same work: Supdb, and Supdb with its second layout off, in memory, where none is built. Of 345 rates and latencies between them the rule calls 21 won or lost and another 185 a mixed win or loss. The cells of an arm's round move together: taken a round at a time, all rates at once, the first stands at 0.93x to 1.04x of the second. So a verdict rests on its rounds, and many cells that agree are not as many pieces of evidence.
 
 <!-- /printed -->
 
@@ -103,7 +109,7 @@ How much of this is chance shows between two arms that do the same work: Supdb, 
 | `supdb` | 1,539 | nothing: every commit is synced |
 | `supdb-ingest` | 629 | each commit is written to the log and not synced (`SyncPolicy::EveryN`), and merging is left to the background threads (`Options::partition_on_flush` off) |
 | `supdb-heldnoframes` | 250 | against FASTER in memory: nothing is durable until a `sync` (`SyncPolicy::Explicit`), merging is left to the background threads, and no log frames are built (`Options::held_frames` off) |
-| `supdb-heldpart` | 196 | against FASTER under a memory limit: nothing is durable until a `sync` (`SyncPolicy::Explicit`), the log being held in memory |
+| `supdb-heldpart` | 196 | against FASTER under a memory limit: nothing is durable until a `sync` (`SyncPolicy::Explicit`), and the log's frames are held in memory, those over `Options::wal_hold_bytes` written and not synced |
 
 <!-- /printed -->
 
@@ -115,6 +121,13 @@ What the keys' shape changes is counted over the 1,934 cells that rows of both k
 |---|---|---|---|
 | Numbered | 78% | 74% | 33% |
 | Random ids | 76% | 67% | 35% |
+
+Where the store is about as large as its memory limit, the second layout is worth, as Supdb's rate over its own without it in the same rows:
+
+| Keys | Point reads | Scans |
+|---|---|---|
+| Numbered | 12x (6.1 to 22) | 12x (7.2 to 23) |
+| Random ids | 5.2x (2.9 to 10) | 8.4x (3.6 to 18) |
 
 RocksDB was opened alike for both kinds of row, and not as in the rows above: with four write buffers of 128 MiB, which nothing flushed after a load, so in a small store its reads were of memory and its open after a crash replayed the whole load.
 
@@ -154,7 +167,7 @@ The other 155 lost cells are of kinds it loses half of or fewer.
 
 <!-- printed: the cells lost under a memory limit -->
 
-Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. Of those cells 554 are at 3M keys, where the store fits under the limit and no point read or scan reads the device. These are the rates and latencies it loses under the limit, how many more on mixed rounds, and by how many times the competitor is ahead at most, its rate over Supdb's or Supdb's latency over its:
+Under a memory limit of 1 or 1.25 GiB, with 3M to 10M keys, 0.3 to 1.1 GiB of records, Supdb loses 170 of 1,108 cells. Of those cells 554 are at 3M keys, where the store fits under the limit: its passes of point reads and of scans alone read under a byte an operation from the device. The device was read in scans after a burst of updates, in the shuffled load and while one thread reads and another updates. These are the rates and latencies it loses under the limit, how many more on mixed rounds, and by how many times the competitor is ahead at most, its rate over Supdb's or Supdb's latency over its:
 
 | Under a memory limit | RocksDB | LMDB | FASTER |
 |---|---|---|---|
@@ -257,14 +270,14 @@ Each line is a passage of the README's that claims a figure, the rows it is coun
 
 | The README's passage | Rows | Expect |
 |---|---|---|
-| [What it is worth](../README.md) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten; under a memory limit not known |
-| [Its rate over each competitor's](../README.md#results) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten, an open after a crash within 3.03x; under a memory limit not known |
-| [The table of cells](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; under a memory limit not known |
+| [What it is worth](../README.md) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten; against FASTER not known; under a memory limit not known |
+| [Its rate over each competitor's](../README.md#results) | A, B, C, D | the order, and a ratio within 1.55x in nine cells of ten, an open after a crash within 3.03x; against FASTER not known; under a memory limit not known |
+| [The table of cells](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; against FASTER not known; under a memory limit not known |
 | [What a cell rests on](../README.md#results) | A, B, C, D | said of the rows alone |
-| [What it loses](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; under a memory limit not known |
+| [What it loses](../README.md#results) | A, B, C, D | 331 of 4,280 cells with another verdict, and each share within 6 points; against FASTER not known; under a memory limit not known |
 | [The caches beside each other](../README.md#results) | A, B, C, D | said of the rows alone |
 | [What a choice is worth](../README.md#how-it-chooses-a-layout) | A, B, C, D | a ratio within 1.55x in nine cells of ten; against the best arm, the median within 1.01x and the 90th percentile within 1.15x; under a memory limit not known |
-| [The first version's share](../README.md#how-a-change-is-accepted) | M | each share within 6 points |
+| [The first version's share](../README.md#how-a-change-is-accepted) | M | each share within 6 points; against FASTER not known; for the first version not known |
 
 Each row is of the commit its name ends in. E, F, G, H, I, J, K and L are counted on this page alone, for the keys' shape. The time is of its timed passes alone, without what lies between them, nor the first round of a run in memory, which is not recorded. The disk is what the run asks to find free.
 
