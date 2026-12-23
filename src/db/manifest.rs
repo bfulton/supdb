@@ -722,9 +722,7 @@ pub(super) fn put_back(
         }
         if !found.dir && vault::names(dir)?.is_empty() {
             vault::remove_dir(dir)?;
-            if let Some(parent) = dir.parent() {
-                vault::sync_dir(parent)?;
-            }
+            vault::sync_dir(parent_of(dir))?;
         }
         Ok(())
     })();
@@ -734,6 +732,14 @@ pub(super) fn put_back(
             &e,
             format!("{e}; and what the creation made was not all put back: {b}: {NOT_PUT_BACK}"),
         ),
+    }
+}
+
+/// The directory `path`'s own name is in.
+pub(super) fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 

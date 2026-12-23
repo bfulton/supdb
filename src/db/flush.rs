@@ -1506,7 +1506,9 @@ impl Db {
     /// `dest` must not exist, and its parent must. It is absent or a whole
     /// store at every instant: a crash before the rename leaves a
     /// directory named `<dest>.checkpoint-tmp`, which the next checkpoint
-    /// to `dest` removes.
+    /// to `dest` removes. A checkpoint that fails leaves neither. One to a
+    /// `dest` another checkpoint is being made at is refused with
+    /// `ErrorKind::Locked`.
     ///
     /// A checkpoint is of a store in the clear: under either encryption it
     /// is refused with `ErrorKind::Unsupported` before the store is flushed

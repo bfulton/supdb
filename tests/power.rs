@@ -5087,6 +5087,55 @@ fn a_writers_sync_after_the_closes_failed_sync_of_one_run_acknowledges_nothing_l
             "premise: the close's fsync of the run's file failed and held: failed {}",
             failed.load(SeqCst)
         );
+/// A checkpoint whose name cannot be made durable is answered as failed
+/// and taken back, so the caller's next to the same path is made; and the
+/// store it is of goes on.
+#[test]
+fn a_checkpoint_whose_parents_sync_fails_is_taken_back() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let root = scratch("cut-checkpoint-parent");
+    let (d, c) = (root.join("store"), root.join("checkpoint"));
+    std::fs::create_dir(&d).unwrap();
+    let s = cutfs::watch(&[&root, &d]);
+    let mut db = Db::create(&d, base()).unwrap();
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    let asked = std::sync::Arc::new(AtomicU64::new(0));
+    let (n, at, to) = (asked.clone(), root.clone(), c.clone());
+    s.fault(Box::new(move |w: &str, p: &Path| {
+        // The one after the rename.
+        (w == "fsync" && p == at && to.exists() && n.fetch_add(1, Ordering::SeqCst) == 0)
+            .then_some(libc::EIO)
+    }));
+    // The checkpoint held by its `LOCK` at both of its last syncs: of the
+    // directory it is built in, and of the parent's with its name made.
+    let held = std::sync::Arc::new(AtomicU64::new(0));
+    let (n, at, to) = (held.clone(), root.clone(), c.clone());
+    s.before_sync(std::sync::Arc::new(move |w: &str, p: &Path| {
+        let named = p == at && to.exists();
+        if w == "fsync" && (named || p.ends_with("checkpoint.checkpoint-tmp")) {
+            let of = if named { to.as_path() } else { p };
+            let lock = std::fs::File::open(of.join("LOCK")).unwrap();
+            assert!(lock.try_lock().is_err(), "{} is not held", of.display());
+            n.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let e = db.checkpoint(&c).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "premise: the sync failed");
+    assert_eq!(held.load(Ordering::SeqCst), 2, "premise: both syncs seen");
+    assert_eq!(names(&root), ["store"], "the checkpoint was left");
+    db.append(b"k2", b"v2");
+    db.commit().unwrap();
+    db.checkpoint(&c).unwrap();
+    drop(db);
+    drop(s);
+    let ck = Db::open(&c, base()).unwrap();
+    assert_eq!(read_vec(&ck, b"k2"), [b"v2".to_vec()]);
+    drop(ck);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
         std::thread::yield_now();
     }
     // The writer's commits until its policy's sync is due: it covers the

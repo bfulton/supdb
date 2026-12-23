@@ -1477,7 +1477,7 @@ impl One {
         let u = self.using(name)?;
         Some((|| {
             let h = ExtFile::over(u, false)?;
-            let out = OsFile::create(to)?;
+            let out = OsFile::create_new(to)?;
             let mut buf = vec![0u8; 1 << 20];
             let (mut at, len) = (0u64, h.len());
             while at < len {

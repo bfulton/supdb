@@ -119,6 +119,25 @@ fn a_pair_of_one_id_opens_reads_and_stops_costing_once_one_retires() {
         "premise: one covered sequence"
     );
     reads(&db, &want, "the life that made the pair");
+    // A checkpoint asks for the pair's one index twice, and the store's own
+    // file, which the first ask linked, is as it was after the second.
+    let ord = Db::ord_name_for(&pair[0]).unwrap();
+    assert_eq!(Some(&ord), Db::ord_name_for(&pair[1]).as_ref(), "premise");
+    let ord = dir.join(ord);
+    let before = std::fs::read(&ord).unwrap();
+    assert!(!before.is_empty(), "premise: the pair's index stands");
+    let copy = dir.with_extension("checkpoint");
+    let _ = std::fs::remove_dir_all(&copy);
+    db.checkpoint(&copy).unwrap();
+    assert!(
+        std::fs::read(&ord).unwrap() == before,
+        "a checkpoint wrote into the store's own index"
+    );
+    reads(&db, &want, "after a checkpoint");
+    let ck = Db::open(&copy, opts()).unwrap();
+    reads(&ck, &want, "the checkpoint");
+    drop(ck);
+    let _ = std::fs::remove_dir_all(&copy);
     db.close().unwrap();
     // Each open pays for the pair.
     for open in 0..2 {

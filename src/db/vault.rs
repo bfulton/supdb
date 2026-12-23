@@ -6352,7 +6352,7 @@ pub(crate) fn read(path: impl AsRef<Path>) -> Result<Vec<u8>> {
 /// (`copy_synced`).
 fn plain_copy_synced(from: &Path, to: &Path) -> Result<u64> {
     let mut src = OsFile::open(from)?;
-    let mut out = OsFile::create(to)?;
+    let mut out = OsFile::create_new(to)?;
     let n = std::io::copy(&mut src, &mut out)?;
     out.sync_all().map_err(sync_failed)?;
     trace_file_synced(to);
@@ -6370,7 +6370,8 @@ fn trace_file_synced(path: &Path) {
 /// A copy of `from` made at `to`, synced through the handle that wrote it:
 /// a description opened after the copy's writes would not be told of a
 /// writeback error recorded before it was opened, and would answer `Ok`
-/// over what the device lost. The bytes copied.
+/// over what the device lost. `to` is a new name: one that stands may be a
+/// link to another store's file, and is refused. The bytes copied.
 pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
     door("copies a file");
     let (from, to) = (from.as_ref(), to.as_ref());

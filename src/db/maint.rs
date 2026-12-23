@@ -3445,24 +3445,24 @@ impl Maint {
     #[allow(clippy::disallowed_methods)]
     pub(super) fn checkpoint_into(&mut self, dest: &Path) -> Result<()> {
         let tmp = checkpoint_tmp(dest)?;
-        match std::fs::remove_dir_all(&tmp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        std::fs::create_dir(&tmp)?;
-        let made = self.checkpoint_fill(&tmp).and_then(|()| {
-            vault::rename(&tmp, dest)?;
-            // The name itself durable: the parent's entry.
-            let parent = match dest.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p,
-                _ => Path::new("."),
-            };
-            vault::sync_dir(parent)
-        });
-        if made.is_err() {
+        let _held = checkpoint_claim(&tmp, dest)?;
+        let made = self
+            .checkpoint_fill(&tmp)
+            .and_then(|()| vault::rename(&tmp, dest));
+        if let Err(e) = made {
             let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
         }
-        made
+        // The name itself durable: the parent's entry. Where it cannot be
+        // made so the checkpoint is taken back, under its temp name first,
+        // so that `dest` is never part of a store.
+        let parent = parent_of(dest);
+        vault::sync_dir(parent).inspect_err(|_| {
+            if vault::rename(dest, &tmp).is_ok() {
+                let _ = std::fs::remove_dir_all(&tmp);
+                let _ = vault::sync_dir(parent);
+            }
+        })
     }
 
     /// The checkpoint's files in `tmp`: every live segment with the
