@@ -360,9 +360,9 @@ hold that down:
 
 ## The minimum pass
 
-Every timed pass lasts at least a tenth of a second (`run::MIN_PASS_SECS`). A
-pass's count of operations follows its size, which at the small sizes is
-milliseconds of work, and one stall of the host is then most of a pass.
+[`DESIGN.md`](DESIGN.md#the-minimum-pass) has the rule. A pass's count of
+operations follows its size, which at the small sizes is milliseconds of work,
+and one stall of the host is then most of a pass.
 
 A tenth is where rows stop gaining from length. Over the 107 quick rows
 banked before the minimum, each cell's slowest rep over its median, by how
@@ -386,7 +386,7 @@ The minimum is paid where a pass is short: at the small sizes, by the fastest
 arms. In a hosted quick row a rep's timed phases are 168 s summed over arms
 and sizes, and the minimum adds 132 s, some eleven minutes for a row of five
 reps (`python3 bench/scripts/pass_length.py cost
-runs/quick/20261204T190351Z-f22b2fc.json`). A `full` row pays the same up to
+bench/runs/quick/20261204T190351Z-f22b2fc.json`). A `full` row pays the same up to
 300,000 keys and little above, and an `ooc` row almost nothing.
 
 ### The limit on a mix, counted

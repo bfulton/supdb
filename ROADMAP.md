@@ -136,8 +136,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The layouts the store picks against the best it could have.** Against the
   best fixed layout of each cell, picked for each round by the other rounds, the
   default takes 1.04 times the time at the median and 1.43 at the 90th
-  percentile (`bench cells --fixed` over the rows
-  README names). Those rows hold the default beside the uncompressed records
+  percentile (`bench cells --fixed` over the rows README names). Those rows hold the default beside the uncompressed records
   alone, never beside the compressed copy or the plain array kept from the
   start, no workload makes the store switch back, and compressed blocks behind
   the block cache as the only form are unpriced. Done when both rosters hold the
@@ -161,24 +160,25 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   does not take. Done when rows of one commit hold the whole roster over
   numbers and over ids, in memory and under a limit, and the first version's
   row runs each mix in full.
-- **What the suite does not run.** No workload reads a key the store does not
-  hold, which costs the raw layout a page where a filter would cost none,
-  deletes a key or replays a trace of a real application, and no row has several
-  threads commit durably at once (`--passes mixes-threaded` runs them and is
-  kept out of the rows). Done when each is a workload with a row, beside every
-  comparator that can run it.
+- **What the suite does not run.** No row holds the reads of absent keys
+  (`read-absent`), which cost the raw layout a page where a filter would cost
+  none. No workload of a row deletes a key or replays a trace of a real
+  application, and no row has several threads commit durably at once (`--passes
+  mixes-threaded` runs them and is kept out of the rows). Done when each is a
+  workload with a row, beside every comparator that can run it.
 - **Passes as long as the store's own work.** A pass ends at its count of
   operations or at a tenth of a second. The loads and the full rewrites hold
   flushes and merges; the mixes do not, and two switches of layout are at least a
-  minute apart. Done when a row holds mix A, mix E and uniform updates of a
-  loaded store for ten minutes each, beside every comparator, in memory and past
-  the limit, as operations a second for every second, with the flushes, merges,
-  stalls and switches marked and the bytes still owed to a merge at the end.
+  minute apart. `bench long` runs mix A, mix E and uniform updates of a loaded
+  store for ten minutes each, with every second, flush, merge, stall and switch
+  and the bytes still owed at the end
+  ([Long passes](bench/DESIGN.md#long-passes)). Done when its rows are committed
+  beside every comparator that can run them, in memory and past the limit.
 - **What each engine holds in memory.** No row says how much memory an engine
   uses, and stores that map their files stand beside one with a cache of 256 MB.
-  Done when every engine, in a process of its own, has the peak of its anonymous
-  bytes (`RssAnon`) and the page cache of its control group (`memory.stat`) in a
-  row, and the README's table of bytes has a line of it.
+  The `memory` pass reads both kinds ([Memory](bench/DESIGN.md#memory)). Done
+  when a committed row holds it for every engine, and the suite's README has its
+  table.
 - **Where the factor over RocksDB comes from.** At a million keys in memory
   Supdb's point reads on one thread run at 5.8 times RocksDB's rate, its scans at
   8.7 and mix E with adjacent hot keys at about a hundred times

@@ -361,9 +361,10 @@ and writes both.
 ```
 
 These leave out the format's own overhead, and the forms a merge builds again
-where a form serves; [the device's bytes are
-more](measurements.md#bytes-the-device-writes-beside-rocksdb). A leveled LSM-tree bounds the factor by adding levels;
-this one grows the memtable, and so keeps the one level a read has to probe.
+where a form serves. [Pairings](measurements.md#bytes-the-device-writes-beside-rocksdb)
+count the device's bytes to three million keys, beside RocksDB's. A leveled
+LSM-tree bounds the factor by adding levels; this one grows the memtable, and so
+keeps the one level a read has to probe.
 **Past about 9 GiB the table stands still and the factor grows with the
 store:** in the suite's shape, 16-byte keys and 100-byte values, the model
 gives 6 at 10 GiB, 35 at 100 GiB and 330 at 1 TiB. Under a memory limit the

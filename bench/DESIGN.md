@@ -341,8 +341,8 @@ rewrote itself inside the window (`rewrites`).
 The writer of `beside-rewrite` goes as fast as its engine lets it, so the
 times of each arm are taken beside a different number of updates: they are
 diagnostics, as are the bytes read an operation, and the device's bytes an
-update are the pass's cell. A row
-without the offered rates below is counted by the times too.
+update are the pass's cell. A row without the offered rates below is counted by
+the times too.
 
 The reads are compared where every arm reads beside the same updates:
 `beside-10k`, `beside-30k` and `beside-100k` offer the writer that many a
@@ -664,9 +664,9 @@ The roster is the default, the options whose difference is what a read past
 the page cache costs (`supdb-nocache`, `supdb-cache256tofit`,
 `supdb-noadvice`), the raw form alone (`supdb-nozpages`), LMDB with its
 readahead off, which its documentation says may help a store larger than
-memory, RocksDB tuned, with write buffers sized to the store, and with LZ4
-under blocks of 16 and 4 KiB, and FASTER with and without its read cache
-beside `supdb-heldpart`. It runs under 1.25 GiB at three and ten
+memory, four of RocksDB (tuned, the same with write buffers sized to the store,
+and with LZ4 under blocks of 16 KiB and of 4), and FASTER with and without its
+read cache beside `supdb-heldpart`. It runs under 1.25 GiB at three and ten
 million keys, and under 1 GiB at ten million: under the first LMDB's file at
 ten million keys is at the edge of fitting, where a few megabytes move its
 rates by half, and under the second it is clearly out of core.
