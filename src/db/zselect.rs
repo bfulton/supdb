@@ -2719,6 +2719,37 @@ pub fn fill_begins(total: u64, held: u64, room: u64) -> bool {
     takes >= FILL_LEAST && held.saturating_add(takes) >= total / 2
 }
 
+/// Whether a fill's look is worth the count of the files' pages: not where
+/// `most`, all the page cache can be holding of them, would not have one
+/// begun.
+pub fn fill_may_begin(total: u64, most: u64, room: u64) -> bool {
+    room >= FILL_LEAST && most.saturating_add(room) >= total / 2
+}
+
+/// The pieces of files of `lens` bytes, laid end to end, that `ranges`
+/// (`fill_ranges`) fall on: each file by its place, the offset in it and
+/// the length.
+pub fn fill_pieces(
+    ranges: impl Iterator<Item = (u64, u64)>,
+    lens: impl Iterator<Item = u64>,
+    mut each: impl FnMut(usize, u64, u64),
+) {
+    let mut lens = lens.enumerate();
+    let (mut file, mut base) = (lens.next(), 0u64);
+    for (mut at, end) in ranges {
+        while let Some((i, len)) = file.filter(|_| at < end) {
+            if at >= base + len {
+                base += len;
+                file = lens.next();
+                continue;
+            }
+            let n = end.min(base + len) - at;
+            each(i, at - base, n);
+            at += n;
+        }
+    }
+}
+
 /// The ranges a fill's look counts the pages of, of `total` bytes of files
 /// laid end to end: all of it where that is little, else as many bytes in
 /// `FILL_RANGES` ranges spread evenly, so that a look at a large store asks
@@ -3394,6 +3425,54 @@ mod tests {
         assert!(!fill_begins(100 * M, 60 * M, FILL_LEAST - 1));
         assert!(fill_ends(0) && fill_ends(4 * M - 1));
         assert!(!fill_ends(4 * M) && !fill_ends(FILL_LEAST));
+    }
+
+    /// The files' pages are counted only where the answer can turn on them.
+    #[test]
+    fn a_fills_look_counts_pages_only_where_a_fill_could_begin() {
+        const M: u64 = 1 << 20;
+        assert!(fill_may_begin(1000 * M, 300 * M, 200 * M));
+        assert!(!fill_may_begin(1000 * M, 299 * M, 200 * M));
+        assert!(fill_may_begin(1000 * M, u64::MAX, FILL_LEAST));
+        assert!(!fill_may_begin(10 * M, u64::MAX, FILL_LEAST - 1));
+        // Whatever is held, up to `most`, one it refuses would not begin.
+        for held in (0..300).step_by(7) {
+            assert!(!fill_begins(1000 * M, held * M, 199 * M));
+        }
+    }
+
+    /// A range falls on the files it covers, at its own offset in each, an
+    /// empty file on none.
+    #[test]
+    fn a_fills_ranges_fall_on_the_files_at_their_offsets() {
+        let pieces = |ranges: &[(u64, u64)], lens: &[u64]| {
+            let mut got = Vec::new();
+            fill_pieces(ranges.iter().copied(), lens.iter().copied(), |i, at, n| {
+                got.push((i, at, n))
+            });
+            got
+        };
+        assert_eq!(
+            pieces(&[(3, 5), (8, 25)], &[10, 0, 10, 10]),
+            [(0, 3, 2), (0, 8, 2), (2, 0, 10), (3, 0, 5)]
+        );
+        assert_eq!(
+            pieces(&[(12, 14), (15, 16)], &[10, 10]),
+            [(1, 2, 2), (1, 5, 1)]
+        );
+        assert_eq!(pieces(&[(0, 0)], &[10]), []);
+        // Every range of a store past the sample, whole.
+        let total = 5u64 << 30;
+        let mut asked = 0;
+        fill_pieces(
+            fill_ranges(total),
+            [total / 5; 5].into_iter(),
+            |i, at, n| {
+                assert!(at + n <= total / 5 && i < 5);
+                asked += n;
+            },
+        );
+        assert_eq!(asked, FILL_RANGES * FILL_RANGE);
     }
 
     #[test]

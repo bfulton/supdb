@@ -394,7 +394,19 @@ impl Maint {
     pub(super) fn fill_look(&mut self) {
         if self.fill_bounded {
             self.fill_look_due();
+        } else if self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL != 0 {
+            // No limit to read the room of any more: nothing would say
+            // when it is gone.
+            self.fill_over();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_over(&mut self) {
+        let _op = self.op();
+        self.advise_fill(false);
+        zfile::ZEvents::add(&self.shared.z.fill_ends, 1);
     }
 
     /// A stretch of commits with no read between (`z_loading`): the segments
@@ -408,21 +420,22 @@ impl Maint {
     /// in a stretch with no read.
     ///
     /// `QUIET_STEP` segments a step at the most, by turns over the store,
-    /// and as many put back a step once a read has come or the commits have
-    /// stopped. Where the platform
+    /// and as many put back a step once a read has come, the commits have
+    /// stopped or there is no limit to read any more. Where the platform
     /// counts the page cache against a limit alone, as a fill's look is.
     #[inline]
     pub(super) fn quiet_look(&mut self) {
-        if self.fill_bounded && (self.z_loading || !self.quiet.is_empty()) {
-            self.quiet_step();
+        let begins = self.z_loading && self.fill_bounded;
+        if begins || !self.quiet.is_empty() {
+            self.quiet_step(begins);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn quiet_step(&mut self) {
+    fn quiet_step(&mut self, begins: bool) {
         let _op = self.op();
-        if !self.z_loading {
+        if !begins {
             let keep = self.quiet.len().saturating_sub(QUIET_STEP);
             for s in self.quiet.split_off(keep) {
                 if let Some(s) = s.upgrade() {
@@ -483,8 +496,7 @@ impl Maint {
         let _op = self.op();
         if filling {
             if zselect::fill_ends(room) {
-                self.advise_fill(false);
-                zfile::ZEvents::add(&self.shared.z.fill_ends, 1);
+                self.fill_over();
             } else {
                 // A form file attached since the fill began is advised for
                 // reads far apart, as every attach advises its own.
@@ -504,7 +516,7 @@ impl Maint {
         // where the cache holding all it could would not be enough, and
         // over a sample of bounded length (`zselect::fill_ranges`): the
         // kernel's count is a walk of the pages it is asked for.
-        if room >= zselect::FILL_LEAST && most.saturating_add(room) >= total / 2 {
+        if zselect::fill_may_begin(total, most, room) {
             let held = self.fill_held(total, raw_gate);
             if zselect::fill_begins(total, held, room) {
                 self.advise_fill(true);
@@ -518,29 +530,19 @@ impl Maint {
     /// The bytes the page cache holds of the files the reads are answered
     /// from, `total` of them laid end to end, by the share of a sample.
     fn fill_held(&self, total: u64, raw_gate: bool) -> u64 {
-        let mut files = self.segs().iter().map(|s| {
-            let z = fill_form(s, raw_gate);
-            (s, z, z.map_or_else(|| s.file_bytes(), |z| z.file_bytes()))
-        });
-        let (mut file, mut base) = (files.next(), 0u64);
+        let segs = self.segs();
+        let lens = segs
+            .iter()
+            .map(|s| fill_form(s, raw_gate).map_or_else(|| s.file_bytes(), |z| z.file_bytes()));
         let (mut held, mut asked) = (0f64, 0u64);
-        for (mut at, end) in zselect::fill_ranges(total) {
-            while let Some((s, z, len)) = file.filter(|_| at < end) {
-                if at >= base + len {
-                    base += len;
-                    file = files.next();
-                    continue;
-                }
-                let n = end.min(base + len) - at;
-                let share = match z {
-                    Some(z) => z.resident_in(at - base, n as usize),
-                    None => s.file_resident(at - base, n as usize),
-                };
-                held += share * n as f64;
-                asked += n;
-                at += n;
-            }
-        }
+        zselect::fill_pieces(zselect::fill_ranges(total), lens, |i, at, n| {
+            let share = match fill_form(&segs[i], raw_gate) {
+                Some(z) => z.resident_in(at, n as usize),
+                None => segs[i].file_resident(at, n as usize),
+            };
+            held += share * n as f64;
+            asked += n;
+        });
         if asked == 0 {
             return 0;
         }

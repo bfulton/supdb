@@ -1585,20 +1585,28 @@ impl Reader {
     /// advised for reads far apart again, while the word says so: a scan
     /// that begins meanwhile keeps what is left of the list, and a fill has
     /// no use for either. One segment a hold of the lock, so that no other
-    /// thread waits out more than one call of the kernel.
+    /// thread waits out more than one call of the kernel; and a segment
+    /// whose last state went meanwhile, which ends here, ends with the lock
+    /// given up.
     pub(super) fn far_again(&self) {
-        loop {
-            let mut near = self.shared.near();
-            if !advice_maps_random(self.shared.advice.load(AtomicOrdering::Relaxed)) {
-                return;
-            }
-            let Some(s) = near.pop() else { return };
-            if let Some(s) = s.upgrade() {
-                s.near.store(false, AtomicOrdering::Relaxed);
-                s.blob.advise_random();
-                zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
-            }
+        while self.far_one().is_some() {}
+    }
+
+    /// One turn of `far_again`, `None` where nothing is left to do: the
+    /// segment put back, for its caller to let go, or none where it had
+    /// ended.
+    pub(super) fn far_one(&self) -> Option<Option<std::sync::Arc<Seg>>> {
+        let mut near = self.shared.near();
+        if !advice_maps_random(self.shared.advice.load(AtomicOrdering::Relaxed)) {
+            return None;
         }
+        let s = near.pop()?.upgrade();
+        if let Some(s) = &s {
+            s.near.store(false, AtomicOrdering::Relaxed);
+            s.blob.advise_random();
+            zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
+        }
+        Some(s)
     }
 
     /// Segment `s` and its form file left the kernel's advice for a stretch

@@ -208,3 +208,31 @@ fn a_phase_ended_before_the_list_is_held_advises_nothing() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The segment a point read puts back is let go with the list's lock given
+/// up: one whose last state went meanwhile ends there, its file unmapped
+/// and closed, which no other reader waits out.
+#[test]
+fn a_segment_put_back_is_let_go_outside_the_lists_lock() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-far-one-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, Options::default()).unwrap();
+    db.append(b"key", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    r.shared.advice.store(0, AtomicOrdering::Relaxed);
+    r.scan_enters(r.state().parts, 0, true);
+    // And one that has ended already.
+    r.shared.near().insert(0, std::sync::Weak::new());
+    r.shared.advice.store(ADVICE_FAR, AtomicOrdering::Relaxed);
+    let s = r.far_one().expect("one listed").expect("and standing");
+    assert!(r.shared.near.try_lock().is_ok(), "held with the segment");
+    assert!(std::sync::Arc::ptr_eq(&s, &r.segs()[0]));
+    assert!(r.far_one().expect("the other").is_none(), "ended");
+    assert!(r.far_one().is_none(), "and no more");
+    drop((s, r));
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
