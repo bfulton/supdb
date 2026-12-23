@@ -1465,3 +1465,42 @@ impl supdb::Bytes for Copying {
         Ok(())
     }
 }
+
+/// `make`'s read made on a thread and once more by the drop of a local the
+/// thread made before its first read, when every local a read made after it
+/// is gone: both are to answer true. In a process of its own, the test
+/// `test` of this binary run again, since a panic in the drop of a thread's
+/// local ends the process.
+pub fn a_read_at_the_threads_end(test: &str, make: impl FnOnce() -> Box<dyn Fn() -> bool + Send>) {
+    const CHILD: &str = "SUPDB_READ_AT_EXIT";
+    struct Last(Box<dyn Fn() -> bool + Send>);
+    impl Drop for Last {
+        fn drop(&mut self) {
+            eprintln!("the read at the end: {}", (self.0)());
+        }
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
+    }
+    if std::env::var_os(CHILD).is_some_and(|t| t == *test) {
+        let read = make();
+        let first = std::thread::spawn(move || {
+            LAST.with(|l| *l.borrow_mut() = Some(Last(read)));
+            LAST.with(|l| (l.borrow().as_ref().unwrap().0)())
+        })
+        .join()
+        .unwrap();
+        std::process::exit(if first { 0 } else { 3 });
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads", "1", "--nocapture"])
+        .env(CHILD, test)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && err.contains("the read at the end: true"),
+        "{test}: {:?}: {err}",
+        out.status
+    );
+}

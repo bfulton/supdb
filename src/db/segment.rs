@@ -788,18 +788,40 @@ pub(super) struct ZReading {
     pub(super) attach_per_file: f64,
 }
 
-/// Waits for every build at a merge's output finish to end.
 /// The form file builder's job, a build or a warm, said ended on its
-/// thread: counted first, so that a turn the wake brings finds it ended
+/// thread as this drops, whichever way it ends: counted first, so that a
+/// turn the wake brings finds it ended
 /// (`ZCounts::job_ends`), then the second form's settle woken
 /// (`Shared::z_job_wakers`), then the segment work's thread, after the
 /// wait, which an unpark of the thread first could end before the wake
-/// read its slot.
-pub(super) fn z_job_end(shared: &Shared, wake: Option<std::thread::Thread>) {
-    zfile::ZEvents::add(&shared.z.job_ends, 1);
-    shared.z_job_wakers.wake();
-    if let Some(t) = wake {
-        t.unpark();
+/// read its slot. A job that unwound past the count left the ends one short
+/// of the starts for the store's life, and a settle waiting out its long
+/// floor.
+pub(super) struct ZJobEnd {
+    pub(super) shared: std::sync::Arc<Shared>,
+    pub(super) wake: Option<std::thread::Thread>,
+}
+
+#[cfg(test)]
+impl ZJobEnd {
+    /// A test's: a job of `kind` panics here where one is asked to
+    /// (`Shared::panic_zjob`).
+    pub(super) fn panics(&self, kind: u8) {
+        let (acq, rel) = (AtomicOrdering::Relaxed, AtomicOrdering::AcqRel);
+        let asked = &self.shared.panic_zjob;
+        if asked.compare_exchange(kind, 0, rel, acq).is_ok() {
+            panic!("a test's panic of a form file's job");
+        }
+    }
+}
+
+impl Drop for ZJobEnd {
+    fn drop(&mut self) {
+        zfile::ZEvents::add(&self.shared.z.job_ends, 1);
+        self.shared.z_job_wakers.wake();
+        if let Some(t) = self.wake.take() {
+            t.unpark();
+        }
     }
 }
 

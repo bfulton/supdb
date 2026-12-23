@@ -1641,14 +1641,14 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
             Some(stored) => take(stored),
             // One read for the chunk and its tag, and a copy: a source that
             // cannot lend is one whose reads are the cost.
-            None => SCRATCH.with(|s| {
-                let mut buf = s.stored.take();
+            None => {
+                let mut buf = SCRATCH.try_with(|s| s.stored.take()).unwrap_or_default();
                 buf.clear();
                 buf.resize(n + TAG, 0);
                 let r = self.src.read_at(at, &mut buf).map(|()| take(&buf));
-                s.stored.set(buf);
-                r
-            })?,
+                let _ = SCRATCH.try_with(|s| s.stored.set(buf));
+                r?
+            }
         }
         if !self.aead.decrypt(&self.hdr.nonce(c), &self.aad, dst, &tag) {
             // Whatever the cipher left there is not plaintext anyone may see.
@@ -1660,32 +1660,36 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
 
     /// Chunk `c`'s plaintext for a reader that does not keep it: decrypted
     /// into the place the thread remembers it in, unless it is there
-    /// already.
+    /// already. A read made as the thread's locals are destroyed, by another
+    /// local's drop, may find this one gone: its chunk is remembered nowhere,
+    /// and zeroed after.
     fn with_chunk<R>(&self, c: u64, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        SCRATCH.with(|s| {
-            let mut memo = s.memo.take();
-            if memo.len() < REMEMBERED {
-                memo.resize_with(REMEMBERED, Remembered::default);
-            }
-            let places = (REMEMBERED_BYTES / self.hdr.chunk_len()).clamp(1, REMEMBERED);
-            let slot = &mut memo[(c % places as u64) as usize];
-            // Nobody's while it is being filled: an error below leaves it so.
-            let held = slot.of.take() == Some((self.id, c));
-            let r = if held {
-                Ok(())
-            } else {
-                slot.plain.clear();
-                slot.plain.resize(self.hdr.chunk_plain_len(c), 0);
-                self.open_chunk(c, &mut slot.plain)
-                    .inspect_err(|_| slot.plain.clear())
-            };
-            let r = r.map(|()| {
-                slot.of = Some((self.id, c));
-                f(&slot.plain)
-            });
-            s.memo.set(memo);
-            r
-        })
+        let mut memo = SCRATCH.try_with(|s| s.memo.take()).unwrap_or_default();
+        if memo.len() < REMEMBERED {
+            memo.resize_with(REMEMBERED, Remembered::default);
+        }
+        let places = (REMEMBERED_BYTES / self.hdr.chunk_len()).clamp(1, REMEMBERED);
+        let slot = &mut memo[(c % places as u64) as usize];
+        // Nobody's while it is being filled: an error below leaves it so.
+        let held = slot.of.take() == Some((self.id, c));
+        let r = if held {
+            Ok(())
+        } else {
+            slot.plain.clear();
+            slot.plain.resize(self.hdr.chunk_plain_len(c), 0);
+            self.open_chunk(c, &mut slot.plain)
+                .inspect_err(|_| slot.plain.clear())
+        };
+        let r = r.map(|()| {
+            slot.of = Some((self.id, c));
+            f(&slot.plain)
+        });
+        let mut memo = Some(memo);
+        let _ = SCRATCH.try_with(|s| s.memo.set(memo.take().unwrap_or_default()));
+        for m in memo.iter_mut().flatten() {
+            wipe(&mut m.plain);
+        }
+        r
     }
 
     /// Whether chunk `c` is kept, decrypting it into its place if the reader

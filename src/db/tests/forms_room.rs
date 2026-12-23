@@ -32,8 +32,9 @@ fn store(name: &str) -> (PathBuf, Db) {
 #[test]
 fn forms_given_up_leave_no_cache_to_blame() {
     let (d, db) = store("seen");
-    let seen = &db.shared.cache_seen;
-    seen.store(1 << 20, AtomicOrdering::Relaxed);
+    let seen = &db.shared.own().writers;
+    db.r.set_cache_bytes(1 << 20);
+    assert_eq!(seen.load(AtomicOrdering::Relaxed), 1 << 20, "premise");
     let op = db.op();
     db.give_up_blocks(8);
     drop(op);
@@ -56,7 +57,7 @@ fn the_look_for_the_raw_files_forgets_what_the_forms_held() {
         m.shared.refill_due.store(true, AtomicOrdering::Release);
         m.z_refill_look();
         assert_eq!(m.z_anon_note(1), 1);
-        m.z_rewarm_join();
+        m.join_z_finishes();
         Ok(())
     })
     .unwrap();
@@ -194,7 +195,7 @@ fn a_store_that_owes_a_refill_does_not_sleep() {
         m.shared.refill_due.store(true, AtomicOrdering::Release);
         assert!(!m.idle_now());
         m.z_refill_look();
-        m.z_rewarm_join();
+        m.join_z_finishes();
         assert!(m.idle_now(), "looked at");
         m.retiring_tmps = tmps;
         Ok(())

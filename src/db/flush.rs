@@ -454,7 +454,7 @@ impl Db {
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
             &self.state().segs,
             &self.shared.seal_counts.publishes,
-            Platform::Unread,
+            Platform::Unread(&self.shared.table_pool.3),
         )?;
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
@@ -1001,7 +1001,8 @@ impl Db {
             // The table itself, one pointer for the walk to keep, where
             // the walk through the capture reloaded the capture and then
             // the table from it at each of a key's eight uses.
-            let mem: &MemTable = &mem;
+            let table = mem;
+            let mem: &MemTable = &table;
             let key_at = |at: usize| -> &[u8] {
                 match stream {
                     Some(s) => s.key_of(&s.ents[at]),
@@ -1267,6 +1268,11 @@ impl Db {
                 facts.push(fact);
                 files.push((seg, ordf));
             }
+            // The pieces hold every record, and nothing below reads the
+            // table, its order or its copy: let go here, or a table landed
+            // stands beside the ones after it for as long as its pieces
+            // take to be durable, an envelope's writing under a cipher.
+            drop((order, have, snap, copy_charge, table));
             // Phase R: every piece is in place and complete, and the
             // segment work may publish it to readers. Phase D: the fsyncs
             // still owed, which nothing but the manifest waits for.
@@ -1313,7 +1319,7 @@ impl Db {
         // upkeep, and a touch takes it back from the thread untouched.
         self.join_upkeep();
         self.maint_request(MaintAsk::Settle)?;
-        self.join_ahead();
+        self.r.unlent(|| self.join_ahead());
         // A store under a cipher whose read met a changed byte answers
         // every operation after it, a settle's among them, whatever this
         // one read (`Pager::check`).
@@ -2195,7 +2201,7 @@ impl Db {
         (!sharing && opts.commit_forms() && opts.scan_block_cache && !opts.freeze_settles()).then(
             || Keep {
                 from: look_lives(&shared.upkeep_lives),
-                bytes: shared.keep_bytes,
+                bytes: shared.keep_bytes.load(AtomicOrdering::Relaxed),
             },
         )
     }
@@ -2248,7 +2254,8 @@ impl Db {
 
     /// `Options::scan_cache_auto` resolved: zero where the store has a
     /// budget of its own or none at all, else as given or an eighth of the
-    /// memory available, and zero where that cannot be read.
+    /// memory available, and zero, which is no budget, where that cannot be
+    /// read and nowhere else.
     pub(super) fn resolve_auto_cache(opts: &Options, platform: Platform<'_>) -> usize {
         if !opts.scan_cache_auto() || opts.scan_cache_bytes > 0 || !opts.scan_block_cache {
             return 0;
@@ -2256,7 +2263,9 @@ impl Db {
         if opts.scan_cache_auto_bytes() > 0 {
             return opts.scan_cache_auto_bytes();
         }
-        platform.budget(opts).map_or(0, |b| (b.limit / 8) as usize)
+        platform
+            .budget(opts)
+            .map_or(0, |b| ((b.limit / 8) as usize).max(1))
     }
 
     /// `Options::upkeep_keep_bytes` resolved: as given, or an eighth of
@@ -2271,6 +2280,93 @@ impl Db {
     /// `Options::frozen_bytes` resolved against the memory available.
     pub(super) fn resolve_frozen_bytes(opts: &Options, platform: Platform<'_>) -> u64 {
         Db::frozen_bytes_of(opts.frozen_bytes, platform.budget(opts).map(|b| b.limit))
+    }
+
+    /// What a stated memory leaves a store's plaintext beside what it holds
+    /// (`StoreBytes::plaintext_room`), after the least it leaves it
+    /// (`zselect::stated_least`); none where none is stated.
+    #[cfg(feature = "cipher")]
+    pub(super) fn stated_room(
+        opts: &Options,
+        own: &std::sync::Arc<StoreBytes>,
+    ) -> Option<(u64, impl Fn(u64) -> u64 + Send + Sync + 'static)> {
+        let (memory, own) = (opts.memory_budget?, own.clone());
+        Some((zselect::stated_least(memory), move |held| {
+            own.plaintext_room(memory, held)
+        }))
+    }
+
+    /// The memory a store whose owners hold `own` may have by a reading of
+    /// the platform, the seam's where a test has set one: the limit less
+    /// what others hold of it that the kernel cannot take back, the rest of
+    /// the process and the group's other processes. A neighbour with two
+    /// gigabytes of four leaves the store eighths of two, and not of four.
+    /// Shared memory is not told apart from a cipher's plaintext, so a store
+    /// under one leaves it out. A memory stated is the store's whole.
+    pub(super) fn room_of(
+        opts: &Options,
+        own: u64,
+        platform: Option<&zselect::Budget>,
+    ) -> Option<u64> {
+        if let Some((limit, others, kernel)) = opts.inject().and_then(|i| i.room()).flatten() {
+            return Some(limit.saturating_sub(others).saturating_sub(kernel));
+        }
+        let b = platform?;
+        if opts.memory_budget.is_some() {
+            return Some(b.limit);
+        }
+        let shmem = match opts.encryption {
+            #[cfg(feature = "cipher")]
+            Encryption::Cipher(_) => 0,
+            _ => b.shmem.unwrap_or(0),
+        };
+        let others = b.anon.saturating_add(shmem).saturating_sub(own);
+        Some(b.limit.saturating_sub(others))
+    }
+
+    /// What an open sizes the store's bounds by, as a reading of a limit
+    /// nobody else holds anything of (`Db::room_of`).
+    pub(super) fn sized_by(
+        opts: &Options,
+        platform: Option<&zselect::Budget>,
+    ) -> Option<zselect::Budget> {
+        Db::room_of(opts, 0, platform).map(|room| zselect::Budget::of(room, 0, None))
+    }
+
+    /// The segment work's look has read `limit` as what the store may have
+    /// (`Db::room_of`) where it was sized by another: what an option leaves
+    /// to the memory available is resolved again, and the room is read
+    /// at the next freeze or landing, whose top the old one gave, or on the
+    /// live table's way to it (`Db::room_floor`). A group's limit moves while its
+    /// processes run, and so does what the others hold of it, and a store
+    /// that kept the open's eighths under less was killed at its next burst.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn limit_moved(opts: &Options, shared: &Shared, limit: u64) {
+        let reading = Some(zselect::Budget::of(limit, 0, None));
+        let platform = Platform::Read(&reading);
+        shared.keep_bytes.store(
+            Db::resolve_keep_bytes(opts, platform),
+            AtomicOrdering::Relaxed,
+        );
+        shared.frozen_bytes.store(
+            Db::resolve_frozen_bytes(opts, platform),
+            AtomicOrdering::Relaxed,
+        );
+        shared.auto_cache_bytes.store(
+            Db::resolve_auto_cache(opts, platform),
+            AtomicOrdering::Relaxed,
+        );
+        for pool in [&shared.block_pool, &shared.piece_pool]
+            .into_iter()
+            .flatten()
+        {
+            pool.set_cap(Options::pool_cap(limit));
+        }
+        if let Some(room) = &shared.table_pool.2 {
+            room.reach.store(0, AtomicOrdering::Relaxed);
+        }
+        shared.mem_limit.store(limit, AtomicOrdering::Relaxed);
     }
 
     /// `Shared::seal_div` for these options.

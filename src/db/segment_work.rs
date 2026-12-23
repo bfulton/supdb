@@ -418,12 +418,26 @@ pub(super) fn zbuild_hold_wait(
     bit: u8,
     life: Option<&Life>,
 ) -> bool {
+    zbuild_hold_wait_unless(hold, bit, life, None)
+}
+
+/// `zbuild_hold_wait`, which a build cancelled under the hold leaves: it
+/// ends at its first look at the flag, and one parked beyond its cancel
+/// kept a test from holding the build after it.
+pub(super) fn zbuild_hold_wait_unless(
+    hold: &std::sync::atomic::AtomicU8,
+    bit: u8,
+    life: Option<&Life>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
     if hold.load(AtomicOrdering::Acquire) & bit == 0 {
         return false;
     }
     hold.fetch_or(bit << ZHOLD_WAITING, AtomicOrdering::AcqRel);
     let mut died = false;
-    while hold.load(AtomicOrdering::Acquire) & bit != 0 {
+    while hold.load(AtomicOrdering::Acquire) & bit != 0
+        && !cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire))
+    {
         if life.is_some_and(Life::dead) {
             died = true;
             break;
@@ -557,13 +571,13 @@ impl MaintJob {
 /// the table it writes out -- the frozen one, or the live one a `sync`
 /// handed without a freeze (`Db::hand_tail`) -- which the readable
 /// landing retires from the front of the frozen list or from the live
-/// slot, whichever holds it; and the WAL and the temp name the durable
-/// landing retires. `draining` books the wait as a flush's.
+/// slot, whichever holds it, and lets go of; and the WAL and the temp
+/// name the durable landing retires. `draining` books the wait as a flush's.
 pub(super) struct SealJob {
     pub(super) handle: SealHandle,
     pub(super) readable: std::sync::Arc<SealReadable>,
     pub(super) landed: bool,
-    pub(super) table: std::sync::Arc<MemTable>,
+    pub(super) table: Option<std::sync::Arc<MemTable>>,
     pub(super) wal: Vec<PathBuf>,
     pub(super) tmp: Option<PathBuf>,
     pub(super) draining: bool,
@@ -1484,6 +1498,9 @@ pub(super) struct Maint {
     /// at the last model reading, for the rate.
     pub(super) zsel: zselect::ZSelect,
     pub(super) z_auto: bool,
+    /// When a store with no controller last read its memory limit
+    /// (`Maint::limit_look`).
+    pub(super) limit_looked: Option<std::time::Instant>,
     pub(super) z_trace: bool,
     /// A line on stderr at every merge's start and landing, on the
     /// monotonic clock the suite's lag marks print (`SUPDB_MERGE_TRACE`):
@@ -1620,6 +1637,9 @@ pub(super) struct Maint {
     /// Whether the store's look past that line has swapped the partitions
     /// built ahead under it (`Maint::z_cross`): once a store.
     pub(super) z_crossed: bool,
+    /// The form files have been retired at a retention's end, once or more
+    /// (`Maint::z_prebuild_next`).
+    pub(super) z_retired: bool,
     /// The store has asked the kernel for form files since a settle last
     /// waited for them.
     pub(super) z_ask_pending: bool,

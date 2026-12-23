@@ -2980,6 +2980,32 @@ fn a_read_inside_a_read_leaves_every_later_read_right() {
     }
 }
 
+/// A read made as its thread ends, by a local that outlived the reader's
+/// buffers, decodes into buffers of its own and answers.
+#[test]
+fn a_read_at_its_threads_end_answers() {
+    common::a_read_at_the_threads_end("a_read_at_its_threads_end_answers", || {
+        let path = common::scratch("at-exit").join("segment.supdb");
+        let want = build_chunked(&path, 40);
+        let bytes = std::fs::read(&path).unwrap();
+        let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
+        let copying = Blob::open(common::Copying(bytes)).expect("open");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        Box::new(move || {
+            want.iter().all(|(k, v)| {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                mapped
+                    .read_all(k, common::vf(&mut |x| a.push(x.to_vec())))
+                    .unwrap();
+                copying
+                    .read_all(k, common::vf(&mut |x| b.push(x.to_vec())))
+                    .unwrap();
+                a == [v.clone()] && a == b
+            })
+        })
+    });
+}
+
 /// Where each compressed block of the file lies and how long it is stored,
 /// which for a block compressed in chunks is where its chunk directory
 /// begins: the stored bytes a read of each key's run fetches.

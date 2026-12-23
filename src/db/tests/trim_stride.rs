@@ -1,4 +1,4 @@
-use super::trim_due;
+use super::{trim_due, trim_look};
 
 /// A trim is due once the allocator holds a stride more free than it
 /// did after the last one, and not a byte before.
@@ -29,4 +29,22 @@ fn a_stride_out_of_reach_never_trims() {
         trim_due(usize::MAX - 1, usize::MAX - 1, 10),
         (usize::MAX - 1, false)
     );
+}
+
+/// What is freed while a trim runs is not counted as given back: the next
+/// look is due by it. A free count a trim lowers is the floor as it reads
+/// after, and a look that is not due trims nothing.
+#[test]
+fn what_is_freed_while_a_trim_runs_counts_toward_the_next() {
+    let free = std::cell::Cell::new(100);
+    let look = |floor, during: usize| {
+        trim_look(floor, 100, || Some(free.get()), || free.set(during)).unwrap()
+    };
+    let (floor, trimmed) = look(0, 220);
+    assert_eq!((floor, trimmed), (100, true), "120 freed beside the trim");
+    let (floor, trimmed) = look(floor, 60);
+    assert_eq!((floor, trimmed), (60, true), "due by them");
+    assert_eq!(look(floor, 0), (60, false));
+    assert_eq!(free.get(), 60, "not due, not trimmed");
+    assert_eq!(trim_look(0, 0, || None, || panic!("trimmed")), None);
 }

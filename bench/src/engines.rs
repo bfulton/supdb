@@ -7069,6 +7069,7 @@ impl Engine for Supdb {
             ("zpage_census_read_faults", z.census_read_faults as f64),
             ("zpage_census_scans", z.census_scans as f64),
             ("zpage_census_scan_faults", z.census_scan_faults as f64),
+            ("zpage_census_scan_keys", z.census_scan_keys as f64),
             ("zpage_census_t_f_ns", z.census_t_f_ns as f64),
             ("zpage_census_t_hit_ns", z.census_t_hit_ns as f64),
             ("zpage_census_t_hit_scan_ns", z.census_t_hit_scan_ns as f64),

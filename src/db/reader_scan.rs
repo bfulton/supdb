@@ -1038,13 +1038,13 @@ impl Reader {
         )
     }
 
-    /// A test's: the page cache's budget the cache's room is reckoned from
+    /// A test's: the memory's budget as the block cache reads it, less what
+    /// the store holds and before what the others are promised is out of it
     /// (`Reader::cache_page_budget`), `None` where nothing says.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn cache_page(&self) -> Option<u64> {
-        let _e = self.entered();
-        self.cache_page_budget()
+        Some(self.shared.budget(&self.opts)?.budget)
     }
 
     /// A test's: `Db::build_kinds` of this handle's own builds.
@@ -1060,7 +1060,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn auto_cache_bytes(&self) -> usize {
-        self.shared.auto_cache_bytes
+        self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed)
     }
 
     /// Whether the writer's block tables claim a form for every overlaid
@@ -1268,7 +1268,7 @@ impl Reader {
         put(
             &mut out,
             "tab_all",
-            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+            self.shared.own().block_tables.load(AtomicOrdering::Relaxed),
         );
         // The tables' blocks, every table the store has made and not yet
         // freed, and the top the live table was made with

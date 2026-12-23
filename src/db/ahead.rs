@@ -473,7 +473,7 @@ impl Reader {
                 layout: 0,
                 blob: seg.blob.id(),
                 keyseq: seg.keyseq,
-                _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
+                _charge: TableCharge::new(&self.shared.own().block_tables, nblocks),
             };
             if table.clean_throughout() {
                 continue;

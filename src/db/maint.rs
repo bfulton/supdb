@@ -178,6 +178,20 @@ impl Maint {
         }
     }
 
+    /// The builds at the merges' finishes and the crossing's rewarm waited
+    /// out, holding nothing the cache may be asked for (`Reader::unlent`):
+    /// a build reads its segment through the cache and rests for it to be
+    /// given back, which is a wait for this thread's pin.
+    pub(super) fn join_z_finishes(&mut self) {
+        let rewarm = self.z_rewarm.take();
+        self.r.unlent(|| {
+            z_finish_wait(&self.shared);
+            if let Some(h) = rewarm {
+                let _ = h.join();
+            }
+        });
+    }
+
     /// What the writer waits for; see `MaintAsk`.
     pub(super) fn answer(&mut self, ask: MaintAsk) -> Result<()> {
         match ask {
@@ -203,8 +217,7 @@ impl Maint {
                         break;
                     }
                 }
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
                 self.sync_owed_slot(true)
@@ -228,8 +241,7 @@ impl Maint {
             MaintAsk::ZSettle => {
                 self.join_seal(false)?;
                 self.join_compact()?;
-                z_finish_wait(&self.shared);
-                self.z_rewarm_join();
+                self.join_z_finishes();
                 self.z_join_asks();
                 // Every partition given its form file or its reason, one
                 // build at a time, with whatever lands meanwhile landed:
@@ -809,7 +821,9 @@ impl Maint {
         };
         let names = front.readable.get().cloned().unwrap_or_default();
         let facts = front.readable.facts.get().cloned().unwrap_or_default();
-        let table = front.table.clone();
+        let Some(table) = front.table.clone() else {
+            return Ok(());
+        };
         let t = std::time::Instant::now();
         self.shared.drain_steps.stamp(8);
         match self.land_readable(&names, &facts, &table, defer_dir) {
@@ -817,6 +831,7 @@ impl Maint {
                 self.shared.drain_steps.stamp(9);
                 if let Some(s) = self.sealing.front_mut() {
                     s.landed = true;
+                    s.table = None;
                     s.dir_owed = owed;
                 }
                 SealCounts::add(
@@ -1280,6 +1295,7 @@ impl Maint {
                 sel
             },
             z_auto,
+            limit_looked: None,
             z_trace: switch!("SUPDB_ZPAGES_TRACE"),
             merge_trace: switch!("SUPDB_MERGE_TRACE"),
             plan_marks: [0.0; 4],
@@ -1324,6 +1340,7 @@ impl Maint {
             z_land_sus: false,
             z_land_reason: std::cell::Cell::new(u8::MAX),
             z_crossed: false,
+            z_retired: false,
             z_ask_pending: false,
             z_block_built: (0, 0),
             z_land_due: false,
@@ -1634,9 +1651,9 @@ impl Maint {
                 return Err(e);
             }
         };
-        if !landed {
+        if let (false, Some(table)) = (landed, &table) {
             let facts = readable.facts.get().cloned().unwrap_or_default();
-            if let Err(e) = self.land_readable(&names, &facts, &table, false) {
+            if let Err(e) = self.land_readable(&names, &facts, table, false) {
                 self.stop_seals(&e);
                 self.shared.in_seal.fetch_sub(1, AtomicOrdering::AcqRel);
                 return Err(e);
@@ -1813,7 +1830,7 @@ impl Maint {
                 // out.
                 &segs,
                 &self.shared.seal_counts.publishes,
-                Platform::Unread,
+                Platform::Unread(&self.shared.table_pool.3),
             )?;
             t.recs_bound
                 .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
@@ -1975,7 +1992,7 @@ impl Maint {
             // shuffled load ends in.
             if self.opts.land_bounds_read
                 && (self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
-                    || self.shared.tables_bytes.load(AtomicOrdering::Relaxed) == 0)
+                    || self.shared.own().block_tables.load(AtomicOrdering::Relaxed) == 0)
                 && self.shared.table_handles.load(AtomicOrdering::Relaxed) == 0
             {
                 self.shared
@@ -2470,6 +2487,9 @@ impl Maint {
         fresh: Option<std::sync::Arc<MemTable>>,
     ) {
         self.r.reads_pinned();
+        if landed.is_some() {
+            self.limit_look();
+        }
         let l0_aligned = sort_segs(&mut segs);
         let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap

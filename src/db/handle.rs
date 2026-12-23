@@ -386,8 +386,9 @@ pub(super) struct ZWindow {
     /// Whether a stamped operation's faults went unread, at either of its
     /// ends: the window counts for nothing.
     pub(super) lost: bool,
-    /// The keys the window's scans emitted, for the mean scan length.
-    pub(super) skeys: u64,
+    /// The keys the window's stamped scans walked, the head's and the
+    /// tail's, for the mean scan length.
+    pub(super) skeys: [u64; 2],
     /// The wall at the open, and the stamped operations' sums, the
     /// head's first and the tail's second (`head`): their busy wall, ns,
     /// and, by class within each, a read's first and a scan's second,
@@ -520,7 +521,7 @@ impl ZWindow {
             commit: (0, 0),
             scan: false,
             lost: false,
-            skeys: 0,
+            skeys: [0; 2],
             opened: now,
             busy: [0; 2],
             opcpu: [[0; 2]; 2],
@@ -770,6 +771,9 @@ pub(super) struct FormsState {
     /// has: a handle's own, since each handle's cache is its own and the
     /// room is read with every cache in it.
     pub(super) auto_grown: std::cell::Cell<usize>,
+    /// The store's own budget `auto_grown` was grown from: one under it is
+    /// a memory limit come down (`Reader::auto_shrunk`).
+    pub(super) auto_own: std::cell::Cell<usize>,
     /// Whether `auto_grown` is a grant of the raw records' place
     /// (`Options::scan_cache_copies_fit`), and the budget from before the
     /// grant, which a point read come near returns it to
@@ -1015,6 +1019,7 @@ impl FormsState {
             forms_off: std::cell::Cell::new(false),
             cache_bound: std::cell::Cell::new(false),
             auto_grown: std::cell::Cell::new(0),
+            auto_own: std::cell::Cell::new(0),
             auto_credit: std::cell::Cell::new(false),
             auto_base: std::cell::Cell::new(0),
             credit_looked: std::cell::Cell::new(None),
@@ -1847,9 +1852,12 @@ impl Cursor<'_> {
             return self.fill_page();
         }
         self.r.zcensus_again();
+        let before = self.walked;
         let filled = self.fill_page();
-        // The page that ends the read has its end read the stamps.
+        // The page that ends the read has its end read the stamps, and
+        // walked no key: the page before it found the scan's end.
         if self.entered.is_some() {
+            self.r.zcensus_walked((self.walked - before) as u64);
             self.r.zcensus_end();
         }
         filled
@@ -2063,6 +2071,35 @@ pub(super) struct Entered<'a> {
     pub(super) r: &'a Reader,
 }
 
+/// What a read answers its caller with, as the census counts it.
+pub(super) trait Answer {
+    /// The keys walked, where the answer is a scan's: their count.
+    fn keys(&self) -> u64;
+}
+
+impl Answer for usize {
+    #[inline]
+    fn keys(&self) -> u64 {
+        *self as u64
+    }
+}
+
+/// A count's, of values, and a cursor's, which says its keys itself
+/// (`Cursor::fill`).
+impl Answer for u64 {
+    #[inline]
+    fn keys(&self) -> u64 {
+        0
+    }
+}
+
+impl Answer for () {
+    #[inline]
+    fn keys(&self) -> u64 {
+        0
+    }
+}
+
 impl<'a> Entered<'a> {
     /// The read's end with its answer in hand, for a scan or a count that
     /// ran to its end: the look `leave` makes at the handle's two bytes
@@ -2078,7 +2115,7 @@ impl<'a> Entered<'a> {
     /// a store in the clear, so a store under a cipher is sent to a read of
     /// its own at the start (`Reader::read_all_paged`).
     #[inline(always)]
-    pub(super) fn finish<T>(self, r: Result<T>) -> Result<T> {
+    pub(super) fn finish<T: Answer>(self, r: Result<T>) -> Result<T> {
         let (rd, r) = self.look(r);
         rd.leave_looked();
         r
@@ -2092,7 +2129,7 @@ impl<'a> Entered<'a> {
     /// and made inline always, its body cost a scan of the work probe's
     /// some three hundred instructions of moves.
     #[inline(always)]
-    pub(super) fn finish_apart<T>(self, r: Result<T>) -> Result<T> {
+    pub(super) fn finish_apart<T: Answer>(self, r: Result<T>) -> Result<T> {
         let (rd, r) = self.look(r);
         rd.leave_by(1, false, true);
         r
@@ -2102,7 +2139,7 @@ impl<'a> Entered<'a> {
     /// guard given up without its leave, and the answer as the look
     /// leaves it.
     #[inline(always)]
-    pub(super) fn look<T>(self, r: Result<T>) -> (&'a Reader, Result<T>) {
+    pub(super) fn look<T: Answer>(self, r: Result<T>) -> (&'a Reader, Result<T>) {
         let rd = self.r;
         std::mem::forget(self);
         let r = if rd.attn.get() != 0
@@ -2212,12 +2249,13 @@ impl Drop for Reader {
             self.say_walked();
         }
         // A caller's handle's forms go with it, and leave the count of the
-        // handles'. Any other's are in no count, and the upkeep thread's
+        // handles'. The engine's go with the store, and the upkeep thread's
         // own hold their tables only while the writer's upkeep is lent
         // (`FormsCell`).
         if self.counted {
             self.set_cache_bytes(0);
             self.give_copies_back();
+            self.memo_freed();
         }
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
@@ -2257,6 +2295,11 @@ impl Drop for Reader {
                         .fetch_sub(1, AtomicOrdering::Release);
                 }
             }
+            // The pages this handle touched are no part of what the
+            // handles left read (`Maint::z_footprint`).
+            self.shared.readers.slots[slot]
+                .zcpages
+                .store(0, AtomicOrdering::Relaxed);
             // The slot's next handle holds no snapshot (`release` above
             // cleared it where one was held).
             self.shared.write_counts[slot]

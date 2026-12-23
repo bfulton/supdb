@@ -91,7 +91,7 @@ impl Reader {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: self.opts.handle_memo(),
+            zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             attn: std::cell::Cell::new(0),
@@ -158,7 +158,7 @@ impl Reader {
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
                 ord_declined: std::cell::Cell::new(0),
-                zmemo: self.opts.handle_memo(),
+                zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(bits),
                 attn: std::cell::Cell::new(bits),
@@ -198,7 +198,7 @@ impl Reader {
     /// Whether a caller's handle claimed now keeps no block tables, and
     /// so no forms, for its life, its scans taking the merge path
     /// (`forms_off_scan`): where the tables it would make over the
-    /// partitions, beside every table standing (`Shared::tables_bytes`),
+    /// partitions, beside every table standing (`StoreBytes::block_tables`),
     /// pass the block cache's budget. Each handle makes its own, a
     /// partition at a time as its scans reach it, and their vectors stand
     /// beside every block whatever the forms hold: at thirty million keys
@@ -214,14 +214,14 @@ impl Reader {
         let budget = if self.opts.scan_cache_bytes > 0 {
             self.opts.scan_cache_bytes as u64
         } else {
-            self.shared.auto_cache_bytes as u64
+            self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed) as u64
         };
         if budget == 0 {
             return false;
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         let blocks: u64 = self.segs()[..np].iter().map(|s| s.blocks() as u64).sum();
-        let standing = self.shared.tables_bytes.load(AtomicOrdering::Relaxed);
+        let standing = self.shared.own().block_tables.load(AtomicOrdering::Relaxed);
         let refused = standing.saturating_add(blocks * TABLE_BYTES_A_BLOCK) > budget;
         if refused {
             self.shared
@@ -244,9 +244,6 @@ impl Reader {
         // first array where the slot is.
         self.shared.write_counts.reach(slot);
         if counted {
-            self.shared
-                .slots_claimed
-                .fetch_max(slot + 1, AtomicOrdering::Relaxed);
             self.shared
                 .live_handles
                 .fetch_add(1, AtomicOrdering::Relaxed);
@@ -302,7 +299,7 @@ impl Reader {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: self.opts.handle_memo(),
+            zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             attn: std::cell::Cell::new(u8::from(
@@ -1020,14 +1017,18 @@ impl Db {
         if ahead == 0 {
             return (ahead, true);
         }
-        // The open's figure, or the live table's top where the room gave
+        // The limit's figure, or the live table's top where the room gave
         // it one and that is less: the figure was taken when the others
         // were small, and beside a room in reach a second frozen table,
         // with its copy, is a fourth the room never counted. The writer
         // then waits for the front's landing, as it does by the bytes
         // (`land_seal`), and a landing that fails wakes it as any does
         // (`Shared::room_wakers`).
-        let allowed = self.shared.frozen_bytes.min(st.mem.charge.top() as u64);
+        let allowed = self
+            .shared
+            .frozen_bytes
+            .load(AtomicOrdering::Relaxed)
+            .min(st.mem.charge.top() as u64);
         (ahead, Db::frozen_held(st) <= allowed)
     }
 
@@ -1187,7 +1188,7 @@ impl Db {
             handle,
             readable,
             landed: false,
-            table,
+            table: Some(table),
             wal,
             tmp,
             draining,
@@ -1328,19 +1329,22 @@ impl Db {
     #[doc(hidden)]
     pub fn tables_held(&self) -> (u64, u64) {
         (
-            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+            self.shared.own().block_tables.load(AtomicOrdering::Relaxed),
             self.shared.tables_refusals.load(AtomicOrdering::Relaxed),
         )
     }
 
     /// A test's: the bytes `Options::frozen_bytes` is held against as the
     /// store stands, the frozen tables' with the live table's, and the
-    /// bound as the open resolved it.
+    /// bound as resolved against the memory limit last read.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_bytes_held(&self) -> (u64, u64) {
         let _op = self.look();
-        (Db::frozen_held(self.state()), self.shared.frozen_bytes)
+        (
+            Db::frozen_held(self.state()),
+            self.shared.frozen_bytes.load(AtomicOrdering::Relaxed),
+        )
     }
 
     /// A test's: `hold_seal_landing(false)` from a thread of its own once
@@ -1620,6 +1624,14 @@ impl Db {
         if let Some(pool) = &self.shared.table_pool.0 {
             pool.refusal.arm(roles, ways, after, times);
         }
+    }
+
+    /// A test's: what the store counts itself holding of the memory, by
+    /// owner (`StoreBytes`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn own_bytes(&self) -> Vec<(&'static str, u64)> {
+        self.shared.own().by_owner().to_vec()
     }
 
     /// A test's: the makings of this store's blocks refused so far
@@ -2974,7 +2986,7 @@ impl Db {
                 side.flat_slack = true;
                 side.cursor_view = true;
                 side.group_ahead = true;
-                let installed = seg.z.install(side);
+                let installed = seg.z_install(side);
                 if installed {
                     zfile::ZEvents::add(&ev.attached, 1);
                     if lines.drop_raw {
@@ -3087,7 +3099,7 @@ impl Db {
                         side.flat_slack = true;
                         side.cursor_view = true;
                         side.group_ahead = true;
-                        if seg.z.install(side) {
+                        if seg.z_install(side) {
                             ev.built(&b);
                             zfile::ZEvents::add(&ev.attached, 1);
                             if z_drop_now(&self.opts, &self.shared) {

@@ -436,8 +436,11 @@ impl Drop for State {
 /// to sleep takes the slow path it takes for any other gate, and wakes the
 /// thread there (`Reader::wake_idle_work`), at no instruction a read pays
 /// while the thread is awake. That read writes the line once a sleep.
+///
+/// Beside it, the stretches of the compact form serving so far, one begun
+/// at each move of the gate to the form (`ZGate::stretch`).
 #[repr(align(128))]
-pub(super) struct ZGate(pub(super) std::sync::atomic::AtomicU8);
+pub(super) struct ZGate(pub(super) std::sync::atomic::AtomicU8, AtomicU64);
 
 /// `ZGate`'s words: the raw gate with the segment work asleep, the raw
 /// gate, and the compact form's.
@@ -462,17 +465,11 @@ pub(super) const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 /// of its handle, for the quiet sweep, which waits out a read in flight and
 /// sleeps on a snapshot (`sweep_quiet_lists`): set after the pin and cleared
 /// before the unpin. Here and not in the slot, whose four lines are full.
-///
-/// And the bytes a caller's handle in the slot holds in built blocks
-/// (`Reader::set_cache_bytes`), which the others read where one of them
-/// decides to build or shed (`Reader::others_bytes`): kept by the one that
-/// builds, so that handles building side by side write no line in common.
 #[repr(align(128))]
 pub(super) struct WriteCount {
     pub(super) count: AtomicU64,
     pub(super) writing: crate::sync::AtomicBool,
     pub(super) snapshot: std::sync::atomic::AtomicBool,
-    pub(super) built: AtomicUsize,
 }
 
 impl WriteCount {
@@ -481,17 +478,17 @@ impl WriteCount {
             count: AtomicU64::new(0),
             writing: crate::sync::AtomicBool::new(false),
             snapshot: std::sync::atomic::AtomicBool::new(false),
-            built: AtomicUsize::new(0),
         }
     }
 }
 
 impl ZGate {
     pub(super) fn new(zpages: ZPages) -> ZGate {
-        ZGate(std::sync::atomic::AtomicU8::new(match zpages {
+        let word = match zpages {
             ZPages::Always => ZGATE_Z,
             ZPages::Off | ZPages::Auto => ZGATE_RAW,
-        }))
+        };
+        ZGate(std::sync::atomic::AtomicU8::new(word), AtomicU64::new(0))
     }
 
     /// The gate (`zselect::GATE_*`), the raw one while the segment work
@@ -519,8 +516,22 @@ impl ZGate {
         self.word() <= ZGATE_RAW
     }
 
+    /// The gate moved, by the controller's tick alone or a test's seam. A
+    /// move to the compact form begins a stretch, counted before the gate
+    /// shows it.
     pub(super) fn store(&self, gate: u8) {
+        if gate == zselect::GATE_Z && !self.is_z() {
+            self.1.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         self.0.store(gate + 1, AtomicOrdering::Release);
+    }
+
+    /// The stretch of the compact form serving now, or the last there was:
+    /// what a handle's count of the pages it touched is a count of
+    /// (`Reader::zfootprint_track`), since a handle that did nothing while
+    /// the raw form served in between has not seen its stretch end.
+    pub(super) fn stretch(&self) -> u64 {
+        self.1.load(AtomicOrdering::Relaxed)
     }
 
     /// The segment work's, as it goes to sleep with no deadline: the raw
@@ -563,8 +574,8 @@ pub(super) fn z_drop_now(opts: &Options, shared: &Shared) -> bool {
 
 /// Whether `ZPages::Auto` cannot run under these options and behaves as
 /// `Off`: the controller's tick is the segment work's thread's, the cell a
-/// read follows is freed through the epoch, and the budget is read from
-/// the platform's files.
+/// read follows is freed through the epoch, and what it weighs -- the
+/// refaults beside the budget -- is read from Linux's files alone.
 pub(super) fn z_auto_inert(opts: &Options) -> bool {
     opts.zpages == ZPages::Auto && (!opts.publish_in_background || !cfg!(target_os = "linux"))
 }
@@ -782,6 +793,10 @@ pub(super) struct Shared {
     /// end: the second form's settle (`MaintAsk::ZSettle`), woken at each
     /// job's end.
     pub(super) z_job_wakers: Wakers<2>,
+    /// A test's: the builder's next build (1) or warm (2) panics as it
+    /// starts (`ZJobEnd::panics`).
+    #[cfg(test)]
+    pub(super) panic_zjob: std::sync::atomic::AtomicU8,
     /// A test's: the next build at a merge's finish panics as it starts.
     #[cfg(test)]
     pub(super) panic_finish: std::sync::atomic::AtomicBool,
@@ -1009,11 +1024,6 @@ pub(super) struct Shared {
     /// Each reader slot's count of the shared writes its handles asked,
     /// by the slot's index (`WriteCount`).
     pub(super) write_counts: Grown<WriteCount>,
-    /// One past the highest slot a caller's handle has claimed, which the
-    /// sum over the handles' blocks walks to (`Shared::handles_bytes`): a
-    /// claim takes the lowest slot free, so it is about as many as the most
-    /// handles the caller held at once.
-    pub(super) slots_claimed: AtomicUsize,
     /// The writes of the handles that have left `writer_slots`, added
     /// under its lock as each leaves, so that what `handle_writes` sums
     /// never goes down.
@@ -1327,26 +1337,27 @@ pub(super) struct Shared {
     /// Loom's under `cfg(loom)` (`crate::sync`), for the model of a look
     /// beside a publish (`look_stands`).
     pub(super) upkeep_lives: crate::sync::AtomicU64,
-    /// `Options::upkeep_keep_bytes` as resolved at open: the bytes the
+    /// The memory the store may have (`Db::room_of`) that the three
+    /// quantities under it were last resolved against, `u64::MAX` for none
+    /// read: the open's, then what a look finds in its place
+    /// (`Db::limit_moved`).
+    pub(super) mem_limit: AtomicU64,
+    /// `Options::upkeep_keep_bytes` as resolved against `mem_limit`: the bytes the
     /// tables kept for the upkeep's look may take, `u64::MAX` where
     /// nothing bounds them but the count.
-    pub(super) keep_bytes: u64,
-    /// `Options::frozen_bytes` as resolved at open: the bytes the frozen
+    pub(super) keep_bytes: AtomicU64,
+    /// `Options::frozen_bytes` as resolved against `mem_limit`: the bytes the frozen
     /// tables may take before a freeze waits for a landing, more than any
     /// tables hold where nothing bounds them but the count.
-    pub(super) frozen_bytes: u64,
+    pub(super) frozen_bytes: AtomicU64,
     /// The seal's divisor as the open made it (`Reader::seal_threshold`):
     /// `DATA_PER_FILE.0` times `4 * l0_trigger`, which the data's bytes
     /// times `DATA_PER_FILE.1` is divided by for the growth. Made once, so
     /// a commit's threshold divides once.
     pub(super) seal_div: u64,
-    /// The block cache's automatic budget as resolved at open
+    /// The block cache's automatic budget as resolved against `mem_limit`
     /// (`Options::scan_cache_auto`), zero for none.
-    pub(super) auto_cache_bytes: usize,
-    /// The bytes of every handle's block tables' per-block vectors
-    /// (`TableCharge`), which a caller's handle claimed past the cache's
-    /// budget does not add to (`Reader::tables_refused`).
-    pub(super) tables_bytes: std::sync::Arc<AtomicU64>,
+    pub(super) auto_cache_bytes: AtomicUsize,
     /// Caller's handles claimed with no block tables (`tables_refused`).
     pub(super) tables_refusals: AtomicU64,
     /// The times a handle's automatic budget bound.
@@ -1368,11 +1379,6 @@ pub(super) struct Shared {
     /// The bytes asked for the builds of wide blocks' copies in progress, of
     /// every handle (`Reader::copy_room`).
     pub(super) copies_building: std::sync::Arc<AtomicUsize>,
-    /// The writer's block cache, bytes, as its last commit's maintenance
-    /// counted it (`Reader::maintain_forms`): what the controller's tick
-    /// gives back to the model's budget to ask whose the misfit is
-    /// (`Maint::z_misfit_is_the_caches`).
-    pub(super) cache_seen: AtomicUsize,
     /// Whether the store reads as far from point reads: none in its life,
     /// or two stores' worth of writes since the last, as scans are read
     /// (`reads_around`). Published by the writer's commit
@@ -1688,23 +1694,35 @@ pub(super) fn trim_due(held: usize, floor: usize, stride: usize) -> (usize, bool
     (floor, held >= floor.saturating_add(stride))
 }
 
+/// One look at what the allocator holds free (`free`), and the pages given
+/// back (`trim`) where that is due (`trim_due`): the floor of the next
+/// look, and whether they were. No more than was free before the trim
+/// counts as given back: what a thread frees while the trim runs may lie in
+/// an arena it has passed. None where the allocator cannot say.
+pub(super) fn trim_look(
+    floor: usize,
+    stride: usize,
+    free: impl Fn() -> Option<usize>,
+    trim: impl FnOnce(),
+) -> Option<(usize, bool)> {
+    let held = free()?;
+    let (floor, due) = trim_due(held, floor, stride);
+    if !due {
+        return Some((floor, false));
+    }
+    trim();
+    Some((free().map_or(held, |left| left.min(held)), true))
+}
+
 /// Give the system the pages the allocator holds free, if it holds
-/// `stride` more than it did when it was last asked to (`trim_due`), by
+/// `stride` more than it did when it was last asked to (`trim_look`), by
 /// its free count (`heap::free_bytes`). Pages, not chunks: glibc releases
 /// the whole pages inside every free chunk of every arena, not only a
 /// heap's top.
 pub(super) fn trim_free_memory(shared: &Shared, stride: usize) {
     let t = std::time::Instant::now();
-    let Some(held) = heap::free_bytes() else {
-        return;
-    };
-    let (floor, due) = trim_due(
-        held,
-        shared.trim_floor.load(AtomicOrdering::Relaxed),
-        stride,
-    );
-    shared.trim_floor.store(floor, AtomicOrdering::Relaxed);
-    if due {
+    let floor = shared.trim_floor.load(AtomicOrdering::Relaxed);
+    let look = trim_look(floor, stride, heap::free_bytes, || {
         let before = heap::resident_beyond_use();
         heap::trim();
         if let (Some(b), Some(a)) = (before, heap::resident_beyond_use()) {
@@ -1712,8 +1730,12 @@ pub(super) fn trim_free_memory(shared: &Shared, stride: usize) {
                 .trim_returned
                 .fetch_add(b.saturating_sub(a) as u64, AtomicOrdering::Relaxed);
         }
-        let left = heap::free_bytes().unwrap_or(held);
-        shared.trim_floor.store(left, AtomicOrdering::Relaxed);
+    });
+    let Some((floor, trimmed)) = look else {
+        return;
+    };
+    shared.trim_floor.store(floor, AtomicOrdering::Relaxed);
+    if trimmed {
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
     }
     shared.trim_looks.fetch_add(1, AtomicOrdering::Relaxed);
@@ -2321,6 +2343,17 @@ pub(super) const PANIC_SETTLE: u8 = 2;
 pub(super) const PANIC_AHEAD: u8 = 4;
 
 impl Shared {
+    /// The memory as the store reads it now (`StoreBytes::budget`).
+    pub(super) fn budget(&self, opts: &Options) -> Option<zselect::Budget> {
+        self.table_pool.3.budget(opts, zfile::Usage::Left)
+    }
+
+    /// What the store holds of the memory, by owner.
+    #[inline(always)]
+    pub(super) fn own(&self) -> &StoreBytes {
+        &self.table_pool.3
+    }
+
     /// A test's (`twin_next_merge`): the id a merge output is named by,
     /// the output's own or, where the test asked for the twin, the one
     /// before it's.
@@ -2338,15 +2371,6 @@ impl Shared {
             }
             _ => id,
         }
-    }
-
-    /// The bytes the callers' handles hold in built blocks, summed over
-    /// their slots.
-    pub(super) fn handles_bytes(&self) -> usize {
-        let n = self.slots_claimed.load(AtomicOrdering::Relaxed);
-        (ENGINE_SLOTS..n)
-            .map(|s| self.write_counts[s].built.load(AtomicOrdering::Relaxed))
-            .sum()
     }
 
     /// The writes every handle has asked of a shared live table, those

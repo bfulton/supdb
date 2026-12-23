@@ -792,6 +792,32 @@ fn absent_keys_are_absent_through_the_form_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A handle read as its thread ends, by a local that outlived the buffers
+/// the form's groups decode into, answers from the form.
+#[test]
+fn a_read_at_its_threads_end_answers_through_the_form_file() {
+    let test = "a_read_at_its_threads_end_answers_through_the_form_file";
+    common::a_read_at_the_threads_end(test, || {
+        let mut db = Db::create(&scratch("at-exit"), forced(|_| {})).unwrap();
+        let model = ordered_load(&mut db, 4000, 0x4AA);
+        db.zpages_settle().unwrap();
+        let r = db.reader().unwrap();
+        // One key before the end, which makes the thread's buffers, and
+        // every key at it.
+        let first = std::sync::atomic::AtomicBool::new(true);
+        Box::new(move || {
+            let n = if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                1
+            } else {
+                model.len()
+            };
+            let was = db.zpage_counts().reads;
+            model.iter().take(n).all(|(k, v)| read_vec(&r, k) == *v)
+                && db.zpage_counts().reads > was
+        })
+    });
+}
+
 #[test]
 fn the_filter_asked_ahead_turns_away_what_the_filter_asked_first_does() {
     // Asked ahead of the fence (`Options::zpages_filter_ahead`), the
@@ -8906,6 +8932,164 @@ fn auto_returns_to_raw_when_the_limit_is_lifted_and_gives_the_disk_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A merge builds its outputs' form files at their finish while the form
+/// serves (`Options::zpages_build_at_finish`), and none once the form is
+/// left: nothing would read them, and a build at a finish drops the
+/// output's records from the cache the raw reads are served from.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_merge_after_the_form_is_left_builds_no_form_file() {
+    let (dir, mut db, mut model, inject, r, _keys, _) =
+        compact_store_with("auto-left-merges", 1 << 19, |o| o.zpages_land_pct = 50);
+    rewrite_every_key(&mut db, &mut model, "served");
+    jobs_ended(&db);
+    let c = db.zpage_counts();
+    assert!(
+        c.finish_builds >= 1,
+        "built at the finish while the form serves: {c:?}"
+    );
+    inject.set_budget(1 << 40);
+    inject.set_refault_rate(0.0);
+    wait_secs(&db, 100, 1);
+    let left = db.zpage_counts();
+    assert_eq!(
+        (left.sel_exit_e1, left.phase, left.gate),
+        (1, 0, 0),
+        "{left:?}"
+    );
+    // In the retention, and past it.
+    for tag in ["kept", "retired"] {
+        rewrite_every_key(&mut db, &mut model, tag);
+        jobs_ended(&db);
+        let c = db.zpage_counts();
+        assert_eq!(
+            (c.finish_builds, c.finish_live, c.builds),
+            (left.finish_builds, 0, left.builds),
+            "{tag}: {c:?}"
+        );
+        assert!(form_files(&dir).is_empty(), "{tag}: {:?}", form_files(&dir));
+        wait_secs(&db, 700, 10);
+    }
+    assert_eq!(db.zpage_counts().sel_retired, 1);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store whose every partition's first build failed installs the form
+/// once the retries have built the files: a partition served by its file
+/// is part of the coverage whatever its first build came to.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_whose_first_builds_all_failed_installs_once_the_retries_land() {
+    let (dir, db, model, inject) = auto_store_with(
+        "auto-all-failed",
+        1 << 20,
+        1_000_000.0,
+        FAULT_1MS,
+        |o| o.zpages_retry_ms = 200,
+        |_| {},
+    );
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    let first = |c: &supdb::db::ZCounts| c.build_failed - c.build_retries;
+    // Every build fails until each partition's first has.
+    common::wait_for_with(
+        || {
+            let c = db.zpage_counts();
+            if first(&c) >= c.partitions {
+                return true;
+            }
+            db.fail_next_zpage_build();
+            reads(&r, &keys, &inject, 640, &mut at, 1);
+            close_window(&db, &r, &keys[0]);
+            false
+        },
+        || {
+            format!(
+                "every partition's first build failed: {:?}",
+                db.zpage_counts()
+            )
+        },
+    );
+    let c = db.zpage_counts();
+    assert_eq!((c.sel_installs, c.form_files, c.phase), (0, 0, 2), "{c:?}");
+    common::wait_for_with(
+        || {
+            reads(&r, &keys, &inject, 640, &mut at, 1);
+            close_window(&db, &r, &keys[0]);
+            db.zpage_counts().phase == 3
+        },
+        || format!("COMPACT: {:?}", db.zpage_counts()),
+    );
+    let c = db.zpage_counts();
+    assert_eq!((c.sel_installs, c.gate), (1, 2), "{c:?}");
+    check(&r, &model, &keys, "served past the failures");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The builds a merge cancels by taking their partitions count against the
+/// budget of wasted builds (`zselect::BUDGET_SUPERSEDED`): past it,
+/// building is held off for a dwell.
+#[cfg(target_os = "linux")]
+#[test]
+fn builds_cancelled_by_the_merges_that_take_their_partitions_suspend_building() {
+    let (dir, mut db, model, inject) = blocked_store("auto-cancels-suspend");
+    let keys: Vec<Vec<u8>> = model.into_keys().collect();
+    // Every build held at its start: only a cancel ends one.
+    db.hold_zpage_build(true);
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    let mut rng = Rng(0x5D1);
+    loop {
+        // A round cancels a build, or two where the one after it was held
+        // by the time its second merge came.
+        let was = db.zpage_counts();
+        if was.sel_suspended > 0 || was.build_cancelled > 6 {
+            break;
+        }
+        common::wait_for_with(
+            || {
+                reads(&r, &keys, &inject, 640, &mut at, 1);
+                close_window(&db, &r, &keys[0]);
+                db.zpage_build_held()
+            },
+            || format!("a build held: {:?}", db.zpage_counts()),
+        );
+        // Every partition rewritten, the one under the build among them.
+        for _ in 0..2 {
+            for (i, k) in keys.iter().enumerate() {
+                db.put(k, &suite_value(&mut rng));
+                if i % 500 == 499 {
+                    db.commit().unwrap();
+                }
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        common::wait_past("the cancelled build taken in", was.build_cancelled, || {
+            wait_steps(&db, 1);
+            db.zpage_counts().build_cancelled
+        });
+    }
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.sel_suspended, c.sel_cancelled, c.builds),
+        (1, 1, 0),
+        "{c:?}"
+    );
+    assert!(c.build_cancelled >= 5, "more than four of eight: {c:?}");
+    db.hold_zpage_build(false);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A workload that fits the cache in the raw form faults nothing however
 /// large the store is: the model says blocked, the census says no, and the
 /// rung stays SUSPECT with nothing built.
@@ -9230,6 +9414,114 @@ fn the_footprint_counts_the_compact_pages_a_handle_touched() {
     let c = db.zpage_counts();
     assert!((1..=10).contains(&c.footprint_pages), "one dropped: {c:?}");
     drop(last);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The footprint is of the form files the store has: a handle that read
+/// every partition counts no page of the files its rewrites retired, so the
+/// raw bound is never of more pages than there are.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_footprint_drops_the_pages_of_files_a_merge_retired() {
+    let (dir, mut db, mut model, inject, r, keys, _) =
+        compact_store_with("auto-footprint-churn", 1 << 20, |o| {
+            o.l0_trigger = 1;
+            o.zpages_build_at_finish = true;
+        });
+    // A key in twenty is one on every page.
+    let spread: Vec<Vec<u8>> = keys.iter().step_by(20).cloned().collect();
+    hot_reads(&db, &r, &spread, &inject, 8, 0);
+    let first = db.zpage_counts();
+    assert!(
+        first.footprint_pages > first.pages / 2 && first.footprint_pages <= first.pages,
+        "the store read whole: {first:?}"
+    );
+    for round in 0..2u8 {
+        let merges = db.seal_waits().merges;
+        for batch in keys.chunks(250) {
+            for k in batch {
+                let mut v = model[k][0].clone();
+                v[0] ^= round + 1;
+                db.put(k, &v);
+                model.insert(k.clone(), vec![v]);
+            }
+            db.commit().unwrap();
+        }
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert!(
+            tick_until_built(&db, |c| c.form_files == c.partitions && !building(c)),
+            "{:?}",
+            db.zpage_counts()
+        );
+        let c = db.zpage_counts();
+        assert!(db.seal_waits().merges > merges, "rewritten: {c:?}");
+        assert_eq!((c.phase, c.gate), (3, 2), "the form serves: {c:?}");
+        hot_reads(&db, &r, &spread, &inject, 8, 0);
+        let c = db.zpage_counts();
+        assert!(
+            c.footprint_pages > c.pages / 4 && c.footprint_pages <= c.pages,
+            "round {round}: {c:?}"
+        );
+    }
+    check(&db, &model, &keys[..300], "rewritten");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The footprint is of the handles there are and of the stretch of the form
+/// that serves: a handle dropped takes its count with it, and one that read
+/// nothing while the raw form served in between leaves the count of the
+/// stretch before out of the next one's, before it reads again and after.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_footprint_leaves_out_a_dropped_handle_and_an_earlier_stretch() {
+    let (dir, db, _model, inject, r, keys, _) = compact_store("auto-footprint-left");
+    // A key in twenty is one on every page.
+    let spread: Vec<Vec<u8>> = keys.iter().step_by(20).cloned().collect();
+    // The count begun again for the store's one handle, on one key.
+    db.zgate_set(1);
+    r.count(&keys[0]).unwrap();
+    wait_steps(&db, 1);
+    db.zgate_set(2);
+    hot_reads(&db, &r, &keys[..1], &inject, 2, 0);
+    let one = db.zpage_counts();
+    assert_eq!(one.footprint_pages, 1, "one key, one page: {one:?}");
+    let wide = db.reader().unwrap();
+    hot_reads(&db, &wide, &spread, &inject, 8, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages > c.pages / 2, "both handles': {c:?}");
+    drop(wide);
+    hot_reads(&db, &r, &keys[..1], &inject, 2, 0);
+    let c = db.zpage_counts();
+    assert_eq!(c.footprint_pages, 1, "the dropped handle's gone: {c:?}");
+    // Now a handle idle through a stretch of the raw form.
+    let idle = db.reader().unwrap();
+    hot_reads(&db, &idle, &spread, &inject, 8, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages > c.pages / 2, "both handles': {c:?}");
+    db.zgate_set(1);
+    wait_steps(&db, 1);
+    db.zgate_set(2);
+    hot_reads(&db, &r, &keys[..1], &inject, 2, 0);
+    let c = db.zpage_counts();
+    assert_eq!(c.footprint_pages, 1, "the idle handle's left out: {c:?}");
+    hot_reads(&db, &idle, &keys[..1], &inject, 2, 0);
+    let c = db.zpage_counts();
+    assert_eq!(c.footprint_pages, 2, "and begun again, a page each: {c:?}");
+    // Two handles over the same pages: their sum bounds the hash part and
+    // the record part each by what the partitions have.
+    hot_reads(&db, &r, &spread, &inject, 8, 0);
+    hot_reads(&db, &idle, &spread, &inject, 8, 0);
+    let c = db.zpage_counts();
+    assert!(c.footprint_pages > c.pages, "a sum of both: {c:?}");
+    assert!(
+        c.footprint_bytes <= c.model_hash_bytes + c.model_record_bytes + 4096 * c.partitions,
+        "{c:?}"
+    );
+    drop((r, idle));
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -9984,6 +10276,94 @@ fn a_store_that_left_compact_builds_nothing_ahead_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Nor does a store whose purchase was given up before any install: the
+/// form files it had attached are retired at the retention's end, and none
+/// of them is built ahead again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_that_gave_a_purchase_up_builds_nothing_ahead_again() {
+    let (dir, db, model, inject, raw) = land_store_with("auto-prebuild-cancel", 50, |o| {
+        o.partition_bytes = Some(400 << 10);
+        o.zpages_ahead_builders = 1;
+        o.zpages_cover_resident = false;
+        o.zpages_suspect_at_crossing = false;
+        o.zpages_attach_eager = false;
+        o.zpages_land_cold_past = false;
+        o.zpages_cross_asks_raw = false;
+    });
+    let held_at = |at: &str| {
+        common::wait_for(&format!("a build held at its {at}"), || {
+            db.zpage_build_held() || {
+                wait_steps(&db, 1);
+                false
+            }
+        });
+    };
+    // One partition built ahead and the next one's build held.
+    db.hold_zpage_build(true);
+    db.hold_zpage_rename(true);
+    inject.set_budget(raw * 3 / 2);
+    held_at("start");
+    db.hold_zpage_build(false);
+    held_at("rename");
+    db.hold_zpage_build(true);
+    db.hold_zpage_rename(false);
+    assert!(tick_until_built(&db, |c| c.prebuilt >= 1));
+    held_at("start");
+    // Past the line the rest are left to the purchase: their records are out
+    // of the cache.
+    for p in common::store_paths(&dir) {
+        if p.extension().is_some_and(|e| e == "sup") {
+            unmap_pages(&p);
+            evict(&p);
+        }
+    }
+    inject.set_budget(1 << 20);
+    wait_steps(&db, 2);
+    db.hold_zpage_build(false);
+    assert!(tick_until_built(&db, |c| {
+        c.build_starts == c.build_collected && c.sampled >= c.partitions - c.prebuilt
+    }));
+    db.hold_zpage_build(true);
+    // Bought on faulting reads, and given up once they stop faulting.
+    inject.set_refault_rate(1_000_000.0);
+    inject.set_fault_cost(FAULT_1MS);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 2, 400)
+            && tick_until(&db, 100, |c| c.attached >= 1),
+        "bought: {:?}",
+        db.zpage_counts()
+    );
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 0, 1, 12),
+        "given up: {:?}",
+        db.zpage_counts()
+    );
+    db.hold_zpage_build(false);
+    inject.set_records_resident(1.0);
+    assert!(tick_until_built(&db, |c| c.build_starts == c.build_collected));
+    wait_steps(&db, 5);
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.sel_cancelled, c.sel_installs, c.retired),
+        (1, 0, 0),
+        "{c:?}"
+    );
+    assert!(c.form_files >= 1, "attached: {c:?}");
+    let built = c.prebuilt;
+    wait_secs(&db, 700, 10);
+    wait_secs(&db, 30, 1);
+    let c = db.zpage_counts();
+    assert!(c.retired >= 1 && c.sel_installs == 0, "retired: {c:?}");
+    assert_eq!(c.prebuilt, built, "nothing built ahead again: {c:?}");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A store under `Auto` with the builds ahead at landing from `pct`
 /// percent of its budget (`Options::zpages_land_pct`), loaded under a
 /// budget nothing approaches, in FITS with nothing built; and the raw
@@ -10167,21 +10547,25 @@ fn the_crossing_asks_for_the_raw_pages_of_a_cold_partition_with_no_form_file() {
         inject.set_budget(raw * 2 / 3);
         wait_steps(&db, 5);
         let c = db.zpage_counts();
-        let asks = if on && cold {
-            c.partitions - on_disk
-        } else {
-            0
-        };
-        assert_eq!(
-            (c.cross_raw_asks, c.ahead_swapped, c.attached),
-            (asks, on_disk, 0),
+        // As many as the budget holds
+        // (`the_crossing_asks_for_what_the_budget_holds`), over half of them.
+        let bare = c.partitions - on_disk;
+        let asks = c.cross_raw_asks as usize;
+        assert!(
+            if on && cold {
+                asks as u64 * 2 > bare && asks as u64 <= bare
+            } else {
+                asks == 0
+            },
             "{what}: the partitions with no form file asked for at the \
              crossing, with the option and their records out: {c:?}"
         );
+        assert_eq!((c.ahead_swapped, c.attached), (on_disk, 0), "{what}: {c:?}");
+        assert!(c.cross_ask_bytes <= raw * 2 / 3, "{what}: {c:?}");
         if !ahead {
             if on && cold {
                 common::wait_for(&format!("{what}: the raw pages in the cache"), || {
-                    pars.iter().all(|f| share(f) >= 0.8)
+                    pars.iter().filter(|f| share(f) >= 0.8).count() >= asks
                 });
             } else if cold {
                 std::thread::sleep(std::time::Duration::from_millis(300));
@@ -10203,6 +10587,249 @@ fn the_crossing_asks_for_the_raw_pages_of_a_cold_partition_with_no_form_file() {
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A memory limit that comes down while the store runs is followed by what
+/// the store sizes by it: the block cache's own budget, with what a handle
+/// had grown past it, the frozen tables' bound and a table's top. The
+/// controller's look reads it, and in a store with no controller a landing.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_memory_limit_that_comes_down_is_followed() {
+    const MB: u64 = 1 << 20;
+    for controller in [true, false] {
+        let what = format!("controller {controller}");
+        let set = |o: &mut Options| {
+            o.scan_block_cache = true;
+            o.scan_cache_ahead = false;
+        };
+        let (dir, mut db, mut model, inject) = if controller {
+            let (dir, db, model, inject, _) = land_store_with("limit-moved", 50, set);
+            (dir, db, model, inject)
+        } else {
+            let dir = scratch("limit-moved-off");
+            let inject = std::sync::Arc::new(supdb::ZInject::new());
+            let mut o = Options {
+                zpages: ZPages::Off,
+                zpages_inject: Some(inject.clone()),
+                ..off()
+            };
+            set(&mut o);
+            let mut db = Db::create(&dir, o).unwrap();
+            let model = ordered_load(&mut db, 5_000, 0x4A9);
+            (dir, db, model, inject)
+        };
+        let mut n = 0u32;
+        // A landing, and the store's looks until one has read `limit`: the
+        // clock's ticks, or the landings, which leave a second between two
+        // readings.
+        let mut land = |db: &mut Db, model: &mut Model| {
+            let (k, v) = (format!("limit-{n:04}").into_bytes(), vec![b'l'; 64]);
+            n += 1;
+            db.append(&k, &v);
+            model.insert(k, vec![v]);
+            db.flush().unwrap();
+            db.settle().unwrap();
+        };
+        let mut step = |db: &mut Db, model: &mut Model, limit: u64| {
+            if controller {
+                wait_secs(db, 2, 1);
+            }
+            common::wait_for("a look has read the limit", || {
+                land(db, model);
+                db.auto_cache_bytes() as u64 == limit / 8
+            });
+            land(db, model);
+        };
+        let sized = |db: &Db| {
+            let top = db
+                .memory_census()
+                .iter()
+                .find(|(k, _)| *k == "room_top")
+                .map_or(u64::MAX, |(_, v)| *v);
+            (db.auto_cache_bytes() as u64, db.frozen_bytes_held().1, top)
+        };
+        let (cache, frozen, _) = sized(&db);
+        assert!(cache > 128 * MB && frozen > 128 * MB, "{what}: the open's");
+        inject.set_room(1024 * MB, 0, 0);
+        step(&mut db, &mut model, 1024 * MB);
+        let (cache, frozen, top) = sized(&db);
+        assert_eq!((cache, frozen), (128 * MB, 128 * MB), "{what}");
+        assert!(top <= 1024 * MB / 3, "{what}: a table's top is {top}");
+
+        // And what a neighbour has taken of the limit since.
+        inject.set_room(1024 * MB, 700 * MB, 68 * MB);
+        step(&mut db, &mut model, 256 * MB);
+        let (cache, frozen, _) = sized(&db);
+        assert_eq!((cache, frozen), (32 * MB, 32 * MB), "{what}: a neighbour's");
+
+        // A handle whose cache passes the budget grows into the room there
+        // is, and is back at the budget once that has come down.
+        inject.set_budget(1 << 40);
+        inject.set_room(8 << 10, 0, 0);
+        step(&mut db, &mut model, 8 << 10);
+        assert_eq!(sized(&db).0, 1 << 10, "{what}");
+        let keys: Vec<Vec<u8>> = model.keys().step_by(97).cloned().collect();
+        for k in &keys {
+            db.append(k, b"over");
+            model.get_mut(k).unwrap().push(b"over".to_vec());
+        }
+        db.commit().unwrap();
+        check_scan(&db, &model, &what);
+        assert!(
+            db.cache_place(1 << 40).3 > 1 << 10,
+            "{what}: the handle grew: {:?}",
+            db.cache_place(1 << 40)
+        );
+        inject.set_room(4 << 10, 0, 0);
+        step(&mut db, &mut model, 4 << 10);
+        assert_eq!(db.cache_place(1 << 40).3, 512, "{what}: the handle's");
+        check(&db, &model, &keys, &what);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The crossing asks the kernel for no more than the budget holds
+/// (`Maint::z_cross`): of partitions whose records are out of the cache, the
+/// raw pages of as many as fit it, one where it is under any; and of
+/// partitions built ahead, every one's records dropped and the form files of
+/// as many as fit asked for. The settle after waits for those files and
+/// brings in no other. The same of a store reopened on its form files, which
+/// crosses at its first step before a read has come.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_crossing_asks_for_what_the_budget_holds() {
+    let set = |o: &mut Options| {
+        o.partition_bytes = Some(400 << 10);
+        o.zpages_ahead_builders = 1;
+        o.zpages_cover_resident = false;
+        o.zpages_suspect_at_crossing = false;
+        o.zpages_attach_eager = false;
+        o.zpages_land_cold_past = false;
+    };
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    for share in [3, 1000] {
+        let what = format!("raw pages, the budget a {share}th");
+        let (dir, db, model, inject, raw) =
+            land_store_with(&format!("auto-cross-room-raw-{share}"), 50, set);
+        db.hold_zpage_build(true);
+        let pars: Vec<PathBuf> = common::store_paths(&dir)
+            .into_iter()
+            .filter(|p| name(p).starts_with("par-") && name(p).ends_with(".sup"))
+            .collect();
+        assert!(pars.len() >= 5, "{what}: partitions: {pars:?}");
+        for f in &pars {
+            unmap_pages(f);
+            evict(f);
+        }
+        let (size, cold) = resident_under(&dir, "par-");
+        assert!(cold * 10 < size, "{what}: out: {cold} of {size}");
+        let budget = raw / share;
+        inject.set_budget(budget);
+        wait_steps(&db, 5);
+        let c = db.zpage_counts();
+        assert_eq!((c.attached, c.ahead_swapped), (0, 0), "{what}: {c:?}");
+        if share == 3 {
+            assert!(
+                c.cross_raw_asks >= 1
+                    && c.cross_raw_asks < c.partitions
+                    && c.cross_ask_bytes <= budget
+                    && c.cross_ask_bytes >= budget - raw / c.partitions * 3 / 2,
+                "{what}: what fits {budget}: {c:?}"
+            );
+        } else {
+            assert_eq!(c.cross_raw_asks, 1, "{what}: one: {c:?}");
+        }
+        db.hold_zpage_build(false);
+        let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
+        let r = db.reader().unwrap();
+        check(&r, &model, &keys, &what);
+        drop(r);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    let (dir, mut db, model, inject, raw) = land_store_with("auto-cross-room-forms", 50, set);
+    inject.set_budget(raw * 3 / 2);
+    assert!(
+        tick_until_built(&db, |c| c.prebuilt >= c.partitions),
+        "built ahead: {:?}",
+        db.zpage_counts()
+    );
+    let files = form_files(&dir);
+    assert!(files.len() >= 5, "form files: {files:?}");
+    let forms: u64 = files.iter().map(common::store_len).sum();
+    let cold = || {
+        for f in &files {
+            evict(f);
+        }
+        let (size, cold) = resident_under(&dir, "zpg-");
+        assert!(cold * 10 < size, "the files out: {cold} of {size}");
+    };
+    let budget = forms / 2;
+    let fits = |db: &Db, what: &str| {
+        let c = db.zpage_counts();
+        assert!(
+            c.cross_raw_asks == 0 && c.cross_ask_bytes > budget / 2 && c.cross_ask_bytes <= budget,
+            "{what}: the files that fit {budget}: {c:?}"
+        );
+        c.cross_ask_bytes
+    };
+    cold();
+    inject.set_budget(budget);
+    assert!(
+        tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions),
+        "every partition's records dropped: {:?}",
+        db.zpage_counts()
+    );
+    let asked = fits(&db, "crossed");
+    db.settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.ask_joins, c.ask_join_reasks),
+        (1, 0),
+        "the files asked for waited out: {c:?}"
+    );
+    let (_, warm) = resident_under(&dir, "zpg-");
+    assert!(
+        warm >= asked * 9 / 10 && warm <= asked + (64 << 10),
+        "the files asked for and no other in: {warm} of {asked}"
+    );
+    db.close().unwrap();
+
+    if common::one_file_switch() {
+        // No file in it has a place of its own while no store is open.
+        evict(&dir.join("store.one"));
+    } else {
+        cold();
+    }
+    let again = std::sync::Arc::new(supdb::ZInject::new());
+    again.set_budget(budget);
+    again.set_refault_rate(0.0);
+    again.set_fault_cost(FAULT_40US);
+    again.set_decode_cost(DECODE_5US);
+    again.advance(std::time::Duration::from_millis(1));
+    let mut o = Options {
+        zpages: ZPages::Auto,
+        zpages_min_bytes: 0,
+        zpages_land_pct: 50,
+        zpages_inject: Some(again),
+        zpages_hot_raw: false,
+        zpages_stride: ZStride::Off,
+        one_file: common::one_file_switch(),
+        ..Options::default()
+    };
+    set(&mut o);
+    let db = Db::open(&dir, o).unwrap();
+    wait_steps(&db, 5);
+    fits(&db, "reopened");
+    let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
+    let r = db.reader().unwrap();
+    check(&r, &model, &keys, "reopened");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The builder's turn comes when a job of its ends
@@ -11723,6 +12350,77 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The settle after an ask waits for the form files of the partitions
+/// standing then, and not for the ones the ask was for: a merge landed
+/// between the two leaves none of those, and the files built for its
+/// outputs, which a load has written back and dropped, are brought in with
+/// the settle and not by the first scans after it, a page at a time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settle_brings_in_the_form_files_of_partitions_merged_since_the_ask() {
+    let what = "merged since the ask";
+    let (dir, mut db, mut model, inject, raw) = land_store_with("auto-join-merged", 50, |o| {
+        o.zpages_cover_resident = false;
+        o.zpages_suspect_at_crossing = false;
+        o.zpages_attach_eager = false;
+    });
+    inject.set_budget(raw * 3 / 2);
+    assert!(
+        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
+        "{what}: built ahead: {:?}",
+        db.zpage_counts()
+    );
+    inject.set_budget(raw * 2 / 3);
+    assert!(
+        tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions),
+        "{what}: swapped: {:?}",
+        db.zpage_counts()
+    );
+    let asked = form_files(&dir);
+    // A value more for every key: every partition rewritten.
+    let mut rng = Rng(0x4AA);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    for k in &keys {
+        let v = suite_value(&mut rng);
+        db.append(k, &v);
+        model.get_mut(k).unwrap().push(v);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let covered = || {
+        let c = db.zpage_counts();
+        let files = form_files(&dir);
+        files.len() as u64 == c.partitions
+            && files
+                .iter()
+                .all(|f| f.extension().is_some_and(|e| e == "zpg") && !asked.contains(f))
+    };
+    assert!(
+        tick_until(&db, 400, |_| covered()),
+        "{what}: every partition a new one, its file built: {:?}",
+        db.zpage_counts()
+    );
+    for f in form_files(&dir) {
+        evict(&f);
+    }
+    let (size, out) = resident_under(&dir, "zpg-");
+    assert!(size > 0 && out * 4 < size, "{what}: out: {out} of {size}");
+    inject.set_budget(1 << 30);
+    db.settle().unwrap();
+    let c = db.zpage_counts();
+    let (size, resident) = resident_under(&dir, "zpg-");
+    assert!(
+        c.ask_joins == 1 && resident * 10 >= size * 9,
+        "{what}: the settle returned without the files: {resident} of {size}: {c:?}"
+    );
+    let some: Vec<Vec<u8>> = keys.iter().step_by(97).cloned().collect();
+    let r = db.reader().unwrap();
+    check(&r, &model, &some, what);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A form file built ahead below the selector's line, written back as it
@@ -13408,6 +14106,116 @@ fn a_window_of_reads_and_scans_counts_each_class_by_its_own() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A window's scans count the keys they walked, which a scan through the
+/// form is priced by: of one key, ten and a thousand, to a bound and by a
+/// prefix, by a cursor read to its end and one dropped after a value. A
+/// scan inside another read's callback, or while a cursor stands, is that
+/// read's and counts for nothing; and in a window long enough to be stamped
+/// one operation in sixteen the stamped scans' keys stand for them all.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_windows_scans_count_the_keys_they_walked() {
+    let (dir, db, model, inject) = suspect_store("census-scan-keys");
+    let window_ops = |n: u64| {
+        inject
+            .window_ops
+            .store(n, std::sync::atomic::Ordering::Release)
+    };
+    window_ops(64);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    assert!(keys.len() > 2_000, "the fixture: {} keys", keys.len());
+    let r = db.reader().unwrap();
+    r.count(&keys[0]).unwrap();
+    close_window(&db, &r, &keys[0]);
+    // The scans and the keys of the windows `ops` fills, `times` over, the
+    // last of them closed.
+    let counted = |times: usize, ops: &dyn Fn(usize)| {
+        let b = db.zpage_counts();
+        for i in 0..times {
+            ops(i);
+        }
+        close_window(&db, &r, &keys[0]);
+        let c = db.zpage_counts();
+        assert_eq!((c.census_moved, c.census_mixed), (0, 0), "{c:?}");
+        (
+            c.census_scans - b.census_scans,
+            c.census_scan_keys - b.census_scan_keys,
+        )
+    };
+    let at = |i: usize| &keys[(i * 13) % 1_000];
+    for len in [1usize, 10, 1_000] {
+        let got = counted(100, &|i| {
+            assert_eq!(r.scan(at(i), len, kv(&mut |_, _| {})).unwrap(), len);
+        });
+        assert_eq!(got, (100, 100 * len as u64), "scans of {len}");
+    }
+    let got = counted(50, &|_| {
+        assert_eq!(
+            r.scan_range(&keys[5], &keys[47], 1_000, kv(&mut |_, _| {}))
+                .unwrap(),
+            42
+        );
+    });
+    assert_eq!(got, (50, 50 * 42), "scans to a bound");
+    let got = counted(50, &|i| {
+        assert_eq!(r.scan_prefix(at(i), 1, kv(&mut |_, _| {})).unwrap(), 1);
+    });
+    assert_eq!(got, (50, 50), "scans of a prefix");
+
+    let got = counted(50, &|i| {
+        let mut c = r.cursor(at(i), 30);
+        while c.next_value().unwrap().is_some() {}
+    });
+    assert_eq!(got, (50, 50 * 30), "cursors read to their end");
+    let got = counted(50, &|i| {
+        let mut c = r.cursor(at(i), 3);
+        assert!(c.next_value().unwrap().is_some());
+    });
+    assert_eq!(got, (50, 50 * 3), "cursors dropped, their page walked");
+    let got = counted(50, &|_| {
+        let mut c = r.cursor(&keys[keys.len() - 4], 30);
+        while c.next_value().unwrap().is_some() {}
+    });
+    assert_eq!(got, (50, 50 * 4), "cursors that the store's end stops");
+
+    let inner = || {
+        assert_eq!(r.scan(&keys[9], 500, kv(&mut |_, _| {})).unwrap(), 500);
+    };
+    let got = counted(50, &|i| {
+        r.read_all(at(i), vf(&mut |_| inner())).unwrap();
+    });
+    assert_eq!(got, (0, 0), "scans in a point read's callback");
+    let got = counted(50, &|i| {
+        r.scan(at(i), 2, kv(&mut |_, _| inner())).unwrap();
+    });
+    assert_eq!(got, (50, 50 * 2), "scans in a scan's callback");
+    let got = counted(50, &|i| {
+        // The outer's, which ends before the one begun inside it.
+        let mut a = r.cursor(at(i), 7);
+        let mut b = r.cursor(at(i), 90);
+        assert!(a.next_value().unwrap().is_some() && b.next_value().unwrap().is_some());
+        inner();
+        drop(a);
+        while b.next_value().unwrap().is_some() {}
+    });
+    assert_eq!(got, (50, 50 * 7), "cursors that overlap");
+
+    // A long window: sixty-four stamped, and one in sixteen of the rest.
+    window_ops(8192);
+    close_window(&db, &r, &keys[0]);
+    close_window(&db, &r, &keys[0]);
+    let stamped = db.zpage_counts().census_stamped;
+    let got = counted(4_000, &|i| {
+        assert_eq!(r.scan(at(i), 10, kv(&mut |_, _| {})).unwrap(), 10);
+    });
+    assert_eq!(got, (4_000, 40_000), "a long window's scans");
+    let stamped = db.zpage_counts().census_stamped - stamped;
+    assert!(stamped < 1_000, "the premise: {stamped} stamps");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window of both classes sums both classes' stamps: its stamps are the
 /// reads' and the scans' together, and so are its CPU and its busy wall,
 /// which price a fault. The first window, of sixty-four operations each
@@ -14844,18 +15652,22 @@ fn the_controller_serves_the_hottest_partition_raw_within_the_budget() {
 #[cfg(target_os = "linux")]
 const FORMS_FIT: u64 = 2 << 20;
 
-/// Form files the page cache cannot hold together are not asked for when the
-/// scans come back (`Maint::z_cache_holds`): asked whole, each pushes out the
-/// one before it, and a store of thirty million keys under 256 MiB asked for
-/// 2.2 GB, stalled its scans past `REWARM_QUIET` by it and took the stall for
-/// the next quiet stretch. The same stretch and scan twice, every form file
-/// out of the cache: at a budget one byte short of the files the look counts
-/// itself and asks for nothing, and at their size it asks for them.
+/// Form files the page cache cannot hold together are not all asked for when
+/// the scans come back (`Maint::z_rewarm_look`): asked whole, each pushes out
+/// the one before it, and a store of thirty million keys under 256 MiB asked
+/// for 2.2 GB, stalled its scans past `REWARM_QUIET` by it and took the stall
+/// for the next quiet stretch. What stands in the cache is counted against
+/// the budget, the raw segments with it, and the cold files are asked for
+/// while they fit beside it: with everything out of the cache, none under a
+/// budget no file fits, all but one at a budget short of the files, and
+/// every one at their size; one file out, that one where the budget is short
+/// of the files by a page, and none where the raw segments stand in the room
+/// it would take.
 #[cfg(target_os = "linux")]
 #[test]
 fn form_files_the_cache_cannot_hold_are_not_asked_for() {
     let ms = std::time::Duration::from_millis;
-    let (dir, db, model, inject) = auto_store_with(
+    let (dir, mut db, model, inject) = auto_store_with(
         "auto-rewarm-unfit",
         1 << 20,
         1_000_000.0,
@@ -14864,6 +15676,8 @@ fn form_files_the_cache_cannot_hold_are_not_asked_for() {
             o.zpages_hot_raw = false;
             o.zpages_memo = false;
             o.partition_bytes = Some(400 << 10);
+            o.l0_trigger = 64;
+            o.merge_plan_idle = false;
         },
         |_| {},
     );
@@ -14886,32 +15700,120 @@ fn form_files_the_cache_cannot_hold_are_not_asked_for() {
         bytes > 1 << 20,
         "past the budget the store runs at: {bytes}"
     );
-    let quiet_then_a_scan = |budget: u64| {
-        inject.set_budget(budget);
-        for p in form_files(&dir) {
-            unmap_pages(&p);
-            evict(&p);
+    let files = form_files(&dir);
+    let n = files.len() as u64;
+    let pars: Vec<PathBuf> = common::store_paths(&dir)
+        .into_iter()
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.ends_with(".sup") || name.starts_with("ord-")
+        })
+        .collect();
+    let out = |files: &[PathBuf]| {
+        for p in files {
+            unmap_pages(p);
+            evict(p);
         }
-        let (size, cold) = resident_under(&dir, "zpg-");
-        assert!(
-            cold * 10 < size,
-            "the form files out of the cache: {cold} of {size}"
-        );
+    };
+    let quiet_then_a_scan = |db: &Db, budget: u64| {
+        let was = db.zpage_counts();
+        inject.set_budget(budget);
         for _ in 0..5 {
-            advance_tick(&db, ms(300));
+            advance_tick(db, ms(300));
         }
         let mut one = 0usize;
         db.scan(b"", 1, kv(&mut |_, _| one += 1)).unwrap();
         assert_eq!(one, 1, "the scan");
-        advance_tick(&db, ms(200));
-        advance_tick(&db, ms(200));
+        advance_tick(db, ms(200));
+        advance_tick(db, ms(200));
         let c = db.zpage_counts();
-        (c.rewarms, c.rewarms_unfit)
+        common::wait_for("the rewarm's asks made", || {
+            let c = db.zpage_counts();
+            c.rewarm_ends == c.rewarms
+        });
+        (
+            c.rewarms - was.rewarms,
+            c.rewarm_files - was.rewarm_files,
+            c.rewarms_unfit - was.rewarms_unfit,
+        )
     };
-    assert_eq!(quiet_then_a_scan(bytes - 1), (0, 1), "one byte short");
+    let all_in = |what: &str| {
+        common::wait_for(what, || {
+            let (size, warm) = resident_under(&dir, "zpg-");
+            warm >= size
+        });
+    };
+    out(&pars);
+    out(&files);
+    let (size, cold) = resident_under(&dir, "zpg-");
+    assert!(
+        cold * 10 < size,
+        "the form files out of the cache: {cold} of {size}"
+    );
+    assert_eq!(quiet_then_a_scan(&db, 4096), (0, 0, 1), "no file fits");
     let (size, cold) = resident_under(&dir, "zpg-");
     assert!(cold * 4 < size, "nothing asked for: {cold} of {size}");
-    assert_eq!(quiet_then_a_scan(bytes), (1, 1), "at their size");
+    out(&pars);
+    out(&files);
+    assert_eq!(
+        quiet_then_a_scan(&db, bytes - 1),
+        (1, n - 1, 1),
+        "a byte short"
+    );
+    out(&pars);
+    out(&files);
+    // With what the scan reads of the raw segments beside them.
+    assert_eq!(
+        quiet_then_a_scan(&db, bytes + (64 << 10)),
+        (1, n, 0),
+        "their size"
+    );
+    all_in("every file back");
+    // One file out, and its size past the room by a page.
+    out(&files[..1]);
+    let one = common::store_len(&files[0]);
+    assert!(one > 8 * 4096, "a file of pages: {one}");
+    out(&pars);
+    assert_eq!(
+        quiet_then_a_scan(&db, bytes - one / 20),
+        (0, 0, 1),
+        "no room"
+    );
+    assert_eq!(
+        quiet_then_a_scan(&db, bytes + (64 << 10)),
+        (1, 1, 0),
+        "the one file out"
+    );
+    all_in("the one file back");
+    // A level-0 piece larger than the file: it stands in the room.
+    let had = common::store_paths(&dir);
+    for i in 0..4000 {
+        db.append(format!("zz-piece-{i:05}").as_bytes(), &[i as u8; 200]);
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let mut piece = 0u64;
+    common::wait_for("the piece landed", || {
+        wait_steps(&db, 1);
+        piece = common::store_paths(&dir)
+            .iter()
+            .filter(|p| !had.contains(p) && p.extension().is_some_and(|e| e == "sup"))
+            .map(common::store_len)
+            .sum();
+        piece > 0 && db.levels().0 > 0
+    });
+    assert!(piece > 2 * one, "a piece of {piece} over a file of {one}");
+    out(&files[..1]);
+    assert_eq!(
+        quiet_then_a_scan(&db, bytes + piece / 2),
+        (0, 0, 1),
+        "the room is the piece's"
+    );
+    assert_eq!(
+        quiet_then_a_scan(&db, bytes + 2 * piece),
+        (1, 1, 0),
+        "room beside the piece"
+    );
     check(&r, &model, &keys, "after");
     drop(r);
     drop(db);
@@ -16389,6 +17291,205 @@ fn the_hot_raw_policy_holds_its_skew_bar_where_the_candidate_fits_the_room() {
         "{what}: a third over the median is under the bar: {c:?}"
     );
     check(&r, &model, &keys, &format!("{what}: after"));
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What `filling_store` gives: the store's directory, the store, a handle,
+/// the keys, the seam and each partition's keys.
+#[cfg(target_os = "linux")]
+type FillingStore = (
+    PathBuf,
+    Db,
+    Reader,
+    Vec<Vec<u8>>,
+    std::sync::Arc<supdb::ZInject>,
+    Vec<Vec<Vec<u8>>>,
+);
+
+/// A store in COMPACT under the hot-raw fill with every form file warm, its
+/// raw partitions out of the cache and room for two of them, and one look
+/// made after reads spread alike: two partitions' raw pages asked for.
+#[cfg(target_os = "linux")]
+fn filling_store(name: &str) -> FillingStore {
+    let (dir, db, model, inject) = auto_store_with(
+        name,
+        1 << 19,
+        1_000_000.0,
+        FAULT_1MS,
+        |o| {
+            o.zpages_hot_raw = true;
+            o.zpages_hot_raw_slack = true;
+            o.zpages_hot_fill = true;
+            o.zpages_memo = false;
+            o.partition_bytes = Some(400 << 10);
+        },
+        |_| {},
+    );
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 3, 400)
+            && tick_until_built(&db, |c| all_served(c) && c.warms >= c.partitions),
+        "every file attached and warmed: {:?}",
+        db.zpage_counts()
+    );
+    inject.set_decode_cost(std::time::Duration::from_micros(10));
+    inject.set_refault_rate(0.0);
+    let c = db.zpage_counts();
+    assert!(c.form_files >= 5, "partitions to choose from: {c:?}");
+    let raw_one = (c.model_record_bytes + c.model_hash_bytes) / c.partitions;
+    partitions_cached(&dir, true);
+    let budget = c.file_bytes * 4;
+    inject.set_budget(budget);
+    inject.set_slack(budget / 10 + raw_one * 5 / 4 + raw_one * 5 / 2);
+    let parts: Vec<Vec<Vec<u8>>> = (0..c.partitions as usize)
+        .map(|i| keys_of_partition(&db, &model, i))
+        .collect();
+    let base = usize::try_from(supdb::db::HOT_RAW_MIN_SAMPLES).unwrap() * 16;
+    for _ in 0..4 {
+        if db.zpage_counts().hot_asks > 0 {
+            break;
+        }
+        for p in &parts {
+            heat_up(&db, p, base);
+        }
+        hot_look(&db, std::time::Duration::from_millis(200));
+    }
+    let c = db.zpage_counts();
+    assert_eq!((c.hot_asks, c.hot_raw), (2, 0), "two asked for: {c:?}");
+    (dir, db, r, keys, inject, parts)
+}
+
+/// A settle that waits for the form files a rewarm asked for asks nothing of
+/// a partition the hot-raw policy serves raw, one released since the rewarm
+/// asked for its file included: its form file's pages were dropped for its
+/// raw form's, and stay out.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settle_asks_no_form_file_back_of_a_partition_served_raw() {
+    let ms = std::time::Duration::from_millis;
+    let (dir, mut db, r, _, inject, _) = filling_store("auto-join-hot-raw");
+    let cached = |f: &PathBuf| cached_pages(f, 0, common::store_len(f) as usize);
+    let rewarm = |db: &Db, files: &[PathBuf], what: &str| {
+        let was = db.zpage_counts();
+        for f in files {
+            unmap_pages(f);
+            evict(f);
+        }
+        for _ in 0..3 {
+            advance_tick(db, ms(100));
+        }
+        db.scan(b"", 1, kv(&mut |_, _| {})).unwrap();
+        advance_tick(db, ms(100));
+        advance_tick(db, ms(100));
+        let c = db.zpage_counts();
+        assert_eq!(
+            (c.rewarms - was.rewarms, c.rewarm_files - was.rewarm_files),
+            (1, files.len() as u64),
+            "{what}: rewarmed: {c:?}"
+        );
+        common::wait_for("the rewarm's asks answered", || {
+            files.iter().all(|f| cached(f) > 0)
+        });
+    };
+    // Both looks in turn: every file asked for before two are released, and
+    // one that serves asked for after.
+    // The two asked for keep their files until their raw pages are in, and
+    // the room holds no third.
+    let files = form_files(&dir);
+    let c = db.zpage_counts();
+    let raw_one = (c.model_record_bytes + c.model_hash_bytes) / c.partitions;
+    inject.set_slack(inject.budget().unwrap() / 10 + raw_one / 8);
+    partitions_cached(&dir, true);
+    rewarm(&db, &files, "all");
+    partitions_cached(&dir, false);
+    assert!(
+        hot_until(&db, 20, |c| c.hot_raw >= 2),
+        "both released: {:?}",
+        db.zpage_counts()
+    );
+    partitions_cached(&dir, true);
+    let c = db.zpage_counts();
+    let (released, served): (Vec<PathBuf>, Vec<PathBuf>) =
+        files.into_iter().partition(|f| cached(f) == 0);
+    assert_eq!(
+        (released.len() as u64, c.hot_raw_now),
+        (2, 2),
+        "the released partitions' files out: {c:?}"
+    );
+    rewarm(&db, &served[..1], "one that serves");
+    db.settle().unwrap();
+    let c = db.zpage_counts();
+    assert_eq!((c.ask_joins, c.hot_raw_now), (1, 2), "waited: {c:?}");
+    for f in &released {
+        assert_eq!(cached(f), 0, "{}: asked back: {c:?}", f.display());
+    }
+    assert!(cached(&served[0]) > 0, "the one asked for is in: {c:?}");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The hot-raw fill's asks end with the compact form: partitions asked for
+/// before the store left it are not released by the first look after the
+/// next install, on reads and a room that are gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_hot_raw_fills_asks_end_with_the_form() {
+    let (dir, db, r, keys, inject, parts) = filling_store("auto-hotfill-exit");
+    let base = usize::try_from(supdb::db::HOT_RAW_MIN_SAMPLES).unwrap() * 16;
+    let mut at = 0usize;
+    let small = db.zpage_counts().file_bytes;
+    // The budget the fill has its room under holds the raw form: the store
+    // leaves. The asked partitions' pages kept out, so that the exit finds an ask in
+    // flight: one whose wait runs out before it is made again.
+    let mut flying = false;
+    for i in 0..200 {
+        if i >= 80 {
+            for p in &parts {
+                heat_up(&db, p, base);
+            }
+        }
+        partitions_cached(&dir, true);
+        flying = !db.zpage_hot_asks_in();
+        advance_tick(&db, std::time::Duration::from_secs(1));
+        if db.zpage_counts().phase == 0 {
+            break;
+        }
+    }
+    assert!(
+        flying,
+        "an ask in flight at the exit: {:?}",
+        db.zpage_counts()
+    );
+    wait_secs(&db, 700, 10);
+    let c = db.zpage_counts();
+    assert!(
+        c.retired >= c.partitions && c.form_files == 0 && c.hot_raw_now == 0,
+        "left and retired: {c:?}"
+    );
+    // A page on its way as the cache was dropped may have met its look
+    // before the exit, and have released its partition then.
+    let before = (c.hot_raw, c.hot_dropped, c.hot_asks);
+    inject.set_budget(small);
+    inject.set_refault_rate(1_000_000.0);
+    // No look takes anything while the store is bought back.
+    inject.set_slack(0);
+    assert!(
+        drive_to(&db, &r, &keys, &inject, &mut at, 640, 1, 3, 400)
+            && tick_until_built(&db, all_served),
+        "bought again: {:?}",
+        db.zpage_counts()
+    );
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.hot_raw, c.hot_dropped, c.hot_asks),
+        before,
+        "an ask of the stretch before taken: {c:?}"
+    );
     drop(r);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -21118,6 +22219,62 @@ fn the_controller_converts_a_partition_between_the_block_and_the_stride_forms() 
     }
 }
 
+/// The hot-raw policy leaves a partition whose conversion is being built
+/// (`Maint::z_builder_holds`): released under the build, the conversion's
+/// file came into a cell the policy had emptied, on a partition marked
+/// served raw, and outlived the form.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_hot_raw_policy_leaves_a_partition_its_conversion_is_being_built_for() {
+    let (dir, db, model, inject, _keys) =
+        convert_store_with("auto-convert-hot", ZStride::Chosen, true, |o| {
+            o.zpages_hot_raw = true;
+            o.zpages_hot_raw_slack = true;
+            o.zpages_hot_raw_beside_stride = true;
+            o.zpages_hot_fill = false;
+            o.zpages_hold_build = false;
+        });
+    let sec = std::time::Duration::from_secs(1);
+    let hot = keys_of_partition(&db, &model, 2);
+    let total = db.zpage_counts().file_bytes;
+    db.hold_zpage_build(true);
+    inject.set_budget(total * 100);
+    let starts = db.zpage_counts().build_starts;
+    read_round(&db, &hot, 300_000);
+    convert_look(&db, sec);
+    assert!(
+        tick_until(&db, 20, |c| c.build_starts > starts),
+        "the conversion started: {:?}",
+        db.zpage_counts()
+    );
+    let c0 = db.zpage_counts();
+    assert_eq!((c0.hot_raw, c0.stride_converts), (0, 0), "{c0:?}");
+    // Its records in the cache and room for it raw: all the policy asks.
+    inject.set_slack(total * 100);
+    partitions_cached(&dir, false);
+    for _ in 0..25 {
+        read_round(&db, &hot, 20_000);
+        hot_look(&db, std::time::Duration::from_millis(200));
+    }
+    let c = db.zpage_counts();
+    assert!(c.hot_looks >= c0.hot_looks + 25, "{c:?}");
+    assert_eq!(c.hot_raw, 0, "the partition under conversion left: {c:?}");
+    db.hold_zpage_build(false);
+    assert!(
+        tick_until_built(&db, |c| c.stride_converts >= 1),
+        "converted: {:?}",
+        db.zpage_counts()
+    );
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.stride_files, c.form_files, c.recode_failed),
+        (1, c.partitions, 0),
+        "swapped into a cell its old file served from: {c:?}"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A partition built in the stride form goes out of it by a build, and
 /// comes in again by one (`Options::zpages_stride_convert` under
 /// `ZStride::Forced`): the store's builds ask for the stride form, and with
@@ -21695,6 +22852,64 @@ fn a_conversions_file_is_dropped_as_it_is_written_and_asked_back() {
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The pieces over a range nobody reads any more take no room from the
+/// partitions that are read. Every key past the first two partitions is
+/// written over and then deleted, all of it standing in pieces no merge has
+/// taken, and the keys left are read under a budget that holds their two
+/// partitions in either form and less than the pieces: those two are moved
+/// into the stride form, and no other.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_pieces_over_a_range_nobody_reads_leave_the_forms_their_room() {
+    let (dir, mut db, model, inject, _) =
+        convert_store_with("auto-convert-deleted-range", ZStride::Chosen, true, |o| {
+            o.l0_trigger = 64
+        });
+    let mut kept = keys_of_partition(&db, &model, 0);
+    kept.extend(keys_of_partition(&db, &model, 1));
+    let gone: Vec<Vec<u8>> = model
+        .keys()
+        .filter(|k| *k > kept.last().unwrap())
+        .cloned()
+        .collect();
+    let budget = 3 * db.zpage_heat()[0].file_bytes.max(400 << 10);
+    let mut written = 0u64;
+    while written < 2 * budget {
+        for k in &gone {
+            db.put(k, &[7; 100]);
+            written += 100;
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+    for k in &gone {
+        db.delete(k);
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let merges = db.seal_waits().merges;
+    inject.set_budget(budget);
+    let c0 = db.zpage_counts();
+    let moved = convert_alike_until(&db, &kept, 60, |c| {
+        c.stride_converts >= c0.stride_converts + 2
+    });
+    let c = db.zpage_counts();
+    assert!(
+        moved,
+        "the partitions read are moved in: {c:?} {:?}",
+        strides(&db)
+    );
+    let s = strides(&db);
+    assert!(s[0] && s[1] && !s[2..].contains(&true), "{s:?}");
+    assert_eq!(
+        db.seal_waits().merges,
+        merges,
+        "the pieces stood throughout"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A conversion in flight is priced as made
@@ -22498,9 +23713,16 @@ fn the_reading_from_files_prices_a_stride_file_as_on_disk() {
             (1, 0),
             "{what}: the reading from the files: {c:?}"
         );
-        assert_eq!(
-            c.sample_w_z_bytes, on_disk,
-            "{what}: the reading's form bytes the files' own: {c:?}"
+        // And, for the block files, the heap their attach makes over the
+        // fence, a word a page and what the tree rounds up.
+        let heap = c.sample_w_z_bytes.checked_sub(on_disk);
+        assert!(
+            heap.is_some_and(|h| if all {
+                h == 0
+            } else {
+                h > 0 && h < on_disk / 100
+            }),
+            "{what}: the reading's form bytes the files' own, {on_disk}: {c:?}"
         );
         let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
         let some: Vec<Vec<u8>> = keys.iter().step_by(97).cloned().collect();

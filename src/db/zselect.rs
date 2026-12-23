@@ -649,6 +649,25 @@ pub fn conversion_room(budget: u64, other: u64) -> (u64, u64) {
     )
 }
 
+/// What `pieces` bytes of level-0 pieces lying over partition `at` of
+/// `parts` are taken to hold of the cache: all of them where the partition
+/// is read, a byte, at or over the parts' mean, and that share of them where
+/// it is read less, since nothing brings in the pieces of a partition nobody
+/// reads -- the deletes of a range that is gone from the reads with it,
+/// charged whole, left the forms still read no room. Reads that say nothing
+/// yet charge them whole.
+pub fn beside(pieces: u64, at: usize, parts: &[FormPart]) -> u64 {
+    let bytes = |p: &FormPart| p.bytes(p.stride) as f64;
+    let touches: f64 = parts.iter().map(|p| p.touches).sum();
+    let mean = touches / parts.iter().map(bytes).sum::<f64>().max(1.0);
+    let own = parts[at].touches / bytes(&parts[at]).max(1.0);
+    if own < mean {
+        (pieces as f64 * (own / mean)) as u64
+    } else {
+        pieces
+    }
+}
+
 /// Whether a saving of `gain` on a cost of `cost` is one: more than the
 /// rounding two sums of the same terms in another order differ by.
 fn pays(gain: f64, cost: f64) -> bool {
@@ -2336,8 +2355,10 @@ impl ZSelect {
         }
         if tripped {
             if self.attach_bought {
-                // The files are on disk and nothing of theirs is wasted:
-                // what the budget holds off is the building of the rest.
+                // The files are on disk and nothing of theirs is wasted,
+                // and the rest are still built (`decide`): they are what
+                // turns the purchase into an install. What the budget holds
+                // off is the building after it, and the next purchase.
                 self.suspend(now);
                 return Some(Event::BuildsSuspended);
             }
@@ -2712,12 +2733,45 @@ pub struct Budget {
     /// does not say: the kernel's own memory, which a bound kills on as it
     /// does on the process's (`Reader::room_top`).
     pub kernel: Option<u64>,
+    /// What the budget leaves of the limit for the kernel's own and the page
+    /// cache's slack: `margin`'s, or of a stated memory its twentieth
+    /// (`Budget::stated`).
+    pub margin: u64,
+    /// Of `anon`, what its owner gives back as the others take: of a stated
+    /// memory the files' plaintext past its least (`stated_room`), which the
+    /// tables' room is not shortened by (`Options::room_top`).
+    pub gives: u64,
 }
 
-/// A twentieth of the limit, and sixty-four mebibytes at least: what the
-/// model leaves for the kernel's own and the page cache's slack.
+/// What the model leaves for the kernel's own and the page cache's slack: a
+/// twentieth of the limit, and sixty-four mebibytes at least, or a tenth
+/// where that is less. Under 276 MiB of ten million keys written, read,
+/// scanned and deleted, the kernel held 15 MiB at most, and sixty-four left
+/// a store that fitted read as one that did not.
 pub fn margin(limit: u64) -> u64 {
-    (limit / 20).max(64 << 20)
+    (limit / 20).max((64 << 20).min(limit / 10))
+}
+
+/// The least of a stated memory a store's plaintext is given, and the block
+/// caches' share before they grow: an eighth.
+pub fn stated_least(memory: u64) -> u64 {
+    memory.min(i64::MAX as u64) / 8
+}
+
+/// What the handles' memos of decoded groups have of a stated memory
+/// between them: a sixteenth.
+pub fn stated_memos(memory: u64) -> u64 {
+    memory.min(i64::MAX as u64) / 16
+}
+
+/// What a stated memory (`Options::memory_budget`) leaves of itself to a
+/// store that holds its files' bytes in the process, where its other owners
+/// hold `others` or may take it unasked: the statement less the twentieth
+/// left for the kernel's own (`Budget::stated`) and the others; and an eighth
+/// at least, under which a store reads at the rate of its misses.
+pub fn stated_room(memory: u64, others: u64) -> u64 {
+    let least = stated_least(memory);
+    Budget::stated(memory, others).budget.max(least)
 }
 
 impl Budget {
@@ -2730,7 +2784,33 @@ impl Budget {
             cache: None,
             shmem: None,
             kernel: None,
+            margin: margin(limit),
+            gives: 0,
         }
+    }
+
+    /// The budget of a caller who states the memory
+    /// (`Options::memory_budget`), charged with the `held` bytes the store
+    /// counts as its own: a twentieth left for the kernel's own and none of
+    /// the margin's least, which is for a limit the process shares with what
+    /// the store does not see and would leave a small statement no page. No
+    /// statement is past what a signed count holds, which the rooms are
+    /// taken in.
+    pub fn stated(limit: u64, held: u64) -> Budget {
+        let limit = limit.min(i64::MAX as u64);
+        let margin = limit / 20;
+        Budget {
+            budget: limit.saturating_sub(margin).saturating_sub(held),
+            margin,
+            kernel: Some(margin),
+            ..Budget::of(limit, held, None)
+        }
+    }
+
+    /// The budget with `plaintext` of what is held the files' (`gives`).
+    pub fn giving(self, plaintext: u64) -> Budget {
+        let gives = plaintext.saturating_sub(stated_least(self.limit));
+        Budget { gives, ..self }
     }
 
     /// The budget with the group's file pages read beside it.
@@ -2764,7 +2844,7 @@ impl Budget {
             self.limit
                 .saturating_sub(self.anon)
                 .saturating_sub(c)
-                .saturating_sub(margin(self.limit))
+                .saturating_sub(self.margin)
         })
     }
 
@@ -2782,7 +2862,7 @@ impl Budget {
             return self;
         };
         Budget {
-            budget: self.budget.min(avail.saturating_sub(margin(self.limit))),
+            budget: self.budget.min(avail.saturating_sub(self.margin)),
             ..self
         }
     }
@@ -2800,7 +2880,7 @@ impl Budget {
         self.budget.min(
             self.limit
                 .saturating_sub(anon.max(self.anon))
-                .saturating_sub(margin(self.limit)),
+                .saturating_sub(self.margin),
         )
     }
 }
@@ -2880,31 +2960,101 @@ pub fn parse_cgroup_v2_path(text: &str) -> Option<String> {
     None
 }
 
-/// Where a cgroup mount of `kind` (`cgroup` with the `memory` option, or
-/// `cgroup2`) is, from `/proc/mounts` text: the mount point is the second
-/// field, as the text has it.
-pub fn parse_mount(text: &str, kind: &str) -> Option<String> {
+/// Where the group `path` names (`/proc/self/cgroup`'s) stands under a
+/// cgroup mount of `kind` (`cgroup` with the `memory` option, or
+/// `cgroup2`), from `/proc/self/mountinfo` text: the mount point, and the
+/// group's directory at or under it. A mount shows a hierarchy from its
+/// `root` down, which in a container is often the container's own group, so
+/// the directory is what `path` has past the root, by whole components. A
+/// mount whose root `path` is not under is taken only where no other is,
+/// and the whole path is then looked for under it.
+pub fn parse_mount(text: &str, kind: &str, path: &str) -> Option<(String, String)> {
+    let mut other = None;
     for line in text.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 4 || f[2] != kind {
+        // `id parent dev root point options [optional ...] - type source
+        // super-options`: how many optional fields there are varies.
+        let Some((mount, fs)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut fs = fs.split_whitespace();
+        if fs.next() != Some(kind) {
             continue;
         }
-        if kind == "cgroup" && !f[3].split(',').any(|o| o == "memory") {
+        if kind == "cgroup"
+            && !fs
+                .nth(1)
+                .is_some_and(|o| o.split(',').any(|o| o == "memory"))
+        {
             continue;
         }
-        return Some(f[1].to_string());
+        let mut mount = mount.split_whitespace().skip(3);
+        let (Some(root), Some(point)) = (mount.next(), mount.next()) else {
+            continue;
+        };
+        let plain = |field: &str| match field.contains('\\') {
+            true => unescaped(field),
+            false => field.to_string(),
+        };
+        let (root, point) = (plain(root), plain(point));
+        let under = |rest: &str| {
+            let rest = rest.trim_matches('/');
+            if rest.is_empty() {
+                point.clone()
+            } else {
+                format!("{}/{rest}", point.trim_end_matches('/'))
+            }
+        };
+        // A hierarchy's own root is `/`, which every path is under.
+        let rest = path
+            .strip_prefix(root.trim_end_matches('/'))
+            .filter(|r| r.is_empty() || r.starts_with('/'));
+        if let Some(rest) = rest {
+            let dir = under(rest);
+            return Some((point, dir));
+        }
+        if other.is_none() {
+            let dir = under(path);
+            other = Some((point, dir));
+        }
     }
-    None
+    other
+}
+
+/// A path as `/proc/self/mountinfo` writes it, with the characters it
+/// escapes put back: a space, a tab, a newline and a backslash stand there
+/// as a backslash and three octal digits, and a systemd unit's group often
+/// has a backslash in its name.
+#[cold]
+#[inline(never)]
+fn unescaped(field: &str) -> String {
+    let mut parts = field.split('\\');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        match p.get(..3).and_then(|d| u8::from_str_radix(d, 8).ok()) {
+            Some(c) => {
+                out.push(char::from(c));
+                out.push_str(&p[3..]);
+            }
+            None => {
+                out.push('\\');
+                out.push_str(p);
+            }
+        }
+    }
+    out
 }
 
 /// What a v1 group's `memory.stat` says: the limit in effect through the
-/// hierarchy, the anonymous memory (`rss` and `rss_huge`) and the file
-/// refaults, each `None` where the key is absent.
+/// hierarchy, the anonymous memory (`rss`, which has the huge pages of
+/// `rss_huge` in it) and the file refaults, each `None` where the key is
+/// absent. The memory is the group's with the groups under it (`total_rss`
+/// and its like), which is what a limit is held against and what the
+/// group's usage counts, and the group's own where the kernel says no
+/// total.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatV1 {
     pub limit: Option<u64>,
     pub rss: u64,
-    pub rss_huge: u64,
     pub refaults: Option<u64>,
     /// The page cache the group holds (`cache`), `None` where absent.
     pub cache: Option<u64>,
@@ -2914,6 +3064,7 @@ pub struct StatV1 {
 
 pub fn parse_stat_v1(text: &str) -> StatV1 {
     let mut s = StatV1::default();
+    let (mut rss, mut cache, mut shmem) = (None, None, None);
     for line in text.lines() {
         let mut it = line.split_whitespace();
         let (Some(k), Some(v)) = (it.next(), it.next()) else {
@@ -2923,13 +3074,18 @@ pub fn parse_stat_v1(text: &str) -> StatV1 {
         match k {
             "hierarchical_memory_limit" => s.limit = Some(v),
             "rss" => s.rss = v,
-            "rss_huge" => s.rss_huge = v,
             "cache" => s.cache = Some(v),
             "shmem" => s.shmem = Some(v),
+            "total_rss" => rss = Some(v),
+            "total_cache" => cache = Some(v),
+            "total_shmem" => shmem = Some(v),
             "workingset_refault_file" | "workingset_refault" => s.refaults = Some(v),
             _ => {}
         }
     }
+    s.rss = rss.unwrap_or(s.rss);
+    s.cache = cache.or(s.cache);
+    s.shmem = shmem.or(s.shmem);
     s
 }
 
@@ -3137,33 +3293,54 @@ mod tests {
             parse_cgroup_v2_path(v2only).as_deref(),
             Some("/user.slice/s")
         );
-        let mounts = "sysfs /sys sysfs rw 0 0\n\
-                      cgroup /sys/fs/cgroup/cpu cgroup rw,cpu 0 0\n\
-                      cgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\n\
-                      cgroup2 /sys/fs/cgroup/unified cgroup2 rw,nsdelegate 0 0\n";
+        let mounts = "24 1 0:22 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n\
+                      42 41 0:30 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu\n\
+                      45 41 0:33 / /sys/fs/cgroup/memory rw shared:9 master:2 - cgroup cgroup rw,memory\n\
+                      51 41 0:39 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw,nsdelegate\n";
+        let at = |point: &str, dir: &str| Some((point.to_string(), dir.to_string()));
         assert_eq!(
-            parse_mount(mounts, "cgroup").as_deref(),
-            Some("/sys/fs/cgroup/memory")
+            parse_mount(mounts, "cgroup", "/a/b"),
+            at("/sys/fs/cgroup/memory", "/sys/fs/cgroup/memory/a/b")
         );
         assert_eq!(
-            parse_mount(mounts, "cgroup2").as_deref(),
-            Some("/sys/fs/cgroup/unified")
+            parse_mount(mounts, "cgroup2", "/"),
+            at("/sys/fs/cgroup/unified", "/sys/fs/cgroup/unified")
         );
-        assert_eq!(parse_mount("none /x tmpfs rw 0 0\n", "cgroup"), None);
-        let stat = "cache 1024\nrss 2048\nrss_huge 4096\nshmem 512\nmapped_file 7\n\
+        assert_eq!(
+            parse_mount("9 1 0:5 / /x rw - tmpfs none rw\n", "cgroup", "/a"),
+            None
+        );
+        // The two paths of a mount as the kernel escapes them.
+        let named = "45 41 0:33 /a\\134x2d /mnt/of\\040groups rw - cgroup2 cgroup2 rw\n";
+        assert_eq!(
+            parse_mount(named, "cgroup2", "/a\\x2d/b"),
+            at("/mnt/of groups", "/mnt/of groups/b")
+        );
+        assert_eq!(
+            unescaped("/a\\040b\\134x2d\\12"),
+            "/a b\\x2d\\12",
+            "three octal digits, and anything else as it stands"
+        );
+        let stat = "cache 1024\nrss 4096\nrss_huge 2048\nshmem 512\nmapped_file 7\n\
                     workingset_refault_file 99\nhierarchical_memory_limit 1073741824\n";
         assert_eq!(
             parse_stat_v1(stat),
             StatV1 {
                 limit: Some(1 << 30),
-                rss: 2048,
-                rss_huge: 4096,
+                rss: 4096,
                 refaults: Some(99),
                 cache: Some(1024),
                 shmem: Some(512),
             }
         );
         assert_eq!(parse_stat_v1("rss 5\n").refaults, None);
+        let under =
+            parse_stat_v1("total_rss 9\ntotal_cache 8\ntotal_shmem 7\nrss 5\ncache 4\nshmem 3\n");
+        assert_eq!(
+            (under.rss, under.cache, under.shmem),
+            (9, Some(8), Some(7)),
+            "with the groups under it, where the kernel says"
+        );
         assert_eq!(
             parse_stat_v2("anon 123\nfile 9\nshmem 3\nworkingset_refault_file 4\n"),
             StatV2 {
@@ -3197,10 +3374,29 @@ mod tests {
         assert_eq!(parse_status_rss_anon("Name:\tx\n"), None);
     }
 
+    /// A stated budget leaves room at both ends of what can be stated: the
+    /// rooms are signed differences, which a budget past a signed count
+    /// turned negative, and a statement under the margin's least left none.
+    #[test]
+    fn a_stated_budget_leaves_room_however_large_or_small() {
+        for stated in [u64::MAX, i64::MAX as u64, 1 << 40, 64 << 20, 10 << 20, 100] {
+            let b = Budget::stated(stated, 0);
+            assert!(
+                i64::try_from(b.budget).is_ok_and(|n| n > 0),
+                "{stated}: {b:?}"
+            );
+            assert!(b.budget >= b.limit / 20 * 19 && b.budget < b.limit, "{b:?}");
+            assert_eq!((b.anon, b.refaults, b.slack()), (0, None, None));
+        }
+        assert_eq!(Budget::stated(0, 0).budget, 0);
+    }
+
     #[test]
     fn the_budget_takes_the_margin_and_the_anon_off_the_limit() {
-        // A small limit keeps the sixty-four mebibyte floor; a large one a
-        // twentieth.
+        // A large limit's is a twentieth; a smaller one's sixty-four
+        // mebibytes, and a tenth where that is over one.
+        assert_eq!(margin(276 << 20), (276 << 20) / 10);
+        assert_eq!(margin(640 << 20), 64 << 20);
         assert_eq!(margin(1 << 30), 64 << 20);
         assert_eq!(margin(16 << 30), (16 << 30) / 20);
         let b = Budget::of(1 << 30, 100 << 20, Some(7));
@@ -4198,6 +4394,29 @@ mod tests {
         assert_eq!(quiet.levels(), quiet);
     }
 
+    /// A partition's pieces are charged as it is read (`beside`): whole at
+    /// the parts' mean and over it, in its share under it, not at all where
+    /// nobody reads it, and whole while no partition is read.
+    #[test]
+    fn a_partitions_pieces_are_charged_as_it_is_read() {
+        let part = |stride_bytes: u64, touches: f64| FormPart {
+            stride: true,
+            can_stride: true,
+            block_bytes: 1,
+            stride_bytes,
+            touches,
+        };
+        let parts = [part(100, 0.0), part(100, 50.0), part(200, 150.0)];
+        assert_eq!(beside(1000, 0, &parts), 0);
+        assert_eq!(beside(1000, 1, &parts), 1000, "at the mean, 200 of 400");
+        assert_eq!(beside(1000, 2, &parts), 1000);
+        let parts = [part(300, 75.0), part(100, 125.0)];
+        assert_eq!(beside(1000, 0, &parts), 500, "at half the mean");
+        let still = [part(100, 0.0), part(0, 0.0)];
+        assert_eq!(beside(1000, 0, &still), 1000);
+        assert_eq!(beside(1000, 1, &still), 1000);
+    }
+
     /// Every priced move with what it would save or lose
     /// (`conversions_priced`): a partition in the stride form of a store
     /// that fits is priced at the decodes its block form would cost, to
@@ -4412,6 +4631,10 @@ mod tests {
         assert_eq!(tight.budget, (500 << 20) - (64 << 20));
         assert_eq!(tight.held_at(100 << 20), tight.budget);
         assert_eq!(tight.held_at(900 << 20), gib - (900 << 20) - (64 << 20));
+        // A stated memory leaves its twentieth there too, and no least.
+        let small = Budget::stated(40 << 20, 0);
+        assert_eq!(small.held_at(0), 38 << 20);
+        assert_eq!(small.held_at(10 << 20), 28 << 20);
     }
 
     /// The model over any populations: one population is the compact form's
@@ -7646,6 +7869,7 @@ mod tests {
             if attach {
                 assert_eq!(d.event, Some(Event::BuildsSuspended), "attach {attach}");
                 assert_eq!(sel.phase(), Phase::Building);
+                assert!(d.build, "the rest is built, or no install comes");
             } else {
                 assert_eq!(d.event, Some(Event::BuildAbandoned), "attach {attach}");
                 assert_ne!(sel.phase(), Phase::Building);

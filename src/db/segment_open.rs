@@ -152,6 +152,19 @@ impl Seg {
         (before, held(self), busy)
     }
 
+    /// The form file `side` put in the partition's empty cell, and the
+    /// reason it had none given up with it: a build that failed or a file
+    /// refused before this one is no part of a partition that is served,
+    /// and one still marked is left out of the coverage the form is
+    /// installed on (`Maint::z_report_take`).
+    pub(super) fn z_install(&self, side: zfile::ZFile) -> bool {
+        let installed = self.z.install(side);
+        if installed {
+            self.z_declined.store(0, AtomicOrdering::Relaxed);
+        }
+        installed
+    }
+
     /// A read of this partition through the raw form while the hot-raw
     /// policy holds it there (`Options::zpages_hot_raw`): counted once in
     /// sixteen per thread on the segment's own word, as a form file counts

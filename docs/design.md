@@ -420,15 +420,15 @@ file out of service, and the read goes to the raw form.
 
 A controller (`ZSelect` in `src/db/zselect.rs`) sets the gate under
 `ZPages::Auto`, the default. It weighs decoding against page faults, and
-takes the time and its inputs from its caller, so a test feeds it a trace.
+takes time and inputs from its caller, so a test feeds it a trace.
 [Its measurements](measurements.md#forms) are under the same name.
 
 | input | where it comes from |
 |---|---|
-| `B`, the memory for file pages | the cgroup's limit or the machine's memory, less anonymous memory and a margin; or `Options::memory_budget` less the margin |
+| `B`, the memory for file pages | the cgroup's or machine's limit, less the process's anonymous memory and margin; or `Options::memory_budget`, less the store's own and a twentieth |
 | `raw`, faults a read in the raw form | a model: two sets of pages, the partitions' hash tables and records, each read uniformly under an LRU cache of size `B` (Che's approximation); zero while both fit |
-| `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in `B`, with the form's size taken from a sample of partitions |
-| faults and operations | counted by the handles' threads each 100 ms, only while `raw` says the store may not fit |
+| `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in `B`, the form's size taken from a sample of partitions |
+| faults and operations | counted by the handles' threads each 100 ms, while `raw` says the store may not fit |
 | `t_f`, `t_z`, `t_hit` | the time of a page fault, of a read that decodes and of one that does not: measured, with priors until then |
 
 The rules follow from one quantity, the break-even saving *s*: the faults a

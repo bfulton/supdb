@@ -1412,7 +1412,7 @@ pub(super) struct BlockTable {
     /// rewrote the partition over its keys (`Options::identity_by_keys`).
     pub(super) keyseq: KeySeq,
     /// The table's per-block vectors, counted with every handle's
-    /// (`Shared::tables_bytes`) while it stands.
+    /// (`StoreBytes::block_tables`) while it stands.
     pub(super) _charge: TableCharge,
 }
 
@@ -1426,7 +1426,7 @@ pub(super) const TABLE_BYTES_A_BLOCK: u64 = (2
     + 2 * std::mem::size_of::<bool>()
     + std::mem::size_of::<Vec<(u32, u32)>>()) as u64;
 
-/// A block table's bytes counted in `Shared::tables_bytes` from its making
+/// A block table's bytes counted in `StoreBytes::block_tables` from its making
 /// to its drop.
 pub(super) struct TableCharge {
     pub(super) to: std::sync::Arc<AtomicU64>,

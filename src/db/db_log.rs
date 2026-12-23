@@ -858,8 +858,8 @@ impl Db {
     /// to drop its batch or, of batches the log held, for the next write
     /// to make again; unless its bytes could not be cut back off the file,
     /// which is kept (`Db::lost`).
-    /// Whether the live table's blocks reached the top the room gave it as
-    /// it was made (`Options::room_top`), with `SEAL_CAP_FLOOR` or more of
+    /// Whether the live table's blocks reached the top the room gives it
+    /// (`Options::room_top`), with `SEAL_CAP_FLOOR` or more of
     /// records in it: a table's first blocks take more than a small room's
     /// top before a record is in them, and a seal a commit over a table
     /// that holds nothing is a pile of pieces nothing gains by.
@@ -875,11 +875,17 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn room_floor(&self) -> bool {
-        if self.mem_bytes >= SEAL_CAP_FLOOR {
-            return true;
-        }
         let mem = self.mem();
-        mem.shared.is_some() && mem.value_bytes() >= SEAL_CAP_FLOOR
+        let shared = || mem.shared.is_some() && mem.value_bytes() >= SEAL_CAP_FLOOR;
+        if self.mem_bytes < SEAL_CAP_FLOOR && !shared() {
+            return false;
+        }
+        // Marked on the way to its top (`blocks::Charge::set_room`): the
+        // room read again, which moves the mark on or finds the top here.
+        if !mem.charge.spent() {
+            room_reread(&self.opts, &self.shared, mem, &self.state().segs);
+        }
+        mem.charge.spent()
     }
 
     #[cold]

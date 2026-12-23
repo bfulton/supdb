@@ -1070,6 +1070,10 @@ pub struct Blob<B: Bytes> {
 /// written it, of a buffer of its own, the next read of the inner read's
 /// place was served bytes nothing had decoded there (`tests/blob.rs`,
 /// `a_read_inside_a_read_leaves_every_later_read_right`).
+///
+/// A read made as the thread's locals are destroyed, by another local's
+/// drop, may find this one gone: it reads into buffers of its own and
+/// remembers nothing.
 struct Scratch {
     raw: Cell<Fetched>,
     dec: Cell<Vec<u8>>,
@@ -1098,7 +1102,7 @@ impl Fetched {
             self.of = None;
         }
         if run <= SCRATCH_KEEPS {
-            SCRATCH.with(|s| s.raw.set(self));
+            let _ = SCRATCH.try_with(|s| s.raw.set(self));
         }
     }
 }
@@ -2485,14 +2489,14 @@ impl<B: Bytes> Blob<B> {
     /// The span of a block the thread's decompression buffer holds, when
     /// it is this reader's.
     fn dec_at(&self) -> Option<(u32, usize, usize)> {
-        SCRATCH.with(|s| match s.dec_at.get() {
-            Some((id, b, lo, hi)) if id == self.id => Some((b, lo, hi)),
+        match SCRATCH.try_with(|s| s.dec_at.get()) {
+            Ok(Some((id, b, lo, hi))) if id == self.id => Some((b, lo, hi)),
             _ => None,
-        })
+        }
     }
 
     fn set_dec_at(&self, at: Option<(u32, usize, usize)>) {
-        SCRATCH.with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id, b, lo, hi))));
+        let _ = SCRATCH.try_with(|s| s.dec_at.set(at.map(|(b, lo, hi)| (self.id, b, lo, hi))));
     }
 
     /// Verify only the chunks `lo..hi` of a block actually touches.
@@ -2643,7 +2647,7 @@ impl<B: Bytes> Blob<B> {
             if b > un || un > raw.len().saturating_mul(block::LZ4_MAX_RATIO) {
                 return Err(corrupt("extent runs past its block"));
             }
-            let mut dec = SCRATCH.with(|s| s.dec.take());
+            let mut dec = SCRATCH.try_with(|s| s.dec.take()).unwrap_or_default();
             // What the buffer holds when the callback is called: what it
             // is put back under.
             let mut held = None;
@@ -2688,7 +2692,7 @@ impl<B: Bytes> Blob<B> {
             if b - a > SCRATCH_KEEPS {
                 (dec, held) = (Vec::new(), None);
             }
-            SCRATCH.with(|s| s.dec.set(dec));
+            let _ = SCRATCH.try_with(|s| s.dec.set(dec));
             self.set_dec_at(held);
             r
         })();
@@ -2714,7 +2718,7 @@ impl<B: Bytes> Blob<B> {
         lent: &'b mut Option<Fetched>,
     ) -> Result<&'b [u8]> {
         let (at, n) = (block_at(&loc, span.start), span.len());
-        let held = lent.insert(SCRATCH.with(|s| s.raw.take()));
+        let held = lent.insert(SCRATCH.try_with(|s| s.raw.take()).unwrap_or_default());
         let skip = held
             .of
             .filter(|&(id, from)| id == self.id && from <= at)

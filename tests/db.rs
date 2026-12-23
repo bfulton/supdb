@@ -9516,6 +9516,42 @@ fn a_cache_bound_after_its_tables_were_complete_reads_no_shed_block_as_clean() {
     );
 }
 
+/// With no size and no memory stated the block cache has a budget from the
+/// machine's: none is a cache that grows until the process is killed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_block_cache_is_budgeted_from_the_machines_memory() {
+    let dir = scratch("machine-cache");
+    let db = Db::create(&dir, common::options()).unwrap();
+    let budget = db.auto_cache_bytes() as u64;
+    assert!(budget >= 1 << 20, "{budget}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The block cache's own budget is an eighth of the memory stated
+/// (`Options::memory_budget`), and a budget at the least statement too: an
+/// eighth that came to nothing read as no budget at all. The largest is
+/// what a signed count holds, which the store's rooms are taken in.
+#[test]
+fn the_least_and_the_most_memory_stated_budget_the_block_cache() {
+    let most = i64::MAX as usize / 8;
+    for (stated, budget) in [(0, 1), (7, 1), (1 << 20, 1 << 17), (u64::MAX, most)] {
+        let dir = scratch("stated-cache");
+        let db = Db::create(
+            &dir,
+            Options {
+                memory_budget: Some(stated),
+                ..common::options()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.auto_cache_bytes(), budget, "{stated} stated");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A stated memory (`Options::memory_budget`) sizes the store in the
 /// platform's place: the scan cache's share and the frozen tables' bound
 /// are an eighth of it at an open that makes the store and at one that
@@ -10268,15 +10304,16 @@ fn a_raw_partitions_settle_files_a_key_under_the_block_its_samples_name() {
 /// Memory the caller states (`Options::memory_budget`) holds the block cache
 /// as the platform's reading would: the room the cache grows into is what the
 /// partitions, the memtables and the cache itself leave of it, so a store
-/// written until its blocks' copies pass that binds the cache inside it. 80
-/// MiB stated is 16 of page cache past the margin.
+/// written until its blocks' copies pass that binds the cache inside it. A
+/// twentieth of what is stated is the kernel's.
 #[test]
 fn the_caches_own_budget_grows_inside_the_memory_stated() {
-    const PAGES: u64 = 16 << 20;
+    const PAGES: u64 = STATED - STATED / 20;
+    const STATED: u64 = 17 << 20;
     let mut db = Db::create(
         &scratch("cache-stated"),
         Options {
-            memory_budget: Some(80 << 20),
+            memory_budget: Some(STATED),
             seal_bytes: 256 << 20,
             scan_cache_ahead: false,
             forms_settle_backlog_pct: 0,
@@ -10312,8 +10349,9 @@ fn the_caches_own_budget_grows_inside_the_memory_stated() {
             let census: BTreeMap<String, u64> = db.memory_census().into_iter().collect();
             let (forms, vectors) = (db.block_cache_bytes() as u64, db.tables_held().0);
             assert!(forms > 0 && vectors > 0 && census["mem_charged"] > 0);
+            let kept: u64 = db.own_bytes()[5..].iter().map(|(_, n)| n).sum();
             assert_eq!(
-                db.cache_page().unwrap() + forms + vectors + census["mem_charged"],
+                db.cache_page().unwrap() + forms + vectors + census["mem_charged"] + kept,
                 PAGES
             );
         }
@@ -10334,17 +10372,18 @@ fn the_caches_own_budget_grows_inside_the_memory_stated() {
 
 /// The memory stated is the callers' handles' together
 /// (`Options::memory_budget`): each grows its cache into the room the
-/// others, the memtables and the partitions leave of it, so the first few
+/// others, what the memtables may grow to and the partitions leave of it,
+/// so the first few
 /// hold every form they built and are not bound by what the rest hold, and
-/// the last are bound before the whole passes it. 136 MiB stated is 72 of
-/// page cache past the margin.
+/// the last are bound before the whole passes it.
 #[test]
 fn the_handles_caches_grow_inside_the_memory_stated_together() {
-    const PAGES: usize = 72 << 20;
+    const PAGES: usize = (STATED - STATED / 20) as usize;
+    const STATED: u64 = 92 << 20;
     let mut db = Db::create(
         &scratch("handles-stated"),
         Options {
-            memory_budget: Some(136 << 20),
+            memory_budget: Some(STATED),
             seal_bytes: 256 << 20,
             scan_cache_ahead: false,
             scan_cache_copies_fit: false,

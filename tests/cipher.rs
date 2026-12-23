@@ -4253,36 +4253,249 @@ fn a_stride_build_holds_its_cache_and_not_its_partition() {
     form_build_rests("striderests", true);
 }
 
-/// A store whose cipher names no size for its cache, and whose memory is
-/// stated (`Options::memory_budget`), holds its plaintext to that less the
-/// margin, a twentieth of it and sixty-four mebibytes at least, where it is
-/// made and where it is opened; and no store is given more than it was
-/// told it may take, the least a cache has included.
+/// Memory the caller states (`Options::memory_budget`) holds all the store
+/// counts as its own together (`Db::own_bytes`), in the clear and under a
+/// cipher: the memtables, the block caches of the writer and of the callers'
+/// handles, the block tables, the kept blocks and the files' plaintext, over
+/// a store past the statement whose every scan would fill the cache. Under
+/// the cipher the plaintext gives way behind the others, so they are held at
+/// every look to what its least leaves them, and the whole is waited for.
 #[test]
-fn a_stated_memory_budget_sizes_the_plaintext_cache() {
-    for (mib, budget) in [(32u64, 32u64), (1024, 960), (10240, 9728)] {
-        let dir = common::scratch_name(&format!("stated-{mib}"));
-        let opts = || Options {
-            memory_budget: Some(mib << 20),
-            ..under(1)
+fn a_stated_memory_holds_every_owner_together() {
+    let _quiet = one_at_a_time();
+    // Three tables of four blocks, four megabytes each, and their slabs come
+    // under what the full caches leave: a table's last block passes its part.
+    const STATED: u64 = 84 << 20;
+    const KEYS: u32 = 120_000;
+    for cipher in [false, true] {
+        let what = if cipher { "cipher" } else { "clear" };
+        let dir = common::scratch_name(&format!("owners-{what}"));
+        let mut o = under(54);
+        if !cipher {
+            o.encryption = Encryption::None;
+        }
+        o.memory_budget = Some(STATED);
+        o.seal_bytes = 8 << 20;
+        let mut db = Db::create(&dir, o).unwrap();
+        let mut x = 0x0B17u64;
+        let mut value = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                    (x >> 40) as u8
+                })
+                .collect()
         };
-        let sized = |db: &Db, at: &str| {
-            common::wait_for_with(
-                || db.cipher_counts().unwrap().cache.budget == budget << 20,
-                || {
-                    format!(
-                        "{mib} MiB stated, {at}: a cache of {budget} MiB, and it has {}",
-                        db.cipher_counts().unwrap().cache.budget
-                    )
-                },
+        let key = |i: u32| format!("key-{i:08}").into_bytes();
+        for i in 0..KEYS {
+            db.append(&key(i), &value(1024));
+            if i % 1_000 == 0 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let sum = |db: &Db| db.own_bytes().iter().map(|(_, n)| n).sum::<u64>();
+        let look = |db: &Db, at: &str| {
+            let own: BTreeMap<_, _> = db.own_bytes().into_iter().collect();
+            let others = sum(db) - own["plaintext"];
+            let least = if cipher { STATED / 8 } else { 0 };
+            assert!(
+                others + least <= STATED && own["plaintext"] <= STATED,
+                "{what}, {at}: {:?} under {STATED}",
+                db.own_bytes()
             );
         };
-        let mut db = Db::create(&dir, opts()).unwrap();
-        sized(&db, "created");
-        fill(&mut db, 200);
+        let standing = db.reader().unwrap();
+        for round in 0..5 {
+            for i in (round % 3..KEYS).step_by(3) {
+                db.append(&key(i), &value(200));
+                if i % 999 < 3 {
+                    db.commit().unwrap();
+                    look(&db, "a commit");
+                }
+            }
+            db.commit().unwrap();
+            let n = db.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap();
+            assert_eq!(n, KEYS as usize);
+            look(&db, "the writer's scan");
+            for r in [&standing, &db.reader().unwrap()] {
+                let got = r.scan(b"", usize::MAX, kv(&mut |_, _| ())).unwrap();
+                assert_eq!(got, n);
+                look(&db, "a handle's scan");
+            }
+            common::wait_for("the store within what was stated", || sum(&db) <= STATED);
+        }
+        drop(standing);
         db.close().unwrap();
-        sized(&Db::open(&dir, opts()).unwrap(), "reopened");
+        let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A load that reads nothing has the whole room for its tables: the parts of
+/// a memory stated that the block caches and the memos may fill cost it no
+/// seal while nothing has filled them. Counted against the same load of a
+/// store that has neither.
+#[test]
+fn a_load_seals_no_smaller_for_the_caches_nothing_fills() {
+    let _quiet = one_at_a_time();
+    let load = |caches: bool| -> u64 {
+        let dir = common::scratch_name(&format!("unread-{caches}"));
+        let o = Options {
+            memory_budget: Some(64 << 20),
+            sync: supdb::SyncPolicy::EveryN(u32::MAX),
+            scan_block_cache: caches,
+            zpages_memo: caches,
+            encryption: Encryption::Cipher(cipher(55)),
+            ..base()
+        };
+        let mut db = Db::create(&dir, o).unwrap();
+        let mut x = 0x0B17u64;
+        let mut value = [0u8; 100];
+        for i in 0..900_000u64 {
+            for b in value.chunks_mut(4) {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                b.copy_from_slice(&((x >> 32) as u32).to_le_bytes());
+            }
+            let k = i * 2_654_435_761 % 900_000;
+            db.put(format!("key-{k:012}").as_bytes(), &value);
+            if i % 500 == 499 {
+                db.commit().unwrap();
+            }
+        }
+        let own: BTreeMap<_, _> = db.own_bytes().into_iter().collect();
+        let blocks = own["writer's blocks"] + own["handles' blocks"] + own["handles' memos"];
+        assert_eq!(blocks, 0, "nothing read: {own:?}");
+        let sealed = db.seal_waits().seal_sorts;
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        sealed
+    };
+    let (with, without) = (load(true), load(false));
+    println!("seals: {with} with the caches, {without} without");
+    assert!(
+        without >= 10,
+        "{without} seals: the memory binds the tables"
+    );
+    assert!(with <= without + without / 4, "{with} against {without}");
+}
+
+/// A settle that waits for the form files a merge's finish builds holds
+/// nothing of the files' plaintext meanwhile: the cache gives back what the
+/// builds have read, and they do not stop for it at every rest.
+#[test]
+fn a_settle_leaves_the_cache_to_the_builds_it_waits_for() {
+    let _quiet = one_at_a_time();
+    let dir = common::scratch_name("settle-builds");
+    let o = Options {
+        memory_budget: Some(16 << 20),
+        encryption: Encryption::Cipher(cipher(56)),
+        ..base()
+    };
+    let mut db = Db::create(&dir, o).unwrap();
+    let mut x = 0x0B17u64;
+    let mut value = [0u8; 100];
+    const KEYS: u64 = 150_000;
+    for i in 0..KEYS {
+        for b in value.chunks_mut(4) {
+            x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            b.copy_from_slice(&((x >> 32) as u32).to_le_bytes());
+        }
+        let k = i * 2_654_435_761 % KEYS;
+        db.put(format!("key-{k:012}").as_bytes(), &value);
+        if i % 500 == 499 {
+            db.commit().unwrap();
+        }
+    }
+    let was = db.zpage_counts().finish_starts;
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let (z, c) = (db.zpage_counts(), db.cipher_counts().unwrap().cache);
+    assert!(z.finish_starts > was, "a build for the settle to wait for");
+    assert!(
+        c.evicted_bytes > 4 * c.budget && c.fills > 0,
+        "a cache that has to give back: {c:?}"
+    );
+    // A build rests at every page: some two thousand of them waited here.
+    assert!(c.breaths < 200, "stopped for the cache: {c:?}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The memory a caller states (`Options::memory_budget`) is the plaintext
+/// cache's too, where the cipher names no size: the cache holds what the
+/// statement leaves, and less as the store's tables fill. The same store
+/// with nothing stated reads the platform, and holds every value.
+#[test]
+fn a_stated_memory_budget_holds_the_plaintext_cache() {
+    let _quiet = one_at_a_time();
+    const STATED: u64 = 24 << 20;
+    let opts = |stated: Option<u64>| Options {
+        memory_budget: stated,
+        seal_bytes: 64 << 20,
+        ..under(53)
+    };
+    let dir = common::scratch_name("stated");
+    let key = |i: u32| format!("k{i:06}").into_bytes();
+    let value = |i: u32| -> Vec<u8> {
+        let mut x = u64::from(i) + 1;
+        (0..8 << 10)
+            .map(|_| {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                (x >> 40) as u8
+            })
+            .collect()
+    };
+    let n = ((3 * STATED) >> 13) as u32;
+    {
+        let mut db = Db::create(&dir, opts(None)).unwrap();
+        for i in 0..n {
+            db.append(&key(i), &value(i));
+            if i % 64 == 63 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+    let read_all = |db: &Db| {
+        for i in 0..n {
+            let mut got = Vec::new();
+            db.read_all(&key(i), common::vf(&mut |v| got.push(v.to_vec())))
+                .unwrap();
+            assert_eq!(got, [value(i)], "key {i}");
+        }
+        db.cipher_counts().unwrap().cache
+    };
+    let db = Db::open(&dir, opts(None)).unwrap();
+    let c = read_all(&db);
+    assert!(
+        c.budget > STATED && c.held > STATED,
+        "the platform's room is past the statement: {c:?}"
+    );
+    db.close().unwrap();
+
+    let mut db = Db::open(&dir, opts(Some(STATED))).unwrap();
+    let c = read_all(&db);
+    assert!(
+        c.budget <= STATED * 7 / 8 && c.budget > STATED / 2,
+        "what {STATED} leaves: {c:?}"
+    );
+    common::wait_for("the cache within what was stated", || {
+        db.cipher_counts().unwrap().cache.held <= STATED
+    });
+    for i in 0..1000 {
+        db.append(&key(n + i), &value(i));
+    }
+    db.commit().unwrap();
+    common::wait_for("the cache gave way to the table", || {
+        let now = db.cipher_counts().unwrap().cache;
+        now.budget + (7 << 20) <= c.budget && now.held <= now.budget + (4 << 20)
+    });
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A store whose cipher names no size for its cache follows its room as
