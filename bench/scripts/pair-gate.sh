@@ -8,6 +8,7 @@
 #   sh bench/scripts/pair-gate.sh BASE
 #   sh bench/scripts/pair-gate.sh --red     # the gate held to its red input
 #   sh bench/scripts/pair-gate.sh --build-base BASE   # BASE's binary, its path printed
+#   sh bench/scripts/pair-gate.sh --build-head BASE   # the head's engine under BASE's suite
 #   sh bench/scripts/pair-gate.sh --self-test         # where the base is built, held to firing
 #
 # What it pairs, from the environment, the same for both builds:
@@ -137,6 +138,31 @@ build_base() {
   echo "$here/target-pair-base/target/release/bench"
 }
 
+# build_head BASE: the head's engine as its tree stands, edits not committed
+# included, under BASE's suite: what the duet runs against a base whose suite
+# is its own (`build_base`), so that one suite is over both engines there
+# too. Built into CARGO_TARGET_DIR; the binary's path on stdout. 2 where
+# BASE's suite does not build over the head's engine.
+build_head() {
+  into=$(mkdir -p "${CARGO_TARGET_DIR:?}" && cd "$CARGO_TARGET_DIR" && pwd -P) || return 2
+  wt=$(base_tree) || return 2
+  wt="$(dirname "$wt")/head"
+  b=$(git rev-parse --verify --quiet "$1^{commit}") || { echo "pair-gate: no commit at $1" >&2; return 2; }
+  mkdir -p "$(dirname "$wt")" && base_worktree "$wt" "$b" 0 || return 2
+  # Every file but the suite's is the head's. Its time is the copy's:
+  # cargo tells an edit by it, and takes an older file for the one it built.
+  find "$wt" -mindepth 1 -maxdepth 1 ! -name .git ! -name bench -exec rm -rf {} + || return 2
+  (
+    cd "$(git rev-parse --show-toplevel)" || exit 2
+    git ls-files -z --cached --others --exclude-standard -- . ':(exclude)bench' \
+      | xargs -0 sh -c 'for f; do [ ! -e "$f" ] || printf "%s\0" "$f"; done' sh \
+      | tar --null -T - -cf -
+  ) | tar -xmf - -C "$wt" || return 2
+  base_cargo "$wt" "$into" || return 2
+  git worktree remove --force "$wt" >/dev/null 2>&1
+  echo "$into/release/bench"
+}
+
 # base_worktree WT BASE CARRY HEAD: a worktree at BASE in WT, its `bench/`
 # HEAD's where CARRY is 1. FASTER's sources are fetched, not committed: the
 # base's build needs them where its own tree has them.
@@ -155,15 +181,21 @@ base_worktree() {
   return 0
 }
 
-# base_cargo WT: the suite in WT built, into the base's target, with
-# PAIR_CARGO's options where it is set (scripts/duet.sh).
+# base_cargo WT [TARGET]: the suite in WT built, into the base's target or
+# TARGET, with PAIR_CARGO's options where it is set (scripts/duet.sh).
 base_cargo() {
-  (cd "$1/bench" && CARGO_TARGET_DIR="$here/target-pair-base/target" cargo build --release ${PAIR_CARGO:-} --bin bench) >&2
+  (cd "$1/bench" && CARGO_TARGET_DIR="${2:-$here/target-pair-base/target}" cargo build --release ${PAIR_CARGO:-} --bin bench) >&2
 }
 
 if [ "${1:-}" = "--build-base" ]; then
   [ -n "${2:-}" ] || { echo "usage: pair-gate.sh --build-base BASE" >&2; exit 2; }
   build_base "$2"
+  exit $?
+fi
+
+if [ "${1:-}" = "--build-head" ]; then
+  [ -n "${2:-}" ] || { echo "usage: CARGO_TARGET_DIR=DIR pair-gate.sh --build-head BASE" >&2; exit 2; }
+  build_head "$2"
   exit $?
 fi
 
@@ -203,6 +235,7 @@ if [ "${1:-}" = "--self-test" ]; then
 #!/bin/sh
 [ -n "${FAKE_CARGO_FAIL:-}" ] && exit 101
 [ -e needs-new-engine ] && ! grep -q "engine head" ../src/lib.rs && { echo "error: no such API" >&2; exit 101; }
+grep -q "suite base" suite.txt && grep -q "took it out" ../src/lib.rs && { echo "error: no such API" >&2; exit 101; }
 mkdir -p "$CARGO_TARGET_DIR/release" || exit 1
 { cat ../src/lib.rs suite.txt; ls; } > "$CARGO_TARGET_DIR/release/bench"
 CARGO
@@ -211,7 +244,7 @@ CARGO
   git init -q "$R" || exit 2
   # The gate's own copy and its target are no part of either suite.
   printf 'bench/scripts/\nbench/target-pair-base/\n' > "$R/.gitignore"
-  echo "engine base" > "$R/src/lib.rs" && echo "suite base" > "$R/bench/suite.txt" && echo x > "$R/bench/only-base.txt"
+  echo "engine base" > "$R/src/lib.rs" && echo z > "$R/src/gone.rs" && echo "suite base" > "$R/bench/suite.txt" && echo x > "$R/bench/only-base.txt"
   ci base || exit 2
   A=$(git -C "$R" rev-parse HEAD)
   echo "engine head" > "$R/src/lib.rs" && echo "suite head" > "$R/bench/suite.txt" && rm "$R/bench/only-base.txt"
@@ -236,6 +269,22 @@ CARGO
     && grep -q "^differ the base's own suite" "$R/bench/target-pair-base/suite.txt" \
     && grep -q "does not build over the base's engine" "$r/err" \
     || { echo "pair-gate self-test: a suite that needs the head's engine was not the base's own, said" >&2; cat "$r/err" >&2; fails=1; }
+  # The head's engine under that suite, as the tree stands: an edit and a
+  # file of it not committed, one deleted, each file's time the copy's, and
+  # nothing of the head's suite.
+  bh() { (cd "$R" && PATH="$r/bin:$PATH" TMPDIR="$st" CARGO_TARGET_DIR="$r/duet" sh bench/scripts/pair-gate.sh --build-head "$1"); }
+  sed -i 's|^{ cat|{ ls ../src; find ../src -newer "$0" -name lib.rs; cat|' "$r/bin/cargo" || exit 2
+  echo "engine head, edited" > "$R/src/lib.rs" && touch -t 200101010000 "$R/src/lib.rs" && echo y > "$R/src/fresh.rs" && rm "$R/src/gone.rs" || exit 2
+  bin=$(bh "$A" 2>"$r/err") && [ "$bin" = "$(cd "$r/duet" && pwd -P)/release/bench" ] \
+    && grep -q "^engine head, edited$" "$bin" && grep -q "^suite base$" "$bin" && grep -q "^fresh.rs$" "$bin" \
+    && grep -q "^../src/lib.rs$" "$bin" \
+    && ! grep -q "gone.rs\|needs-new-engine" "$bin" && [ "$(git -C "$R" worktree list | wc -l)" -eq 1 ] \
+    || { echo "pair-gate self-test: the head's engine was not built as it stands under the base's suite" >&2; cat "$r/err" >&2; fails=1; }
+  # Nor does the base's suite build over the head's engine: no binary.
+  echo "engine head, took it out" > "$R/src/lib.rs" && rm -rf "$r/duet"
+  got=$(bh "$A" 2>"$r/err")
+  [ $? -eq 2 ] && [ -z "$got" ] && [ ! -e "$r/duet/release/bench" ] \
+    || { echo "pair-gate self-test: a base's suite that does not build over the head's engine gave a binary ($got)" >&2; fails=1; }
   # Neither builds: no binary and no word of a suite.
   got=$(FAKE_CARGO_FAIL=1 bb "$A" 2>"$r/err")
   [ $? -eq 2 ] && [ -z "$got" ] && [ ! -e "$R/bench/target-pair-base/suite.txt" ] \
