@@ -1457,6 +1457,12 @@ pub(super) struct Maint {
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,
+    /// The state's generation, its log's committed length and the caches'
+    /// bytes at the last look at what is resident (`trim_ask`), and whether
+    /// that look found them moved with a trim's worth resident: the clock's
+    /// to look at again (`clock_due`).
+    pub(super) trim_stands: Option<(u64, usize, usize)>,
+    pub(super) trim_clock: bool,
     /// The last quiet sweep left something a read in flight holds, and
     /// the park it asked for is a look again at the floor, no sleep
     /// (`fall_asleep`).
@@ -1735,7 +1741,7 @@ impl std::ops::Deref for Maint {
 }
 
 /// `old`, replaced in the state pointer by its caller, retired at an epoch
-/// the bump makes and freed once no reader is pinned before it.
+/// the bump makes and freed once no pin reaches it (`Pins::holds`).
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
     // SAFETY: the caller swapped it out of the state pointer and owns it.
     let old = unsafe { Box::from_raw(old) };

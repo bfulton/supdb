@@ -495,6 +495,27 @@ impl Reader {
         }
     }
 
+    /// A caller's handle's forms gone with it. Their bytes are counted over
+    /// every handle that goes, and once they are half of a trim's stride
+    /// the segment work is woken to look (`Maint::trim_ask`), where it
+    /// sleeps: what a dead thread's arena holds nothing takes again. Freed
+    /// before they are counted, and counted before the sleep is read, which
+    /// is the sleeper's order the other way about (`Maint::fall_asleep`).
+    pub(super) fn leave_forms(&self) {
+        let bytes = self.fs().cache_bytes.get();
+        if bytes == 0 {
+            return;
+        }
+        drop(std::mem::take(&mut *self.fs().tables.borrow_mut()));
+        self.set_cache_bytes(0);
+        self.shared
+            .handles_freed
+            .fetch_add(bytes, AtomicOrdering::SeqCst);
+        if self.shared.handles_freed_due(self.opts.forms_trim_bytes) {
+            self.shared.owe();
+        }
+    }
+
     /// The requests for a look the trim thread has taken up, a test's
     /// to wait on (`Db::hold_trim`).
     #[cfg(feature = "testing")]
@@ -1027,9 +1048,9 @@ impl Reader {
             return None;
         }
         // SAFETY: a canonical form is freed only with its state or, once
-        // replaced, past every reader pinned at or before the
-        // replacement, and this handle is pinned for the operation or is
-        // the writer's own, which frees nothing while it reads.
+        // replaced, past every pin older than the replacement that has no
+        // end, and this handle's is one (`reaches`, asserted by the load)
+        // or it is the writer's own, which frees nothing while it reads.
         let e = unsafe { &*e };
         // A form published past the position this read is at holds
         // writes the read must not see: the block is the reader's own to
@@ -1188,7 +1209,8 @@ impl Reader {
             return None;
         }
         // SAFETY: published into the state this handle has pinned, and a
-        // swap frees what it replaces only past every reader pinned then.
+        // swap frees what it replaces only past every pin with no end,
+        // which `_reach` makes this one.
         Some(unsafe {
             std::sync::Arc::increment_strong_count(p);
             std::sync::Arc::from_raw(p as *const Snapshot)
@@ -1256,8 +1278,8 @@ impl Reader {
         }
     }
 
-    /// The snapshots a publish replaced, freed past every
-    /// reader pinned before the swap, as the canonical forms are. Called
+    /// The snapshots a publish replaced, freed past every pin that
+    /// follows a word replaced in place, as the canonical forms are. Called
     /// by whichever handle retired one rather than by the writer alone:
     /// a store between seals never reaches the writer's sweep, and a
     /// retired snapshot holds the key bytes of everything unsealed. A
@@ -1873,7 +1895,8 @@ impl Reader {
         st.forms_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
         if !old.is_null() {
             // SAFETY: as in `canonical`; the pointee is read only to
-            // count its bytes out, and freed past every pinned reader.
+            // count its bytes out, and freed by a sweep past its retirement
+            // below.
             let old_bytes = unsafe { &*old }.bytes;
             st.forms_bytes.fetch_sub(old_bytes, AtomicOrdering::Relaxed);
             // A reader pinned before the bump may have loaded it before
@@ -2136,7 +2159,7 @@ impl Reader {
         let _reach = self.reach();
         let p = self.snap_of(st);
         // SAFETY: as in `adopt_snapshot`: published into the state this
-        // handle has pinned, and freed only past every reader pinned then.
+        // handle has pinned, and freed only past every pin with no end.
         !p.is_null() && unsafe { &*p }.frozen_copied()
     }
 

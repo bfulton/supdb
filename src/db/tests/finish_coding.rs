@@ -200,8 +200,12 @@ fn a_finish_build_that_said_it_ended_holds_the_store_under_its_count_alone() {
     let _ = std::fs::remove_dir_all(&base);
     let (store, segs) = (base.join("store"), base.join("segs"));
     std::fs::create_dir_all(&segs).unwrap();
-    let db = Db::create(&store, Options::default()).unwrap();
-    let opts = Options::default();
+    // No trim thread, which would hold the shared state too.
+    let opts = Options {
+        forms_trim_bytes: 0,
+        ..Options::default()
+    };
+    let db = Db::create(&store, opts.clone()).unwrap();
     let name = Db::seg_name(7, 7);
     let tmp = segs.join("seal-00000007.tmp");
     let mut w = PieceWriter::create(&tmp, &Db::segment_opts(&opts), 0, opts.inline_bytes).unwrap();

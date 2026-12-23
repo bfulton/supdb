@@ -479,7 +479,7 @@ compare-and-swap.
 Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
-reader is pinned before the bump. Neither side waits for the other: a pin
+pin older than the bump reaches it. Neither side waits for the other: a pin
 holds memory and nothing else, a snapshot's nothing published after it. Where
 replaced forms waiting for a pin pass a quarter of the cache's budget, the
 writer publishes no more until it goes. The one exception is a store under a

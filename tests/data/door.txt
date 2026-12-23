@@ -41,7 +41,7 @@ allow	src/db.rs	thread_majflt	1	/proc/thread-self/stat for a trace (G3: Memory)
 allow	src/db.rs	thread_runq	1	/proc/thread-self/schedstat for a trace (G3: Memory)
 allow	src/db.rs	llc_bytes	1	the last-level cache's size from /sys (G3: Memory)
 allow	src/db.rs	mallinfo2	1	dlsym of glibc's allocator count (G3: Memory)
-allow	src/db.rs	resident_beyond_use	1	/proc/self/status for the trim (G3: Memory)
+allow	src/db.rs	resident_anon	1	/proc/self/statm for the trim (G3: Memory)
 # The engine: paths that are not the store's files.
 allow	src/db.rs	Db::create	1	create_dir_all of the store's real directory, which holds the marker before any vault exists
 allow	src/db.rs	Db::checkpoint	1	the caller's destination asked whether it exists; refused under a cipher above it
@@ -52,7 +52,7 @@ allow	src/db/zfile.rs	thread_major_faults	1	getrusage (G3: Memory)
 allow	src/db/zfile.rs	read_budget	1	/proc and cgroup reads (G3: Memory)
 # Paths written outside the door's modules.
 literal	src/db.rs	llc_bytes	1	/sys/devices/system/cpu (G3: Memory)
-literal	src/db.rs	resident_beyond_use	1	/proc/self/status (G3: Memory)
+literal	src/db.rs	resident_anon	1	/proc/self/statm (G3: Memory)
 literal	src/db.rs	thread_majflt	1	/proc/thread-self/stat (G3: Memory)
 literal	src/db.rs	thread_minflt	1	/proc/thread-self/stat (G3: Memory)
 literal	src/db.rs	thread_runq	1	/proc/thread-self/schedstat (G3: Memory)

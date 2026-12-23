@@ -1426,7 +1426,9 @@ impl Reader {
     }
 
     /// Whether the handle may follow a word a publish replaces in place in
-    /// the state it holds: every load of one asserts it.
+    /// the state it holds. The loads of the scan snapshot, of a canonical
+    /// form and of a marker assert it; every other stands under a `reach`
+    /// of its own.
     pub(super) fn reaches(&self) -> bool {
         self.upto.get() == u64::MAX || self.reaching.get()
     }

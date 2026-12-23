@@ -145,7 +145,7 @@ impl Reader {
             return complete.then(|| self.fs().clean.clone());
         }
         // SAFETY: loaded under the look's pin, and a form replaced in its
-        // slot is freed only past every reader pinned then.
+        // slot is freed only past every pin with no end, as the look's is.
         let e = unsafe { &*e };
         (e.at <= bound && !matches!(*e.form, Cached::Wide(_))).then(|| e.form.clone())
     }
@@ -890,8 +890,9 @@ impl Reader {
                 if ptr.is_null() {
                     "null"
                 } else {
-                    // SAFETY: this handle is pinned, and a form retired
-                    // from a slot is freed only past every pin.
+                    // SAFETY: this handle is pinned with no end (`reach`),
+                    // and a form retired from a slot is freed only past
+                    // every such pin.
                     match &*unsafe { &*ptr }.form {
                         Cached::Clean => "clean",
                         Cached::Sparse(_) => "sparse",
@@ -1473,8 +1474,8 @@ impl Reader {
         let _reach = self.reach();
         let sp = self.snap_of(st);
         if !sp.is_null() && seen.snaps.insert(sp as usize) {
-            // SAFETY: published into the state, which this read holds,
-            // and freed only past every pinned reader.
+            // SAFETY: published into the state, which this read holds
+            // with no end (`reach`), and freed only past every such pin.
             unsafe { &*sp }.census(&mut seen, &mut snaps[1]);
         }
         // The published forms: those a table shares, and those only the
@@ -1502,8 +1503,7 @@ impl Reader {
         let (mut retf_n, mut retf_shared) = (0u64, 0u64);
         self.shared.retired_forms.census(|rf| {
             retf_n += 1;
-            // SAFETY: held by the list until a sweep past every pinned
-            // reader drops it.
+            // SAFETY: held by the list until a sweep drops it.
             let cf = unsafe { &*rf.0 };
             if seen.forms.insert(std::sync::Arc::as_ptr(&cf.form) as usize) {
                 retf.add(&cf.form);

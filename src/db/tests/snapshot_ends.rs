@@ -519,7 +519,8 @@ fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
             "ends-trim",
             Options {
                 forms_trim_bytes: stride,
-                ..Options::default()
+                // No segment work's thread, whose own look would ask.
+                ..inline()
             },
         );
         fill(&mut db, 1);
@@ -1385,15 +1386,15 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
     drop(c);
     assert_eq!(waits(&sh), [0; 5]);
     assert_eq!(kept(), 0);
-    db.put(&5u32.to_be_bytes(), &[12; 100]);
-    db.commit().unwrap();
-    db.put(&5u32.to_be_bytes(), &[11; 100]);
-    db.commit().unwrap();
+    // A handle's claim publishes what was owed, with no write between.
+    let last = db.reader().unwrap();
     assert!(
         standing(&db) > stood / 2,
         "published again: {}",
         standing(&db)
     );
+    sees(&last, 11);
+    drop(last);
     sees(&o, 11);
     drop((r, o, s));
     drop(db);

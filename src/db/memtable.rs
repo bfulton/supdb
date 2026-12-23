@@ -675,7 +675,8 @@ pub(super) struct MemTable {
     pub(super) marks: [CommitMark; 2],
     pub(super) mark: AtomicU64,
     /// Indexes a rebuild replaced, each with the epoch it was retired at,
-    /// freed once no reader is pinned before that epoch. Writer-only.
+    /// freed once no pin older than that epoch reaches the table
+    /// (`Readers::oldest_reaching`). Writer-only.
     pub(super) retired: WriterOnly<Vec<(u64, Box<Index>)>>,
     /// Every write, in order: the entry's number, with the high bit set
     /// when the write made the entry. What a handle reads to learn the
@@ -3370,8 +3371,8 @@ impl<T> Drop for Slab<T> {
 
 /// A store's reader table as its cache of plaintext asks of it
 /// (`pager::Grace`): the cache marks what it means to give back, moves the
-/// epoch on, and gives back once no reader is pinned before the move --
-/// the rule a retired state is freed by. Weak, since the cache is held by
+/// epoch on, and gives back once no reader is pinned before the move,
+/// whatever end its pin has. Weak, since the cache is held by
 /// the segments the shared state holds.
 #[cfg(feature = "cipher")]
 pub(super) struct PagerGrace(pub(super) std::sync::Weak<Shared>);
@@ -3392,7 +3393,7 @@ impl pager::Grace for PagerGrace {
 /// life and pins by storing the epoch it observed there; the writer
 /// bumps the epoch when it publishes a structure that replaces another,
 /// tags the replaced one with the new epoch, and frees it once no slot
-/// holds an older epoch, so a reader that pinned before the publish keeps
+/// holds an older epoch with an end that reaches it, so a reader that pinned before the publish keeps
 /// what it may still be walking. Readers store and the writer scans;
 /// neither locks, and neither ever waits for the other -- a reader that
 /// holds a pin only holds memory.

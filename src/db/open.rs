@@ -480,6 +480,9 @@ impl Db {
                 layout,
             };
             let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
+            let trim_most = platform
+                .budget(&opts)
+                .map_or(0, |b| (b.limit / 16) as usize);
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -701,6 +704,7 @@ impl Db {
                 frozen_bytes,
                 seal_div: Db::seal_div_of(&opts),
                 auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
+                trim_most,
                 tables_bytes: Default::default(),
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
@@ -727,11 +731,16 @@ impl Db {
                 kept_hold: std::sync::atomic::AtomicU8::new(0),
                 kept_holding: std::sync::atomic::AtomicU8::new(0),
                 trim_wanted: std::sync::atomic::AtomicBool::new(false),
-                trim_floor: AtomicUsize::new(0),
+                trim: std::sync::Mutex::new(Trim {
+                    least: trim_most / 4,
+                    ..Trim::default()
+                }),
                 trims: AtomicU64::new(0),
                 room_trim_asks: AtomicU64::new(0),
                 trim_returned: AtomicU64::new(0),
                 trim_for_room: std::sync::atomic::AtomicBool::new(false),
+                trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
+                handles_freed: AtomicUsize::new(0),
                 trim_looks: AtomicU64::new(0),
                 trim_ns: AtomicU64::new(0),
                 fit_swept: AtomicUsize::new(0),
@@ -836,6 +845,7 @@ impl Db {
             // the `Db` it returns.
             let wkey = unsafe { WriterKey::new() };
             let direct_inline = Db::direct_inline_of(&r.opts);
+            let trim_at_close = TrimAtClose(r.opts.forms_trim_bytes);
             let mut db = Db {
                 dir_held: vault::hold_dir(dir)?,
                 r,
@@ -858,6 +868,7 @@ impl Db {
                     ..Undo::default()
                 },
                 run_seed: None,
+                _trim_at_close: trim_at_close,
                 direct: None,
                 mem_handed: None,
                 read_mode: (0, 0, true),
@@ -2536,6 +2547,9 @@ impl Db {
             layout,
         };
         let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
+        let trim_most = platform
+            .budget(&opts)
+            .map_or(0, |b| (b.limit / 16) as usize);
         let shared = std::sync::Arc::new(Shared {
             state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -2759,6 +2773,7 @@ impl Db {
             frozen_bytes,
             seal_div: Db::seal_div_of(&opts),
             auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
+            trim_most,
             tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
@@ -2785,11 +2800,16 @@ impl Db {
             kept_hold: std::sync::atomic::AtomicU8::new(0),
             kept_holding: std::sync::atomic::AtomicU8::new(0),
             trim_wanted: std::sync::atomic::AtomicBool::new(false),
-            trim_floor: AtomicUsize::new(0),
+            trim: std::sync::Mutex::new(Trim {
+                least: trim_most / 4,
+                ..Trim::default()
+            }),
             trims: AtomicU64::new(0),
             room_trim_asks: AtomicU64::new(0),
             trim_returned: AtomicU64::new(0),
             trim_for_room: std::sync::atomic::AtomicBool::new(false),
+            trim_for_quiet: std::sync::atomic::AtomicBool::new(false),
+            handles_freed: AtomicUsize::new(0),
             trim_looks: AtomicU64::new(0),
             trim_ns: AtomicU64::new(0),
             fit_swept: AtomicUsize::new(0),
@@ -2889,6 +2909,7 @@ impl Db {
             needs_log,
         )?));
         let direct_inline = Db::direct_inline_of(&r.opts);
+        let trim_at_close = TrimAtClose(r.opts.forms_trim_bytes);
         let mut db = Db {
             dir_held: vault::hold_dir(dir)?,
             r,
@@ -2911,6 +2932,7 @@ impl Db {
                 ..Undo::default()
             },
             run_seed: None,
+            _trim_at_close: trim_at_close,
             direct: None,
             mem_handed: None,
             read_mode: (0, 0, true),

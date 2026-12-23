@@ -4509,6 +4509,58 @@ impl Maint {
             .store(short, AtomicOrdering::Release);
     }
 
+    /// Once a second (`second_look`), whether what is resident beyond the
+    /// allocator's use may have come to a stride past what the last trim
+    /// left (`Trim::worth`): one read of the kernel's and no lock of the
+    /// allocator's, and only where it says so the trim thread, started by
+    /// the first such look, walks the allocator to know. A store that stood
+    /// since the look before, with no commit and no cache grown or shrunk,
+    /// has nothing about to take the memory again (`TrimFor::Quiet`), and
+    /// the loop does not sleep for good before one look has found it so
+    /// (`clock_due`).
+    pub(super) fn trim_ask(&mut self, now: std::time::Instant) {
+        let stride = self.opts.forms_trim_bytes;
+        if stride == 0 {
+            return;
+        }
+        // Taken before the look, so that a handle that goes meanwhile is
+        // counted toward the next.
+        let left = self.shared.handles_freed.swap(0, AtomicOrdering::SeqCst);
+        let Some(anon) = heap::resident_anon() else {
+            return;
+        };
+        let cached = self.shared.cached_bytes();
+        let stands = {
+            let _op = self.op();
+            (self.state().gen, self.mem().committed_log(), cached)
+        };
+        let stood = self.trim_stands.replace(stands) == Some(stands) && left == 0;
+        let of = if stood {
+            TrimFor::Quiet
+        } else {
+            TrimFor::Stride
+        };
+        let trim = {
+            let mut trim = self.shared.trim.lock().unwrap_or_else(|e| e.into_inner());
+            trim.saw(anon);
+            *trim
+        };
+        self.trim_clock = !stood && trim.could(anon, stride);
+        if !trim.worth(anon, cached, stride, of, now) {
+            return;
+        }
+        start_trimmer(&self.shared, &self.opts);
+        if of == TrimFor::Quiet {
+            self.shared
+                .trim_for_quiet
+                .store(true, AtomicOrdering::Release);
+        }
+        self.shared.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = self.shared.trim_thread.get() {
+            t.unpark();
+        }
+    }
+
     /// The budget the model prices against: the seam's where a test has set
     /// one, else the platform's (`zfile::read_budget`), else none.
     pub(super) fn z_budget(&self) -> Option<u64> {
