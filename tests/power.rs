@@ -3148,10 +3148,8 @@ fn a_log_of_several_files_is_asked_back_from_its_last_sync() {
             assert_eq!(still, [], "{tag}: read as the device holds it");
             let asks = asked(&s.trail().split_off(from), "wal-");
             parts += usize::from(asks.iter().any(|&(_, at, _)| at > 4096));
-            for i in 0..=synced_at.map_or(0, |n| n) {
-                if synced_at.is_some() {
-                    assert_eq!(read_vec(&db, &k(i)), [[i as u8; 700]], "{tag}: {i}");
-                }
+            for i in 0..synced_at.map_or(0, |n| n + 1) {
+                assert_eq!(read_vec(&db, &k(i)), [[i as u8; 700]], "{tag}: {i}");
             }
             drop(db);
             drop(s);
@@ -3180,7 +3178,7 @@ fn commits_synced_behind_frames_only_a_slot_covers_stand_past_a_cut() {
                 let tag = format!("{form} {kind} seal {seal} {size}");
                 let d = scratch("behind-slot");
                 let opts = Options {
-                    sync: sync.clone(),
+                    sync,
                     direct_ingest: runs,
                     direct_puts: runs,
                     seal_bytes: 4 << 20,
