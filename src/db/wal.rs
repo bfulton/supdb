@@ -3444,7 +3444,7 @@ impl Wal {
             Err(e) => return Err(e),
         };
         let len = file.len()?;
-        let mut first = [0; WAL_SEALED_LEN + WAL_PAGE_HEAD];
+        let mut first = [0; WAL_PAGE as usize];
         let n = len.min(first.len() as u64) as usize;
         file.read_exact_at(&mut first[..n], 0)?;
         let first = &first[..n];
