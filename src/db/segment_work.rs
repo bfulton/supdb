@@ -418,12 +418,26 @@ pub(super) fn zbuild_hold_wait(
     bit: u8,
     life: Option<&Life>,
 ) -> bool {
+    zbuild_hold_wait_unless(hold, bit, life, None)
+}
+
+/// `zbuild_hold_wait`, which a build cancelled under the hold leaves: it
+/// ends at its first look at the flag, and one parked beyond its cancel
+/// kept a test from holding the build after it.
+pub(super) fn zbuild_hold_wait_unless(
+    hold: &std::sync::atomic::AtomicU8,
+    bit: u8,
+    life: Option<&Life>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
     if hold.load(AtomicOrdering::Acquire) & bit == 0 {
         return false;
     }
     hold.fetch_or(bit << ZHOLD_WAITING, AtomicOrdering::AcqRel);
     let mut died = false;
-    while hold.load(AtomicOrdering::Acquire) & bit != 0 {
+    while hold.load(AtomicOrdering::Acquire) & bit != 0
+        && !cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire))
+    {
         if life.is_some_and(Life::dead) {
             died = true;
             break;

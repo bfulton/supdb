@@ -8815,6 +8815,159 @@ fn auto_returns_to_raw_when_the_limit_is_lifted_and_gives_the_disk_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A merge builds its outputs' form files at their finish while the form
+/// serves (`Options::zpages_build_at_finish`), and none once the form is
+/// left: nothing would read them, and a build at a finish drops the
+/// output's records from the cache the raw reads are served from.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_merge_after_the_form_is_left_builds_no_form_file() {
+    let (dir, mut db, mut model, inject, r, _keys, _) =
+        compact_store_with("auto-left-merges", 1 << 19, |o| o.zpages_land_pct = 50);
+    rewrite_every_key(&mut db, &mut model, "served");
+    jobs_ended(&db);
+    let c = db.zpage_counts();
+    assert!(
+        c.finish_builds >= 1,
+        "built at the finish while the form serves: {c:?}"
+    );
+    inject.set_budget(1 << 40);
+    inject.set_refault_rate(0.0);
+    wait_secs(&db, 100, 1);
+    let left = db.zpage_counts();
+    assert_eq!(
+        (left.sel_exit_e1, left.phase, left.gate),
+        (1, 0, 0),
+        "{left:?}"
+    );
+    // In the retention, and past it.
+    for tag in ["kept", "retired"] {
+        rewrite_every_key(&mut db, &mut model, tag);
+        jobs_ended(&db);
+        let c = db.zpage_counts();
+        assert_eq!(
+            (c.finish_builds, c.finish_live, c.builds),
+            (left.finish_builds, 0, left.builds),
+            "{tag}: {c:?}"
+        );
+        assert!(form_files(&dir).is_empty(), "{tag}: {:?}", form_files(&dir));
+        wait_secs(&db, 700, 10);
+    }
+    assert_eq!(db.zpage_counts().sel_retired, 1);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store whose every partition's first build failed installs the form
+/// once the retries have built the files: a partition served by its file
+/// is part of the coverage whatever its first build came to.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_whose_first_builds_all_failed_installs_once_the_retries_land() {
+    let (dir, db, model, inject) = auto_store_with(
+        "auto-all-failed",
+        1 << 20,
+        1_000_000.0,
+        FAULT_1MS,
+        |o| o.zpages_retry_ms = 200,
+        |_| {},
+    );
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    let first = |c: &supdb::db::ZCounts| c.build_failed - c.build_retries;
+    // Every build fails until each partition's first has.
+    common::wait_for_with(
+        || {
+            let c = db.zpage_counts();
+            if first(&c) >= c.partitions {
+                return true;
+            }
+            db.fail_next_zpage_build();
+            reads(&r, &keys, &inject, 640, &mut at, 1);
+            close_window(&db, &r, &keys[0]);
+            false
+        },
+        || {
+            format!(
+                "every partition's first build failed: {:?}",
+                db.zpage_counts()
+            )
+        },
+    );
+    let c = db.zpage_counts();
+    assert_eq!((c.sel_installs, c.form_files, c.phase), (0, 0, 2), "{c:?}");
+    common::wait_for_with(
+        || {
+            reads(&r, &keys, &inject, 640, &mut at, 1);
+            close_window(&db, &r, &keys[0]);
+            db.zpage_counts().phase == 3
+        },
+        || format!("COMPACT: {:?}", db.zpage_counts()),
+    );
+    let c = db.zpage_counts();
+    assert_eq!((c.sel_installs, c.gate), (1, 2), "{c:?}");
+    check(&r, &model, &keys, "served past the failures");
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The builds a merge cancels by taking their partitions count against the
+/// budget of wasted builds (`zselect::BUDGET_SUPERSEDED`): past it,
+/// building is held off for a dwell.
+#[cfg(target_os = "linux")]
+#[test]
+fn builds_cancelled_by_the_merges_that_take_their_partitions_suspend_building() {
+    let (dir, mut db, model, inject) = blocked_store("auto-cancels-suspend");
+    let keys: Vec<Vec<u8>> = model.into_keys().collect();
+    // Every build held at its start: only a cancel ends one.
+    db.hold_zpage_build(true);
+    let r = db.reader().unwrap();
+    let mut at = 0usize;
+    let mut rng = Rng(0x5D1);
+    for round in 0..5 {
+        let c = db.zpage_counts();
+        assert_eq!((c.build_cancelled, c.sel_suspended), (round, 0), "{c:?}");
+        common::wait_for_with(
+            || {
+                reads(&r, &keys, &inject, 640, &mut at, 1);
+                close_window(&db, &r, &keys[0]);
+                db.zpage_build_held()
+            },
+            || format!("round {round}: a build held: {:?}", db.zpage_counts()),
+        );
+        // Every partition rewritten, the one under the build among them.
+        for _ in 0..2 {
+            for (i, k) in keys.iter().enumerate() {
+                db.put(k, &suite_value(&mut rng));
+                if i % 500 == 499 {
+                    db.commit().unwrap();
+                }
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        common::wait_past("the cancelled build taken in", round, || {
+            wait_steps(&db, 1);
+            db.zpage_counts().build_cancelled
+        });
+    }
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.sel_suspended, c.sel_cancelled, c.builds),
+        (1, 1, 0),
+        "{c:?}"
+    );
+    db.hold_zpage_build(false);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A workload that fits the cache in the raw form faults nothing however
 /// large the store is: the model says blocked, the census says no, and the
 /// rung stays SUSPECT with nothing built.
@@ -21620,6 +21773,62 @@ fn the_controller_converts_a_partition_between_the_block_and_the_stride_forms() 
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The hot-raw policy leaves a partition whose conversion is being built
+/// (`Maint::z_builder_holds`): released under the build, the conversion's
+/// file came into a cell the policy had emptied, on a partition marked
+/// served raw, and outlived the form.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_hot_raw_policy_leaves_a_partition_its_conversion_is_being_built_for() {
+    let (dir, db, model, inject, _keys) =
+        convert_store_with("auto-convert-hot", ZStride::Chosen, true, |o| {
+            o.zpages_hot_raw = true;
+            o.zpages_hot_raw_slack = true;
+            o.zpages_hot_raw_beside_stride = true;
+            o.zpages_hot_fill = false;
+            o.zpages_hold_build = false;
+        });
+    let sec = std::time::Duration::from_secs(1);
+    let hot = keys_of_partition(&db, &model, 2);
+    let total = db.zpage_counts().file_bytes;
+    db.hold_zpage_build(true);
+    inject.set_budget(total * 100);
+    let starts = db.zpage_counts().build_starts;
+    read_round(&db, &hot, 300_000);
+    convert_look(&db, sec);
+    assert!(
+        tick_until(&db, 20, |c| c.build_starts > starts),
+        "the conversion started: {:?}",
+        db.zpage_counts()
+    );
+    let c0 = db.zpage_counts();
+    assert_eq!((c0.hot_raw, c0.stride_converts), (0, 0), "{c0:?}");
+    // Its records in the cache and room for it raw: all the policy asks.
+    inject.set_slack(total * 100);
+    partitions_cached(&dir, false);
+    for _ in 0..25 {
+        read_round(&db, &hot, 20_000);
+        hot_look(&db, std::time::Duration::from_millis(200));
+    }
+    let c = db.zpage_counts();
+    assert!(c.hot_looks >= c0.hot_looks + 25, "{c:?}");
+    assert_eq!(c.hot_raw, 0, "the partition under conversion left: {c:?}");
+    db.hold_zpage_build(false);
+    assert!(
+        tick_until_built(&db, |c| c.stride_converts >= 1),
+        "converted: {:?}",
+        db.zpage_counts()
+    );
+    let c = db.zpage_counts();
+    assert_eq!(
+        (c.stride_files, c.form_files, c.recode_failed),
+        (1, c.partitions, 0),
+        "swapped into a cell its old file served from: {c:?}"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A partition built in the stride form goes out of it by a build, and

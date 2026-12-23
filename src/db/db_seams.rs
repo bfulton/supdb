@@ -2959,7 +2959,7 @@ impl Db {
                 side.flat_slack = true;
                 side.cursor_view = true;
                 side.group_ahead = true;
-                let installed = seg.z.install(side);
+                let installed = seg.z_install(side);
                 if installed {
                     zfile::ZEvents::add(&ev.attached, 1);
                     if lines.drop_raw {
@@ -3072,7 +3072,7 @@ impl Db {
                         side.flat_slack = true;
                         side.cursor_view = true;
                         side.group_ahead = true;
-                        if seg.z.install(side) {
+                        if seg.z_install(side) {
                             ev.built(&b);
                             zfile::ZEvents::add(&ev.attached, 1);
                             if z_drop_now(&self.opts, &self.shared) {

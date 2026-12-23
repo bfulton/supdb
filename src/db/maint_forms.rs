@@ -1159,6 +1159,7 @@ impl Maint {
                         && !self.in_flight_input(&s.name)
                         && !self.z_finishing(&s.name)
                         && !self.z_ahead_holds(&s.name)
+                        && !self.z_builder_holds(&s.name)
                 })
                 // A stride file is a served row like a block file's, its
                 // reads counted as the groups a block file would have
@@ -4003,8 +4004,21 @@ impl Maint {
         if !self.opts.zpages_build_at_finish() || !self.z_auto || self.opts.zpages_land_pct == 0 {
             return None;
         }
+        // Before the first install, where the raw size says a build is due
+        // (`z_land_look`, which looks no further than that install). From
+        // then on, while the form serves or is being built or tried: once
+        // it is left, nothing would read an output's file, and its build
+        // would drop the records that are read.
         let installed = self.zsel.counts().installs > 0;
-        if !(installed || self.z_past_budget || self.z_land_due) {
+        let due = if installed {
+            matches!(
+                self.zsel.phase(),
+                zselect::Phase::Building | zselect::Phase::Compact | zselect::Phase::Trial
+            )
+        } else {
+            self.z_past_budget || self.z_land_due
+        };
+        if !due {
             return None;
         }
         let past = installed || self.z_land_past;
@@ -5104,6 +5118,7 @@ impl Maint {
         plan.inject = self.opts.inject().cloned();
         let fail = shared.fail_zbuild.swap(false, AtomicOrdering::AcqRel);
         let hold = shared.zbuild_hold.clone();
+        let cancelled = cancel.clone();
         let wake = self.wake.clone();
         // Counted started before the thread exists: counted after the
         // spawn, a wait for every build to be collected returned between
@@ -5141,7 +5156,8 @@ impl Maint {
                 .z
                 .build_cpu_idle
                 .store(u64::from(cpu_class_idle()), AtomicOrdering::Relaxed);
-            if zbuild_hold_wait(&hold, ZHOLD_START, Some(&io_ev.life)) {
+            let go = Some(&*cancelled);
+            if zbuild_hold_wait_unless(&hold, ZHOLD_START, Some(&io_ev.life), go) {
                 Ok(zfile::Outcome::Cancelled)
             } else if fail {
                 Err(err("the form file's build was made to fail"))
@@ -5463,7 +5479,7 @@ impl Maint {
                             side.flat_slack = true;
                             side.cursor_view = true;
                             side.group_ahead = true;
-                            if target.z.install(side) {
+                            if target.z_install(side) {
                                 ev.built(&built);
                                 zfile::ZEvents::add(&ev.attached, 1);
                                 self.z_report.installed += 1;
@@ -5503,7 +5519,17 @@ impl Maint {
                     let _ = vault::remove_file(&out);
                 }
             }
-            Ok(zfile::Outcome::Cancelled) => zfile::ZEvents::add(&ev.build_cancelled, 1),
+            Ok(zfile::Outcome::Cancelled) => {
+                zfile::ZEvents::add(&ev.build_cancelled, 1);
+                // By the merge that took its partition (`z_cancel_inputs`),
+                // and not by a decision that wants no build: a build
+                // wasted, as one that ended past the landing is. One ahead
+                // that nothing waited for was no purchase of the
+                // controller's.
+                if live.is_none() && (!dormant || self.z_want_build) {
+                    self.z_report.superseded += 1;
+                }
+            }
             // The answer to a conversion's ask alone (`StrideAsk::Only`):
             // the reason is noted above, and the form the partition has
             // serves on.
