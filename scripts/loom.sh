@@ -252,12 +252,12 @@ EOF
 
 red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
   "Causality violation" <<'EOF'
-        if v & 1 == 0 {
-            if lock
+        if v & 1 == 0
+            && lock
                 .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
 =>
-        if v & 1 == 0 || v & 1 == 1 {
-            if lock
+        if (v & 1 == 0 || v & 1 == 1)
+            && lock
                 .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
 EOF
 
