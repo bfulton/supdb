@@ -524,7 +524,7 @@ pub(crate) struct One {
     /// A test's: what the next asks for the data file's room answer, the
     /// first ask the first, each once the room it asked for is the file's,
     /// as ext4 leaves a file it refuses.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     refused_asks: Mutex<std::collections::VecDeque<libc::c_int>>,
     /// A test's: run inside a file's sync, after the sync has read how
     /// many writes the file has had and before it returns, which is where
@@ -642,7 +642,7 @@ impl One {
             no_room: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             tight: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             refused_asks: Default::default(),
             #[cfg(test)]
             mid_sync: Mutex::new(None),
@@ -2371,6 +2371,7 @@ mod tests {
     }
 
     /// The data file's length on the filesystem.
+    #[cfg(target_os = "linux")]
     fn on_disk(d: &Path) -> u64 {
         std::fs::metadata(d.join(NAME)).unwrap().len()
     }

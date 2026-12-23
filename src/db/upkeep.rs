@@ -555,7 +555,7 @@ mod copy_build_tests {
     /// feed one: an entry opened at a key, its values pushed, and closed at
     /// the next key or the end.
     fn build(entries: &[(&[u8], &[&[u8]])], packed: bool) -> CachedBlock {
-        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed);
+        let mut b = CopyBuild::new(super::KeySeq(7), (64, 256, 8), packed, usize::MAX);
         let mut open = false;
         for (k, vals) in entries {
             if open {
@@ -570,7 +570,7 @@ mod copy_build_tests {
         if open {
             b.end();
         }
-        b.finish()
+        b.finish().expect("no bound to pass")
     }
 
     /// What a copy holds, read through the accessors either shape answers.
@@ -732,10 +732,10 @@ mod pace_runs_tests {
     }
 }
 /// The steps a pass on the upkeep thread reads and settles in where it
-/// yields (`Options::upkeep_yields`): entries of the live log a step, and
-/// writes of the frozen tables' carried tails a step. A step is what a
-/// writer waits for, read at about a tenth of a microsecond an entry and
-/// settled at half to one and a half a write: a few milliseconds here.
+/// yields (`Options::upkeep_yields`): entries of the live log a step, or
+/// writes of the frozen tables' carried tails, which come first. A step is
+/// what a writer waits for, read at about a tenth of a microsecond an entry
+/// and settled at half to one and a half a write: a few milliseconds here.
 pub(super) const UPKEEP_YIELD_ENTRIES: usize = 2048;
 pub(super) const UPKEEP_YIELD_WRITES: usize = 2048;
 
@@ -1208,6 +1208,7 @@ impl Reader {
         // times in one burst.
         let mut whole = true;
         if ran {
+            Reader::upkeep_held(&self.shared, 8);
             self.log_bound.set(to.log);
             self.len_bound.set(to.len);
             self.wm.set(to.wm);
@@ -1224,6 +1225,13 @@ impl Reader {
             // give up here, before the upkeep goes back to the writer.
             self.abandon_forms();
             whole = !self.fs().log_short.replace(false);
+            // What a cut left of the frozen tables' tails is owed by the
+            // next read of the log, whoever makes it, the live table
+            // written or not: read as of no state, it carries the tables to
+            // its own (`rebase_tables`) and says that it moved.
+            if !self.fs().pending_frozen.borrow().is_empty() {
+                self.fs().log_gen.set(u64::MAX);
+            }
             self.fs().pass_batch.set(0);
             self.sweep_retired_forms();
         }
@@ -1336,20 +1344,17 @@ impl Db {
         let mut r = self.understudy();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let flag = stop.clone();
-        let live = self.shared.life.job();
-        let spawned = std::thread::Builder::new()
-            .name("supdb-upkeep".into())
-            .spawn(move || {
-                let _live = live.on_thread();
-                #[cfg(feature = "testing")]
-                ON_UPKEEP.with(|t| t.set(true));
-                r.keep_upkeep(&flag);
-                // Ended by the tests' crash: nothing of the understudy's
-                // freed, as nothing of the store's is.
-                if r.shared.life.dead() {
-                    std::mem::forget(r);
-                }
-            });
+        let builder = thread_named("supdb-upkeep");
+        let spawned = self.shared.life.thread(builder, move || {
+            #[cfg(feature = "testing")]
+            ON_UPKEEP.with(|t| t.set(true));
+            r.keep_upkeep(&flag);
+            // Ended by the tests' crash: nothing of the understudy's
+            // freed, as nothing of the store's is.
+            if r.shared.life.dead() {
+                std::mem::forget(r);
+            }
+        });
         if let Ok(handle) = spawned {
             self.upkeeper = Some(Upkeeper {
                 handle: Some(handle),
@@ -1812,7 +1817,7 @@ impl Db {
     /// drop: a pass's panic is answered and not raised, since what the
     /// drop has yet to join would run on past it.
     pub(super) fn stop_upkeep(&mut self) -> Option<ThreadPanic> {
-        let unwound = if self.fs_home() {
+        let mut unwound = if self.fs_home() {
             None
         } else {
             self.bring_fs_home()
@@ -1821,7 +1826,8 @@ impl Db {
             u.stop.store(UPKEEP_STOP, AtomicOrdering::SeqCst);
             self.shared.upkeep.wake();
             if let Some(h) = u.handle.take() {
-                let _ = h.join();
+                // And a panic outside a pass, at the thread's own end.
+                unwound = unwound.or(h.join().err());
             }
         }
         unwound
@@ -2227,6 +2233,15 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_upkeep_pinned(&self, on: bool) {
         Db::set_hold_bit(&self.shared.upkeep_hold_at, 2, on);
+    }
+
+    /// A test's: while `on`, the upkeep thread waits inside each pass that
+    /// is of the live table until the writer asks for its upkeep back: the
+    /// pass then runs with the writer wanting it from its first step.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_upkeep_unwanted(&self, on: bool) {
+        Db::set_hold_bit(&self.shared.upkeep_hold_at, 8, on);
     }
 
     /// A test's: while `on`, the upkeep thread waits inside a settle's
