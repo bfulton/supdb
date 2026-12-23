@@ -117,12 +117,19 @@ Under `SyncPolicy::Always` a handle reads a batch only once its sync has
 returned. Under the other policies it reads a batch from its commit, before
 the batch is durable.
 
+An experiment, which no documented option opens, lets handles
+write the live table beside the writer (`Reader::put`). There each write is
+read as it lands and is part of no batch: neither the levels above nor
+`rollback` hold.
+
 **Limits.** A key is at most 65,535 bytes (`MAX_KEY_LEN`), and a value is a
 little under 4 GiB (`MAX_VALUE_LEN`); a longer one is refused at the write.
 One segment's index records are bounded at 4 GiB (`flatindex::MAX_RECS`),
-and a merge cuts its output below that. The store as a whole has no fixed
-size limit: it grows by adding partitions. The browser's reader refuses an
-object of 4 GiB or more.
+and seals and merges cut their output below that. A batch is one memtable,
+of at most 4 GiB of keys, 16 GiB of values and 2^28 writes, or a run of
+ordered ingest of at most 4 GiB; a larger one is refused. The store as a
+whole has no fixed size limit: it grows by adding partitions. The browser's
+reader refuses an object of 4 GiB or more.
 
 **Platforms.** The engine runs on little-endian Unix. The checks run it on
 Linux on x86-64 and arm64, and on macOS on arm64. Choosing a layout at run
@@ -212,9 +219,7 @@ publishing can carry copies of its small regions near the front
 ## Writing
 
 A commit does the least a durable commit can, an append and one sync.
-Making the data fast to read is done afterwards on other threads. The cost
-is read work on recent data, which is in memory tables and overlapping
-level-0 files until a merge has placed it.
+The rest is done afterwards, on other threads.
 
 A commit appends its batch to the log as frames, ends it with a commit
 frame, and, where the policy syncs, makes one `fdatasync`. Each record takes
@@ -248,8 +253,7 @@ store's greatest key with an inline value. They are already in their final
 order, so a commit appends them to a segment open for append and syncs that
 file, and the log is not written. The keys wait in an ordered table in
 memory for reads and scans. When the run closes, its file joins level 0 as
-it is. The store detects such keys itself. Other engines call this direct or
-bulk ingestion; here each commit of it is durable on its own.
+it is.
 
 Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
@@ -262,7 +266,7 @@ level-0 pieces, and the partitions under them, into new partitions cut to a
 target size (`Options::partition_bytes`, 64 MiB). A partition's boundary is
 a **fence**, a short prefix of the first key above it. The published version
 holds the fences in one array, so finding the one partition a key can be in
-is a search of memory already in cache, and no file is probed in vain.
+is a search of memory.
 
 A partition's range is due for a merge when `Options::l0_trigger` (4) pieces
 lie over it. A merge takes ranges that are due, up to 64 MiB of partitions
@@ -276,10 +280,10 @@ cache line. Partitions carry no filter: any structure that is consulted on
 every lookup and grows with the number of keys pays a miss of its own, and
 the fences have already said which file to read.
 
-Where pieces lie wholly above their partition's last key, as an ascending
-load's do, they become partitions by rename. This is **promotion**, the
-trivial move of other LSM-trees. A piece holding a key whose last write is a
-delete is not promoted, since every record of a partition holds a value.
+Where pieces lie wholly above their partition's last key, they become
+partitions by rename. This is **promotion**. A piece holding a key whose
+last write is a delete is not promoted, since every record of a partition
+holds a value.
 
 A delete writes a tombstone, and so does a `put`, whose value lies above it.
 A read starts at the newest source with a tombstone for its key. A merge
@@ -484,9 +488,10 @@ The pin and the publisher's sweep are each a store and then a load of the
 other side's word, the store-buffering shape, ordered by sequentially
 consistent accesses. The engine's own code for the pins, the publish and a
 shared table's stripes is written against `src/sync.rs`, which under
-`cfg(loom)` is the atomics of [loom](https://github.com/tokio-rs/loom), a
-model checker, and the models in `src/db/loom_models.rs` explore every
-interleaving their bounds admit (`sh scripts/check.sh loom`).
+`cfg(loom)` is the atomics of the model checker
+[loom](https://github.com/tokio-rs/loom), and the models in
+`src/db/loom_models.rs` explore every interleaving their bounds admit (`sh
+scripts/check.sh loom`).
 
 The threads of a store:
 

@@ -850,7 +850,9 @@ impl Reader {
     }
 
     /// What this handle's reads see of the writer's work; `Latest` to
-    /// begin with. Setting it releases a snapshot held.
+    /// begin with. Setting it releases a snapshot held. Called on a `Db`,
+    /// whose reads are the writer's own and see all it wrote, this does
+    /// nothing: take a handle (`Db::reader`).
     ///
     /// Set from inside an operation of this handle's -- a read's callback,
     /// or while a cursor stands -- it is the isolation of every read begun
@@ -1199,7 +1201,9 @@ impl Reader {
     /// Hold the store as it is now -- the segments, the memtables and
     /// the last commit -- for every read until `release`. A snapshot
     /// held keeps what the writer replaces after it in memory and holds
-    /// nothing else: the writer never waits for it.
+    /// nothing else: the writer never waits for it. Called on a `Db`,
+    /// whose reads are the writer's own and see all it wrote, this holds
+    /// nothing: take a handle (`Db::reader`).
     ///
     /// Taken inside an operation of this handle's (a read's callback, a
     /// write's, or while a cursor stands), the snapshot reads as of its
@@ -1284,7 +1288,8 @@ impl Reader {
         true
     }
 
-    /// Let the snapshot go: reads see the latest commit again.
+    /// Let the snapshot go: reads see the latest commit again. Called on a
+    /// `Db`, which holds none, this does nothing.
     ///
     /// Inside an operation of this handle's, every read begun after the
     /// call sees the last commit before the call, and the operation in

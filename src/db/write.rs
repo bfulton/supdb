@@ -1702,6 +1702,11 @@ impl Db {
     /// Start a transaction: puts and deletes staged until `Txn::commit`
     /// applies them as one batch. It borrows the store mutably, so no other
     /// write can interleave with it and no read can observe it half-applied.
+    ///
+    /// Neither holds in a store whose handles write its live table
+    /// (`Options::shared_writers`, or a table shared on demand), which
+    /// stages nothing (`Db::commit`): the transaction's writes land one by
+    /// one, among the handles', and a crash may keep some of them.
     pub fn begin(&mut self) -> Txn<'_> {
         Txn {
             db: self,

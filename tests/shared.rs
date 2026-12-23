@@ -1911,7 +1911,8 @@ fn a_handle_writes_only_where_the_store_shares_its_table() {
     )
     .unwrap();
     let r = db.reader().unwrap();
-    assert!(r.put(b"k", b"v").is_err());
+    let e = r.put(b"k", b"v").unwrap_err().to_string();
+    assert!(e.contains("held_frames off"), "what is missing: {e}");
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

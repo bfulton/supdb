@@ -2031,17 +2031,20 @@ impl Drop for Reader {
 }
 
 impl Reader {
-    /// Under `Options::shared_writers`: `value` put to `key` from this
-    /// handle's thread, beside the writer and every other handle that
-    /// writes, with no lock between them. Every read takes it as it lands,
-    /// and nothing of it is promised until the store's `sync`, `flush` or
-    /// close, as with any write under the held log. `Ok(false)`, with
-    /// nothing written, where the live table is full: the writer's next
-    /// `commit` freezes it, and the write is made again after that.
-    /// `ErrorKind::Refused`, with nothing written, for a key longer than
+    /// An experiment, refused (`ErrorKind::Refused`) in every store the
+    /// documented options open: it takes `SyncPolicy::Explicit` over a log
+    /// that holds no frames (`Options::held_frames` off), where a table is
+    /// shared with the handle that writes, or `Options::shared_writers`.
+    ///
+    /// `value` put to `key` from this handle's thread, beside the writer and
+    /// every other handle that writes, with no lock between them. Every read
+    /// takes it as it lands, and nothing of it is promised until the store's
+    /// `sync`, `flush` or close, as with any write under the held log.
+    /// `Ok(false)`, with nothing written, where the live table is full: the
+    /// writer's next `commit` freezes it, and the write is made again after
+    /// that. `ErrorKind::Refused`, with nothing written, for a key longer than
     /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`], through a
-    /// handle that holds a snapshot, and once the store has closed or
-    /// dropped.
+    /// handle that holds a snapshot, and once the store has closed or dropped.
     ///
     /// Inside a read of this handle's -- its callback, or while a cursor of
     /// it stands -- the write goes to the store as it is and not as the
@@ -2710,8 +2713,10 @@ impl Reader {
     pub(super) fn may_write_shared(&self) -> Result<&WriteCount> {
         if !self.opts.shared_writers && !self.shared.shares {
             return Err(misuse(
-                "a handle writes only to a store opened with Options::shared_writers, \
-                 or one that shares its live table on demand (Options::share_on_write)",
+                "a handle writes only to a store whose log holds no frames \
+                 (SyncPolicy::Explicit with Options::held_frames off) and that shares its live \
+                 table, on demand (Options::share_on_write, without adaptive_shape or \
+                 put_in_place) or always (Options::shared_writers)",
             ));
         }
         let Some(slot) = self.slot else {

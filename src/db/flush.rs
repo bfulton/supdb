@@ -2374,9 +2374,8 @@ impl Db {
 
     /// A handle that writes: `reader`'s, counted among the handles that
     /// write from here and not from its first write (`Reader::put`,
-    /// `append`, `delete`, `rmw`). Refused where no handle may write: a
-    /// store with neither `Options::shared_writers` nor a live table it
-    /// shares on demand (`Options::share_on_write`).
+    /// `append`, `delete`, `rmw`). Refused where no handle may write, which
+    /// is every store the documented options open (`Reader::put`).
     ///
     /// The claim commits, as `commit` does, what the writer has staged.
     /// In a store that shares on demand that commit finds the handle and
