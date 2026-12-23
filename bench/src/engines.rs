@@ -7096,7 +7096,7 @@ impl Engine for Supdb {
             ("zpage_footprint_bytes", z.footprint_bytes as f64),
             ("zpage_retired", z.retired as f64),
             ("zpage_partitions_at_end", z.partitions as f64),
-            ("zpage_form files_at_end", z.form_files as f64),
+            ("zpage_form_files_at_end", z.form_files as f64),
             ("zpage_stride_files_at_end", z.stride_files as f64),
             ("zpage_small_partitions_at_end", z.small_partitions as f64),
             ("zpage_damaged_at_end", z.damaged as f64),
@@ -13815,13 +13815,13 @@ mod tests {
         assert_eq!(count(&arm, "zpage_rawserves"), 0.0, "none left raw");
         assert_eq!(count(&arm, "zpage_fallbacks"), 0.0, "none refused");
         assert_eq!(count(&arm, "zpage_forced"), 1.0);
-        assert_eq!(count(&arm, "zpage_form files_at_end"), az.form_files as f64);
+        assert_eq!(count(&arm, "zpage_form_files_at_end"), az.form_files as f64);
         assert_eq!(count(&base, "zpage_forced"), 0.0);
         for name in [
             "zpage_reads",
             "zpage_rawserves",
             "zpage_builds",
-            "zpage_form files_at_end",
+            "zpage_form_files_at_end",
         ] {
             assert_eq!(count(&base, name), 0.0, "the default's path: {name}");
         }

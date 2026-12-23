@@ -128,6 +128,9 @@ fn workload_noun(w: &str) -> &'static str {
         "recover" => "Recovery after a crash at the end of an ordered load",
         "recover-shuffled" => "Recovery after a crash at the end of a shuffled load",
         "beside" | "beside-rewrite" => "Point reads and commits while the store rewrites itself",
+        "beside-10k" => "Point reads beside 10,000 updates a second",
+        "beside-30k" => "Point reads beside 30,000 updates a second",
+        "beside-100k" => "Point reads beside 100,000 updates a second",
         "mix100-A" => "Mix A, 50/50 read/update, 100 writes a commit, key-space zipfian",
         "mix100-B" => "Mix B, 95/5 read/update, 100 writes a commit, key-space zipfian",
         "mix100-C" => "Mix C, reads, key-space zipfian, on the store read through",
@@ -1149,7 +1152,8 @@ pub fn tail_holds(row: &Row, m: &crate::row::Measurement) -> bool {
     };
     let count = if m.quantity.starts_with("commit_") {
         "commits"
-    } else if [crate::run::BESIDE_WORKLOAD, "beside"].contains(&m.workload.as_str()) {
+    } else if crate::run::is_beside_unpaced(&m.workload) || crate::run::is_beside_paced(&m.workload)
+    {
         "reads"
     } else {
         "ops"
@@ -1685,7 +1689,7 @@ fn message(
     // The guarantee's own engine arm against each comparator, by the one
     // rule (`cells::standing`).
     // A diagnostic is no cell: its title says what it shows and no more.
-    let against = if diagnostic(quantity) {
+    let against = if diagnostic(workload, quantity) {
         Vec::new()
     } else {
         at_rung(quantity, curves, top).map_or(Vec::new(), |(_, against)| against)

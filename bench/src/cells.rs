@@ -163,8 +163,18 @@ fn base(quantity: &str) -> &str {
 /// device's latency an I/O), the parts of the load's device bytes, the
 /// memory a held snapshot kept, the batches a kill took, the bytes an
 /// open read and the records. So a quantity the suite gains is a
-/// diagnostic until it is named here.
-pub fn diagnostic(quantity: &str) -> bool {
+/// diagnostic until it is named here. And the reads beside a writer that
+/// goes as fast as its engine lets it are beside a different number of
+/// updates on every arm, so their rate and tails are diagnostics, where the
+/// reads beside an offered rate are cells and the rate they were offered
+/// is not.
+pub fn diagnostic(workload: &str, quantity: &str) -> bool {
+    let of_a_read = matches!(quantity, "reads_per_s" | "p50_us" | "p99_us" | "p999_us");
+    if (crate::run::is_beside_unpaced(workload) && of_a_read)
+        || (crate::run::is_beside_paced(workload) && quantity == "updates_per_s")
+    {
+        return true;
+    }
     let base = base(quantity);
     let time = base.ends_with("_per_s") || base.ends_with("_us") || base.ends_with("_ms");
     !(time || base == READ_AMPLIFICATION || AMPLIFICATIONS.contains(&base))
@@ -434,7 +444,7 @@ pub fn of_row(class: &str, row: &Row, taken: &[Guarantee]) -> (Vec<Cell>, Vec<Gu
         if !gave.contains(&c.guarantee) {
             gave.push(c.guarantee);
         }
-        if diagnostic(&c.quantity) {
+        if diagnostic(&c.workload, &c.quantity) {
             continue;
         }
         let mut sizes: Vec<u64> = c
@@ -945,6 +955,22 @@ mod tests {
         assert_eq!(verdict(&none, &[0.04; 3]), Some((Verdict::Level, 1.0)));
     }
 
+    /// Reads beside a writer at its engine's own rate are no cell, and
+    /// beside an offered rate they are; what the writer did is one of the
+    /// first and not of the second.
+    #[test]
+    fn reads_are_a_cell_where_every_arm_reads_beside_the_same_updates() {
+        for q in ["reads_per_s", "p50_us", "p99_us", "p999_us"] {
+            assert!(diagnostic("beside-rewrite", q) && diagnostic("beside", q));
+            assert!(!diagnostic("beside-10k", q) && !diagnostic("beside-100k", q));
+        }
+        for q in ["updates_per_s", "commit_p99_us", "commit_p999_us"] {
+            assert!(!diagnostic("beside-rewrite", q) && !diagnostic("beside", q));
+        }
+        assert!(diagnostic("beside-30k", "updates_per_s"));
+        assert!(!diagnostic("beside-30k", "commit_p99_us"));
+    }
+
     /// The cells are the times and three amplifications; a bounded
     /// row's counts an operation are diagnostics, under any suffix, and
     /// read amplification, their sum, is not.
@@ -959,7 +985,7 @@ mod tests {
             "refaults_per_op_upd10pct",
             "read_us_per_io",
         ] {
-            assert!(diagnostic(q), "{q}");
+            assert!(diagnostic("read", q), "{q}");
         }
         for q in [
             "reads_per_s",
@@ -970,12 +996,14 @@ mod tests {
             READ_AMPLIFICATION,
             "device_read_bytes_per_op_3t",
         ] {
-            assert!(!diagnostic(q), "{q}");
+            assert!(!diagnostic("read", q), "{q}");
         }
         // Every one of the five counts is a diagnostic, and so is what
         // the list of cells does not name: a quantity the suite gains is
         // one until it is named a cell.
-        assert!(crate::run::COUNTS.iter().all(|(q, _)| diagnostic(q)));
+        assert!(crate::run::COUNTS
+            .iter()
+            .all(|(q, _)| diagnostic("read", q)));
         for q in [
             "handed_bytes_per_byte",
             "fs_bytes_per_byte",
@@ -990,7 +1018,7 @@ mod tests {
             "a_quantity_nobody_named",
             "ops",
         ] {
-            assert!(diagnostic(q), "{q}");
+            assert!(diagnostic("read", q), "{q}");
         }
         // The times, by their names, under any suffix; and space under
         // a held snapshot.
@@ -1008,7 +1036,7 @@ mod tests {
             "held_disk_bytes_per_byte",
             "kept_disk_bytes_per_byte",
         ] {
-            assert!(!diagnostic(q), "{q}");
+            assert!(!diagnostic("read", q), "{q}");
         }
         assert!(!up("held_disk_bytes_per_byte") && !up("kept_disk_bytes_per_byte"));
         // An amplification is a cost, read amplification by its parts'

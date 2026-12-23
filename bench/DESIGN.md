@@ -69,7 +69,8 @@ bytes unless a row says otherwise.
 | `scan-lag` | a burst of updates until 0, 1, 10 and 100% of the keys have been written again, none twice, then scans at each, with no sync between | entries/s of each point's scans; updates/s of its burst |
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
 | `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
-| `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit |
+| `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit; device bytes per byte updated |
+| `beside-10k`, `beside-30k`, `beside-100k` | the same reads while the writer is offered that many updates a second for a second (`beside-paced` among the passes) | reads/s; p50, p99 and p99.9 of a read; p99 of a commit from when it was due |
 | `multi` | keys of eight values: appended a value a round, then read whole, and read again with each read timed (`multi-latency`) | values/s; keys/s; p99 of a key's read |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
 
@@ -290,6 +291,21 @@ open system would have formed behind it. A rewrite that ends inside the
 minimum pass goes through the keys again. The row records whether the engine
 rewrote itself inside the window (`rewrites`).
 
+The writer of `beside-rewrite` goes as fast as its engine lets it, so each
+arm's reads are beside a different number of updates. What the writer did is
+its cell; the reads' rate and tails there are diagnostics, read with
+`updates_per_s` of the same row beside them, and are in no count.
+
+The reads are compared where every arm reads beside the same updates:
+`beside-10k`, `beside-30k` and `beside-100k` offer the writer that many a
+second, a batch of a thousand at a time, each due at its own moment. A
+commit is timed from when it was due, so a stall is in the time of every
+commit it kept waiting. Each begins once the store owes no merges, and lasts
+a second, which at these rates writes less than one of RocksDB's buffers
+holds: its cells are of reads beside commits, and `beside-rewrite` is where
+the segment work runs. An arm that takes under 95% of the rate has no read
+cell there and is named in the row with what it took (`left_out`).
+
 A tail is drawn only over enough samples in every rep, a hundred for a p99
 and a thousand for a p99.9, and the row records the count of each.
 
@@ -373,8 +389,8 @@ otherwise pick, and every comparison is of one guarantee.
 
 | guarantee | a commit survives | supdb | comparators |
 |---|---|---|---|
-| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `lmdb-writemap`, `rocksdb-tuned`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4` |
-| buffered | its process's death | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync` |
+| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `lmdb-writemap`, `rocksdb-tuned`, `rocksdb-tuned-smallbuffers`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4` |
+| buffered | its process's death | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync`, `rocksdb-tuned-nosync-smallbuffers` |
 | in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster` |
 
 [`ARMS.md`](ARMS.md) has each arm's configuration, the reason or the

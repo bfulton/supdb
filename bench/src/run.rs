@@ -308,6 +308,11 @@ pub struct Passes {
     /// where it reads as off.
     #[serde(default)]
     pub beside: bool,
+    /// The same reads beside updates offered at a stated rate
+    /// (`BESIDE_RATES`), every arm's the same. Absent from a plan written
+    /// before it, where it reads as off.
+    #[serde(default)]
+    pub beside_paced: bool,
     /// Keys of several values (`multi`), on a store of their own. Absent
     /// from a plan written before it, where it reads as off.
     #[serde(default)]
@@ -330,7 +335,7 @@ pub struct Passes {
 }
 
 impl Passes {
-    pub const NAMES: [&'static str; 16] = [
+    pub const NAMES: [&'static str; 17] = [
         "load",
         "read",
         "read-threaded",
@@ -344,6 +349,7 @@ impl Passes {
         "recover",
         "mixes-threaded",
         "beside",
+        "beside-paced",
         "multi",
         LOAD_PUT_WORKLOAD,
         "ycsb",
@@ -365,6 +371,7 @@ impl Passes {
             threads_held: true,
             read_cold: true,
             beside: true,
+            beside_paced: true,
             multi: true,
             load_put: true,
             ycsb: true,
@@ -439,6 +446,7 @@ impl Passes {
         self.lag &= !named.lag;
         self.recover &= !named.recover;
         self.beside &= !named.beside;
+        self.beside_paced &= !named.beside_paced;
         self.multi &= !named.multi;
         self.load_put &= !named.load_put;
         self.ycsb &= !named.ycsb;
@@ -464,6 +472,7 @@ impl Passes {
             (self.mixes_threaded, "mixes-threaded"),
             (self.threads_held, "threads-held"),
             (self.beside, "beside"),
+            (self.beside_paced, "beside-paced"),
             (self.multi, "multi"),
             (self.load_put, LOAD_PUT_WORKLOAD),
             (self.ycsb, "ycsb"),
@@ -492,6 +501,7 @@ impl Passes {
             threads_held: false,
             read_cold: false,
             beside: false,
+            beside_paced: false,
             multi: false,
             load_put: false,
             ycsb: false,
@@ -514,6 +524,7 @@ impl Passes {
                 "recover" => p.recover = true,
                 "mixes-threaded" => p.mixes_threaded = true,
                 "beside" => p.beside = true,
+                "beside-paced" => p.beside_paced = true,
                 "multi" => p.multi = true,
                 LOAD_PUT_WORKLOAD => p.load_put = true,
                 "ycsb" => p.ycsb = true,
@@ -2038,16 +2049,20 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             n as f64,
         );
     }
-    if let Some(b) = &one.beside {
-        for (q, x) in b.quantities() {
+    let paced = one.beside_paced.iter().map(|p| (p.workload(), p.cells()));
+    let own = one.beside.iter().map(|b| (BESIDE_WORKLOAD, b.quantities()));
+    for (w, cells) in own.chain(paced) {
+        for (q, x) in cells {
             let unit = if q.ends_with("_us") {
                 "µs"
             } else if is_tail_count(q) {
                 q
+            } else if q == "device_bytes_per_byte" {
+                "B/B"
             } else {
                 "ops/s"
             };
-            s.push(BESIDE_WORKLOAD, sz, arm, g, (q, unit), x);
+            s.push(w, sz, arm, g, (q, unit), x);
         }
     }
     if let Some(p) = &one.load_put {
@@ -2650,9 +2665,15 @@ pub fn run(
                             .filter(|_| rep > 0)
                             .iter()
                             .flat_map(SnapshotHeld::left_out)
-                            .map(|(q, why)| {
-                                let cell = format!("{SNAPSHOT_HOLD} {q} at {size}, rep {rep}");
-                                (arm.clone(), format!("{cell}: {why}"))
+                            .map(|(q, why)| (format!("{SNAPSHOT_HOLD} {q}"), why.to_string()))
+                            .chain(
+                                one.beside_paced
+                                    .iter()
+                                    .filter(|_| rep > 0)
+                                    .filter_map(BesidePaced::left_out),
+                            )
+                            .map(|(cell, why)| {
+                                (arm.clone(), format!("{cell} at {size}, rep {rep}: {why}"))
                             })
                             .collect();
                         if let Some(l) = &ledger {
@@ -3131,6 +3152,10 @@ pub struct OnePass {
     /// pass left them out.
     #[serde(default)]
     beside: Option<Beside>,
+    /// The same at each offered rate (`beside_paced`), empty where the
+    /// pass left them out.
+    #[serde(default)]
+    beside_paced: Vec<BesidePaced>,
     /// Keys of several values (`multi`) and the held-out workload, none
     /// where the pass left them out.
     #[serde(default)]
@@ -3163,6 +3188,13 @@ pub struct Beside {
     rewrites: Option<u64>,
     reads: u64,
     commits: u64,
+    #[serde(default)]
+    updates: u64,
+    /// The bytes the store's device wrote for a byte of the updates', the
+    /// merges they owe among them: updates of every key once in a random
+    /// order. None where the pass did not count them.
+    #[serde(default)]
+    device_bpb: Option<f64>,
     reads_s: f64,
     read_p50_us: f64,
     read_p99_us: f64,
@@ -3182,7 +3214,8 @@ pub struct Beside {
 
 impl Beside {
     /// The quantities as the row names them, under `BESIDE_WORKLOAD`.
-    fn quantities(&self) -> [(&'static str, f64); 9] {
+    fn quantities(&self) -> Vec<(&'static str, f64)> {
+        let bytes = self.device_bpb.map(|x| ("device_bytes_per_byte", x));
         [
             ("reads", self.reads as f64),
             ("commits", self.commits as f64),
@@ -3194,6 +3227,53 @@ impl Beside {
             ("commit_p999_us", self.commit_p999_us),
             ("updates_per_s", self.updates_s),
         ]
+        .into_iter()
+        .chain(bytes)
+        .collect()
+    }
+}
+
+/// `Beside` with its updates offered at a rate (`BESIDE_RATES`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct BesidePaced {
+    /// Updates a second.
+    offered: u64,
+    got: Beside,
+}
+
+impl BesidePaced {
+    fn workload(&self) -> &'static str {
+        let named = BESIDE_RATES.iter().find(|(rate, _)| *rate == self.offered);
+        named.map_or("beside-unnamed", |(_, w)| w)
+    }
+
+    /// Whether the arm took the rate it was offered. One that did not read
+    /// beside fewer updates than the others, which is another cell.
+    fn held(&self) -> bool {
+        self.got.updates_s >= BESIDE_HELD * self.offered as f64
+    }
+
+    /// The quantities as the row names them under `workload`: of an arm
+    /// that did not hold the rate, the updates it made alone.
+    fn cells(&self) -> Vec<(&'static str, f64)> {
+        let held = self.held();
+        let mut cells = self.got.quantities();
+        cells.retain(|(q, _)| held || *q == "updates_per_s");
+        cells
+    }
+
+    /// What the row is without, and why (`Row::left_out`): none of an arm
+    /// that held the rate.
+    fn left_out(&self) -> Option<(String, String)> {
+        (!self.held()).then(|| {
+            (
+                format!("{} reads and tails", self.workload()),
+                format!(
+                    "it took {:.0} updates a second of the {} offered",
+                    self.got.updates_s, self.offered
+                ),
+            )
+        })
     }
 }
 
@@ -3449,6 +3529,11 @@ impl OnePass {
         }
         for (q, x) in self.beside.iter().flat_map(Beside::quantities) {
             v.push((format!("{BESIDE_WORKLOAD} {q}"), x));
+        }
+        for p in &self.beside_paced {
+            for (q, x) in p.cells() {
+                v.push((format!("{} {q}", p.workload()), x));
+            }
         }
         if let Some(p) = &self.load_put {
             let w = LOAD_PUT_WORKLOAD;
@@ -4224,16 +4309,47 @@ fn read_latency(
 /// and its commits.
 type Load = (f64, u64, Hist);
 
+/// What `run` writes, its last write the arm's `sync`, and what the store's
+/// device wrote for it (`bench/DESIGN.md`): the filesystem synced before the
+/// first batch, so that the window holds nothing an earlier pass left the
+/// kernel to write, and again after the arm's `sync`, so that it holds
+/// everything `run` handed the kernel -- what an engine leaves to writeback
+/// (supdb's ordered indexes, unsynced by design), the journal and the
+/// metadata. `owed` waits first for the merges a `sync` leaves in flight
+/// (`Engine::settle`): writes in no order owe them, and the pass after them
+/// begins by settling the store. All of it is outside the clock, which `run`
+/// keeps. No bytes where the store is on no device the kernel counts; the
+/// last of the three is the part only the sync after the arm's own found to
+/// write.
+fn device_bytes<T>(
+    e: &mut dyn Engine,
+    (dir, store_dev): (&Path, Option<&env::DeviceWrites>),
+    owed: bool,
+    run: impl FnOnce(&mut dyn Engine) -> Result<T, String>,
+) -> Result<(T, Option<LoadBytes>, Option<u64>), String> {
+    let dev = || store_dev.and_then(env::DeviceWrites::written_bytes);
+    env::sync_filesystem(dir)?;
+    let d0 = dev();
+    let h0 = env::IoCounters::read_now();
+    let got = run(e)?;
+    let d1 = dev();
+    if owed {
+        e.settle()?;
+    }
+    env::sync_filesystem(dir)?;
+    let h2 = env::IoCounters::read_now().since(&h0);
+    let d2 = dev();
+    // What the device wrote, and of it what the process handed the kernel
+    // in the same window (`LoadBytes`).
+    let device = d0
+        .zip(d2)
+        .map(|(a, c)| LoadBytes::of(c.saturating_sub(a), h2.handed_bytes, &e.features()));
+    let after_sync = d2.zip(d1).map(|(c, b)| c.saturating_sub(b));
+    Ok((got, device, after_sync))
+}
+
 /// A load `run` makes, and what the store's device wrote for it
-/// (`bench/DESIGN.md`): the filesystem synced before the first batch, so
-/// that the window holds nothing an earlier pass left the kernel to write,
-/// and again after the arm's `sync`, so that it holds everything this load
-/// handed the kernel -- what an engine leaves to writeback (supdb's ordered
-/// indexes, unsynced by design), the journal and the metadata. `owed` waits
-/// first for the merges a `sync` leaves in flight (`Engine::settle`): the
-/// shuffled load owes them, and the pass after it begins by settling the
-/// store. All of it is outside the clock, which `load` keeps. No bytes
-/// where the store is on no device the kernel counts.
+/// (`device_bytes`).
 fn device_window(
     e: &mut dyn Engine,
     arm: &str,
@@ -4242,33 +4358,8 @@ fn device_window(
     owed: bool,
     run: impl FnOnce(&mut dyn Engine) -> Result<Load, String>,
 ) -> Result<(Load, Option<LoadBytes>), String> {
-    let dev = || {
-        counting
-            .store_dev
-            .as_ref()
-            .and_then(env::DeviceWrites::written_bytes)
-    };
-    env::sync_filesystem(&counting.store_dir)?;
-    let d0 = dev();
-    let h0 = env::IoCounters::read_now();
-    let got = run(e)?;
-    let d1 = dev();
-    if owed {
-        e.settle()?;
-    }
-    env::sync_filesystem(&counting.store_dir)?;
-    let h2 = env::IoCounters::read_now().since(&h0);
-    let d2 = dev();
-    // What the device wrote, and of it what the process handed the kernel
-    // in the same window (`LoadBytes`).
-    let device = match (d0, d2) {
-        (Some(a), Some(c)) => Some(LoadBytes::of(
-            c.saturating_sub(a),
-            h2.handed_bytes,
-            &e.features(),
-        )),
-        _ => None,
-    };
+    let on = (&*counting.store_dir, counting.store_dev.as_ref());
+    let (got, device, after_sync) = device_bytes(e, on, owed, run)?;
     // Beside the load's phases: the process's count of what it dirtied
     // (`/proc/self/io`) next to the device's, and the part of the device's
     // that only the sync after the arm's own found to write.
@@ -4280,7 +4371,7 @@ fn device_window(
             mb(device.map(|b| b.device)),
             mb(device.and_then(|b| b.handed)),
             mb(Some(got.1)),
-            mb(d2.zip(d1).map(|(c, b)| c.saturating_sub(b))),
+            mb(after_sync),
             device.map_or(-1, |b| b.device as i64),
             device.and_then(|b| b.handed).map_or(-1, |h| h as i64)
         );
@@ -4480,6 +4571,31 @@ struct LoadPut {
 
 /// The workload of the tails beside the segment work (`beside_rewrite`).
 pub const BESIDE_WORKLOAD: &str = "beside-rewrite";
+
+/// The updates a second offered beside the reads (`beside_paced`), each a
+/// workload of its own.
+pub const BESIDE_RATES: [(u64, &str); 3] = [
+    (10_000, "beside-10k"),
+    (30_000, "beside-30k"),
+    (100_000, "beside-100k"),
+];
+
+/// How long each rate is offered: ten commits of a thousand at the lowest.
+const BESIDE_PACED_SECS: f64 = 1.0;
+
+/// The part of an offered rate an arm takes to have held it.
+const BESIDE_HELD: f64 = 0.95;
+
+/// Whether a workload is reads beside a writer going as fast as its engine
+/// lets it, by its name in a row today or a banked one's.
+pub fn is_beside_unpaced(workload: &str) -> bool {
+    [BESIDE_WORKLOAD, "beside"].contains(&workload)
+}
+
+/// Whether a workload is reads beside updates offered at a rate.
+pub fn is_beside_paced(workload: &str) -> bool {
+    BESIDE_RATES.iter().any(|(_, w)| *w == workload)
+}
 const BESIDE_READ_SEED: u64 = 0xBE51;
 const BESIDE_WRITE_SEED: u64 = 0xBE52;
 const BESIDE_VALUE_SEED: u64 = 0xBE53;
@@ -4513,11 +4629,40 @@ fn beside_rewrite(
 ) -> Result<Beside, String> {
     by_width!(
         plan.keys.key_len(),
-        beside_rewrite_w::<N>(e, arm, size, plan, payload, counting)
+        beside_rewrite_w::<N>(e, arm, size, plan, payload, counting, None)
     )
 }
 
-/// `beside_rewrite` at the keys' width, chosen once (`by_width`).
+/// `beside_rewrite` with the updates offered at `rate` a second for
+/// `BESIDE_PACED_SECS`, so that every arm's reads are beside the same
+/// writes: batch `i` is due `i` batches' time from the start, the writer
+/// waits for it, and its commit is timed from when it was due, so a stall
+/// is in the time of every commit it kept waiting. The store owes no
+/// merges at the start (`Engine::settle`).
+#[allow(clippy::too_many_arguments)]
+fn beside_paced(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    plan: &Plan,
+    payload: &Payload,
+    counting: &mut Counting<'_>,
+    offered: (u64, &'static str),
+) -> Result<BesidePaced, String> {
+    e.settle()?;
+    let got = by_width!(
+        plan.keys.key_len(),
+        beside_rewrite_w::<N>(e, arm, size, plan, payload, counting, Some(offered))
+    )?;
+    Ok(BesidePaced {
+        offered: offered.0,
+        got,
+    })
+}
+
+/// `beside_rewrite` at the keys' width, chosen once (`by_width`), its
+/// updates offered at a rate where one is named (`beside_paced`).
+#[allow(clippy::too_many_arguments)]
 fn beside_rewrite_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
@@ -4525,9 +4670,11 @@ fn beside_rewrite_w<const N: usize>(
     plan: &Plan,
     payload: &Payload,
     counting: &mut Counting<'_>,
+    offered: Option<(u64, &'static str)>,
 ) -> Result<Beside, String> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
+    let workload = offered.map_or(BESIDE_WORKLOAD, |(_, w)| w);
     let km = plan.keymap(size);
     let opener = e.thread_reader()?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -4584,37 +4731,55 @@ fn beside_rewrite_w<const N: usize>(
     let rewrites0 = e.rewrites();
     let c0 = counting.begin();
     let own0 = own_counts();
-    phase_mark(arm, BESIDE_WORKLOAD, "start");
+    phase_mark(arm, workload, "start");
     let t = Instant::now();
     // The rewrite's count and on to the minimum (`stretch`): every update
     // is of a key loaded, so the store's keys are the count's whatever the
     // arm's rate, and the reader's window is the rewrite's.
     let wrote = (|| -> Result<u64, String> {
-        let mut commit = |buf: &mut Batch, e: &mut dyn Engine| -> Result<(), String> {
-            let t0 = Instant::now();
+        let mut commit = |buf: &mut Batch, e: &mut dyn Engine, t0: Instant| -> Result<(), String> {
             buf.flush_updates(e)?;
             ch.record(t0.elapsed().as_nanos() as u64);
             commits.fetch_add(1, Ordering::Release);
             Ok(())
         };
+        if let Some((rate, _)) = offered {
+            let wait =
+                |due: Instant| std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let each = plan.batch as f64 / rate as f64;
+            let batches = (BESIDE_PACED_SECS / each).ceil() as u64;
+            let due = |b: u64| t + std::time::Duration::from_secs_f64(b as f64 * each);
+            for b in 0..batches {
+                for i in b * plan.batch as u64..(b + 1) * plan.batch as u64 {
+                    km.key_into(order.at(i % size), &mut kb);
+                    buf.push(&kb, payload.get(&mut vrng));
+                }
+                wait(due(b));
+                commit(&mut buf, &mut *e, due(b))?;
+            }
+            // The last batch's time is in the window, so the rate made is
+            // the one offered and no more.
+            wait(due(batches));
+            return Ok(batches * plan.batch as u64);
+        }
         let made = stretch(t, updates, plan.min_pass_secs, |from, more| {
             for i in from..from + more {
                 km.key_into(order.at(i % size), &mut kb);
                 buf.push(&kb, payload.get(&mut vrng));
                 if buf.len() == plan.batch {
-                    commit(&mut buf, &mut *e)?;
+                    commit(&mut buf, &mut *e, Instant::now())?;
                 }
             }
             Ok(())
         })?;
         if !buf.is_empty() {
-            commit(&mut buf, &mut *e)?;
+            commit(&mut buf, &mut *e, Instant::now())?;
         }
         Ok(made)
     })();
     let secs = t.elapsed().as_secs_f64();
     stop.store(true, Ordering::Release);
-    phase_mark(arm, BESIDE_WORKLOAD, "end");
+    phase_mark(arm, workload, "end");
     let wrote_own = counts_since(own0);
     let read = reader
         .join()
@@ -4624,7 +4789,7 @@ fn beside_rewrite_w<const N: usize>(
     let own = wrote_own.zip(read_own).map(|(w, r)| (w.0 + r.0, w.1 + r.1));
     // Uncounted where a thread's counters could not be read, as `begin` is.
     let c0 = c0.filter(|_| own.is_some());
-    counting.end(c0, BESIDE_WORKLOAD, "", own, reads + updates, secs);
+    counting.end(c0, workload, "", own, reads + updates, secs);
     let rewrites = rewrites0
         .zip(e.rewrites())
         .map(|(a, b)| b.saturating_sub(a));
@@ -4633,6 +4798,8 @@ fn beside_rewrite_w<const N: usize>(
         rewrites,
         reads,
         commits: ch.len(),
+        updates,
+        device_bpb: None,
         reads_s: reads as f64 / read_secs,
         read_p50_us: us(&h, 50.0),
         read_p99_us: us(&h, 99.0),
@@ -5469,9 +5636,14 @@ fn one_pass(
     // load is left the NaN a phase not run leaves, and a sweep asked of it
     // is refused by its first update.
     let mut beside = None;
+    let mut paced = Vec::new();
     let mut shuffled_stall_us = None;
     let mut shuffled_background = Vec::new();
-    if (passes.load && !engines::write_once(arm)) || passes.lag || passes.beside {
+    if (passes.load && !engines::write_once(arm))
+        || passes.lag
+        || passes.beside
+        || passes.beside_paced
+    {
         // Loaded again to the minimum as the first store is, the last
         // load the store the sweep and the rewrite beside it stand on.
         let shuffled_min = if passes.load { plan.min_pass_secs } else { 0.0 };
@@ -5537,8 +5709,22 @@ fn one_pass(
         // The tails beside the segment work, last on this store, so that
         // no cell before it is of a store it rewrote.
         if passes.beside && !engines::write_once(arm) {
-            let got = beside_rewrite(e.as_mut(), arm, size, plan, payload, &mut counting)?;
+            let at = counting.store_dir.clone();
+            let dev = env::DeviceWrites::of(&at);
+            let (mut got, device, _) = device_bytes(e.as_mut(), (&at, dev.as_ref()), true, |e| {
+                let got = beside_rewrite(e, arm, size, plan, payload, &mut counting)?;
+                e.sync()?;
+                Ok(got)
+            })?;
+            let of = got.updates as f64 * (plan.keys.key_len() + plan.value_size) as f64;
+            got.device_bpb = device.map(|w| w.device as f64 / of);
             beside = Some(got);
+        }
+        if passes.beside_paced && !engines::write_once(arm) {
+            for offered in BESIDE_RATES {
+                let (e, c) = (e.as_mut(), &mut counting);
+                paced.push(beside_paced(e, arm, size, plan, payload, c, offered)?);
+            }
         }
         for (name, v) in e.counters() {
             match counters.iter_mut().find(|(n, _)| *n == name) {
@@ -5807,6 +5993,7 @@ fn one_pass(
         cut: crate::cut::take(),
         recovered,
         snapshot_held,
+        beside_paced: paced,
         bound_start_bytes: None,
         start_process_bytes: None,
         bound_room_above: None,
@@ -10995,6 +11182,8 @@ mod tests {
             assert!(gate::higher_is_better(q).is_some(), "{q}");
         }
         let b = Beside {
+            updates: 0,
+            device_bpb: None,
             rewrites: Some(1),
             reads: 1,
             commits: 1,
@@ -12202,6 +12391,10 @@ mod tests {
         keys: Vec<u64>,
         got: usize,
         open_fails: bool,
+        /// How long every batch waits, where not zero.
+        slow_ms: u64,
+        /// When each batch came.
+        at: Vec<Instant>,
         freshened: std::sync::Arc<std::sync::atomic::AtomicU64>,
     }
 
@@ -12248,12 +12441,17 @@ mod tests {
         }
         fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> engines::Res<()> {
             self.batches += 1;
+            self.at.push(Instant::now());
             self.keys.extend(items.iter().map(|(k, _)| key_number(k)));
             let (bytes, faults) = OWN_COUNTS.with(|c| c.get());
             OWN_COUNTS.with(|c| c.set((bytes + WRITER_BYTES, faults)));
             // Every commit 2 ms, and the second 12: a tail and a median
             // that differ, so a p99 taken as the median is told.
-            let ms = if self.batches == 2 { 12 } else { 2 };
+            let ms = match (self.slow_ms, self.batches) {
+                (0, 2) => 12,
+                (0, _) => 2,
+                (slow, _) => slow,
+            };
             std::thread::sleep(std::time::Duration::from_millis(ms));
             Ok(())
         }
@@ -12286,6 +12484,8 @@ mod tests {
             keys: Vec::new(),
             got,
             open_fails,
+            slow_ms: 0,
+            at: Vec::new(),
             freshened: Default::default(),
         }
     }
@@ -12337,6 +12537,91 @@ mod tests {
             assert_eq!(bytes % WRITER_BYTES / READER_BYTES, b.reads);
             assert_eq!(faults / 1_000, b.reads);
         }
+    }
+
+    /// Updates offered at a rate are made at it, whatever the engine could
+    /// take, and a commit is timed from when it was due: one slow commit is
+    /// in the time of those it held up.
+    #[test]
+    fn updates_offered_at_a_rate_are_made_at_it_and_timed_from_when_they_were_due() {
+        let plan = Plan::new(Scale::Quick, vec![], 1_500, 4);
+        let payload = Payload::new(100, 0.5, 0xE1);
+        let mut c = Counting::new(None, Path::new("."), None).unwrap();
+        for offered in BESIDE_RATES {
+            let mut e = rewriting(100, false);
+            let before = Instant::now();
+            let p =
+                beside_paced(&mut e, "rewriting", 1_500, &plan, &payload, &mut c, offered).unwrap();
+            let rate = offered.0;
+            let made = p.got.updates_s / rate as f64;
+            assert!(made <= 1.0, "{rate} a second: {p:?}");
+            assert!(p.got.secs >= BESIDE_PACED_SECS && p.got.reads > 0, "{p:?}");
+            assert_eq!(p.got.commits, rate / 1_000);
+            // Each came when it was due and not before.
+            let apart = std::time::Duration::from_secs_f64(1_000.0 / rate as f64);
+            for (b, at) in e.at.iter().enumerate() {
+                assert!(at.duration_since(before) >= apart * b as u32);
+            }
+            assert_eq!(p.workload(), offered.1);
+            // By no margin of the machine's: an arm at 95% of the rate held it.
+            for (took, held) in [(0.95, true), (0.949, false)] {
+                let mut p = p;
+                p.got.updates_s = took * rate as f64;
+                assert_eq!(p.left_out().is_none(), held, "{took}");
+                assert_eq!(p.cells().len() > 1, held, "{took}");
+            }
+            assert_eq!(c.ops.last().unwrap().0, offered.1);
+        }
+        // Every commit of 20 ms where one is due each 10: the last is due
+        // at 0.99 s and done at 2, so late by the queue and not by its own
+        // length, and the arm did not hold the rate.
+        let mut e = rewriting(100, false);
+        e.slow_ms = 20;
+        let p = beside_paced(
+            &mut e,
+            "rewriting",
+            1_500,
+            &plan,
+            &payload,
+            &mut c,
+            BESIDE_RATES[2],
+        )
+        .unwrap();
+        assert!(p.got.commit_p99_us > 500_000.0, "{p:?}");
+        let (cell, why) = p.left_out().expect("not held");
+        assert_eq!(cell, "beside-100k reads and tails");
+        assert!(why.contains("of the 100000 offered"), "{why}");
+        let cells: Vec<_> = p.cells().iter().map(|(q, _)| *q).collect();
+        assert_eq!(cells, ["updates_per_s"]);
+    }
+
+    /// The rewrite's updates are priced at the device: every one is in the
+    /// log at the least, so a durable store writes a byte or more for each
+    /// of theirs, and none is counted where no device is under the store.
+    #[test]
+    fn a_rewrites_updates_are_priced_in_the_bytes_the_device_wrote() {
+        let root =
+            std::env::temp_dir().join(format!("supdb-next-besidebpb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut plan = Plan::new(Scale::Quick, vec![], 20_000, 4);
+        plan.passes = Passes::parse("beside").unwrap();
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
+        let one = one_pass("supdb", &root.join("s"), 20_000, 1, &plan, &payload, None).unwrap();
+        let counted = env::DeviceWrites::of(&std::env::temp_dir()).is_some();
+        let ms = pass_measurements(20_000, "supdb", Guarantee::Durable, &one);
+        let of: Vec<_> = ms
+            .iter()
+            .filter(|m| m.quantity == "device_bytes_per_byte")
+            .map(|m| (m.workload.as_str(), m.unit.as_str(), m.samples[0]))
+            .collect();
+        assert_eq!(of.len(), counted as usize, "{of:?}");
+        if let Some((w, unit, x)) = of.first() {
+            assert_eq!((*w, *unit), (BESIDE_WORKLOAD, "B/B"));
+            assert!((1.0..100.0).contains(x), "{x} a byte");
+        }
+        let b = one.beside.unwrap();
+        assert!(b.updates >= 20_000, "{b:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A rewrite shorter than the minimum starts its order again, so that no
@@ -12994,7 +13279,7 @@ mod tests {
         assert_eq!(plan.min_pass_secs, MIN_PASS_SECS);
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         plan.passes = Passes::parse(
-            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,beside,multi,load-put,mixes-threaded,ycsb",
+            "load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag,beside,beside-paced,multi,load-put,mixes-threaded,ycsb",
         )
         .unwrap();
         let one = one_pass("supdb", &root.join("one"), 2_000, 1, &plan, &payload, None).unwrap();
@@ -13008,6 +13293,8 @@ mod tests {
             "mix100-D",
             "scan-lag",
             BESIDE_WORKLOAD,
+            "beside-10k",
+            "beside-100k",
             "multi",
             "load-put",
             "ycsb1-A",
@@ -13593,7 +13880,7 @@ mod tests {
         assert_eq!(count(&forced, "zpage_reads"), reads as f64, "every read");
         assert_eq!(count(&forced, "zpage_rawserves"), 0.0);
         assert!(
-            count(&forced, "zpage_form files_at_end") >= 2.0,
+            count(&forced, "zpage_form_files_at_end") >= 2.0,
             "one a store"
         );
         let base = one_pass(
@@ -13608,7 +13895,7 @@ mod tests {
         .unwrap();
         assert_eq!(count(&base, "zpage_forced"), 0.0);
         assert_eq!(count(&base, "zpage_reads"), 0.0);
-        assert_eq!(count(&base, "zpage_form files_at_end"), 0.0);
+        assert_eq!(count(&base, "zpage_form_files_at_end"), 0.0);
         // The counters are in the paired quantities `ab` prints.
         let flat = forced.flat();
         assert!(flat.iter().any(|(n, _)| n == "count zpage_reads"));
