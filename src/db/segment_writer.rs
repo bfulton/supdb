@@ -1679,7 +1679,6 @@ pub struct SegmentWriter {
     pub(super) raw: Vec<u8>,
     pub(super) lens: Vec<u32>,
     pub(super) last: usize,
-    pub(super) records: u32,
     pub(super) parallel_index: bool,
     /// fdatasync every this many block bytes; zero for the end only.
     pub(super) sync_every: u64,
@@ -1739,6 +1738,9 @@ pub struct SegmentWriter {
     /// them, for `SuperExt::payload`.
     pub(super) payload: u64,
     pub(super) reserve_off: u64,
+    /// Whether a setting the first key's bytes were laid by was changed
+    /// after it (`set_head_reserve`, `set_marks`): the finish's refusal.
+    pub(super) late: bool,
     /// The sequence number a run of ordered ingest starts at, which its
     /// superblock page says from its first byte on (`run_note`).
     pub(super) run_start: Option<(u64, bool)>,
@@ -2005,7 +2007,6 @@ impl SegmentWriter {
             raw: Vec::new(),
             lens: Vec::new(),
             last: 0,
-            records: 0,
             parallel_index: opts.parallel_index,
             sync_every: 0,
             since_sync: 0,
@@ -2025,6 +2026,7 @@ impl SegmentWriter {
             compact_records: opts.compact_records,
             payload: 0,
             reserve_off: 0,
+            late: false,
             run_start: None,
             merge_end: None,
             tails: Vec::new(),
@@ -2774,7 +2776,9 @@ impl SegmentWriter {
     /// the first key.
     /// Hash the records batch by batch for `mark`. Must be set before
     /// the first key; a marker on a writer without it is an error.
+    /// Called after it, the finish is refused.
     pub fn set_marks(&mut self, on: bool) {
+        self.late |= self.mode.is_some() && on != self.marks;
         self.marks = on;
         // A marking writer hashes every record for its markers and folds
         // the row's pieces out of the same pass, so the helper only syncs;
@@ -2902,8 +2906,10 @@ impl SegmentWriter {
     /// Leave `bytes` free after the superblock page for the block table and
     /// a copy of the fence, so a sparse open whose first probe is that
     /// generous needs no second round trip. Must be set before the first
-    /// key. Costs `bytes` of file whether or not they fill.
+    /// key, and the finish is refused where it was not. Costs `bytes` of
+    /// file whether or not they fill.
     pub fn set_head_reserve(&mut self, bytes: usize) {
+        self.late |= self.mode.is_some() && bytes != self.head_reserve;
         self.head_reserve = bytes;
     }
 
@@ -3006,25 +3012,40 @@ impl SegmentWriter {
                 )));
             }
         }
+        if !self.lens.is_empty() {
+            return Err(self
+                .stray_values("segment writer: a value with no key open")
+                .into());
+        }
         self.layout()?;
         let start = self.key_arena.len();
         self.key_arena.extend_from_slice(key);
         self.open_key = Some((start, key.len()));
         self.run.clear();
         self.last = 0;
-        self.records = 0;
         Ok(())
+    }
+
+    /// Values handed with no key open, or with one refused, dropped, and
+    /// the call that met them refused with `why`: no key is written with
+    /// another's.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn stray_values(&mut self, why: &str) -> std::io::Error {
+        self.raw = Vec::new();
+        self.lens = Vec::new();
+        misuse(why)
     }
 
     /// One value of the open key, in append order. A value of 4 GiB or
     /// more is refused at `end`; a key's values past 4 GiB less a byte all
-    /// together are written as several extents (`end_cut`).
+    /// together are written as several extents (`end_cut`). A value with no
+    /// key open belongs to none, and is dropped by the next `begin`, `end`
+    /// or `finish`, which refuses for it.
     pub fn value(&mut self, v: &[u8]) {
-        debug_assert!(self.open_key.is_some(), "value without begin");
         // Raw bytes and a length: the encoding is chosen at `end`, when the
         // whole run is in hand and it is known whether every value shares
         // one width (fixed, no prefixes) or not (prefixed).
-        self.records += 1;
         self.lens.push(v.len() as u32);
         self.raw.extend_from_slice(v);
     }
@@ -3037,11 +3058,13 @@ impl SegmentWriter {
     /// `end`, with the extent flagged as a tombstone: this run supersedes
     /// every older value of the key, in every older segment.
     pub fn end_with(&mut self, tombstone: bool) -> crate::Result<()> {
-        let (start, len) = self
-            .open_key
-            .take()
-            .ok_or_else(|| err("segment writer: end without begin"))?;
-        let value_len = if self.records == 1 { self.raw.len() } else { 0 };
+        let Some((start, len)) = self.open_key.take() else {
+            return Err(self
+                .stray_values("segment writer: end without begin")
+                .into());
+        };
+        let records = self.lens.len();
+        let value_len = if records == 1 { self.raw.len() } else { 0 };
         // A run past what one extent's length holds is cut into several:
         // its values' bytes held to the limit before the run is encoded,
         // since `value` took each length as 32 bits and a run's offsets are
@@ -3061,18 +3084,17 @@ impl SegmentWriter {
         // A put is its key and value and a delete its key and sixteen, as
         // the memtable counts them, so a sealed memtable's payload and the
         // segment's agree.
-        self.payload += (len * self.records as usize
-            + self.raw.len()
-            + if tombstone { len + 16 } else { 0 }) as u64;
+        self.payload +=
+            (len * records + self.raw.len() + if tombstone { len + 16 } else { 0 }) as u64;
         self.raw.clear();
         self.lens.clear();
         let n = self.run.len();
-        if self.records >= Ext::FIXED {
-            return Err(crate::Error::from(err(
+        if records >= Ext::FIXED as usize {
+            return Err(crate::Error::from(misuse(
                 "segment writer: a key's values exceed the extent's count",
             )));
         }
-        let count = self.records | flag | if tombstone { Ext::TOMBSTONE } else { 0 };
+        let count = records as u32 | flag | if tombstone { Ext::TOMBSTONE } else { 0 };
         let layout = self.layout()?;
         let inline = inlines(self.inline_max, n);
         let ext = if inline {
@@ -3189,16 +3211,15 @@ impl SegmentWriter {
         // its length does not name.
         let named: u64 = self.lens.iter().map(|&l| u64::from(l)).sum();
         if named != self.raw.len() as u64 {
-            return Err(err("segment writer: a value exceeds 4 GiB"));
+            return Err(self.stray_values("segment writer: a value exceeds 4 GiB"));
         }
-        if self.records >= Ext::FIXED {
-            return Err(err(
-                "segment writer: a key's values exceed the extent's count",
-            ));
+        if self.lens.len() >= Ext::FIXED as usize {
+            return Err(
+                self.stray_values("segment writer: a key's values exceed the extent's count")
+            );
         }
-        self.payload += (len * self.records as usize
-            + self.raw.len()
-            + if tombstone { len + 16 } else { 0 }) as u64;
+        self.payload +=
+            (len * self.lens.len() + self.raw.len() + if tombstone { len + 16 } else { 0 }) as u64;
         let raw = std::mem::take(&mut self.raw);
         let lens = std::mem::take(&mut self.lens);
         let layout = self.layout()?;
@@ -3522,9 +3543,8 @@ impl SegmentWriter {
         if self.sync_every > 0 {
             self.since_sync += bytes.len() as u64;
             if self.since_sync >= self.sync_every {
-                self.out.flush()?;
-                self.out.get_ref().sync_data()?;
-                self.out.synced_all()?;
+                // The caller's own sync, which keeps the failure of one.
+                self.sync().map_err(std::io::Error::from)?;
                 self.since_sync = 0;
             }
         }
@@ -3779,7 +3799,23 @@ impl SegmentWriter {
         compose: Option<&mut ComposeFn<'_>>,
     ) -> Result<(vault::File, Option<BlockedBloom>, u32)> {
         if self.open_key.is_some() {
-            return Err(err("segment writer: finish with a key still open"));
+            return Err(misuse("segment writer: finish with a key still open"));
+        }
+        if !self.lens.is_empty() {
+            return Err(self.stray_values("segment writer: a value with no key open"));
+        }
+        if self.late {
+            return Err(misuse(
+                "segment writer: a setting changed after the first key, which wrote by it",
+            ));
+        }
+        // Every byte the keys were counted by is on its way to the file and
+        // no other: a write that failed part way through a record or a block
+        // leaves the two apart, and every offset past it wrong.
+        if self.out.pos() + (self.out.buf.len() + self.batch_buf.len()) as u64 != self.pos {
+            return Err(misuse(
+                "segment writer: finish after a call that failed in the middle of a write",
+            ));
         }
         // The limit a test lowered (`SegmentOptions::max_recs`), held here
         // once: each record holds the section to the flat index's own,
@@ -4850,7 +4886,7 @@ impl PieceWriter {
         // first partition a seal names directly is asked for none by the
         // flag alone.
         debug_assert!(
-            tombstone || self.0.records > 0,
+            tombstone || !self.0.lens.is_empty(),
             "a piece's record with no value carries the tombstone flag"
         );
         // Asked of a delete alone, as the open's walk asks it
@@ -4858,7 +4894,7 @@ impl PieceWriter {
         // was four instructions a key in its walk (`scripts/cost.sh`).
         if tombstone {
             self.2.any = true;
-            self.2.bare |= self.0.records == 0;
+            self.2.bare |= self.0.lens.is_empty();
         }
         self.0.end_with(tombstone).map_err(std::io::Error::from)
     }

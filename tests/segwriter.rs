@@ -578,6 +578,176 @@ fn keys_out_of_order_are_refused() {
     );
 }
 
+/// A write that fails part way through a record or a block leaves the file
+/// and the writer's count of it apart, and every offset past it wrong: the
+/// caller that goes on, trying the key again or passing it over, is refused
+/// at the finish, in both layouts and at the head's reserve. A `sync` that
+/// failed at its write kept every byte, and is made again.
+#[test]
+fn a_writer_whose_put_failed_part_way_finishes_no_file() {
+    let dir = common::scratch("failed-put");
+    let key = |i: u32| format!("key-{i:06}").into_bytes();
+    let make = |name: &str, inline: usize| {
+        let o = SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 0,
+            block_size: 4096,
+            ..opts()
+        };
+        let mut w = SegmentWriter::create(&dir.join(name), &o).unwrap();
+        w.set_inline_max(inline);
+        w
+    };
+    for (name, inline, reserve, before, again) in [
+        ("again", 256, 0, 100, true),
+        ("passed-over", 256, 0, 100, false),
+        ("blocks", 0, 0, 100, true),
+        ("reserve", 256, 16384, 0, true),
+        ("reserve-blocks", 0, 16384, 0, true),
+    ] {
+        let mut w = make(name, inline);
+        w.set_head_reserve(reserve);
+        let v = vec![b'v'; if inline == 0 { 1000 } else { 100 }];
+        let mut i = 0;
+        while i < before {
+            w.put_one(&key(i), &v).unwrap();
+            i += 1;
+        }
+        w.fail_next_write();
+        while w.put_one(&key(i), &v).is_ok() {
+            i += 1;
+            assert!(i < 1000, "{name}: premise: a write is met");
+        }
+        if again {
+            w.put_one(&key(i), &v)
+                .unwrap_or_else(|e| panic!("{name}: premise: the key is taken again: {e}"));
+        }
+        for j in i + 1..i + 100 {
+            w.put_one(&key(j), &v).unwrap();
+        }
+        let e = w.finish(1).expect_err(name);
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{name}: {e}");
+    }
+    for inline in [256, 0] {
+        let mut w = make("synced", inline);
+        for i in 0..100 {
+            w.put_one(&key(i), &[b'v'; 100]).unwrap();
+        }
+        w.fail_next_write();
+        w.sync().expect_err("the write under the sync");
+        w.sync().unwrap();
+        w.put_one(&key(100), &[b'v'; 100]).unwrap();
+        w.finish(1).unwrap();
+        let b = open(&dir.join("synced"));
+        assert_eq!(b.keys(), 101);
+        assert_eq!(b.count(&key(100)).unwrap(), 1);
+    }
+}
+
+/// An fdatasync of `set_sync_every`'s that failed is kept as `sync`'s own
+/// is: Linux answers it once, so a finish that synced again over the blocks
+/// it lost would answer `Ok`.
+#[test]
+fn a_spread_sync_that_failed_is_every_later_answer() {
+    let dir = common::scratch("spread-sync");
+    let mut w = SegmentWriter::create(&dir.join("s.sup"), &opts()).unwrap();
+    w.set_sync_every(4096);
+    w.fail_next_sync();
+    let mut failed = false;
+    for i in 0..200u32 {
+        let r = w.put_one(format!("key-{i:06}").as_bytes(), &[b'v'; 1000]);
+        failed |= r.is_err();
+    }
+    assert!(failed, "premise: a spread sync failed under a put");
+    w.sync().expect_err("a sync after it");
+    w.finish(1).expect_err("the finish");
+}
+
+/// A value given with no key open, or behind a `begin` that was refused,
+/// is no key's: the next call says so, and no key is written with it. A
+/// writer that heard the refusal goes on.
+#[test]
+fn a_value_outside_a_key_is_refused_and_no_key_takes_it() {
+    let dir = common::scratch("stray-value");
+    let refused = |r: supdb::Result<()>, what: &str| {
+        let e = r.expect_err(what);
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {e}");
+    };
+    for inline in [256, 0] {
+        let path = dir.join(format!("s-{inline}.sup"));
+        let make = || {
+            let mut w = SegmentWriter::create(&path, &opts()).unwrap();
+            w.set_inline_max(inline);
+            w
+        };
+        // Ahead of a key, by either call that writes one.
+        let mut w = make();
+        w.value(b"x");
+        refused(w.begin(b"k"), "a begin behind a stray value");
+        w.value(b"y");
+        refused(w.end(), "the end of the key refused");
+        w.put_one(b"k", b"y").unwrap();
+        // Behind a refused begin.
+        refused(w.begin(b"k"), "a duplicate");
+        w.value(b"longer");
+        refused(w.end(), "its end");
+        w.begin(b"m").unwrap();
+        w.value(b"z");
+        w.end().unwrap();
+        w.finish(1).unwrap();
+        let b = open(&path);
+        for (k, v) in [(b"k", b"y"), (b"m", b"z")] {
+            let mut got = Vec::new();
+            b.read_all(k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+            assert_eq!(got, vec![v.to_vec()], "inline {inline}");
+            assert_eq!(b.count(k).unwrap(), 1);
+        }
+        // Behind the last key, and ahead of one put in one call.
+        for more in [false, true] {
+            let mut w = make();
+            w.put_one(b"k", b"y").unwrap();
+            w.value(b"x");
+            if more && w.put_one(b"m", b"z").is_err() {
+                // Refused at the put itself, which dropped the value.
+                assert_eq!(inline, 0);
+                w.finish(1).unwrap();
+                continue;
+            }
+            refused(w.finish(1), "the finish");
+        }
+    }
+}
+
+/// The head reserve and the markers are laid by from the first key on: one
+/// changed after it leaves the file's offsets another's, and the finish is
+/// refused. Set again to what it was, it changed nothing.
+#[test]
+fn a_setting_changed_after_the_first_key_refuses_the_finish() {
+    let dir = common::scratch("late-setting");
+    let make = || {
+        let mut w = SegmentWriter::create(&dir.join("s.sup"), &opts()).unwrap();
+        w.set_inline_max(256);
+        w.set_head_reserve(4096);
+        w.put_one(b"k", b"v").unwrap();
+        w
+    };
+    // As it was: nothing changed, and the file reads.
+    let mut w = make();
+    w.set_head_reserve(4096);
+    w.set_marks(false);
+    w.finish(1).unwrap();
+    assert_eq!(open(&dir.join("s.sup")).count(b"k").unwrap(), 1);
+    for late in ["reserve", "marks"] {
+        let mut w = make();
+        match late {
+            "reserve" => w.set_head_reserve(8192),
+            _ => w.set_marks(true),
+        }
+        let e = w.finish(1).expect_err(late);
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{late}: {e}");
+    }
+}
+
 #[test]
 fn a_run_of_one_width_is_stored_without_prefixes_and_reads_the_same() {
     // Format v6: a run whose values share a width carries Ext::FIXED and no

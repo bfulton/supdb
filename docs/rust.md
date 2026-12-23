@@ -223,6 +223,10 @@ let seg = Blob::open(unsafe { MmapBytes::open(path) }?)?;
 seg.read_all(b"term", |v| { /* zero-copy borrow into the mapping */ })?;
 ```
 
+A call that returns `Err` is the end of that file: `finish` after it does not
+answer `Ok` over a file with a part missing. Make the segment again from the
+input.
+
 `finish` syncs the file's bytes. The directory entry is the caller's to make
 durable, by an fsync of the directory.
 
