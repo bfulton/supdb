@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """duet.py: two builds of the suite run as a duet, on one CPU at one moment.
 
-    duet.py run BASE HEAD [--seconds N] [--shard I/N] [--cpu C] [--spent FILE] [TEST...]
+    duet.py run BASE HEAD [--seconds N] [--shard I/N] [--cpu C] [--spent FILE] [--judge-cpu] [TEST...]
     duet.py collect BASE HEAD OUT --runs N [--cpu C] TEST...
     duet.py chances
     duet.py --self-test
@@ -25,6 +25,8 @@ test has failed. Exit 1 where a test is slower, 2 where one did not run.
 A loss that is meant is a line of `slower.txt`, and the test is judged as if
 the base were that much slower. `--spent` is the base's copy of that file:
 the lines it lacks are the change's own and are counted, and without it none is.
+
+The CPU an operation took is printed and judged only under `--judge-cpu`.
 
 `chances` prints what a first sitting says of a count that grew, by how far its
 runs part.
@@ -93,11 +95,12 @@ UNTIMED = {
     "read-cold": "it holds the machine to be steady",
     "read-threaded": "its threads contend across cores, and a duet has one",
     "mixes-threaded": "its threads contend across cores, and a duet has one",
-    "ycsb": "it syncs at every write, and a duet's two sides wait on one device",
+    "ycsb": "its workloads that write sync at each one, which is the device's rate",
 }
 RATE = re.compile(r"(entries|reads|ops|updates)_per_s")
 # The CPU an operation takes over every thread of its process, fewer the
-# better, judged as a rate is. The two sides share a CPU, so a thread one of
+# better, printed beside the rates, and judged as one under `--judge-cpu`
+# alone. The two sides share a CPU, so a thread one of
 # them runs beside its pass takes as much from the other as from its own, and
 # their rates' ratio stands: this is the quantity that thread is in.
 CPU = re.compile(r" cpu_us_per_op")
@@ -274,10 +277,12 @@ def again(sample, slow):
     return {}
 
 
-def settle(sample, over):
+def settle(sample, over, cpu=False):
     """Runs `sample(i)` until every quantity has its verdict or `over()`.
 
-    ({quantity: (verdict, mean, runs)}, whether the clock cut it).
+    ({quantity: (verdict, mean, runs)}, whether the clock cut it). The CPU's
+    verdict is `read` where `cpu` does not ask for one: it ends nothing, holds
+    up nothing and fails nothing.
     """
     got, said = {}, {}
     for i in range(max(LOOKS)):
@@ -287,7 +292,9 @@ def settle(sample, over):
             got.setdefault(q, []).append(statistics.fmean(pairs))
         if i + 1 in LOOKS:
             for q, runs in got.items():
-                if said.get(q, (None,))[0] is None:
+                if CPU.search(q) and not cpu:
+                    said[q] = ("read", statistics.fmean(runs), len(runs))
+                elif said.get(q, (None,))[0] is None:
                     said[q] = (verdict(q, runs), statistics.fmean(runs), len(runs))
             # One rate slower is the test's verdict; not slower takes them all.
             if all(v[0] for v in said.values()) or any(v[0] == "slower" for v in said.values()):
@@ -454,7 +461,7 @@ def perf(a, sample=run, pause=time.sleep):
         if over():
             break
         at = time.time()
-        said, stopped = settle(runs_of(test), over)
+        said, stopped = settle(runs_of(test), over, a.judge_cpu)
         # A rate already settled as slower when the clock stopped is slower.
         slow = [(q, v) for q, v in said.items() if v[0] == "slower"]
         if slow:
@@ -481,7 +488,7 @@ def perf(a, sample=run, pause=time.sleep):
     print(f"\nperf: {done} of {len(tests)} tests in {(time.time() - began) / 60:.1f} min, {len(slower)} rates slower")
     if bare:
         print(
-            f"perf: cpu_us_per_op not judged beside the rates of {len(bare)} tests, {bare[0]} the first: "
+            f"perf: no cpu_us_per_op beside the rates of {len(bare)} tests, {bare[0]} the first: "
             "the suite of a side does not record it"
         )
     if cut:
@@ -573,7 +580,7 @@ def self_test():
     assert verdict("load handed_bytes_per_byte", [0.0] + [-0.02] * 39) == "slower"
     assert verdict("load handed_bytes_per_byte", [0.0] * 5 + [-0.02] * 3) == "clear"
     assert verdict("load handed_bytes_per_byte", [-0.005, -0.009] * 4) == "clear"
-    # The CPU of every thread is judged, by the rule a rate is.
+    # The CPU of every thread is taken, and has a rate's rule where it is judged.
     assert judged("scan cpu_us_per_op") and judged("scan cpu_us_per_op_3t")
     assert not judged("beside-rewrite cpu_us_per_op") and not judged("lag-burst cpu_us_per_op_upd1pct")
     assert verdict("scan cpu_us_per_op", [-0.05, -0.052] * 9) == "slower"
@@ -583,7 +590,7 @@ def self_test():
     # ruled out before one is settled is its own.
     opened = "recover-shuffled open_ms"
     assert all(judged(q) and lower(q) for q in (opened, "load-put commit_p99_us", "load-shuffled commit_p99_us"))
-    assert not any(judged(q) for q in ("beside commit_p99_us", "recover first_read_us", "recover cold_open_ms"))
+    assert not any(judged(q) for q in ("beside-rewrite commit_p99_us", "recover first_read_us", "recover cold_open_ms"))
     assert judged("load ops_per_s") and not lower("load ops_per_s")
     assert verdict(opened, [-0.05, 0.05] * 6) == "clear" and verdict("scan entries_per_s", [-0.05, 0.05] * 6) is None
     assert verdict(opened, [-0.2, -0.1] * 9) == "slower"
@@ -650,9 +657,9 @@ def self_test():
             os.chmod(path, 0o755)
             return path
 
-        def go(base, head, *tests, seconds=None, shard=None, gap=0, sample=run, declared=()):
+        def go(base, head, *tests, seconds=None, shard=None, gap=0, sample=run, declared=(), cpu=False):
             a = argparse.Namespace(
-                base=base, head=head, tests=list(tests), seconds=seconds, shard=shard, cpu=0, gap=gap
+                base=base, head=head, tests=list(tests), seconds=seconds, shard=shard, cpu=0, gap=gap, judge_cpu=cpu
             )
             a.declared = list(declared)
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(out):
@@ -670,21 +677,29 @@ def self_test():
         assert code == 1 and "SLOWER supdb:lag:10000 scan entries_per_s -10.0%" in said, said
         # The same rate on more CPU is slower, and on less is not.
         lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)
-        code, said = go(lean, busy, "supdb:scan:10000")
+        code, said = go(lean, busy, "supdb:scan:10000", cpu=True)
         assert code == 1 and "SLOWER supdb:scan:10000 scan cpu_us_per_op -9.1%" in said, said
         assert "load cpu_us_per_op" not in said, said
-        assert "not judged" not in said, said
-        assert go(busy, lean, "supdb:scan:10000")[0] == 0
+        assert "no cpu_us_per_op" not in said, said
+        assert go(busy, lean, "supdb:scan:10000", cpu=True)[0] == 0
+        # Unasked, it is printed and is no verdict, nor one left unsettled.
+        code, said = go(lean, busy, "supdb:scan:10000")
+        assert code == 0 and "scan cpu_us_per_op -9.1%" in said and "SLOWER" not in said, said
+        apart = random.Random(7)
+        noisy = lambda *_: {"scan entries_per_s": [0.0], "scan cpu_us_per_op": [apart.gauss(0.0, 0.5)]}
+        code, said = go(a, b, "supdb:scan:10000", sample=noisy)
+        assert code == 0 and "  8 runs" in said and "not settled" not in said, said
+        assert "not settled" in go(a, b, "supdb:scan:10000", sample=noisy, cpu=True)[1]
         # And where a side does not record it, that is said once, and the
         # rate is judged still.
         two = ("supdb:scan:10000", "supdb:lag:10000")
         for base, head, end in ((lean, a, 0), (a, busy, 0), (a, b, 0), (lean, slow, 1)):
             code, said = go(base, head, *two)
             assert code == end and "scan cpu" not in said, said
-            assert said.count("not judged beside the rates of 2 tests, supdb:scan:10000 the first") == 1, said
+            assert said.count("no cpu_us_per_op beside the rates of 2 tests, supdb:scan:10000 the first") == 1, said
         # A workload whose CPU is judged of no side is nothing the suite lacks.
         mixed = lambda *_: {"beside-rewrite updates_per_s": [rng.gauss(0.0, 0.01)]}
-        assert "not judged" not in go(a, b, "supdb:beside:10000", sample=mixed)[1]
+        assert "no cpu_us_per_op" not in go(a, b, "supdb:beside:10000", sample=mixed)[1]
         # A rate one side alone measured is a run that did not compare them.
         code, said = go(a, stand_in("more", 100, more=True), "supdb:scan:10000")
         assert code == 2 and "the two builds measured" in said, said
@@ -776,6 +791,7 @@ def main():
     r.add_argument("--shard")
     r.add_argument("--gap", type=float, default=GAP)
     r.add_argument("--spent")
+    r.add_argument("--judge-cpu", action="store_true")
     r.add_argument("--cpu", type=int, default=(os.cpu_count() or 1) - 1)
     sub.add_parser("chances")
     c = sub.add_parser("collect")

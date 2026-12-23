@@ -2293,14 +2293,25 @@ fn drop_batch(
         }
         _ => {
             let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
-            let which = rng.below(3);
+            let which = rng.below(4);
             for d in [&mut *z, &mut *r] {
-                match which {
-                    0 => d.append(&long, b"x"),
-                    1 => d.put(&long, b"x"),
-                    _ => d.delete(&long),
-                }
-                match d.commit() {
+                let answer = match which {
+                    3 => {
+                        let mut tx = d.begin();
+                        tx.append(b"", b"x");
+                        tx.put(&long, b"x");
+                        tx.commit()
+                    }
+                    _ => {
+                        match which {
+                            0 => d.append(&long, b"x"),
+                            1 => d.put(&long, b"x"),
+                            _ => d.delete(&long),
+                        }
+                        d.commit()
+                    }
+                };
+                match answer {
                     Err(e) if e.kind() == supdb::ErrorKind::Refused => {}
                     other => {
                         return Err(format!(

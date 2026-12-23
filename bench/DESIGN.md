@@ -938,12 +938,14 @@ Benchmarking* (2020), with one CPU for their two.
   that is let pass; and one that grew by half its spread mostly read clear or
   not settled. So a clear count is no word on growth within its spread, and one
   that says not settled in run after run judges nothing.
-- **The CPU** each operation took, over every thread of its process, is judged
-  as a rate is, of the workloads whose rate the test judges. The sides share a
-  CPU, so a thread one of them runs beside its pass slows both alike, and the
-  ratio of their rates does not see it. A burst's, and that of readers and
-  writers together, is not judged. Where a side's suite does not record it, it
-  is judged for neither, and the run says of how many tests.
+- **The CPU** each operation took, over every thread of its process, is printed
+  beside the rates of the workloads a test judges. The sides share a CPU, so a
+  thread one of them runs beside its pass slows both alike, and the ratio of
+  their rates does not see it. It fails nothing: `duet.py run --judge-cpu`
+  judges it as a rate is, and what one build reads against itself there over
+  every test says where that can stand. A burst's, and that of readers and
+  writers together, is left out. Where a side's suite does not record it the
+  run says of how many tests.
 - **Times** are judged by the same rule, less being better and printed as the
   rate they make, so twice the time is -50%: the open of a store a run left
   (`recover open_ms`) and the slowest hundredth of a load's commits
