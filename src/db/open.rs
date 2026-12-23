@@ -634,6 +634,8 @@ impl Db {
                 merge_hold: std::sync::atomic::AtomicU8::new(0),
                 plan_hold: std::sync::atomic::AtomicU8::new(0),
                 forms_position_hold: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "testing")]
+                ahead_hold: std::sync::atomic::AtomicBool::new(false),
                 seal_wedged: crate::sync::AtomicBool::new(false),
                 wedge_cause: std::sync::Mutex::new(None),
                 fail_landing: std::sync::atomic::AtomicBool::new(false),
@@ -2610,6 +2612,8 @@ impl Db {
             }),
             plan_hold: std::sync::atomic::AtomicU8::new(0),
             forms_position_hold: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "testing")]
+            ahead_hold: std::sync::atomic::AtomicBool::new(false),
             seal_wedged: crate::sync::AtomicBool::new(false),
             wedge_cause: std::sync::Mutex::new(None),
             fail_landing: std::sync::atomic::AtomicBool::new(false),

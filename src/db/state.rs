@@ -1092,6 +1092,10 @@ pub(super) struct Shared {
     /// `forms_at` and `forms_complete` as they were, which is the state a
     /// reader meets between a publish's slots and its position.
     pub(super) forms_position_hold: std::sync::atomic::AtomicBool,
+    /// A test's hold on the builder ahead (`Db::hold_ahead`): while set, a
+    /// builder waits with the forms it has built in hand.
+    #[cfg(feature = "testing")]
+    pub(super) ahead_hold: std::sync::atomic::AtomicBool,
     /// The segment work's failure is kept (`Shared::wedge`): a seal
     /// failed -- its landing, or the step that makes its segments durable,
     /// before its readable landing or after it, or the presync of a

@@ -1140,11 +1140,17 @@ pub(super) const HOLD_DRAIN_ASK: u8 = 32;
 pub(super) const DRAIN_ASK_HELD: u8 = 64;
 
 /// A test's: the wait of the holds `Shared::cond_hold` keeps
-/// (`Reader::hold_cond`, `Db::hold_own_seal`), while any of `bits` is set,
-/// a millisecond between its looks.
+/// (`Reader::hold_cond`, `Db::hold_own_seal`), while any of `bits` is set.
 #[cold]
 pub(super) fn cond_hold_wait(h: &std::sync::atomic::AtomicU8, bits: u8) {
-    while h.load(AtomicOrdering::Acquire) & bits != 0 {
+    hold_wait(|| h.load(AtomicOrdering::Acquire) & bits != 0);
+}
+
+/// A test's: the wait at a hold, a millisecond between its looks at
+/// whether it still `holds`.
+#[cold]
+pub(super) fn hold_wait(holds: impl Fn() -> bool) {
+    while holds() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
