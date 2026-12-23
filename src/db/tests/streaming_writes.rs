@@ -145,6 +145,122 @@ fn a_writer_with_no_helper_keeps_its_own_row() {
     assert_eq!(blob.count(b"key-00002999").unwrap(), 1);
 }
 
+/// Nor does a thread the system refuses fail the write that asked for it:
+/// the writer goes on alone, its row and every key in the file.
+#[test]
+fn a_helpers_thread_refused_is_no_failure_of_the_write() {
+    let dir = fresh("no-helper-thread");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    fault.refuse_thread(true);
+    let sopts = SegmentOptions {
+        write_piece: 4096,
+        sync_ahead: 16384,
+        helper_fault: Some(fault.clone()),
+        ..Default::default()
+    };
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+    w.set_inline_max(256);
+    let key = |i: u32| format!("key-{i:08}");
+    for i in 0..3000u32 {
+        w.put_one(key(i).as_bytes(), format!("value-{i:0100}").as_bytes())
+            .unwrap();
+    }
+    assert_eq!(fault.refused(), 1, "asked for once");
+    assert!(w.out.helper.is_none(), "no helper runs");
+    let whole = (w.out.own_at - w.out.own_from) >> crate::flatindex::PIECE_SHIFT;
+    assert!(whole >= 8, "premise: pieces of the section: {whole}");
+    assert_eq!(w.out.own_row.len() as u64, whole, "the writer's own row");
+    w.finish(1).unwrap();
+    reads_verified(&path, 3000, key);
+}
+
+/// Every key of a finished segment read back under checks at its open.
+fn reads_verified(path: &Path, keys: u32, key: impl Fn(u32) -> String) {
+    let blob = crate::blob::Blob::open_with(
+        crate::bytes::MmapBytes::open_store(path).unwrap(),
+        crate::blob::BlobOptions {
+            verify_index: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for i in 0..keys {
+        assert_eq!(blob.count(key(i).as_bytes()).unwrap(), 1, "{i}");
+    }
+}
+
+/// A key refused at its `end` for a value past what a length names takes its
+/// values with it: the next key is written with its own alone.
+#[test]
+fn a_key_refused_for_a_values_length_leaves_nothing_for_the_next() {
+    let dir = fresh("refused-length");
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+    w.set_max_extent(8);
+    w.begin(b"k").unwrap();
+    w.value(&[b'x'; 16]);
+    // As a value 4 GiB longer leaves it.
+    w.lens[0] = 3;
+    let e = w.end().unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Refused, "{e}");
+    w.begin(b"l").unwrap();
+    w.value(b"own");
+    w.end().unwrap();
+    w.finish(1).unwrap();
+    let blob =
+        crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
+    assert_eq!(blob.keys(), 1);
+    assert_eq!(blob.count(b"l").unwrap(), 1);
+}
+
+/// A helper is handed the row the writer hashed before it is told of a byte
+/// to hash, whatever the writer had synced by then: held to the hand-over
+/// made wide (`HelperFault::hold_row`), it begins no pass ahead of it, and
+/// the finished section's checksums are its pieces'.
+#[test]
+fn a_helper_hashes_nothing_before_it_is_handed_the_row() {
+    let dir = fresh("helper-handed");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    let ahead = 65_536;
+    let sopts = SegmentOptions {
+        write_piece: 4096,
+        sync_ahead: ahead,
+        helper_fault: Some(fault.clone()),
+        ..Default::default()
+    };
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &sopts).unwrap();
+    w.set_inline_max(256);
+    let key = |i: u32| format!("key-{i:08}");
+    let mut n = 0;
+    let mut put_to = |w: &mut SegmentWriter, upto: u64| {
+        while w.file_written() < upto {
+            w.put_one(key(n).as_bytes(), format!("value-{n:0100}").as_bytes())
+                .unwrap();
+            n += 1;
+        }
+        n
+    };
+    put_to(&mut w, 48 << 10);
+    w.sync().unwrap();
+    assert!(
+        w.out.helper.is_none() && (48 << 10..ahead).contains(&w.out.synced),
+        "premise: synced {} with no helper yet",
+        w.out.synced
+    );
+    fault.hold_row(true);
+    let keys = put_to(&mut w, 1 << 20);
+    assert!(w.out.helper.is_some(), "premise: a helper started");
+    let (_, hashed) = w.helper_counts();
+    w.finish(1).unwrap();
+    assert!(
+        hashed.load(AtomicOrdering::Relaxed) > 0,
+        "premise: the helper hashed"
+    );
+    reads_verified(&path, keys, key);
+}
+
 /// The row the helper hashes as the pieces land is the row a re-read
 /// of the finished section gives: a segment written with the helper
 /// verifies, and is byte-identical past the superblock, whose
@@ -257,6 +373,73 @@ fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
     assert!(walk.whole(&path).is_ok());
     drop(walk);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The search past a walk's end hashes a bounded stretch for each place
+/// that looks like a marker, however far back the batch it names: a value
+/// packed with such places over megabytes of records costs the file's
+/// length and two strides a place, and a marker behind them, of a batch
+/// that long, is still found by its CRC. And a span's CRC taken from the
+/// prefixes is the span's.
+#[test]
+fn a_look_past_a_torn_run_hashes_a_bounded_stretch_a_place() {
+    let base = RunWalk::BASE;
+    let mut x = 7u64;
+    let mut buf: Vec<u8> = (0..base + (2 << 20))
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (x >> 56) as u8
+        })
+        .collect();
+    let end = buf.len();
+    // The places: a head, a tag, and a length that reaches to the start.
+    let mut places = 0u64;
+    let marker = |buf: &mut Vec<u8>, good: bool| {
+        let at = buf.len();
+        let len = at - base;
+        let mut m = [0u8; DIRECT_MARK_LEN];
+        m[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        m[12..16].copy_from_slice(&(len as u32).to_le_bytes());
+        m[20..24].copy_from_slice(&4321u32.to_le_bytes());
+        if good {
+            let crc = crate::block::crc32_resume(crc32(&buf[base..]), &m[12..24]);
+            m[8..12].copy_from_slice(&crc.to_le_bytes());
+        }
+        buf.extend_from_slice(&m);
+    };
+    while buf.len() < end + (64 << 10) {
+        marker(&mut buf, false);
+        places += 1;
+    }
+    let look = |buf: &[u8]| {
+        SPANS_HASHED.with(|n| n.set(0));
+        let named = RunWalk::named_from(buf, end, None);
+        (named, SPANS_HASHED.with(|n| n.get()))
+    };
+    let (named, hashed) = look(&buf);
+    assert_eq!(named, 0, "none of them holds");
+    let bound = buf.len() as u64 + places * 2 * PrefixSums::STRIDE as u64;
+    assert!(
+        places > 2_000 && hashed > 0 && hashed <= bound,
+        "{hashed} bytes hashed over {places} places in {}",
+        buf.len()
+    );
+    marker(&mut buf, true);
+    assert_eq!(look(&buf).0, base as u64 + 4321, "the good one behind them");
+
+    let mut sums = PrefixSums::new(&buf[..40_000]);
+    for (from, to) in [
+        (0, 0),
+        (0, 40_000),
+        (1, 8_193),
+        (1, 8_194),
+        (4_096, 12_289),
+        (4_095, 20_480),
+        (0, 8_193),
+        (12_288, 40_000),
+    ] {
+        assert_eq!(sums.span(from, to), crc32(&buf[from..to]), "{from}..{to}");
+    }
 }
 
 /// Records a sync wrote ahead of their marker are in that marker's
