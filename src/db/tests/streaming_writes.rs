@@ -190,6 +190,30 @@ fn reads_verified(path: &Path, keys: u32, key: impl Fn(u32) -> String) {
     }
 }
 
+/// A key refused at its `end` for a value past what a length names takes its
+/// values with it: the next key is written with its own alone.
+#[test]
+fn a_key_refused_for_a_values_length_leaves_nothing_for_the_next() {
+    let dir = fresh("refused-length");
+    let path = dir.join("seg.sup");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+    w.set_max_extent(8);
+    w.begin(b"k").unwrap();
+    w.value(&[b'x'; 16]);
+    // As a value 4 GiB longer leaves it.
+    w.lens[0] = 3;
+    let e = w.end().unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Refused, "{e}");
+    w.begin(b"l").unwrap();
+    w.value(b"own");
+    w.end().unwrap();
+    w.finish(1).unwrap();
+    let blob =
+        crate::blob::Blob::open(crate::bytes::MmapBytes::open_store(&path).unwrap()).unwrap();
+    assert_eq!(blob.keys(), 1);
+    assert_eq!(blob.count(b"l").unwrap(), 1);
+}
+
 /// A helper is handed the row the writer hashed before it is told of a byte
 /// to hash, whatever the writer had synced by then: held to the hand-over
 /// made wide (`HelperFault::hold_row`), it begins no pass ahead of it, and

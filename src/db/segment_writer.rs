@@ -1060,12 +1060,12 @@ impl HelperSeams {
         self.fault.as_ref().is_some_and(|f| f.armed())
     }
 
-    /// The thread has pieces to hash, and has read where from.
+    /// The thread has looked for pieces to hash, and `found` some or none.
     #[cold]
     #[inline(never)]
-    pub(super) fn hashes(&self) {
+    pub(super) fn looked(&self, found: bool) {
         if let Some(f) = &self.fault {
-            f.hashes();
+            f.looked(found);
         }
     }
 
@@ -1127,7 +1127,7 @@ impl WriterHelper {
                 // its writer is on a seal's or a merge's thread, which a
                 // crash waits for.
                 let _covered = vault::counted("joined by its writer's finish, on a counted thread");
-                WriterHelper::run(&s, &dup, ahead, seams.as_ref())
+                WriterHelper::run::<SEAMED>(&s, &dup, ahead, seams.as_ref())
             })?;
         Ok(WriterHelper {
             shared,
@@ -1135,7 +1135,7 @@ impl WriterHelper {
         })
     }
 
-    pub(super) fn run(
+    pub(super) fn run<const SEAMED: bool>(
         s: &HelperShared,
         dup: &vault::File,
         ahead: u64,
@@ -1152,8 +1152,10 @@ impl WriterHelper {
                 let end = landed.min(s.section_end.load(AtomicOrdering::Acquire));
                 let at = s.hashed_to.load(AtomicOrdering::Acquire);
                 let to = at + end.saturating_sub(at) / piece * piece;
-                if let (true, Some(m)) = (at < to, seams) {
-                    m.hashes();
+                if SEAMED {
+                    if let Some(m) = seams {
+                        m.looked(at < to);
+                    }
                 }
                 let mut off = at;
                 while off < to {
@@ -3217,13 +3219,15 @@ impl SegmentWriter {
         // `value` took each length as 32 bits: a value past them has bytes
         // its length does not name.
         let named: u64 = self.lens.iter().map(|&l| u64::from(l)).sum();
-        if named != self.raw.len() as u64 {
-            return Err(self.stray_values("segment writer: a value exceeds 4 GiB"));
-        }
-        if self.lens.len() >= Ext::FIXED as usize {
-            return Err(
-                self.stray_values("segment writer: a key's values exceed the extent's count")
-            );
+        let refused = if named != self.raw.len() as u64 {
+            Some("segment writer: a value exceeds 4 GiB")
+        } else if self.lens.len() >= Ext::FIXED as usize {
+            Some("segment writer: a key's values exceed the extent's count")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            return Err(self.stray_values(why));
         }
         self.payload +=
             (len * self.lens.len() + self.raw.len() + if tombstone { len + 16 } else { 0 }) as u64;
@@ -4410,7 +4414,7 @@ pub struct HelperFault {
     pub(super) after_stop: std::sync::atomic::AtomicBool,
     pub(super) refuse_thread: std::sync::atomic::AtomicBool,
     pub(super) hold_row: std::sync::atomic::AtomicBool,
-    pub(super) hashing: std::sync::atomic::AtomicBool,
+    pub(super) looked: std::sync::atomic::AtomicBool,
     pub(super) handed: std::sync::atomic::AtomicBool,
     /// A duplicate of the description the error was reported to, the
     /// helper's.
@@ -4452,7 +4456,7 @@ impl HelperFault {
     pub(super) fn row_handed(&self) {
         match *self {}
     }
-    pub(super) fn hashes(&self) {
+    pub(super) fn looked(&self, _: bool) {
         match *self {}
     }
 }
@@ -4501,11 +4505,11 @@ impl HelperFault {
         self.refuse_thread.store(on, AtomicOrdering::Release);
     }
 
-    /// While `on`, the writer gives a helper it has just started a fifth
-    /// of a second to begin hashing before it hands over the row it hashed
-    /// itself, and a helper that does begin waits for the row before it
-    /// goes on: the two meet with the hand-over inside the helper's pass,
-    /// where the helper can begin one so early at all.
+    /// While `on`, the writer waits for a helper it has just started to
+    /// look for pieces to hash before it hands over the row it hashed
+    /// itself, and a helper that finds some waits for the row before it
+    /// goes on: the hand-over falls inside the helper's pass, where the
+    /// helper can begin one so early at all.
     pub fn hold_row(&self, on: bool) {
         self.hold_row.store(on, AtomicOrdering::Release);
     }
@@ -4518,10 +4522,11 @@ impl HelperFault {
         Ok(())
     }
 
-    /// Waits for `flag`, `ms` at the most.
-    fn wait(flag: &std::sync::atomic::AtomicBool, ms: u64) {
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-        while !flag.load(AtomicOrdering::Acquire) && std::time::Instant::now() < until {
+    /// Waits for `flag`, which a thread that runs sets.
+    fn wait(flag: &std::sync::atomic::AtomicBool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !flag.load(AtomicOrdering::Acquire) {
+            assert!(std::time::Instant::now() < until, "a seam nobody met");
             std::hint::spin_loop();
         }
     }
@@ -4529,7 +4534,7 @@ impl HelperFault {
     /// The writer, its helper started and the row not handed over yet.
     pub(super) fn before_row(&self) {
         if self.hold_row.load(AtomicOrdering::Acquire) {
-            Self::wait(&self.hashing, 200);
+            Self::wait(&self.looked);
         }
     }
 
@@ -4537,11 +4542,14 @@ impl HelperFault {
         self.handed.store(true, AtomicOrdering::Release);
     }
 
-    /// The helper, with pieces to hash and where from read.
-    pub(super) fn hashes(&self) {
+    /// The helper has read what is on the file and where to hash from,
+    /// with pieces to hash (`found`) or none.
+    pub(super) fn looked(&self, found: bool) {
         if self.hold_row.load(AtomicOrdering::Acquire) {
-            self.hashing.store(true, AtomicOrdering::Release);
-            Self::wait(&self.handed, 10_000);
+            self.looked.store(true, AtomicOrdering::Release);
+            if found {
+                Self::wait(&self.handed);
+            }
         }
     }
 
