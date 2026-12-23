@@ -4761,8 +4761,12 @@ impl LogCipher {
         // operation after it is (`Pager::check`), so nothing a caller gives
         // it is acknowledged over it.
         self.pager.check()?;
-        let len = u32::try_from(plain.len())
-            .map_err(|_| refused("a commit too large for one log record"))?;
+        let len = u32::try_from(plain.len()).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "a commit too large for one log record",
+            )
+        })?;
         let nonce = self.nonces.take()?;
         out.clear();
         out.reserve(RECORD_HEAD + plain.len() + TAG);

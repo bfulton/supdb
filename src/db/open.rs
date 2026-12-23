@@ -852,11 +852,13 @@ impl Db {
                 share_rent: 0,
                 share_seen: 0,
                 share_wrote: false,
+                look_dropped: false,
                 max_key_stale: false,
                 share_quiet: false,
                 share_flip: std::cell::Cell::new(false),
                 pending_err: None,
                 pending_refusal: false,
+                run_unsaid: false,
                 lost: None,
                 fail_log_sync: 0,
                 #[cfg(feature = "testing")]
@@ -2106,7 +2108,18 @@ impl Db {
         // after. The builder ahead of the reader found it missing, reading
         // a reopened store at its watermark.
         mem.commit(wkey.writing());
-        let seal_replayed = opts.shared_writers && !mem.is_empty();
+        // A table the replay laid nothing in begins where the walk ended:
+        // numbers a run holds and no frame does are behind it.
+        if mem.is_empty() {
+            mem.from.store(from, AtomicOrdering::Relaxed);
+        }
+        // Where the table is to be made again from the log
+        // (`Db::remake_live`) and the numbers of a run stand among what the
+        // replay laid into it, it is sealed as well: the log alone does not
+        // reach over a run's numbers, and a table begun after it asks
+        // nothing of them.
+        let seal_replayed =
+            (opts.shared_writers || opts.put_in_place && !covs.is_empty()) && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
             opts.live_table(
                 &block_pool,
@@ -2353,8 +2366,9 @@ impl Db {
                     && (!cut || wal_opened.last() == Some(&(wal_id, valid_len))),
             "the live log appended from where its walk ended, its cut synced"
         );
-        // A header written now, over a file replay found without one, says
-        // whether a file before it is loose.
+        // A header written now, over a file replay found without one or
+        // with nothing behind another's, says whether a file before it is
+        // loose.
         let kind = if loose_wals.is_empty() {
             WAL_CHAINED
         } else {
@@ -2834,11 +2848,13 @@ impl Db {
             share_rent: 0,
             share_seen: 0,
             share_wrote: false,
+            look_dropped: false,
             max_key_stale: false,
             share_quiet: false,
             share_flip: std::cell::Cell::new(false),
             pending_err: None,
             pending_refusal: false,
+            run_unsaid: false,
             lost: None,
             fail_log_sync: 0,
             #[cfg(feature = "testing")]
@@ -2873,7 +2889,8 @@ impl Db {
             upkeep_hand: Hand::Lend,
             upkeep_file_first: false,
             unsynced: replayed_unsynced,
-            flushed: 0,
+            // The caller's own word for it, which the replay has been held to.
+            flushed: expect_seq.unwrap_or(0),
             unframed_to: 0,
             phase_ns: [0; 3],
             draining: false,
@@ -2903,10 +2920,10 @@ impl Db {
             let _ = vault::remove_file(&tmp);
         }
         // What the replay laid into the one writer's table, sealed before
-        // the store is handed out: the freeze makes the next table the
-        // shared one (`Db::fresh_table`), so while a shared table stands,
-        // nothing stands in the live table that a handle's write cannot
-        // reach.
+        // the store is handed out. In a store whose tables are shared the
+        // freeze makes the next one the shared one (`Db::fresh_table`), so
+        // while a shared table stands, nothing stands in the live table
+        // that a handle's write cannot reach.
         if seal_replayed {
             db.seal_live(false)?;
         }
