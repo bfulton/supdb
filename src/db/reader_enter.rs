@@ -1039,9 +1039,8 @@ impl Reader {
     /// before the table that has them is live (`MemTable::leaving`), so a
     /// position taken in it may be short of them: the state is read again
     /// until that table is, which is the writer's own few steps to its
-    /// publish, none of which can fail or wait for a reader. The length is
-    /// loaded first, and the writer sets the word before the cut, so a
-    /// length that is short is met with the word set.
+    /// publish, none of which can fail or wait for a reader
+    /// (`unless_leaving`, `cut_leaving`).
     #[cold]
     #[inline(never)]
     fn dirty_at(&self) -> (*mut State, (usize, usize, u64)) {
@@ -1050,8 +1049,7 @@ impl Reader {
             // SAFETY: the handle's slot is pinned, from before this load,
             // so the state is not freed under it.
             let mem = &unsafe { &*p }.mem;
-            let at = mem.written_at();
-            if !mem.leaving.load(AtomicOrdering::Acquire) {
+            if let Some(at) = unless_leaving(&mem.leaving, || mem.written_at()) {
                 return (p, at);
             }
             #[cfg(test)]

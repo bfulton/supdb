@@ -14,9 +14,13 @@ use super::*;
 struct Leaving(Option<std::sync::Arc<MemTable>>);
 
 impl Leaving {
-    fn of(run: std::sync::Arc<MemTable>) -> Leaving {
-        run.leaving.store(true, AtomicOrdering::Release);
-        Leaving(Some(run))
+    /// The run left, what it holds past its first `n` entries cut from it
+    /// (`cut_leaving`).
+    fn cut(run: std::sync::Arc<MemTable>, w: Writing<'_>, n: usize) -> Leaving {
+        // Made first, for a panic in the cut.
+        let left = Leaving(Some(run.clone()));
+        cut_leaving(&run.leaving, || run.truncate_entries(w, n));
+        left
     }
 }
 
@@ -3147,10 +3151,7 @@ impl Db {
             self.set_mem(fresh);
             return Ok(());
         };
-        let mut left = Leaving::of(self.r.mem().clone());
-        self.r
-            .mem()
-            .truncate_entries(self.wkey.writing(), d.committed);
+        let mut left = Leaving::cut(self.r.mem().clone(), self.wkey.writing(), d.committed);
         #[cfg(test)]
         super::dirty::look(super::dirty::At::RunCut);
         let table = self.freeze_under(fresh);

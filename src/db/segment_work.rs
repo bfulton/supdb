@@ -1881,6 +1881,30 @@ pub(super) fn sweep_quiet_lists(
     QuietEnd::Sleep
 }
 
+/// A run cut as the writer leaves it (`Db::close_direct_under`): the word
+/// that says so set (`MemTable::leaving`), and then `cut`, which stores the
+/// shorter length. A read that loads the length and then the word
+/// (`unless_leaving`) so meets a length that is cut with the word set: the
+/// length's store is a release and its load an acquire, and the word's store
+/// is before the one (`loom_models::a_read_beside_a_runs_cut_is_not_short`,
+/// `scripts/loom.sh`'s red inputs `leaving` and `leaving-read`).
+#[inline]
+pub(super) fn cut_leaving(leaving: &crate::sync::AtomicBool, cut: impl FnOnce()) {
+    leaving.store(true, AtomicOrdering::Release);
+    cut();
+}
+
+/// What `read` finds of a run, unless the writer is leaving it: the other
+/// half of `cut_leaving`'s pair, the length read before the word.
+#[inline]
+pub(super) fn unless_leaving<T>(
+    leaving: &crate::sync::AtomicBool,
+    read: impl FnOnce() -> T,
+) -> Option<T> {
+    let at = read();
+    (!leaving.load(AtomicOrdering::Acquire)).then_some(at)
+}
+
 /// The writer's upkeep's look stands at `lives` (`Reader::note_over`): the
 /// position stored, `between` run (the look's own list dropped), then the
 /// state read, whose list the caller trims where it is another's. A

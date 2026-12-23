@@ -640,7 +640,7 @@ pub(super) struct MemTable {
     /// has staged is cut from here before the table that has it instead is
     /// published (`Db::close_direct_under`): set before the cut, for a read
     /// under `Isolation::Dirty` that begins in between (`Reader::dirty_at`).
-    pub(super) leaving: std::sync::atomic::AtomicBool,
+    pub(super) leaving: crate::sync::AtomicBool,
     /// Under `ordered` and `stream`: an
     /// entry is a word of `slim`, and `entries` holds only the fat ones a
     /// word points at with `SLIM_FAT`.
@@ -4517,7 +4517,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: false,
             log_range: false,
-            leaving: std::sync::atomic::AtomicBool::new(false),
+            leaving: crate::sync::AtomicBool::new(false),
             slim_entries: false,
             records: false,
             rewrites: false,
@@ -4772,7 +4772,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: true,
             log_range: true,
-            leaving: std::sync::atomic::AtomicBool::new(false),
+            leaving: crate::sync::AtomicBool::new(false),
             slim_entries: true,
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),

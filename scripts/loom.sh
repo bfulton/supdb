@@ -71,6 +71,11 @@
 #                     unset, and the slot is empty behind it;
 #   the stop's order  the answer swapped in before the flag is raised: a
 #                     commit takes the answer and reads the flag unset;
+#   leaving           the word set after the cut (`cut_leaving`): a read under
+#                     `Isolation::Dirty` loads the cut length and then the
+#                     word not yet set;
+#   leaving-read      the word read before the length (`unless_leaving`): the
+#                     cut comes between the two;
 #   the telling       the fence before a fill's telling gone
 #                     (`pager::tell`): the fill reads the flag still set
 #                     while the evictor's look reads the count without it;
@@ -149,6 +154,7 @@ db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
+db::loom_models::a_read_beside_a_runs_cut_is_not_short
 db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other
 db::pager::loom_models::an_envelopes_set_or_an_advice_reads_the_other
 "
@@ -416,6 +422,25 @@ red stop-order src/db.rs db::loom_models::a_stop_beside_an_error_that_waits_is_h
     let over = slot.swap(answer(), AtomicOrdering::AcqRel);
     stopped.store(true, AtomicOrdering::Release);
     over
+EOF
+
+red leaving src/db.rs db::loom_models::a_read_beside_a_runs_cut_is_not_short \
+  "a position short of the staged entry" <<'EOF'
+    leaving.store(true, AtomicOrdering::Release);
+    cut();
+=>
+    cut();
+    leaving.store(true, AtomicOrdering::Release);
+EOF
+
+red leaving-read src/db.rs db::loom_models::a_read_beside_a_runs_cut_is_not_short \
+  "a position short of the staged entry" <<'EOF'
+    let at = read();
+    (!leaving.load(AtomicOrdering::Acquire)).then_some(at)
+=>
+    let stands = !leaving.load(AtomicOrdering::Acquire);
+    let at = read();
+    stands.then_some(at)
 EOF
 
 red tell src/db/pager.rs db::pager::loom_models::a_fills_telling_or_the_evictors_look_reads_the_other \
