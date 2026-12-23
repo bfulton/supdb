@@ -2427,6 +2427,16 @@ impl Reader {
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, false);
     }
 
+    /// A test's: the seals waiting now at a hold of `Db::hold_seal_landing`,
+    /// each having written nothing. A handle's, and so the writer's: a test
+    /// whose writer closes a run at the hold reads it from a thread beside
+    /// it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seals_at_landing_hold(&self) -> usize {
+        self.shared.seals_at_landing.load(AtomicOrdering::Acquire)
+    }
+
     /// A test's hold of a sweep with the list taken: a sweep of the retired
     /// states on the upkeep thread -- its quiet sweep, or the sweep at an
     /// operation's end -- waits past its read of the pins, before it frees
