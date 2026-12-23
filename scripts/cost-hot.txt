@@ -338,3 +338,11 @@ scan_at_probe::scans
 +land: supdb::db::Reader::list_built_bytes 0.035
 +land: supdb::db::Reader::shed 0.009
 +land: supdb::db::Reader::held_bytes 0.0025
+# The first sync of a run of ordered ingest that returns says so in the run's
+# file (`SegmentWriter::say_synced`), once a run: an open tells a run whose
+# note is damaged from one no sync covered.
++commit_durable: supdb::db::Db::sync_run 0.0031
+# A file's name is a log's, a spare's or a run's only as the store writes it
+# (`Db::id_named`), asked of each name a listing of the directory gives: a
+# stranger's file is never taken for the store's own.
++merge: supdb::db::Db::id_named 0.035
