@@ -159,7 +159,17 @@ fn main() {
         buf.flush(e.as_mut()).unwrap();
         e.sync().unwrap();
         let load_ms = tl.elapsed().as_secs_f64() * 1e3;
-        let c0 = e.counters();
+        // The counters wait for the segment of the sync just answered. The
+        // state it replaced stands until the pass that published it ends,
+        // and every read looks at one that stands: each reading of the
+        // counters frees what it can.
+        let mut c0 = e.counters();
+        let from = Instant::now();
+        while get(&c0, "retired_states") > 0.0 {
+            assert!(from.elapsed().as_secs() < 120, "{arm}: no landing");
+            std::thread::sleep(Duration::from_millis(1));
+            c0 = e.counters();
+        }
         let (r1, w1, u1) = pass(e.as_mut(), size, &mut kb);
         if counters_between == "c" {
             let _ = e.counters();

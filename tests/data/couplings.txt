@@ -442,8 +442,8 @@ src/db/vault.rs	persist_form	seg/ord/form ident	code	4	S6	envelope naming by kin
 src/db/vault.rs	persist_one	form type	code	1	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
 src/db/vault.rs	persist_one	path out of the encryption modules	code	1	S6	crate::db::Db::ord_name_for: envelope naming by kind, the persist and companion cascade, the sweep rule; new token (round 2)
 src/db/vault.rs	persist_one	seg/ord/form ident	code	5	S6	envelope naming by kind, the persist and companion cascade, the sweep rule
-src/db/vault.rs	seg_ident	form type	code	1	S6	the identity of a segment a form file's envelope goes beside, which a promotion's rename keeps (crate::db::Db::ord_name_for, as persist_one names the index), named once for standing_disk, waiting_segment and take_owed
-src/db/vault.rs	seg_ident	path out of the encryption modules	code	1	S6	the identity of a segment a form file's envelope goes beside, which a promotion's rename keeps (crate::db::Db::ord_name_for, as persist_one names the index), named once for standing_disk, waiting_segment and take_owed
+src/db/vault.rs	seg_ident	form type	code	1	S6	the identity of a segment a form file's envelope goes beside, which a promotion's rename keeps (crate::db::Db::ord_name_for, as persist_one names the index), named once for standing_disk
+src/db/vault.rs	seg_ident	path out of the encryption modules	code	1	S6	the identity of a segment a form file's envelope goes beside, which a promotion's rename keeps (crate::db::Db::ord_name_for, as persist_one names the index), named once for standing_disk
 src/db/vault.rs	read	passes(	test	1	S6	the log, the spare and the manifest pass to the directory by name
 src/db/vault.rs	real	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name
 src/db/vault.rs	remove_file	passes(	code	1	S6	the log, the spare and the manifest pass to the directory by name

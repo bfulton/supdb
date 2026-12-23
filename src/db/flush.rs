@@ -1551,9 +1551,10 @@ impl Db {
     /// `SyncPolicy::Always`, or with the log synced by the flush itself --
     /// it is answered once its segment is written, and the segment takes
     /// over from the table once its sync has returned. Until then, as long
-    /// as the device takes over that sync, the table answers every read, a
-    /// scan several times slower than the segment will. A call that reports
-    /// the store's segments (`Db::stats`, `Reader::levels`) waits for that
+    /// as the device takes over that sync and, under a cipher, the store
+    /// over encrypting the segment, the table answers every read, a scan
+    /// several times slower than the segment will. A call that reports the
+    /// store's segments (`Db::stats`, `Reader::levels`) waits for that
     /// moment, except inside a read of its own handle's, whose state the
     /// landing does not change. A caller that flushes to read fast makes
     /// one before it reads, or `settle`, which waits for the merges too. A
