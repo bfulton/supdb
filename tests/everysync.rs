@@ -642,6 +642,9 @@ fn every_sync_of(arm: &Arm) {
     let mut failed_kinds: BTreeSet<String> = BTreeSet::new();
     let mut fails: Vec<String> = Vec::new();
     let mut runs = 0u64;
+    // The syncs of the count that no run failed: each kind's `i`th, where
+    // the run issued fewer than the count did.
+    let mut skipped = 0u64;
     // The commits that answered `Ok` after the writer's guarded fsync of
     // the directory had failed (`GUARDED`), over every such run: the
     // window between the guard and whoever is owed the error and keeps
@@ -689,6 +692,7 @@ fn every_sync_of(arm: &Arm) {
             let trail = s.cut_trail().unwrap_or_else(|| s.trail());
             s.restore(mode);
             if !fired.load(Ordering::SeqCst) {
+                skipped += u64::from(i <= count);
                 continue;
             }
             finish_failed += u64::from(told.finish[1] > 0);
@@ -770,6 +774,11 @@ fn every_sync_of(arm: &Arm) {
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
     assert!(fails.is_empty(), "{}", fails.join("\n\n"));
+    println!("{name}: {skipped} of the count's {total} syncs were issued by no run of theirs");
+    assert!(
+        skipped * 4 <= total,
+        "{name}: {skipped} of the {total} syncs counted were failed by no run"
+    );
     let unfailed: Vec<_> = kinds
         .iter()
         .filter(|k| !failed_kinds.contains(**k))

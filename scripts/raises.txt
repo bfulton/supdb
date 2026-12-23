@@ -517,7 +517,6 @@ tests/data/cost-entries.txt	Db::take_guarded_names	0	1	a test seam that takes aw
 tests/data/cost-entries.txt	Reader::scan_range	0	1	a scan that ends at a key: the scan's own walk a page at a time, which the scan probes count
 tests/data/cost-entries.txt	Reader::scan_prefix	0	1	a scan of the keys under a prefix, over the same walk
 tests/data/hidden.txt	Options::direct_puts	0	1	the comparison arm of puts above the greatest key written as appends (supdb-putlog)
-tests/data/door.txt	thread src/db.rs *	107	110	an open reads and checks its segments on a thread a core (in_order): the count of cores asked, the scope and the spawn
 tests/data/door.txt	cfgout src/lib.rs mod not_lent	0	1	the doctests of what does not compile outside the crate, moved off the crate's front page into a module only rustdoc's tests build
 tests/data/couplings.txt	src/db.rs vault::counted code	2	3	an open's helper threads say at the door that the open joins them
 tests/data/cost-entries.txt	Db::drop_forms	0	1	a test seam of the writer's forms, which was `Reader`'s while a Db lent its Reader mutably, at no key, entry, block or step of an operation
@@ -534,6 +533,8 @@ tests/data/couplings.txt	src/db.rs vault::Vault test	0	1	tests of the encryption
 tests/data/couplings.txt	src/db.rs vault::under test	3	4	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
 tests/data/couplings.txt	src/db/pager.rs path out of the encryption modules test	0	1	the test of a locked cache counts its mapping's resident bytes by the blocks module's count (blocks::resident_of)
 tests/data/couplings.txt	src/db/vault.rs log record test	32	34	a test's seam that begins a log file in the sealed form with no link
+tests/data/cost-entries.txt	Reader::release_shared_writes	0	1	a test seam (testing) that lifts the hold of the handles' writes from a handle's thread (tests/shared.rs, a freeze that waits for a held write), at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Reader::shared_grace_waits	0	1	a test seam (testing) that says a freeze waits for a handle's write in flight (tests/shared.rs), at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::hold_ahead	0	1	a test seam (testing) that keeps a builder ahead waiting with the forms it has built in hand (tests/settle.rs, src/db/tests/race_held.rs), at no key, entry, block or step of an operation
 tests/data/couplings.txt	src/db.rs cipher test	55	63	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs crypt test	26	30	the merge and the promotion that failed, made again under a cipher: the test names the store's cipher in its options
@@ -547,3 +548,7 @@ tests/data/door.txt	thread src/db.rs *	110	112	the threads of the store that pan
 tests/data/couplings.txt	src/db.rs cipher test	63	84	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
 tests/data/couplings.txt	src/db.rs crypt test	30	42	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
 tests/data/couplings.txt	src/db.rs vault::tests test	22	30	tests of the encryption beside the engine: a handle past its store, a refused evictor, the rests of a scan and a merge, an owed form's failed envelope, a log file with no link
+tests/data/cost-entries.txt	Reader::form_bounds	0	1	a test seam that reads the bytes of runs settles wrote into forms and the values builds were refused, so a test holds a write beside a long value run to its own cost, read by tests/db.rs, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Reader::cache_page	0	1	a test seam: the page budget the block cache's room is reckoned from, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Db::hold_upkeep_unwanted	0	1	a test seam that holds a pass of the upkeep thread until the writer asks for its upkeep back, read by tests/db.rs, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Reader::build_kinds	0	1	a test seam that reads the forms a handle built by kind and the ones it shed, read by tests/db.rs, at no key, entry, block or step of an operation

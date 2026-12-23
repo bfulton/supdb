@@ -14,6 +14,11 @@ use super::*;
 /// of each value, against an undo log over a hash table that may have grown
 /// under the transaction.
 ///
+/// In a store whose handles write its live table
+/// (`Options::shared_writers`, or a table shared on demand) `commit` applies
+/// the writes one by one: a read may see some of them, and a crash or a
+/// commit that fails may keep some (`Db::begin`).
+///
 /// The plain `append` + `commit` path stays for callers that do not need
 /// rollback; it is atomic too, by the same commit frame.
 pub struct Txn<'a> {

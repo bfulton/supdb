@@ -434,6 +434,10 @@ fn a_refused_shared_write(tag: &str, site: BlockSite) {
         .put_if(b"third", None, b"three")
         .expect_err("a write that finds the table full for a refusal answers it");
     assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
+    let e = h
+        .rmw(b"first", b"four", |_| {})
+        .expect_err("and so does a read-modify-write");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
     // The writer's own write into the table the refusal filled answers it
     // too, through its commit, and is not written to a table sealed in
     // its place (`Db::write_shared_own`).
@@ -514,6 +518,35 @@ fn a_snapshots_block_refused_once_is_made_and_given_back() {
     drop(h);
     db.flush().unwrap();
     assert_eq!(all(&db), expect);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle's read-modify-write of a key the table holds, by a value of
+/// another length that needs a block of the value arena's, each refused: the
+/// refusal is its answer, its closure is not called, and the key holds what
+/// it held.
+#[test]
+fn a_refused_block_refuses_a_handles_read_modify_write() {
+    let d = common::scratch("rmw-refused");
+    let mut db = Db::create(&d, shared_opts()).unwrap();
+    let h = db.writer().unwrap();
+    assert!(h.put(b"held", b"one").unwrap());
+    db.refuse_blocks(BlockSite::Huge, 0, u64::MAX);
+    let mut puts = 0u32;
+    while h.put(&puts.to_be_bytes(), &[b'v'; 4096]).is_ok() {
+        puts += 1;
+        assert!(puts < 1 << 16, "the premise, a block refused");
+    }
+    assert!(db.blocks_refused() > 0, "the premise, a block refused");
+    let mut called = 0;
+    let e = h
+        .rmw(b"held", &[b'l'; 8192], |_| called += 1)
+        .expect_err("the refusal is the write's answer");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{e}");
+    assert_eq!(called, 0, "a closure of a put not made");
+    assert_eq!(read_vec(&h, b"held"), [b"one".to_vec()]);
+    drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
