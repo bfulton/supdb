@@ -47,6 +47,7 @@ jobs:
           name: cover
           if-no-files-found: ignore
           path: |
+            target/cover/run.log
             target/cover/runs.log
             target/cover/objects.txt
             target/cover/cover.lcov
