@@ -1804,8 +1804,13 @@ impl Cursor<'_> {
             }
             return Ok(());
         }
+        let Some(last) = self.bufs.items.last() else {
+            if borrowed {
+                r.shared.readers.page_idle_at(r.own());
+            }
+            return self.end(Err(page_of_no_values()));
+        };
         // The least key above the last: the last with a zero after it.
-        let last = self.bufs.items.last().expect("a page of keys");
         let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
         next.push(0);
         self.next = Some(next);

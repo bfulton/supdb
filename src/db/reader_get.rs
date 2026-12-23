@@ -3053,6 +3053,9 @@ impl Reader {
             if ended || n < want {
                 break;
             }
+            if first {
+                return Err(page_of_no_values());
+            }
             if rests {
                 self.read_rest();
             }
@@ -3084,13 +3087,18 @@ impl Reader {
             });
         }
         let mut last: Vec<u8> = Vec::new();
+        let mut handed = false;
         let keys = self.scan(from, limit, |k, v| {
+            handed = true;
             if last.as_slice() != k {
                 last.clear();
                 last.extend_from_slice(k);
             }
             f(k, v)
         })?;
+        if keys == limit && !handed {
+            return Err(page_of_no_values().into());
+        }
         let next = (keys == limit).then(|| {
             last.push(0);
             last
@@ -3302,7 +3310,9 @@ impl Reader {
             // one walk is: by its own, a walk of `SCAN_REST` keys, a scan of
             // the whole store read random under a cipher where the plain
             // store's read ahead.
+            let mut handed = false;
             let n = self.scan_body(&next, want, limit, |k, v| {
+                handed = true;
                 if last.as_slice() != k {
                     last.clear();
                     last.extend_from_slice(k);
@@ -3312,6 +3322,9 @@ impl Reader {
             seen += n;
             if n < want || seen >= limit {
                 return Ok(seen);
+            }
+            if !handed {
+                return Err(page_of_no_values());
             }
             if slot.is_some() {
                 self.read_rest();
