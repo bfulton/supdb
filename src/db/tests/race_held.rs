@@ -832,6 +832,7 @@ fn a_handles_grant_of_the_records_place_is_given_back() {
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
+        publish_in_background: false,
         scan_cache_ahead: false,
         scan_cache_copies_fit: true,
         zpages: ZPages::Off,
@@ -850,6 +851,10 @@ fn a_handles_grant_of_the_records_place_is_given_back() {
         assert!(h.grant_copies(1 << 30, 4096), "the premise: a grant");
     };
     let stand = |db: &Db| db.shared.copies_stand.load(AtomicOrdering::Acquire);
+    let beside = |db: &Db| match &db.maint {
+        MaintHome::Here(m) => m.place_beside(),
+        MaintHome::Away(_) => panic!("the premise: segment work done inline"),
+    };
     let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
     scan(&a);
     scan(&b);
@@ -866,8 +871,13 @@ fn a_handles_grant_of_the_records_place_is_given_back() {
     db.commit().unwrap();
     scan(&a);
     assert_eq!(stand(&db), 1, "a grant with no point read near");
+    assert!(beside(&db), "a grant that stands");
     assert_eq!(a.count(b"k00002").unwrap(), 1);
     assert!(!db.points_far(), "the premise: a point read is near");
+    // A handle that reads only points from here on makes no scan to give its
+    // grant back at: the segment work reads none all the same.
+    assert_eq!(stand(&db), 1, "the premise: a grant nobody looked at");
+    assert!(!beside(&db), "a grant a point read ended");
     db.put(b"k00001", b"z");
     db.commit().unwrap();
     scan(&a);
