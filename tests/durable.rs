@@ -12326,6 +12326,158 @@ fn what_a_sync_promised_of_a_held_log_is_not_lost_when_the_newest_slot_is_damage
     }
 }
 
+/// The forms a store takes that a test of a damaged slot runs over: of
+/// files and in one file, each in the clear and under a cipher.
+fn oo_forms() -> Vec<(String, Options)> {
+    let arms = std::iter::once(("clear", base())).chain(cipher_arm());
+    arms.flat_map(|(arm, o)| {
+        [("files", false), ("one", true)].map(|(form, one_file)| {
+            let o = Options {
+                one_file,
+                ..o.clone()
+            };
+            (format!("{arm}-{form}"), o)
+        })
+    })
+    .collect()
+}
+
+/// The newest slot of `d` damaged: the open is refused with `words`, and
+/// the store opens whole once the slot is put back.
+fn oo_refused_then_whole(d: &Path, opts: &Options, words: &str, model: &SsModel, tag: &str) {
+    let newest = &oo_by_age(d)[0];
+    let saved = std::fs::read(newest).unwrap();
+    oo_damage(newest);
+    oo_refused(d, opts, words, tag);
+    std::fs::write(newest, &saved).unwrap();
+    let db = Db::open(d, opts.clone()).expect("the store with its slot put back opens");
+    oo_holds(&db, model, tag);
+    db.crash();
+}
+
+/// The word a `sync` leaves in the log of what the slot covers
+/// (`Wal::name_covered`) is left whatever stands between the seal and the
+/// `sync`: a reopen, whose life takes the slot as what is covered and has
+/// written nothing, or a commit of a frame of its own, which moves what the
+/// log's syncs cover past the slot.
+#[test]
+fn a_sync_after_a_reopen_or_a_later_commit_names_what_the_slot_covers() {
+    for (form, base) in oo_forms() {
+        for reopened in [true, false] {
+            let tag = &format!("word-{form}-{reopened}");
+            let d = scratch(&format!("oo-{tag}"));
+            let opts = Options {
+                sync: SyncPolicy::Explicit,
+                direct_ingest: false,
+                promote: false,
+                flush_schedules: false,
+                ..base.clone()
+            };
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            let mut model = SsModel::new();
+            let mut put = |db: &mut Db, i: u32| {
+                db.put(key(i).as_bytes(), b"synced");
+                model.insert(key(i).into_bytes(), vec![b"synced".to_vec()]);
+            };
+            for i in (0..13).rev() {
+                put(&mut db, i);
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+            if reopened {
+                db.crash();
+                db = Db::open(&d, opts.clone()).unwrap();
+            } else {
+                put(&mut db, 13);
+                db.commit().unwrap();
+            }
+            db.sync().unwrap();
+            db.crash();
+            // A commit's own frame stands past a gap where the slot before
+            // is taken, which is refused before the page's word is asked.
+            let words = ["wal sequence gap", "was on the device"][usize::from(reopened)];
+            oo_refused_then_whole(&d, &opts, words, &model, tag);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A slot written before any log file had retired needs the store's first
+/// one: with the slot that retired it damaged, the slot before is refused
+/// and not answered without the commits a `sync` had covered in that file.
+/// Over a slot a seal wrote, over a checkpoint's, which is written before
+/// the store has a log file at all, and over the slots an open writes in
+/// place of an older release's, whose store had retired some.
+#[test]
+fn a_slot_from_before_a_log_file_retired_is_not_taken_past_it() {
+    for (form, base) in oo_forms() {
+        for from in ["seal", "checkpoint", "upgrade"] {
+            // A checkpoint is of a store in the clear alone, and the older
+            // release's slot built here is of files.
+            if from == "checkpoint" && !form.starts_with("clear")
+                || from == "upgrade" && form != "clear-files"
+            {
+                continue;
+            }
+            let tag = &format!("retired-{form}-{from}");
+            let root = scratch(&format!("oo-{tag}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut d = root.join("store");
+            let opts = Options {
+                sync: SyncPolicy::EveryN(1000),
+                direct_ingest: false,
+                seal_rotates_wal: true,
+                seal_bytes: 40 << 10,
+                l0_trigger: 1000,
+                promote: false,
+                flush_schedules: false,
+                recycle_wal: false,
+                ..base.clone()
+            };
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            let mut model = SsModel::new();
+            let mut put = |db: &mut Db, is: std::ops::Range<u32>| {
+                for i in is.rev() {
+                    db.put(key(i).as_bytes(), &[b'v'; 100]);
+                    model.insert(key(i).into_bytes(), vec![vec![b'v'; 100]]);
+                }
+                db.commit().unwrap();
+            };
+            put(&mut db, 0..20);
+            db.seal().unwrap();
+            db.settle().unwrap();
+            if from == "checkpoint" {
+                db.checkpoint(&root.join("copy")).unwrap();
+                d = root.join("copy");
+            }
+            db.crash();
+            if from == "upgrade" {
+                let [newest, other] = oo_by_age(&d);
+                let b = std::fs::read(&newest).unwrap();
+                let v3 = common::manifest_v3_of(&b, oo_seq(&b).unwrap());
+                std::fs::write(&newest, v3).unwrap();
+                std::fs::remove_file(other).unwrap();
+            }
+            let mut db = Db::open(&d, opts.clone()).unwrap();
+            put(&mut db, 20..70);
+            db.sync().unwrap();
+            let first = wal_names(&d);
+            db.crash();
+            let mut db = Db::open(&d, opts.clone()).expect("a store no slot of which is damaged");
+            assert_eq!(first.len(), 1, "{tag}: premise: {first:?}");
+            put(&mut db, 70..700);
+            db.seal().unwrap();
+            db.settle().unwrap();
+            db.crash();
+            let left = wal_names(&d);
+            assert!(!left.contains(&first[0]), "{tag}: premise: {left:?}");
+            oo_refused_then_whole(&d, &opts, OO_LOG, &model, tag);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+}
+
 /// What a handle wrote into a shared table is in no log, and is durable by
 /// the `flush` or the `sync` that seals it alone: with the slot that seal
 /// wrote damaged, the open holds every key or refuses, with every file as

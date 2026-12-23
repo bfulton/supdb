@@ -956,8 +956,8 @@ pub(super) fn manifest_encode_as(
 }
 
 /// `manifest_encode_as` with the log file the slot needs behind the format
-/// word (`Manifest::needs_log`), where a format is recorded: zero says
-/// nothing is known of it. A reader from before the word stops at the
+/// word (`Manifest::needs_log`), where a format is recorded: zero is
+/// the store's first. A reader from before the word stops at the
 /// format and never reads it. Behind it the slot's checks
 /// (`MANIFEST_CLEAN` where `clean`), which a reader from before them never
 /// reads and a release from before them never writes.
@@ -1498,8 +1498,10 @@ pub(super) struct Manifest {
     /// durable that covers it, so where the slot an open takes needs a
     /// log file the directory lacks, a newer slot had retired it and the
     /// open has fallen back past that slot's writes (`Db::open_refusals`).
-    /// Zero where nothing is known: a slot from before the word, a store
-    /// that has retired nothing, a checkpoint, which holds no log.
+    /// Zero where none has retired: the slot needs the store's first log
+    /// file, 0, which a checkpoint's or a creation's slot is written before.
+    /// In a slot of a format before this release's (`STORE_FORMAT`), zero
+    /// may be of a store that had retired some, and says nothing.
     pub(super) needs_log: u64,
     /// Whether the slot says that no partition it names holds a record with
     /// no value (`MANIFEST_CLEAN`): what a release that keeps the rule
@@ -3023,7 +3025,7 @@ mod store_format {
     }
 
     /// A number no store counts to, in a slot under a checksum made for it
-    /// or in a log file's name, is damage: the next one after it would wrap
+    /// or in the name of a file, is damage: the next one after it would wrap
     /// to the first. Each open answers an error that says so, and leaves
     /// the directory as found.
     #[test]
@@ -3040,6 +3042,12 @@ mod store_format {
             ("the slot's own", slot(u64::MAX, m.covered, m.needs_log)),
             ("covered", slot(m.seq + 2, u64::MAX, m.needs_log)),
             ("the log's", slot(m.seq + 2, m.covered, u64::MAX)),
+            ("a segment's", {
+                let name = format!("seg-{}-{:016}.sup", u64::MAX, m.covered);
+                std::fs::write(d.join(&name), b"").unwrap();
+                let names = [name];
+                manifest_encode_with(m.seq + 2, m.covered, &names, &[], Some(m.format), 0, false)
+            }),
         ] {
             for s in MANIFEST_SLOTS {
                 std::fs::write(d.join(s), &forged).unwrap();
@@ -3049,19 +3057,26 @@ mod store_format {
             assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{what}: {e}");
             assert_eq!(the_directory(&d), before, "{what}: left as found");
         }
+        std::fs::remove_file(d.join(format!("seg-{}-{:016}.sup", u64::MAX, m.covered))).unwrap();
         for (s, was) in MANIFEST_SLOTS.iter().zip(was) {
             match was {
                 Some(b) => std::fs::write(d.join(s), b).unwrap(),
                 None => std::fs::remove_file(d.join(s)).unwrap(),
             }
         }
-        let log = d.join(format!("wal-{}", u64::MAX));
-        std::fs::write(&log, b"").unwrap();
-        let before = the_directory(&d);
-        let e = Db::open(&d, Options::default()).err().expect("a log file");
-        assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{e}");
-        assert_eq!(the_directory(&d), before, "left as found");
-        std::fs::remove_file(&log).unwrap();
+        for name in [
+            format!("wal-{}", u64::MAX),
+            format!("direct-{}.tmp", u64::MAX),
+            format!("cov-{:016}-{}", 1, u64::MAX),
+        ] {
+            std::fs::write(d.join(&name), b"").unwrap();
+            let before = the_directory(&d);
+            let e = Db::open(&d, Options::default()).err().expect(&name);
+            assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{name}: {e}");
+            assert!(e.to_string().contains("no store counts to"), "{name}: {e}");
+            assert_eq!(the_directory(&d), before, "{name}: left as found");
+            std::fs::remove_file(d.join(&name)).unwrap();
+        }
         Db::open(&d, Options::default()).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }

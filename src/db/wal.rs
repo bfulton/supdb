@@ -1590,7 +1590,9 @@ impl Wal {
             id,
             paged,
             durable,
-            handed: durable,
+            // What the walk ended at: this process has synced none of it,
+            // and its first sync of the log covers all of it.
+            handed: seq,
             #[cfg(feature = "cipher")]
             laid: Vec::new(),
             pages: 0,
@@ -2333,8 +2335,8 @@ impl Wal {
     }
 
     /// The header of the file's last page written again to name `covered`,
-    /// the sequence a slot on the device covers (`Shared::log_covered`),
-    /// where nothing the file holds was synced past it: the commits below
+    /// the sequence a slot on the device covers (`Shared::log_covered`), or
+    /// what a sync of the log covered where that is past it: the commits below
     /// it whose frames this log dropped or never took are in segments that
     /// slot names, and an open that passes the slot over, damaged, finds
     /// here that they were on the device (`Wal::durable_named`). The header
@@ -2349,8 +2351,9 @@ impl Wal {
     #[cold]
     #[inline(never)]
     pub(super) fn name_covered(&mut self, covered: u64) -> Result<()> {
+        let covered = covered.max(self.durable);
+        let page = (self.written - 1) / WAL_PAGE;
         if self.paged {
-            let page = (self.written - 1) / WAL_PAGE;
             let h = wal_page_header(self.id, page, covered);
             let from = wal_page_from(page * WAL_PAGE, self.head);
             let r = if self.fail_next.is_some() {
@@ -2364,9 +2367,9 @@ impl Wal {
             }
             if !self.written.is_multiple_of(WAL_PAGE) {
                 self.tail[..WAL_PAGE_HEAD].copy_from_slice(&h);
-                self.named = (page, covered);
             }
         }
+        self.named = (page, covered);
         self.durable = covered;
         Ok(())
     }

@@ -257,43 +257,58 @@ impl Db {
         Ok(())
     }
 
-    /// The open's refusals of the slot it takes, made before it removes
-    /// or writes anything, so that a store it cannot read as the slot says
-    /// is left as it was found. Every segment the slot names is in the
-    /// directory, since a slot names only what is durable and a landing
-    /// removes nothing until the slot that stops naming it is: in the clear by the open's listing
-    /// (`listed`, sorted), under a cipher by each envelope looked for,
-    /// since the listing there is of the names a slot gave the store.
+    /// The ids of the log files among a directory's names.
+    pub(super) fn log_ids(listed: &[String]) -> impl Iterator<Item = u64> + '_ {
+        listed
+            .iter()
+            .filter_map(|n| n.strip_prefix("wal-")?.parse().ok())
+    }
+
+    /// The names of a store held to the numbers one counts to
+    /// (`NUMBER_END`), those the slot taken gives (`names`) and those of the
+    /// log files and runs in the directory (`listed`): the next of each
+    /// takes the number after the greatest there is.
+    pub(super) fn number_refusal(names: &[String], listed: &[String]) -> Result<()> {
+        let past = |n: &&String| {
+            let id = Db::name_id(n).or_else(|| {
+                let run = n
+                    .strip_prefix("direct-")
+                    .and_then(|r| r.strip_suffix(".tmp"));
+                run.or_else(|| n.strip_prefix("wal-"))?.parse().ok()
+            });
+            let ends = [id, Db::name_end_seq(n), Db::cov_range(n).map(|r| r.1)];
+            ends.into_iter().flatten().any(|i| i >= NUMBER_END)
+        };
+        let logs = listed
+            .iter()
+            .filter(|n| ["wal-", "direct-", "cov-"].iter().any(|p| n.starts_with(p)));
+        match names.iter().chain(logs).find(past) {
+            Some(n) => Err(err(&format!(
+                "refused: {n} has a number no store counts to; nothing was removed"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// The slot taken held to the log file it needs (`Manifest::needs_log`):
     /// a log file retires only behind a slot known durable that covers it,
     /// and that slot needs a later one, so where the file is gone a newer
     /// slot retired it and the open is falling back past that slot's
     /// writes, which no log holds now. Refused with every file as found.
     ///
-    /// A slot that names no log file needs none, but for a creation's, of
-    /// sequence 0: the store's first log file and that slot are behind one
-    /// barrier, made before the creation returns and before any later log
-    /// file is, so a later one listed (`listed`) with the first gone says
+    /// Zero, where it says that none had retired (`told`), needs the
+    /// store's first log file once there is a second: the first is named
+    /// durably before a second is made, by the creation or by the
+    /// rotation (`Db::rotate_wal_as`), so a later one listed (`listed`) with the first gone says
     /// a newer slot retired the first.
     pub(super) fn log_refusal(
         dir: &Path,
         slot: &str,
-        seq: u64,
+        told: bool,
         needs_log: u64,
         listed: &[String],
     ) -> Result<()> {
-        let id = |n: &String| n.strip_prefix("wal-").and_then(|r| r.parse::<u64>().ok());
-        if let Some(n) = listed
-            .iter()
-            .find(|n| id(n).is_some_and(|i| i >= NUMBER_END))
-        {
-            return Err(err(&format!(
-                "refused: {n} has a log file's name and a number no store counts to; \
-                 nothing was removed"
-            )));
-        }
-        let later = |n: &String| id(n).is_some_and(|i| i > 0);
-        if needs_log == 0 && (seq > 0 || !listed.iter().any(later)) {
+        if needs_log == 0 && !(told && Db::log_ids(listed).any(|i| i > 0)) {
             return Ok(());
         }
         let name = format!("wal-{needs_log:08}");
@@ -362,6 +377,13 @@ impl Db {
         Ok(check_store_format(named, 1).expect_err("version 1 is refused"))
     }
 
+    /// The open's refusals of the slot it takes, made before it removes
+    /// or writes anything, so that a store it cannot read as the slot says
+    /// is left as it was found. Every segment the slot names is in the
+    /// directory, since a slot names only what is durable and a landing
+    /// removes nothing until the slot that stops naming it is: in the clear by the open's listing
+    /// (`listed`, sorted), under a cipher by each envelope looked for,
+    /// since the listing there is of the names a slot gave the store.
     pub(super) fn open_refusals(
         dir: &Path,
         slot: &str,

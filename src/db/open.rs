@@ -1401,7 +1401,10 @@ impl Db {
         // Under a cipher, the log file the slot taken hands on to and that
         // file's link, which the walk holds it to.
         let slot_link = manifest.log_link;
-        let needs_log = manifest.needs_log;
+        let mut needs_log = manifest.needs_log;
+        // Whether zero there says that no log file had retired
+        // (`Manifest::needs_log`).
+        let told = matches!(manifest.format, STORE_FORMAT | STORE_FORMAT_ONE);
         // Whether the slot taken says no partition it names holds a record
         // with no value (`MANIFEST_CLEAN`): every slot this open writes
         // says what that one did, since it names those partitions before
@@ -1419,7 +1422,14 @@ impl Db {
             held.is_some(),
             one.as_ref().map(|o| &**o.one()),
         )?;
-        Db::log_refusal(dir, taken, mseq, needs_log, &listed)?;
+        Db::number_refusal(&live, &listed)?;
+        Db::log_refusal(dir, taken, told, needs_log, &listed)?;
+        if !told && needs_log == 0 {
+            // The slots this open writes in the taken one's place need the
+            // oldest log file there is, which is removed only behind a slot
+            // that covers it.
+            needs_log = Db::log_ids(&listed).min().unwrap_or(0);
+        }
         // And what it does not name, before the log is replayed, which an
         // open that refuses here would have done for nothing.
         if held.is_none() {
@@ -2580,7 +2590,9 @@ impl Db {
             stream_recycled: AtomicU64::new(0),
             runs: Default::default(),
             manifest_seq: AtomicU64::new(0),
-            log_covered: AtomicU64::new(0),
+            // The slot taken is on the device by this open's own sync of it
+            // (`vault::sync_slot`, above), and so is what it covers.
+            log_covered: AtomicU64::new(sealed),
             forms_cloned: AtomicU64::new(0),
             settle_placed: AtomicU64::new(0),
             settle_converted: AtomicU64::new(0),

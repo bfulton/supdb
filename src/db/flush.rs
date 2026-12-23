@@ -1229,15 +1229,17 @@ impl Db {
         self.name_covered()
     }
 
-    /// The live log told of what a slot on the device covers past every
-    /// commit a sync of the log has (`Wal::name_covered`), as a `sync`
-    /// returns: under a policy whose log drops what a
-    /// slot covers, that slot alone says those commits were durable, and an
-    /// open that finds it damaged is to refuse the slot before it and not
-    /// answer the store without them.
+    /// The live log told of what a slot on the device covers past what the
+    /// log's last page names (`Wal::name_covered`), as a `sync` returns:
+    /// under a policy whose log drops what a slot covers, that slot alone
+    /// says those commits were durable, and an open that finds it damaged
+    /// is to refuse the slot before it and not answer the store without
+    /// them. The slot an open took is one, which that open synced itself
+    /// (`Shared::log_covered`): what the page an earlier process left names
+    /// is not known, so the first `sync` after an open writes the word.
     fn name_covered(&mut self) -> crate::Result<()> {
         let covered = self.shared.log_covered.load(AtomicOrdering::Acquire);
-        if covered > self.wal.durable {
+        if covered > self.wal.named.1 {
             self.wal.name_covered(covered)?;
         }
         Ok(())
