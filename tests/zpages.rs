@@ -15139,13 +15139,15 @@ fn the_raw_files_come_back_into_the_room_of_forms_given_up() {
 
 /// Forms given up over records that never left the page cache: nothing
 /// refaults, so the refill is over a second after the raw files were looked
-/// at, and a misfit that comes later is priced from its first interval.
+/// at or the last page came, the second time as the first, and a misfit
+/// that comes later is priced from its first interval.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_refill_nothing_refaults_in_ends_and_a_later_misfit_is_priced_at_once() {
     if !Db::trim_supported() {
         return;
     }
+    let ms = std::time::Duration::from_millis;
     let (dir, mut db, model, inject) = auto_store_with(
         "auto-refill-quiet",
         1 << 30,
@@ -15159,24 +15161,38 @@ fn a_refill_nothing_refaults_in_ends_and_a_later_misfit_is_priced_at_once() {
     );
     let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
     let r = db.reader().unwrap();
-    forms_over(&mut db, &keys);
-    advance_tick(&db, std::time::Duration::from_millis(100));
-    db.add_upkeep_wait(3_600_000_000_000);
-    assert!(db.count(&keys[0]).unwrap() > 0);
-    db.put(&keys[1], b"b");
-    db.commit().unwrap();
-    common::wait_for("the refill's look", || db.zpage_counts().refills == 1);
-    advance_tick(&db, std::time::Duration::from_millis(100));
-    assert!(db.zpage_counts().refill_left > 0, "a refill is on");
-    advance_tick(&db, std::time::Duration::from_millis(900));
-    assert!(db.zpage_counts().refill_left > 0, "a second is not up");
-    advance_tick(&db, std::time::Duration::from_millis(200));
-    assert_eq!(db.zpage_counts().refill_left, 0, "nothing came: over");
+    for round in 1..=2 {
+        forms_over(&mut db, &keys);
+        advance_tick(&db, ms(100));
+        db.hold_trim(true);
+        db.add_upkeep_wait(3_600_000_000_000);
+        assert!(db.count(&keys[0]).unwrap() > 0);
+        db.put(&keys[1], b"b");
+        db.commit().unwrap();
+        common::wait_for("the forms given up", || db.upkeep_outran());
+        advance_tick(&db, ms(100));
+        assert!(db.zpage_counts().refill_left > 0, "the refill begun");
+        // The look for the raw files comes late in the second.
+        advance_tick(&db, ms(900));
+        db.hold_trim(false);
+        common::wait_for("the refill's look", || db.zpage_counts().refills == round);
+        advance_tick(&db, ms(100));
+        advance_tick(&db, ms(900));
+        assert!(db.zpage_counts().refill_left > 0, "a second is not up");
+        // A page a step, and the second is counted from the last.
+        inject.set_refault_rate(10.0);
+        advance_tick(&db, ms(100));
+        inject.set_refault_rate(0.0);
+        advance_tick(&db, ms(900));
+        assert!(db.zpage_counts().refill_left > 0, "a page came");
+        advance_tick(&db, ms(200));
+        assert_eq!(db.zpage_counts().refill_left, 0, "nothing came: over");
+    }
 
     let c = db.zpage_counts();
     inject.set_budget((c.model_hash_bytes + c.model_record_bytes) / 2);
     inject.set_refault_rate(1_000_000.0);
-    advance_tick(&db, std::time::Duration::from_secs(1));
+    advance_tick(&db, ms(1000));
     let c = db.zpage_counts();
     assert_eq!((c.phase, c.sel_excess_ns), (1, 0), "SUSPECT: {c:?}");
     let mut at = 0usize;
@@ -15189,19 +15205,40 @@ fn a_refill_nothing_refaults_in_ends_and_a_later_misfit_is_priced_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What stands beside the faulting reads in
+/// `faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form`.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Beside {
+    /// A commit before each window of reads.
+    Writes,
+    /// A commit inside each window.
+    WritesInside,
+    /// Nothing.
+    Alone,
+    /// A commit and a scan a window.
+    Scans,
+    /// A commit a window, the records past the budget without the cache.
+    Misfit,
+}
+
 /// Point reads that fault beside a writer, in a store whose records would
 /// fit were the block cache's copies not there, and no scan: what the reads
-/// wait is counted toward giving the cache up, which ends the faults, and
-/// buys no compact form. With no commit the upkeep keeps nothing current
-/// and the writer has no turn to give anything up at, and the same faults
-/// buy the form.
+/// wait is counted toward giving the cache up, whether or not a commit
+/// falls among them, which ends the faults, and buys no compact form.
+/// Faults that go on past that are not the cache's and buy it. With no
+/// commit the upkeep keeps nothing current and the writer has no turn to
+/// give anything up at, with scans the cache is wanted, and with records
+/// that do not fit without it giving it up answers nothing: there the same
+/// faults buy the form.
 #[cfg(target_os = "linux")]
 #[test]
 fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
-    for writes in [true, false] {
-        let what = format!("writes {writes}");
+    use Beside::*;
+    for beside in [Writes, WritesInside, Alone, Scans, Misfit] {
+        let what = format!("{beside:?}");
         let (dir, mut db, model, inject) = auto_store_with(
-            &format!("auto-cache-faults-{writes}"),
+            &format!("auto-cache-faults-{beside:?}"),
             1 << 20,
             1_000_000.0,
             FAULT_1MS,
@@ -15213,35 +15250,61 @@ fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
         let cache = forms_over(&mut db, &keys);
         let c = db.zpage_counts();
         let raw = c.model_hash_bytes + c.model_record_bytes;
-        assert!(cache > 0 && raw > 0, "{what}: {cache} beside {raw}");
-        inject.set_budget(raw.saturating_sub(cache / 2));
+        assert!(cache > 0 && raw > cache, "{what}: {cache} beside {raw}");
+        inject.set_budget(match beside {
+            Misfit => (raw - cache) / 2,
+            _ => raw.saturating_sub(cache / 2),
+        });
         advance_tick(&db, std::time::Duration::from_secs(1));
         let c = db.zpage_counts();
         assert_eq!((c.phase, c.gate), (1, 1), "{what}: SUSPECT: {c:?}");
         let mut at = 0usize;
-        let mut turns = 0;
-        while turns < 100 && !db.upkeep_outran() && db.zpage_counts().phase == 1 {
-            turns += 1;
-            if writes {
+        let mut turn = |db: &mut Db, n: usize, until_up: bool| {
+            let commit = |db: &mut Db| {
                 let passes = db.upkeep_counts()[0];
-                db.put(&keys[0], &[turns as u8]);
+                db.put(&keys[0], &[n as u8]);
                 db.commit().unwrap();
                 common::wait_for(&format!("{what}: the commit filed or given up"), || {
                     db.upkeep_counts()[0] > passes || db.upkeep_outran()
                 });
-                // Given up, and the faults with it: the seam's would go on.
-                if db.upkeep_outran() {
-                    break;
-                }
+            };
+            if !matches!(beside, Alone | WritesInside) {
+                commit(db);
+            }
+            // Given up, and the faults with it: the seam's would go on.
+            if until_up && db.upkeep_outran() {
+                return;
+            }
+            if beside == Scans {
+                assert_eq!(db.scan(b"", 1, kv(&mut |_, _| {})).unwrap(), 1);
             }
             reads(&r, &keys, &inject, 640, &mut at, 3);
-            close_window(&db, &r, &keys[0]);
+            if beside == WritesInside {
+                commit(db);
+                if until_up && db.upkeep_outran() {
+                    return;
+                }
+            }
+            close_window(db, &r, &keys[0]);
+        };
+        let mut turns = 0;
+        while turns < 100 && !db.upkeep_outran() && db.zpage_counts().phase == 1 {
+            turns += 1;
+            turn(&mut db, turns, true);
         }
         let c = db.zpage_counts();
-        if writes {
+        if matches!(beside, Writes | WritesInside) {
             assert!(db.upkeep_outran(), "{what}: given up in {turns}: {c:?}");
             assert_eq!((c.phase, c.sel_builds), (1, 0), "{what}: {c:?}");
             assert_eq!(db.stats().upkeep_abandons_unscanned, 1, "{what}");
+            let mut more = 0;
+            while more < 100 && db.zpage_counts().sel_builds == 0 {
+                more += 1;
+                advance_tick(&db, std::time::Duration::from_millis(200));
+                turn(&mut db, more, false);
+            }
+            let c = db.zpage_counts();
+            assert!(c.sel_builds >= 1, "{what}: a loss that goes on: {c:?}");
         } else {
             assert!(c.sel_builds >= 1, "{what}: bought in {turns}: {c:?}");
             assert!(!db.upkeep_outran(), "{what}");

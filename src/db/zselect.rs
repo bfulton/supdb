@@ -1819,7 +1819,6 @@ impl ZSelect {
         if input.displaced || input.refilling {
             self.refilled = Some(now);
             self.excess = 0.0;
-            self.share.clear();
         }
         self.regained |= input.refilling;
         let tick = self.absorb(input, now);
@@ -7767,7 +7766,11 @@ mod tests {
         let bought = |refill: std::ops::Range<u64>| {
             let mut sel = ZSelect::new();
             (1..=200).find(|&step| {
+                let paid = sel.excess();
                 let d = pressed(&mut sel, step, refill.contains(&step));
+                if refill.start == step && step > 1 {
+                    assert!(paid > 0.0, "rent was paid by step {step}");
+                }
                 if refill.contains(&step) {
                     assert_eq!(sel.excess(), 0.0, "step {step}");
                     assert!(!sel.pressure(), "step {step}");
@@ -7778,10 +7781,10 @@ mod tests {
         let alone = bought(0..0).expect("the pressure buys");
         // A refill from the start keeps it in FITS and buys nothing.
         assert_eq!(bought(1..201), None);
-        // One that begins the step before the buy forgives the rent paid by
+        // One that begins at the buy forgives the rent paid by
         // then, and refaults that go on past it buy as they did, no sooner
         // than a second on.
-        let after = bought(alone - 1..alone + 20).expect("a loss that goes on buys");
+        let after = bought(alone..alone + 20).expect("a loss that goes on buys");
         assert!(after >= alone + 20 + 10, "{alone} {after}");
         assert!(after <= alone + 20 + 40, "{alone} {after}");
     }
@@ -7790,21 +7793,24 @@ mod tests {
     fn a_store_that_fits_the_room_a_refill_gave_it_is_believed_at_one_reading() {
         // The steps from a suspicion to FITS under a model that reads the
         // store to fit, with a refill, or the cache's own faults, over the
-        // one step before the model's next reading.
-        let steps = |displaced: bool, refilling: bool| {
+        // one step before the model's next reading; `hot`, that one reading
+        // says it does not fit.
+        let steps = |displaced: bool, refilling: bool, hot: bool| {
             let (mut sel, start) = suspect_by_hand();
             assert_eq!(sel.phase(), Phase::Suspect);
-            let mut refill = false;
+            let (mut refill, mut read) = (false, false);
             (1..=100)
                 .find(|&k| {
                     let step = start + k;
                     let tick = step.is_multiple_of(10);
                     let marked = (step + 1).is_multiple_of(10) && !refill;
+                    let misfit = hot && tick && refill && !read;
+                    read |= tick && refill;
                     refill |= marked;
                     let d = sel.step(&Input {
                         now: DT * step as u32,
                         model: tick.then_some(Model {
-                            phi_raw: 0.0,
+                            phi_raw: if misfit { 0.5 } else { 0.0 },
                             phi_z: Some(0.0),
                             phi_z_scan: Some(0.0),
                             refault_rate: 0.0,
@@ -7818,10 +7824,12 @@ mod tests {
                 })
                 .expect("a store that fits is found to")
         };
-        let slow = steps(false, false);
-        assert_eq!(steps(true, false), slow, "the forms still stand");
+        let slow = steps(false, false, false);
+        assert_eq!(steps(true, false, false), slow, "the forms still stand");
+        // The mark is for the one reading after the refill and no later.
+        assert_eq!(steps(false, true, true), steps(false, false, true));
         assert_eq!(
-            steps(false, true) + 10 * u64::from(SUSPECT_TO_FITS_TICKS - 1),
+            steps(false, true, false) + 10 * u64::from(SUSPECT_TO_FITS_TICKS - 1),
             slow
         );
     }

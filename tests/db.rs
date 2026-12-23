@@ -25270,9 +25270,11 @@ fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
 /// burst's log and builds the snapshot of its keys itself: with the upkeep
 /// inline, where a commit's maintenance is done at its return, the scan
 /// after a burst of twenty thousand new keys builds a snapshot or carries
-/// one forward. Every scan answers as the model.
+/// one forward. The memory of the forms given up is asked back. Every scan
+/// answers as the model.
 #[test]
 fn a_burst_with_the_forms_off_leaves_its_snapshot_to_the_scan_after() {
+    let _trims = trim_lock();
     {
         let case = "scan-inline";
         let upkeep = supdb::Upkeep::Inline;
@@ -25285,6 +25287,7 @@ fn a_burst_with_the_forms_off_leaves_its_snapshot_to_the_scan_after() {
                 scan_forms_off_ghost_bits: 6,
                 // The reading stands through the small commits below.
                 scan_forms_off_stale_writes: 0,
+                forms_trim_bytes: 1,
                 zpages: supdb::ZPages::Off,
                 partition_bytes: Some(256 << 10),
                 seal_bytes: 2 << 20,
@@ -25357,6 +25360,7 @@ fn a_burst_with_the_forms_off_leaves_its_snapshot_to_the_scan_after() {
         db.settle().unwrap();
         assert_eq!(db.forms_off_counts(), [0, 0, 0], "{case}: in core");
         // Out of core, starts uniform: the forms given up.
+        let begun = db.forms_trims_begun();
         db.zgate_set(2);
         for i in 0..256 {
             check(&db, &want, (next() % keys as u64) as u32, "uniform");
@@ -25366,6 +25370,11 @@ fn a_burst_with_the_forms_off_leaves_its_snapshot_to_the_scan_after() {
         }
         let c = db.forms_off_counts();
         assert!(c[0] > c[1], "{case}: the forms off: {c:?}");
+        if Db::trim_supported() {
+            wait_past("the trim the forms given up asked for", begun, || {
+                db.forms_trims_begun()
+            });
+        }
         // The burst: forty commits of a thousand writes, five hundred new
         // keys each, and no scan between them.
         for _ in 0..40 {
