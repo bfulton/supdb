@@ -2007,6 +2007,9 @@ fn a_pass_cut_inside_a_frozen_tables_writes_leaves_the_rest_owed() {
         m.append(&mut db, &key(k), "old");
     }
     db.commit().unwrap();
+    // It has this commit's post and not the next one's, whose pass is over
+    // the live table.
+    wait_for("a pass at its hold", || db.upkeep_holding());
     db.seal().unwrap();
     for &k in keys.iter().rev().take(1000) {
         m.delete(&mut db, &key(k));
