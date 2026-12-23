@@ -215,7 +215,8 @@ A store remembers nothing that says a newer copy of it existed, so you
 hold that outside it. `Db::cipher_mark` gives the store's id and the
 sequence below which every commit was durable when the last `sync`,
 `flush` or commit the policy synced returned; it never names a commit a
-crash can take. `CipherMark::to_bytes` keeps it, and
+crash can take. A mark says nothing of a sync after it, so take one after
+every sync you rely on and keep the newest. `CipherMark::to_bytes` keeps it, and
 `StoreCipher::expect` gives it back to `open`. `supdb::cipher_store_id`
 reads the id without the key.
 
@@ -227,9 +228,11 @@ What is not detected:
   directory put back from an older copy, or the log cut at a record's end.
   A log page's header names what was durable under a checksum anyone can
   compute, so rewriting one gains nothing such a cut does not;
-- with a mark, a store run on from an earlier copy of itself while it was
-  opened without the mark: two histories of one store, either of which
-  can stand past the mark;
+- with a mark, another history of the same store: a mark names a store and
+  a sequence, not which history reached it. Where the store is run on from
+  an earlier copy of itself, opened with no mark or with one older than the
+  newest sync, any copy of the history it left that stands past the mark
+  opens under it;
 - a copy of a running process resumed twice from one snapshot of a
   virtual machine: on Linux 6.11 and later, whose vDSO gives each log
   record's nonce eight bytes of the kernel's generator, two copies repeat

@@ -22,6 +22,11 @@ impl Reader {
     /// thread reads through it at a time, and a thread that wants its
     /// own asks for its own. The table grows past its first 256 slots as
     /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
+    ///
+    /// A handle may outlive the store, and reads on what it held. The last
+    /// one of a store under a cipher ends the thread that gives the store's
+    /// cache back, which until then keeps those reads within
+    /// `StoreCipher::cache_bytes`.
     pub fn reader(&self) -> crate::Result<Reader> {
         let _e = self.entered();
         self.new_reader(true).map_err(crate::Error::from)

@@ -1517,7 +1517,8 @@ pub(crate) struct Back {
 impl Back {
     /// The envelope at `path`, under `aead`, bound to `context`
     /// (`crypt::encrypt_for`): its header checked as an open of an envelope
-    /// checks it, and nothing decrypted.
+    /// checks it, and its first chunk decrypted, whose tag covers the
+    /// header.
     #[cfg(feature = "cipher")]
     pub(crate) fn open(path: &std::path::Path, aead: SecretAead, context: &[u8]) -> Result<Back> {
         // The door's question of a store's thread (`vault::door`): this

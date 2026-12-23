@@ -18,8 +18,9 @@
 //! once the cache is past its budget (`StoreCipher::cache_bytes`) and
 //! nothing has read it lately. A store of any size runs in the cache it is
 //! given, at the rate of its misses, as a plain store runs in the memory
-//! the kernel has for it; an open reads each file's header and decrypts
-//! nothing else; and a store holds no descriptor for a file once the file
+//! the kernel has for it; an open decrypts and checks each file's first
+//! chunk, and with it the header, and what the file's reader asks for to
+//! open it; and a store holds no descriptor for a file once the file
 //! has its envelope.
 //!
 //! What makes that possible is the readers asking their source for bytes
@@ -170,12 +171,16 @@
 //! directory can say that a newer one existed. The caller can: the mark it
 //! holds outside the store (`CipherMark`) names the store's id and how far
 //! on it was durable, and an open given one refuses another store and a
-//! store behind it. What a mark does not see is a store run on from an
-//! earlier copy of itself while it was opened without the mark.
+//! store behind it. What a mark does not see is which history it stands
+//! in: a store run on from an earlier copy of itself, opened with no mark
+//! or with one older than the newest sync, and then a copy of the history
+//! it left put back, where that copy stands past the mark.
 //!
 //! And what is not hidden: how many files the store has and how large each
-//! is, the size of each commit in the log, and the caller's name for its
-//! key.
+//! is, the size of each commit in the log, how many records the store has
+//! taken, which each log page's header says as of the page's writing, how
+//! many times a manifest was published, the store's id, and the caller's
+//! name for its key.
 //!
 //! # Keys and plaintext in memory
 //!
@@ -567,9 +572,11 @@ impl std::fmt::Debug for StoreCipher {
 /// names a commit a crash can take: what it says is what the store had
 /// put on the device.
 ///
-/// What a mark does not see is a store run on from an earlier copy of
-/// itself while the caller opened it without the mark: two histories of
-/// one store, either of which may stand further on than the mark.
+/// What a mark does not see is which history it stands in: a store run on
+/// from an earlier copy of itself, opened with no mark or with one older
+/// than the newest sync, and then a copy of the history it left put back,
+/// where that copy stands past the mark. Take a mark after every sync that
+/// is relied on, and keep the newest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CipherMark {
     store: [u8; 16],
