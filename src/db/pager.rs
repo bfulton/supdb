@@ -4182,7 +4182,15 @@ fn stand_there(seam: &AtomicU8) {
 mod loom_models {
     use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-    use crate::db::loom_models::model;
+    fn model(f: impl Fn() + Sync + Send + 'static) {
+        let mut b = loom::model::Builder::new();
+        // A red input's smaller bound first, as in `db::loom_models`.
+        let most = std::env::var("SUPDB_LOOM_PREEMPTIONS").ok();
+        let most = most.map_or(2, |m| m.parse().expect("a count"));
+        b.preemption_bound = Some(most.min(2));
+        b.max_branches = 100_000;
+        b.check(f);
+    }
 
     /// The telling (`tell`, `clear_told`): a fill counts and then tells,
     /// while the evictor clears the flag and then looks at the count. With
@@ -4191,7 +4199,7 @@ mod loom_models {
     /// fill.
     #[test]
     fn a_fills_telling_or_the_evictors_look_reads_the_other() {
-        model(2, || {
+        model(|| {
             let w = loom::sync::Arc::new((
                 super::LoomFlag(loom::sync::atomic::AtomicBool::new(true)),
                 loom::sync::atomic::AtomicU64::new(0),
@@ -4218,7 +4226,7 @@ mod loom_models {
     /// which completes a set with a release and reads with an acquire.
     #[test]
     fn an_envelopes_set_or_an_advice_reads_the_other() {
-        model(2, || {
+        model(|| {
             let w = loom::sync::Arc::new((
                 loom::sync::atomic::AtomicU64::new(0),
                 super::LoomFlag(loom::sync::atomic::AtomicBool::new(false)),
