@@ -702,6 +702,8 @@ impl Db {
                 merge_ahead_asks: AtomicU64::new(0),
                 merge_ahead_bytes: AtomicU64::new(0),
                 merge_syncs: AtomicU64::new(0),
+                writer_held: AtomicU64::new(0),
+                writer_turns: AtomicU64::new(0),
                 merge_cap_cuts: AtomicU64::new(0),
                 merge_cut_bytes: AtomicUsize::new(0),
                 #[cfg(test)]
@@ -2756,6 +2758,8 @@ impl Db {
             merge_ahead_asks: AtomicU64::new(0),
             merge_ahead_bytes: AtomicU64::new(0),
             merge_syncs: AtomicU64::new(0),
+            writer_held: AtomicU64::new(0),
+            writer_turns: AtomicU64::new(0),
             merge_cap_cuts: AtomicU64::new(0),
             merge_cut_bytes: AtomicUsize::new(0),
             #[cfg(test)]

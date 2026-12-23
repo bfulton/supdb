@@ -3469,7 +3469,7 @@ impl Options {
         let Some(room) = pool.2.as_ref() else {
             return;
         };
-        let reserve = merge_reserve(segs);
+        let reserve = merge_reserve(segs, self.partition_limit());
         let read = room.ordered(&mut || {
             let top = self.room_top(
                 pool,
