@@ -66,7 +66,10 @@
 // `SupdbCacheStale`, before a byte of the answer is kept, and so does one of
 // another version than the first answer to this cache named (its `ETag`).
 // The map records a hash of that version too, so a resumed cache is held to
-// the version its pages are of. It asks the server nothing until a page is
+// the version its pages are of, and one whose map says none drops them at the
+// first answer that names one. Within a session a server may name it in some
+// of its answers only: a page answered without is taken as of the version the
+// others name. A resumed cache asks the server nothing until a page is
 // missing, though: under a reused name, an object replaced since the session
 // before is answered from the old one's pages until then. Only inside a Web
 // Worker, like every sync access handle.
@@ -225,8 +228,11 @@ export class CachedBytes {
     c.free = [];
     c.slotOf = new Map();
     c.stale = null;
-    // Whether a page was written to the data file since its last flush.
-    c.unflushed = false;
+    // Whether the pages are a session's before, and so held to the version
+    // the map names for them: to none this server names, where it has none.
+    c.held = false;
+    // The slots written in the data file since its last flush.
+    c.unflushed = [];
     // Whether a page was evicted that the map in the file may still name.
     c.owed = false;
     // Whether a plan is running, and what starts each one that waits.
@@ -283,6 +289,7 @@ export class CachedBytes {
       if (w[0] !== this.ps || w[1] !== this.slots || w[6] !== META_MAGIC) return false;
       this.words.set(w);
       this.length = w[2] + w[3] * 2 ** 32;
+      this.held = true;
       for (let s = this.slots - 1; s >= 0; s--) {
         const p = this.slotPage[s];
         if (p > 0) {
@@ -323,11 +330,24 @@ export class CachedBytes {
     this.owed = false;
   }
 
-  /// The data file flushed where a page was written since its last flush.
+  /// The data file flushed where a page was written since its last flush. A
+  /// flush that fails may have lost those pages, and a later one would not
+  /// say so: they are forgotten, and fetched again where they are asked for.
   settle() {
-    if (this.unflushed) {
+    if (this.unflushed.length === 0) return;
+    const slots = this.unflushed;
+    this.unflushed = [];
+    try {
       this.data.flush();
-      this.unflushed = false;
+    } catch (e) {
+      for (const s of slots) {
+        // One evicted since is free already.
+        if (this.slotPage[s] <= 0) continue;
+        this.slotOf.delete(this.slotPage[s] - 1);
+        this.slotPage[s] = 0;
+        this.free.push(s);
+      }
+      throw e;
     }
   }
 
@@ -382,8 +402,7 @@ export class CachedBytes {
       const [a, b] = versionHash(r.version);
       // The version as this session met it, or as the map a session before
       // left says it.
-      const other =
-        this.version === undefined ? w[4] && w[5] && (w[4] !== a || w[5] !== b) : r.version !== this.version;
+      const other = this.version === undefined ? this.held && (w[4] !== a || w[5] !== b) : r.version !== this.version;
       if (other) {
         throw this.drop(
           `its fetcher now answers for version ${r.version}, not ${this.version ?? "the one its pages are of"} ` +
@@ -583,7 +602,7 @@ export class CachedBytes {
         pad.set(out, 0);
         out = pad;
       }
-      this.unflushed = true;
+      this.unflushed.push(s);
       writeWhole(this.data, out, s * this.ps);
       this.slotPage[s] = p0 + i + 1;
       this.slotOf.set(p0 + i, s);
