@@ -225,10 +225,8 @@ fn a_shared_table_is_full_at_the_end_of_what_it_addresses() {
         let mut l = TableLocal::default();
         st.claimed
             .store(SLAB_BLOCKS << SLAB_SHIFT, AtomicOrdering::Relaxed);
-        if !records {
-            assert!(!put(&m, &mut l, b"k", b"v"), "an entry with no number");
-            assert!(m.full() && m.shared_refusal().is_none());
-        }
+        assert!(matches!(m.claim_shared(st), Ok(None)), "no number is left");
+        assert!(!put(&m, &mut l, b"k", b"v"));
         st.claimed.store(0, AtomicOrdering::Relaxed);
     }
 }

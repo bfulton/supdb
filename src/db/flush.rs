@@ -7,19 +7,18 @@ use super::*;
 /// piece's key section past `cap`, as a merge cuts its output
 /// (`Emitter::cut`): a batch committed whole is one table, whatever its
 /// size. `key_at` and `record` are the table's `n` keys in order and the
-/// most each one's record takes; `cuts` is how many pieces more were
-/// numbered.
+/// most each one's record takes; `numbered` is how many pieces have a
+/// number.
 #[cold]
 #[inline(never)]
 fn cut_ranges<'a>(
     ranges: Vec<Fence>,
     n: usize,
     cap: usize,
-    cuts: usize,
+    numbered: usize,
     key_at: &dyn Fn(usize) -> &'a [u8],
     record: &mut dyn FnMut(usize) -> usize,
 ) -> Result<Vec<Fence>> {
-    let most = ranges.len() + cuts;
     let mut out = Vec::new();
     let mut at = 0;
     for (mut lo, hi) in ranges {
@@ -40,7 +39,7 @@ fn cut_ranges<'a>(
         }
         out.push((lo, hi));
     }
-    debug_assert!(out.len() <= most, "{} pieces of {most}", out.len());
+    debug_assert!(out.len() <= numbered, "{} pieces of {numbered}", out.len());
     Ok(out)
 }
 
@@ -701,15 +700,15 @@ impl Db {
         // two that a cut parts hold over the limit between them.
         let recs_cap = opts.max_recs().min(flatindex::MAX_RECS);
         let recs = table.records_most(self.opts.inline_bytes);
-        let cuts = if recs > recs_cap {
-            recs.div_ceil(recs_cap) * 2
-        } else {
-            0
-        };
+        let cut = recs > recs_cap;
+        let mut numbered = fences.len().max(1);
+        if cut {
+            numbered += recs.div_ceil(recs_cap) * 2;
+        }
         let first_id = self
             .shared
             .next_seg
-            .fetch_add((fences.len().max(1) + cuts) as u64, AtomicOrdering::Relaxed);
+            .fetch_add(numbered as u64, AtomicOrdering::Relaxed);
         let background_io = self.opts.background_io;
         let sync_every = self.opts.seal_sync_every;
         let inline_max = self.opts.inline_bytes;
@@ -928,7 +927,7 @@ impl Db {
             } else {
                 fences
             };
-            let ranges = if cuts == 0 {
+            let ranges = if !cut {
                 ranges
             } else {
                 // A key's record at the most: its writes', or a run's that
@@ -949,7 +948,14 @@ impl Db {
                     };
                     key_at(at).len() + (RECORD_OVERHEAD * writes.max(1) + bytes).min(most)
                 };
-                cut_ranges(ranges, order.len(), recs_cap, cuts, &key_at, &mut record)?
+                cut_ranges(
+                    ranges,
+                    order.len(),
+                    recs_cap,
+                    numbered,
+                    &key_at,
+                    &mut record,
+                )?
             };
             let mut names = Vec::new();
             let mut facts = Vec::new();
