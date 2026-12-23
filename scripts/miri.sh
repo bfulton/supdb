@@ -1,7 +1,7 @@
 #!/bin/sh
-# The library's tests of its unsafe code under Miri, which reads each access
-# against the rules of the language and not against what the machine does with
-# it: the `miri` group of scripts/check.sh.
+# The tests of the key index, of the block decoder and of a segment's reads
+# under Miri, which reads each access against the rules of the language and not
+# against what the machine does with it: the `miri` group of scripts/check.sh.
 #
 #   sh scripts/miri.sh             # prints `miri: ok (...)`
 #   sh scripts/miri.sh --install   # Miri, for the nightly it runs on
@@ -54,7 +54,7 @@ if [ "${1:-}" = --one ]; then
     echo "past $LIMIT minutes: $name"
   else
     # In one write: several run at a time.
-    printf '%s\n' "failed: $name: $(grep -m 1 '^error' "$log" || echo "exit $st") ($log)
+    printf '%s\n' "failed: $name: $(grep -m 1 -E '^(test .* \.\.\. )?error(\[|:)' "$log" || echo "exit $st") ($log)
 $(python3 "$root/scripts/said.py" "$log" "error: Undefined Behavior: ")"
   fi
   exit 0

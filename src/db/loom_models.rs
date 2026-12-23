@@ -264,7 +264,11 @@ impl Drop for World {
 
 fn model(threads_preempted: usize, f: impl Fn() + Sync + Send + 'static) {
     let mut b = loom::model::Builder::new();
-    b.preemption_bound = Some(threads_preempted);
+    // A red input is explored under a smaller bound first (`scripts/loom.sh`):
+    // what fails there is an interleaving this bound has as well.
+    let most = std::env::var("SUPDB_LOOM_PREEMPTIONS").ok();
+    let most = most.map_or(threads_preempted, |m| m.parse().expect("a count"));
+    b.preemption_bound = Some(threads_preempted.min(most));
     b.max_branches = 100_000;
     b.check(f);
 }
