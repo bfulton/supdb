@@ -2101,6 +2101,12 @@ pub(crate) fn machine_memory() -> Option<(u64, u64)> {
     (said == 0).then_some((total, usage.ri_phys_footprint))
 }
 
+/// Nothing reads it elsewhere.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn machine_memory() -> Option<(u64, u64)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

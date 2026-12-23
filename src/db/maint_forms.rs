@@ -4586,18 +4586,10 @@ impl Maint {
         })
     }
 
-    /// The memory limit of a reading, the seam's where a test has set one,
-    /// followed where it is not the one the store is sized by
-    /// (`Db::limit_moved`).
+    /// The memory limit of a reading (`Db::limit_of`), followed where it is
+    /// not the one the store is sized by (`Db::limit_moved`).
     fn limit_note(&self, platform: Option<&zselect::Budget>) {
-        let limit = self
-            .opts
-            .inject()
-            .and_then(|i| i.room())
-            .flatten()
-            .map(|(limit, ..)| limit)
-            .or(platform.map(|b| b.limit));
-        if let Some(limit) = limit {
+        if let Some(limit) = Db::limit_of(&self.opts, platform) {
             if limit != self.shared.mem_limit.load(AtomicOrdering::Relaxed) {
                 Db::limit_moved(&self.opts, &self.shared, limit);
             }

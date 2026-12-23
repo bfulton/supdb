@@ -2041,6 +2041,16 @@ impl Db {
         Db::frozen_bytes_of(opts.frozen_bytes, platform.budget(opts).map(|b| b.limit))
     }
 
+    /// The memory limit of a reading of the platform, the seam's where a
+    /// test has set one.
+    pub(super) fn limit_of(opts: &Options, platform: Option<&zselect::Budget>) -> Option<u64> {
+        opts.inject()
+            .and_then(|i| i.room())
+            .flatten()
+            .map(|(limit, ..)| limit)
+            .or(platform.map(|b| b.limit))
+    }
+
     /// The controller's look, or a landing's, has read `limit` where the store was sized by
     /// another: what an option leaves to the memory available is resolved
     /// again, and the room is read at the next freeze or landing, whose

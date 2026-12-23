@@ -11390,15 +11390,10 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Bu
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 pub fn read_budget(_usage: Usage) -> Option<Budget> {
     let (total, footprint) = super::blocks::machine_memory()?;
     Some(Budget::of(total, footprint, None))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn read_budget(_usage: Usage) -> Option<Budget> {
-    None
 }
 
 /// How much more the process may hold in memory the kernel cannot take

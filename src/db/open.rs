@@ -298,8 +298,10 @@ impl Db {
                 Encryption::Cipher(cipher) => {
                     lock = Some(go_ahead(dir)?);
                     cipher_controller(&mut opts);
-                    let cipher = cipher.within(opts.memory_budget, &tables);
-                    held = Some(vault::Vault::create(dir, &cipher)?);
+                    held = Some(vault::Vault::create(
+                        dir,
+                        &cipher.within(opts.memory_budget, &tables),
+                    )?);
                 }
             }
             // Under the kernel's key the lock once its policy is set, and
@@ -674,7 +676,9 @@ impl Db {
                 resume_forms: std::sync::atomic::AtomicBool::new(false),
                 upkeep: Lend::default(),
                 upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
-                mem_limit: AtomicU64::new(platform.budget(&opts).map_or(u64::MAX, |b| b.limit)),
+                mem_limit: AtomicU64::new(
+                    Db::limit_of(&opts, reading.as_ref()).unwrap_or(u64::MAX),
+                ),
                 keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, platform)),
                 frozen_bytes: AtomicU64::new(frozen_bytes),
                 seal_div: Db::seal_div_of(&opts),
@@ -1086,8 +1090,10 @@ impl Db {
                 dirkey::refuse_locked(dir)?;
                 lock_taken = Db::open_verdict(dir)?;
                 cipher_controller(&mut opts);
-                let cipher = cipher.within(opts.memory_budget, &tables);
-                Some(vault::Vault::open(dir, &cipher)?)
+                Some(vault::Vault::open(
+                    dir,
+                    &cipher.within(opts.memory_budget, &tables),
+                )?)
             }
         };
         // The lock on the directory itself, once the encryption the store
@@ -2657,7 +2663,7 @@ impl Db {
             resume_forms: std::sync::atomic::AtomicBool::new(false),
             upkeep: Lend::default(),
             upkeep_lives: crate::sync::AtomicU64::new(u64::MAX),
-            mem_limit: AtomicU64::new(platform.budget(&opts).map_or(u64::MAX, |b| b.limit)),
+            mem_limit: AtomicU64::new(Db::limit_of(&opts, reading.as_ref()).unwrap_or(u64::MAX)),
             keep_bytes: AtomicU64::new(Db::resolve_keep_bytes(&opts, platform)),
             frozen_bytes: AtomicU64::new(frozen_bytes),
             seal_div: Db::seal_div_of(&opts),

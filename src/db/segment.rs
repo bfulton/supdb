@@ -791,24 +791,15 @@ pub(super) struct ZReading {
     pub(super) attach_per_file: f64,
 }
 
-/// Waits for every build at a merge's output finish to end.
 /// The form file builder's job, a build or a warm, said ended on its
-/// thread: counted first, so that a turn the wake brings finds it ended
+/// thread as this drops, whichever way it ends: counted first, so that a
+/// turn the wake brings finds it ended
 /// (`ZCounts::job_ends`), then the second form's settle woken
 /// (`Shared::z_job_wakers`), then the segment work's thread, after the
 /// wait, which an unpark of the thread first could end before the wake
-/// read its slot.
-pub(super) fn z_job_end(shared: &Shared, wake: Option<std::thread::Thread>) {
-    zfile::ZEvents::add(&shared.z.job_ends, 1);
-    shared.z_job_wakers.wake();
-    if let Some(t) = wake {
-        t.unpark();
-    }
-}
-
-/// `z_job_end` at a job's end, whichever way it ends: a job that unwound
-/// past it left the ends one short of the starts for the store's life, and
-/// a settle waiting out its long floor.
+/// read its slot. A job that unwound past the count left the ends one short
+/// of the starts for the store's life, and a settle waiting out its long
+/// floor.
 pub(super) struct ZJobEnd {
     pub(super) shared: std::sync::Arc<Shared>,
     pub(super) wake: Option<std::thread::Thread>,
@@ -816,7 +807,11 @@ pub(super) struct ZJobEnd {
 
 impl Drop for ZJobEnd {
     fn drop(&mut self) {
-        z_job_end(&self.shared, self.wake.take());
+        zfile::ZEvents::add(&self.shared.z.job_ends, 1);
+        self.shared.z_job_wakers.wake();
+        if let Some(t) = self.wake.take() {
+            t.unpark();
+        }
     }
 }
 
