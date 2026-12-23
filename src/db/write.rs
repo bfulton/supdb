@@ -1784,7 +1784,9 @@ impl Db {
             return Ok(());
         }
         if let Err(e) = self.share_look() {
-            self.share_look_failed(e)?;
+            if self.share_look_failed(e)? {
+                return Ok(());
+            }
         }
         let t = std::time::Instant::now();
         // Nothing lent while a shared table stands (`Reader::sharing`):
@@ -1996,16 +1998,23 @@ impl Db {
     /// changes the live table's kind, and a seal commits what is staged as
     /// a commit does. A failure before the batch was committed dropped it,
     /// and is this commit's answer; one after it, or with nothing staged,
-    /// is the next commit's (`Db::owe`), and this one goes on. A failure
-    /// the store keeps is this commit's answer, with what is staged
-    /// dropped.
+    /// is the next commit's (`Db::owe`), and this one goes on. Under a
+    /// failure the store keeps, a batch that could not be dropped is this
+    /// commit's to answer too; one the look committed is committed, which
+    /// is the answer, and the commit is over (`true`): the calls after it
+    /// answer what is kept.
     #[inline(never)]
-    pub(super) fn share_look_failed(&mut self, e: std::io::Error) -> Result<()> {
-        if self.lost.is_some() {
-            return Err(self.fail_staged(e));
-        }
+    pub(super) fn share_look_failed(&mut self, e: std::io::Error) -> Result<bool> {
         if std::mem::take(&mut self.look_dropped) {
             return Err(e);
+        }
+        if self.lost.is_some() {
+            // Staged still where it could not be dropped (`rollback`).
+            let mem = self.mem();
+            if mem.shared.is_none() && mem.log_len() > mem.committed_log() {
+                return Err(e);
+            }
+            return Ok(true);
         }
         self.owe(e);
         Ok(())
@@ -2098,6 +2107,11 @@ impl Db {
             d.committed = d.committed.min(n);
         }
         self.run_takes_no_write();
+        // Not where the batch went with its run (`unwrite_run_batch`), and
+        // a later step failed.
+        if mem.len() > n {
+            self.note_dropped();
+        }
         mem.truncate_entries(self.wkey.writing(), n);
         self.forget_cut_entries();
     }
@@ -2535,6 +2549,7 @@ impl Db {
         }
         if self.direct.is_some() {
             if self.lost.is_some() {
+                self.note_dropped();
                 self.run_takes_no_write();
                 self.r
                     .mem()

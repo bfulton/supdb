@@ -1394,6 +1394,71 @@ fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
     }
 }
 
+/// The same of a failure the store keeps, the seal queue's stop: the batch
+/// its look dropped, of a run or of the log, is that commit's to answer,
+/// and with nothing staged the commit has nothing to answer and is over.
+/// A batch no step dropped is answered as well.
+#[test]
+fn a_kept_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
+    for (run, staged) in [(true, true), (true, false), (false, true), (false, false)] {
+        let what = format!("run {run}, staged {staged}");
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-look-kept-{run}-{staged}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = crate::db::Db::create(
+            &dir,
+            crate::Options {
+                share_on_write: true,
+                sync: crate::SyncPolicy::Explicit,
+                held_frames: false,
+                direct_ingest: run,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.append(b"j", b"committed");
+        db.commit().unwrap();
+        assert_eq!(db.direct.is_some(), run, "{what}: premise");
+        let r = db.reader().unwrap();
+        assert!(!r.put(b"handle", b"v").unwrap(), "refused, and counted");
+        if staged {
+            db.append(b"k", b"x");
+        }
+        let e = std::io::Error::other("a seal's fsync");
+        db.shared.wedge(crate::db::KEPT_SEAL, &e);
+        let op = db.op();
+        let e = db.share_look().unwrap_err();
+        assert!(db.lost.is_some(), "{what}: premise: kept");
+        let got = db.share_look_failed(e);
+        assert_eq!(got.is_err(), staged, "{what}");
+        assert!(got.map_or(true, |over| over), "{what}: the commit is over");
+        if staged && !run {
+            // As a drop refused its fresh table leaves it.
+            let mem = db.r.mem();
+            mem.append(
+                db.wkey.writing(),
+                mem.hash(b"k"),
+                b"k",
+                b"x",
+                &db.r.shared.readers,
+            );
+            let e = db.answer_kept();
+            assert!(db.share_look_failed(e).is_err(), "{what}: staged still");
+        }
+        drop(op);
+        for _ in 0..2 {
+            db.commit().expect_err("the kept failure");
+        }
+        assert_eq!(db.count(b"j").unwrap(), 1, "{what}");
+        assert_eq!(db.count(b"k").unwrap(), 0, "{what}");
+        drop(r);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// A table that fills says so and refuses the put that found it full,
 /// writing nothing of it: the key a refused put was to make is absent,
 /// and a key a refused put was to rewrite keeps the value it had; the

@@ -806,6 +806,54 @@ fn a_batch_the_look_at_the_handles_drops_is_that_commits_error() {
     }
 }
 
+/// A handle asks, and the look's close of the run meets a failure the store
+/// keeps, once the batch staged behind it is in the run and once not: the
+/// batch it committed is committed, which the commit answers, and the one
+/// whose write was refused is dropped and answered. The calls after it
+/// answer what is kept.
+#[test]
+fn a_batch_the_look_commits_is_answered_ok_beside_a_failure_the_store_keeps() {
+    let _w = Watchdog::arm("the committed batch's test waited a minute");
+    for committed in [true, false] {
+        let d = common::scratch("look-commits");
+        let mut db = Db::create(&d, options()).unwrap();
+        db.append(&key(0), b"a");
+        db.commit().unwrap();
+        assert!(db.run_attends().is_some(), "premise: a run is open");
+        let r = db.reader().unwrap();
+        assert!(!r.put(b"handle", b"v").unwrap(), "premise: refused");
+        db.append(&key(1), b"x");
+        let was = db.seal_waits().batches_dropped;
+        // The run's file gone from its name: its close is lost, and so is
+        // the cut that takes a refused batch out of it.
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.to_string_lossy().contains("direct") {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+        if !committed {
+            db.fail_next_run_write();
+        }
+        let got = db.commit();
+        assert_eq!(got.is_ok(), committed, "{got:?}");
+        let n = u64::from(!committed);
+        assert_eq!(db.seal_waits().batches_dropped, was + n, "{committed}");
+        let x: &[Vec<u8>] = if committed { &[b"x".to_vec()] } else { &[] };
+        assert_eq!(values(&db, &key(1)), x, "committed {committed}");
+        for _ in 0..2 {
+            db.append(&key(2), b"y");
+            db.commit().expect_err("the kept failure");
+        }
+        // Behind the look the table is the handles', whose writes are read
+        // as they land.
+        assert!(committed || values(&db, &key(2)).is_empty());
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The option acts only where a handle's write may go unlogged: under a
 /// policy that logs, or with frames held, a handle's write is refused as
 /// it is without the option.
