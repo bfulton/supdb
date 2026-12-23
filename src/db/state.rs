@@ -539,8 +539,8 @@ pub(super) fn z_drop_now(opts: &Options, shared: &Shared) -> bool {
 
 /// Whether `ZPages::Auto` cannot run under these options and behaves as
 /// `Off`: the controller's tick is the segment work's thread's, the cell a
-/// read follows is freed through the epoch, and the budget is read from
-/// the platform's files.
+/// read follows is freed through the epoch, and what it weighs -- the
+/// refaults beside the budget -- is read from Linux's files alone.
 pub(super) fn z_auto_inert(opts: &Options) -> bool {
     opts.zpages == ZPages::Auto && (!opts.publish_in_background || !cfg!(target_os = "linux"))
 }

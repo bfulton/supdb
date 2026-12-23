@@ -8497,6 +8497,19 @@ fn a_cache_bound_after_its_tables_were_complete_reads_no_shed_block_as_clean() {
     );
 }
 
+/// With no size and no memory stated the block cache has a budget from the
+/// machine's: none is a cache that grows until the process is killed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_block_cache_is_budgeted_from_the_machines_memory() {
+    let dir = scratch("machine-cache");
+    let db = Db::create(&dir, common::options()).unwrap();
+    let budget = db.auto_cache_bytes() as u64;
+    assert!(budget >= 1 << 20, "{budget}");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The block cache's own budget is an eighth of the memory stated
 /// (`Options::memory_budget`), and a budget at the least statement too: an
 /// eighth that came to nothing read as no budget at all. The largest is

@@ -11201,7 +11201,9 @@ pub(super) fn time_file_decodes(
 /// cannot be read. Whichever it is, the budget is held under the machine's
 /// `MemAvailable` less the margin (`Budget::within_available`), since
 /// neither a group's limit nor the machine's total sees the other processes
-/// beside the store. Off Linux there is no reading.
+/// beside the store. On macOS, which has no groups, it is the machine's
+/// memory and the process's footprint (`blocks::machine_memory`), with
+/// nothing counted beside them; elsewhere there is no reading.
 ///
 /// The group's usage, which only the room's top reads (`Budget::kernel`),
 /// is read where `usage` says (`Usage::Read`), and left out otherwise.
@@ -11375,7 +11377,13 @@ fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Bu
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn read_budget(_usage: Usage) -> Option<Budget> {
+    let (total, footprint) = super::blocks::machine_memory()?;
+    Some(Budget::of(total, footprint, None))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn read_budget(_usage: Usage) -> Option<Budget> {
     None
 }
