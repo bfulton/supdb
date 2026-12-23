@@ -1339,10 +1339,10 @@ class Store:
                 if p:
                     Segment(self.file_of(s, nm), nm)
             return True
-        except (Bad, OSError, KeyError):
-            return False
         except Another:
             raise
+        except (Bad, OSError, KeyError):
+            return False
 
     def file_of(self, s, name):
         """A file named by the slot: a directory file in format 4, an extent of
@@ -1400,9 +1400,9 @@ class Store:
             else:
                 need(fitted_name(nm) in self.names, "%s is not in the directory" % nm)
             seg = Segment(self.file_of(s, nm), nm)
+            need(name_fits(nm, seg.keys), "%s holds keys outside the range its name gives" % nm)
             self.segs.append((nm, seg))
         # Section 3.2: MANIFEST_CLEAN says no named partition (par-) holds a
-            need(name_fits(nm, seg.keys), "%s holds keys outside the range its name gives" % nm)
         # record with no value. Pieces (pcs-) may; the fixtures' do.
         if s["checks"] & 1:
             for nm, seg in self.segs:
@@ -1699,8 +1699,6 @@ def red_store(top):
             with open(os.path.join(c.dir, n), "wb") as f:
                 f.write(b"not the store's")
 
-    cases = [
-        ("a slot that says a log, and none", no_log, "says a log stands"),
     def another(word, to):
         def change(c):
             # The slot's first name, marked pending: its kind byte (3.3).
@@ -1718,17 +1716,19 @@ def red_store(top):
                 f.write(b)
         return change
 
+    cases = [
+        ("a slot that says a log, and none", no_log, "says a log stands"),
         ("a slot that needs the first log, and a later one", first_log_gone, "wal-00000000 is missing"),
         ("a log of an unpaged kind", unpaged, "kind byte 0x04"),
         ("files of names no store writes", strangers, None),
     ]
-    if runs:
-        def said(start):
     if st.format == 4:
         cases += [
             ("a pending segment of flags no release here knows", another(9, 0x80), "superblock flags 0x80"),
             ("a pending segment of another format", another(16, 0x5355504442000009), "a segment of format 9"),
         ]
+    if runs:
+        def said(start):
             w = struct.pack("<QQ", 0x5355504452555359, start)
             return w + struct.pack("<Q", crc32c(w))
 
