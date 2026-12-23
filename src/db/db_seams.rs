@@ -227,6 +227,9 @@ impl Reader {
         self.shared.write_counts.reach(slot);
         if counted {
             self.shared
+                .slots_claimed
+                .fetch_max(slot + 1, AtomicOrdering::Relaxed);
+            self.shared
                 .live_handles
                 .fetch_add(1, AtomicOrdering::Relaxed);
             self.publish_for_handle();
@@ -464,14 +467,16 @@ impl Db {
         segs.iter().filter(|s| s.level > 0).map(|s| s.data).sum()
     }
 
-    /// What a key costs on disk, averaged over the live segments.
+    /// What a key costs a scan on disk, averaged over the live segments.
     ///
     /// Every mutation of `segs` ends in `sort_segs`, so refreshing here is
-    /// what keeps this from going stale. It is the whole index section per
-    /// key -- records, directory and hash -- where a scan walks only the
-    /// records, so it reads high by about a quarter on the shape it was
-    /// measured against. That is inside the tolerance: what it feeds is a
-    /// comparison against a crossing that is flat for a factor of three
+    /// what keeps this from going stale. It is the greater of two bytes a
+    /// key, segment by segment: the whole index section -- records with the
+    /// values in them, directory and hash -- which reads high by about a
+    /// quarter where every value is in its record, and the keys and values
+    /// written (`Seg::data`), which counts the values a segment keeps in
+    /// blocks beside its index. That is inside the tolerance: what it feeds
+    /// is a comparison against a crossing that is flat for a factor of three
     /// either side.
     /// Free function over the segments, because `open` needs the number
     /// before there is a `Db` to ask. It sorts its segments itself rather
@@ -480,7 +485,8 @@ impl Db {
     /// path's test could not see.
     pub(super) fn mean_key_bytes_of(segs: &[std::sync::Arc<Seg>]) -> usize {
         let (bytes, keys) = segs.iter().fold((0usize, 0usize), |(b, k), s| {
-            (b + s.blob.index_bytes(), k + s.blob.keys())
+            let index = s.blob.index_bytes();
+            (b + index.max(s.data as usize), k + s.blob.keys())
         });
         bytes.checked_div(keys).unwrap_or(0)
     }

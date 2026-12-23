@@ -745,6 +745,9 @@ pub(super) struct FormsState {
     /// (`Reader::cache_budget`).
     pub(super) auto_credit: std::cell::Cell<bool>,
     pub(super) auto_base: std::cell::Cell<usize>,
+    /// The blocks walked for want of room since one was built
+    /// (`Reader::no_room`).
+    pub(super) short_turns: std::cell::Cell<u32>,
     /// When a grant was last held to its place (`Reader::hold_copies_look`).
     pub(super) credit_looked: std::cell::Cell<Option<std::time::Instant>>,
     /// `Shared::tables_landed` as the upkeep thread's pass in flight
@@ -1016,6 +1019,7 @@ impl FormsState {
             snap_stale: std::cell::RefCell::new(SlotSet::default()),
             log_seen: std::cell::Cell::new(0),
             log_gen: std::cell::Cell::new(0),
+            short_turns: std::cell::Cell::new(0),
             snap_entries: std::cell::Cell::new(0),
             ahead: std::cell::RefCell::new(None),
             over: std::cell::RefCell::new(None),
@@ -1650,8 +1654,11 @@ pub struct Cursor<'a> {
     pub(super) next: Option<Vec<u8>>,
     /// The keys the cursor may still hand over.
     pub(super) left: usize,
-    /// The whole scan's length, by which each page's walk is advised.
-    pub(super) span: usize,
+    /// The keys the pages before the next one walked, by which with its own
+    /// that page's walk is advised, as a range's is (`Reader::scan_below`).
+    pub(super) walked: usize,
+    /// The most keys the next page takes (`fill`).
+    pub(super) page: usize,
     /// The page's copies.
     pub(super) bufs: CursorBufs,
     /// The next item `next_value` hands over.
@@ -1672,12 +1679,26 @@ pub(super) struct CursorBufs {
 /// large to keep: a cursor is the thread's that made it.
 pub(super) const CURSOR_BUFS_KEPT: usize = 1 << 20;
 
+/// The keys a cursor's page takes where `keys` of them take `bytes`.
+#[inline]
+pub(super) fn page_of(bytes: usize, keys: usize) -> usize {
+    let mean = bytes / keys.max(1);
+    (CURSOR_BUFS_KEPT / mean.max(1)).clamp(1, SCAN_REST)
+}
+
 std::thread_local! {
     static CURSOR_BUFS: std::cell::Cell<Option<CursorBufs>> =
         const { std::cell::Cell::new(None) };
 }
 
 impl CursorBufs {
+    /// The keys the page holds a value of.
+    #[cold]
+    fn keys(&self) -> usize {
+        let key = |i: &CursorItem| &self.buf[i.at..i.at + i.key as usize];
+        self.items.chunk_by(|a, b| key(a) == key(b)).count()
+    }
+
     pub(super) fn take() -> CursorBufs {
         CURSOR_BUFS
             .try_with(std::cell::Cell::take)
@@ -1740,7 +1761,13 @@ impl Cursor<'_> {
     }
 
     /// The next page, walked in the cursor's state: at most `SCAN_REST`
-    /// keys, as a long scan under a cipher walks between its rests. The
+    /// keys, as a long scan under a cipher walks between its rests, and no
+    /// key more once those copied come to the buffer a thread keeps
+    /// (`CURSOR_BUFS_KEPT`), so a page holds that and one key's values at
+    /// the most, whatever they come to. The walk hands over what it was
+    /// asked for, so it is asked for the keys that fill the buffer: by what
+    /// a key takes in the store for the first page (`Reader::cursor_page`),
+    /// and in the page before for each after it. The
     /// read ends at the call after the page that reached the scan's end or
     /// its limit, which finds nothing left, and at an error.
     pub(super) fn fill(&mut self) -> Result<()> {
@@ -1767,7 +1794,7 @@ impl Cursor<'_> {
             r.set_view(self.view);
             was
         });
-        let want = self.left.min(SCAN_REST);
+        let want = self.left.min(self.page);
         let CursorBufs { buf, items } = &mut self.bufs;
         // A key's length is a 16-bit word (`MAX_KEY_LEN`) and a value's a
         // 32-bit one (`MAX_VALUE_LEN`).
@@ -1776,8 +1803,21 @@ impl Cursor<'_> {
         // left (`CursorBufs`), so a value is one look at the room and its
         // two copies.
         items.reserve(want);
-        let walked = r.scan_body(&from, want, self.span, |k, v| {
+        // The first key past a full page, where the next one starts.
+        let mut over: Option<Vec<u8>> = None;
+        let span = self.walked.saturating_add(want);
+        let walked = r.scan_body(&from, want, span, |k, v| {
             let (at, n) = (buf.len(), k.len() + v.len());
+            if at >= CURSOR_BUFS_KEPT {
+                if over.is_some() {
+                    return;
+                }
+                let last: &CursorItem = items.last().expect("a full page's");
+                if &buf[last.at..last.at + last.key as usize] != k {
+                    over = Some(k.to_vec());
+                    return;
+                }
+            }
             if buf.capacity() - at < n {
                 buf.reserve(n);
             }
@@ -1809,18 +1849,31 @@ impl Cursor<'_> {
                 return self.end(Err(e));
             }
         };
-        self.left -= n;
-        if n < want || self.left == 0 {
+        self.walked = self.walked.saturating_add(n);
+        // The keys copied: all the walk's, or those before the one that
+        // found the page full.
+        let kept = match over {
+            None => n,
+            Some(_) => self.bufs.keys(),
+        };
+        self.left -= kept;
+        if over.is_some() || self.page < SCAN_REST {
+            self.page = page_of(self.bufs.buf.len(), kept);
+        }
+        if n < want && over.is_none() || self.left == 0 {
             if borrowed {
                 r.shared.readers.page_idle_at(r.own());
             }
             return Ok(());
         }
-        // The least key above the last: the last with a zero after it.
-        let last = self.bufs.items.last().expect("a page of keys");
-        let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
-        next.push(0);
-        self.next = Some(next);
+        // The key the page had no room for, or the least above its last:
+        // the last with a zero after it.
+        self.next = Some(over.unwrap_or_else(|| {
+            let last = self.bufs.items.last().expect("a page of keys");
+            let mut next = self.bufs.buf[last.at..last.at + last.key as usize].to_vec();
+            next.push(0);
+            next
+        }));
         // A rest, where nothing but cursors is in progress on the handle
         // (`Reader::only_cursors`).
         if r.only_cursors() {
@@ -1829,6 +1882,22 @@ impl Cursor<'_> {
             r.shared.readers.page_idle_at(r.own());
         }
         Ok(())
+    }
+
+    /// A test's: the bytes the cursor holds copied, the page its next
+    /// value comes from.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn page_bytes(&self) -> usize {
+        self.bufs.buf.len()
+    }
+
+    /// A test's: the keys the cursor's pages have walked, those a page had
+    /// no room for among them.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn walked(&self) -> usize {
+        self.walked
     }
 
     /// The cursor's read ended with `r`, the walk's answer: the state and
@@ -1999,6 +2068,13 @@ impl Drop for Reader {
         // segment work, gone quiet with only snapshots' pins holding what
         // waits, sleeps with no deadline on that sweep.
         self.release();
+        // A caller's handle's forms go with it, and leave the count of the
+        // handles'. Any other's are in no count, and the upkeep thread's
+        // own hold their tables only while the writer's upkeep is lent
+        // (`FormsCell`).
+        if self.counted {
+            self.set_cache_bytes(0);
+        }
         if let Some(slot) = self.pin_slot {
             self.shared.readers.release(slot);
         }

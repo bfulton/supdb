@@ -311,8 +311,8 @@ make that cheap:
   a record only where two keys tie.
 - The **block cache** holds merged results, not disk blocks. For each
   stretch of 64 partition records that a scan reads beneath unsealed
-  writes, it keeps one sorted, merged copy, so the next scan walks that
-  where it would merge again. The copies are kept current with each commit.
+  writes, unless its values are long, it keeps one merged copy, so the next
+  scan walks that instead. The copies are kept current with each commit.
 
 ## Amplification
 
@@ -565,9 +565,10 @@ cache, shared between processes and taken back under pressure. The process
 itself holds the unsealed tables, the block cache, the pieces' filters, the
 parts of the form files kept resident, a scan's sorted view of the unsealed
 keys, and what seals and merges have in flight. The tables are bounded by
-the seal threshold and the number of seals in flight. Frozen tables and the
-block cache each have a budget of their own, by default an eighth of memory
-(`Options::frozen_bytes`, `Options::scan_cache_bytes`).
+the seal threshold and the seals in flight. Frozen tables
+have a budget (`Options::frozen_bytes`), the writer's block cache another,
+the callers' handles twice that at most (`Options::scan_cache_bytes`):
+by default an eighth of memory.
 
 ### Reading through a mapping
 

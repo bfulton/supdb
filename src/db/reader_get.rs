@@ -219,12 +219,9 @@ impl Reader {
     /// Will this scan walk enough contiguous bytes for readahead to pay?
     ///
     /// The span is the limit times what a key costs on disk, taken from the
-    /// segments themselves rather than assumed: `index_bytes / keys` over the
-    /// live set. That is the whole section per key -- records, directory and
-    /// hash -- where a scan walks only the records, so it reads high by about
-    /// a quarter on the shape measured. It does not need to be tight. The
-    /// crossing it is compared against is flat for a factor of three either
-    /// side, and a quarter is well inside that.
+    /// segments themselves rather than assumed (`Db::mean_key_bytes_of`). It
+    /// does not need to be tight: the crossing it is compared against is flat
+    /// for a factor of three either side.
     pub(super) fn scan_wants_readahead(&self, limit: usize) -> bool {
         let mean = self.state().mean_key_bytes;
         if mean == 0 {
@@ -1909,9 +1906,12 @@ impl Reader {
         let fr_ix = 1 + l0.len();
         let mut probed = Probed::default();
         if !mem_empty {
-            let got = mem.get_with(hash, key, self.len_bound.get());
+            let got = mem
+                .get_with(hash, key, self.len_bound.get())
+                .map(|e| mem.look(e));
+            let masked = got.as_ref().is_some_and(|l| mem.look_tomb(l, self.wm()));
             probed.mem = Some(got);
-            if got.is_some_and(|e| mem.has_tomb(e, self.wm())) {
+            if masked {
                 return (fr_ix + st.frozen.len(), probed);
             }
         }
@@ -2702,7 +2702,7 @@ impl Reader {
         // ask was 44 instructions a read of the read pass for nothing.
         // Without them D read 0.90-0.95x and the scrambled D 0.95-0.97x at
         // three hundred thousand keys.
-        let tombs = st.has_tombstones();
+        let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -2808,12 +2808,13 @@ impl Reader {
         if mem_ix >= start && !mem_empty {
             let got = match probed.mem {
                 Some(got) => got,
-                None => mem.get_with(hash, key, self.len_bound.get()),
+                None => mem
+                    .get_with(hash, key, self.len_bound.get())
+                    .map(|e| mem.look(e)),
             };
-            if let Some(e) = got {
-                let (mut offs, mut copy) = (Vec::new(), ChainCopy::default());
+            if let Some(l) = got {
                 let mut k = 0u64;
-                mem.live_values(e, self.wm(), &mut offs, &mut copy, |v| {
+                mem.look_values(&l, self.wm(), &mut Vec::new(), |v| {
                     k += 1;
                     f(v)
                 });
@@ -3075,7 +3076,10 @@ impl Reader {
         while seen < limit {
             let want = (limit - seen).min(page);
             let (mut ended, mut first, mut kept) = (false, true, 0usize);
-            let n = self.scan_body(&next, want, want, |k, v| {
+            // The advice is judged by the walk so far and this page: the
+            // page alone never reaches the span readahead is asked from,
+            // and the limit says nothing of a range that ends sooner.
+            let n = self.scan_body(&next, want, seen.saturating_add(want), |k, v| {
                 if ended {
                     return;
                 }
@@ -3164,10 +3168,22 @@ impl Reader {
             entered: Some(entered),
             next: (limit > 0).then(|| from.to_vec()),
             left: limit,
-            span: limit,
+            walked: 0,
+            page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,
         }
+    }
+
+    /// The keys a cursor's first page takes, by the most a key takes in any
+    /// source: the segments' mean (`Db::mean_key_bytes_of`) and each
+    /// table's.
+    fn cursor_page(&self) -> usize {
+        [self.mem()]
+            .into_iter()
+            .chain(self.frozen())
+            .map(|m| page_of(m.key_bytes() + m.value_bytes(), m.len()))
+            .fold(page_of(self.state().mean_key_bytes, 1), usize::min)
     }
 
     /// `wait` run with nothing of the store's files lent to this handle's
@@ -3683,8 +3699,15 @@ impl Reader {
         // (`Options::upkeep_yields`): the caller settles each step before
         // it reads the next, and asks between them whether the writer
         // wants its upkeep back. A step is not a short pass.
+        // Nor is any of it read before what the frozen tables left is
+        // settled (`settle_pending_more`).
         if self.understudy && self.opts.upkeep_yields {
-            n = n.min(seen.saturating_add(UPKEEP_YIELD_ENTRIES));
+            let step = if self.fs().pending_frozen.borrow().is_empty() {
+                UPKEEP_YIELD_ENTRIES
+            } else {
+                0
+            };
+            n = n.min(seen.saturating_add(step));
         }
         if seen == n {
             return moved;

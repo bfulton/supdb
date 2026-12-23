@@ -970,6 +970,12 @@ impl SegBlob {
         self.0.index_bytes()
     }
 
+    /// Whether any run lies in a data block: where none does, each is in
+    /// its record and no longer than `Options::inline_bytes`.
+    pub(super) fn has_blocks(&self) -> bool {
+        self.0.blocks() > 0
+    }
+
     pub(super) fn advise_random(&self) {
         self.0.advise_random();
     }

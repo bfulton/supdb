@@ -2294,7 +2294,7 @@ impl Db {
                     self.unlist(p, b, t);
                 }
                 if let Some(old) = t.dense[b].take() {
-                    self.fs().cache_bytes.set(
+                    self.set_cache_bytes(
                         self.fs()
                             .cache_bytes
                             .get()

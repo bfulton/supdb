@@ -267,6 +267,8 @@ pub(super) static NEWER_FORM: Cached = Cached::Wide(WideBlock {
     covered: false,
     walks: 0,
     rent_keys: 0,
+    heavy: false,
+    short: false,
 });
 
 /// A block form the writer keeps current at every commit,
@@ -349,6 +351,8 @@ impl State {
                         covered: false,
                         walks: 0,
                         rent_keys: 0,
+                        heavy: false,
+                        short: false,
                     }))
                 } else {
                     form.clone()
@@ -438,11 +442,17 @@ pub(super) const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 /// of its handle, for the quiet sweep, which waits out a read in flight and
 /// sleeps on a snapshot (`sweep_quiet_lists`): set after the pin and cleared
 /// before the unpin. Here and not in the slot, whose four lines are full.
+///
+/// And the bytes a caller's handle in the slot holds in built blocks
+/// (`Reader::set_cache_bytes`), which the others read where one of them
+/// decides to build or shed (`Reader::others_bytes`): kept by the one that
+/// builds, so that handles building side by side write no line in common.
 #[repr(align(128))]
 pub(super) struct WriteCount {
     pub(super) count: AtomicU64,
     pub(super) writing: crate::sync::AtomicBool,
     pub(super) snapshot: std::sync::atomic::AtomicBool,
+    pub(super) built: AtomicUsize,
 }
 
 impl WriteCount {
@@ -451,6 +461,7 @@ impl WriteCount {
             count: AtomicU64::new(0),
             writing: crate::sync::AtomicBool::new(false),
             snapshot: std::sync::atomic::AtomicBool::new(false),
+            built: AtomicUsize::new(0),
         }
     }
 }
@@ -973,6 +984,11 @@ pub(super) struct Shared {
     /// Each reader slot's count of the shared writes its handles asked,
     /// by the slot's index (`WriteCount`).
     pub(super) write_counts: Grown<WriteCount>,
+    /// One past the highest slot a caller's handle has claimed, which the
+    /// sum over the handles' blocks walks to (`Shared::handles_bytes`): a
+    /// claim takes the lowest slot free, so it is about as many as the most
+    /// handles the caller held at once.
+    pub(super) slots_claimed: AtomicUsize,
     /// The writes of the handles that have left `writer_slots`, added
     /// under its lock as each leaves, so that what `handle_writes` sums
     /// never goes down.
@@ -1258,6 +1274,13 @@ pub(super) struct Shared {
     /// Asks to give the forms up a settle heard between the writes it
     /// applies (`Options::settle_apply_looks`); for a test.
     pub(super) apply_abandons: AtomicU64,
+    /// The bytes of the runs settles wrote into forms, counted where a
+    /// test reads them, and the values builds and settles were handed past
+    /// what a form holds (`Reader::form_bounds`).
+    #[cfg(feature = "testing")]
+    pub(super) settle_run_bytes: AtomicU64,
+    #[cfg(feature = "testing")]
+    pub(super) forms_refused: AtomicU64,
     /// A test's (`Reader::move_forms_at_resume`).
     pub(super) resume_forms: std::sync::atomic::AtomicBool,
     /// The writer's upkeep while it is lent to the upkeep thread; see
@@ -2233,6 +2256,15 @@ impl Shared {
             }
             _ => id,
         }
+    }
+
+    /// The bytes the callers' handles hold in built blocks, summed over
+    /// their slots.
+    pub(super) fn handles_bytes(&self) -> usize {
+        let n = self.slots_claimed.load(AtomicOrdering::Relaxed);
+        (ENGINE_SLOTS..n)
+            .map(|s| self.write_counts[s].built.load(AtomicOrdering::Relaxed))
+            .sum()
     }
 
     /// The writes every handle has asked of a shared live table, those
