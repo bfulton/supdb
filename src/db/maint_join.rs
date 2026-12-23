@@ -55,6 +55,12 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
             let n = sizes[i..].iter().take_while(|s| s.is_some()).count();
             (end, many) = (i + n, n > JOIN_RUN_MOST);
         }
+        // Behind another of no bytes, one of none starts no run its neighbour
+        // does not start longer: walked from each, a store of nothing else,
+        // whose ranges no link would move, took its count squared.
+        if i > 0 && sizes[i] == Some(0) && sizes[i - 1] == Some(0) {
+            continue;
+        }
         let (mut sum, mut most) = (0u64, 0u64);
         for (j, s) in sizes.iter().enumerate().skip(i) {
             let Some(s) = s else {
@@ -1345,6 +1351,63 @@ mod join_runs {
         beside.insert(0, None);
         beside.insert(0, Some(1));
         assert_eq!(join_run(&beside, u64::MAX), Some(2..22));
+    }
+
+    /// The run is the one a walk from every start finds, and is found among
+    /// two hundred thousand partitions of no key in a walk or two of them.
+    #[test]
+    fn a_run_among_empty_partitions_is_the_longest_and_found_in_a_walk() {
+        let slow = |sizes: &[Option<u64>], cap: u64| {
+            let (mut best, mut long) = (None, None);
+            // The longest first, and of those the lowest.
+            for n in (2..=sizes.len()).rev() {
+                for i in 0..=sizes.len() - n {
+                    let Some(w) = sizes[i..i + n]
+                        .iter()
+                        .copied()
+                        .collect::<Option<Vec<u64>>>()
+                    else {
+                        continue;
+                    };
+                    let sum: u64 = w.iter().sum();
+                    if sum > cap {
+                        continue;
+                    }
+                    if sum >= JOIN_FAN * w.iter().max().unwrap() {
+                        best = best.or(Some(i..i + n));
+                    }
+                    let left = sizes[..i].iter().rev().take_while(|s| s.is_some()).count();
+                    let right = sizes[i..].iter().take_while(|s| s.is_some()).count();
+                    if left + right > JOIN_RUN_MOST {
+                        long = long.or(Some(i..i + n));
+                    }
+                }
+            }
+            best.or(long)
+        };
+        let (mut runs, mut longs) = (0, 0);
+        for ahead in [0, 13] {
+            for code in 0..4usize.pow(6) {
+                let mut sizes: Vec<Option<u64>> =
+                    (0..ahead).map(|i: u32| Some(3 << (2 * i))).collect();
+                sizes.extend(
+                    (0..6).map(|i| [None, Some(0), Some(1), Some(3)][code / 4usize.pow(i) % 4]),
+                );
+                for cap in [0, 4, u64::MAX] {
+                    let run = join_run(&sizes, cap);
+                    assert_eq!(run, slow(&sizes, cap), "{sizes:?} under {cap}");
+                    runs += usize::from(run.is_some());
+                    longs += usize::from(run.is_some_and(|r| r.len() > JOIN_RUN_MOST));
+                }
+            }
+        }
+        assert!(runs > 1000 && longs > 100, "{runs} runs, {longs} long");
+        const N: usize = 200_000;
+        let mut sizes = vec![Some(0); N];
+        sizes[N / 2] = Some(1);
+        let t = std::time::Instant::now();
+        assert_eq!(join_run(&sizes, 100), Some(0..N / 2));
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     }
 
     /// Every row of up to eight partitions: what is left covers the ranges
