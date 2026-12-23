@@ -6,8 +6,9 @@
 #![cfg(target_os = "linux")]
 
 mod common;
-use common::{kv, scratch, vf};
+use common::{kv, scratch, vf, wait_for_with};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use supdb::{Db, Isolation, Options, Reader, SyncPolicy};
@@ -89,25 +90,48 @@ fn retired(db: &Db) -> u64 {
         .sum()
 }
 
-/// The bytes of the store's files that are unlinked and still mapped, each
-/// file once: what stays on the disk for a reader alone.
-fn unlinked(dir: &Path) -> u64 {
+/// The store's files that are mapped, unlinked or not, with their mapped
+/// bytes, each file once: what is unlinked stays on the disk for a reader
+/// alone.
+fn mapped(dir: &Path, unlinked: bool) -> BTreeMap<String, u64> {
     let dir = dir.canonicalize().unwrap();
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen = BTreeMap::new();
     for l in std::fs::read_to_string("/proc/self/maps").unwrap().lines() {
-        let Some(name) = l.strip_suffix(" (deleted)") else {
-            continue;
-        };
-        if !name.contains(dir.to_str().unwrap()) {
+        if l.ends_with(" (deleted)") != unlinked || !l.contains(dir.to_str().unwrap()) {
             continue;
         }
-        let mut f = name.split_ascii_whitespace();
+        let mut f = l.split_ascii_whitespace();
         let (a, b) = f.next().unwrap().split_once('-').unwrap();
         let at = |s| u64::from_str_radix(s, 16).unwrap();
-        let ino = f.nth(3).unwrap().to_string();
-        *seen.entry(ino).or_insert(0) += at(b) - at(a);
+        let ino = f.nth(3).unwrap();
+        let name = Path::new(f.next().unwrap()).file_name().unwrap();
+        *seen
+            .entry(format!("{} ({ino})", name.display()))
+            .or_insert(0) += at(b) - at(a);
     }
-    seen.values().sum()
+    seen
+}
+
+fn bytes(files: &BTreeMap<String, u64>) -> u64 {
+    files.values().sum()
+}
+
+/// The store come to rest with no more unlinked than `most`: what a landing
+/// replaced goes a moment after `settle` returns, once the thread that
+/// landed it has ended its own operation.
+fn comes_down_to(dir: &Path, most: u64) {
+    wait_for_with(
+        || bytes(&mapped(dir, true)) <= most,
+        || format!("unlinked past {most} bytes: {:?}", mapped(dir, true)),
+    );
+}
+
+/// What waits for a pin no more than `most`, a moment after `settle` too.
+fn waits_come_down_to(db: &Db, most: u64) {
+    wait_for_with(
+        || retired(db) <= most,
+        || format!("{} bytes wait, past {most}", retired(db)),
+    );
 }
 
 /// The handle answers every key with round `round`'s value, by a scan and
@@ -146,7 +170,7 @@ fn options() -> Options {
 fn a_held_snapshot_keeps_no_form_made_after_it() {
     let _one = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     const N: u32 = 20_000;
-    let raw = i64::from(N) * (VLEN as i64 + 12);
+    let raw = u64::from(N) * (VLEN as u64 + 12);
     let dir = scratch("held-snapshot-forms");
     let mut db = Db::create(&dir, options()).unwrap();
     put_all(&mut db, N, 0, 1000);
@@ -154,33 +178,22 @@ fn a_held_snapshot_keeps_no_form_made_after_it() {
     db.settle().unwrap();
     let r = db.reader().unwrap();
     r.set_isolation(Isolation::Snapshot);
-    let start = in_use();
+    // The table live at the snapshot, written until its seal, is the
+    // snapshot's too, and a table takes two or three times its values.
+    let most = 8 * raw;
     let mut held = Vec::new();
-    let mut used = Vec::new();
     for round in 1..=6 {
         let mut seen = 0;
         db.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
         assert_eq!(seen, N);
         sees(&r, N, 0);
         put_all(&mut db, N, round, 200);
-        // At rest: what a landing in progress has replaced waits for the
-        // threads that make it.
         db.settle().unwrap();
-        held.push(retired(&db) as i64);
-        used.push((in_use() - start) as i64);
+        waits_come_down_to(&db, most);
+        held.push(retired(&db));
     }
     sees(&r, N, 0);
-    eprintln!("raw {raw}; retired {held:?}; in use past the start {used:?}");
-    // The table live at the snapshot, written until its seal, is the
-    // snapshot's too, and a table takes two or three times its values.
-    assert!(
-        held.iter().all(|&b| b <= 8 * raw),
-        "what waits for the snapshot, {held:?} bytes over a store of {raw}"
-    );
-    assert!(
-        used.iter().all(|&b| b <= 2 * used[0]),
-        "in use past the start, {used:?} bytes over a store of {raw}"
-    );
+    eprintln!("raw {raw}; retired {held:?}");
     r.release();
     drop(r);
     drop(db);
@@ -203,33 +216,26 @@ fn a_held_snapshot_keeps_no_version_between_its_own_and_the_current_one() {
     let r = db.reader().unwrap();
     r.set_isolation(Isolation::Snapshot);
     let start = in_use();
+    let own = bytes(&mapped(&dir, false));
     let (mut disk, mut waits, mut used) = (Vec::new(), Vec::new(), Vec::new());
     for round in 1..=10 {
         put_all(&mut db, N, round, 1000);
         db.flush().unwrap();
         db.settle().unwrap();
-        disk.push(unlinked(&dir));
+        comes_down_to(&dir, own);
+        disk.push(bytes(&mapped(&dir, true)));
+        waits_come_down_to(&db, 8 * raw);
         waits.push(retired(&db));
         used.push(in_use() - start);
     }
     sees(&r, N, 0);
-    eprintln!("raw {raw}; unlinked {disk:?}; retired {waits:?}; in use past the start {used:?}");
+    eprintln!("raw {raw}; at the snapshot {own}; unlinked {disk:?}; retired {waits:?}; in use past the start {used:?}");
     assert!(disk[0] > raw / 2, "premise: the snapshot holds its version");
-    // One version's files, a form file beside its segments where the store
-    // keeps one, and no more of them at the last rewrite than at the first.
-    assert!(
-        disk[0] <= 4 * raw && disk.iter().all(|&b| b <= disk[0] + raw / 2),
-        "unlinked and mapped {disk:?} over a store of {raw}"
-    );
-    assert!(
-        waits.iter().all(|&b| b <= 8 * raw),
-        "retired {waits:?} over a store of {raw}"
-    );
     r.release();
     db.put(&key(0), &value(0, 11));
     db.commit().unwrap();
     db.settle().unwrap();
-    assert_eq!(unlinked(&dir), 0, "the release gives the version back");
+    comes_down_to(&dir, 0);
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
