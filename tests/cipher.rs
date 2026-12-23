@@ -438,6 +438,98 @@ fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// `snapshot` of a directory whose store goes on: its files as they stood
+/// at one moment, which is what a kill leaves. The threads of the store
+/// write, rename and remove files while a copy is made -- the writer's next
+/// log takes the spare one by a rename -- so a copy of the names and then of
+/// each file may hold a log under neither name, or one file older than a
+/// file written after it. Two copies made one after the other that hold the
+/// same are the directory as it stood between them, and it is copied again
+/// until they do.
+fn snapshot_beside(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let copy = || {
+        let mut files = Vec::new();
+        for n in dir_names(dir) {
+            match std::fs::read(dir.join(&n)) {
+                Ok(bytes) => files.push((n, bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => panic!("{n}: {e}"),
+            }
+        }
+        Some(files)
+    };
+    let mut last = None;
+    for _ in 0..10_000 {
+        match copy() {
+            Some(files) if last.as_ref() == Some(&files) => return files,
+            next => last = next,
+        }
+    }
+    panic!("{}: no two copies in a row the same", dir.display());
+}
+
+/// `snapshot_beside` of a directory that never stands still: a file under
+/// one of two names, renamed from each to the other, and two files each
+/// step writes in turn. Every copy holds the first under one name, and the
+/// second of the pair no further on than the first.
+#[test]
+fn a_copy_beside_a_store_that_goes_on_is_of_one_moment() {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let dir = common::scratch_name("copy-beside");
+    std::fs::create_dir_all(&dir).unwrap();
+    let [first, second] = ["a-first", "b-second"].map(|n| {
+        let f = std::fs::File::create(dir.join(n)).unwrap();
+        f.write_all_at(&0u64.to_le_bytes(), 0).unwrap();
+        f
+    });
+    std::fs::write(dir.join("spare"), b"the log").unwrap();
+    let (done, at) = (AtomicBool::new(false), AtomicU64::new(0));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut names = ["spare", "wal"];
+            while !done.load(SeqCst) {
+                let step = at.fetch_add(1, SeqCst) + 1;
+                first.write_all_at(&step.to_le_bytes(), 0).unwrap();
+                second.write_all_at(&step.to_le_bytes(), 0).unwrap();
+                std::fs::rename(dir.join(names[0]), dir.join(names[1])).unwrap();
+                names.reverse();
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        });
+        // Copies until the directory has gone on by so many steps; the
+        // writer's end comes with a failed copy too.
+        let copies = std::panic::catch_unwind(|| {
+            let mut copies = Vec::new();
+            while at.load(SeqCst) < 2_000 {
+                copies.push(snapshot_beside(&dir));
+            }
+            copies
+        });
+        done.store(true, SeqCst);
+        let copies = copies.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let mut steps = std::collections::BTreeSet::new();
+        for files in &copies {
+            let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+            assert!(
+                names == ["a-first", "b-second", "spare"]
+                    || names == ["a-first", "b-second", "wal"],
+                "{names:?}"
+            );
+            let step = |i: usize| u64::from_le_bytes(files[i].1[..].try_into().unwrap());
+            assert!(
+                step(1) == step(0) || step(1) + 1 == step(0),
+                "the first at {}, the second at {}",
+                step(0),
+                step(1)
+            );
+            steps.insert(step(0));
+        }
+        assert!(steps.len() > 50, "the premise: the directory went on");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `dir` made to hold exactly `files`.
 fn restore(dir: &Path, files: &[(String, Vec<u8>)]) {
     for n in dir_names(dir) {
@@ -2852,7 +2944,7 @@ fn a_kill_at_any_slot_write_leaves_the_place_of_what_the_slot_covers() {
             let (done, seen, dir) = (done.clone(), seen.clone(), dir.clone());
             db.watch_slot_writes(Some(Arc::new(move |w: &supdb::db::SlotWrite| {
                 let returned = done.load(SeqCst);
-                let kill = (returned, w.seq, snapshot(&dir));
+                let kill = (returned, w.seq, snapshot_beside(&dir));
                 seen.lock().unwrap().push(kill);
             })));
         };
