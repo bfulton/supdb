@@ -1665,6 +1665,9 @@ pub struct Cursor<'a> {
     pub(super) bufs: CursorBufs,
     /// The next item `next_value` hands over.
     pub(super) at: usize,
+    /// Whether the census stamps the cursor's pages
+    /// (`Reader::zcensus_lapse`).
+    pub(super) stamped: bool,
 }
 
 /// A cursor's page: each value with its key, copied into `buf` one after
@@ -1762,6 +1765,21 @@ impl Cursor<'_> {
         }))
     }
 
+    /// The next page (`fill_page`), and what it took told to the census
+    /// where that stamps the cursor.
+    pub(super) fn fill(&mut self) -> Result<()> {
+        if !self.stamped {
+            return self.fill_page();
+        }
+        self.r.zcensus_again();
+        let filled = self.fill_page();
+        // The page that ends the read has its end read the stamps.
+        if self.entered.is_some() {
+            self.r.zcensus_end();
+        }
+        filled
+    }
+
     /// The next page, walked in the cursor's state: at most `SCAN_REST`
     /// keys, as a long scan under a cipher walks between its rests, and no
     /// key more once those copied come to the buffer a thread keeps
@@ -1772,7 +1790,7 @@ impl Cursor<'_> {
     /// and in the page before for each after it. The
     /// read ends at the call after the page that reached the scan's end or
     /// its limit, which finds nothing left, and at an error.
-    pub(super) fn fill(&mut self) -> Result<()> {
+    fn fill_page(&mut self) -> Result<()> {
         self.bufs.buf.clear();
         self.bufs.items.clear();
         self.at = 0;

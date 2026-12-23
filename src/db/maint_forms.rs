@@ -4716,6 +4716,11 @@ impl Maint {
         model: Option<&zselect::Model>,
         input: &zselect::Input,
     ) {
+        // The group's refaults are counted from the interval the census
+        // begins at, and not from the last one of the stretch before.
+        if d.census && !self.z_census_on {
+            self.z_census_refaults = None;
+        }
         self.z_census_on = d.census;
         let ev = &self.shared.z;
         let was = self.shared.zgate.load();

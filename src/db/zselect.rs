@@ -226,6 +226,11 @@ pub const DISPLACEMENT_FACTOR: f64 = 0.5;
 /// a form measured to cost no more than a hit makes every threshold zero,
 /// and a model that reads exactly zero for a store that fits would be hot.
 pub const SAVING_FLOOR_SHARE: f64 = 0.25;
+/// The most the census's price of a fault is taken for, by the sampler's
+/// price of one, which timed reads of its own with no caller in them. The
+/// census prices a fault by what its operations waited, and a scan's
+/// callback waits inside the scan.
+pub const FAULT_PRICE_CAP: f64 = 8.0;
 
 // ---- evidence ----------------------------------------------------------
 
@@ -1970,8 +1975,12 @@ impl ZSelect {
             .measured
             .or(self.sampler.map_or(Costs::default(), |s| s.costs))
             .or(Costs::PRIOR);
+        let cap = self
+            .sampler
+            .and_then(|s| s.costs.t_f)
+            .map_or(f64::INFINITY, |t| t * FAULT_PRICE_CAP);
         Priced {
-            t_f: c.t_f.unwrap_or(PRIOR_T_F),
+            t_f: c.t_f.unwrap_or(PRIOR_T_F).min(cap),
             hit: [
                 c.t_hit.unwrap_or(PRIOR_T_HIT),
                 c.t_hit_scan.unwrap_or(PRIOR_T_HIT_SCAN),
@@ -4521,6 +4530,22 @@ mod tests {
             ..Costs::default()
         };
         assert_eq!(s.saving_star(Class::Read), star / 2.0);
+        // But for a price of a fault far past the sampler's, which holds
+        // something that is no fault's.
+        for (measured, taken) in [(7.0, 7.0), (50.0, FAULT_PRICE_CAP)] {
+            s.measured.t_f = Some(measured * PRIOR_T_F);
+            s.sampler = Some(Sampler {
+                costs: Costs {
+                    t_f: Some(PRIOR_T_F),
+                    ..Costs::default()
+                },
+                c_build: 1.0,
+                declined: false,
+                generation: 0,
+                attach: false,
+            });
+            assert!((s.saving_star(Class::Read) * taken / star - 1.0).abs() < 1e-9);
+        }
         // A form measured to cost no more CPU than a hit is not free: two
         // instruments measured the two costs, and a difference they cannot
         // resolve stands for a quarter of the prior's. (The share is the

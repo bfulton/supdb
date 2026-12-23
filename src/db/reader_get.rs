@@ -3164,6 +3164,7 @@ impl Reader {
         self.zcensus_begin(true);
         let view = self.view();
         self.cursor_made();
+        let stamped = self.zcensus_lapse();
         Cursor {
             r: self,
             rest: None,
@@ -3175,6 +3176,7 @@ impl Reader {
             page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,
+            stamped,
         }
     }
 

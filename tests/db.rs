@@ -29303,6 +29303,21 @@ fn an_idle_store_sleeps_until_woken() {
         assert_eq!(got, vec![b"value".to_vec()]);
         wait_for("the read's wake", || idle(&h).read_wakes > b.read_wakes);
         wait_for("the loop out of its sleep", || idle(&h).wakes > b.wakes);
+        // A read made while a cursor of the handle stands wakes it as well:
+        // the cursor's start was the last read it heard of.
+        let mut cursor = h.cursor(b"", usize::MAX);
+        cursor.next_value().unwrap();
+        // Asleep: the reads that found it awake have been looked at, and a
+        // sleep has begun since.
+        let c = idle(&h);
+        wait_for("the sleep beside the cursor", || idle(&h).sleeps > c.sleeps);
+        let c = idle(&h);
+        h.read_all(&7u32.to_be_bytes(), vf(&mut |_| {})).unwrap();
+        assert!(
+            idle(&h).read_wakes > c.read_wakes,
+            "a read beside a cursor wakes the work"
+        );
+        drop(cursor);
     }
     // The segment work answers after its sleeps: a flush is its to land.
     db.flush().unwrap();

@@ -1,0 +1,209 @@
+//! Which operations the census counts and what of them it stamps: the
+//! handle's outermost, and of a cursor the pages it walks.
+
+use super::*;
+
+/// A store of 4,000 keys, `Auto`, its gate moved to the census's.
+fn counted(name: &str, paged: bool) -> (PathBuf, Db) {
+    let d = std::env::temp_dir().join(format!(
+        "supdb-next-census-ops-{name}-{paged}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(
+        &d,
+        Options {
+            encryption: if paged {
+                Encryption::Cipher(vault::tests::cipher(12))
+            } else {
+                Encryption::None
+            },
+            zpages: ZPages::Auto,
+            zpages_under_cipher: true,
+            publish_in_background: false,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    for i in 0..4_000u32 {
+        db.put(&key(i), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.shared.zgate.store(zselect::GATE_CENSUS);
+    (d, db)
+}
+
+/// A handle the census counts, in a store whose controller does not run
+/// beside the test.
+fn reader(db: &Db) -> Reader {
+    let h = db.reader().unwrap();
+    h.attn.set(h.attn.get() | ATTN_CENSUS);
+    h
+}
+
+fn key(i: u32) -> Vec<u8> {
+    format!("k{i:08}").into_bytes()
+}
+
+/// Reads inside another operation are the outermost one's, though the
+/// handle's depth carries a mark: a moved view's, in a scan's callback
+/// that took a snapshot, or a rest's, beside a cursor of a store under a
+/// cipher between two of its pages.
+#[test]
+fn a_read_inside_another_is_counted_by_no_window_whatever_marks_the_depth() {
+    for paged in [false, true] {
+        let (d, db) = counted("marks", paged);
+        let h = reader(&db);
+        let begun = |h: &Reader| {
+            let w = h.zwin.get();
+            (w.reads, w.scans)
+        };
+        let gets = || {
+            for i in 0..20 {
+                assert_eq!(h.read_all(&key(i), |_| ()).unwrap(), 1);
+            }
+        };
+        gets();
+        assert_eq!(begun(&h), (20, 0), "paged {paged}: the window counts");
+        let mut inside = false;
+        h.scan(b"", 1, |_, _| {
+            h.snapshot();
+            assert_ne!(h.depth.get(), h.depth_plain(), "premise: a mark");
+            gets();
+            inside = true;
+        })
+        .unwrap();
+        assert!(inside);
+        assert_eq!(begun(&h), (20, 1), "paged {paged}: in a callback");
+        h.release();
+        let mut c = h.cursor(b"", usize::MAX);
+        c.next_value().unwrap();
+        gets();
+        // The mark is a read's that broke the cursor's rest, while it lasts.
+        let marked = std::cell::Cell::new(false);
+        h.read_all(&key(1), |_| marked.set(h.depth.get() != h.depth_plain()))
+            .unwrap();
+        assert_eq!(marked.get(), paged, "premise: a rest");
+        assert_eq!(begun(&h), (20, 2), "paged {paged}: beside a cursor");
+        drop(c);
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// What a cursor's caller does between two of its values is in no stamp:
+/// the window's wall is the cursor's making, its pages' and its end's,
+/// whether the cursor is dropped part way or read to its end. A page's own
+/// time is in it, and a cursor made inside another operation leaves that
+/// one's stamps to it.
+#[test]
+fn a_cursors_stamps_are_its_pages_and_not_its_callers() {
+    let wait = std::time::Duration::from_millis(40);
+    for whole in [false, true] {
+        let (d, db) = counted(if whole { "whole" } else { "part" }, false);
+        let h = reader(&db);
+        let counting = |h: &Reader| h.attn_open.get() & ATTN_COUNTING != 0;
+        let busy = |h: &Reader| h.zwin.get().busy[0];
+        let mut c = h.cursor(b"", usize::MAX);
+        assert!(!counting(&h), "made, it stands in its caller's hands");
+        let made = busy(&h);
+        assert!(made > 0, "its making is stamped");
+        std::thread::sleep(wait);
+        let mut n = 0;
+        while c.next_value().unwrap().is_some() {
+            n += 1;
+            if n == 1 {
+                assert!(busy(&h) > made, "and its page");
+                assert!(!counting(&h));
+                std::thread::sleep(wait);
+                if !whole {
+                    break;
+                }
+            }
+        }
+        drop(c);
+        assert_eq!(n, if whole { 4_000 } else { 1 });
+        assert!(!counting(&h), "nothing is left begun");
+        assert!(
+            busy(&h) < wait.as_nanos() as u64,
+            "whole {whole}: {} ns",
+            busy(&h)
+        );
+        // Inside a scan, the scan's own stamps go on through it.
+        let before = busy(&h);
+        h.scan(b"", 1, |_, _| {
+            let mut c = h.cursor(b"", 3);
+            assert!(counting(&h), "a cursor in it leaves its stamps be");
+            while c.next_value().unwrap().is_some() {}
+            drop(c);
+            assert!(counting(&h), "the scan is the operation");
+        })
+        .unwrap();
+        assert!(busy(&h) > before && !counting(&h));
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The group's refaults are an interval's from the first after the census
+/// turns on: counted from the last reading of the time it was on before,
+/// a stretch at rest was handed to one interval.
+#[test]
+fn the_census_begins_with_the_refaults_as_they_stand() {
+    let (d, mut db) = counted("refaults", false);
+    db.with_maint(|m| {
+        let input = zselect::Input::default();
+        let mut dec = m.zsel.step(&input);
+        (dec.census, dec.gate) = (true, zselect::GATE_CENSUS);
+        m.z_census_on = false;
+        m.z_census_refaults = Some(7);
+        m.z_apply(&dec, None, &input);
+        assert!(m.z_census_on);
+        assert_eq!(m.z_census_refaults, None, "turned on");
+        m.z_census_refaults = Some(8);
+        m.z_apply(&dec, None, &input);
+        assert_eq!(m.z_census_refaults, Some(8), "on already");
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A window beside a commit in which nothing faulted waited on no fault,
+/// however its wall and its CPU differ.
+#[test]
+fn a_window_beside_a_commit_waits_for_nothing_where_nothing_faulted() {
+    let (d, mut db) = counted("no-fault", false);
+    let h = reader(&db);
+    let slot = h.zcensus_slot().unwrap();
+    let closed = |db: &Db| {
+        db.shared.readers.slots[slot]
+            .zccommit
+            .load(AtomicOrdering::Relaxed)
+    };
+    for i in 0..400 {
+        // A wait of the caller's own, which is no fault's.
+        h.read_all(&key(i), |_| {
+            std::thread::sleep(std::time::Duration::from_micros(50))
+        })
+        .unwrap();
+        if i % 16 == 0 {
+            db.put(b"z", b"v");
+            db.commit().unwrap();
+        }
+    }
+    assert!(closed(&db) > 0, "premise: a window with a commit in it");
+    let flt = db.shared.readers.slots[slot]
+        .zcrflt
+        .load(AtomicOrdering::Relaxed);
+    assert_eq!(flt, 0, "premise: no fault");
+    assert_eq!(db.shared.z.commit_waits.load(AtomicOrdering::Relaxed), 0);
+    drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
