@@ -279,7 +279,7 @@ impl Reader {
                         if seen >= limit {
                             break;
                         }
-                        self.scan_enter(np, pi + 1);
+                        self.scan_enter(pi + 1);
                         continue;
                     }
                     None => break,
@@ -679,7 +679,7 @@ impl Reader {
                     if seen >= limit {
                         break;
                     }
-                    self.scan_enter(np, pi + 1);
+                    self.scan_enter(pi + 1);
                 }
                 None => break,
             }
@@ -1667,7 +1667,7 @@ impl Reader {
                             if seen >= limit {
                                 break;
                             }
-                            self.scan_enter(self.segs().len(), pi + 1);
+                            self.scan_enter(pi + 1);
                         }
                         None => break,
                     }
@@ -1747,7 +1747,7 @@ impl Reader {
                     if seen >= limit {
                         break;
                     }
-                    self.scan_enter(self.segs().len(), pi + 1);
+                    self.scan_enter(pi + 1);
                 }
                 None => break,
             }
@@ -1998,7 +1998,7 @@ impl Reader {
             }
             self.pwalk_close(pw.take());
             pi += 1;
-            self.scan_enter(np, pi);
+            self.scan_enter(pi);
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
         let tombs = self.has_tombstones();
@@ -2013,7 +2013,7 @@ impl Reader {
                 }
                 while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
                     pi += 1;
-                    self.scan_enter(np, pi);
+                    self.scan_enter(pi);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                 }
@@ -2024,7 +2024,7 @@ impl Reader {
                     && pi + 1 < np
                 {
                     pi += 1;
-                    self.scan_enter(np, pi);
+                    self.scan_enter(pi);
                     self.pwalk_close(pw.take());
                     pw = Some(self.pwalk_at(&parts[pi], 0));
                     l0 = seek_l0(pi, parts[pi].lo.as_slice());

@@ -1525,9 +1525,9 @@ impl Reader {
     /// one test of the store's word, which says a phase of long scans in no
     /// fill.
     #[inline(always)]
-    pub(super) fn scan_enter(&self, np: usize, pi: usize) {
+    pub(super) fn scan_enter(&self, pi: usize) {
         if self.shared.advice.load(AtomicOrdering::Relaxed) & (ADVICE_FAR | ADVICE_FILL) == 0 {
-            self.scan_enters(np, pi, false);
+            self.scan_enters(pi, false);
         }
     }
 
@@ -1545,10 +1545,11 @@ impl Reader {
     /// one scan, and asked of there alone.
     #[cold]
     #[inline(never)]
-    pub(super) fn scan_enters(&self, np: usize, pi: usize, first: bool) {
+    pub(super) fn scan_enters(&self, pi: usize, first: bool) {
         if self.opts.read_advice != ReadAdvice::Adaptive {
             return;
         }
+        let np = self.state().parts;
         let pieces = if first || self.state().l0_aligned {
             self.pieces_over(np, pi)
         } else {

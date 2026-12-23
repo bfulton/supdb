@@ -313,17 +313,19 @@ impl Reader {
         }
     }
 
-    /// The advice of a scan long enough to want readahead, from `from`: the
-    /// phase, and the segments it reads first. Each partition after them is
-    /// asked of as the walk moves on to it (`scan_enter`). The walk finds
-    /// its first partition again: asked of there, every short scan paid for
-    /// the question.
+    /// The advice of a scan from `from`: the phase, and for a `long` one,
+    /// long enough to want readahead, the segments it reads first. Each
+    /// partition after them is asked of as the walk moves on to it
+    /// (`scan_enter`). The walk finds its first partition again: asked of
+    /// there, every short scan paid for the question.
     #[cold]
     #[inline(never)]
-    pub(super) fn advise_scan(&self, from: &[u8]) {
-        self.advise(false);
-        let np = self.state().parts;
-        self.scan_enters(np, self.first_reaching(np, from), true);
+    pub(super) fn advise_scan(&self, long: bool, from: &[u8]) {
+        self.advise(!long);
+        if long {
+            let np = self.state().parts;
+            self.scan_enters(self.first_reaching(np, from), true);
+        }
     }
 
     /// Which phase the store advises its segment mappings by: `true` is
@@ -3375,10 +3377,9 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<usize> {
-        if self.scan_wants_readahead(span) {
-            self.advise_scan(from);
-        } else {
-            self.advise(true);
+        let long = self.scan_wants_readahead(span);
+        if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.advice_random()) {
+            self.advise_scan(long, from);
         }
         // `Prefetch` never changes mode, so `advise` above is a no-op for it.
         // Instead the segments are told exactly which value bytes this scan

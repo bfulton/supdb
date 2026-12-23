@@ -185,7 +185,7 @@ fn a_phase_ended_before_the_list_is_held_advises_nothing() {
     let np = r.state().parts;
     assert!(np >= 1, "premise: a partition");
     let left = || {
-        r.scan_enters(np, 0, true);
+        r.scan_enters(0, true);
         let listed = r.shared.near().len();
         assert_eq!(
             r.segs()[0].near.load(AtomicOrdering::Relaxed),
@@ -223,7 +223,7 @@ fn a_segment_put_back_is_let_go_outside_the_lists_lock() {
     db.settle().unwrap();
     let r = db.reader().unwrap();
     r.shared.advice.store(0, AtomicOrdering::Relaxed);
-    r.scan_enters(r.state().parts, 0, true);
+    r.scan_enters(0, true);
     // And one that has ended already.
     r.shared.near().insert(0, std::sync::Weak::new());
     r.shared.advice.store(ADVICE_FAR, AtomicOrdering::Relaxed);
