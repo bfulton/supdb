@@ -23,6 +23,7 @@ usage:
   bench ab --arms A,B [--size KEYS] [--reps N] [--len ENTRIES] [--pairs TEXT] [--bound BYTES] [--passes a,b,...]
            [--ops-div N] [--compress FRACTION] [--keys numbered|ids|long] [--fresh-process|--one-process]
            [--min-pass-ms MS]
+  bench db-bench-flags ARM KEYS
   bench gate ROW.json [--runs DIR]
   bench figures [--runs DIR] [--out DIR] [--scale quick|full|ooc]
   bench readme [README.md] [--red]
@@ -299,6 +300,24 @@ fn main() {
         Some("cells") => cmd_cells(Args(args[1..].to_vec())),
         Some("readme") => cmd_readme(Args(args[1..].to_vec())),
         Some("machine") => cmd_machine(),
+        // The options `rocksdb-tuned`, or an arm that prices one, is opened
+        // with at KEYS, as db_bench takes them (`scripts/comparators.sh`).
+        Some("db-bench-flags") => match (args.get(1), args.get(2).map(|n| n.parse())) {
+            (Some(arm), Some(Ok(keys))) => match engines::db_bench_flags(arm, keys) {
+                Ok(flags) => {
+                    println!("{flags}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("bench db-bench-flags: {e}");
+                    2
+                }
+            },
+            _ => {
+                eprintln!("{USAGE}");
+                2
+            }
+        },
         // The binary's stamp of the engine it was built from, of its
         // compiler and of the flags its engines were compiled with, as every
         // row carries them, the engine's first: for a script that will not

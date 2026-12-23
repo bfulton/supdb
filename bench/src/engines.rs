@@ -7526,19 +7526,16 @@ pub fn multimap_form(arm: &str) -> bool {
 /// The commits a RocksDB write buffer holds at least: the count at which
 /// RocksDB's own stall time read zero at every quick rung, both loads and
 /// both guarantees, with the buffers merged alone (`bench/DESIGN.md`).
-#[cfg(feature = "rocksdb")]
 const ROCKS_WB_COMMITS: u64 = 4;
 
 /// The buffers RocksDB is given where a buffer is small: enough that a
 /// load at the suite's rate never has a buffer to wait for while the ones
 /// before it flush (`bench/ARMS.md`, the stall count).
-#[cfg(feature = "rocksdb")]
 const ROCKS_BUFFERS: u64 = 32;
 
 /// The files level 0 holds before RocksDB compacts it, where its default is
 /// four: paired at three million keys, both loads of both arms read faster
 /// or level at eight in two sittings (`bench/DESIGN.md`).
-#[cfg(feature = "rocksdb")]
 const ROCKS_L0_TRIGGER: i32 = 8;
 
 /// The files level 0 takes past its compaction trigger before RocksDB slows
@@ -7547,14 +7544,11 @@ const ROCKS_L0_TRIGGER: i32 = 8;
 /// beside the trigger the suite moved, so the trigger narrows no headroom.
 /// At eight and RocksDB's 20, its buffered shuffled load met level 0's
 /// slowdown at three million keys.
-#[cfg(feature = "rocksdb")]
 const ROCKS_L0_SLOWDOWN_AFTER: i32 = 16;
-#[cfg(feature = "rocksdb")]
 const ROCKS_L0_STOP_AFTER: i32 = 32;
 
 /// The bytes RocksDB's buffers hold together at most in core: the four
 /// buffers of 128 MiB the base gave every store, which the full rows ran.
-#[cfg(feature = "rocksdb")]
 const ROCKS_BUFFERS_TOTAL: u64 = 4 * (128 << 20);
 
 /// RocksDB's write side for a store of `bytes` of records, committed
@@ -7570,7 +7564,6 @@ const ROCKS_BUFFERS_TOTAL: u64 = 4 * (128 << 20);
 /// buffer), beside the block cache's third (`rocks_block_cache`), as
 /// "Setup Options and Basic Tuning" budgets a block cache at "about 1/3 of
 /// your total memory budget". `None` where the pass said no size.
-#[cfg(feature = "rocksdb")]
 fn rocks_write_side(bytes: u64, bound: u64, batch_bytes: u64) -> Option<(u64, u64)> {
     if bytes == 0 {
         return None;
@@ -7666,7 +7659,6 @@ thread_local! {
 /// cache be of the memory budget, where supdb sizes its own from the group
 /// it runs in. In core, and with no bound said, the 256 MB the tuned arms
 /// have always had.
-#[cfg(feature = "rocksdb")]
 fn rocks_block_cache(bound: u64) -> u64 {
     if bound == 0 {
         256 << 20
@@ -7741,6 +7733,120 @@ const ROCKS_PRICED: [(&str, bool, Moved); 18] = [
 /// `arm`'s row of `ROCKS_PRICED`.
 fn rocks_priced(arm: &str) -> Option<(&'static str, bool, Moved)> {
     ROCKS_PRICED.into_iter().find(|(name, ..)| *name == arm)
+}
+
+/// The settings the tuned RocksDB is opened with that are not RocksDB's own
+/// defaults, each on its reason in `bench/ARMS.md`: what `Rocks::with` sets
+/// and what `db_bench_flags` hands RocksDB's own tool, so the two run one
+/// configuration. `None` is RocksDB's default, left alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RocksSettings {
+    /// The block cache's bytes, and whether it is RocksDB's lock-free one.
+    cache: u64,
+    hyper: bool,
+    /// Bloom filter bits a key.
+    bloom: f64,
+    jobs: i32,
+    /// A write buffer's bytes and the count of buffers.
+    buffers: Option<(u64, u64)>,
+    /// Level 0's files at a compaction, at a slowdown and at a stop.
+    l0: Option<(i32, i32, i32)>,
+    block: Option<usize>,
+    bytes_per_sync: Option<u64>,
+    data_hash: bool,
+    recycle: Option<usize>,
+}
+
+/// The tuned RocksDB's settings for the store and the bound `s` says, with
+/// `moved` moved.
+fn rocks_settings(s: &Sizing, moved: Option<Moved>) -> Res<RocksSettings> {
+    let bound = s.bound.unwrap_or(0);
+    let key = if s.key == 0 {
+        crate::run::KEY_SIZE as u64
+    } else {
+        s.key
+    };
+    let record = key + s.value;
+    let is = |m| moved == Some(m);
+    Ok(RocksSettings {
+        cache: match moved {
+            Some(Moved::ThirdCache) if bound == 0 => crate::env::memory_bytes()? / 3,
+            _ => rocks_block_cache(bound),
+        },
+        hyper: is(Moved::HyperClock),
+        // "Setup Options and Basic Tuning": "a good value is `10`".
+        bloom: 10.0,
+        // The same page, Other General Options: `opts.max_background_jobs =
+        // 6;`. RocksDB widens its thread pools to the jobs at its open.
+        jobs: 6,
+        buffers: (!is(Moved::StockWrite) && !is(Moved::StockBuffers)).then(|| {
+            rocks_write_side(s.keys * record, bound, s.batch * record).unwrap_or((128 << 20, 4))
+        }),
+        l0: (!is(Moved::StockWrite) && !is(Moved::StockL0)).then_some((
+            ROCKS_L0_TRIGGER,
+            ROCKS_L0_TRIGGER + ROCKS_L0_SLOWDOWN_AFTER,
+            ROCKS_L0_TRIGGER + ROCKS_L0_STOP_AFTER,
+        )),
+        block: is(Moved::Block16k).then_some(16 << 10),
+        bytes_per_sync: is(Moved::BytesPerSync).then_some(1 << 20),
+        data_hash: is(Moved::DataHash),
+        recycle: is(Moved::RecycleLog).then_some(4),
+    })
+}
+
+/// The flags that run db_bench, RocksDB's own tool, as `arm`'s store of
+/// `keys` of the suite's records is opened in core (`bench db-bench-flags`,
+/// `scripts/comparators.sh`). db_bench's own defaults are RocksDB's but for
+/// the compression and the dynamic level sizes, which are said.
+pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
+    let moved = match (arm, rocks_priced(arm)) {
+        ("rocksdb-tuned", _) => None,
+        (_, Some((_, true, moved))) => Some(moved),
+        _ => return Err(format!("db_bench runs no arm named {arm}")),
+    };
+    let set = rocks_settings(
+        &Sizing {
+            keys,
+            value: crate::run::VALUE_SIZE as u64,
+            batch: crate::run::BATCH as u64,
+            ..Sizing::default()
+        },
+        moved,
+    )?;
+    let mut flags = vec![
+        "--compression_type=none".to_string(),
+        "--level_compaction_dynamic_level_bytes=1".to_string(),
+        format!("--cache_size={}", set.cache),
+        format!("--bloom_bits={}", set.bloom),
+        "--cache_index_and_filter_blocks=1".to_string(),
+        "--pin_l0_filter_and_index_blocks_in_cache=1".to_string(),
+        format!("--max_background_jobs={}", set.jobs),
+    ];
+    if set.hyper {
+        flags.push("--cache_type=auto_hyper_clock_cache".to_string());
+    }
+    if let Some((bytes, n)) = set.buffers {
+        flags.push(format!("--write_buffer_size={bytes}"));
+        flags.push(format!("--max_write_buffer_number={n}"));
+    }
+    if let Some((files, slow, stop)) = set.l0 {
+        flags.push(format!("--level0_file_num_compaction_trigger={files}"));
+        flags.push(format!("--level0_slowdown_writes_trigger={slow}"));
+        flags.push(format!("--level0_stop_writes_trigger={stop}"));
+    }
+    if let Some(b) = set.block {
+        flags.push(format!("--block_size={b}"));
+    }
+    if let Some(b) = set.bytes_per_sync {
+        flags.push(format!("--bytes_per_sync={b}"));
+    }
+    if set.data_hash {
+        flags.push("--use_data_block_hash_index=1".to_string());
+    }
+    if set.recycle.is_some() {
+        return Err("db_bench has no flag for recycle_log_file_num".to_string());
+    }
+    Ok(flags.join(" "))
 }
 
 /// Whether `arm` prices one setting of the tuned RocksDB (`ROCKS_PRICED`):
@@ -7930,65 +8036,46 @@ impl Rocks {
         // the memtable (`memtable_prefix_bloom_size_ratio = 0.1`).
         let prefix = if tuned { sizing().prefix as usize } else { 0 };
         if tuned {
+            let set = rocks_settings(&sizing(), moved)?;
             let mut bbo = rocksdb::BlockBasedOptions::default();
-            let bound = sizing().bound.unwrap_or(0);
-            let capacity = match moved {
-                Some(Moved::ThirdCache) if bound == 0 => crate::env::memory_bytes()? / 3,
-                _ => rocks_block_cache(bound),
-            } as usize;
-            let cache = match moved {
+            let cache = if set.hyper {
                 // The charge zero: RocksDB sizes its table as it runs.
-                Some(Moved::HyperClock) => rocksdb::Cache::new_hyper_clock_cache(capacity, 0),
-                _ => rocksdb::Cache::new_lru_cache(capacity),
+                rocksdb::Cache::new_hyper_clock_cache(set.cache as usize, 0)
+            } else {
+                rocksdb::Cache::new_lru_cache(set.cache as usize)
             };
             bbo.set_block_cache(&cache);
-            bbo.set_bloom_filter(10.0, false);
+            bbo.set_bloom_filter(set.bloom, false);
             if prefix > 0 {
                 bbo.set_whole_key_filtering(false);
             }
-            bbo.set_cache_index_and_filter_blocks(true);
             // "Setup Options and Basic Tuning", Other General Options:
+            // `table_options.cache_index_and_filter_blocks = true;` and
             // `table_options.pin_l0_filter_and_index_blocks_in_cache = true;`.
+            bbo.set_cache_index_and_filter_blocks(true);
             bbo.set_pin_l0_filter_and_index_blocks_in_cache(true);
-            match moved {
-                Some(Moved::Block16k) => bbo.set_block_size(16 << 10),
-                Some(Moved::DataHash) => {
-                    bbo.set_data_block_index_type(rocksdb::DataBlockIndexType::BinaryAndHash)
-                }
-                Some(Moved::BytesPerSync) => o.set_bytes_per_sync(1 << 20),
-                Some(Moved::RecycleLog) => o.set_recycle_log_file_num(4),
-                _ => {}
+            if let Some(b) = set.block {
+                bbo.set_block_size(b);
+            }
+            if set.data_hash {
+                bbo.set_data_block_index_type(rocksdb::DataBlockIndexType::BinaryAndHash);
             }
             o.set_block_based_table_factory(&bbo);
-            // "Setup Options and Basic Tuning", Other General Options:
-            // `opts.max_background_jobs = 6;`. RocksDB widens its thread
-            // pools to the jobs at its open.
-            o.set_max_background_jobs(6);
-            // The write side (`rocks_write_side`): buffers sized to the
-            // store, as many as the buffers' total the base allowed holds,
-            // each merged alone (RocksDB's default), so a flush starts at
-            // the first full buffer. Every other setting of it is
-            // RocksDB's default but level 0's trigger, which a pairing in
-            // the suite's shape read faster at eight (`bench/ARMS.md`).
-            let s = sizing();
-            let key = if s.key == 0 {
-                crate::run::KEY_SIZE as u64
-            } else {
-                s.key
-            };
-            let record = key + s.value;
-            let (wb, n) = rocks_write_side(s.keys * record, bound, s.batch * record)
-                .unwrap_or((128 << 20, 4));
-            if !matches!(moved, Some(Moved::StockWrite | Moved::StockBuffers)) {
-                o.set_write_buffer_size(wb as usize);
+            o.set_max_background_jobs(set.jobs);
+            if let Some((bytes, n)) = set.buffers {
+                o.set_write_buffer_size(bytes as usize);
                 o.set_max_write_buffer_number(n as i32);
             }
-            if !matches!(moved, Some(Moved::StockWrite | Moved::StockL0)) {
-                o.set_level_zero_file_num_compaction_trigger(ROCKS_L0_TRIGGER);
-                o.set_level_zero_slowdown_writes_trigger(
-                    ROCKS_L0_TRIGGER + ROCKS_L0_SLOWDOWN_AFTER,
-                );
-                o.set_level_zero_stop_writes_trigger(ROCKS_L0_TRIGGER + ROCKS_L0_STOP_AFTER);
+            if let Some((files, slow, stop)) = set.l0 {
+                o.set_level_zero_file_num_compaction_trigger(files);
+                o.set_level_zero_slowdown_writes_trigger(slow);
+                o.set_level_zero_stop_writes_trigger(stop);
+            }
+            if let Some(b) = set.bytes_per_sync {
+                o.set_bytes_per_sync(b);
+            }
+            if let Some(n) = set.recycle {
+                o.set_recycle_log_file_num(n);
             }
             // A test's seam: the flushes and compactions written slowly, so
             // that they run past the writes and the sync is what ends them.
@@ -12664,6 +12751,87 @@ mod tests {
             .filter_map(|l| l.trim().split_once('='))
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    /// db_bench is handed the arm's own options: every option in which the
+    /// tuned store, or one that prices a setting, differs from a store at
+    /// RocksDB's defaults is a flag of the same value, and every flag is an
+    /// option of the store's. Read from the options files RocksDB writes.
+    #[test]
+    fn db_bench_is_handed_the_options_the_arm_opens_with() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plain = root.join("plain");
+        drop(Rocks::create(&plain, true).unwrap());
+        let plain = rocks_options(&plain);
+        assert!(db_bench_flags("rocksdb-tuned-recyclelog", 10_000).is_err());
+        assert!(db_bench_flags("lmdb", 10_000).is_err());
+        let priced = ROCKS_PRICED
+            .iter()
+            .filter(|(_, sync, m)| *sync && *m != Moved::RecycleLog);
+        for arm in priced.map(|p| p.0).chain(["rocksdb-tuned"]) {
+            for keys in [10_000, 300_000, 3_000_000] {
+                let dir = root.join(format!("{arm}-{keys}"));
+                let sizing = Sizing {
+                    keys,
+                    value: 100,
+                    batch: 1000,
+                    ..Sizing::map(1)
+                };
+                let e = open_sized(arm, &dir, &sizing).unwrap();
+                let cache = e.block_cache_bytes().unwrap();
+                drop(e);
+                let set = rocks_options(&dir);
+                let flags = db_bench_flags(arm, keys).unwrap();
+                let mut flags: std::collections::BTreeMap<&str, &str> = flags
+                    .split(' ')
+                    .map(|f| f.strip_prefix("--").unwrap().split_once('=').unwrap())
+                    .collect();
+                // What the options file does not say, or says in words of
+                // its own.
+                assert_eq!(flags.remove("cache_size").unwrap(), cache.to_string());
+                assert_eq!(
+                    flags.remove("cache_type"),
+                    arm.ends_with("hyperclock")
+                        .then_some("auto_hyper_clock_cache")
+                );
+                assert_eq!(flags.remove("compression_type"), Some("none"));
+                assert_eq!(set["compression"], "kNoCompression");
+                assert_eq!(set["filter_policy"], "bloomfilter");
+                assert_eq!(flags.remove("bloom_bits"), Some("10"));
+                let hash = flags.remove("use_data_block_hash_index").is_some();
+                assert_eq!(set["data_block_index_type"].contains("AndHash"), hash);
+                for (name, v) in &flags {
+                    let v = match *v {
+                        "1" if set[*name] == "true" => "true",
+                        v => v,
+                    };
+                    assert_eq!(set[*name], v, "{arm} at {keys}: {name}");
+                }
+                // RocksDB sizes the arena's blocks from the buffer.
+                let said = ["filter_policy", "data_block_index_type", "arena_block_size"];
+                for (name, v) in &set {
+                    if plain.get(name) != Some(v) && !said.contains(&&name[..]) {
+                        assert!(
+                            flags.contains_key(&name[..]),
+                            "{arm} at {keys}: db_bench is not told {name}={v}"
+                        );
+                    }
+                }
+            }
+        }
+        let script = include_str!("../scripts/comparators.sh");
+        for name in [
+            "cache_size",
+            "write_buffer",
+            "background_jobs",
+            "level0_",
+            "bloom",
+        ] {
+            assert!(!script.contains(&format!("--{name}")), "typed: {name}");
+        }
+        assert!(script.contains("db-bench-flags"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An arm that prices a setting of the tuned RocksDB opens it with that

@@ -66,6 +66,8 @@ pub(crate) fn apart<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 pub const VALUE_SIZE: usize = 100;
+/// The records of a load's commit, at every rung and for every engine.
+pub const BATCH: usize = 1_000;
 /// The fraction of each value that compresses, the suite's half
 /// (`Plan::compress`).
 pub const COMPRESS: f64 = 0.5;
@@ -680,7 +682,7 @@ impl Plan {
             bottom: 0,
             reps: scale.reps(),
             value_size: VALUE_SIZE,
-            batch: 1_000,
+            batch: BATCH,
             scan_len: 100,
             threads: thread_counts(cpus),
             ops_div: match scale {
