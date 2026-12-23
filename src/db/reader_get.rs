@@ -3365,11 +3365,12 @@ impl Reader {
         most.max(1)
     }
 
-    /// `scan` for a scan of more keys than a rest's (`rest_keys`) in a store
-    /// under a cipher: the same scan, over the one state and at the one commit
-    /// this read pinned, walked `rest_keys` keys at a time with a rest
-    /// between (`Slot::page`), each walk starting at the first key after
-    /// the last the walk before it gave.
+    /// `scan` as the outermost read of a store under a cipher: the same scan,
+    /// over the one state and at the one commit this read pinned, walked
+    /// `rest_keys` keys at a time with a rest between (`Slot::page`), each
+    /// walk starting at the first key after the last the walk before it
+    /// gave. A scan of no more keys than that is one walk, which copies no
+    /// key.
     ///
     /// What a read is lent of the store's files it holds until it ends,
     /// and the cache gives nothing back that a read in progress could
@@ -3377,6 +3378,7 @@ impl Reader {
     /// store. Between two walks nothing lent is held: the scan's state is
     /// the handle's snapshot and tables, which are copies, and the key to
     /// go on from, which is copied here.
+    #[cold]
     #[inline(never)]
     pub(super) fn scan_rested<F: FnMut(&[u8], &[u8])>(
         &self,
@@ -3389,19 +3391,23 @@ impl Reader {
         // of whatever this handle does next, and read as that pin
         // (`Readers::oldest_lent`).
         let mut seen = 0usize;
-        let mut next: Vec<u8> = from.to_vec();
+        let mut next: Vec<u8> = Vec::new();
         let mut last: Vec<u8> = Vec::new();
         // What the walk before gave, in keys and in bytes.
         let mut gave = (0usize, 0u64);
         loop {
-            let want = (limit - seen).min(self.rest_keys(&next, gave));
+            let at = if seen == 0 { from } else { &next[..] };
+            let want = (limit - seen).min(self.rest_keys(at, gave));
+            // Whether another walk may follow, which starts from the last
+            // key of this one.
+            let more = want < limit - seen;
             let mut bytes = 0u64;
             // Each walk advised by the scan's whole span, as the scan in
             // one walk is: by its own, a walk of so few keys, a scan of
             // the whole store read random under a cipher where the plain
             // store's read ahead.
-            let n = self.scan_body(&next, want, limit, |k, v| {
-                if last.as_slice() != k {
+            let n = self.scan_body(at, want, limit, |k, v| {
+                if more && last.as_slice() != k {
                     last.clear();
                     last.extend_from_slice(k);
                 }
@@ -3433,8 +3439,9 @@ impl Reader {
         self.note_read(true);
         // The outermost scan of a store under a cipher is walked with
         // rests where it is long; a scan inside another read is lent what
-        // that read is, and a rest of its own would be the other's.
-        if self.zcensus_begin(true) && limit > self.rest_keys(from, (0, 0)) {
+        // that read is, and a rest of its own would be the other's. How
+        // long is long is asked in there.
+        if self.zcensus_begin(true) {
             return self.scan_rested(from, limit, f);
         }
         self.scan_body(from, limit, limit, f)
