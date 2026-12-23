@@ -140,19 +140,8 @@ impl Reader {
                     self.len_bound.set(len);
                     self.wm.set(wm);
                 }
-                Isolation::Dirty => {
-                    self.shared.readers.pin_at(self.own());
-                    let p = self.shared.state.load(AtomicOrdering::Acquire);
-                    self.held.store(p, AtomicOrdering::Relaxed);
-                    // The writes made so far, for the whole operation: a
-                    // page, a cursor's next page and a chain looked at
-                    // twice all read to the one position.
-                    // SAFETY: pinned above, so not freed under this handle.
-                    let (log, len, wm) = unsafe { &*p }.mem.written_at();
-                    self.log_bound.set(log);
-                    self.len_bound.set(len);
-                    self.wm.set(wm);
-                }
+                // A jump, and nothing kept across it (`entered`).
+                Isolation::Dirty => return self.enter_dirty(),
             }
         }
         Entered { r: self }
@@ -1003,6 +992,27 @@ impl Reader {
         }));
         self.asked.set(isolation);
         self.depth.set(self.depth.get() | MOVED);
+    }
+
+    /// An operation's start under `Isolation::Dirty`: held to the writes
+    /// made so far for its whole length, so that a page, a cursor's next
+    /// page and a chain looked at twice all read to the one position
+    /// (`MemTable::written_at`).
+    #[cold]
+    #[inline(never)]
+    fn enter_dirty(&self) -> Entered<'_> {
+        self.shared.readers.pin_at(self.own());
+        let p = self.shared.state.load(AtomicOrdering::Acquire);
+        self.held.store(p, AtomicOrdering::Relaxed);
+        // SAFETY: pinned above, so not freed under this handle.
+        let (log, len, wm) = unsafe { &*p }.mem.written_at();
+        self.log_bound.set(log);
+        self.len_bound.set(len);
+        self.wm.set(wm);
+        // Through `black_box`, as `enter_moved` answers.
+        Entered {
+            r: std::hint::black_box(self),
+        }
     }
 
     /// An operation begun inside another after the handle's caller moved

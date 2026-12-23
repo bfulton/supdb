@@ -186,13 +186,16 @@ pub struct Options {
     /// the store's for its life: `Db::open` refuses a store that is not
     /// kept the way it is asked to open it.
     pub encryption: Encryption,
-    /// Memtable bytes that seal it at the next commit, 32 MiB by default.
-    /// It is the floor: the seal grows with the store, to the store's size over
-    /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
-    /// rewrites and level 0 stays a few pieces a range, and to one gigabyte
-    /// at most, what one table's records are held to. Under a bound the
-    /// seal, this floor among it, yields to the bound: a table is sealed
-    /// once its blocks reach the top its room gives it
+    /// Memtable bytes that seal it at the next commit, 32 MiB by default,
+    /// until the store has a partition. From then on the seal grows with the
+    /// store: a commit seals at the larger of this and the store's size over
+    /// `4 * l0_trigger`, one gigabyte at most, so that a merge takes in at
+    /// least a quarter of what it rewrites and level 0 stays a few pieces a
+    /// range. Where a tenth of the store's estimated size (1 MiB at the
+    /// least) is less than that, it seals there: a store of less than about
+    /// seven times this many bytes of keys and values seals sooner, and
+    /// raising this changes nothing there. Under a bound on memory a table
+    /// is sealed once its blocks reach the top its room gives it
     /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
     /// more.
     pub seal_bytes: usize,
