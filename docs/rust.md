@@ -120,6 +120,10 @@ may see part of a transaction that is still running.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
   `Explicit`, a handle reads a batch from its commit.
+- `sync` makes the commits before it durable and moves nothing. `flush` also
+  writes them into segments and merges what has not been merged, so it returns
+  after those merges, and first waits for one that is already running. With
+  `Options::partition_on_flush` off it leaves the merges to the background.
 
 ### Damage
 
@@ -173,6 +177,11 @@ has a second layout, so Linux's default of 65,530 a process
 (`vm.max_map_count`) is reached between one and two TiB. Past it a `flush` or
 a `close` answers an error, and nothing committed is lost. Raise the setting,
 or the partitions' size, before that.
+
+The files take more room than the live data: values written over stay until
+their range is merged, and a merge's outputs stand beside its inputs until it
+lands. [Space](design.md#amplification) lists what is kept. A snapshot that is
+held keeps every file retired since it was taken.
 
 Of the filesystem it is on, a store asks:
 
