@@ -893,9 +893,14 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
             continue;
         }
         let aside = dir.join(format!("wal-{id:08}.aside"));
-        let mut f = vault::create(&aside)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+        let kept = vault::create(&aside).and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        });
+        // Half a copy is no copy, and the room it takes is the store's.
+        kept.inspect_err(|_| {
+            let _ = vault::remove_file(&aside);
+        })?;
         n += 1;
     }
     if n > 0 {

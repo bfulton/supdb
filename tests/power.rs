@@ -2817,17 +2817,136 @@ fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
     }
 }
 
+/// A log set aside whose copy cannot be written leaves no half of one: the
+/// open fails, and once the device takes writes again the copy is whole.
+#[test]
+fn a_log_set_aside_that_cannot_be_written_leaves_no_half() {
+    for call in ["write", "fsync"] {
+        let d = scratch(&format!("aside-{call}"));
+        let s = cutfs::watch(&[&d]);
+        let opts = Options {
+            direct_ingest: false,
+            ..common::files(base())
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        for i in 0..20u32 {
+            db.put(format!("k{i:04}").as_bytes(), &[b'v'; 100]);
+            db.commit().unwrap();
+        }
+        db.crash();
+        let (log, aside) = (d.join("wal-00000000"), d.join("wal-00000000.aside"));
+        let mut lost = std::fs::read(&log).unwrap();
+        assert!((513..=4096).contains(&lost.len()), "premise: one page");
+        lost[..512].fill(0);
+        std::fs::write(&log, &lost).unwrap();
+        s.fault(Box::new(move |w, p| {
+            let half = p.extension().is_some_and(|e| e == "aside");
+            (w == call && half).then_some(libc::ENOSPC)
+        }));
+        let faults = s.faults();
+        assert!(Db::open(&d, opts.clone()).is_err(), "{call}: opened");
+        assert!(s.faults() > faults, "{call}: premise");
+        assert!(!aside.exists(), "{call}: half a copy left");
+        assert!(std::fs::read(&log).unwrap() == lost, "{call}: the log cut");
+        s.fault(Box::new(|_, _| None));
+        drop(Db::open(&d, opts).unwrap());
+        assert!(std::fs::read(&aside).unwrap() == lost, "{call}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The first failure of a log's write or sync, the store ended and opened
+/// again on a device that is well, two commits acknowledged, and the power
+/// cut: the reopened store holds both, whatever the failure left of the
+/// page they share with what was refused.
+#[test]
+fn commits_after_a_reopen_stand_whatever_a_failed_write_left_of_the_logs_page() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::Arc;
+    let (mut fired, mut lost) = (0, Vec::new());
+    for call in ["fdatasync", "pwritev"] {
+        for policy in [SyncPolicy::Always, SyncPolicy::Explicit] {
+            for crash in [false, true] {
+                for size in [100usize, 9000] {
+                    let tag = format!("{call} {policy:?} crash {crash} {size}");
+                    let d = scratch("failed-page");
+                    let s = cutfs::watch(&[&d]);
+                    let o = Options {
+                        sync: policy,
+                        // No seal, whose segment would hold what the log lost.
+                        seal_bytes: 1 << 20,
+                        ..common::files(base())
+                    };
+                    let v = vec![b'v'; size];
+                    let mut db = Db::create(&d, o.clone()).unwrap();
+                    // Descending keys, which the log takes and no run does.
+                    for k in ["k5", "k0"] {
+                        db.put(k.as_bytes(), &v);
+                        db.commit().unwrap();
+                    }
+                    db.sync().unwrap();
+                    let hit = Arc::new(AtomicBool::new(false));
+                    let h = hit.clone();
+                    s.fault(Box::new(move |w, p| {
+                        let log = p.file_name()?.to_string_lossy().starts_with("wal");
+                        (w == call && log && !h.swap(true, SeqCst)).then_some(libc::EIO)
+                    }));
+                    db.put(b"k4", &v);
+                    let (c, y) = (db.commit().is_err(), db.sync().is_err());
+                    if hit.load(SeqCst) {
+                        fired += 1;
+                        assert!(c || y, "{tag}: a failure of the log's is told");
+                    }
+                    match crash {
+                        true => db.crash(),
+                        false => drop(db),
+                    }
+                    let mut db = Db::open(&d, o.clone()).unwrap();
+                    for k in ["k3", "k2"] {
+                        db.put(k.as_bytes(), &v);
+                        db.commit().unwrap();
+                        db.sync().unwrap();
+                    }
+                    s.cut_now();
+                    drop(db);
+                    s.restore(Mode::Drop);
+                    let db = Db::open(&d, o).unwrap();
+                    let gone: Vec<&str> = ["k0", "k2", "k3", "k5"]
+                        .into_iter()
+                        .filter(|k| read_vec(&db, k.as_bytes()) != [v.clone()])
+                        .collect();
+                    if !gone.is_empty() {
+                        lost.push(format!("{tag}: {gone:?}"));
+                    }
+                    drop(db);
+                    drop(s);
+                    let _ = std::fs::remove_dir_all(&d);
+                }
+            }
+        }
+    }
+    assert!(fired > 0, "premise: a log's call failed");
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
 /// An open that refuses leaves every file as it found it where the kernel
 /// keeps the files' pages, which a sound store's open copies: a slot of a
 /// newer release, a segment the slot names that is not there, a log file the
-/// slot needs that is not there. Every name, each file's inode and its bytes.
+/// slot needs that is not there, one whose lost first sector its later pages
+/// tell of. Every name, each file's inode and its bytes.
 #[test]
 fn a_refused_open_leaves_files_whose_pages_are_held_as_it_found_them() {
     use std::os::unix::fs::MetadataExt;
     for (form, o) in forms() {
-        for harm in ["none", "newer", "segment", "log"] {
+        for harm in ["none", "newer", "segment", "log", "sector"] {
             let tag = format!("refused-held-{form}-{harm}");
             let d = scratch(&tag);
+            let mut o = o.clone();
+            if harm == "sector" {
+                // The log past its first page, and no seal of it.
+                o.seal_bytes = 1 << 20;
+            }
             let s = cutfs::watch(&[&d]);
             let mut db = Db::create(&d, o.clone()).unwrap();
             for b in 0..40u32 {
@@ -2840,6 +2959,10 @@ fn a_refused_open_leaves_files_whose_pages_are_held_as_it_found_them() {
             db.flush().and_then(|()| db.settle()).unwrap();
             db.put(b"in the log", b"v");
             db.commit().unwrap();
+            for i in (0..120u32).rev().filter(|_| harm == "sector") {
+                db.put(format!("late{i:03}").as_bytes(), &[b'v'; 100]);
+                db.commit().unwrap();
+            }
             db.crash();
             let starts = |p: &[&str]| -> Vec<PathBuf> {
                 let of = |n: &String| p.iter().any(|p| n.starts_with(p)) && !n.contains(".tmp");
@@ -2868,6 +2991,11 @@ fn a_refused_open_leaves_files_whose_pages_are_held_as_it_found_them() {
                 "log" => {
                     for p in starts(&["wal-"]) {
                         std::fs::remove_file(p).unwrap();
+                    }
+                }
+                "sector" => {
+                    for p in starts(&["wal-"]) {
+                        lose_first_sector(&p);
                     }
                 }
                 _ => {}
@@ -2946,6 +3074,54 @@ fn a_held_slot_that_reads_otherwise_once_copied_is_refused() {
         let e = Db::open(&d, o.clone()).err().expect("the open refuses");
         assert!(*hit.lock().unwrap(), "{form}: premise: a slot's copy cut");
         assert!(e.to_string().contains("read otherwise"), "{form}: {e}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The first sector of the log file at `p` zeroed, as a page no sync covered
+/// is lost, under later pages that name its commits as synced.
+fn lose_first_sector(p: &Path) {
+    let mut b = std::fs::read(p).unwrap();
+    assert!(b.len() > 8192, "premise: pages past the first: {}", b.len());
+    b[..512].fill(0);
+    std::fs::write(p, b).unwrap();
+}
+
+/// A log that reads otherwise once its held file is copied is walked again,
+/// and refused for what the copy says, not replayed by what the walk before
+/// it found.
+#[test]
+fn a_held_log_that_reads_otherwise_once_copied_is_walked_again() {
+    for (form, mut o) in forms() {
+        o.seal_bytes = 1 << 20;
+        let d = scratch(&format!("held-log-otherwise-{form}"));
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        for i in (0..90u32).rev() {
+            db.put(format!("k{i:04}").as_bytes(), &[b'v'; 100]);
+            db.commit().unwrap();
+        }
+        db.crash();
+        s.keep_pages();
+        let hit = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let seen = hit.clone();
+        s.before_sync(std::sync::Arc::new(move |_: &str, p: &Path| {
+            if !p.to_string_lossy().ends_with("-held.tmp") {
+                return;
+            }
+            let log = std::fs::read(p).is_ok_and(|b| b.len() > 8192);
+            let mut hit = seen.lock().unwrap();
+            if log && !std::mem::replace(&mut *hit, true) {
+                lose_first_sector(p);
+            }
+        }));
+        let e = Db::open(&d, o.clone()).err().expect("the open refuses");
+        assert!(
+            *hit.lock().unwrap(),
+            "{form}: premise: the log's copy harmed"
+        );
+        assert!(e.to_string().contains("log"), "{form}: {e}");
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
     }
