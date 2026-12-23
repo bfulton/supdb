@@ -1126,6 +1126,8 @@ fn every_step_but(
                 if fails.len() >= most {
                     break;
                 }
+            } else {
+                let _ = std::fs::remove_dir_all(&kept);
             }
         }
         if fails.len() >= most {
@@ -3093,7 +3095,9 @@ fn an_ordered_index_the_device_refuses_fails_its_landing_and_is_read_by_nobody()
             let wrote = Arc::new(Mutex::new(Vec::<String>::new()));
             let (w, at) = (wrote.clone(), usize::from(by == "merge"));
             s.fail_writeback(Box::new(move |c, p| {
-                let index = named(p, "ord-") || p.extension().is_some_and(|x| x == "o");
+                let n = p.to_string_lossy();
+                let sealed = n.trim_end_matches(".tmp").ends_with(".o");
+                let index = named(p, "ord-") || sealed;
                 if !(c.contains("write") && index) {
                     return false;
                 }
@@ -3236,6 +3240,99 @@ fn an_ordered_index_a_failed_writeback_lost_is_made_again_by_the_open() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// Under a cipher an ordered index's envelope is read by the piece, each
+/// under its own tag, so one that is whole at its front and torn behind it
+/// opens and stops the store at a scan, at this open and every one after.
+/// None is left so: an open that finds an index missing makes it again
+/// under the token of a segment a durable manifest names, and a cut before
+/// each step of the life that does leaves a store that opens and scans to
+/// every key.
+#[test]
+#[cfg(feature = "cipher")]
+fn an_envelope_of_an_index_made_again_is_never_left_torn() {
+    let key = |i: usize| format!("k{:06}", i * 7).into_bytes();
+    const N: usize = 3000;
+    let opts = cipher(Options {
+        seal_bytes: 1 << 20,
+        partition_bytes: Some(1 << 20),
+        l0_trigger: 1000,
+        direct_puts: false,
+        ..common::files(base())
+    });
+    let index = |n: &String| n.starts_with("x-") && n.ends_with(".o");
+    let made = scratch("torn-envelope-made");
+    let mut db = Db::create(&made, opts.clone()).unwrap();
+    for i in (0..N).rev() {
+        db.put(&key(i), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().and_then(|()| db.settle()).unwrap();
+    db.close().unwrap();
+    let gone: Vec<String> = names(&made).into_iter().filter(index).collect();
+    assert!(!gone.is_empty(), "premise: an index with an envelope");
+    for n in &gone {
+        assert!(std::fs::metadata(made.join(n)).unwrap().len() > 3 * 4096);
+        std::fs::remove_file(made.join(n)).unwrap();
+    }
+    let life = |d: &Path| {
+        let mut db = Db::open(d, opts.clone()).unwrap();
+        db.put(b"z", b"z");
+        let _ = db.commit();
+        let _ = db.flush().and_then(|()| db.settle());
+    };
+    let copied = |d: &Path| {
+        for n in names(&made) {
+            std::fs::copy(made.join(&n), d.join(&n)).unwrap();
+        }
+    };
+    let (mut steps, mut at, mut stood) = (u64::MAX, 0, 0);
+    while at <= steps {
+        for mode in std::iter::once(Mode::Drop).chain((0..8).map(|t| Mode::Tear(at * 131 + t))) {
+            let tag = format!("before step {at}, {mode:?}");
+            let d = scratch("torn-envelope");
+            copied(&d);
+            let s = cutfs::watch(&[&d]);
+            if at == 0 {
+                life(&d);
+                steps = s.steps();
+                let again = names(&d).iter().filter(|n| gone.contains(n)).count();
+                assert_eq!(again, gone.len(), "premise: written again");
+                drop(s);
+                break;
+            }
+            s.cut_at(at);
+            life(&d);
+            s.cut_now();
+            s.restore(mode);
+            drop(s);
+            // Past the header's page every sector is ciphertext.
+            for n in names(&d).iter().filter(|n| gone.contains(n)) {
+                let b = std::fs::read(d.join(n)).unwrap();
+                let lost = |c: &[u8]| c.iter().all(|x| *x == 0);
+                let torn = b.len() <= 4096 || b[4096..].chunks(512).any(lost);
+                assert!(!torn, "{tag}: {n} has its name and not its bytes");
+                stood += 1;
+            }
+            let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            for i in 0..N {
+                let mut got = None;
+                let r = db.scan(
+                    &key(i),
+                    1,
+                    common::kv(&mut |k: &[u8], _: &[u8]| got = Some(k.to_vec())),
+                );
+                r.unwrap_or_else(|e| panic!("{tag}: the scan from key {i}: {e}"));
+                assert_eq!(got, Some(key(i)), "{tag}: the scan from key {i}");
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        at += 1;
+    }
+    assert!(stood > 0, "premise: a cut that left the envelope");
+    let _ = std::fs::remove_dir_all(&made);
 }
 
 /// The same of every slot a seal, a merge, a promotion or a run's close

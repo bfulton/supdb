@@ -3872,8 +3872,16 @@ impl Vault {
             ..disk.clone()
         };
         let keep = self.keeps(&mem);
+        // Under a temp name until it is written, and in a directory synced:
+        // a manifest on the device may name the segment already, whose
+        // token names the index, and an envelope is taken by its header
+        // and first piece alone.
         let own = self.one().is_none();
-        mem.with(|f| self.write_envelope(f, &odisk, key, own))?;
+        let name = odisk.name();
+        let tmp = format!("{name}{ENVELOPE_TMP}");
+        mem.with(|f| self.write_envelope_at(f, &tmp, &odisk, key, own))?;
+        self.env_rename(&tmp, &name)
+            .inspect_err(|_| self.env_remove(&tmp))?;
         Ok(Some((mem, odisk, keep)))
     }
 
@@ -8998,10 +9006,10 @@ pub(crate) mod tests {
         }
         let hooks: [(&str, EnvelopeHook); 4] = [
             ("segment", |_, n| full(n, "")),
-            ("index", |_, n| full(n, ".o")),
+            ("index", |_, n| full(n, ".o.tmp")),
             ("form", |_, n| full(n, ".z.tmp")),
             ("gone", |v, n| {
-                if n.ends_with(".o") {
+                if n.ends_with(".o.tmp") {
                     v.files().remove("ord-1.oidx").expect("premise: the index");
                 }
                 Ok(())
