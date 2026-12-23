@@ -514,6 +514,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A failed barrier the rules call kept.** `CLAUDE.md` names a failed barrier
   among the failures that are kept, and the store makes one good with guards
   first. Done when the owner's rule and the source say the same.
+- **A segment's checksum in the slot.** A manifest slot names a segment by its
+  file name, which for a partition or a piece gives its key range, and in a store
+  kept in one file by its length and its first page's checksum too. A checksum of
+  the segment's key section beside the name would tell two segments of one range
+  apart. It is a change of the format. Done when the next format has it and an
+  open holds each named segment to it.
 - **A seal refused for want of a resource ends the store's writes.** A seal
   whose step is refused a mapping or a descriptor before anything of it is
   published is kept as a failed sync is, though nothing on the device is in
