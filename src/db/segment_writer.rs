@@ -711,7 +711,14 @@ impl AlignedWriter {
     /// taking the place of those taken back.
     pub(super) fn take_back(&mut self, at: u64) -> std::io::Result<(Vec<u8>, u64)> {
         debug_assert!(self.stream_src.is_none(), "a table's stream stays put");
-        // The writer syncs the file itself as blocks stream, and at its end.
+        // `synced` is moved by the writer's own sync alone (`synced_all`),
+        // never by the helper, whose count goes with it below. A writer
+        // that turns syncs after a block it streams (`flush_block`, under
+        // any `sync_every`) and nowhere else before its finish, and streams
+        // none while its records do: the section starts past the last of
+        // them, and `at` is where it starts. A block streamed is never
+        // written over; the bytes that are were synced by no count of the
+        // writer's.
         debug_assert!(self.synced <= at, "what is written over was synced");
         if let Some(h) = self.helper.take() {
             h.finish()?;
@@ -1879,6 +1886,9 @@ pub struct SegmentWriter {
     /// the times the writer went from holding the one to the other.
     pub(super) held_most: usize,
     pub(super) turns: u64,
+    /// The records' bytes taken back over the turns to holding them, each
+    /// written once more later: fewer than the blocks' (`hold_records`).
+    pub(super) rewritten: usize,
     /// `set_deferred_keys`: how many keys were taken in with no copy of
     /// them kept -- `key_arena`, `spans`, `rec_offs` and `hashes` stay
     /// empty and the finish is handed the keys (`finish_unsynced_from`)
@@ -2161,6 +2171,7 @@ impl SegmentWriter {
             bounded: false,
             held_most: 0,
             turns: 0,
+            rewritten: 0,
         }
     }
 
@@ -2584,6 +2595,15 @@ impl SegmentWriter {
             return Err(refused(e));
         }
         Ok(())
+    }
+
+    /// A test's: the writer holds the smaller of its blocks and its records,
+    /// as a seal's and a merge's does (`HELD_BLOCKS`), so that a segment made
+    /// alone has their file's order.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_the_smaller(&mut self) {
+        self.bounded = true;
     }
 
     /// A test's: the next write of the file fails having written nothing,
@@ -3159,6 +3179,15 @@ impl SegmentWriter {
     /// before the next is read, so that the two never stand whole
     /// together. The blocks are more than the records, and what is written
     /// after covers every byte the file held.
+    ///
+    /// Each turn here is paid by blocks no turn before it counted, more of
+    /// them than every record so far, so the records taken back over a
+    /// file's turns are fewer than its blocks' bytes, and a file is written
+    /// less than twice. Between two such turns the records outgrew every
+    /// block, so the blocks at least double from one to the next: past the
+    /// first `held_least` bytes, as many turns as the file has doublings.
+    /// What stands held is the larger of `held_least` and the smaller side,
+    /// and one block or record, which is counted before it is asked.
     #[cold]
     #[inline(never)]
     fn hold_records(&mut self) -> Result<()> {
@@ -3170,6 +3199,11 @@ impl SegmentWriter {
         self.mode = Some(Layout::RecordsHeld);
         self.staged = true;
         self.turns += 1;
+        self.rewritten += recs;
+        debug_assert!(
+            self.rewritten < self.blocks_len,
+            "a turn is paid by the blocks since the last"
+        );
         self.held_recs.reserve(recs);
         let mut part = Vec::new();
         let mut held = std::mem::take(&mut self.pending_blocks)
@@ -3735,6 +3769,10 @@ impl SegmentWriter {
         }
         let payload = self.builder.take();
         debug_assert!(
+            self.deferred.is_none(),
+            "a writer whose keys are deferred takes inline records alone"
+        );
+        debug_assert!(
             payload.len() <= u32::MAX as usize,
             "a block's length fits its word"
         );
@@ -3792,7 +3830,6 @@ impl SegmentWriter {
             self.count_held(0);
             if self.bounded
                 && !self.marks
-                && self.deferred.is_none()
                 && self.pending_len > self.recs_len.max(self.held_least())
             {
                 if let Err(e) = self.hold_records() {

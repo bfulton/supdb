@@ -292,9 +292,16 @@ fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
             turned += u64::from(was.is_some() && was != w.0.mode);
             was = w.0.mode;
         }
-        let held = w.0.held_most;
+        let (held, turns, twice) = (w.0.held_most, w.0.turns, w.0.rewritten);
         w.finish().unwrap();
         let (blocks, recs) = parts(&path);
+        // A turn to the records doubles the blocks before it, and is paid
+        // by those since.
+        let most = 2 * (1 + (blocks / LEAST).max(1).ilog2() as u64);
+        assert!(
+            turns <= most && (twice < blocks || twice == 0),
+            "round {round}: {turns} turns of {most}, {twice} bytes twice of {blocks} in blocks"
+        );
         assert!(
             held <= blocks.min(recs).max(LEAST) + LEAST + 8192 + o.write_piece,
             "round {round}: held {held} of {blocks} in blocks and {recs} in records"
@@ -400,11 +407,19 @@ fn a_turn_hears_the_helper_and_starts_another() {
 /// A store's seals and merges hold the smaller part too, whatever its keys
 /// hold: eight values each of an append at a time, which no input of the
 /// first merges has a block for; one value of a kilobyte; and a key of
-/// each in turn. The room a merge is left counts it (`merge_reserve`).
+/// each in turn, shuffled and in order. The room a merge is left counts it
+/// (`merge_reserve`).
 #[test]
 fn a_store_whose_values_lie_in_blocks_merges_without_holding_them() {
-    for (name, each, rounds) in [("eight", 1, 8), ("kilobyte", 2, 3), ("half", 3, 3)] {
-        let dir = fresh(&format!("held-part-{name}"));
+    for (name, each, rounds, ordered, direct) in [
+        ("eight", 1, 8, false, true),
+        ("kilobyte", 2, 3, false, true),
+        ("half", 3, 3, false, true),
+        ("kilobyte in order", 2, 3, true, true),
+        ("kilobyte in order with no runs", 2, 3, true, false),
+        ("half in order", 3, 3, true, true),
+    ] {
+        let dir = fresh(&format!("held-part-{}", name.replace(' ', "-")));
         let mut opts = Options {
             seal_bytes: 1 << 20,
             partition_bytes: Some(4 << 20),
@@ -412,6 +427,8 @@ fn a_store_whose_values_lie_in_blocks_merges_without_holding_them() {
             publish_in_background: false,
             upkeep: Upkeep::Inline,
             sync: SyncPolicy::Explicit,
+            direct_ingest: direct,
+            direct_puts: direct,
             ..Options::default()
         };
         opts.segment.block_size = 4096;
@@ -426,7 +443,7 @@ fn a_store_whose_values_lie_in_blocks_merges_without_holding_them() {
         };
         for r in 0..rounds {
             for i in 0..keys {
-                let k = key(i * 7919 % keys);
+                let k = key(if ordered { i } else { i * 7919 % keys });
                 if each == 1 {
                     db.append(&k, &value(i, r));
                 } else {
@@ -473,7 +490,7 @@ fn a_store_whose_values_lie_in_blocks_merges_without_holding_them() {
             "{name}: a reserve of {reserve} for merges that hold {most} each"
         );
         for i in (0..keys).step_by(37) {
-            let k = key(i * 7919 % keys);
+            let k = key(if ordered { i } else { i * 7919 % keys });
             let mut got = Vec::new();
             db.read_all(&k, |v| got.push(v.to_vec())).unwrap();
             let want: Vec<Vec<u8>> = if each == 1 {
