@@ -2370,13 +2370,6 @@ impl Db {
                     cut_named = true;
                 }
             }
-            // Under a cipher the slot's place may be past the file's end, the
-            // covered records before it lost with an unsynced tail: the file
-            // goes on at the place, behind zeroes no walk reads.
-            #[cfg(feature = "cipher")]
-            if held.is_some() && len < valid_len {
-                vault::open_write(&wal_path)?.set_len(valid_len)?;
-            }
         }
         // The live file ends where its walk did, and a cut that put its end
         // there returned from its sync: this life appends from the walk's
@@ -2426,6 +2419,7 @@ impl Db {
             settled,
             named.max(sealed),
             after,
+            valid_len,
         )?;
         if let Some((cap, frames)) = wal_hold(&opts) {
             wal.set_hold(cap, frames);

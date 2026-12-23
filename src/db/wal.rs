@@ -1539,6 +1539,11 @@ impl Wal {
     /// replay read: after a process kill an open reads them out of the
     /// page cache, where a power cut can still take them, and the first
     /// sync by policy is what makes them durable.
+    ///
+    /// `end` is where the walk ended. Under a cipher that is past the file's
+    /// own end where the slot's place is, the covered records before it lost
+    /// with an unsynced tail: the file, its headers whole, goes on at the
+    /// place, behind zeroes no walk reads.
     pub(super) fn open_append(
         path: &Path,
         id: u64,
@@ -1547,6 +1552,7 @@ impl Wal {
         settled: bool,
         durable: u64,
         after: Option<vault::Link>,
+        end: u64,
     ) -> Result<Wal> {
         // Positioned and not opened to append, so that a pad's seek back
         // to the tail and a pre-write past it land where they are put
@@ -1564,7 +1570,10 @@ impl Wal {
         // history, so that what this open writes in it is held to the
         // history it follows (`Wal::replay_view`).
         #[cfg(not(feature = "cipher"))]
-        let sealed = None;
+        let sealed = {
+            let _ = end;
+            None
+        };
         #[cfg(feature = "cipher")]
         let mut sealed = None;
         #[cfg(feature = "cipher")]
@@ -1580,6 +1589,10 @@ impl Wal {
             };
             let paged = kind & WAL_PAGED != 0;
             let head = wal_sealed_len(&e) as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
+            if (head..end).contains(&written) {
+                file.set_len(end)?;
+                written = end;
+            }
             let bare = written <= head;
             // Or one cut inside page 0's header, which is begun again too.
             if written < head || bare && matches!((after, e.link()), (Some(w), Some(l)) if l != w) {

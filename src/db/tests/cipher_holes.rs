@@ -373,6 +373,72 @@ fn a_covered_log_files_torn_last_record_leaves_the_next_files_commits() {
     }
 }
 
+/// A live log file no sync covered, cut by a power loss at any length short
+/// of the place the slot says: the slot covers all it held, and the open
+/// goes on -- in the file at the place where its headers are whole, and in
+/// one begun again where they are not -- so that the commits made there are
+/// read at the next open.
+#[test]
+fn a_log_cut_short_of_the_slots_place_goes_on_past_it() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-cut-short-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let o = || Options {
+        seal_rotates_wal: false,
+        sync: SyncPolicy::EveryN(u32::MAX),
+        ..opts()
+    };
+    let mut db = Db::create(&dir, o()).unwrap();
+    for c in 0..8 {
+        db.put(&key(c), &val(c));
+        db.commit().unwrap();
+    }
+    db.seal().unwrap();
+    db.settle().unwrap();
+    let (log, _, end) = db.wal_durable();
+    let place = vault::under(&db.dir).unwrap().place_for(u64::MAX).unwrap();
+    drop(db);
+    let heads = WAL_SEALED_LEN + WAL_PAGE_HEAD;
+    let whole = std::fs::read(&log).unwrap();
+    assert!(
+        !place.synced && place.at as usize > heads && whole.len() == end as usize,
+        "the premise: the place is behind records of a file nothing synced"
+    );
+    let held: Vec<_> = vault::names(&dir)
+        .unwrap()
+        .into_iter()
+        .map(|n| (dir.join(&n), std::fs::read(dir.join(&n)).unwrap()))
+        .collect();
+    let (sealed, end) = (WAL_SEALED_LEN, whole.len());
+    for cut in [
+        0,
+        1,
+        sealed - 1,
+        sealed,
+        sealed + 1,
+        heads - 1,
+        heads,
+        heads + 1,
+        end - 1,
+        end,
+    ] {
+        for n in vault::names(&dir).unwrap() {
+            std::fs::remove_file(dir.join(n)).unwrap();
+        }
+        for (path, bytes) in &held {
+            std::fs::write(path, bytes).unwrap();
+        }
+        std::fs::write(&log, &whole[..cut]).unwrap();
+        for more in 8..11 {
+            let mut db = Db::open(&dir, o()).unwrap_or_else(|e| panic!("cut {cut}, {more}: {e}"));
+            holds(&db, more).unwrap_or_else(|e| panic!("cut {cut}, {more}: {e}"));
+            db.put(&key(more), &val(more));
+            db.commit().unwrap();
+            db.sync().unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the open makes of each log file by the slot's place: the files
 /// before the place's are covered, that one is read from the place, and the
 /// ones after it whole, each the next of the one before. The place's own
@@ -1022,6 +1088,30 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         e.to_string().contains("was not written after the history"),
         "{e}"
     );
+    // One that holds no record leaves the history it follows as it was, but
+    // for its form: every file after one of this release's names a link.
+    let (_, bare) = Wal::begin(&new, 4, WAL_CHAINED, 0, [9; vault::TAG_LEN]).unwrap();
+    let mut link = Some(After {
+        link: [9; vault::TAG_LEN],
+        linked: false,
+        short: false,
+        gone: Some(3),
+    });
+    let walked = Wal::replay_view(
+        &new,
+        &bare,
+        4,
+        10,
+        10,
+        false,
+        None,
+        &mut link,
+        |_, _, _, _| (),
+        |next, _| Ok(next),
+    );
+    assert_eq!(walked.unwrap().0, 10);
+    let left = link.map(|a| (a.link, a.linked, a.gone));
+    assert_eq!(left, Some(([9; vault::TAG_LEN], true, None)));
     // A store of v0.1.0's: a slot that names none, and one file after
     // another.
     let mut link = None;
