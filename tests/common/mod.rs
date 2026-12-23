@@ -153,7 +153,8 @@ pub const ROOM: u64 = 8 << 30;
 /// The memory is stated (`ROOM`), room for every table a test freezes. Sized
 /// by a machine or a group with little of it, a writer waited for room in the
 /// frozen list behind landings the test itself held, and never came back. A
-/// test about the platform's reading names `memory_budget: None`.
+/// test that holds no landing builds on `machine_options`, where the store
+/// reads its machine as a user's does.
 ///
 /// `direct_puts` is off: a test that puts keys in order to have them in the
 /// live table and the log has them there. A test of the puts that are
@@ -174,6 +175,17 @@ pub fn options() -> supdb::Options {
         zpages_min_bytes: 0,
         ..o
     })
+}
+
+/// `options`, with the memory read from the machine and not stated, as a
+/// store opened with the defaults reads it: for a test that holds no
+/// landing, whose store has to come through on whatever room it finds.
+#[allow(dead_code)]
+pub fn machine_options() -> supdb::Options {
+    supdb::Options {
+        memory_budget: None,
+        ..options()
+    }
 }
 
 /// Whether the tests' stores are kept in one file (`Options::one_file`):
