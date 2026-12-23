@@ -2166,7 +2166,7 @@ impl Reader {
         };
         let l0 = st.pieces_over(np, at);
         let part_z = self.opts.zpages != ZPages::Off && self.z_on();
-        let tombs = self.cuts();
+        let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {

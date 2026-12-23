@@ -1259,3 +1259,40 @@ scan_at_probe::scans
 # itself, which must then refuse inside a walk, moved a register in its
 # walk of the log: +87,482 over land's run, +32,522 over work's.
 ~scan,scan_long: supdb::db::Reader::scan 2.02
+# One look at a key's chain in the live table (`MemTable::look`): a read
+# takes the tombstone that masks the older sources and the values from the
+# same head, so one a put lands inside answers one version of the key. A
+# point read carries the look from its tombstone pass to its values,
+# whether the pass ran or not: seven a read under a compact form, 974.80 ->
+# 981.80 an op on read_s and 4,138.61 -> 4,145.61 on read_z, and none on
+# read. A scan carries it to the values of a key the snapshot has no run
+# for, and a copy a form is built from does at each key laid over its
+# block, about 38 a key. `count` and `scan` gain by what the compiler
+# inlines into them. Counted against 3837abde: work's whole 619,674,523 ->
+# 618,690,262, land's 356,145,884 -> 357,049,033.
+~read_s,read_z: supdb::db::Reader::read_sources 7.01
+~work: supdb::db::Reader::read_sources 0.34
+~work: supdb::db::Reader::count 2.84
+~work: supdb::db::Reader::emit_unsealed 5.05
+~work: supdb::db::Reader::scan 2.41
+~land: supdb::db::BuildCtx::copy_block 9.6
+# A form copies a bounded number of bytes (`form_room`, `FORM_RUN_MAX`), so
+# a key with a long list costs a scan and an append beside it no copy of the
+# list: a build asks of each value whether it fits, one compare a value
+# (99,977 over land's run), and of each key's run, and a patch whether it
+# took the form past twice its room. `built` was inlined before.
+~land: supdb::db::CopyBuild::push 1.01
+~land: supdb::db::CopyBuild::new 0.08
+~land: supdb::db::BuildCtx::built 0.5
+~land: supdb::db::BuildCtx::materialize 0.134
+~land: supdb::db::BuildCtx::deltas_for 0.006
+~land: supdb::db::BuildCtx::copy_from_deltas 0.003
+~land: supdb::db::Reader::splice_run 0.002
+# The handles hold the block cache's budget together
+# (`Reader::set_cache_bytes`): each form built or shed moves the handles'
+# sum with the handle's own, and a budget is less what the others hold.
+~land: supdb::db::Reader::set_cache_bytes 0.13
+~land: supdb::db::Reader::cache_over_binds 0.056
+~land: supdb::db::Reader::list_built_bytes 0.035
+~land: supdb::db::Reader::shed 0.009
+~land: supdb::db::Reader::held_bytes 0.0025

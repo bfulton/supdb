@@ -1534,7 +1534,8 @@ impl Reader {
     /// it hands a value of any over: where the store holds one, and in a
     /// read of a live table that takes writes under it. A read bounded to a
     /// commit sees no tombstone the store lacked as it began, and the
-    /// writer's own reads have its writes wait for them.
+    /// writer's own reads have its writes wait for them. A point read asks
+    /// the second of a live table that holds a key alone.
     #[inline]
     pub(super) fn cuts(&self) -> bool {
         self.has_tombstones() || self.unbounded()
