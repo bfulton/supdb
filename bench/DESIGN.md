@@ -371,7 +371,7 @@ otherwise pick, and every comparison is of one guarantee.
 
 | guarantee | a commit survives | supdb | comparators |
 |---|---|---|---|
-| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `lmdb-writemap`, `rocksdb-tuned`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4` |
+| durable per batch | a machine's crash | `supdb` (the default), `supdb-settle`, `supdb-nosnap`, `supdb-noadvice`, `supdb-nocache`, `supdb-cache256` | `lmdb`, `rocksdb-tuned`, `rocksdb-plain`; bounded: `lmdb-nordahead`, `rocksdb-tuned`, `rocksdb-tuned-lz4` |
 | buffered | its process's death | `supdb-ingest` | `lmdb-nosync`, `rocksdb-tuned-nosync` |
 | in memory | nothing until a checkpoint | `supdb-heldnoframes`; bounded: `supdb-heldpart` | `faster` |
 
@@ -393,8 +393,8 @@ for the sync. LMDB runs as it opens, and loads in order with `MDB_APPEND`.
 RocksDB runs at its defaults except where its own tuning guide, or a pairing
 in the suite's shape, says it does better. FASTER runs at its own benchmark's
 sizes, and under a bound at the division a user of it would make.
-`rocksdb-plain` and `lmdb-writemap` are each comparator's form for a store
-that is all in memory: PlainTable files, and `MDB_WRITEMAP`.
+`rocksdb-plain` is RocksDB's own form for a store that is all in memory,
+PlainTable files. `lmdb` alone stands for LMDB there.
 
 **A cache is matched like a guarantee.** `supdb`'s block cache has no bound
 in core, as LMDB's page cache has none but the machine's, and
@@ -1046,13 +1046,24 @@ size: a bar hides the knee, and the knee is the finding.
   no one arm is the best of every cell. An arm that fixes no layout is counted
   and is in no best. `bench cells --encrypted ROW.json` reads a row of the
   encrypted roster, each store under a cipher against the encrypted
-  comparators and its own plain twin.
+  comparators and its own plain twin. `bench cells --beside ROW.json
+  MINE.json` sets one row beside another machine's (`band`): by kind of
+  measure, how many cells both hold, how many are ahead on one and behind on
+  the other, and the ratio by which their factors moved.
 - The README's results are written by `bench readme --print` from the rows
   the README names, and `bench readme`, in the `figures` group, refuses a
   passage that is not what those rows count, and a figure or a comparator's
   name in those sections that no passage holds. How the rows were run, how a
   cell is read and every kind of time lost under a memory limit are passages
-  of `bench/README.md`, *What the README counts*, held the same way.
+  of `bench/README.md`, *What the README counts*, held the same way. So is
+  *Checking a claim* there: a line for each passage of the README, with its
+  rows and what another machine should give, a line for each row, with the
+  command that takes it again, and how far a cell moved between the machines
+  that measured one commit (`band`), which the README's `band` comment names.
+  A passage with no line is refused, and so is a percentage, a factor or a
+  time in milliseconds anywhere in the README outside every passage. A
+  size the README claims under a limit is claimed only as far as it would hold
+  past what nine cells of ten move.
 - The cells are the times (rates, and the latencies of operations) and
   three amplifications. Read amplification is every byte the device
   reads an operation, on every thread, the background's included: a

@@ -461,6 +461,49 @@ fn a_wrong_key_refused_leaves_the_store_open_under_it_alone() {
     }
 }
 
+/// Where the kernel is not to be asked for a directory's policy, the
+/// attribute the filesystem shows of it says whether there is one: a store
+/// under a key is refused by name, its files left, and a directory beside it
+/// with no policy makes and opens a store in the clear.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a filesystem that can encrypt: scripts/check.sh fscrypt"]
+fn a_policy_that_may_not_be_asked_for_is_told_by_the_directorys_attributes() {
+    use common::Calls;
+    let (dir, key) = (on_the_filesystem("unasked"), key(41));
+    let mut db = Db::create(&dir, under(&key)).unwrap();
+    fill(&mut db, 1_000);
+    db.close().unwrap();
+    let left = names(&dir);
+    for code in [libc::EPERM, libc::ENOSYS] {
+        let e = common::under(Calls::All(libc::SYS_ioctl), code, || {
+            Db::open(&dir, small()).err()
+        })
+        .expect("opened with its key unasked for");
+        assert!(e.to_string().contains("the directory is encrypted"), "{e}");
+        assert_eq!(names(&dir), left);
+    }
+    let clear = on_the_filesystem("unasked-clear");
+    common::under(Calls::All(libc::SYS_ioctl), libc::EPERM, || {
+        let mut db = Db::create(&clear, small()).unwrap();
+        // Of other bytes than the tests look for on the device.
+        db.put(b"plain", b"bytes");
+        db.commit().unwrap();
+        db.close().unwrap();
+        let mut got = Vec::new();
+        Db::open(&clear, small())
+            .unwrap()
+            .read_all(b"plain", vf(&mut |v| got.extend_from_slice(v)))
+            .unwrap();
+        assert_eq!(got, b"bytes");
+    });
+    let db = Db::open(&dir, under(&key)).unwrap();
+    holds(&db, 1_000);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&clear);
+}
+
 /// A directory already under a key takes a store under that key and
 /// refuses one under another: a directory made inside an encrypted one is
 /// under its key from birth.

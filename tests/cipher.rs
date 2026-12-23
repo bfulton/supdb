@@ -100,14 +100,15 @@ fn len_of(dir: &Path, name: &str) -> u64 {
 /// one, which has to be open for the asking. For a test that changes a
 /// byte of one of them.
 fn places(dir: &Path, pick: impl Fn(&str) -> bool) -> Vec<(String, String, u64, u64)> {
-    names(dir)
+    let picked: Vec<_> = names(dir)
         .into_iter()
         .filter(|n| pick(n))
-        .map(|n| {
-            let (file, at, len) = common::store_place(dir.join(&n));
-            let file = file.file_name().unwrap().to_string_lossy().into_owned();
-            (n, file, at, len)
-        })
+        .map(|n| dir.join(n))
+        .collect();
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    common::store_places(&picked)
+        .into_iter()
+        .map(|(p, (file, at, len))| (name(&p), name(&file), at, len))
         .collect()
 }
 
@@ -304,6 +305,126 @@ fn a_store_under_a_cipher_reads_as_itself_and_is_ciphertext_in_its_directory() {
         "no fence {fence} in {:?}",
         names(&plain)
     );
+}
+
+/// A value past 16 MiB held inline reads whole under a cipher, appended and
+/// put: live, after a flush, and after the open that finds it, with the
+/// short values beside it.
+#[test]
+fn a_long_inline_value_appended_or_put_reads_whole_under_a_cipher() {
+    let dir = common::scratch_name("long-inline");
+    let o = Options {
+        inline_bytes: 32 << 20,
+        ..under(1)
+    };
+    let long: Vec<u8> = (0..(17u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    db.append(b"a", b"short");
+    db.append(b"b", &long);
+    db.append(b"b", b"second");
+    db.commit().unwrap();
+    db.put(b"c", &long);
+    db.put(b"d", b"behind");
+    db.commit().unwrap();
+    let check = |db: &Db, what: &str| {
+        for (key, want) in [
+            (b"a", &[&b"short"[..]][..]),
+            (b"b", &[&long[..], b"second"]),
+            (b"c", &[&long[..]]),
+            (b"d", &[&b"behind"[..]]),
+        ] {
+            let mut got = Vec::new();
+            let n = db.read_all(key, vf(&mut |v| got.push(v.to_vec()))).unwrap();
+            assert_eq!(n, want.len() as u64, "{what}: {key:?}");
+            assert!(got == want, "{what}: {key:?} as written");
+            assert_eq!(db.count(key).unwrap(), n, "{what}: {key:?}");
+        }
+    };
+    check(&db, "live");
+    db.flush().unwrap();
+    check(&db, "flushed");
+    db.close().unwrap();
+    let db = Db::open(&dir, o).unwrap();
+    check(&db, "reopened");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A value inline in a record of 40 MiB reads whole under a cipher, where
+/// every key section is read by the piece: out of a level-0 piece that lies
+/// over a partition holding the key's old value, through a scan, a crash and
+/// the open after it, which reads a level-0 piece's records, and a merge of
+/// the piece.
+#[test]
+fn a_record_longer_than_any_window_reads_whole_under_a_cipher() {
+    let dir = common::scratch_name("long-record");
+    let o = Options {
+        inline_bytes: 64 << 20,
+        l0_trigger: 8,
+        ..under(1)
+    };
+    let long: Vec<u8> = (0..(40u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let check = |db: &Db, what: &str| {
+        let mut got = Vec::new();
+        let n = db
+            .read_all(b"k", vf(&mut |x| got.push(x.to_vec())))
+            .unwrap();
+        assert_eq!(n, 1, "{what}: the long key's values");
+        assert!(
+            got[0] == long,
+            "{what}: a value of {} bytes read",
+            got[0].len()
+        );
+        let mut seen = Vec::new();
+        db.scan(
+            b"",
+            10,
+            kv(&mut |k, v| seen.push((k.to_vec(), v.len(), v == &long[..]))),
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                (b"a".to_vec(), 1, false),
+                (b"b".to_vec(), 300 << 10, false),
+                (b"k".to_vec(), long.len(), true),
+                (b"y".to_vec(), 300 << 10, false),
+                (b"z".to_vec(), 1, false),
+            ],
+            "{what}"
+        );
+    };
+    let mut db = Db::create(&dir, o.clone()).unwrap();
+    db.put(b"a", b"x");
+    db.put(b"k", b"old");
+    db.put(b"z", b"y");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for round in 0..3u8 {
+        db.put(b"b", &vec![round; 300 << 10]);
+        if round == 0 {
+            db.put(b"k", &long);
+        }
+        db.put(b"y", &vec![round; 300 << 10]);
+        db.commit().unwrap();
+        db.settle().unwrap();
+    }
+    let level0 = |db: &Db| db.levels().1;
+    assert!(level0(&db) > 1, "the record lies in a level-0 piece");
+    check(&db, "sealed");
+    // A crash leaves the pieces where a close would merge them.
+    db.crash();
+    let mut db = Db::open(&dir, o.clone()).unwrap();
+    assert!(level0(&db) > 1, "the open took the pieces as they stood");
+    check(&db, "recovered");
+    db.flush().unwrap();
+    assert_eq!(level0(&db), 0, "the piece was merged");
+    check(&db, "merged");
+    db.close().unwrap();
+    let db = Db::open(&dir, o).unwrap();
+    check(&db, "reopened");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A directory's files, each by name with its bytes.
@@ -756,6 +877,68 @@ fn a_cursor_under_a_cipher_holds_its_state_and_none_of_the_cache() {
         got == want,
         "the cursor handed over the state it was made in"
     );
+}
+
+/// No cursor and no scan of a handle's holds more of a store under a
+/// cipher than the cache's budget and a slack, whatever else of the handle
+/// stands: a cursor through a handle that holds a snapshot, a scan beside a
+/// cursor left standing, a cursor left at its last page while another
+/// handle scans, and one of two cursors at rest with the other dropped.
+#[test]
+fn a_handles_cursors_and_scans_keep_the_cache_to_its_budget_together() {
+    let _quiet = one_at_a_time();
+    let n = 200_000;
+    let cache: u64 = 2 << 20;
+    let slack: u64 = 8 << 20;
+    let mut over = Vec::new();
+    for shape in ["snapshot", "beside", "last page", "one of two"] {
+        let dir = common::scratch_name("cursor-shapes");
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+                ..small()
+            },
+        )
+        .unwrap();
+        fill(&mut db, n);
+        let size = stored_bytes(&dir);
+        assert!(size > 2 * (cache + slack), "the store is {size} bytes");
+        let h = db.reader().unwrap();
+        let mut seen = 0u32;
+        match shape {
+            "snapshot" => {
+                h.snapshot();
+                let mut c = h.cursor(b"", usize::MAX);
+                while c.next_value().unwrap().is_some() {
+                    seen += 1;
+                }
+            }
+            "beside" => {
+                let mut c = h.cursor(b"", 10);
+                c.next_value().unwrap().unwrap();
+                h.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+            "last page" => {
+                let mut c = h.cursor(b"", 10);
+                c.next_value().unwrap().unwrap();
+                db.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+            _ => {
+                let (mut a, mut b) = (h.cursor(b"", usize::MAX), h.cursor(b"", usize::MAX));
+                a.next_value().unwrap().unwrap();
+                b.next_value().unwrap().unwrap();
+                drop(a);
+                db.scan(b"", usize::MAX, kv(&mut |_, _| seen += 1)).unwrap();
+            }
+        }
+        assert_eq!(seen, n, "{shape}");
+        let c = db.cipher_counts().unwrap().cache;
+        if c.peak >= cache + slack {
+            over.push(format!("{shape}: {} bytes", c.peak));
+        }
+    }
+    assert!(over.is_empty(), "past a budget of {cache}: {over:?}");
 }
 
 /// A snapshot taken inside a read of its handle's, in the read's callback,
@@ -1572,6 +1755,99 @@ fn a_scan_into_wider_records_keeps_the_cache_to_its_budget() {
     }
 }
 
+/// The first short scan of a partition makes the block cache's table over it,
+/// whose bounds are a key of the partition for each of its blocks and the
+/// keys of whatever stands above it that tie: the scan holds its budget's
+/// bytes through that too, whether pieces or the unsealed keys stand above.
+#[test]
+fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
+    let _quiet = one_at_a_time();
+    let cache: u64 = 4 << 20;
+    let o = Options {
+        encryption: Encryption::Cipher(cipher(12).cache_bytes(cache)),
+        seal_bytes: 256 << 20,
+        partition_bytes: Some(256 << 20),
+        l0_trigger: 100,
+        // Unsealed keys the block cache serves, which it does no shared
+        // table's.
+        share_on_write: false,
+        ..small()
+    };
+    const KEYS: u32 = 400_000;
+    // The keys above are their heads and tie the partition's, so that the
+    // walk reads a key of the partition a block and none of theirs.
+    let key = |i: u32| {
+        let pad = (i as usize + 1) % 2 * 100;
+        format!("{:08}{:.>pad$}", i.div_ceil(2) * 200, "").into_bytes()
+    };
+    let mut past = Vec::new();
+    for over in ["pieces", "unsealed"] {
+        for by in ["scan", "cursor", "handle"] {
+            let dir = common::scratch_name("table-in-budget");
+            let mut db = Db::create(&dir, o.clone()).unwrap();
+            for i in 0..KEYS {
+                db.put(&key(2 * i), &noise(i, 200));
+            }
+            db.flush().unwrap();
+            db.settle().unwrap();
+            // Opened again, so that no table stands before the scan.
+            drop(db);
+            let mut db = Db::open(&dir, o.clone()).unwrap();
+            for i in 0..KEYS {
+                db.put(&key(2 * i + 1), &[1; 8]);
+                if i % 100_000 == 99_999 && over == "pieces" {
+                    db.commit().unwrap();
+                    db.seal().unwrap();
+                    db.settle().unwrap();
+                }
+            }
+            db.commit().unwrap();
+            assert_eq!(
+                (db.levels().1 > 0, db.unsealed_keys() > 0),
+                (over == "pieces", over == "unsealed"),
+                "the premise: where the second values are"
+            );
+            let built = db.blocks_built();
+            db.restart_cipher_peak();
+            let from = key(KEYS);
+            let mut got = Vec::new();
+            let mut see = |k: &[u8], v: &[u8]| {
+                if v.len() == 8 {
+                    got.push(k.to_vec());
+                }
+            };
+            match by {
+                "scan" => {
+                    db.scan(&from, 15, kv(&mut see)).unwrap();
+                }
+                "cursor" => {
+                    let mut c = db.cursor(&from, 15);
+                    while let Some((k, v)) = c.next_value().unwrap() {
+                        see(k, v);
+                    }
+                }
+                _ => {
+                    let r = db.reader().unwrap();
+                    r.scan(&from, 15, kv(&mut see)).unwrap();
+                }
+            }
+            assert!(
+                db.blocks_built() != built,
+                "the premise: {over} {by}: a block was built"
+            );
+            let want: Vec<_> = (0..7).map(|i| key(KEYS + 2 * i + 1)).collect();
+            assert!(got == want, "{over} {by}");
+            let peak = db.cipher_counts().unwrap().cache.peak;
+            if peak >= 16 << 20 {
+                past.push(format!("{over} {by}: {peak} bytes"));
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    assert!(past.is_empty(), "past a budget of {cache}: {past:?}");
+}
+
 /// A read in a child the process forked is refused, and leaves what the
 /// parent reads as it was: the two share the memory the plaintext is in.
 #[test]
@@ -1666,10 +1942,83 @@ fn a_read_in_a_forked_child_is_refused_and_its_parents_reads_stand() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A scan reads one state of the store however many walks it is made in,
-/// under `Isolation::Dirty` too: what its callback has the writer put is in
-/// no later walk of it, in the clear and under a cipher, and is in what the
-/// callback itself reads.
+/// What the callback of a read under `Isolation::Dirty` has the writer put
+/// is in no walk of the read after the one it was put in, over keys the live
+/// table holds: that walk, of `SCAN_REST` keys at the most, may hand it over.
+#[test]
+fn a_dirty_reads_later_walks_read_none_of_what_was_put_in_the_first() {
+    let _quiet = one_at_a_time();
+    const N: u32 = 3000;
+    // `SCAN_REST`.
+    const WALK: u32 = 1024;
+    let sides = [(true, "scan"), (true, "range"), (true, "cursor")];
+    for (sealed, what) in sides
+        .into_iter()
+        .chain([(false, "range"), (false, "cursor")])
+    {
+        let dir = common::scratch_name("walks-dirty");
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: match sealed {
+                    true => Encryption::Cipher(cipher(12)),
+                    false => Encryption::None,
+                },
+                seal_bytes: 256 << 20,
+                ..small()
+            },
+        )
+        .unwrap();
+        // Not in order, which would have the callback's puts begin a table of
+        // their own.
+        for i in (0..N).rev() {
+            db.put(&k(i), b"old");
+        }
+        db.commit().unwrap();
+        assert_eq!(db.unsealed_keys(), N as usize, "the premise: in the table");
+        let r = db.reader().unwrap();
+        r.set_isolation(supdb::Isolation::Dirty);
+        let mut n = 0;
+        let mut see = |key: &[u8], v: &[u8]| {
+            assert_eq!(key, k(n).as_slice(), "{what} sealed {sealed}");
+            assert!(
+                v == b"old" || v == b"new" && n < WALK,
+                "{what} sealed {sealed}: key {n} reads what was put after"
+            );
+            if n == 0 {
+                for i in 0..N {
+                    db.put(&k(i), b"new");
+                }
+            }
+            n += 1;
+        };
+        match what {
+            "scan" => r.scan(b"", usize::MAX, kv(&mut see)).map(drop),
+            "range" => r
+                .scan_range(b"", b"\xff", usize::MAX, kv(&mut see))
+                .map(drop),
+            _ => {
+                let mut c = r.cursor(b"", usize::MAX);
+                while let Some((key, v)) = c.next_value().unwrap() {
+                    see(key, v);
+                }
+                Ok(())
+            }
+        }
+        .unwrap();
+        assert_eq!(n, N, "{what} sealed {sealed}");
+        assert_eq!(db.unsealed_keys(), N as usize, "the premise: put over them");
+        drop(r);
+        db.commit().unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A scan under `Isolation::Dirty` is made of the keys the store held as it
+/// began: what its callback has the writer put, over keys the live table
+/// did not hold, is in no walk of it, in the clear and under a cipher, nor
+/// in what the callback itself reads, which is of what the scan is of.
 #[test]
 fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
     let _quiet = one_at_a_time();
@@ -1703,9 +2052,6 @@ fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
             let r = db.reader().unwrap();
             r.set_isolation(supdb::Isolation::Dirty);
             let tag = format!("{what} sealed {sealed} above {above}");
-            // One walk in the clear, which reads a staged key it comes to
-            // where its value lies by then.
-            let one = !sealed && what == "scan";
             let mut n = 0;
             let mut see = |key: &[u8], v: &[u8]| {
                 assert!(n < all, "{tag}: a key put after: {key:?}");
@@ -1714,7 +2060,7 @@ fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
                     assert!(v == old(n), "{tag}: key {n} reads what was put after");
                 } else {
                     assert_eq!(key, last, "{tag}");
-                    assert!(v == b"staged" || one && v == b"later", "{tag}");
+                    assert_eq!(v, b"staged", "{tag}");
                 }
                 if n == 0 {
                     for i in 0..N {
@@ -1732,7 +2078,8 @@ fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
                     common::vf(&mut |v| got.push(v.to_vec())),
                 )
                 .unwrap();
-                assert_eq!(got, [b"later"], "{tag}: the callback's own read");
+                let want: &[&[u8]] = if above { &[] } else { &[v] };
+                assert!(got == want, "{tag}: the callback's own read");
                 n += 1;
             };
             match what {
@@ -1750,6 +2097,13 @@ fn a_scan_that_reads_dirty_reads_the_state_it_began_in() {
             }
             .unwrap();
             assert_eq!(n, all, "{tag}");
+            let mut got = Vec::new();
+            r.read_all(
+                if above { b"~00007" } else { &last },
+                common::vf(&mut |v| got.push(v.to_vec())),
+            )
+            .unwrap();
+            assert_eq!(got, [b"later"], "{tag}: the read after it");
             drop(r);
             db.commit().unwrap();
             drop(db);
@@ -4365,6 +4719,71 @@ fn a_store_handed_to_another_key_opens_under_that_one() {
     holds(&Db::open(&dir, under(9)).unwrap(), n);
 }
 
+/// The directory's lock, which the marker's writers take turns by and
+/// anyone who can read the directory can take, held by someone else for
+/// good: an open that has no marker to write is not held up by it and
+/// leaves the temporary name a writer may be at, a rewrap and an open that
+/// has one to write answer an error that names the directory, and the
+/// marker is as it was.
+#[test]
+fn the_directorys_lock_held_elsewhere_holds_up_no_open_for_good() {
+    let dir = common::scratch("dir-locked");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, 100);
+    }
+    let marker = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    let tmp = dir.join("supdb.cipher.tmp");
+    std::fs::write(&tmp, b"another's").unwrap();
+    let theirs = std::fs::File::open(&dir).unwrap();
+    theirs.lock().unwrap();
+    // On threads of their own, so that a wait with no end is this test's
+    // failure and not its hang.
+    let within = |what: &str, f: Box<dyn FnOnce() -> supdb::Result<()> + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f().map_err(|e| e.to_string())));
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{what}: waits for good"))
+    };
+    let d = dir.clone();
+    within(
+        "the open",
+        Box::new(move || {
+            holds(&Db::open(&d, under(8))?, 100);
+            Ok(())
+        }),
+    )
+    .unwrap();
+    assert!(tmp.exists(), "a name a writer may be at");
+    let d = dir.clone();
+    let e = within(
+        "the rewrap",
+        Box::new(move || supdb::cipher_rewrap(&d, &cipher(8), &cipher(9))),
+    )
+    .expect_err("the lock is another's");
+    assert!(
+        e.contains("is locked") && e.contains(dir.to_str().unwrap()),
+        "{e}"
+    );
+    assert_eq!(std::fs::read(dir.join("supdb.cipher")).unwrap(), marker);
+
+    marker_as_v2(&dir, &Gcm::new(&[8; 32]));
+    let marker = std::fs::read(dir.join("supdb.cipher")).unwrap();
+    let d = dir.clone();
+    let e = within(
+        "the open that writes a marker",
+        Box::new(move || Db::open(&d, under(8)).map(drop)),
+    )
+    .expect_err("the lock is another's");
+    assert!(e.contains("is locked"), "{e}");
+    assert_eq!(std::fs::read(dir.join("supdb.cipher")).unwrap(), marker);
+
+    drop(theirs);
+    holds(&Db::open(&dir, under(8)).unwrap(), 100);
+    assert!(!tmp.exists(), "swept once nobody holds the lock");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A caller's key that a test parks a call inside: the test cipher, with a
 /// call the test gives made once from inside its next wrap or its next
 /// unwrap, on the thread the store asked it on -- between the store's read
@@ -6811,6 +7230,120 @@ fn holds_rounds(db: &Db, r: u32) {
             .unwrap();
         assert_eq!(got.last(), Some(&v(i, r)), "key {i}");
     }
+}
+
+/// The store v0.1.0 made under a cipher (`tests/data/v0.1.0/files-cipher`,
+/// under key 7), in a directory of the test's own.
+fn v010_store(name: &str) -> PathBuf {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/v0.1.0/files-cipher/store");
+    let dir = common::scratch_name(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(&fixture).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_file() && e.file_name() != "expected.txt" {
+            std::fs::copy(e.path(), dir.join(e.file_name())).unwrap();
+        }
+    }
+    assert_eq!(marker_bound(&dir).0, 2, "the premise: v0.1.0's marker");
+    let logs: Vec<String> = dir_names(&dir)
+        .into_iter()
+        .filter(|n| n.starts_with("wal-"))
+        .collect();
+    assert_eq!(logs, ["wal-00000002"], "the premise: one log file");
+    dir
+}
+
+/// Every key and value of the store in `dir`, opened under key `n`.
+fn dumped(dir: &Path, n: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let db = Db::open(dir, under(n)).unwrap();
+    let mut out = Vec::new();
+    db.scan(
+        b"",
+        usize::MAX,
+        kv(&mut |k, v| out.push((k.to_vec(), v.to_vec()))),
+    )
+    .unwrap();
+    out
+}
+
+/// A store v0.1.0 made is handed to another key only while it is closed:
+/// the marker written names the first log file of this layout, and a
+/// running v0.1.0, which holds the store's `LOCK`, would begin that file in
+/// its own. Refused with nothing written while the lock is held, here by
+/// the test in its place, and made once it is given up. A store of this
+/// layout is handed on while it is open.
+#[test]
+fn a_rewrap_of_an_older_releases_store_waits_for_its_close() {
+    let untouched = v010_store("rewrap-v010-whole");
+    let want = dumped(&untouched, 7);
+    assert!(!want.is_empty());
+    let dir = v010_store("rewrap-v010");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("LOCK"))
+        .unwrap();
+    lock.lock().unwrap();
+    let found = snapshot(&dir);
+    let e = supdb::cipher_rewrap(&dir, &cipher(7), &cipher(9)).unwrap_err();
+    assert_eq!(e.kind(), supdb::ErrorKind::Locked, "{e}");
+    assert_eq!(snapshot(&dir), found, "a refused rewrap wrote");
+    drop(lock);
+    supdb::cipher_rewrap(&dir, &cipher(7), &cipher(9)).unwrap();
+    assert_eq!(marker_bound(&dir), (3, 3));
+    let db = Db::open(&dir, under(9)).unwrap();
+    supdb::cipher_rewrap(&dir, &cipher(9), &cipher(8)).unwrap();
+    drop(db);
+    assert_eq!(dumped(&dir, 8), want);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&untouched);
+}
+
+/// The first log file of this layout is taken past every file v0.1.0 began
+/// before it closed the store, one it began while the caller's key was
+/// being asked to wrap the new marker included: by a rewrap and by an open.
+/// Named as that file, the marker refused the store's own log at every open
+/// after. v0.1.0's rotation and exit are made from inside the wrap.
+#[test]
+fn a_log_file_an_older_release_begins_under_the_wrap_is_below_the_bound() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let untouched = v010_store("bound-raced-whole");
+    let want = dumped(&untouched, 7);
+    for rewrap in [true, false] {
+        let dir = v010_store(&format!("bound-raced-{rewrap}"));
+        // The directory as it stood before the rotation.
+        let log = std::fs::read(dir.join("wal-00000002")).unwrap();
+        std::fs::remove_file(dir.join("wal-00000002")).unwrap();
+        std::fs::write(dir.join("wal-00000001"), b"").unwrap();
+        let (svc, to) = (Parked::new(7), Parked::new(9));
+        let landed = std::sync::Arc::new(AtomicBool::new(false));
+        let (d, l) = (dir.clone(), landed.clone());
+        let seam = if rewrap { &to.at_wrap } else { &svc.at_wrap };
+        *seam.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(d.join("wal-00000002"), &log).unwrap();
+            std::fs::remove_file(d.join("wal-00000001")).unwrap();
+            l.store(true, Ordering::SeqCst);
+        }));
+        let key = if rewrap {
+            supdb::cipher_rewrap(&dir, &svc.cipher(), &to.cipher()).unwrap();
+            9
+        } else {
+            let opts = Options {
+                encryption: Encryption::Cipher(svc.cipher()),
+                ..small()
+            };
+            drop(Db::open(&dir, opts).expect("the open the rotation ran beside"));
+            7
+        };
+        assert!(landed.load(Ordering::SeqCst), "premise: the rotation ran");
+        assert_eq!(marker_bound(&dir), (3, 3), "rewrap {rewrap}");
+        assert_eq!(dumped(&dir, key), want, "rewrap {rewrap}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = std::fs::remove_dir_all(&untouched);
 }
 
 /// A log file of v0.1.0's form at or past the first file of this layout

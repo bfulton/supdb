@@ -293,11 +293,7 @@ impl Maint {
                 fences.as_ref().map_or(0, |f| f.len())
             );
         }
-        let pb = self
-            .opts
-            .partition_bytes
-            .unwrap_or(self.opts.seal_bytes)
-            .max(1);
+        let pb = self.opts.partition_limit();
         // The inputs' files together, read once for the count of parts and
         // the records cut, and a length that cannot be read answered here:
         // counted as no bytes, it left the cut off and the merge met the
@@ -655,6 +651,11 @@ impl Maint {
         self.failing
             .retain(|f| f.inputs.iter().all(|n| live.contains(n)));
         let now = std::time::Instant::now();
+        #[cfg(test)]
+        let now = match self.shared.failing_stays.load(AtomicOrdering::Acquire) {
+            true => self.failing.iter().map(|f| f.until).min().unwrap_or(now) - MERGE_RETRY_FIRST,
+            false => now,
+        };
         self.failing
             .iter()
             .filter(|f| f.until > now)
@@ -929,9 +930,13 @@ impl Maint {
 /// it is `Db::crash`'s.
 impl Drop for Db {
     fn drop(&mut self) {
+        if self.shared.forked.here() {
+            return self.drop_in_child();
+        }
         let _op = self.op();
         self.end_writes();
-        // A test's holds on the seal thread, on the form's builder, on the
+        // A test's holds on the seal thread, on the form's builder and its
+        // sampler's and rewarm's threads, on the
         // upkeep thread, on a landing's swap or a look, and on the merges
         // are lifted: the close joins the threads they hold, and a test
         // that failed under a hold hung here in the builder's join before
@@ -940,6 +945,7 @@ impl Drop for Db {
         self.shared.seal_hold.store(0, AtomicOrdering::Release);
         self.shared.merge_hold.store(0, AtomicOrdering::Release);
         self.shared.zbuild_hold.store(0, AtomicOrdering::Release);
+        self.shared.zthread_hold.store(0, AtomicOrdering::Release);
         self.shared.upkeep_hold_at.store(0, AtomicOrdering::Release);
         self.shared.kept_hold.store(0, AtomicOrdering::Release);
         self.shared

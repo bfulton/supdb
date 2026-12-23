@@ -314,6 +314,7 @@ impl Reader {
                         None => None,
                     };
                 if canon.is_none() && table.slots[b].is_none() {
+                    self.snap_ahead(pr, table, seg, unsealed)?;
                     self.build_slot(&ctx, src, None, table, pi, b, unsealed)?;
                 }
                 if bookkeep && canon.is_none() {
@@ -540,6 +541,7 @@ impl Reader {
                                 && (!canonical
                                     || st.forms[pi][next].load(AtomicOrdering::Acquire).is_null())
                             {
+                                self.snap_ahead(pr, table, seg, unsealed)?;
                                 self.build_slot(&ctx, src, None, table, pi, next, unsealed)?;
                             }
                             if !clean_at(table, next) {
@@ -816,11 +818,13 @@ impl Reader {
                         Cached::Block(_) => "copy",
                         Cached::Wide(_) => "wide",
                     });
-                    let at = t.snap_at.get().map(|sb| (sb.at[b], sb.at[b + 1]));
-                    let fat: Vec<Option<(u32, u32)>> = t
-                        .fsnap_at
+                    let at = t.snap_at.get().map(|sb| (sb.live.at[b], sb.live.at[b + 1]));
+                    let fat: Vec<(u32, u32)> = t
+                        .snap_at
+                        .get()
                         .iter()
-                        .map(|f| f.get().map(|sb| (sb.at[b], sb.at[b + 1])))
+                        .flat_map(|sb| sb.bases.iter().flatten())
+                        .map(|sb| (sb.at[b], sb.at[b + 1]))
                         .collect();
                     let added: Vec<u32> = t
                         .added
@@ -2314,6 +2318,16 @@ impl Reader {
         (self.segs().len() - self.l0_len(), self.l0_len())
     }
 
+    /// A test's: the joins of a seal's thread begun (`Maint::land_front`),
+    /// from any handle, so a thread other than the writer's knows a flush is
+    /// at the seal a hold keeps from its fsyncs: that wait is the thread's
+    /// join, and no park of a wait that wakes end.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seal_joins_begun(&self) -> u64 {
+        self.shared.seal_joins_begun.load(AtomicOrdering::Acquire)
+    }
+
     /// A test's: `Db::hold_seal_durable` from a handle, so a thread other
     /// than the writer's can lift the hold while the writer waits in a
     /// flush for the seal it holds.
@@ -2423,6 +2437,16 @@ impl Reader {
             .seal_hold
             .fetch_and(!SEAL_HOLD_LANDING, AtomicOrdering::AcqRel);
         Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_LANDING, false);
+    }
+
+    /// A test's: the seals waiting now at a hold of `Db::hold_seal_landing`,
+    /// each having written nothing. A handle's, and so the writer's: a test
+    /// whose writer closes a run at the hold reads it from a thread beside
+    /// it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn seals_at_landing_hold(&self) -> usize {
+        self.shared.seals_at_landing.load(AtomicOrdering::Acquire)
     }
 
     /// A test's hold of a sweep with the list taken: a sweep of the retired

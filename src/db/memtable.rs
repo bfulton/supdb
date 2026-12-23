@@ -636,6 +636,11 @@ pub(super) struct MemTable {
     /// entries' range, nothing is pushed to `log`, and `log_len` is the
     /// entry count.
     pub(super) log_range: bool,
+    /// The writer is taking this table from the live place, and what it
+    /// has staged is cut from here before the table that has it instead is
+    /// published (`Db::close_direct_under`): set before the cut, for a read
+    /// under `Isolation::Dirty` that begins in between (`Reader::dirty_at`).
+    pub(super) leaving: std::sync::atomic::AtomicBool,
     /// Under `ordered` and `stream`: an
     /// entry is a word of `slim`, and `entries` holds only the fat ones a
     /// word points at with `SLIM_FAT`.
@@ -2320,6 +2325,17 @@ impl ByteArena {
                 return Ok(());
             }
             self.grow_tail(t, n)
+        })
+    }
+
+    /// Writer: whether reservations of `n` bytes together are sure to fit
+    /// below the arena's end. Of two blocks in a row the second's first
+    /// range did not fit in the first, and a range of over a block takes its
+    /// length rounded up behind a block it may leave near empty: three
+    /// blocks for each block of bytes at the most.
+    pub(super) fn takes(&self, w: Writing<'_>, n: usize) -> bool {
+        self.tail.with(w, |t| {
+            Self::fits(t, n) || t.next_block + 3 * (n >> self.shift) + 3 <= self.top
         })
     }
 
@@ -4507,6 +4523,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: false,
             log_range: false,
+            leaving: std::sync::atomic::AtomicBool::new(false),
             slim_entries: false,
             records: false,
             rewrites: false,
@@ -4761,6 +4778,7 @@ impl MemTable {
             stream_base: AtomicU64::new(0),
             keys_in_stream: true,
             log_range: true,
+            leaving: std::sync::atomic::AtomicBool::new(false),
             slim_entries: true,
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),
@@ -5130,26 +5148,6 @@ impl MemTable {
         (self.log_len(), self.len(), wm)
     }
 
-    /// The log's length, the entries and the watermark as they stand, for a
-    /// reader no commit bounds (`Reader::since`): `staged_at` for one that is
-    /// not the writer, whose arena's tail is its own, so the watermark is
-    /// taken past the newest chunk of the last entry the log names. An entry
-    /// written meanwhile may be in one of the three and not in another, and
-    /// shows no value.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn written_at(&self) -> (usize, usize, u64) {
-        let log = self.log_end(usize::MAX);
-        let wm = if self.stream || self.shared.is_some() {
-            SEE_ALL
-        } else if log == 0 {
-            0
-        } else {
-            MemTable::head(self.entry(self.log_at(log - 1).0)) + 1
-        };
-        (log, self.len_written(), wm)
-    }
-
     /// The last commit's log length, entry count and watermark, all three
     /// of one commit. Three words stored one after another are not read
     /// as one by another thread, in whichever order either side takes
@@ -5183,6 +5181,54 @@ impl MemTable {
             let wm = m.wm.load(AtomicOrdering::Acquire);
             if self.mark.load(AtomicOrdering::Relaxed) == n {
                 return (log, len, wm);
+            }
+        }
+    }
+
+    /// Where the writes made so far end, the staged ones with them: the log
+    /// length, the entry count and the watermark a read under
+    /// `Isolation::Dirty` is held to for its length (`Reader::dirty_at`).
+    /// The writer marks a commit and no other write, so the three are taken
+    /// from what every write leaves: its log entry, pushed last, and its
+    /// chunk, at an offset above every earlier write's.
+    ///
+    /// With nothing staged they are the commit's own. Otherwise the last
+    /// write logged names its entry, whose newest chunk is that write's, or
+    /// one still being made to the same key; the watermark ends at it. The
+    /// log unmoved across the loads says that no other write came between,
+    /// so every write below the length lies below the watermark, and none
+    /// above but that one, which only its own key shows. An entry the count
+    /// takes in of a write not yet logged holds no chunk below the
+    /// watermark, and reads as a key the table does not have. An ordered
+    /// table's entries are its log, and hide a write by the count alone; a
+    /// shared table's reads are unbounded, as they are under `Latest`.
+    ///
+    /// Out of line, where no read under a commit goes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn written_at(&self) -> (usize, usize, u64) {
+        if self.shared.is_some() {
+            return (usize::MAX, usize::MAX, SEE_ALL);
+        }
+        if self.log_range {
+            let n = self.len();
+            return (n, n, SEE_ALL);
+        }
+        loop {
+            let n = self.log.len();
+            let at = self.committed_at();
+            if at.0 == n {
+                return at;
+            }
+            #[cfg(test)]
+            super::dirty::look(super::dirty::At::LogRead);
+            if n > 0 {
+                let (id, _) = self.log_at(n - 1);
+                let wm = MemTable::head(self.entry(id)) + 1;
+                let len = self.len();
+                if self.log.len() == n {
+                    return (n, len, wm);
+                }
             }
         }
     }
@@ -5275,6 +5321,23 @@ impl MemTable {
 
     /// The bytes of the value arena a delete takes: a tombstone.
     pub(super) const DELETE_BYTES: usize = CHUNK_HDR;
+
+    /// Writer, the one writer's hashed table: whether a batch whose frames
+    /// take `n` bytes of a log is sure to fit in what is left of what the
+    /// table addresses. A record's frame is longer than its key and what the
+    /// value arena keeps of it (`FRAME_HEADER`, a sequence and a kind), so
+    /// `n` bounds the batch in either arena, and by the shortest frame its
+    /// records in the two slabs. An empty table is not asked: it holds any
+    /// batch that a table held.
+    pub(super) fn takes(&self, mut w: Writing<'_>, n: usize) -> bool {
+        const _: () = assert!(CHUNK_HDR <= FRAME_HEADER + 9);
+        let records = n / (FRAME_HEADER + 9);
+        let numbers = SLAB_BLOCKS << SLAB_SHIFT;
+        self.vals.takes(w.by_ref(), n)
+            && self.keys.takes(w, n)
+            && self.log.len() + records <= numbers
+            && self.len() + records <= numbers
+    }
 
     /// Writer, the one writer's hashed table: room made for one write --
     /// an append, a put or a delete -- of a key `klen` bytes long whose
@@ -7574,6 +7637,7 @@ impl MemTable {
 
     /// Shared: the bytes of a write laid at `off` over `prev`, which the
     /// caller reserved: `shared_chunk_len` of them. The head they make.
+    #[inline(always)]
     pub(super) fn fill_chunks(&self, off: usize, prev: u64, w: SharedWrite<'_>) -> u64 {
         let len = shared_chunk_len(w);
         self.vals.fill(off, len, |b| {
@@ -7595,21 +7659,27 @@ impl MemTable {
                 }
             }
         });
-        if !matches!(w, SharedWrite::Append(_)) {
-            // The count says only that there is a tombstone (`tombs`), and
-            // a word every put stores to is a line every writer's core
-            // takes.
-            let by = match w {
-                SharedWrite::Delete => DELETED,
-                _ => 1,
-            };
-            if self.tombs.load(AtomicOrdering::Relaxed) < by {
-                self.tombs.fetch_add(by, AtomicOrdering::Relaxed);
+        // The count says only that there is a tombstone (`tombs`), and a word
+        // every put stores to is a line every writer's core takes.
+        match w {
+            SharedWrite::Append(_) => {}
+            SharedWrite::Put(_) => {
+                if self.tombs.load(AtomicOrdering::Relaxed) == 0 {
+                    self.tombs.fetch_add(1, AtomicOrdering::Relaxed);
+                }
             }
+            SharedWrite::Delete => self.note_shared_delete(),
         }
         match w {
             SharedWrite::Put(_) => (off + CHUNK_HDR) as u64,
             SharedWrite::Append(_) | SharedWrite::Delete => off as u64,
+        }
+    }
+
+    /// Shared: a delete, by the one the count goes to (`deleted`).
+    fn note_shared_delete(&self) {
+        if self.tombs.load(AtomicOrdering::Relaxed) < DELETED {
+            self.tombs.fetch_add(DELETED, AtomicOrdering::Relaxed);
         }
     }
 

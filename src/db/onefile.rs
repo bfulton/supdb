@@ -60,7 +60,7 @@
 // store kept in one, opened, written, synced and mapped here.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use crate::bytes::MmapBytes;
+use crate::bytes::{store_open, MmapBytes};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Result};
@@ -675,15 +675,18 @@ impl One {
     /// nothing in it.
     pub(crate) fn create(dir: &Path) -> Result<Arc<One>> {
         let path = dir.join(NAME);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        let file = store_open(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true),
+            &path,
+        )?;
         file.write_all_at(&One::head_page(), 0)?;
         file.set_len(HEAD)?;
-        file.sync_all()?;
+        file.sync_all()
+            .map_err(|e| super::vault::wanted(e, super::vault::SYNCS))?;
         let one = One::over(dir, path, file, HEAD);
         one.alone();
         one.range(HEAD)?;
@@ -694,7 +697,7 @@ impl One {
     /// manifest's is taken (`adopt`).
     pub(crate) fn open(dir: &Path) -> Result<Arc<One>> {
         let path = dir.join(NAME);
-        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let file = store_open(OpenOptions::new().read(true).write(true), &path)?;
         let mut h = vec![0u8; 16];
         file.read_exact_at(&mut h, 0)
             .map_err(|_| bad(format!("{} is no supdb data file", path.display())))?;
@@ -775,13 +778,13 @@ impl One {
     /// The table's claim on the data file below `to`, for a later open that
     /// finds it standing (`ranged`): a shared lock of those bytes, of the
     /// description its `flock` is of, and given up with it. A filesystem
-    /// with no such lock has none for any open of the store, which then
-    /// keeps the whole file.
+    /// with no such lock, or a process not let ask for one, has none for any
+    /// open of the store, which then keeps the whole file.
     #[cfg(target_os = "linux")]
     fn range(&self, to: u64) -> Result<()> {
         let mut l = byte_range(libc::F_RDLCK, 0, to);
         match self.file.with(|f| byte_lock(f, libc::F_OFD_SETLK, &mut l)) {
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => Ok(()),
+            Err(e) if super::vault::not_here(&e) => Ok(()),
             r => r,
         }
     }
@@ -957,7 +960,10 @@ impl One {
     /// The data file's blocks from `from` to `to` reserved and its length
     /// `to`: `fallocate` on Linux, which reserves and writes nothing, so a
     /// device with no room refuses here and not at a page's writeback; the
-    /// length alone elsewhere, and where the filesystem has no such call.
+    /// length alone elsewhere, and where the call is refused for any reason
+    /// but room or a device's failure: a filesystem or a filter of the
+    /// process's that has no such call says so in one of many ways, and a
+    /// store that took its writes is not refused for it.
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
         self.range(to)?;
         if self.no_room.load(Ordering::Acquire) != 0 {
@@ -1004,9 +1010,9 @@ impl One {
             let Err(e) = done else {
                 return Ok(());
             };
-            if !matches!(
+            if matches!(
                 e.raw_os_error(),
-                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+                Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::EIO | libc::EINTR)
             ) {
                 return Err(e);
             }
@@ -1588,7 +1594,9 @@ impl One {
         }
         let mut at = 12;
         let count = u32::from_le_bytes(body.get(8..12).ok_or_else(torn)?.try_into().unwrap());
-        let mut rows = Vec::with_capacity(count as usize);
+        // A row is its name's length and the twenty bytes below at the
+        // least: a count past what the body holds sizes nothing.
+        let mut rows = Vec::with_capacity((count as usize).min(body.len() / 22));
         for _ in 0..count {
             let l = if wide {
                 let w = body.get(at..at + 4).ok_or_else(torn)?;
@@ -1648,10 +1656,15 @@ impl One {
         out
     }
 
+    /// Whether a section's head stands at the front of `buf`.
+    pub(crate) fn is_section(buf: &[u8]) -> bool {
+        buf.len() >= 16 && (&buf[..8] == SECTION || &buf[..8] == SECTION_WIDE)
+    }
+
     /// The bytes of a section at the front of `buf`, for a reader that
     /// finds it behind a manifest.
     pub(crate) fn section_len(buf: &[u8]) -> Option<usize> {
-        if buf.len() < 16 || (&buf[..8] != SECTION && &buf[..8] != SECTION_WIDE) {
+        if !One::is_section(buf) {
             return None;
         }
         let n = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
@@ -1735,7 +1748,7 @@ impl One {
         let u = self.using(name)?;
         Some((|| {
             let h = ExtFile::over(u, false)?;
-            let out = OsFile::create(to)?;
+            let out = OsFile::create_new(to)?;
             let mut buf = vec![0u8; 1 << 20];
             let (mut at, len) = (0u64, h.len());
             while at < len {
@@ -1794,7 +1807,7 @@ impl Using {
         // through the table's one open, every mapping of the store shared
         // both, a merge's and a build's misses counted against the scans
         // of every other file, where a store of files has them a segment.
-        let own = OpenOptions::new().read(true).open(&hold.one.path)?;
+        let own = store_open(OpenOptions::new().read(true), &hold.one.path)?;
         // SAFETY: the contract `MmapBytes::open` takes: the bytes mapped
         // are not cut under the mapping. The extent is held by `hold` for
         // the mapping's life, and nothing is written over a file once it
@@ -1803,9 +1816,9 @@ impl Using {
             memmap2::MmapOptions::new()
                 .offset(loc.base)
                 .len(len)
-                .map(&own)?
+                .map(&own)
         };
-        Ok((m, hold, loc.base))
+        Ok((super::vault::mapped(m)?, hold, loc.base))
     }
 }
 
@@ -1887,10 +1900,7 @@ impl ExtFile {
     /// A handle over a use of a file: a description of the data file
     /// opened for it.
     fn over(u: Using, write: bool) -> Result<ExtFile> {
-        let os = OpenOptions::new()
-            .read(true)
-            .write(write)
-            .open(&u.one.path)?;
+        let os = store_open(OpenOptions::new().read(true).write(write), &u.one.path)?;
         if write {
             u.ext.writers.fetch_add(1, Ordering::AcqRel);
         }
@@ -3201,6 +3211,50 @@ mod tests {
         one.interrupt.store(true, Ordering::Relaxed);
         put(&one, "seal-1.tmp", &bytes(100_000, 1));
         assert!(!one.interrupt.load(Ordering::Relaxed), "the premise");
+    }
+
+    #[test]
+    fn a_forged_table_names_no_file_outside_the_store_and_no_place_outside_the_data() {
+        let d = scratch("forged-table");
+        let one = One::create(&d).unwrap();
+        let end = one.s().end;
+        let row = |name: &str, base: u64, len: u64| -> Row { (name.to_string(), base, len, 0) };
+        // The body under the checksum it asks for, as anyone with the
+        // directory can make it.
+        let section = |name: &str| {
+            let mut body = vec![0u8; 8];
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&HEAD.to_le_bytes());
+            body.extend_from_slice(&[0u8; 12]);
+            let mut out = SECTION_WIDE.to_vec();
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&One::section_crc(3, &body).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        let long = format!("seg-1-{}.sup", "x".repeat(240));
+        for good in ["seg-1.sup", &long] {
+            let rows = One::parse(3, &section(good)).unwrap();
+            assert_eq!(rows[0].0, good);
+            one.adopt(3, &rows).unwrap();
+        }
+        for bad in ["../seg-1.sup", "a/b.sup", "/abs.sup", "..", ".", ""] {
+            assert!(One::parse(3, &section(bad)).is_err(), "{bad:?}");
+        }
+        for (base, len) in [
+            (HEAD, u64::MAX),
+            (HEAD, u64::MAX - GRAIN + 2),
+            (HEAD, end + 1),
+            (u64::MAX - GRAIN + 1, GRAIN),
+            (HEAD + 1, 0),
+            (0, 8),
+        ] {
+            let e = one.adopt(3, &[row("seg-1.sup", base, len)]);
+            assert!(e.is_err(), "a place at {base} of {len}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

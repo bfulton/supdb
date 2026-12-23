@@ -519,7 +519,7 @@ fn a_log_that_ends_before_the_slots_place_is_refused_by_the_places_file() {
             listed.push(format!("wal-{id:08}"));
             std::fs::write(dir.join(listed.last().unwrap()), b"held").unwrap();
         }
-        Db::log_refusal(&dir, "manifest", true, needs, Some(place), &listed)
+        Db::log_refusal(&dir, "manifest", (true, true), needs, Some(place), &listed)
             .map_err(|e| e.to_string())
     };
     for (ids, needs) in [
@@ -611,6 +611,7 @@ fn a_file_begun_after_a_covered_record_a_cut_took_ends_the_log() {
                 id == 4,
                 walk.place(),
                 &mut link,
+                &Default::default(),
                 |_, _, _, _| applied += 1,
                 |next, _| Ok(next),
             )
@@ -946,6 +947,7 @@ fn a_log_file_begun_past_a_lost_covered_record_ends_the_log() {
             gone.is_some(),
             None,
             &mut link,
+            &Default::default(),
             |_, _, _, _| applied += 1,
             |next, _| Ok(next),
         );
@@ -1191,6 +1193,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             false,
             place,
             link,
+            &Default::default(),
             |_, _, _, _| applied += 1,
             |next, _| Ok(next),
         );
@@ -1214,6 +1217,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         false,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| applied += 1,
         |next, _| Ok(next),
     )
@@ -1255,6 +1259,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             false,
             None,
             &mut link,
+            &Default::default(),
             |_, _, _, _| applied += 1,
             |next, _| Ok(next),
         )
@@ -1281,6 +1286,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         false,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| panic!("no record is there"),
         |next, _| Ok(next),
     )
@@ -1323,6 +1329,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         false,
         of.place(),
         &mut link,
+        &Default::default(),
         |_, _, _, _| (),
         |next, _| Ok(next),
     )
@@ -1349,6 +1356,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         false,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| (),
         |next, _| Ok(next),
     );
@@ -1404,15 +1412,16 @@ fn a_sealed_log_with_no_record_walked_first_hands_on_its_own_link() {
         None,
         None,
         &mut link,
+        &Default::default(),
         |_, _, _, _| applied += 1,
         |next, _| Ok(next),
     )
     .unwrap();
     assert_eq!(applied, 0, "premise: no record");
-    let link = link.expect("the file's own link").link;
-    assert_ne!(link, [0; 16], "premise: a file after another");
+    let link = link.expect("the file's own link");
+    assert_ne!(link.link, [0; 16], "premise: a file after another");
     let head = std::fs::read(dir.join(db.wal.path.file_name().unwrap())).unwrap();
-    assert_eq!(head[WAL_SEALED_LINK..][..link.len()], link);
+    assert_eq!(head[WAL_SEALED_LINK..][..link.link.len()], link.link);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1453,7 +1462,10 @@ fn a_places_file_gone_beside_a_later_one_is_refused_by_name() {
                     p.file_name().unwrap().to_str().unwrap().to_owned()
                 })
                 .collect();
-            Db::log_refusal(&d, "manifest", true, id, Some(place), &listed)
+            // A slot that does not say that none had retired: the place alone
+            // asks for the file.
+            let says = (false, true);
+            Db::log_refusal(&d, "manifest", says, id, Some(place), &listed)
         };
         let e = ask(&[id + 1])
             .expect_err("the place's file is gone")
@@ -1466,5 +1478,167 @@ fn a_places_file_gone_beside_a_later_one_is_refused_by_name() {
         // refused here.
         assert!(ask(&[id, id + 1]).is_ok(), "{id}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The logs of a store under a cipher that hold more than a table replay
+/// into several, and each open after a crash behind them finds the log: the
+/// slot that covers a table the replay filled says a place in a file that
+/// stands, which the seal of that table does not retire.
+#[test]
+fn a_log_replayed_into_several_tables_is_found_from_each_ones_slot() {
+    for (first, n, top, filled, live) in [
+        (1, 7, 5, 2, 1),
+        (2, 6, 6, 1, 2),
+        (2, 6, 5, 2, 1),
+        (1, 7, 3, 6, 1),
+    ] {
+        let of = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(9)),
+            ..Options::default()
+        };
+        table_ends::replayed_into_several(of, "-sealed", (first, n, top), filled, live, |db| {
+            db.put(b"a", b"covered");
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle().unwrap();
+            let v = vault::under(&db.dir).unwrap();
+            assert!(v.place_for(u64::MAX).is_some(), "premise: a place is said");
+        });
+    }
+}
+
+/// A table the replay fills that ends in the log file the open began in,
+/// whose covered records have a hole: the slot that covers the table says
+/// the place the open began from and not the file's head, so that the next
+/// open reads from there too and holds every commit.
+#[test]
+fn a_table_filled_in_the_file_of_the_slots_place_leaves_the_place() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-hole-tables-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let o = || Options {
+        seal_bytes: 256 << 20,
+        ..opts()
+    };
+    let (covered, bigs) = (14, 4);
+    let mut db = Db::create(&dir, o()).unwrap();
+    let mut records = Vec::new();
+    for c in 0..covered {
+        let at = db.wal_durable().2 as usize;
+        db.put(&key(c), &val(c));
+        db.commit().unwrap();
+        records.push((at, db.wal_durable().2 as usize));
+    }
+    db.seal().unwrap();
+    db.settle().unwrap();
+    for i in 0..bigs {
+        db.put(format!("m{i}").as_bytes(), &vec![i as u8; 3 << 20]);
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    let log = db.wal_durable().0;
+    assert_eq!(log, Db::wal_path(&dir, 0), "the premise: one log file");
+    db.crash();
+    let mut bytes = std::fs::read(&log).unwrap();
+    let end = records[4].0;
+    assert!(end < WAL_PAGE as usize, "the premise: the hole in one page");
+    bytes[records[1].0..end].fill(0);
+    std::fs::write(&log, &bytes).unwrap();
+    table_ends::ARENA_TOP.with(|t| t.set(3));
+    for open in 0..3 {
+        let mut db = Db::open(&dir, o()).unwrap_or_else(|e| panic!("open {open}: {e}"));
+        db.settle().unwrap();
+        let sealed = db.shared.seal_counts.joins.load(AtomicOrdering::Relaxed);
+        assert_eq!(
+            sealed,
+            if open == 0 { bigs as u64 - 1 } else { 0 },
+            "{open}"
+        );
+        holds(&db, covered).unwrap_or_else(|e| panic!("open {open}: {e}"));
+        for i in 0..bigs {
+            let mut got = Vec::new();
+            db.read_all(format!("m{i}").as_bytes(), |v| got.push((v.len(), v[0])))
+                .unwrap();
+            assert_eq!(got, [(3 << 20, i as u8)], "open {open}: m{i}");
+        }
+        db.crash();
+        assert!(log.exists(), "the file the last table is in stands");
+    }
+    table_ends::ARENA_TOP.with(|t| t.set(ARENA_BLOCKS));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log file closed with no record past the slot's place in it, the next
+/// begun where it ends: a slot that covers no more retires the file and
+/// still says the place, at the closed file's very end, which the next file
+/// goes on from. The opens after hold every commit. With one file closed
+/// there, and with a second that holds no record.
+#[test]
+fn a_file_closed_at_the_slots_place_leaves_the_place_said() {
+    for closed in 1..=2 {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-place-end-{closed}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n = 40;
+        // Nothing merged until the last life asks.
+        let still = |seal_bytes| Options {
+            seal_bytes,
+            l0_trigger: 64,
+            promote: false,
+            partition_on_flush: false,
+            ..opts()
+        };
+        let mut db = Db::create(&dir, still(1 << 20)).unwrap();
+        for c in 0..n {
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+            // Segments for the flush below to merge.
+            if c % 8 == 7 {
+                db.seal().unwrap();
+            }
+        }
+        db.settle().unwrap();
+        let slot = |dir: &Path| manifest_read_all(dir).unwrap().0.remove(0);
+        let covered = slot(&db.dir).covered;
+        assert_eq!(
+            covered, db.wal.seq,
+            "the premise: the slot covers every record"
+        );
+        drop(db);
+        let mut db = Db::open(&dir, still(64)).unwrap();
+        for _ in 0..closed {
+            db.commit().unwrap();
+        }
+        assert_eq!(
+            db.wal_id, closed,
+            "the premise: each empty commit began a file"
+        );
+        assert_eq!(db.wal.seq, covered, "the premise: at the same sequence");
+        db.crash();
+        let last = Options {
+            l0_trigger: 2,
+            ..opts()
+        };
+        let mut db = Db::open(&dir, last).unwrap();
+        let seq = slot(&db.dir).seq;
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let after = slot(&db.dir);
+        assert!(after.seq > seq, "the premise: a slot was written");
+        assert_eq!(
+            (after.covered, after.needs_log),
+            (covered, closed),
+            "of no more"
+        );
+        let p = vault::under(&db.dir).unwrap().place_for(covered).unwrap();
+        assert_eq!((p.id, p.exact), (0, true), "the closed file's very end");
+        holds(&db, n).unwrap();
+        db.crash();
+        let db = Db::open(&dir, still(64)).unwrap();
+        holds(&db, n).unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

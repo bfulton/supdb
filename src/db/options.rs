@@ -175,6 +175,9 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
+/// The least a partition's bytes are taken as (`Options::partition_bytes`).
+pub(super) const PARTITION_LEAST: usize = 1 << 10;
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -189,12 +192,16 @@ pub struct Options {
     /// under the kernel's encryption opened with `Encryption::None`, which
     /// opens for as long as the kernel holds its key (`dirkey`).
     pub encryption: Encryption,
-    /// Memtable bytes that seal it at the next commit, 32 MiB by default.
-    /// It is the floor: the seal grows with the store, to the store's size over
-    /// `4 * l0_trigger`, so a merge takes in at least a quarter of what it
-    /// rewrites and level 0 stays a few pieces a range. Under a bound the
-    /// seal, this floor among it, yields to the bound: a table is sealed
-    /// once its blocks reach the top its room gives it
+    /// Memtable bytes that seal it at the next commit, 32 MiB by default,
+    /// until the store has a partition. From then on the seal grows with the
+    /// store: a commit seals at the larger of this and the store's size over
+    /// `4 * l0_trigger`, one gigabyte at most, so that a merge takes in at
+    /// least a quarter of what it rewrites and level 0 stays a few pieces a
+    /// range. Where a tenth of the store's estimated size (1 MiB at the
+    /// least) is less than that, it seals there: a store of less than about
+    /// seven times this many bytes of keys and values seals sooner, and
+    /// raising this changes nothing there. Under a bound on memory a table
+    /// is sealed once its blocks reach the top its room gives it
     /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
     /// more.
     pub seal_bytes: usize,
@@ -1163,7 +1170,9 @@ pub struct Options {
     pub inline_bytes: usize,
     /// Target bytes per partition: how many partitions the first partitioning
     /// cuts, and how many keys one holds before a merge splits it. 64 MiB by
-    /// default; `None` takes `seal_bytes`.
+    /// default; `None` takes `seal_bytes`. Taken as 1 KiB where it is less:
+    /// a partition is a file, and a store of partitions of a few bytes is
+    /// one of a file for every key.
     pub partition_bytes: Option<usize>,
     /// How reads advise the kernel about the segment mappings (`ReadAdvice`);
     /// `Adaptive` by default.
@@ -4184,6 +4193,13 @@ impl Options {
 }
 
 impl Options {
+    /// The most bytes a partition's file is to hold (`partition_bytes`).
+    pub(super) fn partition_limit(&self) -> usize {
+        self.partition_bytes
+            .unwrap_or(self.seal_bytes)
+            .max(PARTITION_LEAST)
+    }
+
     /// The store's kept mappings for its pieces' own buffers, where it
     /// keeps a room (`Shared::job_buffers`): at the tables' pool's cap
     /// (`Options::block_pool`), a sixty-fourth of the limit the store

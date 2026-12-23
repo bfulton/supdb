@@ -1,4 +1,5 @@
 use super::*;
+use crate::litmus;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
@@ -10,12 +11,10 @@ use std::sync::Arc;
 /// waiter: the wait would sleep to its floor. Without either fence,
 /// each side's read passes its own write in the store buffer, and x86
 /// showed that outcome 9 to 3,230 times in 200,000 rounds; the test
-/// runs a million, or three seconds where the box is slow.
-/// The rounds run, those in which each side saw the other's write,
-/// and those missed; `FENCED` false runs the bare copy
-/// (`Waiting::arm_in`, `Wakers::wake_in`).
-fn wake_rounds<const FENCED: bool>() -> (usize, usize, usize) {
-    const ROUNDS: usize = 1_000_000;
+/// runs `litmus::ROUNDS`. Answered, of `rounds`: those in which each
+/// side saw the other's write, and those missed. `FENCED` false runs the
+/// bare copy (`Waiting::arm_in`, `Wakers::wake_in`).
+fn wake_rounds<const FENCED: bool>(rounds: u64) -> (u64, u64) {
     const STOP: usize = usize::MAX;
     let wakers = Arc::new(Wakers::<1>::new());
     let cond = Arc::new(AtomicBool::new(false));
@@ -71,40 +70,34 @@ fn wake_rounds<const FENCED: bool>() -> (usize, usize, usize) {
             }
         })
     };
-    let (mut missed, mut both, mut rounds) = (0usize, 0usize, 0usize);
-    let began = std::time::Instant::now();
-    for r in 1..=ROUNDS {
-        if began.elapsed() > std::time::Duration::from_secs(3) {
-            break;
-        }
-        rounds = r;
+    let (mut missed, mut both) = (0, 0);
+    for r in 1..=rounds as usize {
         cond.store(false, AtomicOrdering::Relaxed);
         done.store(0, AtomicOrdering::Relaxed);
         go.store(r, AtomicOrdering::Release);
-        while done.load(AtomicOrdering::Acquire) < 2 {
-            std::hint::spin_loop();
-        }
+        litmus::until(|| done.load(AtomicOrdering::Acquire) >= 2);
         let (s, f) = (
             seen.load(AtomicOrdering::Relaxed),
             found.load(AtomicOrdering::Relaxed),
         );
-        missed += usize::from(!s && !f);
-        both += usize::from(s && f);
+        missed += u64::from(!s && !f);
+        both += u64::from(s && f);
     }
     go.store(STOP, AtomicOrdering::Release);
     waiter.join().unwrap();
     changer.join().unwrap();
     // The rounds raced: in some each side saw the other's write, so
     // the two were not run one after the other.
-    (rounds, both, missed)
+    (both, missed)
 }
 
 #[test]
 fn a_wake_reaches_a_waiter_whose_condition_it_changed() {
-    let _alone = crate::db::spin_alone();
-    let (rounds, both, missed) = wake_rounds::<true>();
-    litmus_line(&format!(
-        "wake: {rounds} rounds, {missed} missed, {both} both seen"
+    let _alone = litmus::alone();
+    let (both, missed) = wake_rounds::<true>(litmus::ROUNDS);
+    litmus::line(&format!(
+        "wake: {} rounds, {missed} missed, {both} both seen",
+        litmus::ROUNDS
     ));
     assert_eq!(
         missed, 0,
@@ -112,36 +105,29 @@ fn a_wake_reaches_a_waiter_whose_condition_it_changed() {
     );
 }
 
-/// The pair without its fences (`Waiting::arm_in`, `Wakers::wake_in`):
-/// the name and the condition are plain stores, which the loads after
-/// them may pass on x86-64 and aarch64 both. Runs of three seconds
-/// until one shows it, twenty at most; under qemu-user and the cover
-/// group's instrumentation the outcome is not asked for
-/// (`supdb_emulated`, `supdb_cover`), and the rounds still run.
+/// The pair without its fences (`Waiting::arm_in`, `Wakers::wake_in`): the
+/// name and the condition are plain stores, which the loads after them may
+/// pass on x86-64 and aarch64 both. Rounds until some show it
+/// (`litmus::missed_of`); under qemu-user and the cover group's
+/// instrumentation the outcome is not asked for (`supdb_emulated`,
+/// `supdb_cover`), and the rounds still run.
 #[test]
 fn a_wake_and_a_waiter_without_the_fences_can_miss_each_other() {
-    let _alone = crate::db::spin_alone();
-    let (mut ran, mut missed, mut runs) = (0, 0, 0);
-    while missed == 0 && runs < 20 {
-        let (r, _, m) = wake_rounds::<false>();
-        ran += r;
-        missed += m;
-        runs += 1;
-    }
-    litmus_line(&format!("wake bare: {ran} rounds, {missed} missed"));
+    let _alone = litmus::alone();
+    let (ran, missed) = litmus::missed_of(20_000_000, |n| wake_rounds::<false>(n).1);
+    litmus::line(&format!("wake bare: {ran} rounds, {missed} missed"));
     #[cfg(not(any(supdb_emulated, supdb_cover)))]
     assert!(missed > 0, "the processors never showed the pair's outcome");
 }
 
 /// Spun until `go` reads `r` or the stop, which is returned.
 fn spin_to(go: &AtomicUsize, r: usize) -> usize {
-    loop {
-        let g = go.load(AtomicOrdering::Acquire);
-        if g == r || g == usize::MAX {
-            return g;
-        }
-        std::hint::spin_loop();
-    }
+    let mut g = 0;
+    litmus::until(|| {
+        g = go.load(AtomicOrdering::Acquire);
+        g == r || g == usize::MAX
+    });
+    g
 }
 
 /// A seal's thread that ends without naming its segments -- its job

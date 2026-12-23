@@ -430,8 +430,36 @@ mod sys {
         }
     }
 
+    /// Whether the directory is encrypted, by the attribute a filesystem
+    /// shows of it to anyone (`STATX_ATTR_ENCRYPTED`): what is asked where
+    /// the kernel is not to be asked for the policy itself.
+    fn marked_encrypted(dir: &std::fs::File) -> Result<bool> {
+        // SAFETY: plain integers, for which zero is a value.
+        let mut st: libc::statx = unsafe { std::mem::zeroed() };
+        // SAFETY: an open descriptor, a path of nothing but its end, which
+        // `AT_EMPTY_PATH` reads as the descriptor's own file, and room for
+        // the answer.
+        let rc = unsafe {
+            libc::statx(
+                dir.as_raw_fd(),
+                c"".as_ptr(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_TYPE,
+                &mut st,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(st.stx_attributes & libc::STATX_ATTR_ENCRYPTED as u64 != 0)
+    }
+
     /// The directory's policy: `None` for a directory with none, and for a
-    /// filesystem or a kernel with none to give.
+    /// filesystem or a kernel with none to give. Where the request itself
+    /// is refused -- by a kernel or a filesystem that says so its own way,
+    /// or by a filter of the process's calls -- a directory whose
+    /// attributes do not say it is encrypted has none, and one whose do is
+    /// refused: its files cannot be told from another's.
     fn policy(dir: &std::fs::File, at: &Path) -> Result<Option<PolicyV2>> {
         let mut arg = GetPolicy {
             size: std::mem::size_of::<PolicyV2>() as u64,
@@ -447,8 +475,24 @@ mod sys {
         };
         match ask(dir, GET_POLICY_EX, &mut arg) {
             Ok(()) => Ok(Some(arg.policy)),
+            Err(e) if unasked(&e) => match marked_encrypted(dir) {
+                Ok(false) => Ok(None),
+                Ok(true) => Err(super::super::vault::context(
+                    e,
+                    "the directory is encrypted, and the kernel is not to be asked for its \
+                     policy here",
+                )),
+                Err(_) => Err(e),
+            },
             Err(e) => no_policy(e, at).map(|()| None),
         }
+    }
+
+    /// Whether `e` says that the kernel is not to be asked for a policy
+    /// here, and nothing of the directory: `no_policy` reads the others.
+    fn unasked(e: &Error) -> bool {
+        let none = [libc::ENODATA, libc::EOPNOTSUPP, libc::ENOTTY];
+        super::super::vault::not_here(e) && !e.raw_os_error().is_some_and(|c| none.contains(&c))
     }
 
     /// What the kernel's refusal to give the policy of the directory `at`
