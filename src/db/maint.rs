@@ -1556,6 +1556,10 @@ impl Maint {
         } = job;
         let t = std::time::Instant::now();
         let blocked = !handle.is_finished();
+        #[cfg(feature = "testing")]
+        self.shared
+            .seal_joins_begun
+            .fetch_add(1, AtomicOrdering::AcqRel);
         let joined = self
             .r
             .unlent(|| handle.join())

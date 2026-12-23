@@ -537,5 +537,6 @@ tests/data/cost-entries.txt	Db::forms_not_made	0	1	a test seam (testing) that co
 tests/data/cost-entries.txt	Reader::form_bounds	0	1	a test seam that reads the bytes of runs settles wrote into forms and the values builds were refused, so a test holds a write beside a long value run to its own cost, read by tests/db.rs, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Reader::cache_page	0	1	a test seam: the page budget the block cache's room is reckoned from, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::hold_upkeep_unwanted	0	1	a test seam that holds a pass of the upkeep thread until the writer asks for its upkeep back, read by tests/db.rs, at no key, entry, block or step of an operation
+tests/data/cost-entries.txt	Reader::seal_joins_begun	0	1	a test seam that counts the joins of a seal's thread begun, read by tests/db.rs, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Reader::build_kinds	0	1	a test seam that reads the forms a handle built by kind and the ones it shed, read by tests/db.rs, at no key, entry, block or step of an operation
 tests/data/door.txt	thread src/litmus.rs *	0	1	the wait of a round the litmus tests of both sides share yields its core, in one place where each had its own

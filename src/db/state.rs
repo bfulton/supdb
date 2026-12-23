@@ -1129,6 +1129,10 @@ pub(super) struct Shared {
     /// (`Db::seals_at_landing_hold`).
     #[cfg(feature = "testing")]
     pub(super) seals_at_landing: AtomicUsize,
+    /// A test's: the joins of a seal's thread begun, each counted before it
+    /// waits (`Reader::seal_joins_begun`).
+    #[cfg(feature = "testing")]
+    pub(super) seal_joins_begun: AtomicU64,
     /// A test's: the slots drains left owed while `SEAL_HOLD_OWED_SLOT`
     /// was held and no synced publish has superseded (`Db::owed_slots_held`).
     pub(super) owed_slots_held: AtomicU64,

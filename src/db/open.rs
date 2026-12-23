@@ -652,6 +652,8 @@ impl Db {
                 seal_landing_bound: std::sync::Mutex::new((None, false)),
                 #[cfg(feature = "testing")]
                 seals_at_landing: AtomicUsize::new(0),
+                #[cfg(feature = "testing")]
+                seal_joins_begun: AtomicU64::new(0),
                 owed_slots_held: AtomicU64::new(0),
                 merge_hold: std::sync::atomic::AtomicU8::new(0),
                 plan_hold: std::sync::atomic::AtomicU8::new(0),
@@ -2659,6 +2661,8 @@ impl Db {
             seal_landing_bound: std::sync::Mutex::new((None, false)),
             #[cfg(feature = "testing")]
             seals_at_landing: AtomicUsize::new(0),
+            #[cfg(feature = "testing")]
+            seal_joins_begun: AtomicU64::new(0),
             owed_slots_held: AtomicU64::new(0),
             merge_hold: std::sync::atomic::AtomicU8::new(if opts.merge_hold_start() {
                 MERGE_HOLD_START
