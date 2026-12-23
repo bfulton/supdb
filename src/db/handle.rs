@@ -721,6 +721,10 @@ pub(super) struct FormsState {
     /// bounds unread (`Reader::check_empty_slots`).
     #[cfg(debug_assertions)]
     pub(super) unchecked: std::cell::Cell<u64>,
+    /// The patches since a copy's dead bytes were last checked
+    /// (`Reader::check_dead`).
+    #[cfg(debug_assertions)]
+    pub(super) dead_owed: std::cell::Cell<usize>,
     /// The ask to give the forms up (`Shared::abandon_at`) as a step of
     /// the upkeep thread's pass found it, `u64::MAX` when none did: the
     /// step stops where it is, every caller up to the pass returns, and
@@ -968,6 +972,8 @@ impl FormsState {
             tables_complete: std::cell::Cell::new(false),
             #[cfg(debug_assertions)]
             unchecked: std::cell::Cell::new(0),
+            #[cfg(debug_assertions)]
+            dead_owed: std::cell::Cell::new(0),
             abandoned: std::cell::Cell::new(u64::MAX),
             reuse_ghost: std::cell::RefCell::new(Vec::new()),
             reuse: std::cell::Cell::new((0, 0)),

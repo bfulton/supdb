@@ -142,7 +142,13 @@ fn a_tail_past_the_budget_is_walked_and_never_copied_whole() {
     let walks = db.wide_walks();
     let limit = 3000;
     for i in 0..40 {
-        let (held, n) = peak(|| scan(i * 1000, limit));
+        // From among the pieces' keys, and from among the newest, which the
+        // live table alone holds.
+        let from = match i % 2 {
+            0 => i * 1000,
+            _ => LAST - limit as u32 - i * 500,
+        };
+        let (held, n) = peak(|| scan(from, limit));
         assert_eq!(n, limit);
         assert!(held < BUDGET / 2, "scan {i} held {held} of {BUDGET}");
     }

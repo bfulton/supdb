@@ -498,6 +498,31 @@ fn a_claim_over_unfiled_writes_or_a_piece_unread_fails_the_check() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A copy whose count of dead bytes is wrong is caught within as many
+/// patches as it has entries, and is summed at no more than one of them.
+#[cfg(debug_assertions)]
+#[test]
+fn a_copys_dead_bytes_are_checked_once_in_its_entries() {
+    let (d, db, h) = whole_tables("dead");
+    let mut blk = CachedBlock::default();
+    for _ in 0..10 {
+        blk.begin(b"key");
+        blk.push(b"value");
+        blk.end();
+    }
+    for _ in 0..30 {
+        db.r.check_dead(&blk);
+    }
+    blk.dead = 1;
+    for _ in 0..9 {
+        db.r.check_dead(&blk);
+    }
+    let said = caught(|| db.r.check_dead(&blk));
+    assert!(said.contains("dead bytes disagree"), "{said}");
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A freeze carries no claim the forms were not published for: with no handle
 /// to publish for the writer leaves its blocks unpublished, and a state that
 /// called itself whole over them would have a reader take each for clean.

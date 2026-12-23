@@ -1837,6 +1837,23 @@ impl Reader {
         }
     }
 
+    /// A copy's count of its dead bytes held to the sum over its entries'
+    /// runs, at one patch in as many as it has entries: at each, a scanner
+    /// of a tail that grows by patches spent its time in the sum.
+    #[cfg(debug_assertions)]
+    pub(super) fn check_dead(&self, blk: &CachedBlock) {
+        let owed = self.fs().dead_owed.get() + 1;
+        if owed < blk.ents.len() {
+            return self.fs().dead_owed.set(owed);
+        }
+        self.fs().dead_owed.set(0);
+        assert_eq!(
+            blk.vals.len() - blk.dead,
+            blk.ents.iter().map(|e| e[3] as usize).sum::<usize>(),
+            "a copy's dead bytes disagree with its entries' runs"
+        );
+    }
+
     /// `check_published`, of a state that took its forms from the one it
     /// replaced (`State::carry_published`), once this handle's tables are
     /// carried to it as well.
@@ -5147,11 +5164,8 @@ impl Reader {
                 // A packed copy holds no dead byte.
                 if !in_place && blk.vals.len() > 2 * 4096 {
                     let live = blk.vals.len() - blk.dead;
-                    debug_assert_eq!(
-                        live,
-                        blk.ents.iter().map(|e| e[3] as usize).sum::<usize>(),
-                        "a copy's dead bytes disagree with its entries' runs"
-                    );
+                    #[cfg(debug_assertions)]
+                    self.check_dead(blk);
                     bloated = blk.vals.len() > 2 * live.max(4096);
                 }
             }
