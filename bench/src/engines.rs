@@ -1330,11 +1330,11 @@ pub struct Supdb {
     /// Every put through the log (`Options::direct_puts` off), so a load of
     /// puts in key order is no run of ordered ingest: `supdb-putlog`.
     put_log: bool,
-    /// Each segment's key section verified at a piece's first read and not
-    /// at the open (`Options::key_check` at `KeyCheck::AtFirstRead`):
-    /// `supdb-keyfirstread`, the pair against `supdb` that prices the
-    /// open's check moved to the reads.
-    key_firstread: bool,
+    /// Each segment's key section verified whole at the open and not at a
+    /// piece's first read (`Options::key_check` at `KeyCheck::AtOpen`):
+    /// `supdb-keyatopen`, the pair against `supdb` that prices the check
+    /// left to the reads.
+    key_atopen: bool,
     /// A put of a value of the length it replaces overwritten in place
     /// (`Options::put_in_place`), under the held log with no frames, the
     /// block cache off and the upkeep the writer's: `supdb-heldinplace`,
@@ -1871,10 +1871,10 @@ struct Policy {
     /// Puts above the greatest key left to the log
     /// (`Options::direct_puts` off): `supdb-putlog`.
     put_log: bool,
-    /// The key sections verified at a piece's first read
-    /// (`Options::key_check` at `KeyCheck::AtFirstRead`):
-    /// `supdb-keyfirstread`.
-    key_firstread: bool,
+    /// The key sections verified whole at the open
+    /// (`Options::key_check` at `KeyCheck::AtOpen`):
+    /// `supdb-keyatopen`.
+    key_atopen: bool,
     /// Puts overwritten in place (`Options::put_in_place`):
     /// `supdb-heldinplace`.
     inplace: bool,
@@ -2030,7 +2030,7 @@ impl Default for Policy {
             noframes: false,
             indexzeropage: false,
             put_log: false,
-            key_firstread: false,
+            key_atopen: false,
             inplace: false,
             shared: false,
             sharedbig: false,
@@ -4579,7 +4579,7 @@ impl Supdb {
             noframes,
             indexzeropage,
             put_log,
-            key_firstread,
+            key_atopen,
             inplace,
             shared,
             sharedbig,
@@ -4882,8 +4882,8 @@ impl Supdb {
             wal_hold_bytes: holdcap.unwrap_or(supdb::Options::default().wal_hold_bytes),
             held_frames: !noframes,
             index_populated: !indexzeropage,
-            key_check: if key_firstread {
-                supdb::KeyCheck::AtFirstRead
+            key_check: if key_atopen {
+                supdb::KeyCheck::AtOpen
             } else {
                 supdb::Options::default().key_check
             },
@@ -5106,7 +5106,7 @@ impl Supdb {
             noframes,
             indexzeropage,
             put_log,
-            key_firstread,
+            key_atopen,
             inplace,
             shared,
             sharedbig,
@@ -5936,8 +5936,8 @@ impl Engine for Supdb {
         if self.put_log {
             return "supdb-putlog";
         }
-        if self.key_firstread {
-            return "supdb-keyfirstread";
+        if self.key_atopen {
+            return "supdb-keyatopen";
         }
         // Before the budget branch, which would name the policy the cache
         // arm whatever else it carries.
@@ -9647,7 +9647,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-noadvice"
         | "supdb-advicerandom"
         | "supdb-indexzeropage"
-        | "supdb-keyfirstread"
+        | "supdb-keyatopen"
         | "supdb-putlog"
         | "supdb-nocache"
         | "supdb-dirkey"
@@ -10211,12 +10211,12 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        "supdb-keyfirstread" => supdb_arm(
+        "supdb-keyatopen" => supdb_arm(
             |d| {
                 Supdb::with_policy(
                     d,
                     Policy {
-                        key_firstread: true,
+                        key_atopen: true,
                         ..Policy::default()
                     },
                 )

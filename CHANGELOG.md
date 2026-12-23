@@ -19,8 +19,8 @@ the open, and refuses a newer one by its version.
   over the keys that share a prefix.
 - `Reader::cursor`: a position in the store that outlives a call.
 - `Db::stats` and `Reader::stats`: the store's counts as documented structs.
-- `Options::key_check`: a segment's keys checked against their checksums at
-  the open, at the first read of each piece, or never.
+- `Options::key_check`: when a segment's keys are checked against their
+  checksums: at the first read of each piece, at the open, or never.
 - `Db::cipher_mark`: a mark a caller keeps outside a store under a cipher,
   by which its next open refuses an older copy of it.
 
@@ -32,7 +32,8 @@ the open, and refuses a newer one by its version.
   that is not a store is refused and left as found.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in.
-- An `open` checks a store's segments on every core.
+- An `open` no longer reads a store's segments whole. Their keys are checked
+  at the first read of each piece, which is where damage is now reported.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
 

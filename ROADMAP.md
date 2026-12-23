@@ -719,11 +719,11 @@ such citation to its commit.
   now divides a bounded rung's read passes by ten times its ratio to the
   bound (`Plan::at_rung`) and draws a point read against that ratio
   across rows (`figures::render_ratios`), the bounded figure. At ten
-  times its bound supdb was killed, its own anonymous memory at 282 MB of
-  a 332 MiB bound at thirty million keys (`sh bench/scripts/ooc.sh
-  348127232 --arms supdb,lmdb-nordahead --top 30000000 --bottom 30000000
-  --reps 1`, at `77e9cd88`), the engine's to fix before that row is
-  banked. Done when
+  times its bound supdb is killed in the pass that updates beside a
+  reader, its group at 162 MB of anonymous memory and 127 MB of cache of
+  a 332 MiB bound at the last reading (`sh bench/scripts/ooc.sh
+  348127232 --arms supdb --top 30000000 --bottom 30000000 --reps 1`, at
+  `f4ea9119`), the engine's to fix before that row is banked. Done when
   the bounded roster (`supdb`, `supdb-nozpages`, `lmdb-nordahead`,
   `rocksdb-tuned`, `rocksdb-tuned-lz4`, and `supdb-heldpart` beside
   `faster` where FASTER is built) is banked at the final tree at twice the

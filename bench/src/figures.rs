@@ -1585,10 +1585,17 @@ fn message(
         "cold_open_firstread_read_bytes" => {
             "bytes read by a cold open, checked at first read".to_string()
         }
+        "cold_open_atopen_ms" => "time to open cold, checked at the open".to_string(),
+        "cold_open_atopen_read_bytes" => {
+            "bytes read by a cold open, checked at the open".to_string()
+        }
         "cold_open_first_read_us" => "first read after a cold open".to_string(),
         "cold_open_noverify_first_read_us" => "first read after a cold open, unchecked".to_string(),
         "cold_open_firstread_first_read_us" => {
             "first read after a cold open, checked at first read".to_string()
+        }
+        "cold_open_atopen_first_read_us" => {
+            "first read after a cold open, checked at the open".to_string()
         }
         "replayed_log_bytes" => "log bytes replayed".to_string(),
         "replayed_table_bytes" => "live table bytes replayed".to_string(),

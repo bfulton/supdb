@@ -333,8 +333,9 @@ off:
   and its key section a checksum row whatever the switch says, checked
   whole at the open of a segment this process did not write -- a merge's
   output, every segment of a reopened store (`Options::key_check` at
-  `KeyCheck::AtOpen`, every arm's but `supdb-keyfirstread`'s, which
-  checks a piece at the first read that touches it) -- and at no read; an ordered index's file carries a CRC, checked at
+  `KeyCheck::AtOpen`, `supdb-keyatopen`'s; every other arm checks a piece
+  of a reopened segment at the first read that touches it) -- and at no
+  other read; an ordered index's file carries a CRC, checked at
   its open. A form file's page carries a CRC, checked at the page's first
   decode in a process and not again, except in a stride file this process
   built and read back from the device, whose pages it trusts; only the

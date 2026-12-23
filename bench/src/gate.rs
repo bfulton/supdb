@@ -96,6 +96,8 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         "cold_open_noverify_first_read_us" => false,
         "cold_open_firstread_ms" | "cold_open_firstread_read_bytes" => false,
         "cold_open_firstread_first_read_us" => false,
+        "cold_open_atopen_ms" | "cold_open_atopen_read_bytes" => false,
+        "cold_open_atopen_first_read_us" => false,
         // What a supdb recovery replayed, and the threshold its live table
         // is held to (`is_record`): named, and judged by nobody.
         "replayed_log_bytes" | "replayed_table_bytes" | "seal_threshold_bytes" => false,

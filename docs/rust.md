@@ -97,9 +97,10 @@ long it is, and it returns the number of keys it handed over.
   last commit synced, which no header names yet, reads as the log's end, as
   a torn write does, and so does a cut that takes the headers naming what
   it took.
-- Every data block and every piece of the key index is checksummed: a damaged
-  key index fails the open, and a damaged block fails the read that reaches
-  it, rather than answering wrongly.
+- Every data block and every piece of the key index is checksummed, and
+  damage to either fails the read that reaches it rather than answering
+  wrongly. `Options::key_check` can check the key index at the `open`
+  instead, which then reads every segment whole.
 
 ### Keys
 
