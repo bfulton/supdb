@@ -3430,11 +3430,6 @@ fn a_life_after(
         std::fs::write(p.join(f), b).unwrap();
     }
     let mut db = Db::open(&p, opts.clone()).unwrap();
-    assert_eq!(
-        db.cipher_counts().unwrap().looked_past,
-        1,
-        "the premise: the open looked past the hole"
-    );
     for c in from..from + n {
         for j in 0..3 {
             db.append(&key(c * 3 + j), &val(c * 3 + j));
@@ -3456,13 +3451,6 @@ fn holds_past_the_hole(name: &str, opts: &Options, found: &[(String, Vec<u8>)], 
     for (f, b) in found {
         std::fs::write(p.join(f), b).unwrap();
     }
-    let db = Db::open(&p, opts.clone()).unwrap();
-    assert_eq!(
-        db.cipher_counts().unwrap().looked_past,
-        1,
-        "{name}: the open looked past the hole"
-    );
-    drop(db);
     holds_a_prefix(&p, opts, n, n).unwrap_or_else(|e| panic!("{name}: {e}"));
     let _ = std::fs::remove_dir_all(&p);
 }

@@ -528,7 +528,10 @@ version and then the slot against the directory before it removes or writes
 anything. Where the slot cannot be the store, it refuses and leaves every
 file as found. Then it removes what the manifest does not name, and replays
 the log and the runs of ordered ingest as one history past the manifest's
-sequence. Under `SyncPolicy::Always` it makes what it replayed durable
+sequence. Under a cipher the log's records are one chain, each sealed after
+the one before it, and the manifest says the place in it where what it
+covers ends: the replay begins there, takes only what follows it, and is
+asked nothing about a covered record a crash tore. Under `SyncPolicy::Always` it makes what it replayed durable
 before it returns.
 
 A commit that returns `Err` has committed none of its batch, unless what

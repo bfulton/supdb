@@ -761,7 +761,7 @@ pub(super) fn put_back(
 fn remove_empty(dir: &Path) -> Result<()> {
     match vault::remove_dir(dir) {
         Ok(()) => dir.parent().map_or(Ok(()), vault::sync_dir),
-        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        Err(_) if !vault::names(dir)?.is_empty() => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -1324,7 +1324,7 @@ pub(super) fn manifest_image(
             if let Some(places) = &places {
                 out.extend_from_slice(places);
             }
-            v.seal_manifest(seq, &out, &files, needs_log)
+            v.seal_manifest(seq, &out, &files, covered_seq)
         }
         // A store kept in one file: its own format version, and behind
         // the manifest the place of each segment it names and of the
@@ -1362,11 +1362,11 @@ pub(super) fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
     match v {}
     #[cfg(feature = "cipher")]
     return {
-        let (plain, files, log_link) = v.open_manifest(buf)?;
+        let (plain, files, place) = v.open_manifest(buf)?;
         manifest_of_version_1(dir, &plain)?;
         let mut m = manifest_parse(&plain)?;
         v.adopt_all(&Db::with_ords(&m.names), files)?;
-        m.log_link = log_link;
+        m.place = place;
         Ok(m)
     };
 }
@@ -1473,10 +1473,10 @@ pub(super) fn manifest_make_slots(dir: &Path, fail: bool, settle: bool) -> Resul
 /// What a manifest names: its publish sequence, the WAL sequence it
 /// covers, and the live segments.
 pub(super) struct Manifest {
-    /// Under a cipher, the oldest log file the slot needs and that file's
-    /// link to the history before it, where the slot says
-    /// (`vault::Vault::seal_manifest`): what the open holds the file to.
-    pub(super) log_link: Option<(u64, vault::Link)>,
+    /// Under a cipher, where in the log what the slot covers ends, where
+    /// the slot says (`vault::Vault::seal_manifest`): the open reads the
+    /// log from there.
+    pub(super) place: Option<vault::Place>,
     /// The layout the slot was read in, its magic's version byte: 3 or 4.
     /// A test's: the open asks the store's format, not the slot's layout.
     #[cfg(test)]
@@ -1634,7 +1634,7 @@ pub(super) fn manifest_parse(buf: &[u8]) -> Result<Manifest> {
         Vec::new()
     };
     Ok(Manifest {
-        log_link: None,
+        place: None,
         #[cfg(test)]
         version,
         slot: 0,

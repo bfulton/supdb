@@ -327,9 +327,9 @@ fn a_recycled_file_is_headed_before_it_is_named() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// An open under a cipher cuts the frames it holds back to their last
-/// whole batch (`wal_whole_end`), a pass of checksums over every one of
-/// them, only where a record may stand past where the log's records
+/// An open of v0.1.0's sealed log cuts the frames it holds back to their
+/// last whole batch (`wal_whole_end`), a pass of checksums over every one
+/// of them, only where a record may stand past where the log's records
 /// stopped: none over a log that ends where its records do, as a
 /// killed store's does, and one over a log with a record changed
 /// behind others.
@@ -358,6 +358,7 @@ fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
         to
     };
     let _ = std::fs::remove_dir_all(&dir);
+    vault::OLD_FORM.with(|o| o.set(true));
     let mut db = Db::create(&dir, opts()).unwrap();
     for i in 0..60u32 {
         db.put(format!("key-{i:04}").as_bytes(), &[i as u8; 300]);
@@ -435,6 +436,7 @@ fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
         opened.as_ref().map(|_| ()).map_err(|e| e.to_string())
     );
     drop(opened);
+    vault::OLD_FORM.with(|o| o.set(false));
     for d in [&dir, &whole, &changed] {
         let _ = std::fs::remove_dir_all(d);
     }
@@ -492,6 +494,7 @@ fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
         from,
         from,
         true,
+        None,
         None,
         &mut None,
         |kind, _, k, v| {

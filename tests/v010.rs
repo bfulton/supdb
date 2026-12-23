@@ -231,11 +231,9 @@ fn opened_holds(db: &Db, e: &Expected, name: &str) -> Values {
 }
 
 /// A hole at the first record of a v0.1.0 store's log under a cipher,
-/// whose header holds no link: the look past it asks no next file's link
-/// to end it (`Wal::link_after`) -- the walk kept no record, and the file
-/// hands on no link of its own -- and takes the record behind it, whose
-/// batch begins at the sequence the manifest covers up to. The store holds
-/// what it held.
+/// whose header holds no link, under a slot that says no place: the walk
+/// looks past it and takes the record behind it, whose batch begins at the
+/// sequence the manifest covers up to. The store holds what it held.
 #[cfg(all(target_os = "linux", feature = "cipher"))]
 #[test]
 fn a_look_past_a_hole_at_a_v010_logs_first_record_takes_the_record_behind_it() {
