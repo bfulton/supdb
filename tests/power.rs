@@ -244,6 +244,74 @@ fn a_name_no_barrier_covered_is_lost() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A directory synced, renamed, and its parent synced behind the rename
+/// keeps the files its own sync covered, of it and of a directory below
+/// it; with the parent not synced the old name stands, as it was.
+#[test]
+fn a_directory_renamed_keeps_what_its_sync_covered() {
+    let d = scratch("cut-layer-dir-rename");
+    let s = cutfs::watch(&[&d]);
+    let make = |at: &str| {
+        std::fs::create_dir_all(d.join(at).join("sub")).unwrap();
+        for f in [d.join(at).join("f"), d.join(at).join("sub/g")] {
+            std::fs::write(&f, b"kept").unwrap();
+            std::fs::File::open(&f).unwrap().sync_all().unwrap();
+        }
+        sync_dir(&d.join(at).join("sub"));
+        sync_dir(&d.join(at));
+        sync_dir(&d);
+    };
+    make("a");
+    std::fs::rename(d.join("a"), d.join("b")).unwrap();
+    s.restore(Mode::Drop);
+    assert_eq!(names(&d), vec!["a"], "no barrier behind the rename");
+    assert_eq!(std::fs::read(d.join("a/f")).unwrap(), b"kept");
+    std::fs::rename(d.join("a"), d.join("b")).unwrap();
+    std::fs::write(d.join("b/late"), b"lost").unwrap();
+    sync_dir(&d);
+    s.restore(Mode::Drop);
+    assert_eq!(names(&d), vec!["b"], "a barrier behind the rename");
+    assert_eq!(names(&d.join("b")), vec!["f", "sub"]);
+    assert_eq!(std::fs::read(d.join("b/f")).unwrap(), b"kept");
+    assert_eq!(std::fs::read(d.join("b/sub/g")).unwrap(), b"kept");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A rule's failure of a call that changes names is that call's answer,
+/// and the change is not made.
+#[test]
+fn a_change_of_names_the_layer_fails_is_not_made() {
+    let d = scratch("cut-layer-name-fault");
+    std::fs::write(d.join("a"), b"a").unwrap();
+    let s = cutfs::watch(&[&d]);
+    let at = |n: &str| d.join(n);
+    type Call<'a> = (&'a str, Box<dyn Fn() -> std::io::Result<()> + 'a>);
+    let calls: [Call<'_>; 5] = [
+        ("rename", Box::new(|| std::fs::rename(at("a"), at("b")))),
+        ("unlink", Box::new(|| std::fs::remove_file(at("a")))),
+        ("link", Box::new(|| std::fs::hard_link(at("a"), at("b")))),
+        ("mkdir", Box::new(|| std::fs::create_dir(at("b")))),
+        (
+            "create",
+            Box::new(|| std::fs::File::create(at("b")).map(drop)),
+        ),
+    ];
+    for (what, call) in &calls {
+        let faults = s.faults();
+        let named = what.to_string();
+        s.fault(Box::new(move |w, _| (w == named).then_some(libc::EIO)));
+        let e = call().err().and_then(|e| e.raw_os_error());
+        assert_eq!(e, Some(libc::EIO), "{what}");
+        assert_eq!(s.faults(), faults + 1, "{what}: one failure");
+        assert_eq!(names(&d), vec!["a"], "{what} was made");
+    }
+    sync_dir(&d);
+    s.check_names();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The layer keeps each directory's names from the calls it binds and
 /// holds them to the directory at each directory sync and each cut: a name
 /// changed by a call it does not bind (`renameat2`, made as a raw system
@@ -515,6 +583,63 @@ fn a_tear_keeps_sectors_of_each_side_and_nothing_else() {
         f.sync_all().unwrap();
     }
     assert!(seen_new && seen_old, "the tears kept both sides");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A sector written twice since its sync is laid in some tear as the first
+/// write left it, and a file unlinked or renamed over with no barrier
+/// behind it as it stood when its name went.
+#[test]
+fn a_tear_lays_a_sectors_middle_state_and_a_gone_files_bytes() {
+    use std::os::unix::fs::FileExt;
+    let d = scratch("cut-layer-middle");
+    let s = cutfs::watch(&[&d]);
+    let (mut middle, mut unlinked, mut over) = (false, false, false);
+    for seed in 0..64 {
+        for n in names(&d) {
+            std::fs::remove_file(d.join(n)).unwrap();
+        }
+        for n in ["f", "g", "h"] {
+            let f = std::fs::File::create(d.join(n)).unwrap();
+            f.write_all_at(&[1u8; 1024], 0).unwrap();
+            f.sync_all().unwrap();
+        }
+        sync_dir(&d);
+        let write = |n: &str, b: u8| {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(d.join(n))
+                .unwrap();
+            f.write_all_at(&[b; 1024], 0).unwrap();
+        };
+        write("f", 2);
+        write("f", 3);
+        write("g", 4);
+        std::fs::remove_file(d.join("g")).unwrap();
+        write("h", 5);
+        std::fs::write(d.join("tmp"), b"new").unwrap();
+        std::fs::rename(d.join("tmp"), d.join("h")).unwrap();
+        s.restore(Mode::Tear(seed * 2 + 1));
+        middle |= std::fs::read(d.join("f")).unwrap().contains(&2);
+        unlinked |= std::fs::read(d.join("g")).is_ok_and(|b| b.contains(&4));
+        over |= std::fs::read(d.join("h")).is_ok_and(|b| b.contains(&5));
+    }
+    assert!(middle, "no tear laid the first of two writes");
+    assert!(unlinked, "no tear laid what an unlinked file held");
+    assert!(over, "no tear laid what a file renamed over held");
+    // A sync covers the writes before it: none of their states is laid.
+    let f = std::fs::File::create(d.join("f")).unwrap();
+    f.write_all_at(&[6u8; 1024], 0).unwrap();
+    f.write_all_at(&[7u8; 1024], 0).unwrap();
+    f.sync_all().unwrap();
+    sync_dir(&d);
+    f.write_all_at(&[8u8; 1024], 0).unwrap();
+    s.cut_now();
+    drop(f);
+    s.restore(Mode::Tear(9));
+    let b = std::fs::read(d.join("f")).unwrap();
+    assert!(b.iter().all(|&x| x == 7 || x == 8), "{b:?}");
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
