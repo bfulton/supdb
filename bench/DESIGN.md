@@ -1020,7 +1020,9 @@ none of whose engine cells has a band is *not judged*, and `bench gate` exits
 pass killed under its bound fails whatever its cells read, but for a kill in the
 `memory` pass, which is named and fails nothing. So does a row that
 lacks an engine cell all ten hold, unless the change that takes it away names
-it in `gate::TAKEN_AWAY`.
+it in `gate::TAKEN_AWAY`. A memory cell is not missed where a kill of that
+arm's `memory` pass left none of them at the rung, nor one of the page cache
+where the row reads it of no arm.
 
 **The machine is judged first**, since a class does not pin the host a guest
 lands on. Three controls withhold a verdict, and none fails a row:
