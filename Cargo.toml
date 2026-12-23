@@ -18,7 +18,7 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-lz4_flex = { version = "0.11.7", default-features = false, features = ["std", "frame"] }
+lz4_flex = { version = "0.11.7", default-features = false, features = ["std"] }
 
 # Not merely unused on wasm -- unreachable there, by cfg rather than by hoping.
 #
