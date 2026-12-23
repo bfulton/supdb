@@ -3,11 +3,30 @@
 
 use super::*;
 
+/// The partition of `parts` table `t`, which stood at place `p`, is over:
+/// at that place still, or where its last key says; none where a merge or
+/// a promotion rewrote it, or it holds no key.
+fn place_of_table(parts: &[std::sync::Arc<Seg>], p: usize, t: &BlockTable) -> Option<usize> {
+    let is = |at: usize| parts.get(at).is_some_and(|s| s.blob.id() == t.blob);
+    if is(p) {
+        return Some(p);
+    }
+    if t.last_key.is_empty() {
+        return None;
+    }
+    let at = parts
+        .partition_point(|s| !s.below_lo(&t.last_key))
+        .checked_sub(1)?;
+    is(at).then_some(at)
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's: the blocks this thread's publishes of the forms asked for
     /// their mark.
     pub(super) static DIRTY_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's: the blocks this thread has made tables for.
+    pub(super) static BLOCKS_TABLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Reader {
@@ -828,6 +847,81 @@ impl Reader {
                 .fetch_add(1, AtomicOrdering::Relaxed);
         }
         true
+    }
+
+    /// A handle's tables carried to `st`, a state its snapshot stands in
+    /// (`Reader::snapshot_stands`): published since by a landing or a merge
+    /// and by no freeze, so a block over the same partition holds what it
+    /// held, its keys in a piece now or in fewer of them. Each table is
+    /// found its partition and the pieces over it, and nothing is made; one
+    /// whose partition was rewritten goes, with its forms. Dropped whole at
+    /// every publish instead, a handle's next scan made a table of every
+    /// block of each partition it reached, whatever the publish was of.
+    pub(super) fn carry_tables(&self, st: &State) {
+        let (parts, l0) = st.segs.split_at(st.parts);
+        let fs = self.fs();
+        // Where each table goes, with its pieces: `None` for one that goes.
+        let ctx = self.build_ctx();
+        let mut to = Vec::new();
+        for (p, cell) in fs.tables.borrow().iter().enumerate() {
+            if let Some(t) = cell.borrow().as_ref() {
+                let place = place_of_table(parts, p, t).and_then(|at| {
+                    // Not to be read, it is made again where a scan needs
+                    // it, and answers the failure there.
+                    let of = ctx.table_bounds(&parts[at], l0, st.pieces_met_at(at));
+                    of.ok().map(|(pieces, ranks)| (at, pieces, ranks))
+                });
+                to.push((p, place));
+            }
+        }
+        drop(ctx);
+        let snap = fs.scan_keys.borrow().as_ref().map(|(_, s)| s.clone());
+        let mut tables = fs.tables.borrow_mut();
+        let still = tables.len() == st.segs.len()
+            && to
+                .iter()
+                .all(|(p, t)| t.as_ref().is_some_and(|t| t.0 == *p));
+        let held: Vec<_> = to
+            .iter()
+            .map(|(p, _)| tables[*p].borrow_mut().take().expect("read above"))
+            .collect();
+        if tables.len() != st.segs.len() {
+            *tables = Db::tables_for(st.segs.len());
+        }
+        let mut now = std::collections::HashMap::new();
+        for (mut t, (p, place)) in held.into_iter().zip(to) {
+            let Some((at, pieces, ranks)) = place else {
+                continue;
+            };
+            now.insert(p as u32, at as u32);
+            t.pieces = pieces;
+            t.piece_ranks = ranks;
+            t.unbuildable.clear();
+            t.layout = st.layout.get(at).copied().unwrap_or(t.blob);
+            if let Some(snap) = &snap {
+                t.unbase(&parts[at], snap);
+            }
+            *tables[at].borrow_mut() = Some(t);
+        }
+        if still {
+            return;
+        }
+        // The list of forms names each by its partition's place, and the
+        // bytes counted are those of the forms that stand.
+        let mut bytes = 0;
+        let mut built = fs.built.borrow_mut();
+        let mut kept = Vec::with_capacity(built.len());
+        for &(p, b) in built.iter() {
+            let Some(&at) = now.get(&p) else { continue };
+            if let Some(t) = tables[at as usize].borrow_mut().as_mut() {
+                t.listed[b as usize] = kept.len() as u32;
+                bytes += t.slots[b as usize].as_ref().map_or(0, |f| self.fbytes(f));
+            }
+            kept.push((at, b));
+        }
+        *built = kept;
+        self.note_freed(fs.cache_bytes.get().saturating_sub(bytes));
+        self.set_cache_bytes(bytes);
     }
 
     /// A refusal of `rebase_tables`, counted by where it was made
@@ -5311,6 +5405,8 @@ impl Reader {
         // since, and so did the forms it published.
         self.fs().cache_used.set(true);
         let nblocks = seg.blocks();
+        #[cfg(test)]
+        BLOCKS_TABLED.with(|n| n.set(n.get() + nblocks as u64));
         let ctx = self.build_ctx();
         let met: Vec<usize> = match self.state().place_of(seg) {
             Some(at) => self.state().pieces_met_at(at).collect(),
