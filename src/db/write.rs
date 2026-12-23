@@ -922,18 +922,22 @@ impl Db {
     /// Where runs of ordered ingest stand, or ranges a run's piece holds,
     /// the open takes them into pieces, writes their ranges and removes
     /// their files as it walks the log (`fill_runs`), before the replay
-    /// that holds the page headers to where the history ends
-    /// (`Wal::named_past`). So the same walk is made first here touching
-    /// nothing: the runs by their starts and lengths, read as they stand,
-    /// the covered ones passed over, and the log's frames to the first
-    /// that fails; and the open refuses here, the directory as found, where
-    /// a header names a commit past where that walk ends. Nothing to do
-    /// where no run or range stands, or no header names past the slot; and
-    /// a temp name that holds nothing is no run but the file made ahead of
-    /// the next one (`Options::run_spare`), which the open leaves as found
-    /// until it has taken the store. A store that never took a run has one
-    /// from its first open, and a walk made for it read the whole log
-    /// twice at every open after a crash. Answers whether the walk was
+    /// that refuses what the log cannot follow. So the same walk is made
+    /// first here touching nothing: the runs by their starts and lengths,
+    /// read as they stand, the covered ones passed over, and the log's
+    /// frames to the first that fails; and the open refuses here, the
+    /// directory as found, what the replay would refuse: frames that say
+    /// everything before them was synced and begin past where a damaged
+    /// run ends, or a page header that names a commit past where the walk
+    /// does (`Wal::named_past`). The same where the open has something
+    /// else to remove or to write (`acts`). Nothing to do where neither is
+    /// so; and a temp name that holds nothing is no run but the file made
+    /// ahead of the next one (`Options::run_spare`), which the open leaves
+    /// as found until it has taken the store. A store that never took a run
+    /// has one from its first open, and a walk made for it read the whole
+    /// log twice at every open after a crash. `replays` takes the files the
+    /// walk finds the replay will apply frames of, which the open syncs
+    /// before it acts (`Wal::sync_replayed`). Answers whether the walk was
     /// made (`SealWaits::log_dry_walks`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn log_named_past_runs(
@@ -960,15 +964,6 @@ impl Db {
         let mut named = 0u64;
         for &id in &chain {
             named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
-        }
-        // With no header past the slot, nothing to refuse for a header;
-        // and nothing for two histories in the clear, where the replay
-        // asks no record of it (`Wal::overlap`). But where the open has
-        // something to remove or to write (`acts`), the walk is made for
-        // what it finds the replay will apply (`replays`), which is synced
-        // before that (`Wal::sync_replayed`).
-        if named <= sealed && !sealed_floor && !acts {
-            return Ok(false);
         }
         let mut covs: Vec<(u64, u64)> = listed
             .iter()
