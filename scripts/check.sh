@@ -102,9 +102,11 @@
 #            the envelope the Rust tests hold the writer to, and the browser
 #            reader held to the segments of tests/data/v4
 #   ships    what ships is tested: ships/, a crate of its own that links the
-#            library as a dependant does -- its default features, none of
-#            the tests' seams, which the engine's own targets all link
-#            through its self dev-dependency -- held to that by the feature
+#            library as a dependant does -- its default features, the
+#            release profile with its assertions and overflow checks off,
+#            and none of the tests' seams, which the engine's own targets
+#            all link through its self dev-dependency -- held to the last
+#            by the feature
 #            graph (`cargo tree`, red on the graph with `testing` asked
 #            for), and a workload through the public API alone, batches
 #            committed and rolled back, read through the writer, a handle
