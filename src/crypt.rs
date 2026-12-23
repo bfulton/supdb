@@ -1161,6 +1161,13 @@ thread_local! {
     static KEPT_MADE: Cell<u64> = const { Cell::new(0) };
 }
 
+// For the tests: the page a bound counts by, the system's unless a test
+// says another.
+#[cfg(all(test, not(target_family = "wasm")))]
+thread_local! {
+    static COUNTED_PAGE: Cell<usize> = Cell::new(crate::bytes::os_page_size());
+}
+
 /// Reader ids, one per open.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1173,6 +1180,14 @@ pub struct ReadOptions {
     /// Past the bound, and at zero, a read decrypts what it touches each
     /// time and the reader's memory does not grow.
     ///
+    /// What is held is counted by the pages it takes and not by its bytes:
+    /// a page counts whole from the first chunk that writes to it, so that
+    /// chunks kept apart, of which each may lie on two pages, hold no more
+    /// memory than this. A bound below a page keeps nothing of an object
+    /// that is longer. A range that does not fit whole in the room left is
+    /// read and none of it kept, so that one long read does not spend the
+    /// room on its first part.
+    ///
     /// Without a bound, the default, a reader comes to hold as much
     /// plaintext as its reads have touched, up to the whole object, until
     /// it is dropped. Nothing is kept on a wasm target, whatever this says.
@@ -1181,9 +1196,9 @@ pub struct ReadOptions {
     /// range in one call (`MADV_POPULATE_WRITE`, Linux) before its chunks
     /// are decrypted into them, where each chunk's first write would
     /// otherwise fault its page in alone. Only a range of several chunks is
-    /// asked for, and no more of it than the reader has room to keep, so a
-    /// read of one chunk and a reader at its bound take no page they will
-    /// not write.
+    /// asked for, and only one the reader has room to keep, so a read of
+    /// one chunk and a reader at its bound take no page they will not
+    /// write.
     pub keep_bytes: u64,
 }
 
@@ -1225,9 +1240,11 @@ const UNKNOWN: u64 = u64::MAX;
 struct Kept {
     map: memmap2::MmapRaw,
     state: Box<[std::sync::atomic::AtomicU8]>,
-    /// Plaintext bytes held, and the most that may be.
+    /// Plaintext bytes held.
     bytes: AtomicU64,
-    limit: u64,
+    /// What bounds them; `None` for a reader without a bound, which counts
+    /// no page.
+    bound: Option<Bound>,
     /// Chunks `READY`, and whether that is all of them.
     ready: AtomicU64,
     whole: std::sync::atomic::AtomicBool,
@@ -1249,6 +1266,96 @@ struct Kept {
     no_look: std::sync::atomic::AtomicBool,
 }
 
+/// The memory a bounded reader's kept chunks take, by the page.
+#[cfg(not(target_family = "wasm"))]
+struct Bound {
+    /// The most it may come to, and what it comes to.
+    limit: u64,
+    held: AtomicU64,
+    /// The object's length, and the bytes of a page.
+    len: u64,
+    page: u64,
+    /// How many of the chunks kept or being filled lie on each page. A
+    /// chunk is 496 bytes or more, so a page of 64 KiB holds 134 at most.
+    chunks: Box<[std::sync::atomic::AtomicU8]>,
+    /// Held to change the counts, so that a page is counted once and the
+    /// limit is met by no two claims together. A look takes no lock.
+    turn: std::sync::Mutex<()>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Bound {
+    fn new(limit: u64, len: u64) -> Bound {
+        #[cfg(test)]
+        let page = COUNTED_PAGE.with(|p| p.get()) as u64;
+        #[cfg(not(test))]
+        let page = crate::bytes::os_page_size() as u64;
+        Bound {
+            limit,
+            held: AtomicU64::new(0),
+            len,
+            page,
+            chunks: (0..len.div_ceil(page))
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
+            turn: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// The pages plaintext `from..to` lies on: each one's bytes inside the
+    /// object, and its count.
+    fn pages(
+        &self,
+        from: u64,
+        to: u64,
+    ) -> impl Iterator<Item = (u64, &std::sync::atomic::AtomicU8)> {
+        let (a, b) = (from / self.page, to.div_ceil(self.page));
+        (a..b).map(|p| {
+            let bytes = self.page.min(self.len - p * self.page);
+            (bytes, &self.chunks[p as usize])
+        })
+    }
+
+    /// Whether there is room for the pages of `from..to` that hold nothing
+    /// yet.
+    fn fits(&self, from: u64, to: u64) -> bool {
+        let room = self.limit.saturating_sub(self.held.load(Ordering::Relaxed));
+        let mut need = 0;
+        self.pages(from, to).all(|(bytes, chunks)| {
+            if chunks.load(Ordering::Relaxed) == 0 {
+                need += bytes;
+            }
+            need <= room
+        })
+    }
+
+    /// Room for the chunk at `from..to`, taken; false where there is none.
+    fn take(&self, from: u64, to: u64) -> bool {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.fits(from, to) {
+            return false;
+        }
+        debug_assert!(self.turn.try_lock().is_err(), "counted out of turn");
+        for (bytes, chunks) in self.pages(from, to) {
+            if chunks.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.held.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+        true
+    }
+
+    /// What `take` of the same chunk took, given back.
+    fn give(&self, from: u64, to: u64) {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(self.turn.try_lock().is_err(), "counted out of turn");
+        for (bytes, chunks) in self.pages(from, to) {
+            if chunks.fetch_sub(1, Ordering::Relaxed) == 1 {
+                self.held.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 impl Kept {
     fn new(hdr: &Header, opts: &ReadOptions) -> Option<Kept> {
@@ -1261,11 +1368,15 @@ impl Kept {
         // A mapping the kernel will not make, an object past what it will
         // promise, is a reader that keeps nothing and not one that fails.
         let map: memmap2::MmapRaw = memmap2::MmapOptions::new().len(len).map_anon().ok()?.into();
-        // Plaintext, which a core file is not to hold: asked, and not
-        // checked, as the pager's views are.
+        // No page larger than the system's: where the kernel gives
+        // anonymous memory in larger ones, a chunk of four kilobytes could
+        // hold two megabytes, and the bound would count neither. And
+        // plaintext, which a core file is not to hold. Asked, and not
+        // checked, as for the pager's views.
         #[cfg(target_os = "linux")]
         // SAFETY: advice over the whole of the mapping just made.
         unsafe {
+            libc::madvise(map.as_mut_ptr().cast(), len, libc::MADV_NOHUGEPAGE);
             libc::madvise(map.as_mut_ptr().cast(), len, libc::MADV_DONTDUMP);
         }
         Some(Kept {
@@ -1274,7 +1385,7 @@ impl Kept {
                 .map(|_| std::sync::atomic::AtomicU8::new(EMPTY))
                 .collect(),
             bytes: AtomicU64::new(0),
-            limit,
+            bound: (limit != u64::MAX).then(|| Bound::new(limit, hdr.plain_len)),
             ready: AtomicU64::new(0),
             whole: std::sync::atomic::AtomicBool::new(false),
             known: std::array::from_fn(|_| AtomicU64::new(UNKNOWN)),
@@ -1287,6 +1398,12 @@ impl Kept {
             #[cfg(test)]
             no_look: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Whether there is room to keep every chunk of plaintext `from..to`,
+    /// which begins and ends where chunks do.
+    fn fits(&self, from: u64, to: u64) -> bool {
+        self.bound.as_ref().is_none_or(|b| b.fits(from, to))
     }
 
     /// Whether every chunk from `first` to `last` is known kept, without a
@@ -1359,20 +1476,26 @@ impl Kept {
     }
 }
 
-/// A chunk being filled: back to `EMPTY`, with its bytes given back to the
-/// bound, unless the fill ends well. A cipher that panics must not leave a
+/// A chunk being filled: back to `EMPTY`, with what it took of the bound
+/// given back, unless the fill ends well. A cipher that panics must not leave a
 /// chunk every other thread waits on.
 #[cfg(not(target_family = "wasm"))]
 struct Filling<'a> {
     kept: &'a Kept,
     chunk: usize,
-    bytes: u64,
+    /// The chunk's plaintext, once there is room for it.
+    took: Option<(u64, u64)>,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl Drop for Filling<'_> {
     fn drop(&mut self) {
-        self.kept.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        if let Some((from, to)) = self.took {
+            self.kept.bytes.fetch_sub(to - from, Ordering::Relaxed);
+            if let Some(b) = &self.kept.bound {
+                b.give(from, to);
+            }
+        }
         self.kept.state[self.chunk].store(EMPTY, Ordering::Release);
     }
 }
@@ -1582,6 +1705,8 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
         };
         let state = &k.state[c as usize];
         let n = self.hdr.chunk_plain_len(c);
+        let from = self.hdr.plain_off(c);
+        let to = from + n as u64;
         loop {
             match state.load(Ordering::Acquire) {
                 READY => return Ok(true),
@@ -1592,7 +1717,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
                     let looks = !k.no_look.load(Ordering::Relaxed);
                     #[cfg(not(test))]
                     let looks = true;
-                    if looks && k.bytes.load(Ordering::Relaxed).saturating_add(n as u64) > k.limit {
+                    if looks && !k.fits(from, to) {
                         return Ok(false);
                     }
                     if state
@@ -1603,22 +1728,21 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
                     }
                     #[cfg(test)]
                     k.claims.fetch_add(1, Ordering::Relaxed);
-                    let filling = Filling {
+                    let mut filling = Filling {
                         kept: k,
                         chunk: c as usize,
-                        bytes: n as u64,
+                        took: None,
                     };
-                    if k.bytes.fetch_add(n as u64, Ordering::Relaxed) + n as u64 > k.limit {
+                    if k.bound.as_ref().is_some_and(|b| !b.take(from, to)) {
                         return Ok(false);
                     }
+                    k.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    filling.took = Some((from, to));
                     // SAFETY: this thread moved the chunk from `EMPTY` to
                     // `BUSY`, so no other writes it and none reads it until
                     // it is `READY`; its bytes are inside the mapping.
                     let dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            k.map.as_mut_ptr().add(self.hdr.plain_off(c) as usize),
-                            n,
-                        )
+                        std::slice::from_raw_parts_mut(k.map.as_mut_ptr().add(from as usize), n)
                     };
                     fill(dst)?;
                     std::mem::forget(filling);
@@ -1636,8 +1760,37 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
         }
     }
 
+    /// Whether the chunks from `first` to `last` are to be kept as they are
+    /// read: one, which `keep` holds to the bound, or a range there is room
+    /// for whole.
+    #[cfg(not(target_family = "wasm"))]
+    fn keeps(&self, first: u64, last: u64) -> bool {
+        first == last
+            || self.kept.as_ref().is_none_or(|k| {
+                let to = self.hdr.plain_off(last) + self.hdr.chunk_plain_len(last) as u64;
+                k.fits(self.hdr.plain_off(first), to)
+            })
+    }
+
+    /// Whether chunk `c` is kept already.
+    #[cfg(not(target_family = "wasm"))]
+    fn is_kept(&self, c: u64) -> Result<bool> {
+        let kept = self.kept.as_ref();
+        Ok(kept.is_some_and(|k| k.state[c as usize].load(Ordering::Acquire) == READY))
+    }
+
     #[cfg(target_family = "wasm")]
     fn keep(&self, _c: u64) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn keeps(&self, _first: u64, _last: u64) -> bool {
+        false
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn is_kept(&self, _c: u64) -> Result<bool> {
         Ok(false)
     }
 }
@@ -1674,12 +1827,13 @@ impl<B: Bytes, A: Aead> Bytes for Encrypted<B, A> {
             .filter(|&e| e <= self.hdr.plain_len)
             .ok_or_else(|| short(off, dst.len(), self.hdr.plain_len))?;
         let (mut at, mut done) = (off, 0usize);
+        let keeps = end <= at || self.keeps(self.per.of(at).0, self.per.of(end - 1).0);
         while at < end {
             let (c, lo) = self.per.of(at);
             let whole = self.hdr.chunk_plain_len(c);
             let n = (whole - lo).min(dst.len() - done);
             let part = &mut dst[done..done + n];
-            let r = match self.keep(c) {
+            let r = match if keeps { self.keep(c) } else { self.is_kept(c) } {
                 #[cfg(not(target_family = "wasm"))]
                 Ok(true) => {
                     let k = self.kept.as_ref().expect("a kept chunk");
@@ -1729,16 +1883,17 @@ impl<B: Bytes, A: Aead> Bytes for Encrypted<B, A> {
             if !(long && k.knows(first, last)) {
                 // The pages from the first chunk not yet kept to the
                 // range's end, in one call, once.
-                let mut fresh = long;
+                let (mut fits, mut fresh) = (false, long);
                 for c in first..=last {
                     #[cfg(test)]
                     k.walked.fetch_add(1, Ordering::Relaxed);
                     if k.state[c as usize].load(Ordering::Acquire) != READY {
+                        // None of a range there is no room for whole.
+                        if !std::mem::replace(&mut fits, true) && !self.keeps(c, last) {
+                            return None;
+                        }
                         if std::mem::take(&mut fresh) {
-                            // No further than the reader has room to keep.
-                            let from = self.hdr.plain_off(c);
-                            let room = k.limit.saturating_sub(k.bytes.load(Ordering::Relaxed));
-                            k.populate(from, end.min(from.saturating_add(room)));
+                            k.populate(self.hdr.plain_off(c), end);
                         }
                         if !self.keep(c).ok()? {
                             return None;
@@ -1855,9 +2010,14 @@ mod tests {
     /// two chunks with a little over.
     const KEEPS: [u64; 3] = [u64::MAX, 0, 2 * C as u64 + 108];
 
+    /// A reader whose bound counts bytes, as pages of one byte, so that a
+    /// bound of a few of these small chunks is one.
     fn open<B: Bytes>(src: B, key: u64, keep: u64) -> Result<Encrypted<B, Toy>> {
         let opts = ReadOptions { keep_bytes: keep };
-        Ok(Encrypted::open_with(src, Toy::new(key), &opts)?)
+        let page = COUNTED_PAGE.replace(1);
+        let opened = Encrypted::open_with(src, Toy::new(key), &opts);
+        COUNTED_PAGE.set(page);
+        Ok(opened?)
     }
 
     fn plain(n: usize) -> Vec<u8> {
@@ -2641,6 +2801,11 @@ mod tests {
         }));
         assert!(r.is_err(), "the cipher was to panic");
         assert_eq!(e.kept_bytes(), C as u64, "the chunk's room came back");
+        let held = |e: &Encrypted<SliceBytes, Toy>| {
+            let b = e.kept.as_ref().unwrap().bound.as_ref().unwrap();
+            b.held.load(Ordering::Relaxed)
+        };
+        assert_eq!(held(&e), C as u64, "and the bound's");
         e.aead.panic_at.store(u64::MAX, Ordering::Relaxed);
         assert_eq!(
             e.slice_at(600, 10).unwrap(),
@@ -2650,37 +2815,152 @@ mod tests {
         assert_eq!(e.kept_bytes(), 2 * C as u64);
     }
 
-    /// The pages asked for ahead of a long range are no more than the
-    /// reader may keep: a reader at its bound takes none it will not write.
-    /// And neither way of asking for pages changes an answer.
+    /// The kept mapping's pages the kernel holds now, in bytes.
+    #[cfg(target_os = "linux")]
+    fn resident(e: &Encrypted<SliceBytes, Toy>) -> u64 {
+        let k = e.kept.as_ref().unwrap();
+        let page = crate::bytes::os_page_size();
+        let mut vec = vec![0u8; k.map.len().div_ceil(page)];
+        // SAFETY: the mapping lives as long as the reader, and `vec` has a
+        // byte for each of its pages.
+        let rc = unsafe { libc::mincore(k.map.as_mut_ptr().cast(), k.map.len(), vec.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        (vec.iter().filter(|&&b| b & 1 != 0).count() * page) as u64
+    }
+
+    /// A long range is kept where there is room for the whole of it and
+    /// read without a page taken where there is not, lent or copied, so
+    /// that the room is the reads' that fit. Neither way of asking for
+    /// pages changes an answer.
     #[cfg(target_os = "linux")]
     #[test]
     fn pages_asked_for_ahead_stay_inside_the_bound() {
         let p = plain(1 << 20);
         let stored = envelope(&p, 12, 5, 11);
-        // Counted where they are asked for: what the kernel then holds may be
-        // more, since it may fault a larger folio in around a page.
-        let asked =
-            |e: &Encrypted<SliceBytes, Toy>| e.kept.as_ref().unwrap().asked.load(Ordering::Relaxed);
-        let bound = ReadOptions {
-            keep_bytes: 16 * 4080,
-        };
+        let page = crate::bytes::os_page_size() as u64;
+        let keep_bytes = 16 * page;
+        let bound = ReadOptions { keep_bytes };
         let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
-        assert!(
-            e.slice_at(0, p.len()).is_none(),
-            "the whole object is past the bound"
-        );
-        assert_eq!(e.kept_bytes(), 16 * 4080);
-        assert_eq!(asked(&e), 16 * 4080, "asked for what it may keep");
+        assert_eq!((e.kept_bytes(), resident(&e)), (4080, page), "the open's");
+        assert!(e.slice_at(0, p.len()).is_none(), "past the bound");
         assert_eq!(read_whole(&e).unwrap(), p);
-        assert_eq!(asked(&e), 16 * 4080, "a reader at its bound asks no more");
+        assert_eq!((e.kept_bytes(), resident(&e)), (4080, page), "none of it");
+        let n = keep_bytes as usize - 4096;
+        assert_eq!(e.slice_at(100, n).unwrap(), &p[100..100 + n], "that fits");
+        assert!(resident(&e) <= keep_bytes, "{} resident", resident(&e));
+        let kept = e.kept_bytes() / 4080;
+        let before = e.aead.decrypts.load(Ordering::Relaxed);
+        assert_eq!(read_whole(&e).unwrap(), p, "what is kept, and the rest");
+        let decrypted = e.aead.decrypts.load(Ordering::Relaxed) - before;
+        assert_eq!(decrypted, (1u64 << 20).div_ceil(4080) - kept);
 
         let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &ReadOptions::default())
             .unwrap();
         assert_eq!(e.slice_at(4096, 300_000).unwrap(), &p[4096..304_096]);
-        assert!(asked(&e) >= 300_000, "a long range is asked for whole");
+        // Counted where it is asked for: the kernel holds a page the same
+        // whether it was asked for or faulted in by the chunk's own write.
+        let asked = e.kept.as_ref().unwrap().asked.load(Ordering::Relaxed);
+        assert!(asked >= 300_000, "a long range is asked for whole");
         assert_eq!(e.slice_at(0, p.len()).unwrap(), &p[..]);
         assert_eq!(e.kept_bytes(), p.len() as u64);
+    }
+
+    /// Chunks kept apart lie on two pages each, and the bound counts both,
+    /// once: what the kernel holds is what is counted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bound_is_of_the_pages_kept_chunks_lie_on() {
+        let p = plain(1 << 20);
+        let stored = envelope(&p, 12, 5, 11);
+        let keep_bytes = 9 * crate::bytes::os_page_size() as u64;
+        let bound = ReadOptions { keep_bytes };
+        let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
+        let held = || {
+            let b = e.kept.as_ref().unwrap().bound.as_ref().unwrap();
+            b.held.load(Ordering::Relaxed)
+        };
+        for c in (20..240).step_by(20) {
+            let at = c * 4080 + 7;
+            assert!(e.slice_at(at as u64, 9).is_none_or(|b| b == &p[at..at + 9]));
+            assert_eq!(held(), resident(&e), "after chunk {c}");
+        }
+        assert_eq!(held(), keep_bytes, "the bound is reached, and not passed");
+        // The chunk beside a kept one lies on a page already counted and on
+        // one more, which there is no room for.
+        assert!(e.slice_at(21 * 4080, 9).is_none());
+        assert_eq!(held(), resident(&e));
+    }
+
+    /// A chunk given back takes with it the pages it alone lay on: a page a
+    /// kept chunk lies on beside it stays counted.
+    #[test]
+    fn a_chunk_given_back_leaves_its_neighbours_page_counted() {
+        let p = plain(20 * C);
+        let stored = envelope(&p, 9, 5, 11);
+        let page = crate::bytes::os_page_size() as u64;
+        let bound = ReadOptions { keep_bytes: page };
+        let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
+        e.aead.panic_at.store(1, Ordering::Relaxed);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            e.slice_at(600, 10).is_some()
+        }));
+        assert!(r.is_err(), "the cipher was to panic");
+        let b = e.kept.as_ref().unwrap().bound.as_ref().unwrap();
+        assert_eq!(b.held.load(Ordering::Relaxed), page.min(p.len() as u64));
+        assert_eq!(e.kept_bytes(), C as u64);
+    }
+
+    /// Threads that keep chunks of one page and of pages beside it at once
+    /// count each page once and come no further than the bound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn threads_that_keep_together_count_each_page_once() {
+        let p = plain(1 << 20);
+        let stored = envelope(&p, 9, 5, 11);
+        let keep_bytes = 40 * crate::bytes::os_page_size() as u64;
+        for _ in 0..20 {
+            let bound = ReadOptions { keep_bytes };
+            let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for t in 0..8 {
+                    let (e, p, start) = (&e, &p, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        for c in (t..p.len() / C).step_by(8) {
+                            let mut one = [0u8];
+                            e.read_at((c * C) as u64, &mut one).unwrap();
+                            assert_eq!(one[0], p[c * C]);
+                        }
+                    });
+                }
+            });
+            let b = e.kept.as_ref().unwrap().bound.as_ref().unwrap();
+            assert_eq!(b.held.load(Ordering::Relaxed), keep_bytes);
+            assert_eq!(resident(&e), keep_bytes);
+        }
+    }
+
+    /// The kept plaintext is in pages of the system's size, whatever the
+    /// kernel would give anonymous memory in, and in no core file.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn kept_plaintext_is_in_small_pages_and_no_core_file() {
+        let stored = envelope(&plain(1 << 20), 12, 5, 11);
+        let e = Encrypted::open(SliceBytes(&stored), Toy::new(11)).unwrap();
+        let at = e.kept.as_ref().unwrap().map.as_ptr() as usize;
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        let flags = smaps.lines().find_map(|line| {
+            let ends = line.split(' ').next().and_then(|r| r.split_once('-'));
+            let hex = |s| usize::from_str_radix(s, 16).ok();
+            if let Some((a, b)) = ends.and_then(|(a, b)| Some((hex(a)?, hex(b)?))) {
+                inside = a <= at && at < b;
+            }
+            line.strip_prefix("VmFlags:").filter(|_| inside)
+        });
+        let flags: Vec<&str> = flags.expect("the mapping").split_whitespace().collect();
+        assert!(flags.contains(&"nh") && flags.contains(&"dd"), "{flags:?}");
     }
 
     /// A long range lent once is known whole after, and asked for again it

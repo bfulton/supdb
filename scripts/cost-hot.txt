@@ -349,3 +349,8 @@ scan_at_probe::scans
 # where their slots lie.
 +land: supdb::blob::Blob::key_hash 0.0027
 +land: supdb::blob::Blob::slot_table 0.0025
+# Four instructions a scan where a read's buffer goes back to the thread out of
+# line (`Fetched::give_back`), which takes them out of every compressed read:
+# the compiler places the scan's loop anew. Reads, counts and scans together
+# cost less.
++work: supdb::db::Reader::scan 0.8425

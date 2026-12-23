@@ -21,7 +21,7 @@ esac
 t=${CARGO_TARGET_DIR:-$own}
 case $1 in
   metadata) printf '{"packages":[],"target_directory":"%s","version":1}\n' "$t" ;;
-  build)
+  build | rustc)
     [ "$name" = "$MISSING" ] && exit 0
     mkdir -p "$t/wasm32-unknown-unknown/release" || exit 1
     echo module > "$t/wasm32-unknown-unknown/release/$name.wasm"

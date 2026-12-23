@@ -1020,15 +1020,16 @@ impl MmapBytes {
         if end <= off {
             return Some((0, 0));
         }
-        let start = off / page * page;
-        let span = end - start;
-        let mut vec = vec![0u8; span.div_ceil(page)];
-        // SAFETY: the range lies inside this mapping, which lives for the
-        // call, and `vec` has a byte for every page of it.
+        let base = self.ptr as usize;
+        let (start, pages) = pages_over(base + off, base + end, page);
+        let mut vec = vec![0u8; pages];
+        // SAFETY: whole pages this mapping lies on, which it holds from
+        // their starts and which live for the call, and `vec` has a byte
+        // for each. The kernel reads no byte of them.
         let rc = unsafe {
             libc::mincore(
-                self.ptr.add(start).cast_mut().cast(),
-                span,
+                start as *mut libc::c_void,
+                pages * page,
                 vec.as_mut_ptr().cast(),
             )
         };
@@ -1056,6 +1057,15 @@ pub fn os_page_size() -> usize {
 fn pages_inside(start: usize, end: usize, page: usize) -> Option<(usize, usize)> {
     let (a, b) = (start.checked_next_multiple_of(page)?, end / page * page);
     (a < b).then_some((a, b))
+}
+
+/// The pages of `page` bytes that hold the addresses `start..end`: the
+/// address the first begins at, which `pages_inside` says is not always
+/// where a mapping's bytes do, and how many there are.
+#[cfg(not(target_family = "wasm"))]
+fn pages_over(start: usize, end: usize, page: usize) -> (usize, usize) {
+    let a = start / page * page;
+    (a, (end - a).div_ceil(page))
 }
 
 /// Whether this process's page tables map each page from the one holding
@@ -1392,6 +1402,25 @@ mod tests {
             assert_eq!(got, want, "{len} bytes at {off}");
         }
         assert_eq!(pages_inside(usize::MAX - 5, usize::MAX, P), None);
+    }
+
+    /// The pages a range lies on begin where the address's page does,
+    /// wherever in a page the mapping's bytes begin: `mincore` refuses an
+    /// address inside one.
+    #[cfg(unix)]
+    #[test]
+    fn the_pages_a_range_lies_on_begin_at_a_pages_address() {
+        const P: usize = 16 << 10;
+        let at = 7 * P;
+        for (start, end, want) in [
+            (at, at + 1, (at, 1)),
+            (at + 4096, at + P, (at, 1)),
+            (at + 4096, at + P + 1, (at, 2)),
+            (at + P - 1, at + 3 * P, (at, 3)),
+            (at + P, at + 3 * P, (at + P, 2)),
+        ] {
+            assert_eq!(pages_over(start, end, P), want, "{start}..{end}");
+        }
     }
 
     /// Every page a byte of the range lies in counts, from the first one's

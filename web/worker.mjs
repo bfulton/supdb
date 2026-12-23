@@ -22,9 +22,9 @@ let handle = null;
 let cache = null;
 
 // The body of `url`, whole. An answer that is no success is the server's
-// words about the request, and never the object's bytes.
-async function fetchWhole(url) {
-  const res = await fetch(url);
+// words about the request, and never the object's bytes. `init` is `fetch`'s.
+async function fetchWhole(url, init) {
+  const res = await fetch(url, init);
   if (!res.ok) throw new Error(`supdb: ${url} answered ${res.status}`);
   return res.arrayBuffer();
 }
@@ -56,8 +56,11 @@ function inTurn(f) {
 // reads the object's plaintext, decrypted where it is fetched. `context`, a
 // string or bytes, is the name the writer bound the object to, where it
 // bound one (`encrypt_for`). `versions` is `httpRangeFetcher`'s.
-async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, probeBytes, directory, key, context, versions }) {
-  const wasmBytes = await fetchWhole(wasmUrl);
+// `integrity`, a Subresource Integrity string ("sha384-..."), is what the
+// module at `wasmUrl` must hash to: the platform refuses another's bytes
+// before any of them is compiled.
+async function open({ wasmUrl, indexUrl, name, source, budgetBytes, pageSize, probeBytes, directory, key, context, versions, integrity }) {
+  const wasmBytes = await fetchWhole(wasmUrl, integrity == null ? undefined : { integrity });
   const k = key == null ? null : key instanceof CryptoKey ? key : await importKey(key);
   const sealed = { context };
   const ranged = () => {
