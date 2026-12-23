@@ -7769,12 +7769,6 @@ pub(crate) fn hold(dir: impl AsRef<Path>) -> Option<pager::Hold> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A name past what a directory takes stands there under its kind,
-    /// id and sequence and a hash of the whole; a name within it stands
-    /// as it is. Two long names of one segment are one name there exactly
-    /// where their hashes collide, which is made here by a hash that
-    /// answers every name alike, and never where the names' segments
-    /// differ.
     /// A file that may not be opened is refused in the system's own words:
     /// the words for a mapping (`unmapped`) are for the mapping's refusal.
     #[cfg(target_os = "linux")]
@@ -7801,6 +7795,12 @@ pub(crate) mod tests {
         assert!(!e.to_string().contains(MAPS), "{e}");
     }
 
+    /// A name past what a directory takes stands there under its kind,
+    /// id and sequence and a hash of the whole; a name within it stands
+    /// as it is. Two long names of one segment are one name there exactly
+    /// where their hashes collide, which is made here by a hash that
+    /// answers every name alike, and never where the names' segments
+    /// differ.
     #[test]
     fn a_long_name_stands_under_its_fields_and_a_hash_of_the_whole() {
         let short = "par-00000007-0000000000000042-6b30-6b31.sup";
