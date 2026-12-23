@@ -2053,6 +2053,40 @@ fn an_ask_for_a_range_lays_back_the_lost_pages_of_it_alone() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A file cut to nothing, by an open or by a call, holds none of the pages a
+/// failed sync lost: what is written over the place of one is the device's
+/// once synced.
+#[test]
+fn a_file_cut_to_nothing_holds_none_of_the_pages_a_failed_sync_lost() {
+    use std::os::unix::fs::FileExt;
+    for by_open in [false, true] {
+        let d = scratch(&format!("lost-emptied-{by_open}"));
+        std::fs::create_dir_all(&d).unwrap();
+        let s = cutfs::watch(&[&d]);
+        let p = d.join("file");
+        let f = std::fs::File::create(&p).unwrap();
+        sync_dir(&d);
+        f.write_all_at(&[4; 4096], 0).unwrap();
+        let mut armed = true;
+        s.fault(Box::new(move |w: &str, _: &Path| {
+            (w == "fdatasync" && std::mem::take(&mut armed)).then_some(libc::EIO)
+        }));
+        f.sync_data().expect_err("the device's error");
+        s.keep_pages();
+        match by_open {
+            true => drop(std::fs::File::create(&p).unwrap()),
+            false => f.set_len(0).unwrap(),
+        }
+        f.write_all_at(&[4; 4096], 0).unwrap();
+        f.sync_data().unwrap();
+        s.cut_now();
+        s.restore(Mode::Drop);
+        assert_eq!(std::fs::read(&p).unwrap(), [4; 4096], "{by_open}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// An open after a failed sync, with no reboot between, takes nothing as
 /// durable for having read it: what the page cache holds of the write the
 /// device refused reads back clean, an fdatasync answers `Ok` over it, and a

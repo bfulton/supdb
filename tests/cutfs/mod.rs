@@ -1808,9 +1808,13 @@ pub unsafe extern "C" fn pwritev(fd: c_int, iov: *const libc::iovec, n: c_int, a
 #[no_mangle]
 pub unsafe extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
     // SAFETY: as `fsync`.
-    ret_int(on_fd(fd, "ftruncate", || unsafe {
+    let r = ret_int(on_fd(fd, "ftruncate", || unsafe {
         libc::syscall(libc::SYS_ftruncate, fd, len)
-    }))
+    }));
+    if r == 0 && len == 0 {
+        emptied(fd);
+    }
+    r
 }
 
 /// # Safety
@@ -1920,7 +1924,26 @@ fn on_open(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_uint) -> c_i
         return real() as c_int;
     }
     let paths = enter(|| vec![resolve(dirfd, path)]).unwrap_or_default();
-    on_names("create", &paths, real) as c_int
+    let fd = on_names("create", &paths, real) as c_int;
+    if fd >= 0 && flags & libc::O_TRUNC != 0 {
+        emptied(fd);
+    }
+    fd
+}
+
+/// A file cut to nothing holds none of the pages a failed sync lost: what
+/// is written from there goes to blocks of its own, as ext4 has it.
+fn emptied(fd: c_int) {
+    if ACTIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    enter(|| {
+        let id = id_of_fd(fd)?;
+        for s in state().sessions.iter_mut().flatten() {
+            s.lossy.remove(&id);
+        }
+        Some(())
+    });
 }
 
 // libc's `open` is the layer's `open64`: the compiler refuses a definition
