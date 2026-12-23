@@ -1083,6 +1083,29 @@ pub fn is_run_file(d: &std::path::Path, name: &str) -> bool {
         && std::fs::metadata(d.join(name)).is_ok_and(|m| m.len() > 0)
 }
 
+/// The end of a forked child, by `_exit`: none of what the parent runs at its
+/// exit is run in its copy. The counts of a coverage build are written at an
+/// exit too, so the child writes its own first, and what it alone reaches
+/// reads as reached (`supdb_cover`, scripts/cover.sh).
+///
+/// # Safety
+/// The caller is a child this process forked, on the thread that forked it.
+#[cfg(unix)]
+#[allow(dead_code)] // of the binaries that fork alone
+pub unsafe fn leave_child(code: i32) -> ! {
+    #[cfg(supdb_cover)]
+    {
+        extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the profiler runtime's own call, of this process's counts.
+        let wrote = unsafe { __llvm_profile_write_file() };
+        assert_eq!(wrote, 0, "a forked child's counts were not written");
+    }
+    // SAFETY: the caller's.
+    unsafe { libc::_exit(code) }
+}
+
 /// A watchdog's exit: the message on the process's own stderr, past the
 /// harness's capture, then the exit. The harness captures what a test's
 /// threads print, a watchdog's thread among them, so a watchdog that

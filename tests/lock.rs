@@ -318,7 +318,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             let mut refused = |r: supdb::Result<()>| {
                 if !r.is_err_and(|e| e.to_string().contains("forked from")) {
                     // SAFETY: ends the child, with what it was at.
-                    unsafe { libc::_exit(step) };
+                    unsafe { common::leave_child(step) };
                 }
                 step += 1;
             };
@@ -338,7 +338,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             }
         }));
         // SAFETY: ends the child.
-        unsafe { libc::_exit(if ran.is_ok() { SAID } else { 99 }) };
+        unsafe { common::leave_child(if ran.is_ok() { SAID } else { 99 }) };
     }
     for i in 1..5 {
         batch(&mut db, i, b"parent").unwrap();
@@ -447,7 +447,7 @@ fn a_forked_child_opens_a_store_its_parent_has_closed() {
                 std::mem::forget(kept);
             }));
             // SAFETY: ends the child.
-            unsafe { libc::_exit(if ran.is_ok() { SAID } else { 99 }) };
+            unsafe { common::leave_child(if ran.is_ok() { SAID } else { 99 }) };
         }
         db.close().unwrap();
         go_w.write_all(&[1]).unwrap();
@@ -522,7 +522,7 @@ fn a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one() {
             assert!(e.is_err(), "the parent's handle read in the child");
         }));
         // SAFETY: as above.
-        unsafe { libc::_exit(if ran.is_ok() { SAID } else { 99 }) };
+        unsafe { common::leave_child(if ran.is_ok() { SAID } else { 99 }) };
     }
     whole(&r, 1);
     let mut status = 0;
@@ -578,7 +578,7 @@ fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
         let end = w.finish(1).is_err();
         // SAFETY: ends the child.
         unsafe {
-            libc::_exit(if put && end {
+            common::leave_child(if put && end {
                 SAID
             } else {
                 i32::from(!put) + 2 * i32::from(!end)
