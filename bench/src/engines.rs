@@ -13,30 +13,16 @@
 //!     defect the design document confesses to in its own LMDB adapter.
 //!   * **No allocation per value on the read path** where the API allows it.
 //!     That handicap was worth 2.3x on LMDB when it was removed.
-//!   * **Guarantees are matched, not merely recorded.** This rule used to read
-//!     "what each engine promises is recorded, not assumed", and recording is
-//!     not controlling. The features table below said for months that Supdb
-//!     does not commit durably and LMDB does; an early ordering compared their load
-//!     throughput anyway and reported Supdb 1.33x ahead. Measured with the two
-//!     committing on the same boundary, LMDB is about 19x faster. That is the
-//!     same defect as the first rule -- "committing once per operation is not
-//!     being compared, it is being handicapped" -- except that when the
-//!     handicap fell on the comparator it was called a defect and fixed, and
-//!     when it fell in Supdb's favour it was written into a table.
-//!
-//!     So every axis that can be equalized is, in the adapter, before a number
-//!     is reported: `supdb-durable` checkpoints on LMDB's commit boundary, and
-//!     `lmdb-nosync` gives up durability the way `supdb-ingest` does. The
-//!     checksum axis equalizes downward, since LMDB has none to turn on -- and
-//!     that one was costing Supdb 8.5% on every write number in the other
-//!     direction, unequalized for just as long.
-//!
-//!     One axis cannot be equalized: LMDB cannot stop being transactional.
-//!     That residual runs *against* LMDB -- it pays for atomic commit and
-//!     isolation that Supdb does not provide -- so a matched comparison Supdb
-//!     loses is a lower bound on the loss, and one it wins is not yet a win.
-//!     `ordering_of` enforces the matching and names the residual; the table
-//!     is a precondition now rather than a disclaimer.
+//!   * **Guarantees are matched, and a run refuses a group that is not.** Every
+//!     arm reports what it promises from the options it was opened with
+//!     (`Features`), and `check_matched` opens each arm of a group before a run
+//!     and fails it if two differ on durability, checksums, reading their own
+//!     writes, ordered scans or reopening, but for the gaps `ALLOWED_GAPS`
+//!     names by arm and axis. `supdb` and `lmdb` sync each commit;
+//!     `supdb-ingest` and `lmdb-nosync` do not. Checksums are matched downward,
+//!     since LMDB has none to turn on. `transactions` is reported and not
+//!     matched: a batch is atomic in every arm but FASTER's and those whose
+//!     handles write a key at a time.
 
 use std::path::{Path, PathBuf};
 
@@ -117,34 +103,6 @@ impl Features {
             "reopen_for_write" => self.reopen_for_write,
             other => unreachable!("`unmatched` names no axis {other:?}"),
         }
-    }
-
-    /// The asymmetry that cannot be equalized, and which way it leans.
-    ///
-    /// LMDB cannot stop being transactional, so a pair matched on everything
-    /// else still has one engine paying for atomic commit and isolation the
-    /// other does not provide. That is not a reason to refuse the comparison;
-    /// it is a reason to read it as a bound. `true` means *this* engine is the
-    /// one getting the free ride.
-    pub fn free_ride(&self, other: &Features) -> bool {
-        other.transactions && !self.transactions
-    }
-
-    /// How many of the six an engine provides. A throughput comparison
-    /// between engines with different scores is a comparison of promises as
-    /// much as of implementations.
-    pub fn score(&self) -> usize {
-        [
-            self.durable_commit,
-            self.transactions,
-            self.checksums,
-            self.reopen_for_write,
-            self.read_your_writes,
-            self.ordered_scan,
-        ]
-        .iter()
-        .filter(|b| **b)
-        .count()
     }
 }
 
@@ -878,7 +836,7 @@ pub struct Supdb {
     /// it, `supdb-ingest` included, which sat in the buffered row.
     durable: bool,
     /// Whether the sorted unsealed keys are the state's, built once and
-    /// carried forward, or each handle's own sorted afresh; `supdb-snap`.
+    /// carried forward, or each handle's own sorted afresh; `supdb-nosnap`.
     snap: bool,
     /// Whether a commit's maintenance stops after settling; `supdb-settle`.
     settle: bool,
@@ -3962,19 +3920,6 @@ impl Supdb {
             },
         )
     }
-
-    /// `sync` fsyncs and seals nothing; reads then answer from the
-    /// memtable, the unrouted tail and the partitions together.
-    pub fn create_nodrain(path: &Path) -> Res<Supdb> {
-        Supdb::with_policy(
-            path,
-            Policy {
-                drain: false,
-                ..Policy::default()
-            },
-        )
-    }
-
     /// `supdb` in every respect but the read advice, which is pinned to the
     /// kernel's plain readahead. The pair differs by one option and needs no
     /// matching.
@@ -4602,8 +4547,8 @@ impl Supdb {
             std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
         }
         // Checksums off in the segments, because LMDB has none and the axis
-        // is equalizable -- the same call `supdb-durable` makes, and the
-        // fairness gate refused to rank this arm until it was made here too.
+        // can be matched: `check_matched` refuses a group whose arms differ
+        // on it.
         let opts = supdb::Options {
             segment: supdb::SegmentOptions {
                 checksums: false,
@@ -6463,7 +6408,7 @@ impl Engine for Supdb {
             (true, true, true, _) => "supdb-noadvice",
             (true, true, false, true) => "supdb",
             (false, _, _, _) => "supdb-ingest",
-            (true, false, _, _) => "supdb-nodrain",
+            (true, false, _, _) => unreachable!("no arm partitions and does not drain"),
         }
     }
     fn features(&self) -> Features {
@@ -6473,8 +6418,7 @@ impl Engine for Supdb {
             // applies it whole or not at all; `Txn` stages, commits as one
             // batch, and aborts by dropping; and the engine is single-writer
             // with reads that borrow it, so nothing observes a batch
-            // half-applied. That is the axis LMDB held over every Supdb arm
-            // and the residual every matched comparison carried.
+            // half-applied.
             // But for the arm whose writes go a write at a time through a
             // handle, each visible as it is made: FASTER's one level.
             transactions: !self.ownhandle,
@@ -7343,12 +7287,8 @@ impl Engine for Supdb {
         if let Some(db) = self.db.as_mut() {
             // The default drains: commit AND seal AND partition, so the seal
             // cost lands in the load window and the read phase answers from
-            // routed segments. That was chosen so a supdb arm would not read
-            // half its keys out of a resident memtable while LMDB read a
-            // tree -- but RocksDB's sync is an fsync of its WAL and its
-            // reads go through its memtable and level 0, so against it the
-            // drain is a residual the engine pays alone. `supdb-nodrain`
-            // is the arm matched to that; both are measured.
+            // routed segments, as `Rocks::sync` flushes its memtables and
+            // waits out its compactions.
             // PROBE: with `SUPDB_SYNC_CENSUS` set, the census by owner and
             // the allocator's totals before the flush, after it, after a
             // settle and after the form files (`synccensus`); never set
@@ -8547,9 +8487,8 @@ pub struct Lmdb {
     txn: Option<heed::RoTxn<'static>>,
     /// MDB_NOSYNC: commit stops reaching the device.
     ///
-    /// The other half of matching guarantees. `supdb-durable` brings Supdb up
-    /// to LMDB's boundary; this brings LMDB down to Supdb's default, so the
-    /// pair can be compared at both levels of promise rather than at neither.
+    /// The buffered group's LMDB, beside `supdb-ingest`: commits that do not
+    /// reach the device, where `lmdb` and `supdb` sync each one.
     nosync: bool,
     /// MDB_NORDAHEAD: the map opened with the kernel's readahead off, so a
     /// point read past the page cache faults one page and not the
@@ -11495,6 +11434,30 @@ mod tests {
             "arms that are no shape of their own:\n{}",
             bad.join("\n")
         );
+    }
+
+    /// Every arm a comment of this file names is one the suite opens: the
+    /// comments are where a reader learns what is compared with what.
+    #[test]
+    fn a_comment_names_no_arm_that_is_not_there() {
+        let mut bad = Vec::new();
+        for (n, line) in include_str!("engines.rs").lines().enumerate() {
+            let Some((_, said)) = line.split_once("//") else {
+                continue;
+            };
+            for name in said.split('`').skip(1).step_by(2) {
+                let arm = ["supdb-", "lmdb-", "lmdb3-", "rocksdb-"]
+                    .iter()
+                    .any(|p| name.starts_with(p))
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                if arm && !name.ends_with('-') && guarantee(name).is_none() {
+                    bad.push(format!("{}: {name}", n + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "no arm of that name:\n{}", bad.join("\n"));
     }
 
     /// The check fails where two arms are one: `supdb` read twice.
