@@ -406,7 +406,7 @@ fn a_kept_list_keeps_no_end_from_the_census_or_the_ciphers_looks() {
 /// A cursor is an operation in progress: a read beside it ends inside it and
 /// lets none of the handle's lists go, though the store has moved on, the
 /// cursor walks to its end what it began over, and the lists go once it is
-/// done.
+/// done. So too where the read is of a later state than the cursor's.
 #[test]
 fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
     let dir = scratch("kept-cursor");
@@ -433,13 +433,17 @@ fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
     db.commit().unwrap();
     assert_eq!(values(&rd, &key(7)), [key(7)]);
     assert!(listed(), "a read inside the cursor leaves the list");
+    // And one over a later state, which the handle's caller moved to.
+    rd.snapshot();
+    assert_eq!(values(&rd, &key(2_999)), [&b"later"[..]], "premise: moved");
+    assert!(listed(), "a read inside it over a later state");
     while let Some((k, v)) = c.next_value().unwrap() {
         assert_eq!((k, v), (&key(n)[..], &key(n)[..]), "of the cursor's state");
         n += 1;
     }
     assert_eq!(n, 3_000);
     drop(c);
-    assert_eq!(values(&rd, &key(2_999)), [b"later"]);
+    assert_eq!(values(&rd, &key(2_999)), [&b"later"[..]]);
     assert!(!listed(), "the list of a sealed table");
     drop(rd);
     drop(db);
