@@ -15348,6 +15348,11 @@ fn faults_the_cache_makes_beside_a_writer_give_it_up_and_buy_no_form() {
         }
         let c = db.zpage_counts();
         if matches!(beside, Writes | WritesInside | ScansLittle) {
+            // The rent of faults the forms made goes with them, at the step
+            // that finds their room filling.
+            assert!(c.sel_excess_ns > 0, "{what}: rent was paid: {c:?}");
+            advance_tick(&db, std::time::Duration::from_millis(100));
+            assert_eq!(db.zpage_counts().sel_excess_ns, 0, "{what}: forgiven");
             assert!(db.upkeep_outran(), "{what}: given up in {turns}: {c:?}");
             assert_eq!((c.phase, c.sel_builds), (1, 0), "{what}: {c:?}");
             assert_eq!(db.stats().upkeep_abandons_unscanned, 1, "{what}");
