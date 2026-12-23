@@ -1993,6 +1993,23 @@ impl Reader {
         r
     }
 
+    /// Whether the page a cursor has just read is one to hand over: the
+    /// damage where a piece of a key section of the store has failed its
+    /// word, and the failure a file of a store under a cipher has met, as a
+    /// read's end asks for both (`end_slow`). A cursor hands its pages over
+    /// before its read ends.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn page_stands(&self) -> Result<()> {
+        if let Some(why) = self.shared.store_checks.damage() {
+            return Err(err(why));
+        }
+        match self.shared.pager.as_ref() {
+            Some(p) => p.check(),
+            None => Ok(()),
+        }
+    }
+
     /// `read_all` for a store under a cipher, from the census's test at the
     /// read's start on: the start's slow half, the read, and the end's slow
     /// half with the answer in hand, which replaces it with the failure a
