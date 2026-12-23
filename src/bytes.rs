@@ -180,6 +180,12 @@ pub trait Bytes {
     /// whole at every lookup, which for a source that decrypts what it is
     /// asked for is the section decrypted. `Blob` holds such a source's
     /// sections by offset and reads them through `flatindex::Pieces`.
+    ///
+    /// Each range is lent where its address and its offset agree modulo
+    /// eight, as they do in a mapping: a record's extents are read where
+    /// they lie, and a record lent anywhere else does not read. A source
+    /// that lends whole is held to that by the open, which copies a section
+    /// lent otherwise.
     fn piecewise(&self) -> bool {
         false
     }

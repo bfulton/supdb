@@ -2148,7 +2148,20 @@ impl<B: Bytes> Blob<B> {
             }
             Ok(n)
         });
-        read.unwrap_or(Ok(0)).map_err(crate::Error::from)
+        read.unwrap_or_else(|| self.no_record(rank))
+            .map_err(crate::Error::from)
+    }
+
+    /// What a read of `rank` answers where no record was read there: no
+    /// values past the last key, and damage at a key's rank, which has a
+    /// record in every section that is whole.
+    #[cold]
+    #[inline(never)]
+    fn no_record(&self, rank: usize) -> Result<u64> {
+        if rank < self.keys() {
+            return Err(corrupt("a key's record does not read"));
+        }
+        Ok(0)
     }
 
     /// `values_at` for a reader that does not hold its key section whole.
@@ -2167,7 +2180,7 @@ impl<B: Bytes> Blob<B> {
             }
             Ok(n)
         });
-        read.unwrap_or(Ok(0))
+        read.unwrap_or_else(|| self.no_record(rank))
     }
 
     // ------------------------------------------------------------ planning --
@@ -3193,6 +3206,7 @@ impl<B: Bytes> Blob<B> {
     ) -> Result<usize> {
         while seen < limit {
             let Some((k, exts, tail)) = self.exts_at_full(rank) else {
+                self.no_record(rank)?;
                 break;
             };
             let counts = !KEYS || holds_value(&exts);
@@ -3394,6 +3408,7 @@ impl<B: Bytes> Blob<B> {
                 Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank),
                 None => self.exts_at_full(rank),
             }) else {
+                self.no_record(rank)?;
                 break;
             };
             let counts = !KEYS || holds_value(&exts);
