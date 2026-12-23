@@ -351,6 +351,73 @@ fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The search past a walk's end hashes a bounded stretch for each place
+/// that looks like a marker, however far back the batch it names: a value
+/// packed with such places over megabytes of records costs the file's
+/// length and two strides a place, and a marker behind them, of a batch
+/// that long, is still found by its CRC. And a span's CRC taken from the
+/// prefixes is the span's.
+#[test]
+fn a_look_past_a_torn_run_hashes_a_bounded_stretch_a_place() {
+    let base = RunWalk::BASE;
+    let mut x = 7u64;
+    let mut buf: Vec<u8> = (0..base + (2 << 20))
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (x >> 56) as u8
+        })
+        .collect();
+    let end = buf.len();
+    // The places: a head, a tag, and a length that reaches to the start.
+    let mut places = 0u64;
+    let marker = |buf: &mut Vec<u8>, good: bool| {
+        let at = buf.len();
+        let len = at - base;
+        let mut m = [0u8; DIRECT_MARK_LEN];
+        m[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
+        m[12..16].copy_from_slice(&(len as u32).to_le_bytes());
+        m[20..24].copy_from_slice(&4321u32.to_le_bytes());
+        if good {
+            let crc = crate::block::crc32_resume(crc32(&buf[base..]), &m[12..24]);
+            m[8..12].copy_from_slice(&crc.to_le_bytes());
+        }
+        buf.extend_from_slice(&m);
+    };
+    while buf.len() < end + (64 << 10) {
+        marker(&mut buf, false);
+        places += 1;
+    }
+    let look = |buf: &[u8]| {
+        SPANS_HASHED.with(|n| n.set(0));
+        let named = RunWalk::named_from(buf, end, None);
+        (named, SPANS_HASHED.with(|n| n.get()))
+    };
+    let (named, hashed) = look(&buf);
+    assert_eq!(named, 0, "none of them holds");
+    let bound = buf.len() as u64 + places * 2 * PrefixSums::STRIDE as u64;
+    assert!(
+        places > 2_000 && hashed > 0 && hashed <= bound,
+        "{hashed} bytes hashed over {places} places in {}",
+        buf.len()
+    );
+    marker(&mut buf, true);
+    assert_eq!(look(&buf).0, base as u64 + 4321, "the good one behind them");
+
+    let mut sums = PrefixSums::new(&buf[..40_000]);
+    for (from, to) in [
+        (0, 0),
+        (0, 40_000),
+        (1, 8_193),
+        (1, 8_194),
+        (4_096, 12_289),
+        (4_095, 20_480),
+        (0, 8_193),
+        (12_288, 40_000),
+    ] {
+        assert_eq!(sums.span(from, to), crc32(&buf[from..to]), "{from}..{to}");
+    }
+}
+
 /// Records a sync wrote ahead of their marker are in that marker's
 /// CRC: the recovery walk hashes every record since the last marker,
 /// and a marker whose CRC left the synced records out would cut the

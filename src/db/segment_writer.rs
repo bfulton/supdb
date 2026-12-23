@@ -1427,13 +1427,17 @@ impl RunWalk {
     /// The furthest offset a marker standing whole in `buf` at or past
     /// `end` names as covered by a returned sync, zero for none: each
     /// place the marker's head and tag stand, held to the CRC of the
-    /// batch its length says lies before it and of its own words.
+    /// batch its length says lies before it and of its own words. A
+    /// caller's value may be packed with such places, each naming a batch
+    /// that reaches back to the file's start: a batch past two strides of
+    /// `PrefixSums` is hashed at its two ends and no further.
     pub(super) fn named_from(buf: &[u8], end: usize, seed: Option<u64>) -> u64 {
         let base = RunWalk::BASE;
         let start_crc = seed.map_or(0, seed_crc);
         let mut head = [0u8; 8];
         head[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
         let head = u64::from_le_bytes(head);
+        let mut sums = PrefixSums::new(&buf[base.min(buf.len())..]);
         let mut named = 0u64;
         let mut q = end;
         while q + DIRECT_MARK_LEN <= buf.len() {
@@ -1447,8 +1451,10 @@ impl RunWalk {
             let len = word(12) as usize;
             if len <= q - base
                 && word(8)
-                    == block::crc32_resume(crc32(&buf[q - len..q]), &buf[q + 12..q + 24])
-                        ^ start_crc
+                    == block::crc32_resume(
+                        sums.span(q - base - len, q - base),
+                        &buf[q + 12..q + 24],
+                    ) ^ start_crc
             {
                 named = named.max(base as u64 + word(20) as u64);
                 q += DIRECT_MARK_LEN;
@@ -1578,6 +1584,59 @@ impl RunWalk {
     }
 }
 
+/// The CRCs of a run's bytes from their start to each multiple of `STRIDE`,
+/// taken as far as they are asked for: what a span's CRC is worked out from
+/// at two strides of hashing, whatever its length (`RunWalk::named_from`).
+pub(super) struct PrefixSums<'a> {
+    pub(super) buf: &'a [u8],
+    pub(super) marks: Vec<u32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes `PrefixSums` hashed on this thread.
+    pub(super) static SPANS_HASHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> PrefixSums<'a> {
+    pub(super) const STRIDE: usize = 4096;
+
+    pub(super) fn new(buf: &'a [u8]) -> PrefixSums<'a> {
+        PrefixSums {
+            buf,
+            marks: vec![0],
+        }
+    }
+
+    /// `crc` gone on over the bytes `from..to`.
+    pub(super) fn hash(&self, crc: u32, from: usize, to: usize) -> u32 {
+        #[cfg(test)]
+        SPANS_HASHED.with(|n| n.set(n.get() + (to - from) as u64));
+        block::crc32_resume(crc, &self.buf[from..to])
+    }
+
+    /// The CRC of the bytes up to `at`.
+    pub(super) fn upto(&mut self, at: usize) -> u32 {
+        let mark = at / Self::STRIDE;
+        while self.marks.len() <= mark {
+            let from = (self.marks.len() - 1) * Self::STRIDE;
+            let crc = self.marks[self.marks.len() - 1];
+            self.marks.push(self.hash(crc, from, from + Self::STRIDE));
+        }
+        self.hash(self.marks[mark], mark * Self::STRIDE, at)
+    }
+
+    /// The CRC of the bytes `from..to`: hashed where they are few, and
+    /// otherwise the CRC up to `to` with the one up to `from` taken out.
+    pub(super) fn span(&mut self, from: usize, to: usize) -> u32 {
+        if to - from <= 2 * Self::STRIDE {
+            return self.hash(0, from, to);
+        }
+        let before = self.upto(from);
+        self.upto(to) ^ block::crc32_combine(before, 0, (to - from) as u64)
+    }
+}
+
 impl KeySource for RunWalk {
     fn len(&self) -> usize {
         self.offs.len()
@@ -1592,6 +1651,10 @@ impl KeySource for RunWalk {
     }
 }
 
+/// Writes one segment, keys in byte order, to a file no reader opens before
+/// `finish` has answered `Ok`. A call that failed is the writer's last but
+/// for a `sync` or a `finish`: a file a write failed on part way finishes as
+/// an error.
 pub struct SegmentWriter {
     pub(super) out: AlignedWriter,
     /// File offset the next write lands at. Data starts after the header
