@@ -103,6 +103,10 @@ impl Maint {
         let held: u64 = segs[..np].iter().map(|p| p.data).sum();
         let least = most.min(SEAL_CAP_FLOOR as u64);
         let small = (held / JOIN_PARTS).clamp(least / JOIN_SMALL, most / JOIN_SMALL);
+        let mut under = vec![false; np];
+        for s in &segs[np..] {
+            under[fences_met(&segs[..np], &s.lo, &s.hi)].fill(true);
+        }
         // Whether each may be joined, by what is in memory.
         let may: Vec<bool> = segs[..np]
             .iter()
@@ -111,9 +115,7 @@ impl Maint {
                 (i + 1 < np || last)
                     && (p.blob.keys() == 0 || p.data < small)
                     && !out.contains(&p.name)
-                    && !segs[np..]
-                        .iter()
-                        .any(|s| fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi))
+                    && !under[i]
             })
             .collect();
         // Each partition's file's bytes where it and a neighbour may be,

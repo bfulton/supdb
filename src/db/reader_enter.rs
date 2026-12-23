@@ -1676,15 +1676,19 @@ impl Reader {
     ) -> Vec<Fence> {
         let segs = self.segs();
         let l0 = &segs[segs.partition_point(|s| s.level > 0)..];
-        // The pieces aligned to each partition, and the partitions under
-        // the pieces aligned to none. Where `parts` are all of them, which
-        // tile the keys, such a piece is over one at least; of fewer, a
-        // piece aligned to one left out is over none.
-        let mut held = vec![0usize; parts.len()];
+        // The pieces aligned to each partition and the deletes they hold,
+        // and the partitions under the pieces aligned to none. Where
+        // `parts` are all of them, which tile the keys, such a piece is
+        // over one at least; of fewer, a piece aligned to one left out is
+        // over none.
+        let mut held = vec![(0usize, 0usize); parts.len()];
         let mut wide: Vec<std::ops::Range<usize>> = Vec::new();
         for s in l0 {
             match part_at(parts, &s.lo, &s.hi) {
-                Some(i) => held[i] += 1,
+                Some(i) => {
+                    held[i].0 += 1;
+                    held[i].1 += s.dels;
+                }
                 None => {
                     let under = fences_met(parts, &s.lo, &s.hi);
                     if under.is_empty() {
@@ -1702,18 +1706,13 @@ impl Reader {
         // such a key out, and the scans walk the store by merging until no
         // partition holds one.
         let mut due: Vec<bool> = if wide.is_empty() {
-            let trigger = |(p, n): (&std::sync::Arc<Seg>, &usize)| p.bare || *n >= threshold;
+            let trigger = |(p, &(n, dels)): (&std::sync::Arc<Seg>, &(usize, usize))| {
+                p.bare || n >= threshold || (dels > 0 && dead_due(dels, p.blob.keys()))
+            };
             parts.iter().zip(&held).map(trigger).collect()
         } else {
             vec![false; parts.len()]
         };
-        if wide.is_empty() && l0.iter().any(|s| s.bare) {
-            for (lo, hi) in self.dead_ranges() {
-                if let Some(i) = part_at(parts, &lo, &hi) {
-                    due[i] = true;
-                }
-            }
-        }
         for under in wide {
             due[under].fill(true);
         }
@@ -1723,20 +1722,6 @@ impl Reader {
             .filter(|(_, due)| *due)
             .map(|(p, _)| (p.lo.clone(), p.hi.clone()))
             .collect()
-    }
-
-    /// The ranges due by the deletes in their pieces (`dead_due`). Out of
-    /// line of the plan of a store whose pieces hold none.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn dead_ranges(&self) -> Vec<Fence> {
-        let mut out = Vec::new();
-        self.each_range(|p, _, dels| {
-            if dead_due(dels, p.blob.keys()) {
-                out.push((p.lo.clone(), p.hi.clone()));
-            }
-        });
-        out
     }
 
     /// Whether a range is so far behind its merges that a landing plans the
