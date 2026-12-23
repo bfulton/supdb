@@ -4813,11 +4813,7 @@ impl HelperFault {
     pub(super) fn before_wait(&self) {
         if self.hold_wait.load(AtomicOrdering::Acquire) {
             self.waiting.store(true, AtomicOrdering::Release);
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while self.hold_wait.load(AtomicOrdering::Acquire) {
-                assert!(std::time::Instant::now() < until, "a hold nobody lifted");
-                std::thread::yield_now();
-            }
+            Self::wait(&self.hold_wait, false);
             self.waiting.store(false, AtomicOrdering::Release);
         }
     }
@@ -4833,10 +4829,10 @@ impl HelperFault {
         self.ranges.load(AtomicOrdering::Acquire)
     }
 
-    /// Waits for `flag`, which a thread that runs sets.
-    fn wait(flag: &std::sync::atomic::AtomicBool) {
+    /// Waits for `flag` to be `on`, which a thread that runs makes it.
+    fn wait(flag: &std::sync::atomic::AtomicBool, on: bool) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !flag.load(AtomicOrdering::Acquire) {
+        while flag.load(AtomicOrdering::Acquire) != on {
             assert!(std::time::Instant::now() < until, "a seam nobody met");
             std::hint::spin_loop();
         }
@@ -4845,7 +4841,7 @@ impl HelperFault {
     /// The writer, its helper started and the row not handed over yet.
     pub(super) fn before_row(&self) {
         if self.hold_row.load(AtomicOrdering::Acquire) {
-            Self::wait(&self.looked);
+            Self::wait(&self.looked, true);
         }
     }
 
@@ -4859,7 +4855,7 @@ impl HelperFault {
         if self.hold_row.load(AtomicOrdering::Acquire) {
             self.looked.store(true, AtomicOrdering::Release);
             if found {
-                Self::wait(&self.handed);
+                Self::wait(&self.handed, true);
             }
         }
     }
