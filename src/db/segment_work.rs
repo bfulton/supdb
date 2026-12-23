@@ -1487,9 +1487,9 @@ pub(super) struct Maint {
     /// The form files have been retired at a retention's end, once or more
     /// (`Maint::z_prebuild_next`).
     pub(super) z_retired: bool,
-    /// The form files the store has asked the kernel for since a settle last
-    /// waited for them, by name (`Maint::z_asked_note`).
-    pub(super) z_asked: std::collections::HashSet<String>,
+    /// The store has asked the kernel for form files since a settle last
+    /// waited for them.
+    pub(super) z_ask_pending: bool,
     /// The block builds collected: their form files' and ordered indexes'
     /// bytes, and what their partitions would take in the stride form. What
     /// `Maint::z_block_no_smaller` reads.

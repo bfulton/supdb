@@ -12032,6 +12032,77 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
     }
 }
 
+/// The settle after an ask waits for the form files of the partitions
+/// standing then, and not for the ones the ask was for: a merge landed
+/// between the two leaves none of those, and the files built for its
+/// outputs, which a load has written back and dropped, are brought in with
+/// the settle and not by the first scans after it, a page at a time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_settle_brings_in_the_form_files_of_partitions_merged_since_the_ask() {
+    let what = "merged since the ask";
+    let (dir, mut db, mut model, inject, raw) = land_store_with("auto-join-merged", 50, |o| {
+        o.zpages_cover_resident = false;
+        o.zpages_suspect_at_crossing = false;
+        o.zpages_attach_eager = false;
+    });
+    inject.set_budget(raw * 3 / 2);
+    assert!(
+        tick_until(&db, 200, |c| c.prebuilt >= c.partitions),
+        "{what}: built ahead: {:?}",
+        db.zpage_counts()
+    );
+    inject.set_budget(raw * 2 / 3);
+    assert!(
+        tick_until(&db, 200, |c| c.ahead_swapped >= c.partitions),
+        "{what}: swapped: {:?}",
+        db.zpage_counts()
+    );
+    let asked = form_files(&dir);
+    // A value more for every key: every partition rewritten.
+    let mut rng = Rng(0x4AA);
+    let keys: Vec<Vec<u8>> = model.keys().cloned().collect();
+    for k in &keys {
+        let v = suite_value(&mut rng);
+        db.append(k, &v);
+        model.get_mut(k).unwrap().push(v);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let covered = || {
+        let c = db.zpage_counts();
+        let files = form_files(&dir);
+        files.len() as u64 == c.partitions
+            && files
+                .iter()
+                .all(|f| f.extension().is_some_and(|e| e == "zpg") && !asked.contains(f))
+    };
+    assert!(
+        tick_until(&db, 400, |_| covered()),
+        "{what}: every partition a new one, its file built: {:?}",
+        db.zpage_counts()
+    );
+    for f in form_files(&dir) {
+        evict(&f);
+    }
+    let (size, out) = resident_under(&dir, "zpg-");
+    assert!(size > 0 && out * 4 < size, "{what}: out: {out} of {size}");
+    inject.set_budget(1 << 30);
+    db.settle().unwrap();
+    let c = db.zpage_counts();
+    let (size, resident) = resident_under(&dir, "zpg-");
+    assert!(
+        c.ask_joins == 1 && resident * 10 >= size * 9,
+        "{what}: the settle returned without the files: {resident} of {size}: {c:?}"
+    );
+    let some: Vec<Vec<u8>> = keys.iter().step_by(97).cloned().collect();
+    let r = db.reader().unwrap();
+    check(&r, &model, &some, what);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A form file built ahead below the selector's line, written back as it
 /// was built, is synced once it has its name, on its build's thread, so
 /// that the device's flush of it is the build's and not the writer's next

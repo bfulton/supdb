@@ -1726,10 +1726,6 @@ impl Maint {
         seg.z_declined
             .store(zfile::DECLINED_HOT_RAW, AtomicOrdering::Relaxed);
         z_take_cell(&shared, &seg, true);
-        // Nor is its file one a settle waits for, or asks for again.
-        if let Some((id, end)) = Db::name_id(&seg.name).zip(Db::name_end_seq(&seg.name)) {
-            self.z_asked.remove(&zfile::zpg_name(id, end));
-        }
         zfile::ZEvents::add(&shared.z.hot_raw, 1);
     }
 
@@ -1833,7 +1829,7 @@ impl Maint {
         let paths: Vec<PathBuf> = names.iter().map(|n| self.dir.join(n)).collect();
         zfile::ZEvents::add(&self.shared.z.rewarms, 1);
         zfile::ZEvents::add(&self.shared.z.rewarm_files, paths.len() as u64);
-        self.z_asked_note(names);
+        self.z_ask_pending = true;
         let (trims, shared, trace) = (
             self.opts.zpages_rewarm_trims,
             self.shared.clone(),
@@ -2085,26 +2081,13 @@ impl Maint {
         }
     }
 
-    /// The form files `names` asked of the kernel, for the next settle to
-    /// wait for (`z_join_asks`) beside those asked before and still live.
-    pub(super) fn z_asked_note(&mut self, names: Vec<String>) {
-        let live: std::collections::HashSet<String> = {
-            let _op = self.op();
-            self.segs()
-                .iter()
-                .filter(|s| s.level > 0)
-                .filter_map(|s| {
-                    let (id, end) = (Db::name_id(&s.name)?, Db::name_end_seq(&s.name)?);
-                    Some(zfile::zpg_name(id, end))
-                })
-                .collect()
-        };
-        self.z_asked.retain(|n| live.contains(n));
-        self.z_asked.extend(names);
-    }
-
     /// The kernel's read of the form files the store asked for, waited
-    /// out: those of the live partitions (`z_asked_note`), each mapped by its path so the wait holds
+    /// out: the live partitions' form files on disk, whichever the ask was
+    /// for, since a merge landed after it leaves partitions no ask named,
+    /// whose files a load has written back and dropped. Not those of the
+    /// partitions the hot-raw policy serves raw
+    /// (`zfile::DECLINED_HOT_RAW`), whose room their raw pages have. Each is
+    /// mapped by its path so the wait holds
     /// nothing a landing retires, looked at every `ASK_JOIN_POLL` until
     /// `HOT_RAW_RESIDENT` of their pages are resident. An ask is advice,
     /// and the kernel drops what it has no page for without a word: the
@@ -2123,10 +2106,9 @@ impl Maint {
     /// left short it had no page for. Once an ask: a settle after it finds
     /// nothing pending.
     pub(super) fn z_join_asks(&mut self) {
-        if self.z_asked.is_empty() {
+        if !std::mem::take(&mut self.z_ask_pending) {
             return;
         }
-        let pending = std::mem::take(&mut self.z_asked);
         struct Asked {
             seg: PathBuf,
             records: Option<(u64, u64)>,
@@ -2143,14 +2125,13 @@ impl Maint {
             let _op = self.op();
             self.segs()
                 .iter()
-                .filter(|s| s.level > 0)
+                .filter(|s| {
+                    s.level > 0
+                        && s.z_declined.load(AtomicOrdering::Relaxed) != zfile::DECLINED_HOT_RAW
+                })
                 .filter_map(|s| {
                     let (id, end) = (Db::name_id(&s.name)?, Db::name_end_seq(&s.name)?);
-                    let name = zfile::zpg_name(id, end);
-                    if !pending.contains(&name) {
-                        return None;
-                    }
-                    let form = self.dir.join(name);
+                    let form = self.dir.join(zfile::zpg_name(id, end));
                     let map = vault::map(&form).ok()?;
                     Some(Asked {
                         seg: self.dir.join(&s.name),
@@ -2396,8 +2377,8 @@ impl Maint {
         // attached is none the crossing swaps.
         if !self.z_crossed && matches!(d.event, Some(zselect::Event::BuildStart)) {
             self.z_crossed = true;
-            let asked = self.z_cross();
-            self.z_asked_note(asked);
+            self.z_cross();
+            self.z_ask_pending = true;
             zfile::ZEvents::add(&self.shared.z.buy_crosses, 1);
         }
         // Whether the controller is leaving the store raw at the census
@@ -4321,8 +4302,8 @@ impl Maint {
         self.z_land_sus = sus;
         if self.z_land_past && !self.z_crossed {
             self.z_crossed = true;
-            let asked = self.z_cross();
-            self.z_asked_note(asked);
+            self.z_cross();
+            self.z_ask_pending = true;
         }
     }
 
@@ -4342,10 +4323,9 @@ impl Maint {
     /// of the partitions without one in what those leave, and one partition
     /// where the budget is under any. Past it the records of a partition
     /// with a form file are dropped as the others' are, and its file is left
-    /// to the reads. The names of the form files asked for.
-    pub(super) fn z_cross(&self) -> Vec<String> {
+    /// to the reads.
+    pub(super) fn z_cross(&self) {
         let mut room = AskRoom::new(self.z_budget());
-        let mut names = Vec::new();
         let (mut n, mut asked, mut live) = (0u64, 0u64, 0u64);
         {
             let _op = self.op();
@@ -4360,12 +4340,8 @@ impl Maint {
                     continue;
                 };
                 if Db::z_on_disk(&self.dir, &s.name) {
-                    let name = zfile::zpg_name(id, end);
-                    let form = self.dir.join(&name);
+                    let form = self.dir.join(zfile::zpg_name(id, end));
                     let ask = vault::len(&form).is_ok_and(|len| room.takes_one(len));
-                    if ask {
-                        names.push(name);
-                    }
                     forms.push((s, form, ask));
                 } else {
                     bare.push(s);
@@ -4450,7 +4426,6 @@ impl Maint {
                 live_ids.join(" ")
             );
         }
-        names
     }
 
     /// The interval's census (S2): the slots' census words summed and
