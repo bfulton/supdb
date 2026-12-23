@@ -1949,6 +1949,198 @@ fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
     assert!(past.is_empty(), "past a budget of {cache}: {past:?}");
 }
 
+/// Scans of a store under a cipher that keep tables of blocks, beside scans
+/// of the same handle that pass deleted keys and so walk a merge that counts
+/// what it passes: what is written between the two is in both's answers.
+/// First the one shape by hand, a table made, writes into it, a merge over
+/// the deleted keys and the table read again, by the writer, by a handle, by
+/// a handle that reads what is staged, and by a handle that reads the
+/// writer's commit of what the writer's own merge had passed staged; then
+/// writes, deletes and scans of each kind drawn at random and held to a
+/// model.
+#[test]
+fn a_scan_after_one_over_deleted_keys_reads_what_was_written_between() {
+    let key = |i: u32| format!("key{i:06}").into_bytes();
+    let wide = vec![b'w'; 8_000];
+    for by in ["writer", "handle", "dirty", "staged"] {
+        let dir = common::scratch_name("table-past-merge");
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: Encryption::Cipher(cipher(31)),
+                ..base()
+            },
+        )
+        .unwrap();
+        for i in 0..4_000 {
+            db.put(&key(i), &wide);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let r = db.reader().unwrap();
+        if by == "dirty" {
+            r.set_isolation(supdb::db::Isolation::Dirty);
+        }
+        let scan = |db: &Db, from: &[u8], n: usize| {
+            let mut got = Vec::new();
+            let see = &mut |k: &[u8], v: &[u8]| got.push((k.to_vec(), v.to_vec()));
+            match by {
+                "writer" => db.scan(from, n, kv(see)),
+                _ => r.scan(from, n, kv(see)),
+            }
+            .unwrap();
+            got
+        };
+        let near = |old: bool| {
+            (if old { 3990..3995 } else { 3990..3996 })
+                .filter(|i| old || *i != 3992)
+                .map(|i| (key(i), wide.clone()))
+                .map(|(k, v)| match !old && k == key(3991) {
+                    true => (k, b"new".to_vec()),
+                    false => (k, v),
+                })
+                .collect::<Vec<_>>()
+        };
+        let walked = db.reader_scans();
+        assert!(scan(&db, &key(3990), 5) == near(true), "{by}: at first");
+        let (all, tables) = db.reader_scans();
+        assert!(
+            by == "writer" || tables > walked.1,
+            "the premise: {by}: the scan walked a table"
+        );
+        if by == "staged" {
+            let n = db.scan(&key(3990), 5, kv(&mut |_, _| ())).unwrap();
+            assert_eq!(n, 5, "the writer's own table");
+        }
+        for i in 0..1_500 {
+            db.delete(&key(i));
+        }
+        db.put(&key(3991), b"new");
+        db.delete(&key(3992));
+        if by == "staged" {
+            // The writer's merge, before the commit that publishes its forms.
+            assert_eq!(db.scan(b"", 100, kv(&mut |_, _| ())).unwrap(), 100);
+        }
+        if by != "dirty" {
+            db.commit().unwrap();
+        }
+        if by != "staged" {
+            assert_eq!(scan(&db, b"", 100).len(), 100, "{by}: over the deleted");
+        }
+        let past = db.reader_scans();
+        assert!(
+            ["writer", "staged"].contains(&by) || past.0 - all > past.1 - tables,
+            "the premise: {by}: a walk over the deleted keys that read no table"
+        );
+        let got = scan(&db, &key(3990), 5);
+        assert!(
+            got == near(false),
+            "{by}: {:?}",
+            got.iter()
+                .map(|(k, v)| (String::from_utf8_lossy(k), v.len()))
+                .collect::<Vec<_>>()
+        );
+        // Created keys past what the snapshot may lack, so that the merge
+        // builds it again: settled after that, a created key is filed
+        // beside the snapshot that has it.
+        for round in 0..3 {
+            for i in 0..5_000 {
+                db.put(format!("key003994-{round}-{i:05}").as_bytes(), b"more");
+            }
+            if by != "dirty" {
+                db.commit().unwrap();
+            }
+            assert_eq!(scan(&db, b"", 100).len(), 100, "{by}: over the deleted");
+            let got = scan(&db, &key(3994), usize::MAX);
+            let want = 6 + (round + 1) * 5_000;
+            assert_eq!(got.len(), want, "{by}, round {round}: every key once");
+            assert!(got.is_sorted_by(|a, b| a.0 < b.0), "{by}, round {round}");
+        }
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // At random, over a store small enough to walk often: a stretch of keys
+    // deleted, written over and created, a scan of each kind after each.
+    let mut merges = 0;
+    for seed in 0..12u64 {
+        let dir = common::scratch_name("table-past-merge-walk");
+        let mut db = Db::create(
+            &dir,
+            Options {
+                encryption: Encryption::Cipher(cipher(32)),
+                ..base()
+            },
+        )
+        .unwrap();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed + 1);
+        let mut draw = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut model = BTreeMap::new();
+        for i in 0..1_500u32 {
+            db.put(&key(2 * i), &wide);
+            model.insert(key(2 * i), wide.clone());
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let r = db.reader().unwrap();
+        for step in 0..60 {
+            let at = draw(3_000) as u32;
+            match draw(3) {
+                0 => (at..at + 40 + draw(400) as u32).for_each(|i| {
+                    db.delete(&key(i));
+                    model.remove(&key(i));
+                }),
+                n => (at..at + 1 + draw(30) as u32).for_each(|i| {
+                    let v = vec![step as u8; if n == 1 { 5 } else { 3_000 }];
+                    db.put(&key(i), &v);
+                    model.insert(key(i), v);
+                }),
+            }
+            db.commit().unwrap();
+            for walk in 0..3 {
+                let from = if walk == 1 {
+                    b"".to_vec()
+                } else {
+                    key(draw(3_000) as u32)
+                };
+                let n = [4, 120, 9][walk];
+                for by in ["writer", "handle"] {
+                    let mut want = model.range(from.clone()..).take(n);
+                    let mut n_got = 0;
+                    let mut see = |k: &[u8], v: &[u8]| {
+                        let w = want.next().expect("a key past the last");
+                        assert!(
+                            (&w.0[..], &w.1[..]) == (k, v),
+                            "seed {seed}, step {step}, walk {walk}, {by}: {} where {} is next",
+                            String::from_utf8_lossy(k),
+                            String::from_utf8_lossy(w.0)
+                        );
+                        n_got += 1;
+                    };
+                    match by {
+                        "writer" => db.scan(&from, n, kv(&mut see)),
+                        _ => r.scan(&from, n, kv(&mut see)),
+                    }
+                    .unwrap();
+                    assert!(want.next().is_none(), "seed {seed}, step {step}: {n_got}");
+                }
+            }
+        }
+        merges += db.unsealed_keys();
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(merges > 0, "the premise: the writes stood unsealed");
+}
+
 /// A read in a child the process forked is refused, and leaves what the
 /// parent reads as it was: the two share the memory the plaintext is in.
 #[test]
