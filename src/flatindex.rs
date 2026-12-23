@@ -3129,6 +3129,21 @@ impl FlatIndex {
         h: u64,
         f: impl FnOnce(&[Ext], &'a [u8]) -> R,
     ) -> Option<R> {
+        self.with_lookup_or(sec, key, h, f, || None)
+    }
+
+    /// `with_lookup_hashed`, with `unread` asked at a slot of the key's tag
+    /// whose record does not read, which may be the key's: `Some` is the
+    /// answer, and `None` goes on to the next slot.
+    #[inline]
+    pub(crate) fn with_lookup_or<'a, R, S: Sect<'a>>(
+        &self,
+        sec: S,
+        key: &[u8],
+        h: u64,
+        f: impl FnOnce(&[Ext], &'a [u8]) -> R,
+        unread: impl Fn() -> Option<R>,
+    ) -> Option<R> {
         let hash = sec.part(self.hash.0, self.hash.1)?;
         let recs = sec.part(self.recs.0, self.recs.1)?;
         let tag = ((h >> 56) | 1) & 0xff;
@@ -3147,6 +3162,8 @@ impl FlatIndex {
                             Exts::Borrowed(exts) => f(exts, tail),
                         });
                     }
+                } else if let Some(r) = unread() {
+                    return Some(r);
                 }
             }
             s = (s + 1) & self.mask;

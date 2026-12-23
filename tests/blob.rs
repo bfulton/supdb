@@ -743,11 +743,83 @@ fn a_rank_whose_record_does_not_read_is_damage_and_not_no_values() {
         let e = scanned.unwrap_err();
         assert!(e.to_string().contains("does not read"), "{e}");
         assert_eq!(keys, rank, "the keys before it");
+        // The counts end where the walk does.
+        let mut counted = [0; 2];
+        for e in [
+            blob.scan_counts(b"", usize::MAX, |_, _| {
+                counted[0] += 1;
+                true
+            }),
+            blob.scan_counts_fixed(b"", usize::MAX, 4, |_, _| {
+                counted[1] += 1;
+                true
+            }),
+        ] {
+            let e = e.unwrap_err();
+            assert!(e.to_string().contains("does not read"), "{e}");
+        }
+        assert_eq!(counted, [rank; 2]);
     }
     let whole = Blob::open_with(VecBytes(bytes.clone()), opts).expect("open whole");
     read(&whole, &want, rank);
     let piece = Blob::open_with(Piecewise::new(bytes, 4080), opts).expect("open by the piece");
     read(&piece, &want, rank);
+}
+
+/// A key whose record the index names and no read parses is damage to a
+/// point read, and not a key that is not there: over a section whole and by
+/// the piece, in both forms of a record. The keys beside it read.
+#[test]
+fn a_key_whose_record_does_not_read_is_damage_to_a_point_read() {
+    for compact in [false, true] {
+        let path = common::scratch("key-unread").join("segment.supdb");
+        let want = build_opts(&path, 300, false, 256, compact);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let key_off = {
+            let b = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
+            b.index_offset() as usize
+        };
+        let hdr = supdb::flatindex::Header::parse(&bytes[key_off..]).expect("the header");
+        let rank = 200;
+        let dir = key_off + hdr.dir_off + rank * 4;
+        let rec = u32::from_le_bytes(bytes[dir..dir + 4].try_into().unwrap()) as usize;
+        let at = key_off + hdr.recs_off + rec;
+        let klen = want[rank].0.len();
+        assert_eq!(bytes[at..at + 2], (klen as u16).to_le_bytes());
+        assert_eq!(bytes[at + 4..at + 4 + klen], want[rank].0);
+        // The compact form's bit beside a count of extents: no record's.
+        bytes[at + 2..at + 4].copy_from_slice(&0x8001u16.to_le_bytes());
+        let opts = BlobOptions {
+            verify_index: false,
+            ..BlobOptions::default()
+        };
+        fn read<B: Bytes>(blob: &Blob<B>, want: &[(Vec<u8>, Vec<Vec<u8>>)], rank: usize) {
+            let hash = blob.key_hash().expect("a key index");
+            for (r, (key, values)) in want.iter().enumerate() {
+                let mut got: [Vec<Vec<u8>>; 3] = Default::default();
+                let [a, b, c] = &mut got;
+                let h = hash.hash(key);
+                let answers = [
+                    blob.read_all(key, |v| a.push(v.to_vec())),
+                    blob.read_all_hashed(key, h, |v| b.push(v.to_vec())),
+                    blob.read_all_fixed_hashed(key, h, &mut |v: &[u8]| c.push(v.to_vec())),
+                ];
+                for (answer, got) in answers.into_iter().zip(&got) {
+                    match answer {
+                        Ok(_) => assert!(r != rank && got == values, "rank {r}"),
+                        Err(e) => {
+                            assert_eq!(r, rank, "{e}");
+                            assert!(e.to_string().contains("does not read"), "{e}");
+                        }
+                    }
+                }
+            }
+        }
+        let whole = Blob::open_with(VecBytes(bytes.clone()), opts).expect("open whole");
+        read(&whole, &want, rank);
+        let piece = Blob::open_with(Piecewise::new(bytes, 4080), opts).expect("by the piece");
+        read(&piece, &want, rank);
+    }
 }
 
 /// A segment of sixty-four keys in which every third is a delete with no
@@ -3130,16 +3202,19 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
         (b"d0".to_vec(), noise(70_000)),
         (b"e0".to_vec(), lz4_flex::block::compress(&text)),
     ];
-    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
-    w.set_compress(true);
-    w.set_inline_max(0);
-    for (key, value) in &want {
-        w.begin(key).unwrap();
-        w.value(value);
-        w.end().unwrap();
-    }
-    w.finish(1).expect("finish");
-    let raw = std::fs::read(&path).unwrap();
+    let written = |want: &[(Vec<u8>, Vec<u8>)]| {
+        let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+        w.set_compress(true);
+        w.set_inline_max(0);
+        for (key, value) in want {
+            w.begin(key).unwrap();
+            w.value(value);
+            w.end().unwrap();
+        }
+        w.finish(1).expect("finish");
+        std::fs::read(&path).unwrap()
+    };
+    let raw = written(&want);
     let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
     let u64_at = |at: usize| u64::from_le_bytes(raw[at..at + 8].try_into().unwrap()) as usize;
     let slot = if u64_at(48) != 0 { 0 } else { 512 };
@@ -3166,13 +3241,13 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
     assert_eq!(kind(2), (false, false, false), "one stream");
     assert_eq!(kind(4), (true, false, true), "plain, with its row");
 
-    let check = |bytes: &[u8], what: &str| -> usize {
+    let check_of = |want: &[(Vec<u8>, Vec<u8>)], bytes: &[u8], what: &str| -> usize {
         let damaged = dir.join("damaged.supdb");
         std::fs::write(&damaged, bytes).unwrap();
         let readers = three_readers(&damaged).expect("a block is read at a read, not the open");
         let mut refused = 0;
         for r in readers.iter() {
-            for (key, value) in &want {
+            for (key, value) in want {
                 match r.get(key) {
                     Err(_) => refused += 1,
                     Ok(got) => assert!(
@@ -3185,6 +3260,7 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
         }
         refused
     };
+    let check = |bytes: &[u8], what: &str| check_of(&want, bytes, what);
     assert_eq!(check(&raw, "as written"), 0);
 
     // The two lengths that made stored bytes a value.
@@ -3215,6 +3291,47 @@ fn a_block_whose_table_entry_is_damaged_is_refused_or_read_right() {
             bytes[entry(i) + bit / 8] ^= 1 << (bit % 8);
             check(&bytes, &format!("block {i}, bit {bit} of its entry"));
         }
+    }
+
+    // A byte of a block stored as one stream, changed for another the stream
+    // decodes with as well: the 5 its run repeats.
+    let mut bytes = raw.clone();
+    let stream = u64_at(entry(2));
+    let stored = u32_at(&raw, entry(2) + 8) as usize;
+    let five = bytes[stream..stream + stored].iter().position(|&b| b == 5);
+    bytes[stream + five.expect("the value's byte")] ^= 1;
+    let stored = &bytes[stream..stream + stored];
+    let len = u32_at(&raw, entry(2) + 12) as usize;
+    let decoded = lz4_flex::block::decompress(stored, len).expect("it decodes");
+    assert_eq!(decoded.len(), len);
+    assert_eq!(check(&bytes, "a byte of a stream"), 3);
+
+    // A stream whose block's length is one bit from its stored length: with
+    // that bit changed the entry is a plain block's, and the block's own
+    // checksum is of the stream.
+    let want = [
+        (b"a".to_vec(), vec![1u8; 10]),
+        (b"b".to_vec(), vec![5u8; 70]),
+    ];
+    let raw = written(&want);
+    let slot = if u64::from_le_bytes(raw[48..56].try_into().unwrap()) != 0 {
+        0
+    } else {
+        512
+    };
+    let table = u64::from_le_bytes(raw[slot + 48..slot + 56].try_into().unwrap()) as usize;
+    let at = table + 16;
+    let (stored, len) = (u32_at(&raw, at + 8), u32_at(&raw, at + 12));
+    assert_eq!((stored ^ len).count_ones(), 1, "{stored} {len}");
+    assert_eq!(check_of(&want, &raw, "as written"), 0);
+    for bit in (0..32 * 8).filter(|b| !(128..160).contains(b)) {
+        let mut bytes = raw.clone();
+        bytes[at + bit / 8] ^= 1 << (bit % 8);
+        check_of(
+            &want,
+            &bytes,
+            &format!("a short stream, bit {bit} of its entry"),
+        );
     }
 }
 

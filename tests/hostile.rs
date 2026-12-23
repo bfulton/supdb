@@ -389,8 +389,9 @@ fn set_super(b: &mut [u8], i: usize, v: u64) {
 
 /// HI-2. Lengths in the file that sized an allocation before anything
 /// held them to the object: a block table entry's stored length
-/// (`bytes::take`'s scratch) and its uncompressed length (`Blob`'s decode
-/// buffer), which no checksum covers, and the superblock's section lengths
+/// (`bytes::take`'s scratch), which is read before the entry's checksum is
+/// asked, and its uncompressed length (`Blob`'s decode buffer), which an
+/// entry written with no checksum has nothing to hold, and the superblock's section lengths
 /// under a forged FNV (`Sec::read`), which panicked on a capacity overflow
 /// past `isize::MAX` and asked for the forged size below it. No reader asks
 /// for more than the bound; a section past the high water is refused.

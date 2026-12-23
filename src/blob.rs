@@ -2446,6 +2446,11 @@ impl<B: Bytes> Blob<B> {
             if block::crc32(raw) != loc.crc {
                 return Err(corrupt("block checksum mismatch"));
             }
+            // The checksum covers the stored bytes, and it is the entry that
+            // says they are the values and not a stream of them.
+            if !this.entry_sum(id) {
+                return Err(corrupt("a block's table entry is not as it was written"));
+            }
             this.set_verified(id, 0);
             Ok(())
         };
@@ -2634,17 +2639,23 @@ impl<B: Bytes> Blob<B> {
         if !self.opts.verify_checksums {
             return Ok(());
         }
-        let holds = match self.blk_sec() {
+        // Checksums a chunk are a plain block's, whose two lengths are one.
+        if self.entry_sum(id) && !loc.chunk_crc {
+            return Ok(());
+        }
+        Err(corrupt("a block's table entry is not as it was written"))
+    }
+
+    /// `MappedBlocks::entry_holds` of block `id`, however the table is held.
+    #[cold]
+    #[inline(never)]
+    fn entry_sum(&self, id: u32) -> bool {
+        match self.blk_sec() {
             Ok(sec) => self.blocks.entry_holds(sec, id as usize),
             Err(_) => self
                 .blk_pieces()
                 .is_some_and(|sec| self.blocks.entry_holds(sec, id as usize)),
-        };
-        // Checksums a chunk are a plain block's, whose two lengths are one.
-        if holds && !loc.chunk_crc {
-            return Ok(());
         }
-        Err(corrupt("a block's table entry is not as it was written"))
     }
 
     // ------------------------------------------------------------ the API --
@@ -2657,8 +2668,17 @@ impl<B: Bytes> Blob<B> {
     /// this work was written against says "read_all returns a count", and it
     /// does not.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
-        self.with_lookup(key, |exts, tail| self.read_exts(exts, tail, f))
-            .unwrap_or(Ok(0))
+        indexed!(
+            self,
+            |sec, idx| {
+                let read = |exts: &[Ext], tail: &[u8]| self.read_exts(exts, tail, f);
+                idx.with_lookup_or(sec, key, idx.key_hash().hash(key), read, || {
+                    Some(unread_record())
+                })
+            },
+            None
+        )
+        .unwrap_or(Ok(0))
     }
 
     /// `read_all` for a key whose index hash (`Blob::key_hash`) the
@@ -2668,7 +2688,8 @@ impl<B: Bytes> Blob<B> {
         let Some((sec, idx)) = self.flat() else {
             return self.read_all(key, f);
         };
-        idx.with_lookup_hashed(sec, key, h, |exts, tail| self.read_exts(exts, tail, f))
+        let read = |exts: &[Ext], tail: &[u8]| self.read_exts(exts, tail, f);
+        idx.with_lookup_or(sec, key, h, read, || Some(unread_record()))
             .unwrap_or(Ok(0))
     }
 
@@ -3040,7 +3061,7 @@ impl<B: Bytes> Blob<B> {
                 Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank).map(|(k, e, _)| (k, e)),
                 None => self.exts_at(rank),
             }) else {
-                break;
+                return self.walk_ends(rank, seen).map_err(crate::Error::from);
             };
             // Read out of the extent records before the callback so the borrow
             // of the index section does not have to survive it.
@@ -3075,7 +3096,7 @@ impl<B: Bytes> Blob<B> {
             f(k);
             rank += 1;
         }
-        Ok(rank)
+        self.walk_ends(rank, rank)
     }
 
     /// The same walk, counting in O(extents) for a fixed-width schema.
@@ -3111,7 +3132,7 @@ impl<B: Bytes> Blob<B> {
                 Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank).map(|(k, e, _)| (k, e)),
                 None => self.exts_at(rank),
             }) else {
-                break;
+                return self.walk_ends(rank, seen).map_err(crate::Error::from);
             };
             rank += 1;
             // A record with no value is no key of a scan's (`Blob::scan`).
@@ -3573,6 +3594,34 @@ mod tests {
         (raw, want)
     }
 
+    /// The walk an index is built from ends in damage at a rank whose record
+    /// does not read, with every key before it handed over.
+    #[test]
+    fn a_walk_of_every_record_does_not_end_early_without_saying_so() {
+        let (mut raw, want) = segment("record-walk");
+        let count = |raw: &[u8]| {
+            let opts = BlobOptions {
+                verify_index: false,
+                ..BlobOptions::default()
+            };
+            let blob = Blob::open_with(VecBytes(raw.to_vec()), opts).expect("open");
+            let mut keys = Vec::new();
+            let read = blob.for_each_record_key(|k| keys.push(k.to_vec()));
+            (blob.index_offset() as usize, keys, read)
+        };
+        let (at, keys, read) = count(&raw);
+        assert_eq!(read.expect("whole"), want.len());
+        assert!(keys.iter().eq(want.iter().map(|(k, _)| k)));
+        let dir = at
+            + flatindex::Header::parse(&raw[at..])
+                .expect("header")
+                .dir_off;
+        raw[dir + 30 * 4..dir + 31 * 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (_, keys, read) = count(&raw);
+        assert!(read.unwrap_err().to_string().contains("does not read"));
+        assert_eq!(keys.len(), 30);
+    }
+
     /// Every key of `want`'s values through `Blob`, and a key not there.
     fn read_keys<B: Bytes>(blob: &Blob<B>, want: &Want) -> Want {
         assert_eq!(blob.keys(), want.len());
@@ -3909,9 +3958,17 @@ fn round_to_pieces(v: &mut [(u64, u64)], sec_off: u64, hdr: &flatindex::Header) 
     }
 }
 
+/// What a point read answers at a slot of its key's tag whose record does
+/// not read: the key may be the one there.
+#[cold]
+#[inline(never)]
+fn unread_record() -> crate::Result<u64> {
+    Err(corrupt("a key's record does not read").into())
+}
+
 /// Where byte `at` of a block's stored bytes lies in the file. The block's
-/// offset is a word of the block table, which no checksum covers, and the
-/// sum wraps where a damaged one would pass the end of 64 bits: the bytes
+/// offset is a word of its table entry, which has no checksum where the
+/// block has them a chunk, and the sum wraps where a damaged one would pass the end of 64 bits: the bytes
 /// read there are held to the block's checksums as any are, and a build
 /// with overflow checks is not stopped by a file. A checked sum was two
 /// instructions a value of a scan (`scripts/cost.sh`).
