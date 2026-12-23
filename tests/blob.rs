@@ -438,6 +438,83 @@ fn a_source_that_lends_by_the_piece_answers_the_same() {
     }
 }
 
+/// A record is as long as the values inline in it, and a reader by the
+/// piece reads one of any length: a key whose one value is 33 MiB, and one
+/// whose thousand values are as many bytes, between short ones, read by
+/// key, by rank and by a scan as they were written. What is asked for in
+/// one piece is the record, and at most a piece more on either side of it.
+#[test]
+fn a_record_longer_than_any_window_reads_whole_by_the_piece() {
+    const LONG: usize = 33 << 20;
+    let path = common::scratch("piecewise-long").join("segment.supdb");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).expect("create");
+    w.set_inline_max(64 << 20);
+    let long =
+        |salt: usize, n: usize| -> Vec<u8> { (0..n).map(|i| ((i + salt) % 251) as u8).collect() };
+    let want: Vec<(&[u8], Vec<Vec<u8>>)> = vec![
+        (b"a", vec![b"short".to_vec()]),
+        (b"b", vec![long(0, LONG)]),
+        (b"c", vec![b"after".to_vec()]),
+        (b"d", (0..1000).map(|i| long(i, LONG / 1000)).collect()),
+        (b"e", vec![b"last".to_vec()]),
+    ];
+    for (key, vals) in &want {
+        w.begin(key).expect("begin");
+        for v in vals {
+            w.value(v);
+        }
+        w.end().expect("end");
+    }
+    w.finish(1).expect("finish");
+    fn read<B: Bytes>(blob: &Blob<B>, want: &[(&[u8], Vec<Vec<u8>>)], scans: bool, what: &str) {
+        for (rank, (key, vals)) in want.iter().enumerate() {
+            let (_, exts) = blob.exts_at(rank).expect("the rank's record");
+            assert!(
+                exts.iter().all(|e| e.is_inline()),
+                "{what}: the run is inline in its record"
+            );
+            let mut got = Vec::new();
+            let n = blob.read_all(key, |v| got.push(v.to_vec())).unwrap();
+            assert_eq!(n as usize, vals.len(), "{what}: values of {key:?}");
+            assert!(got == *vals, "{what}: {key:?} by key");
+            got.clear();
+            blob.values_at(rank, |v| got.push(v.to_vec())).unwrap();
+            assert!(got == *vals, "{what}: {key:?} by rank");
+        }
+        if scans {
+            let mut got: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+            blob.scan_at(0, want.len(), |k, v| match got.last_mut() {
+                Some((last, vals)) if last == k => vals.push(v.to_vec()),
+                _ => got.push((k.to_vec(), vec![v.to_vec()])),
+            })
+            .unwrap();
+            assert!(
+                got.iter()
+                    .map(|(k, v)| (&k[..], v))
+                    .eq(want.iter().map(|(k, v)| (*k, v))),
+                "{what}: a scan of every key"
+            );
+        }
+    }
+    let raw = std::fs::read(&path).unwrap();
+    for piece in [4080u64, 1 << 16] {
+        let blob = Blob::open(Piecewise::checked(raw.clone(), piece)).expect("open by the piece");
+        read(&blob, &want, true, "by the piece");
+        let longest = blob_source(&blob).longest() as usize;
+        assert!(
+            (LONG..LONG + 64 * 1024 + 2 * piece as usize).contains(&longest),
+            "pieces of {piece}: one ask was for {longest} bytes"
+        );
+    }
+    let (lazy, checks) = Blob::open_checked_as_read(
+        unsafe { MmapBytes::open(&path) }.unwrap(),
+        BlobOptions::default(),
+    )
+    .expect("lazy open");
+    assert!(checks.is_some(), "the section is checked as it is read");
+    read(&lazy, &want, false, "checked as it is read");
+}
+
 /// A reader that verifies its key section a piece at the first read that
 /// touches it (`Blob::open_checked_as_read`) answers as one that
 /// verified the section at its open, in each shape a record takes, having
@@ -621,6 +698,56 @@ fn a_flip_is_found_by_the_first_read_that_touches_it() {
         handed_any > opened / 2,
         "the sound pieces' values read: {handed_any} of {opened}"
     );
+}
+
+/// Every key has a record, so a key's rank whose record does not read is
+/// damage: a read by that rank and a scan that comes to it are errors, over
+/// a section held whole and one read by the piece, and a rank past the last
+/// key is no values. The row that finds such damage first is not verified
+/// here.
+#[test]
+fn a_rank_whose_record_does_not_read_is_damage_and_not_no_values() {
+    let path = common::scratch("rank-unread").join("segment.supdb");
+    let want = build_opts(&path, 300, false, 256, false);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let key_off = {
+        let b = Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).expect("blob open");
+        b.index_offset() as usize
+    };
+    let hdr = supdb::flatindex::Header::parse(&bytes[key_off..]).expect("the section's header");
+    let rank = 200;
+    let at = key_off + hdr.dir_off + rank * 4;
+    bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let opts = BlobOptions {
+        verify_index: false,
+        ..BlobOptions::default()
+    };
+    fn read<B: Bytes>(blob: &Blob<B>, want: &[(Vec<u8>, Vec<Vec<u8>>)], rank: usize) {
+        let mut got = Vec::new();
+        blob.values_at(rank - 1, |v| got.push(v.to_vec())).unwrap();
+        assert_eq!(got, want[rank - 1].1, "the rank before it");
+        let e = blob.values_at(rank, |_| panic!("a value")).unwrap_err();
+        assert!(e.to_string().contains("does not read"), "{e}");
+        assert_eq!(
+            blob.values_at(want.len(), |_| panic!("a value")).unwrap(),
+            0
+        );
+        let mut keys = 0;
+        let mut last = Vec::new();
+        let scanned = blob.scan_at(0, usize::MAX, |k, _| {
+            if k != last {
+                keys += 1;
+                last = k.to_vec();
+            }
+        });
+        let e = scanned.unwrap_err();
+        assert!(e.to_string().contains("does not read"), "{e}");
+        assert_eq!(keys, rank, "the keys before it");
+    }
+    let whole = Blob::open_with(VecBytes(bytes.clone()), opts).expect("open whole");
+    read(&whole, &want, rank);
+    let piece = Blob::open_with(Piecewise::new(bytes, 4080), opts).expect("open by the piece");
+    read(&piece, &want, rank);
 }
 
 /// A segment of sixty-four keys in which every third is a delete with no
