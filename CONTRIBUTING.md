@@ -31,7 +31,7 @@ script with the same group names, so what passes here on Linux on x86-64 passes
 there. `cargo supdev check` with no name runs every group, takes over an hour,
 and is left to CI.
 
-A crate added to a manifest is named, with its licence, in
+A crate added to any manifest here is named, with its licence, in
 [`THIRD-PARTY.md`](THIRD-PARTY.md), which the `lists` group holds.
 
 ## The suite

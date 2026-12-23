@@ -29,8 +29,10 @@ once and no file that is gone.
 
 Two more are held to what they repeat: `CITATION.cff` to the newest release
 `CHANGELOG.md` dates and to the licence and repository of `Cargo.toml`, and
-`THIRD-PARTY.md` to naming every crate the manifests of the crate and the
-suite depend on.
+`THIRD-PARTY.md` to naming every crate a tracked manifest depends on.
+
+And the Rust examples of the guides (`GUIDES`), which the tests compile with the
+`testing` feature on, to naming nothing that is public behind it alone.
 
 Exit 0 green, 1 red.
 """
@@ -41,6 +43,8 @@ import sys
 
 DOCS = ("docs/glossary.md", "docs/design.md")
 DESIGN = "docs/design.md"
+GUIDES = ("docs/rust.md", "docs/encryption.md", "web/README.md")
+RUST = re.compile(r"^```rust[^\n]*\n(.*?)^```", re.M | re.S)
 WORDS = 6500
 GENERATED = ("bench/runs/", "docs/figures/")
 FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.M | re.S)
@@ -69,6 +73,7 @@ class Source:
         self.text = "\n".join(files.values())
         self.rust = {p: t for p, t in files.items() if p.endswith(".rs")}
         self.held = {}
+        self.items = None
 
     def defines(self, name, text):
         n = re.escape(name)
@@ -112,6 +117,16 @@ class Source:
             out.append(line)
             at = start
         return "\n".join(out)
+
+    def public(self):
+        """The attributes on each public item under src/, by its name."""
+        if self.items is None:
+            self.items = {}
+            for p, text in self.rust.items():
+                if p.startswith("src/"):
+                    for m in re.finditer(PUBLIC.replace("{n}", f"({IDENT})"), text, re.M):
+                        self.items.setdefault(m[1] or m[2], []).append(self.attributes(text, m.start()))
+        return self.items
 
     def item(self, span):
         """Why the item path `span` is not in the source, or None."""
@@ -208,12 +223,25 @@ def check_citation(cff, log, manifest):
     return [f"named: CITATION.cff: {k} is {said.get(k)}, not {v}" for k, v in want.items() if v is None or said.get(k) != v]
 
 
+def check_guide(name, text, src):
+    """No Rust example of a guide names an item that only the `testing`
+    feature makes public."""
+    public = src.public()
+    words = dict.fromkeys(w for block in RUST.findall(text) for w in re.findall(IDENT, block))
+    return [f"named: {name}: an example names `{w}`, public behind the `testing` feature alone"
+            for w in words if public.get(w) and all(SEAM.search(a) for a in public[w])]
+
+
 def check_parts(text, manifests):
     """Every crate a manifest depends on from outside this tree is named."""
     names = set()
     for m in manifests:
         for table in re.findall(r"^\[(?:[^\]\n]*\.)?(?:dev-|build-)?dependencies\]\n(.*?)(?=^\[|\Z)", m, re.M | re.S):
             names |= {n for n, how in re.findall(r"^([\w-]+) = (.*)$", table, re.M) if "path = " not in how}
+        # A dependency with a table of its own.
+        for n, table in re.findall(r"^\[(?:[^\]\n]*\.)?(?:dev-|build-)?dependencies\.([\w-]+)\]\n(.*?)(?=^\[|\Z)", m, re.M | re.S):
+            if not re.search(r"^path = ", table, re.M):
+                names.add(n)
     if not names:
         return ["named: THIRD-PARTY.md: the manifests name no dependency"]
     return [f"named: THIRD-PARTY.md: `{n}` is not named" for n in sorted(names - set(spans(text)))]
@@ -292,11 +320,20 @@ def red():
             print(f"named red: {what}: {got} lines, not {want}", file=sys.stderr)
             return 1
     deps = ['[dependencies]\none = "1"\nown = { path = ".." }\n\n[build-dependencies]\ntwo = "1"\n',
-            "[target.'cfg(x)'.dev-dependencies]\nthree = { version = \"1\" }\n[features]\nfour = []\n"]
-    for text, want in (("`one` `two`, `three`", 0), ("`one` `three`", 1), ("`one` `two`", 1), ("`two` `three` one", 1)):
+            "[target.'cfg(x)'.dev-dependencies]\nthree = { version = \"1\" }\n[features]\nfour = []\n",
+            '[dependencies.five]\nversion = "1"\n\n[target.\'cfg(x)\'.dependencies.six]\npath = ".."\n']
+    for text, want in (("`one` `two`, `three` `five`", 0), ("`one` `three` `five`", 1), ("`one` `two` `five`", 1),
+                       ("`two` `three` one `five`", 1), ("`one` `two` `three`", 1)):
         got = len(check_parts(text, deps))
         if got != want:
             print(f"named red: the parts {text}: {got} lines, not {want}", file=sys.stderr)
+            return 1
+    for what, text, want in (("a seam", "```rust,no_run\nOpts { hidden: true };\n```\n", 1),
+                             ("what ships", "```rust\nOpts { shipped: true, plain: true, twice: true };\n```\n", 0),
+                             ("a seam outside Rust", "```sh\nhidden\n```\nhidden\n", 0)):
+        got = len(check_guide("guide", text, src))
+        if got != want:
+            print(f"named red: a guide with {what}: {got} lines, not {want}", file=sys.stderr)
             return 1
     if not check_parts("`one`", ["[package]\n"]):
         print("named red: manifests with no dependency are let through", file=sys.stderr)
@@ -321,12 +358,15 @@ def main():
         if name == DESIGN:
             words, over = check_length(name, text)
             bad += over + check_table(name, text, src)
+    for name in GUIDES:
+        with open(name, encoding="utf-8") as f:
+            bad += check_guide(name, f.read(), src)
     held = {}
-    for p in ("CITATION.cff", "CHANGELOG.md", "Cargo.toml", "THIRD-PARTY.md", "bench/Cargo.toml"):
+    for p in ("CITATION.cff", "CHANGELOG.md", "Cargo.toml", "THIRD-PARTY.md"):
         with open(p, encoding="utf-8") as f:
             held[p] = f.read()
     bad += check_citation(held["CITATION.cff"], held["CHANGELOG.md"], held["Cargo.toml"])
-    bad += check_parts(held["THIRD-PARTY.md"], (held["Cargo.toml"], held["bench/Cargo.toml"]))
+    bad += check_parts(held["THIRD-PARTY.md"], [t for p, t in src.files.items() if p == "Cargo.toml" or p.endswith("/Cargo.toml")])
     for line in bad:
         print(line, file=sys.stderr)
     if not bad:

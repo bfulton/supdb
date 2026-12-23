@@ -493,9 +493,9 @@ model-checked with [loom](https://github.com/tokio-rs/loom)
 (`src/db/loom_models.rs`).
 
 Beside the caller's writer, a store has a thread for each seal and merge in
-flight, one that installs their output, one that syncs manifests, one that keeps
-the block cache current, and others that build and sample forms and check
-segments at an open. Under a cipher one more evicts plaintext.
+flight, one that installs their output and syncs the manifest that names it, one
+that keeps the block cache current, and others that build and sample forms and
+check segments at an open. Under a cipher one more evicts plaintext.
 
 ## Crashes
 

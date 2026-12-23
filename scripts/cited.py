@@ -198,6 +198,15 @@ def red():
         print(f"cited red: did not run: no ref under {space}", file=sys.stderr)
         return 2
     d = DIRS[0]
+    # What the green cases cite is drawn from that commit's own tree: it may
+    # be an open request's, which names its arms and its files as it likes.
+    tree = git("ls-tree", "-r", "--name-only", head).stdout.split("\n")
+    arm = next(iter(re.findall(r'"(supdb-[a-z0-9]+)"', roster(head))), None)
+    doc = next((f for f in tree if re.fullmatch(r"docs/[\w-]+\.md", f)), None)
+    example = next((m[1] for f in tree if (m := re.fullmatch(r"examples/([\w-]+)\.rs", f))), None)
+    if not (arm and doc and example):
+        print(f"cited red: did not run: {head} has no arm, document or example to cite", file=sys.stderr)
+        return 2
     # A hosted runner names no one to commit as.
     who = ("-c", "user.name=cited.py", "-c", "user.email=cited@localhost")
     orphan = git(*who, "commit-tree", head + "^{tree}", "-m", "cited.py red").stdout.strip()
@@ -212,17 +221,17 @@ def red():
         ("a commit that is no object", f"`{d}/note.md` at `{'0' * 39}1`", 1, 1, None),
         ("a commit no ref reaches", f"`{d}/note.md` at `{orphan}`", 1, 1, None),
         ("a file of the tree its commit does not hold", f"`docs/no-such.md` at `{head}`", 1, 1, None),
-        ("a file of the tree its commit holds", f"`docs/design.md` at `{head}`", 1, 0, None),
-        ("an arm of the suite", f"`pair.sh supdb-ingest lmdb 1` at `{head}`", 2, 0, None),
+        ("a file of the tree its commit holds", f"`{doc}` at `{head}`", 1, 0, None),
+        ("an arm of the suite", f"`pair.sh {arm} lmdb 1` at `{head}`", 2, 0, None),
         ("an arm the suite never had", f"`bench ab --arms supdb,supdb-nosuch`, at `{head}`", 1, 1, None),
         ("an arm named after its command", f"`pair.sh A lmdb 1`, A `supdb-nosuch`, at `{head}`", 2, 1, None),
         ("an arm no command stands before", f"`supdb-nosuch` came at `{head}`", 0, 0, None),
         ("a script its commit does not hold", f"`python3 scripts/nosuch.py x` at `{head}`", 1, 1, None),
         ("an example its commit does not hold", f"`cargo run --example nosuch -- 1`, at `{head}`", 1, 1, None),
-        ("an example of the tree", f"`cargo run --release --example crypt -- x`, at `{head}`", 1, 0, None),
+        ("an example of the tree", f"`cargo run --release --example {example} -- x`, at `{head}`", 1, 0, None),
         ("a command of the paragraph before", f"`bench ab --arms supdb-nosuch`\n\nThen, at `{head}`", 0, 0, None),
-        ("a file at a commit no ref reaches", f"`docs/design.md` at `{orphan}`", 1, 1, None),
-        ("two commands, each at its own commit", f"`pair.sh supdb-ingest lmdb 1` at `{head}`, `pair.sh faster lmdb 1` at `{head}`", 3, 0, None),
+        ("a file at a commit no ref reaches", f"`{doc}` at `{orphan}`", 1, 1, None),
+        ("two commands, each at its own commit", f"`pair.sh {arm} lmdb 1` at `{head}`, `pair.sh faster lmdb 1` at `{head}`", 3, 0, None),
         ("a commit alone that is no object", "", None, 1, alone("t", f"a trial (`{'0' * 39}a`)")),
         ("a commit alone that no ref reaches", "", None, 1, alone("t", f"a trial (`{orphan}`)")),
         ("a commit alone that a ref reaches", "", None, 0, alone("t", f"a trial (`{head}`)")),

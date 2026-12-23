@@ -634,8 +634,9 @@ warmup round is discarded.
 `full`'s top is by default a function of the machine, so that its curve crosses
 the memory line. The committed full rows were stopped at three million keys, in
 memory. A rung's time grows faster than its keys, and by a different factor for
-each engine, so a run is sized from the arm slowest at the rung wanted. A release's row is `bench run --scale full --release`, on a
-quiet machine at the commit tagged.
+each engine, so a run is sized from the arm slowest at the rung wanted. A
+release's row is `bench run --scale full --release`, on a quiet machine at the
+commit tagged.
 
 ### The bounded scale
 
@@ -666,10 +667,10 @@ the page cache costs (`supdb-nocache`, `supdb-cache256tofit`,
 readahead off, which its documentation says may help a store larger than
 memory, four of RocksDB (tuned, the same with write buffers sized to the store,
 and with LZ4 under blocks of 16 KiB and of 4), and FASTER with and without its
-read cache beside `supdb-heldpart`. It runs under 1.25 GiB at three and ten
-million keys, and under 1 GiB at ten million: under the first LMDB's file at
-ten million keys is at the edge of fitting, where a few megabytes move its
-rates by half, and under the second it is clearly out of core.
+read cache beside `supdb-heldpart`. It runs under 1.25 GiB and under 1 GiB,
+each at three and ten million keys. At ten million LMDB's file is at the edge of
+fitting under the first, where a few megabytes move its rates by half, and
+clearly out of core under the second.
 
 A bound with no room for FASTER's index and six pages of its log leaves its
 arm out of the roster, and the row says why (`engines::no_room`).
@@ -758,7 +759,8 @@ comparator wins is an open target in `ROADMAP.md`.
   the store's choice for a restart whose reads are few or late.
 - **The replay's length.** The seal threshold grows with the store, and with
   it the log a killed store's open replays. It buys a bound on the bytes
-  written a byte stored.
+  written a byte stored while the table can grow, which is to a store of about
+  9 GiB ([Amplification](../docs/design.md#amplification)).
 - **The durable shuffled recovery's two syncs.** An open under
   `SyncPolicy::Always` makes durable what it replayed before it answers. It
   buys readers that never read a commit a power cut can still take.
@@ -1065,8 +1067,8 @@ where the eye lands first, and remove what the reader would not miss.
 ### Cells
 
 A cell is a workload's quantity at a rung within a guarantee, and its verdict
-against a comparator is read over its rounds. A round is a rep, in which
-every arm ran once, and its factor is the engine's sample over the
+against a comparator is read over its rounds. A round is one rep of
+each arm, and its factor is the engine's sample over the
 comparator's in the direction the quantity is good.
 
 - **Won**: ahead by more than 5% on average, by the geometric mean of the
@@ -1085,7 +1087,7 @@ updates the two made.
 
 `bench cells` lists and counts them, and the figures' titles are worded by
 them, from one function (`cells::standing`). The rule takes no account of
-chance: three or seven rounds that agree by a little over 5% are a win. How often
+chance: three, five or seven rounds that agree by a little over 5% are a win. How often
 it calls one of two arms that do the same work the better is counted in [the
 suite's README](README.md#what-the-readme-counts).
 

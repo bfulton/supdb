@@ -53,7 +53,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   file, and both opens read level with RocksDB's, growing with what the log
   holds and not with the store.
 - **The forms stood down through point operations.** On one thread FASTER
-  leads mixes A and F with adjacent hot keys and mix D at every size in memory,
+  leads mixes A and F with adjacent hot keys and scrambled mix D at every size in memory,
   and the smaller sizes of most others, because the scans' forms are kept current
   beside every commit. Done when the mixes read level with `supdb-heldinplace`
   in both orders at 100,000 and 300,000 keys, with E and the scans no slower.
@@ -96,7 +96,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   are level or ahead of every comparator, with the load and the passes after
   it no slower.
 - **Mix E under a bound.** At ten million keys under 1.25 GiB
-  LMDB leads it by a fifth; under 1 GiB Supdb leads it by three times. Done
+  it is mixed beside LMDB: 0.92x scrambled and 0.98x with adjacent hot keys on
+  average, each with a round near 0.77. Under 1 GiB Supdb leads at 2.99x and
+  2.25x. Done
   when it reads ahead under both.
 - **The pass after a full rewrite under a bound.** LMDB leads it at ten
   million numbered keys under both bounds, and at three million ids by two and

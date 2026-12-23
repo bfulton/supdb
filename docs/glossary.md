@@ -386,6 +386,10 @@ The symbols of the [cost tables](design.md#amplification):
 - **read-modify-write.** Read a key and put a value with no write of the key
   between (`Reader::rmw`).
 
+- **near reads.** Said of a commit when the store has been scanned since its open
+  and no more than twice its keys have been written since the last scan
+  (`reads_around`).
+
 ## Encryption
 
 - **in the clear.** Of a store: under no key (`Encryption::None`).
@@ -417,7 +421,9 @@ The symbols of the [cost tables](design.md#amplification):
 - **token.** The random name a file of a store under a cipher goes by in the
   directory, bound into its envelope (`vault::disk_name`).
 - **budget.** A bound in bytes on what one owner may hold
-  (`StoreCipher::cache_bytes`, `Options::scan_cache_bytes`).
+  (`StoreCipher::cache_bytes`, `Options::scan_cache_bytes`). In the
+  measurements of the form files it is the memory for file pages, *M_p* in the
+  design.
 - **door.** The rule that every file, mapping, advice, sync and `/proc` read
   in the library goes through seven modules: `vault`, `bytes`, `pager`,
   `crypt`, `dirkey`, `blocks` and `onefile` (`scripts/door/`,
@@ -439,8 +445,8 @@ The symbols of the [cost tables](design.md#amplification):
   `SUPDB_TEST_ONEFILE`, the store in one file.
 - **arm.** (1) An option kept so that the suite can price a shape against
   the default in one process (`Options`). (2) In the suite: see below.
-- **experiment, prototype.** Marks in an option's doc, `EXPERIMENT` and
-  `PROTOTYPE`: not a default, and not promised.
+- **experiment.** An option that is no default and that no release promises.
+  `PROTOTYPE` in a doc comment marks code of that standing.
 - **cut, power cut.** A simulated power loss: the tests' file layer keeps
   only what a sync covered, and a *cut* at a *step*, a numbered file call,
   leaves a state such a loss could leave (`tests/cutfs`, `Session::cut_at`,
@@ -471,7 +477,7 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
 - **burst.** A run of updates that the scan passes of the lag sweep follow: one
   percent of the keys, ten, or all of them.
 - **lag sweep.** The `scan-lag` workload: each burst, timed beside the scans
-  after it.
+  after it. Its first scans come before any burst: the *clean store's* pass.
 - **drain.** The work a `sync` or `flush` finishes before it answers: the
   run's close, the seals and their landings (`Db::flush_drain`).
 - **refault.** A page the kernel reclaimed under memory pressure and had to
